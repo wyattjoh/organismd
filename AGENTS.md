@@ -14,3 +14,11 @@ cargo test
 ## Architecture
 
 `organismctl` is an orchestrator for [celld](https://github.com/denoland/celld) (self-hosted, distributed Durable Objects) that makes it easy to run more than one application at once.
+
+## Dependencies
+
+### Dependency References
+
+| Dependency | Version | Path                         |
+| ---------- | ------- | ---------------------------- |
+| celld      | 0.6.0   | `.claude/references/celld/` |
