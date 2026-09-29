@@ -1,0 +1,16 @@
+# AGENTS.md
+
+Guidance for coding agents working in this repository. `CLAUDE.md` is a symlink to this file.
+
+## Commands
+
+```sh
+devenv shell          # enter the pinned Rust/tooling environment
+devenv test           # fmt check, clippy, and tests in that environment
+cargo build
+cargo test
+```
+
+## Architecture
+
+`organismctl` is an orchestrator for [celld](https://github.com/denoland/celld) (self-hosted, distributed Durable Objects) that makes it easy to run more than one application at once.
