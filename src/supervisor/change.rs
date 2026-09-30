@@ -1,8 +1,10 @@
 //! Changing a running App: recording the change in the Registry, then
 //! bringing its Nodes in line one at a time. A Node whose environment or
 //! share of the host changed is drained with a handoff-preserving shutdown
-//! and replaced, and the next waits until the replacement is healthy;
-//! scaling only adds or drains Nodes.
+//! and replaced, and the next waits until the replacement is healthy.
+//! Scaling only adds or drains Nodes, except that an App without explicit
+//! limits shares its part of the host between its Nodes, so its Nodes also
+//! roll out their new share.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

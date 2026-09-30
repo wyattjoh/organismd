@@ -80,7 +80,7 @@ fn a_killed_node_restarts_with_backoff() {
         json!({ "name": "crashy", "hosts": ["crashy.test"], "env": { "RUST_LOG": "info" } }),
     );
 
-    let (pid, first) = crash(&daemon, "crashy", 1);
+    let (_, first) = crash(&daemon, "crashy", 1);
     assert!(first >= Duration::from_millis(900), "{first:?}");
     let (pid, second) = crash(&daemon, "crashy", 2);
     assert!(second >= Duration::from_millis(1900), "{second:?}");
@@ -265,9 +265,10 @@ fn scaling_only_adds_or_drains_nodes_and_an_update_survives_a_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
+    // With explicit limits, so a Node's share doesn't change with the count.
     let app = create(
         &first,
-        json!({ "name": "grow", "hosts": ["grow.test"], "memoryMb": 256 }),
+        json!({ "name": "grow", "hosts": ["grow.test"], "memoryMb": 256, "placementWeight": 1 }),
     );
     let original = pids(&app)[0];
 

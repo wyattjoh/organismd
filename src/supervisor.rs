@@ -755,7 +755,7 @@ const PORT_ATTEMPTS: usize = 64;
 /// A loopback port that is free now and not held by any Node. celld only
 /// binds its public listener after the first Deployment, so organismd picks
 /// the port itself and must not hand the same one out twice meanwhile. A
-/// process outside organismd can still take it first; `watch_port` then
+/// process outside organismd can still take it first; `supervise` then
 /// moves the Node to a new one.
 fn free_loopback_port(allocated: &HashSet<u16>) -> anyhow::Result<SocketAddr> {
     for _ in 0..PORT_ATTEMPTS {
