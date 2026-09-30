@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import * as Effect from "effect/Effect";
-import { readSiteAssets } from "../../src/assets.ts";
+import { readSiteAssets, stageAssets } from "../../src/assets.ts";
 
 const sha256 = (body: string) => createHash("sha256").update(body).digest("hex");
 
@@ -19,6 +19,16 @@ const site = (files: Record<string, string>) => {
     writeFileSync(path.join(directory, name), body);
   }
   return directory;
+};
+
+/**
+ * The failure reading `assets` ends with, as text, or `undefined`.
+ */
+const refusal = async (assets: Parameters<typeof readSiteAssets>[0]) => {
+  const exit = await Effect.runPromiseExit(
+    readSiteAssets(assets).pipe(Effect.provide(BunServices.layer)) as any,
+  );
+  return exit._tag === "Failure" ? String(exit.cause) : undefined;
 };
 
 const read = (assets: Parameters<typeof readSiteAssets>[0]) =>
@@ -72,5 +82,60 @@ describe("readSiteAssets", () => {
   test("leaves run_worker_first out when it is false", async () => {
     const assets = await read({ directory: site({ "a.txt": "a" }), runWorkerFirst: false });
     expect(assets.config).toEqual({ binding: "ASSETS" });
+  });
+});
+
+describe("readSiteAssets and symbolic links", () => {
+  // A file outside the asset directory that a link would publish.
+  const outside = site({ "secret.txt": "the secret" });
+  const secret = path.join(outside, "secret.txt");
+
+  test("refuses a file linked from outside the directory", async () => {
+    const directory = site({ "index.html": "hi" });
+    symlinkSync(secret, path.join(directory, "secret.txt"));
+    expect(await refusal(directory)).toContain("secret.txt is a symbolic link");
+  });
+
+  test("refuses a linked _headers or _redirects", async () => {
+    for (const name of ["_headers", "_redirects", ".assetsignore"]) {
+      const directory = site({ "index.html": "hi" });
+      symlinkSync(secret, path.join(directory, name));
+      expect(await refusal(directory)).toContain(`${name} is a symbolic link`);
+    }
+  });
+
+  test("refuses a linked directory, and a directory that is itself a link", async () => {
+    const directory = site({ "index.html": "hi" });
+    symlinkSync(outside, path.join(directory, "more"));
+    expect(await refusal(directory)).toContain("more is a symbolic link");
+
+    const link = path.join(site({}), "public");
+    symlinkSync(site({ "index.html": "hi" }), link);
+    expect(await refusal(link)).toContain("public is a symbolic link");
+  });
+
+  test("refuses a special file", async () => {
+    const directory = site({ "index.html": "hi" });
+    Bun.spawnSync(["mkfifo", path.join(directory, "pipe")]);
+    expect(await refusal(directory)).toContain("pipe is a special file");
+  });
+
+  test("refuses a file swapped for a link before its body is staged", async () => {
+    const directory = site({ "index.html": "hi" });
+    const assets = await read(directory);
+    rmSync(path.join(directory, "index.html"));
+    symlinkSync(secret, path.join(directory, "index.html"));
+    const staged: string[] = [];
+    const client = {
+      missingAssets: (digests: string[]) => Effect.succeed(digests),
+      stageAsset: (_: string, body: Uint8Array) =>
+        Effect.sync(() => {
+          staged.push(new TextDecoder().decode(body));
+        }),
+    } as any;
+    const exit = await Effect.runPromiseExit(stageAssets(client, assets));
+    expect(exit._tag).toBe("Failure");
+    expect(String((exit as any).cause)).toContain("UnsafeAssetError");
+    expect(staged).toEqual([]);
   });
 });
