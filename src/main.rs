@@ -10,6 +10,7 @@ mod http;
 mod ingress;
 mod lease;
 mod registry;
+mod state;
 mod supervisor;
 
 use std::path::PathBuf;

@@ -1,0 +1,374 @@
+//! The State service keeps Alchemy stack state in the bucket, and the Stack
+//! lease lets one deploy of a stack and stage write it at a time.
+
+mod harness;
+
+use std::thread;
+use std::time::Duration;
+
+use harness::{Daemon, DaemonConfig, Harness};
+use serde_json::{Value, json};
+
+const LEASE: &str = "Organism-Stack-Lease";
+const TOKEN: &str = "a-test-token-that-is-long-enough";
+const STAGE: &str = "/state/stacks/shop/stages/dev";
+/// Long enough that a loaded test host still asks for the lease again well
+/// before it runs out.
+const SHORT_TTL: Duration = Duration::from_secs(3);
+
+/// Takes the Stack lease of `shop`/`stage` for `holder`, returning its token.
+fn acquire(daemon: &Daemon, stage: &str, holder: &str, ttl_seconds: u64) -> String {
+    let (status, body) = daemon.request(
+        "POST",
+        &format!("/state/stacks/shop/stages/{stage}/lease"),
+        Some(json!({ "holder": holder, "ttlSeconds": ttl_seconds })),
+    );
+    assert_eq!(status, 201, "acquire: {body}\n{}", daemon.logs());
+    assert_eq!(body["holder"], holder);
+    assert_eq!(body["ttlSeconds"], ttl_seconds);
+    body["token"].as_str().unwrap().to_string()
+}
+
+fn with_lease(
+    daemon: &Daemon,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    daemon.request_with(method, path, &[(LEASE, token)], body)
+}
+
+fn sorted(value: Value) -> Vec<String> {
+    let mut names: Vec<String> = serde_json::from_value(value).unwrap();
+    names.sort();
+    names
+}
+
+#[test]
+fn every_state_operation_round_trips_through_the_bucket() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    let token = acquire(&daemon, "dev", "laptop", 60);
+
+    // Nothing is there yet, and absence reads as null rather than a 404.
+    let (status, body) = daemon.request("GET", "/state/stacks", None);
+    assert_eq!((status, body), (200, json!([])));
+    let (status, body) = daemon.request("GET", &format!("{STAGE}/resources/app%2FWorker"), None);
+    assert_eq!((status, body), (200, Value::Null));
+    let (status, body) = daemon.request("GET", &format!("{STAGE}/output"), None);
+    assert_eq!((status, body), (200, Value::Null));
+
+    // An FQN with a `/` in it is one resource.
+    let worker = json!({ "status": "created", "logicalId": "Worker", "attr": { "url": "x" } });
+    let (status, body) = with_lease(
+        &daemon,
+        "PUT",
+        &format!("{STAGE}/resources/app%2FWorker"),
+        &token,
+        Some(worker.clone()),
+    );
+    assert_eq!((status, &body), (200, &worker), "{}", daemon.logs());
+    let old = json!({ "status": "replaced", "logicalId": "Db" });
+    let (status, _) = with_lease(
+        &daemon,
+        "PUT",
+        &format!("{STAGE}/resources/Db"),
+        &token,
+        Some(old.clone()),
+    );
+    assert_eq!(status, 200);
+    // Overwriting an existing resource is a conditional update.
+    let worker = json!({ "status": "updated", "logicalId": "Worker" });
+    let (status, _) = with_lease(
+        &daemon,
+        "PUT",
+        &format!("{STAGE}/resources/app%2FWorker"),
+        &token,
+        Some(worker.clone()),
+    );
+    assert_eq!(status, 200);
+    let output = json!({ "url": "https://shop.test" });
+    let (status, body) = with_lease(
+        &daemon,
+        "PUT",
+        &format!("{STAGE}/output"),
+        &token,
+        Some(output.clone()),
+    );
+    assert_eq!((status, &body), (200, &output));
+    let prod = acquire(&daemon, "prod", "ci", 60);
+    let (status, _) = with_lease(
+        &daemon,
+        "PUT",
+        "/state/stacks/shop/stages/prod/resources/Db",
+        &prod,
+        Some(old.clone()),
+    );
+    assert_eq!(status, 200);
+
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/resources/app%2FWorker"), None);
+    assert_eq!(body, worker);
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/resources"), None);
+    assert_eq!(sorted(body), ["Db", "app/Worker"]);
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/replaced-resources"), None);
+    assert_eq!(body, json!([old]));
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/output"), None);
+    assert_eq!(body, output);
+    let (_, body) = daemon.request("GET", "/state/stacks", None);
+    assert_eq!(body, json!(["shop"]));
+    let (_, body) = daemon.request("GET", "/state/stacks/shop/stages", None);
+    assert_eq!(sorted(body), ["dev", "prod"]);
+    let keys = bucket.keys("_organism/state");
+    assert!(
+        keys.contains(&"_organism/state/shop/dev/output.json".to_string()),
+        "{keys:?}"
+    );
+
+    // The state lives in the bucket, so a restarted daemon still has it.
+    daemon.stop();
+    let daemon = harness.daemon(&bucket);
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/resources/app%2FWorker"), None);
+    assert_eq!(body, worker);
+
+    let (status, body) = with_lease(
+        &daemon,
+        "DELETE",
+        &format!("{STAGE}/resources/Db"),
+        &token,
+        None,
+    );
+    assert_eq!(status, 204, "{body}");
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/resources/Db"), None);
+    assert_eq!(body, Value::Null);
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/resources"), None);
+    assert_eq!(body, json!(["app/Worker"]));
+
+    // Deleting one stage leaves the others.
+    let (status, body) = with_lease(
+        &daemon,
+        "DELETE",
+        "/state/stacks/shop?stage=dev",
+        &token,
+        None,
+    );
+    assert_eq!(status, 204, "{body}");
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/resources"), None);
+    assert_eq!(body, json!([]));
+    let (_, body) = daemon.request("GET", &format!("{STAGE}/output"), None);
+    assert_eq!(body, Value::Null);
+    let (_, body) = daemon.request("GET", "/state/stacks/shop/stages", None);
+    assert_eq!(body, json!(["prod"]));
+
+    // Deleting the whole stack waits for no lease to be held but the caller's.
+    let (status, body) = with_lease(&daemon, "DELETE", "/state/stacks/shop", &token, None);
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("by ci"), "{body}");
+    let (status, body) = with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &token, None);
+    assert_eq!(status, 204, "{body}");
+    let (status, body) = with_lease(&daemon, "DELETE", "/state/stacks/shop", &prod, None);
+    assert_eq!(status, 204, "{body}");
+    let (_, body) = daemon.request("GET", "/state/stacks", None);
+    assert_eq!(body, json!([]));
+    assert!(bucket.keys("_organism/state").is_empty());
+}
+
+#[test]
+fn state_writes_need_the_stack_lease() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let resource = format!("{STAGE}/resources/Worker");
+    let value = json!({ "status": "created" });
+
+    let (status, body) = daemon.request("PUT", &resource, Some(value.clone()));
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = with_lease(
+        &daemon,
+        "PUT",
+        &resource,
+        "not-a-lease",
+        Some(value.clone()),
+    );
+    assert_eq!(status, 409, "{body}");
+
+    let token = acquire(&daemon, "dev", "laptop", 60);
+    let (status, body) = daemon.request("PUT", &resource, Some(value.clone()));
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("no Stack lease token"),
+        "{body}"
+    );
+    for (method, path) in [("PUT", &format!("{STAGE}/output")), ("DELETE", &resource)] {
+        let (status, body) = with_lease(&daemon, method, path, "not-a-lease", Some(value.clone()));
+        assert_eq!(status, 409, "{method} {path}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("by laptop"),
+            "{body}"
+        );
+    }
+    let (status, _) = with_lease(
+        &daemon,
+        "DELETE",
+        "/state/stacks/shop?stage=dev",
+        "not-a-lease",
+        None,
+    );
+    assert_eq!(status, 409);
+    assert!(bucket.keys("_organism/state").is_empty());
+
+    // A lease for one stage doesn't cover another.
+    let (status, body) = with_lease(
+        &daemon,
+        "PUT",
+        "/state/stacks/shop/stages/prod/resources/Worker",
+        &token,
+        Some(value),
+    );
+    assert_eq!(status, 409, "{body}");
+}
+
+#[test]
+fn a_second_deploy_is_refused_while_the_lease_is_held() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let lease = format!("{STAGE}/lease");
+    let (status, taken) = daemon.request("POST", &lease, Some(json!({ "holder": "laptop" })));
+    assert_eq!(status, 201, "{taken}");
+    let first = taken["token"].as_str().unwrap().to_string();
+
+    let (status, body) = daemon.request("POST", &lease, Some(json!({ "holder": "ci" })));
+    assert_eq!(status, 409, "{body}");
+    let message = body["error"].as_str().unwrap();
+    assert!(
+        message.contains("stack shop stage dev is being deployed by laptop"),
+        "{message}"
+    );
+
+    // Renewing pushes the expiry out; only the holder can.
+    thread::sleep(Duration::from_millis(50));
+    let (status, renewed) = with_lease(&daemon, "PUT", &lease, &first, None);
+    assert_eq!(status, 200, "{renewed}");
+    assert_eq!(renewed["token"], first.as_str());
+    assert!(
+        renewed["expiresAt"].as_u64() > taken["expiresAt"].as_u64(),
+        "{renewed} {taken}"
+    );
+    let (status, body) = with_lease(&daemon, "PUT", &lease, "not-a-lease", None);
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = with_lease(&daemon, "DELETE", &lease, "not-a-lease", None);
+    assert_eq!(status, 409, "{body}");
+
+    // Released, it is free at once, and the old holder's token is spent.
+    let (status, body) = with_lease(&daemon, "DELETE", &lease, &first, None);
+    assert_eq!(status, 204, "{body}");
+    let second = acquire(&daemon, "dev", "ci", 60);
+    assert_ne!(first, second);
+    let (status, body) = with_lease(
+        &daemon,
+        "PUT",
+        &format!("{STAGE}/resources/Worker"),
+        &first,
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("by ci"), "{body}");
+    let (status, _) = with_lease(&daemon, "PUT", &lease, &first, None);
+    assert_eq!(status, 409);
+    let (status, body) = with_lease(
+        &daemon,
+        "PUT",
+        &format!("{STAGE}/resources/Worker"),
+        &second,
+        Some(json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // Another stage of the same stack has a lease of its own.
+    acquire(&daemon, "prod", "laptop", 60);
+}
+
+#[test]
+fn an_expired_lease_can_be_taken_again() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let lease = format!("{STAGE}/lease");
+    let crashed = acquire(&daemon, "dev", "crashed deploy", SHORT_TTL.as_secs());
+
+    let (status, body) = daemon.request("POST", &lease, None);
+    assert_eq!(status, 409, "{body}");
+    thread::sleep(SHORT_TTL + Duration::from_millis(500));
+
+    // Nobody renewed it, so it ran out on its own.
+    let (status, body) = with_lease(
+        &daemon,
+        "PUT",
+        &format!("{STAGE}/resources/Worker"),
+        &crashed,
+        Some(json!({})),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("expired"),
+        "{body}"
+    );
+    let (status, body) = with_lease(&daemon, "PUT", &lease, &crashed, None);
+    assert_eq!(status, 409, "{body}");
+
+    let (status, body) = daemon.request("POST", &lease, None);
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["ttlSeconds"], 60);
+    let token = body["token"].as_str().unwrap();
+    let (status, body) = with_lease(
+        &daemon,
+        "PUT",
+        &format!("{STAGE}/resources/Worker"),
+        token,
+        Some(json!({})),
+    );
+    assert_eq!(status, 200, "{body}");
+}
+
+#[test]
+fn lease_ttls_are_bounded() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    for ttl in [0, 3601] {
+        let (status, body) = daemon.request(
+            "POST",
+            &format!("{STAGE}/lease"),
+            Some(json!({ "ttlSeconds": ttl })),
+        );
+        assert_eq!(status, 400, "{ttl}: {body}");
+    }
+}
+
+#[test]
+fn the_tcp_api_serves_state_behind_the_bearer_token() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            api_token: Some(TOKEN.to_string()),
+            ..DaemonConfig::default()
+        },
+    );
+
+    let (status, _) = daemon.remote_request("GET", "/state/stacks", None, None);
+    assert_eq!(status, 401);
+    let (status, _) = daemon.remote_request("POST", &format!("{STAGE}/lease"), None, None);
+    assert_eq!(status, 401);
+    let (status, body) = daemon.remote_request("GET", "/state/stacks", Some(TOKEN), None);
+    assert_eq!((status, body), (200, json!([])));
+    let (status, body) =
+        daemon.remote_request("POST", &format!("{STAGE}/lease"), Some(TOKEN), None);
+    assert_eq!(status, 201, "{body}");
+}

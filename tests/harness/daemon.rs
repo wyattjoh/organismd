@@ -199,6 +199,23 @@ impl Daemon {
         exchange(stream, method, path, "", body)
     }
 
+    /// Like [`Daemon::request`], with extra `(name, value)` headers.
+    pub fn request_with(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let stream = UnixStream::connect(&self.socket).expect("connect to organismd");
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        let headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        exchange(stream, method, path, &headers, body)
+    }
+
     /// Sends one request to the TCP API, with `token` as the bearer token
     /// when given.
     pub fn remote_request(

@@ -47,6 +47,26 @@ organismd runs as `organismctl daemon --config <file.jsonc>` with bucket credent
 
 `packages/alchemy` is the Alchemy provider package (ADR 0003). `Organism.providers()` (`src/providers.ts`) is a provider collection registered under Alchemy's own `Cloudflare.Providers` tag, so stock `Cloudflare.Worker` code type-checks unchanged; live mode reads `ORGANISM_URL` and `ORGANISM_API_TOKEN`, and local mode (`alchemy dev`) delegates to Alchemy's stock workerd provider. The Worker provider (`src/worker.ts`) builds with `src/build.ts` into exactly one module plus wasm (ADR 0004) at plan time too, so a split bundle fails `alchemy plan`, stages it with `POST /artifacts`, and returns synthetic attributes whose `hash.bundle` is the Artifact id. `Organism.App` (`src/app.ts`) creates or updates the App (`POST /apps`, `PATCH /apps/{name}`), Commits the Worker's Artifact, and deletes the App and its Prefix on destroy; its default name is Alchemy's physical name including the instance ID (ADR 0007), and an existing App always keeps the name in its state, so a `renamedFrom` rename never moves its Prefix. Every create sends an opaque `owner` (stack, stage, FQN and instance ID), which organismd keeps in the App's Registry record and returns from `GET /apps/{name}` but never changes after create; the App provider's `read` and its create-conflict path adopt an App only when `owner` matches, which recovers a create whose response was lost for a retry or a destroy, while any other App under a pinned name stays refused. The Worker provider checks the bindings the stack registered even when planning a create, and refuses any binding data (`bindings`, `env`, …) it doesn't support yet at plan time and again in reconcile. Alchemy and Effect are pre-stable and pinned exactly, with `overrides` holding every `@effect/*` package at the same release. `GET /status` reports the Organism's id (derived from its bucket), which the Worker provider returns as the account id.
 
+`src/state.rs` is the State service: Alchemy stack state under `_organism/state/{stack}/{stage}/` (`resources/{fqn}.json` and `output.json`, each name one percent-encoded path segment) and the Stack lease per stack and stage at `_organism/stack-leases/{stack}/{stage}.json`. `src/api/state.rs` serves it at the paths Alchemy's own HTTP state store uses, so `Organism.state()` maps each StateService method onto one route:
+
+| StateService          | Route                                                            |
+| --------------------- | ---------------------------------------------------------------- |
+| `listStacks`          | `GET /state/stacks`                                              |
+| `listStages`          | `GET /state/stacks/{stack}/stages`                               |
+| `list`                | `GET /state/stacks/{stack}/stages/{stage}/resources`             |
+| `get`                 | `GET /state/stacks/{stack}/stages/{stage}/resources/{fqn}`       |
+| `set`                 | `PUT /state/stacks/{stack}/stages/{stage}/resources/{fqn}`       |
+| `delete`              | `DELETE /state/stacks/{stack}/stages/{stage}/resources/{fqn}`    |
+| `getReplacedResources`| `GET /state/stacks/{stack}/stages/{stage}/replaced-resources`    |
+| `getOutput`           | `GET /state/stacks/{stack}/stages/{stage}/output`                |
+| `setOutput`           | `PUT /state/stacks/{stack}/stages/{stage}/output`                |
+| `deleteStack`         | `DELETE /state/stacks/{stack}[?stage={stage}]`                   |
+| Stack lease acquire   | `POST /state/stacks/{stack}/stages/{stage}/lease`                |
+| Stack lease renew     | `PUT /state/stacks/{stack}/stages/{stage}/lease`                 |
+| Stack lease release   | `DELETE /state/stacks/{stack}/stages/{stage}/lease`              |
+
+The FQN is one URL-encoded segment (`encodeURIComponent`). `get` and `getOutput` answer `null`, never 404, when nothing is stored. `set` and `setOutput` take the JSON value as the body and echo it back. Acquire takes an optional body `{"ttlSeconds": 1..=3600 (default 60), "holder": "…"}` and answers 201 `{"token", "holder", "ttlSeconds", "expiresAt"}` (ms since the epoch), or 409 naming the holder while the lease is live; renew answers the same shape with a new expiry. Renew, release, and every state write (`set`, `delete`, `setOutput`, `deleteStack`) present the token in the `Organism-Stack-Lease` header and get 409 unless it names the stage's live lease; deleting a whole stack is refused while any of its stages is leased by anyone but the presented token. A lease that isn't renewed expires on its own after its TTL. State writes are conditional (If-Match / If-None-Match on the object), hold the lease check for their whole duration, and are abandoned if the lease expires before they land.
+
 Use the vocabulary in `CONTEXT.md` (App, Node, Prefix, Artifact, Commit, …) in code, docs, and discussion. Architectural decisions and their rationale live in `docs/adr/`; read them before changing how Apps are isolated, deployed, or configured.
 
 ## Dependencies

@@ -1173,6 +1173,7 @@ dependencies = [
  "jsonc-parser",
  "libc",
  "object_store",
+ "percent-encoding",
  "serde",
  "serde_json",
  "serde_path_to_error",

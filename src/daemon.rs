@@ -18,6 +18,7 @@ use crate::celld::{self, Celld};
 use crate::config::{self, Config, Credentials};
 use crate::lease::Lease;
 use crate::registry::Registry;
+use crate::state::Stacks;
 use crate::supervisor::Supervisor;
 use crate::{api, ingress};
 
@@ -84,6 +85,7 @@ async fn serve(
         .with_context(|| format!("listen for Ingress on {}", config.ingress.listen))?;
     let ingress_address = ingress_listener.local_addr()?;
     let registry = Registry::new(bucket.clone());
+    let stacks = Arc::new(Stacks::new(bucket.clone()));
     let supervisor = Arc::new(
         Supervisor::new(
             celld,
@@ -144,8 +146,8 @@ async fn serve(
             }
         });
         let stopping_api = stopping.clone();
-        let router =
-            api::router(supervisor.clone()).layer(Extension(api::Stopping(stopping.clone())));
+        let router = api::router(supervisor.clone(), stacks)
+            .layer(Extension(api::Stopping(stopping.clone())));
         let local = axum::serve(listener, router.clone())
             .with_graceful_shutdown(stopped(stopping.clone()))
             .into_future();

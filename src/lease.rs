@@ -315,7 +315,7 @@ fn holder() -> String {
     format!("pid {} on {host}", std::process::id())
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock is before the Unix epoch")

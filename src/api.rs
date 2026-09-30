@@ -1,5 +1,7 @@
 //! organismd's HTTP/JSON API.
 
+mod state;
+
 use std::convert::Infallible;
 use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
@@ -23,6 +25,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::app::App;
 use crate::artifact::Artifact;
+use crate::state::Stacks;
 use crate::supervisor::{self, Operator, Supervisor};
 
 /// Flips to `true` once organismd starts stopping, so a running operator
@@ -33,7 +36,7 @@ pub struct Stopping(pub watch::Receiver<bool>);
 /// The largest Artifact the API accepts, wasm included.
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
-pub fn router(supervisor: Arc<Supervisor>) -> Router {
+pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/apps", axum::routing::post(create_app))
@@ -45,6 +48,7 @@ pub fn router(supervisor: Arc<Supervisor>) -> Router {
             post(stage).layer(DefaultBodyLimit::max(MAX_ARTIFACT_BYTES)),
         )
         .with_state(supervisor)
+        .merge(state::router(stacks))
 }
 
 /// The API as the TCP listener serves it: every request needs `token` as a

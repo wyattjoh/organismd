@@ -71,7 +71,12 @@ impl Bucket {
 
     /// The object at `key`, or `None` when there is none.
     pub async fn get(&self, key: &str) -> anyhow::Result<Option<bytes::Bytes>> {
-        match self.store.get(&Path::from(key)).await {
+        self.get_path(&Path::from(key)).await
+    }
+
+    /// The object at `path`, or `None` when there is none.
+    pub async fn get_path(&self, path: &Path) -> anyhow::Result<Option<bytes::Bytes>> {
+        match self.store.get(path).await {
             Ok(result) => Ok(Some(result.bytes().await?)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(error.into()),
@@ -83,9 +88,14 @@ impl Bucket {
     /// the Prefix `app` never matches keys of a sibling Prefix such as
     /// `app-2`.
     pub async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
+        self.delete_under(&Path::from(prefix)).await
+    }
+
+    /// Deletes every object under `prefix`, as [`Bucket::delete_prefix`] does.
+    pub async fn delete_under(&self, prefix: &Path) -> anyhow::Result<usize> {
         let locations: Vec<_> = self
             .store
-            .list(Some(&Path::from(prefix)))
+            .list(Some(prefix))
             .map_ok(|meta| meta.location)
             .try_collect()
             .await?;
