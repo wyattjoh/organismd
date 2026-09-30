@@ -1,0 +1,349 @@
+//! The celld runtime adapter: the only module that knows how to invoke celld.
+//!
+//! The Node lifecycle follows `celld dev`'s own supervisor
+//! (`crates/celld/dev.rs` `start_node` and `stop_child`): a private process
+//! group, a parent-death signal, the internal port parsed from the startup
+//! announcement, and a handoff-preserving shutdown before any signal.
+
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use hyper::Method;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::Command;
+use tokio::sync::watch;
+
+use crate::config::{Config, Credentials};
+
+/// celld's default bound on a draining Node (`CELLD_SHUTDOWN_TOTAL_MS`).
+const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
+/// How much longer than celld's own bound organismd waits before SIGKILL.
+const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
+const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Settings organism controls. They are removed from the inherited
+/// environment so the daemon's own environment can't override a Node's
+/// storage, listener, or identity topology.
+const CONTROLLED_ENV: &[&str] = &[
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT",
+    "AWS_ENDPOINT_URL",
+    "AWS_REGION",
+    "CELLD_ADDR",
+    "CELLD_ADVERTISE",
+    "CELLD_ASSET_CACHE_DIR",
+    "CELLD_BUCKET",
+    "CELLD_CLOUD",
+    "CELLD_INTERNAL_ADDR",
+    "CELLD_NODE",
+    "CELLD_TEST_BUCKET",
+    "CELLD_TRUST_FORWARDED_HEADERS",
+    "CELLD_UNSAFE_PUBLIC_ADVERTISE",
+    "CELLD_WATCH",
+    "S3_ENDPOINT",
+];
+
+/// Refuses to run against any celld but the pinned release, because the
+/// operator HTTP API organismd relies on is alpha (ADR 0001).
+pub fn check_version(pinned: &str) -> anyhow::Result<()> {
+    let output = std::process::Command::new("celld")
+        .arg("version")
+        .output()
+        .context("run `celld version`; is celld on PATH?")?;
+    if !output.status.success() {
+        bail!(
+            "`celld version` failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let found = stdout.trim();
+    let found = found.strip_prefix("celld ").unwrap_or(found);
+    if found != pinned {
+        bail!(
+            "celld on PATH is version {found}, but the config pins {pinned}; install celld {pinned} or change celld.version"
+        );
+    }
+    Ok(())
+}
+
+/// Spawns and stops Nodes for one Organism.
+pub struct Celld {
+    endpoint: Option<String>,
+    region: String,
+    credentials: Credentials,
+    stop_grace: Duration,
+}
+
+/// Everything that distinguishes one Node from another on this host.
+pub struct NodeSpec {
+    pub app: String,
+    pub name: String,
+    pub id: String,
+    /// The fleet bucket spec, `<bucket>/<app>`.
+    pub bucket: String,
+    pub public: SocketAddr,
+    pub data_dir: PathBuf,
+}
+
+impl Celld {
+    pub fn new(config: &Config, credentials: Credentials) -> anyhow::Result<Self> {
+        let shutdown_ms = match std::env::var("CELLD_SHUTDOWN_TOTAL_MS") {
+            Ok(value) => value
+                .parse()
+                .context("CELLD_SHUTDOWN_TOTAL_MS must be a number of milliseconds")?,
+            Err(_) => DEFAULT_SHUTDOWN_TOTAL_MS,
+        };
+        Ok(Self {
+            endpoint: config.endpoint.clone(),
+            region: config.region.clone(),
+            credentials,
+            stop_grace: Duration::from_millis(shutdown_ms) + SHUTDOWN_MARGIN,
+        })
+    }
+
+    pub fn spawn(&self, spec: NodeSpec) -> anyhow::Result<Node> {
+        let watch_dir = spec.data_dir.join("watch");
+        let asset_cache = spec.data_dir.join("assets");
+        for dir in [&watch_dir, &asset_cache] {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+
+        let mut command = Command::new("celld");
+        for key in CONTROLLED_ENV {
+            command.env_remove(key);
+        }
+        let public = spec.public.to_string();
+        command.args([
+            "--no-control-plane",
+            "--bucket",
+            &spec.bucket,
+            "--region",
+            &self.region,
+            "--listen",
+            &public,
+            "--internal-listen",
+            "127.0.0.1:0",
+        ]);
+        if let Some(endpoint) = &self.endpoint {
+            command.args(["--endpoint", endpoint]);
+        }
+        command
+            .envs(self.credentials.env())
+            .env("CELLD_WATCH", &watch_dir)
+            .env("CELLD_NODE", &spec.id)
+            .env("CELLD_ASSET_CACHE_DIR", &asset_cache)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // A terminal's Ctrl-C reaches its whole foreground process group. A
+        // Node in its own group is stopped only by organismd, which picks the
+        // handoff-preserving path.
+        command.process_group(0);
+        let supervisor = std::process::id() as libc::pid_t;
+        // SAFETY: the closure only makes async-signal-safe syscalls. The
+        // kernel kills the Node if organismd dies without draining it; the
+        // parent check closes the race where organismd exits between fork and
+        // prctl.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != supervisor {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().context("start celld")?;
+        let pid = child.id().context("celld exited before it was tracked")?;
+
+        let prefix = format!("[{}/{}]", spec.app, spec.name);
+        let (internal_tx, internal) = watch::channel(None);
+        let (exit_tx, exit) = watch::channel(None);
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        tokio::spawn(pass_through(
+            stdout,
+            prefix.clone(),
+            false,
+            Some(internal_tx),
+        ));
+        tokio::spawn(pass_through(stderr, prefix.clone(), true, None));
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            match &status {
+                Ok(status) => {
+                    log_line(false, &prefix, &format!("organism: node exited ({status})"))
+                }
+                Err(error) => log_line(true, &prefix, &format!("organism: lost the node: {error}")),
+            }
+            let _ = exit_tx.send(Some(status.ok()));
+        });
+
+        Ok(Node {
+            name: spec.name,
+            id: spec.id,
+            pid,
+            public: spec.public,
+            internal,
+            exit,
+            stop_grace: self.stop_grace,
+        })
+    }
+}
+
+/// One running (or exited) celld process.
+pub struct Node {
+    pub name: String,
+    pub id: String,
+    pub pid: u32,
+    pub public: SocketAddr,
+    internal: watch::Receiver<Option<SocketAddr>>,
+    /// `Some` once the process has exited; the inner value is `None` when its
+    /// status couldn't be read.
+    exit: watch::Receiver<Option<Option<ExitStatus>>>,
+    stop_grace: Duration,
+}
+
+impl Node {
+    /// The operator listener, known once celld announces it. celld binds it
+    /// only after the App's first Deployment exists.
+    pub fn internal(&self) -> Option<SocketAddr> {
+        *self.internal.borrow()
+    }
+
+    pub fn running(&self) -> bool {
+        self.exit.borrow().is_none()
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit
+            .borrow()
+            .flatten()
+            .and_then(|status| status.code())
+    }
+
+    /// Drains the Node: a handoff-preserving shutdown, or SIGTERM when the
+    /// operator listener can't take it, then SIGKILL once the grace period,
+    /// longer than celld's own shutdown bound, runs out.
+    pub async fn stop(&self) {
+        if !self.running() {
+            return;
+        }
+        let requested = match self.internal() {
+            Some(internal) => request_shutdown(internal).await,
+            None => false,
+        };
+        if !requested {
+            self.signal(libc::SIGTERM);
+        }
+        let mut exit = self.exit.clone();
+        let exited = tokio::time::timeout(self.stop_grace, exit.wait_for(Option::is_some))
+            .await
+            .is_ok();
+        if exited {
+            return;
+        }
+        // The Node leads its own process group, so this also reaches anything
+        // it started.
+        if self.running() {
+            // SAFETY: kill has no memory-safety preconditions.
+            unsafe {
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        let _ = exit.wait_for(Option::is_some).await;
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        if self.running() {
+            // SAFETY: kill has no memory-safety preconditions.
+            unsafe {
+                libc::kill(self.pid as libc::pid_t, signal);
+            }
+        }
+    }
+}
+
+async fn request_shutdown(internal: SocketAddr) -> bool {
+    let attempt = async {
+        let stream = TcpStream::connect(internal).await?;
+        let (status, _) = crate::http::request(
+            stream,
+            Method::POST,
+            &internal.to_string(),
+            "/shutdown?handoff=preserve",
+            None,
+        )
+        .await?;
+        anyhow::Ok(status.is_success())
+    };
+    matches!(
+        tokio::time::timeout(SHUTDOWN_REQUEST_TIMEOUT, attempt).await,
+        Ok(Ok(true))
+    )
+}
+
+/// Copies a Node's output to organismd's, one prefixed line at a time, and
+/// learns the internal listener from the announcement on stdout.
+async fn pass_through(
+    stream: impl AsyncRead + Unpin,
+    prefix: String,
+    stderr: bool,
+    mut internal: Option<watch::Sender<Option<SocketAddr>>>,
+) {
+    let mut lines = BufReader::new(stream).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(address) = internal_address(&line) {
+            if let Some(sender) = internal.take() {
+                let _ = sender.send(Some(address));
+            }
+        }
+        log_line(stderr, &prefix, &line);
+    }
+}
+
+fn log_line(stderr: bool, prefix: &str, line: &str) {
+    // A closed stdout must not take the daemon down with it.
+    let _ = if stderr {
+        writeln!(std::io::stderr().lock(), "{prefix} {line}")
+    } else {
+        writeln!(std::io::stdout().lock(), "{prefix} {line}")
+    };
+}
+
+/// Parses `celld internal listening on <addr> (advertise=…)`.
+fn internal_address(line: &str) -> Option<SocketAddr> {
+    line.strip_prefix("celld internal listening on ")?
+        .split_once(' ')?
+        .0
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_internal_announcement() {
+        assert_eq!(
+            internal_address(
+                "celld internal listening on 127.0.0.1:38225 (advertise=127.0.0.1:38225)"
+            ),
+            Some("127.0.0.1:38225".parse().unwrap())
+        );
+        assert_eq!(
+            internal_address("celld listening on 127.0.0.1:18555 (ownership=s3)"),
+            None
+        );
+    }
+}

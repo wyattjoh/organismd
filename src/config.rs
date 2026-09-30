@@ -1,0 +1,229 @@
+//! The daemon's global JSONC config. It holds daemon-level settings only;
+//! per-App settings arrive through the API. Bucket credentials never live
+//! here: they come from the daemon's environment (see [`Credentials`]).
+
+use std::env;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use serde::Deserialize;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    /// The S3 bucket the Organism owns. Each App's Prefix lives inside it.
+    pub bucket: String,
+    /// An S3-compatible endpoint. Unset means AWS S3.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default = "default_region")]
+    pub region: String,
+    /// Where Nodes keep their data directories and asset caches.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+    #[serde(default)]
+    pub api: ApiConfig,
+    #[expect(dead_code, reason = "Ingress serves on it once it exists")]
+    pub ingress: IngressConfig,
+    pub celld: CelldConfig,
+    pub budget: Budget,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApiConfig {
+    /// The Unix socket organismctl talks to.
+    #[serde(default = "default_socket")]
+    pub socket: PathBuf,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            socket: default_socket(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressConfig {
+    /// The plain-HTTP address Ingress serves on.
+    #[expect(dead_code, reason = "Ingress serves on it once it exists")]
+    pub listen: SocketAddr,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CelldConfig {
+    /// The celld release organismd is pinned to; `celld version` must match.
+    pub version: String,
+}
+
+/// The share of the host every Node together may use.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Budget {
+    pub memory_mb: u64,
+    pub placement_weight: u64,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("read config {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("invalid config {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let value: serde_json::Value =
+            jsonc_parser::parse_to_serde_value(text, &Default::default())
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let config: Self = serde_path_to_error::deserialize(value).map_err(|error| {
+            let path = error.path().to_string();
+            if path == "." {
+                anyhow::anyhow!("{}", error.inner())
+            } else {
+                anyhow::anyhow!("{path}: {}", error.inner())
+            }
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.bucket.is_empty() || self.bucket.contains('/') {
+            bail!("bucket: must be a bucket name without a prefix");
+        }
+        let http =
+            |endpoint: &String| endpoint.starts_with("http://") || endpoint.starts_with("https://");
+        if !self.endpoint.as_ref().is_none_or(http) {
+            bail!("endpoint: must be an http:// or https:// URL");
+        }
+        if self.region.is_empty() {
+            bail!("region: must not be empty");
+        }
+        if self.celld.version.is_empty() {
+            bail!("celld.version: must not be empty");
+        }
+        if self.budget.memory_mb == 0 {
+            bail!("budget.memoryMb: must be greater than 0");
+        }
+        if self.budget.placement_weight == 0 {
+            bail!("budget.placementWeight: must be greater than 0");
+        }
+        Ok(())
+    }
+}
+
+/// Bucket credentials read from the daemon's environment and handed to every
+/// Node, so no secret sits in the config file.
+#[derive(Clone)]
+pub struct Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+}
+
+impl Credentials {
+    pub fn from_env() -> anyhow::Result<Self> {
+        let read = |key: &str| env::var(key).ok().filter(|value| !value.is_empty());
+        let (Some(access_key_id), Some(secret_access_key)) =
+            (read("AWS_ACCESS_KEY_ID"), read("AWS_SECRET_ACCESS_KEY"))
+        else {
+            bail!(
+                "bucket credentials are missing: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in organismd's environment"
+            );
+        };
+        Ok(Self {
+            access_key_id,
+            secret_access_key,
+            session_token: read("AWS_SESSION_TOKEN"),
+        })
+    }
+
+    /// The environment celld reads them from.
+    pub fn env(&self) -> Vec<(&'static str, &str)> {
+        let mut env = vec![
+            ("AWS_ACCESS_KEY_ID", self.access_key_id.as_str()),
+            ("AWS_SECRET_ACCESS_KEY", self.secret_access_key.as_str()),
+        ];
+        if let Some(token) = &self.session_token {
+            env.push(("AWS_SESSION_TOKEN", token));
+        }
+        env
+    }
+}
+
+fn default_region() -> String {
+    "us-east-1".to_string()
+}
+
+fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
+    env::var_os(var)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var_os("HOME").unwrap_or_else(|| "/".into())).join(fallback)
+        })
+}
+
+fn default_data_dir() -> PathBuf {
+    xdg_dir("XDG_STATE_HOME", ".local/state").join("organism")
+}
+
+pub fn default_config_path() -> PathBuf {
+    xdg_dir("XDG_CONFIG_HOME", ".config").join("organism/config.jsonc")
+}
+
+pub fn default_socket() -> PathBuf {
+    match env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        Some(runtime) => PathBuf::from(runtime).join("organism/organismd.sock"),
+        None => env::temp_dir().join(format!(
+            "organism-{}/organismd.sock",
+            // SAFETY: getuid has no preconditions and cannot fail.
+            unsafe { libc::getuid() }
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &str = r#"{
+        // comments are allowed
+        "bucket": "organism",
+        "endpoint": "http://127.0.0.1:9000",
+        "ingress": { "listen": "127.0.0.1:8080" },
+        "celld": { "version": "0.6.0" },
+        "budget": { "memoryMb": 4096, "placementWeight": 8 },
+    }"#;
+
+    #[test]
+    fn parses_jsonc_with_defaults() {
+        let config = Config::parse(VALID).unwrap();
+        assert_eq!(config.bucket, "organism");
+        assert_eq!(config.region, "us-east-1");
+        assert_eq!(config.celld.version, "0.6.0");
+    }
+
+    #[test]
+    fn names_the_offending_field() {
+        let error = Config::parse(&VALID.replace("\"memoryMb\"", "\"memory\"")).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `memory`"),
+            "{error}"
+        );
+
+        let error = Config::parse(&VALID.replace("127.0.0.1:8080", "nope")).unwrap_err();
+        assert!(error.to_string().starts_with("ingress.listen: "), "{error}");
+    }
+
+    #[test]
+    fn rejects_a_bucket_with_a_prefix() {
+        let error = Config::parse(&VALID.replace("\"organism\"", "\"organism/x\"")).unwrap_err();
+        assert!(error.to_string().starts_with("bucket: "), "{error}");
+    }
+}

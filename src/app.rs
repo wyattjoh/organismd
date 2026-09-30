@@ -1,0 +1,130 @@
+//! An App as the API receives it, and the rules its fields must follow.
+
+use serde::{Deserialize, Serialize};
+
+/// celld's script-name limit; the App name doubles as its Prefix and its
+/// Primary Worker's script name.
+const MAX_NAME_BYTES: usize = 63;
+const MAX_HOST_BYTES: usize = 253;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct App {
+    pub name: String,
+    pub hosts: Vec<String>,
+}
+
+impl App {
+    /// Validates the App and normalizes its Hosts to lowercase, deduplicated.
+    pub fn validated(mut self) -> Result<Self, String> {
+        validate_name(&self.name)?;
+        if self.hosts.is_empty() {
+            return Err("hosts: an App must declare at least one Host".to_string());
+        }
+        let mut hosts = Vec::with_capacity(self.hosts.len());
+        for host in self.hosts {
+            let host = host.to_ascii_lowercase();
+            validate_host(&host)?;
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        self.hosts = hosts;
+        Ok(self)
+    }
+}
+
+/// celld's script-name rules (`deploy.rs` `valid_script_name`): 1 to 63
+/// bytes of `[a-z0-9-]`, starting and ending with a letter or digit. `_`
+/// is never valid, which keeps `_organism/` free of App Prefixes.
+pub fn validate_name(name: &str) -> Result<(), String> {
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = name.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= MAX_NAME_BYTES
+        && bytes.first().copied().is_some_and(alphanumeric)
+        && bytes.last().copied().is_some_and(alphanumeric)
+        && bytes.iter().all(|&byte| alphanumeric(byte) || byte == b'-');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "name: {name:?} is not a valid App name; use 1 to {MAX_NAME_BYTES} lowercase letters, digits, or dashes, starting and ending with a letter or digit"
+        ))
+    }
+}
+
+/// A hostname, optionally with a port, as it appears in a Host header.
+fn validate_host(host: &str) -> Result<(), String> {
+    let invalid = || format!("hosts: {host:?} is not a valid Host");
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if port.is_some_and(|port| !matches!(port.parse::<u16>(), Ok(port) if port != 0)) {
+        return Err(invalid());
+    }
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+    if name.is_empty() || name.len() > MAX_HOST_BYTES || !name.split('.').all(label_ok) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follows_celld_script_name_rules() {
+        for name in ["a", "shop", "shop-2", "0x", &"a".repeat(63)] {
+            assert!(validate_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "",
+            "-a",
+            "a-",
+            "Shop",
+            "a_b",
+            "_organism",
+            "a.b",
+            &"a".repeat(64),
+        ] {
+            assert!(validate_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn normalizes_hosts() {
+        let app = App {
+            name: "shop".to_string(),
+            hosts: vec![
+                "Shop.Example".into(),
+                "shop.example".into(),
+                "localhost:8080".into(),
+            ],
+        }
+        .validated()
+        .unwrap();
+        assert_eq!(app.hosts, ["shop.example", "localhost:8080"]);
+    }
+
+    #[test]
+    fn rejects_bad_hosts() {
+        for host in ["", "a..b", "-a.b", "a b", "a/b", "a:0", "a:x", "http://a"] {
+            let app = App {
+                name: "shop".to_string(),
+                hosts: vec![host.to_string()],
+            };
+            assert!(app.validated().is_err(), "{host}");
+        }
+    }
+}
