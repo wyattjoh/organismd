@@ -5,6 +5,7 @@
 //! (`assets`). It is stored content-addressed under `_organism/artifacts/`.
 
 pub mod assets;
+mod containers;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,6 +16,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
+
+pub use containers::NODE_HEADROOM_MB;
 
 /// Where staged Artifacts live in the bucket; `_` keeps it apart from every
 /// App Prefix (ADR 0006).
@@ -86,7 +89,24 @@ impl Artifact {
                 ));
             }
         }
-        assets::validate(&self.assets, self.config.get("assets"))
+        assets::validate(&self.assets, self.config.get("assets"))?;
+        // celld takes an image naming a file of the project for a Dockerfile.
+        let served: Vec<String> = self
+            .assets
+            .iter()
+            .map(|asset| format!("{}/{}", assets::DIRECTORY, asset.path.trim_start_matches('/')))
+            .collect();
+        let mut files = names;
+        files.push("wrangler.json");
+        files.extend(served.iter().map(String::as_str));
+        containers::validate(&self.config, &files)
+    }
+
+    /// The memory, in MB, a Node needs for the Artifact's containers: the
+    /// largest instance type it declares plus celld's own headroom, or
+    /// `None` when it declares no container.
+    pub fn container_memory_mb(&self) -> Option<u64> {
+        containers::largest_memory_mb(&self.config).map(|largest| largest + NODE_HEADROOM_MB)
     }
 
     /// The content address: a SHA-256 over the Artifact's JSON, whose object

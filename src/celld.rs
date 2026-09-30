@@ -22,13 +22,16 @@ use tokio::sync::watch;
 
 use crate::config::{Config, Credentials};
 
+mod container_env;
+
+pub use container_env::ContainerEnv;
+
 /// celld's default bound on a draining Node (`CELLD_SHUTDOWN_TOTAL_MS`).
 const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
 /// How much longer than celld's own bound organismd waits before SIGKILL.
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
 const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const DEPLOY_TIMEOUT: Duration = Duration::from_secs(120);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const STATE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -217,9 +220,13 @@ pub const EXIT_REEXEC: i32 = 75;
 
 /// Whether organism controls the environment variable `key`, so an App may
 /// not set it: its storage (every `AWS_` setting, which carries the bucket
-/// credentials), listeners, identity, data directories, and resource share.
+/// credentials), listeners, identity, data directories, resource share, and
+/// the host's container engine.
 pub fn controlled_env(key: &str) -> bool {
-    key.starts_with("AWS_") || CONTROLLED_ENV.contains(&key) || NODE_ENV.contains(&key)
+    key.starts_with("AWS_")
+        || CONTROLLED_ENV.contains(&key)
+        || NODE_ENV.contains(&key)
+        || container_env::controlled(key)
 }
 
 /// Refuses to run against any celld but the pinned release, because the
@@ -255,6 +262,10 @@ pub struct Celld {
     /// The bound on a draining Node, set on every Node.
     shutdown_ms: u64,
     stop_grace: Duration,
+    /// The bound on one `celld deploy`, image pulls and uploads included.
+    deploy_timeout: Duration,
+    /// The host's container engine settings.
+    containers: ContainerEnv,
 }
 
 /// Everything that distinguishes one Node from another on this host.
@@ -284,6 +295,8 @@ impl Celld {
             credentials,
             shutdown_ms,
             stop_grace: Duration::from_millis(shutdown_ms) + SHUTDOWN_MARGIN,
+            deploy_timeout: Duration::from_secs(config.celld.deploy_timeout_seconds),
+            containers: ContainerEnv::resolve(&config.containers, |key| std::env::var(key).ok()),
         })
     }
 
@@ -304,11 +317,17 @@ impl Celld {
         }
         command
             .envs(self.credentials.env())
+            .envs(self.containers.deploy.iter().cloned())
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(DEPLOY_TIMEOUT, command.output())
+        let output = tokio::time::timeout(self.deploy_timeout, command.output())
             .await
-            .with_context(|| format!("celld deploy took longer than {DEPLOY_TIMEOUT:?}"))?
+            .with_context(|| {
+                format!(
+                    "celld deploy took longer than {}s (celld.deployTimeoutSeconds)",
+                    self.deploy_timeout.as_secs()
+                )
+            })?
             .context("run celld deploy")?;
         if !output.status.success() {
             bail!(
@@ -383,6 +402,7 @@ impl Celld {
         }
         command
             .envs(spec.env.iter().map(|(key, value)| (key, value)))
+            .envs(self.containers.node.iter().cloned())
             .envs(self.credentials.env())
             .env("CELLD_WATCH", &watch_dir)
             .env("CELLD_NODE", &spec.id)

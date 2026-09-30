@@ -272,6 +272,9 @@ mod tests {
             "CELLD_NODE",
             "AWS_SECRET_ACCESS_KEY",
             "AWS_PROFILE",
+            "DOCKER_HOST",
+            "CELLD_CONTAINER_RUNTIME",
+            "CELLD_CONTAINER_DNS",
             "",
             "A=B",
         ] {

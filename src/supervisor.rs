@@ -4,6 +4,7 @@ mod assets;
 mod backoff;
 mod change;
 mod commit;
+mod containers;
 pub use commit::CommitSecrets;
 mod resources;
 mod status;

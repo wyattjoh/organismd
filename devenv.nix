@@ -80,6 +80,9 @@ in
     (pkgs.callPackage ./nix/celld.nix { })
     pkgs.bun
     pkgs.biome
+    # celld deploy pulls and saves container images with the docker CLI. The
+    # engine itself is the host's.
+    pkgs.docker-client
   ];
 
   # Local bucket for the integration harness. MinIO is not a celld-qualified

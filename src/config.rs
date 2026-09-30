@@ -33,6 +33,9 @@ pub struct Config {
     pub secrets: Option<SecretsConfig>,
     pub celld: CelldConfig,
     pub budget: Budget,
+    /// The host's container engine, which every App's containers share.
+    #[serde(default)]
+    pub containers: ContainersConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -111,6 +114,40 @@ pub struct SecretsConfig {
 pub struct CelldConfig {
     /// The celld release organismd is pinned to; `celld version` must match.
     pub version: String,
+    /// How long one `celld deploy` may run. A Commit whose Worker has
+    /// containers pulls, saves and uploads their images within it.
+    #[serde(default = "default_deploy_timeout_seconds")]
+    pub deploy_timeout_seconds: u64,
+}
+
+/// The container engine settings. They belong to the daemon, never to an
+/// App; each unset one falls back to the daemon's own environment variable.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainersConfig {
+    /// `DOCKER_HOST`: the engine's Unix socket, as a `unix://` URL, for
+    /// Nodes and `celld deploy` alike. Unset, celld finds Docker's or
+    /// Podman's default socket.
+    #[serde(default)]
+    pub docker_host: Option<String>,
+    /// `DOCKER_CONFIG`: the docker CLI's config directory, with any registry
+    /// credentials `celld deploy` pulls with.
+    #[serde(default)]
+    pub docker_config: Option<PathBuf>,
+    /// `CELLD_DOCKER`: the engine CLI `celld deploy` runs, such as `podman`.
+    #[serde(default)]
+    pub cli: Option<String>,
+    /// `CELLD_CONTAINER_PLATFORM`: the platform images are pulled for;
+    /// celld defaults to `linux/amd64`.
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// `CELLD_CONTAINER_RUNTIME`: the OCI runtime every container runs
+    /// under, such as `runsc` or `kata`, unless its class names one.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// `CELLD_CONTAINER_DNS`: the resolvers every container gets.
+    #[serde(default)]
+    pub dns: Option<Vec<String>>,
 }
 
 /// The share of the host every Node together may use.
@@ -182,11 +219,46 @@ impl Config {
         if self.celld.version.is_empty() {
             bail!("celld.version: must not be empty");
         }
+        if self.celld.deploy_timeout_seconds == 0 {
+            bail!("celld.deployTimeoutSeconds: must be greater than 0");
+        }
+        self.containers.validate()?;
         if self.budget.memory_mb == 0 {
             bail!("budget.memoryMb: must be greater than 0");
         }
         if self.budget.placement_weight == 0 {
             bail!("budget.placementWeight: must be greater than 0");
+        }
+        Ok(())
+    }
+}
+
+impl ContainersConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        if let Some(host) = &self.docker_host
+            && host.strip_prefix("unix://").is_none_or(str::is_empty)
+        {
+            bail!(
+                "containers.dockerHost: must be a unix:// URL; celld reaches the engine only over a Unix socket"
+            );
+        }
+        let blank =
+            |value: &Option<String>| value.as_ref().is_some_and(|value| value.trim().is_empty());
+        for (field, value) in [
+            ("cli", &self.cli),
+            ("platform", &self.platform),
+            ("runtime", &self.runtime),
+        ] {
+            if blank(value) {
+                bail!("containers.{field}: must not be empty");
+            }
+        }
+        if let Some(dns) = &self.dns
+            && dns
+                .iter()
+                .any(|resolver| resolver.parse::<std::net::IpAddr>().is_err())
+        {
+            bail!("containers.dns: must list IP addresses");
         }
         Ok(())
     }
@@ -229,6 +301,10 @@ impl Credentials {
         }
         env
     }
+}
+
+fn default_deploy_timeout_seconds() -> u64 {
+    600
 }
 
 fn default_lease_ttl_seconds() -> u64 {
@@ -285,6 +361,36 @@ mod tests {
         assert_eq!(config.bucket, "organism");
         assert_eq!(config.region, "us-east-1");
         assert_eq!(config.celld.version, "0.6.0");
+        assert_eq!(config.celld.deploy_timeout_seconds, 600);
+        assert!(config.containers.docker_host.is_none());
+    }
+
+    #[test]
+    fn checks_the_container_engine_settings() {
+        let with = |containers: &str| {
+            VALID.replace(
+                "\"budget\"",
+                &format!("\"containers\": {containers}, \"budget\""),
+            )
+        };
+        let config = Config::parse(&with(
+            r#"{ "dockerHost": "unix:///run/docker.sock", "runtime": "runsc", "dns": ["1.1.1.1"] }"#,
+        ))
+        .unwrap();
+        assert_eq!(config.containers.runtime.as_deref(), Some("runsc"));
+        for (containers, field) in [
+            (r#"{ "dockerHost": "tcp://127.0.0.1:2375" }"#, "dockerHost"),
+            (r#"{ "runtime": "" }"#, "runtime"),
+            (r#"{ "dns": ["resolver.example"] }"#, "dns"),
+        ] {
+            let error = Config::parse(&with(containers)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("containers.{field}: ")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

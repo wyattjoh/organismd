@@ -100,6 +100,7 @@ impl Supervisor {
         self.live_entry(name, |_| ())?;
 
         let artifact = self.load_artifact(id).await?;
+        self.check_container_memory(name, &artifact)?;
         let mut vars = vars.clone();
         if let Some(secrets) = secrets {
             for var in [&secrets.url_var, &secrets.token_var] {
