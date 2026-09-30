@@ -36,18 +36,20 @@ impl Supervisor {
         // half rolled out.
         tokio::spawn(async move {
             let _changing = lock.lock().await;
-            supervisor.record_change(&name, patch).await?;
-            supervisor.roll(&name).await?;
+            let limits = supervisor.record_change(&name, patch).await?;
+            supervisor.roll(&name, limits).await?;
             supervisor.live_entry(&name, |entry| entry.view())
         })
         .await
         .map_err(|error| Error::Internal(anyhow!("the change to App failed: {error}")))?
     }
 
-    async fn record_change(&self, name: &str, patch: Patch) -> Result<(), Error> {
+    /// Records the change and returns which of the App's own limits it
+    /// changed.
+    async fn record_change(&self, name: &str, patch: Patch) -> Result<Limits, Error> {
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
-        let record = {
+        let (record, changed) = {
             let apps = self.apps.lock().unwrap();
             let entry = apps
                 .get(name)
@@ -58,13 +60,19 @@ impl Supervisor {
                 .validated()
                 .map_err(Error::Invalid)?;
             self.check_budget(&apps, &app)?;
-            Record {
+            let changed = Limits {
+                memory: app.memory_mb != entry.app.memory_mb,
+                weight: app.placement_weight != entry.app.placement_weight,
+            };
+            let record = Record {
                 app,
                 ..entry.record()
-            }
+            };
+            (record, changed)
         };
         self.registry.put(&record).await.map_err(Error::Internal)?;
-        self.live_entry(name, |entry| entry.app = record.app)
+        self.live_entry(name, |entry| entry.app = record.app)?;
+        Ok(changed)
     }
 
     /// Brings the App's Nodes in line with its config, never below the
@@ -73,8 +81,11 @@ impl Supervisor {
     /// then replaces, one at a time, each Node whose environment is no longer
     /// the one it would start with. Each new Node must be healthy before the
     /// next step once the App has a Deployment. Runs with the App's lock
-    /// held.
-    async fn roll(self: &Arc<Self>, name: &str) -> Result<(), Error> {
+    /// held. A share of the host that only grew because other Apps or the
+    /// App's own Nodes changed waits for each Node's next start; an explicit
+    /// limit, and any limit this change set in `limits`, rolls out whichever
+    /// way it moved.
+    async fn roll(self: &Arc<Self>, name: &str, limits: Limits) -> Result<(), Error> {
         let prefix = format!("[{name}]");
         loop {
             let (index, deployed) = {
@@ -137,7 +148,11 @@ impl Supervisor {
                     break;
                 };
                 let wanted = self.node_env(&apps, &entry.app).map_err(Error::Internal)?;
-                if !outdated(node, &wanted) {
+                let exact = Limits {
+                    memory: limits.memory || entry.app.memory_mb.is_some(),
+                    weight: limits.weight || entry.app.placement_weight.is_some(),
+                };
+                if !outdated(node, &wanted, exact) {
                     continue;
                 }
                 node.retire();
@@ -207,24 +222,39 @@ impl Supervisor {
 /// The settings that are the Node's share of the host.
 const SHARE_ENV: [&str; 2] = ["CELLD_MAX_RSS_MB", "CELLD_PLACEMENT_WEIGHT"];
 
+/// One flag per share of the host: memory, then placement weight.
+#[derive(Clone, Copy)]
+struct Limits {
+    memory: bool,
+    weight: bool,
+}
+
 /// Whether the Node must be replaced to run with the `wanted` environment:
-/// the App's own settings changed, or its share of the host shrank. A share
-/// that grew waits for the Node's next start, so it costs no restart.
-fn outdated(node: &Node, wanted: &[(String, String)]) -> bool {
+/// the App's own settings changed, a share in `exact` differs, or another
+/// share shrank. A share that only grew waits for the Node's next start, so
+/// it costs no restart.
+fn outdated(node: &Node, wanted: &[(String, String)], exact: Limits) -> bool {
     let own = |env: &[(String, String)]| {
         env.iter()
             .filter(|(key, _)| !SHARE_ENV.contains(&key.as_str()))
             .cloned()
             .collect::<Vec<_>>()
     };
-    let shrank = SHARE_ENV.into_iter().any(|key| {
-        let share = wanted
-            .iter()
-            .find(|(name, _)| name == key)
-            .and_then(|(_, value)| value.parse::<u64>().ok());
-        matches!((super::node_setting(node, key), share), (Some(held), Some(share)) if held > share)
-    });
-    own(&node.env) != own(wanted) || shrank
+    let moved = SHARE_ENV
+        .into_iter()
+        .zip([exact.memory, exact.weight])
+        .any(|(key, exact)| {
+            let share = wanted
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, value)| value.parse::<u64>().ok());
+            match (super::node_setting(node, key), share) {
+                (Some(held), Some(share)) if exact => held != share,
+                (Some(held), Some(share)) => held > share,
+                (held, share) => held != share,
+            }
+        });
+    own(&node.env) != own(wanted) || moved
 }
 
 /// Stops a retired Node, first giving Ingress time to stop sending it

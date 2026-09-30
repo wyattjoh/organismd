@@ -405,20 +405,40 @@ fn scaling_only_adds_or_drains_nodes_and_an_update_survives_a_restart() {
     assert_eq!(pids(&shrunk), grown_pids[..2], "scaling down only drains");
     assert!(!harness::process_alive(grown_pids[2] as u32));
 
+    // Raising the App's own limits rolls them out, though the share grows.
+    let raised = update(&first, "grow", json!({ "memoryMb": 512 }));
+    let raised_pids = pids(&raised);
+    for (old, new) in pids(&shrunk).iter().zip(&raised_pids) {
+        assert_ne!(old, new, "a raised memory limit replaces every Node");
+        assert_eq!(
+            process_env(*new, "CELLD_MAX_RSS_MB").as_deref(),
+            Some("512")
+        );
+    }
+    let weighted = update(&first, "grow", json!({ "placementWeight": 2 }));
+    for (old, new) in raised_pids.iter().zip(&pids(&weighted)) {
+        assert_ne!(old, new, "a raised placement weight replaces every Node");
+        assert_eq!(
+            process_env(*new, "CELLD_PLACEMENT_WEIGHT").as_deref(),
+            Some("2")
+        );
+    }
+
     let changed = update(&first, "grow", json!({ "env": { "STAGE": "two" } }));
     first.stop();
 
     let second = harness.daemon(&bucket);
     let restored = get(&second, "grow");
     assert_eq!(restored["hosts"], json!(["grown.test"]), "{restored}");
-    assert_eq!(restored["memoryMb"], 256, "{restored}");
+    assert_eq!(restored["memoryMb"], 512, "{restored}");
+    assert_eq!(restored["placementWeight"], 2, "{restored}");
     assert_eq!(restored["env"], json!({ "STAGE": "two" }), "{restored}");
     let nodes = restored["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 2, "{restored}");
     for node in nodes {
         let pid = node["pid"].as_u64().unwrap();
         assert_eq!(process_env(pid, "STAGE").as_deref(), Some("two"));
-        assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("256"));
+        assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("512"));
     }
     assert_ne!(pids(&changed), pids(&restored));
 }
