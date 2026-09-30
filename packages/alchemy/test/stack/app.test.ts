@@ -67,8 +67,7 @@ describe("a plain Worker deployed as an App", () => {
   );
 });
 
-// Changing App configuration in place needs `PATCH /apps/{name}` (ticket 06).
-test.todo(
+test(
   "applies an App configuration change in place",
   async () => {
     const first = `${unique("first")}.test`;
