@@ -38,7 +38,7 @@ import Api from "./worker.ts";
 
 export default Alchemy.Stack(
   "OrganismTest",
-  { providers: Organism.providers(), state: Alchemy.localState() },
+  { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
     yield* Organism.App("Shop", { worker: yield* Api, hosts: [${JSON.stringify(host)}] });
   }),
@@ -79,7 +79,7 @@ import Api, { Jobs } from "./worker.ts";
 
 export default Alchemy.Stack(
   "OrganismTest",
-  { providers: Organism.providers(), state: Alchemy.localState() },
+  { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
     const worker = yield* Api;
     const jobs = yield* Jobs;
