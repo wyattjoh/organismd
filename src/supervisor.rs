@@ -236,6 +236,7 @@ impl Supervisor {
             created: self.next_created(),
             deleting: false,
             nonce: String::new(),
+            stored: None,
         };
         // A record left by an App that failed to restore stays as it was
         // should the write fail; without one, or with one that no longer
@@ -965,7 +966,7 @@ impl Entry {
             deleting: false,
             created: record.created,
             version: record.version,
-            stored: None,
+            stored: record.stored,
             unrepaired: None,
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
@@ -982,6 +983,7 @@ impl Entry {
             created: self.created,
             deleting: false,
             nonce: String::new(),
+            stored: None,
         }
     }
 

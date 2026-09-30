@@ -299,8 +299,12 @@ impl Supervisor {
             record.version.as_deref().unwrap_or("-"),
         );
         record.version = served;
-        if let Err(error) = self.registry.put(record, None).await {
-            eprintln!("organismd: could not record App {name}'s served Version: {error:#}");
+        match self.registry.put(record, record.stored.clone()).await {
+            Ok(stored) => record.stored = Some(stored),
+            Err(error) => {
+                record.stored = None;
+                eprintln!("organismd: could not record App {name}'s served Version: {error:#}");
+            }
         }
     }
 

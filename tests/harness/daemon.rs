@@ -302,13 +302,15 @@ impl Daemon {
         exchange(stream, "GET", path, &auth, None)
     }
 
-    /// The address Ingress serves on, which organismd announces at startup.
+    /// The address Ingress serves on, which organismd announces once it has
+    /// restored its Apps, which can be after its API is up.
     pub fn ingress_address(&self) -> String {
-        let logs = self.logs();
-        logs.lines()
-            .find_map(|line| line.split_once(", Ingress on ").map(|(_, address)| address))
-            .unwrap_or_else(|| panic!("organismd never announced Ingress:\n{logs}"))
-            .to_string()
+        wait_until("organismd to announce Ingress", READY_TIMEOUT, || {
+            self.logs()
+                .lines()
+                .find_map(|line| line.split_once(", Ingress on ").map(|(_, address)| address))
+                .map(str::to_string)
+        })
     }
 
     /// Sends `GET path` with `Host: host` through Ingress and returns the

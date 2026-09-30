@@ -43,6 +43,10 @@ pub struct Record {
     /// could still match.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nonce: String,
+    /// The version the record was read at, when [`Registry::load`] read it;
+    /// never stored.
+    #[serde(skip)]
+    pub stored: Option<UpdateVersion>,
 }
 
 impl Record {
@@ -149,8 +153,15 @@ impl Registry {
             .context("list the Registry")?;
         let mut apps = Vec::with_capacity(records.len());
         for record in records {
-            let read = async { store.get(&record.location).await?.bytes().await };
-            let body = read
+            let read = async {
+                let read = store.get(&record.location).await?;
+                let stored = UpdateVersion {
+                    e_tag: read.meta.e_tag.clone(),
+                    version: read.meta.version.clone(),
+                };
+                Ok::<_, object_store::Error>((read.bytes().await?, stored))
+            };
+            let (body, stored) = read
                 .await
                 .with_context(|| format!("read {}", record.location))?;
             let parsed = serde_json::from_slice::<Record>(&body)
@@ -158,7 +169,11 @@ impl Registry {
                 .and_then(|parsed| {
                     let app = parsed.app.validated()?;
                     match record_path(&app.name) == record.location {
-                        true => Ok(Record { app, ..parsed }),
+                        true => Ok(Record {
+                            app,
+                            stored: Some(stored),
+                            ..parsed
+                        }),
                         false => Err(format!("it names App {}", app.name)),
                     }
                 });
