@@ -92,6 +92,7 @@ async fn serve(
             bucket,
             config.bucket.clone(),
             config.data_dir.clone(),
+            config.budget.clone(),
             registry.clone(),
         )
         .with_organism_id(config.organism_id()),

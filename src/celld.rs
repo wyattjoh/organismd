@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use hyper::Method;
@@ -181,6 +181,31 @@ fn supervise(command: &mut Command) {
     }
 }
 
+/// Further settings organism sets on each Node itself: its resource share,
+/// its shutdown bound, which organismd's own stop grace follows, and the
+/// data directory and re-exec identity celld manages.
+const NODE_ENV: &[&str] = &[
+    "CELLD_MAX_RSS_MB",
+    "CELLD_PLACEMENT_WEIGHT",
+    "CELLD_REEXEC_PROBE_SIGNING_KEY",
+    "CELLD_SHUTDOWN_TOTAL_MS",
+    "CELLD_TEST_DATA_DIR",
+];
+
+/// celld's exit status for a Node fenced out of, or no longer sure of, its
+/// authority.
+pub const EXIT_FENCED: i32 = 3;
+/// celld's exit status for a Node that rotated its credentials and asks its
+/// supervisor to start it again.
+pub const EXIT_REEXEC: i32 = 75;
+
+/// Whether organism controls the environment variable `key`, so an App may
+/// not set it: its storage (every `AWS_` setting, which carries the bucket
+/// credentials), listeners, identity, data directories, and resource share.
+pub fn controlled_env(key: &str) -> bool {
+    key.starts_with("AWS_") || CONTROLLED_ENV.contains(&key) || NODE_ENV.contains(&key)
+}
+
 /// Refuses to run against any celld but the pinned release, because the
 /// operator HTTP API organismd relies on is alpha (ADR 0001).
 pub fn check_version(pinned: &str) -> anyhow::Result<()> {
@@ -223,6 +248,8 @@ pub struct NodeSpec {
     pub bucket: String,
     pub public: SocketAddr,
     pub data_dir: PathBuf,
+    /// The App's own environment for the Node, on top of what organism sets.
+    pub env: Vec<(String, String)>,
 }
 
 impl Celld {
@@ -348,6 +375,7 @@ impl Celld {
             command.args(["--endpoint", endpoint]);
         }
         command
+            .envs(spec.env.iter().map(|(key, value)| (key, value)))
             .envs(self.credentials.env())
             .env("CELLD_WATCH", &watch_dir)
             .env("CELLD_NODE", &spec.id)
@@ -414,6 +442,10 @@ impl Celld {
             id: spec.id,
             pid,
             public: spec.public,
+            env: spec.env,
+            started: Instant::now(),
+            restarts: 0,
+            retired: AtomicBool::new(false),
             internal,
             exit,
             failure,
@@ -431,6 +463,15 @@ pub struct Node {
     pub id: String,
     pub pid: u32,
     pub public: SocketAddr,
+    /// The App's own environment the Node started with.
+    pub env: Vec<(String, String)>,
+    pub started: Instant,
+    /// How many Nodes held this Node's place before it, since organismd
+    /// last started or changed it on purpose.
+    pub restarts: u32,
+    /// Set once organismd takes the Node out of service on purpose, so it
+    /// is neither routed to nor restarted.
+    retired: AtomicBool,
     internal: watch::Receiver<Option<SocketAddr>>,
     /// `Some` once the process has exited; the inner value is `None` when its
     /// status couldn't be read.
@@ -446,9 +487,19 @@ pub struct Node {
 }
 
 impl Node {
-    /// Whether the Node is running and its last health check passed.
+    /// Whether the Node is running, in service, and its last health check
+    /// passed.
     pub fn healthy(&self) -> bool {
-        self.running() && self.health.lock().unwrap().1
+        self.running() && !self.retired() && self.health.lock().unwrap().1
+    }
+
+    /// Takes the Node out of service before organismd stops it on purpose.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+
+    pub fn retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
     }
 
     /// Asks celld's health endpoint on the public listener, records the

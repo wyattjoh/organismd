@@ -1,6 +1,10 @@
 //! An App as the API receives it, and the rules its fields must follow.
 
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::celld;
 
 /// celld's script-name limit; the App name doubles as its Prefix and its
 /// Primary Worker's script name.
@@ -23,6 +27,61 @@ pub struct App {
     /// the App as its own. Set on create only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Each Node's memory limit, which sets celld's `CELLD_MAX_RSS_MB`.
+    /// Unset gives the App an even share of the host budget left over after
+    /// explicit limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    /// Each Node's placement weight, which sets celld's
+    /// `CELLD_PLACEMENT_WEIGHT`. Unset shares out the host budget like
+    /// `memory_mb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_weight: Option<u64>,
+    /// Extra environment for the App's Nodes, such as celld tuning, OTEL, or
+    /// `RUST_LOG`. Keys organism controls are refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+/// A change to a running App: every field present replaces the App's own,
+/// and a `null` limit clears it. The name never changes.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Patch {
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub nodes: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    pub memory_mb: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "present")]
+    pub placement_weight: Option<Option<u64>>,
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
+}
+
+/// Tells a field set to `null` (`Some(None)`) from an absent one (`None`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(deserializer).map(Some)
+}
+
+impl Patch {
+    /// The App as it is once this change applies, not yet validated.
+    pub fn apply(self, app: &App) -> App {
+        App {
+            name: app.name.clone(),
+            hosts: self.hosts.unwrap_or_else(|| app.hosts.clone()),
+            nodes: self.nodes.unwrap_or(app.nodes),
+            memory_mb: self.memory_mb.unwrap_or(app.memory_mb),
+            placement_weight: self.placement_weight.unwrap_or(app.placement_weight),
+            env: self.env.unwrap_or_else(|| app.env.clone()),
+            owner: app.owner.clone(),
+        }
+    }
 }
 
 fn default_nodes() -> usize {
@@ -42,6 +101,15 @@ impl App {
             .is_some_and(|owner| owner.is_empty() || owner.len() > MAX_OWNER_BYTES)
         {
             return Err(format!("owner: must be 1 to {MAX_OWNER_BYTES} bytes"));
+        }
+        if self.memory_mb == Some(0) {
+            return Err("memoryMb: must be greater than 0".to_string());
+        }
+        if self.placement_weight == Some(0) {
+            return Err("placementWeight: must be greater than 0".to_string());
+        }
+        for (key, value) in &self.env {
+            validate_env(key, value)?;
         }
         if self.hosts.is_empty() {
             return Err("hosts: an App must declare at least one Host".to_string());
@@ -79,6 +147,19 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
+/// A variable a Node's process can carry, and not one organism controls.
+fn validate_env(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
+        return Err(format!("env: {key:?} is not a valid environment variable"));
+    }
+    if celld::controlled_env(key) {
+        return Err(format!(
+            "env: {key} is controlled by organism and can't be set per App"
+        ));
+    }
+    Ok(())
+}
+
 /// A hostname, optionally with a port, as it appears in a Host header.
 fn validate_host(host: &str) -> Result<(), String> {
     let invalid = || format!("hosts: {host:?} is not a valid Host");
@@ -107,6 +188,18 @@ fn validate_host(host: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app(name: &str) -> App {
+        App {
+            name: name.to_string(),
+            hosts: vec!["shop.test".to_string()],
+            nodes: 1,
+            memory_mb: None,
+            placement_weight: None,
+            env: BTreeMap::new(),
+            owner: None,
+        }
+    }
 
     #[test]
     fn follows_celld_script_name_rules() {
@@ -138,6 +231,7 @@ mod tests {
                 "shop.example".into(),
                 "localhost:8080".into(),
             ],
+            ..app("shop")
         }
         .validated()
         .unwrap();
@@ -150,8 +244,7 @@ mod tests {
             let app = App {
                 name: "shop".to_string(),
                 hosts: vec![host.to_string()],
-                nodes: 1,
-                owner: None,
+                ..app("shop")
             };
             assert!(app.validated().is_err(), "{host}");
         }
@@ -160,14 +253,61 @@ mod tests {
     #[test]
     fn bounds_the_node_count() {
         let app = |nodes| App {
-            name: "shop".to_string(),
-            hosts: vec!["shop.test".to_string()],
             nodes,
-            owner: None,
+            ..app("shop")
         };
         assert!(app(1).validated().is_ok());
         assert!(app(MAX_NODES).validated().is_ok());
         assert!(app(0).validated().is_err());
         assert!(app(MAX_NODES + 1).validated().is_err());
+    }
+
+    #[test]
+    fn refuses_env_keys_organism_controls() {
+        for key in [
+            "CELLD_BUCKET",
+            "CELLD_MAX_RSS_MB",
+            "CELLD_PLACEMENT_WEIGHT",
+            "CELLD_WATCH",
+            "CELLD_NODE",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_PROFILE",
+            "",
+            "A=B",
+        ] {
+            let app = App {
+                env: BTreeMap::from([(key.to_string(), "1".to_string())]),
+                ..app("shop")
+            };
+            assert!(app.validated().is_err(), "{key}");
+        }
+        let app = App {
+            env: BTreeMap::from([
+                ("RUST_LOG".to_string(), "debug".to_string()),
+                ("OTEL_SERVICE_NAME".to_string(), "shop-api".to_string()),
+                ("CELLD_IDLE_EVICT_S".to_string(), "30".to_string()),
+            ]),
+            ..app("shop")
+        };
+        assert!(app.validated().is_ok());
+    }
+
+    #[test]
+    fn a_patch_replaces_only_what_it_names() {
+        let base = App {
+            memory_mb: Some(256),
+            env: BTreeMap::from([("A".to_string(), "1".to_string())]),
+            ..app("shop")
+        };
+        let patch: Patch =
+            serde_json::from_str(r#"{ "nodes": 2, "memoryMb": null, "placementWeight": 3 }"#)
+                .unwrap();
+        let changed = patch.apply(&base);
+        assert_eq!(changed.nodes, 2);
+        assert_eq!(changed.memory_mb, None);
+        assert_eq!(changed.placement_weight, Some(3));
+        assert_eq!(changed.env, base.env);
+        assert_eq!(changed.hosts, base.hosts);
+        assert!(serde_json::from_str::<Patch>(r#"{ "name": "other" }"#).is_err());
     }
 }

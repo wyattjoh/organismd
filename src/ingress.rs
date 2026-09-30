@@ -3,7 +3,6 @@
 //! among them, and keeps every Node's health fresh from celld's own health
 //! endpoint.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +19,10 @@ use tokio::task::JoinHandle;
 use crate::supervisor::{Route, Supervisor};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
+/// How many Nodes a request may try to connect to. A Node can stop between
+/// being picked and being reached; nothing was sent to it yet, so the next
+/// one can take the request.
+const CONNECT_ATTEMPTS: usize = 3;
 
 /// Headers that describe one connection rather than the request, so they
 /// never cross the proxy (RFC 9110 section 7.6.1).
@@ -58,23 +61,36 @@ async fn proxy(State(supervisor): State<Arc<Supervisor>>, request: Request) -> R
             "the request has no Host".to_string(),
         );
     };
-    let node = match supervisor.route(&host) {
-        Route::Unknown => {
-            return plain(StatusCode::NOT_FOUND, format!("no App claims Host {host}"));
+    let mut attempt = 1;
+    let stream = loop {
+        let node = match supervisor.route(&host) {
+            Route::Unknown => {
+                return plain(StatusCode::NOT_FOUND, format!("no App claims Host {host}"));
+            }
+            Route::Unavailable(app) => {
+                let mut response = plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("App {app} has no healthy Node"),
+                );
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return response;
+            }
+            Route::Node(node) => node,
+        };
+        match TcpStream::connect(node).await {
+            Ok(stream) => break stream,
+            Err(_) if attempt < CONNECT_ATTEMPTS => attempt += 1,
+            Err(error) => {
+                return plain(
+                    StatusCode::BAD_GATEWAY,
+                    format!("the Node for Host {host} failed: {error}"),
+                );
+            }
         }
-        Route::Unavailable(app) => {
-            let mut response = plain(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("App {app} has no healthy Node"),
-            );
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            return response;
-        }
-        Route::Node(node) => node,
     };
-    match forward(node, &host, request).await {
+    match forward(stream, &host, request).await {
         Ok(response) => response,
         Err(error) => plain(
             StatusCode::BAD_GATEWAY,
@@ -93,7 +109,7 @@ fn host(request: &Request) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
-async fn forward(node: SocketAddr, host: &str, mut request: Request) -> anyhow::Result<Response> {
+async fn forward(stream: TcpStream, host: &str, mut request: Request) -> anyhow::Result<Response> {
     strip_hop_by_hop(request.headers_mut());
     if !request.headers().contains_key(header::HOST) {
         request
@@ -108,7 +124,6 @@ async fn forward(node: SocketAddr, host: &str, mut request: Request) -> anyhow::
     *request.uri_mut() = target;
     *request.version_mut() = Version::HTTP_11;
 
-    let stream = TcpStream::connect(node).await?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(stream)).await?;
     tokio::spawn(connection);

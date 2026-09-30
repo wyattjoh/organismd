@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
-use crate::app::App;
+use crate::app::{App, Patch};
 use crate::artifact::Artifact;
 use crate::state::Stacks;
 use crate::supervisor::{self, Operator, Supervisor};
@@ -40,7 +40,10 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/apps", axum::routing::post(create_app))
-        .route("/apps/{name}", get(get_app).delete(delete_app))
+        .route(
+            "/apps/{name}",
+            get(get_app).patch(update_app).delete(delete_app),
+        )
         .route("/apps/{name}/commit", post(commit))
         .route("/apps/{name}/celld", post(run_celld))
         .route(
@@ -244,6 +247,21 @@ async fn get_app(State(supervisor): State<Arc<Supervisor>>, Path(name): Path<Str
     match supervisor.get(&name) {
         Some(view) => Json(view).into_response(),
         None => error(StatusCode::NOT_FOUND, format!("App {name} does not exist")),
+    }
+}
+
+async fn update_app(
+    State(supervisor): State<Arc<Supervisor>>,
+    Path(name): Path<String>,
+    body: Result<Json<Patch>, JsonRejection>,
+) -> Response {
+    let Json(patch) = match body {
+        Ok(body) => body,
+        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    match supervisor.update(&name, patch).await {
+        Ok(view) => Json(view).into_response(),
+        Err(failure) => failure.into_response(),
     }
 }
 

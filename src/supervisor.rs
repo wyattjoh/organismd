@@ -1,6 +1,9 @@
 //! Keeps each App's Nodes running and tears them down with the App.
 
+mod backoff;
+mod change;
 mod commit;
+mod resources;
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -16,7 +19,9 @@ use tokio::sync::watch;
 use crate::app::App;
 use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, log_line};
+use crate::config::Budget;
 use crate::registry::{Record, Registry};
+use backoff::Backoff;
 
 /// How often a Node whose public port was taken is moved to a new one before
 /// organismd gives up on it.
@@ -36,11 +41,13 @@ pub struct Supervisor {
     /// The Organism's id, derived from its bucket.
     organism_id: String,
     data_dir: PathBuf,
+    budget: Budget,
     registry: Registry,
     apps: Mutex<BTreeMap<String, Entry>>,
-    /// Held across a create's Registry write, so no two creates of one name
-    /// both write their record.
-    creating: tokio::sync::Mutex<()>,
+    /// Held across a create's or an update's check and Registry write, so no
+    /// two creates of one name both write their record, and no two changes
+    /// both fit the host budget only on their own.
+    changing: tokio::sync::Mutex<()>,
     /// Set, under the `apps` lock, once organismd starts stopping; no Node is
     /// restarted after that.
     closing: AtomicBool,
@@ -58,7 +65,8 @@ struct Entry {
     version: Option<String>,
     /// Ingress's round-robin position among the App's healthy Nodes.
     next_node: AtomicUsize,
-    /// Held for the whole of a Commit, so Commits to one App never overlap.
+    /// Held for the whole of a Commit or a change to the App's Nodes, so
+    /// none of them overlap.
     commit: Arc<tokio::sync::Mutex<()>>,
     /// Tells the App's running operator commands to stop; each holds a
     /// receiver until its process is reaped.
@@ -90,6 +98,11 @@ pub struct AppView {
     /// Whoever created the App, as its create named them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement_weight: Option<u64>,
+    pub env: BTreeMap<String, String>,
     pub deleting: bool,
     /// The Version of the App's last Commit.
     pub version: Option<String>,
@@ -110,6 +123,11 @@ pub struct NodeView {
     pub healthy: bool,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    /// How often organismd restarted the Node after it exited on its own.
+    pub restarts: u32,
+    /// The Node's share of the host, as it started with it.
+    pub memory_mb: Option<u64>,
+    pub placement_weight: Option<u64>,
 }
 
 impl Supervisor {
@@ -118,6 +136,7 @@ impl Supervisor {
         bucket: Bucket,
         bucket_name: String,
         data_dir: PathBuf,
+        budget: Budget,
         registry: Registry,
     ) -> Self {
         Self {
@@ -126,9 +145,10 @@ impl Supervisor {
             bucket_name,
             organism_id: String::new(),
             data_dir,
+            budget,
             registry,
             apps: Mutex::new(BTreeMap::new()),
-            creating: tokio::sync::Mutex::new(()),
+            changing: tokio::sync::Mutex::new(()),
             closing: AtomicBool::new(false),
             created: AtomicU64::new(0),
         }
@@ -146,12 +166,17 @@ impl Supervisor {
     }
 
     /// Records the App in the Registry and starts its Nodes. They wait for
-    /// the App's first Deployment.
+    /// the App's first Deployment. Refused when its limits don't fit the
+    /// host budget; the other Apps' shares follow it.
     pub async fn create(self: &Arc<Self>, app: App) -> Result<AppView, Error> {
         let app = app.validated().map_err(Error::Invalid)?;
-        let _creating = self.creating.lock().await;
+        let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
-        conflict(&self.apps.lock().unwrap(), &app.name)?;
+        {
+            let apps = self.apps.lock().unwrap();
+            conflict(&apps, &app.name)?;
+            self.check_budget(&apps, &app)?;
+        }
         let record = Record {
             app,
             version: None,
@@ -161,9 +186,9 @@ impl Supervisor {
         self.registry.put(&record).await.map_err(Error::Internal)?;
         let name = record.app.name.clone();
         let started = self.start(record, true);
-        if started.is_err()
-            && let Err(error) = self.registry.remove(&name).await
-        {
+        if started.is_ok() {
+            self.rebalance(&name);
+        } else if let Err(error) = self.registry.remove(&name).await {
             eprintln!("organismd: App {name} failed to start and stays in the Registry: {error:#}");
         }
         started
@@ -178,6 +203,21 @@ impl Supervisor {
         // goes to the App created last, whatever order the records list in.
         if let Some(newest) = records.iter().map(|record| record.created).max() {
             self.created.fetch_max(newest + 1, Ordering::SeqCst);
+        }
+        // Every live App is tracked before any Node starts, so each Node's
+        // share of the host counts every App.
+        {
+            let mut apps = self.apps.lock().unwrap();
+            for record in records.iter().filter(|record| !record.deleting) {
+                let entry = Entry::new(record.clone(), Vec::new());
+                apps.insert(record.app.name.clone(), entry);
+            }
+            // A budget lowered since they were created. Apps with limits
+            // still get them; an App without one that is left nothing
+            // fails to start.
+            if let Err(error) = resources::check(&self.budget, &live(&apps).collect::<Vec<_>>()) {
+                eprintln!("organismd: the restored Apps don't fit the host budget: {error}");
+            }
         }
         for record in records {
             if self.registry.fence().is_cancelled() {
@@ -198,12 +238,19 @@ impl Supervisor {
                 }
                 continue;
             }
-            match self.start(record, false) {
-                Ok(_) => println!("organismd: restored App {name}"),
-                Err(error) => eprintln!(
-                    "organismd: could not restore App {name}: {}",
-                    error.message()
-                ),
+            let mut apps = self.apps.lock().unwrap();
+            if self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            match self.start_nodes(&mut apps, &name) {
+                Ok(()) => println!("organismd: restored App {name}"),
+                Err(error) => {
+                    apps.remove(&name);
+                    eprintln!(
+                        "organismd: could not restore App {name}: {}",
+                        error.message()
+                    );
+                }
             }
         }
     }
@@ -212,39 +259,54 @@ impl Supervisor {
     /// `fresh` App starts from nothing; a restored one keeps its Nodes' data
     /// directories.
     fn start(self: &Arc<Self>, record: Record, fresh: bool) -> Result<AppView, Error> {
-        let app = &record.app;
+        let name = record.app.name.clone();
         let mut apps = self.apps.lock().unwrap();
         self.refuse_while_closing()?;
-        conflict(&apps, &app.name)?;
+        conflict(&apps, &name)?;
 
         // A new App starts from nothing, even if an earlier App of the same
         // name left data behind.
         if fresh {
-            remove_dir(&self.app_dir(&app.name)).map_err(Error::Internal)?;
+            remove_dir(&self.app_dir(&name)).map_err(Error::Internal)?;
         }
-        let mut allocated = allocated_ports(&apps);
-        let mut nodes = Vec::with_capacity(app.nodes);
-        for index in 0..app.nodes {
-            match self.spawn_node(app, index, &mut allocated) {
-                Ok(node) => nodes.push(Arc::new(node)),
+        apps.insert(name.clone(), Entry::new(record, Vec::new()));
+        match self.start_nodes(&mut apps, &name) {
+            Ok(()) => Ok(apps[&name].view()),
+            Err(error) => {
+                apps.remove(&name);
+                Err(error)
+            }
+        }
+    }
+
+    /// Starts every Node of an App tracked without any.
+    fn start_nodes(
+        self: &Arc<Self>,
+        apps: &mut BTreeMap<String, Entry>,
+        name: &str,
+    ) -> Result<(), Error> {
+        for index in 0..apps[name].app.nodes {
+            match self.spawn_node(apps, name, index, 0) {
+                Ok(node) => {
+                    let node = Arc::new(node);
+                    apps.get_mut(name)
+                        .expect("tracked")
+                        .nodes
+                        .push(node.clone());
+                    self.supervise(name.to_string(), node);
+                }
                 Err(error) => {
-                    // Nothing was registered, so nothing else would ever stop
-                    // what did start. None of it served a Deployment yet, so
-                    // it goes at once, with no drain.
-                    for node in nodes {
+                    // None of it served a Deployment yet, so it goes at once,
+                    // with no drain.
+                    for node in apps.get_mut(name).expect("tracked").nodes.drain(..) {
+                        node.retire();
                         node.kill_now();
                     }
                     return Err(Error::Internal(error));
                 }
             }
         }
-        let entry = Entry::new(record, nodes);
-        let view = entry.view();
-        for (index, node) in entry.nodes.iter().enumerate() {
-            self.watch_port(entry.app.name.clone(), index, node.clone());
-        }
-        apps.insert(entry.app.name.clone(), entry);
-        Ok(view)
+        Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<AppView> {
@@ -295,7 +357,7 @@ impl Supervisor {
     /// removed while celld deploy writes; marking the App deleting refuses
     /// new Commits and operator commands, and ends the running Commit's wait
     /// for its Nodes.
-    pub async fn delete(&self, name: &str) -> Result<(), Error> {
+    pub async fn delete(self: &Arc<Self>, name: &str) -> Result<(), Error> {
         let (commit, operators) = {
             let mut apps = self.apps.lock().unwrap();
             let entry = apps
@@ -341,6 +403,8 @@ impl Supervisor {
         match removed {
             Ok(_) => {
                 apps.remove(name);
+                drop(apps);
+                self.rebalance(name);
                 Ok(())
             }
             Err(error) => {
@@ -440,56 +504,87 @@ impl Supervisor {
         self.created.fetch_add(1, Ordering::SeqCst)
     }
 
-    /// celld binds its public port only once the App has a Deployment, so a
-    /// process outside organismd can take the port first. When that makes
-    /// the Node exit, move it to a new port, up to a small cap.
-    fn watch_port(self: &Arc<Self>, app: String, index: usize, node: Arc<Node>) {
+    /// Refuses `app`, as it would replace any App of its name, when the
+    /// Apps' limits no longer fit the host budget.
+    fn check_budget(&self, apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Error> {
+        let mut changed: Vec<&App> = live(apps).filter(|other| other.name != app.name).collect();
+        changed.push(app);
+        resources::check(&self.budget, &changed)
+            .map_err(|error| Error::Conflict(format!("App {}: {error}", app.name)))
+    }
+
+    /// Restarts each Node that exits without organismd stopping it, after a
+    /// backoff that follows its exit status. celld binds its public port only
+    /// once the App has a Deployment, so a process outside organismd can take
+    /// the port first; a Node that lost its port moves to a new one at once,
+    /// up to a small cap.
+    fn supervise(self: &Arc<Self>, app: String, node: Arc<Node>) {
         let supervisor = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut node = node;
-            for restart in 1.. {
+            let mut backoff = Backoff::default();
+            let mut port_restarts = 0;
+            loop {
                 node.exited().await;
-                if !node.lost_public_port() {
+                if node.retired() {
                     return;
                 }
+                let prefix = format!("[{app}/{}]", node.name);
+                let delay = if node.lost_public_port() {
+                    port_restarts += 1;
+                    if port_restarts > PORT_COLLISION_RESTARTS {
+                        let failure = node.failure().unwrap_or_default();
+                        node.set_failure(format!(
+                            "{failure}; gave up after {PORT_COLLISION_RESTARTS} restarts on new ports"
+                        ));
+                        return;
+                    }
+                    std::time::Duration::ZERO
+                } else {
+                    port_restarts = 0;
+                    let delay = backoff.delay(node.exit_code(), node.started.elapsed());
+                    log_line(
+                        true,
+                        &prefix,
+                        &format!("organism: restarting in {}s", delay.as_secs_f32()),
+                    );
+                    delay
+                };
+                tokio::time::sleep(delay).await;
+
                 let Some(supervisor) = supervisor.upgrade() else {
                     return;
                 };
                 let mut apps = supervisor.apps.lock().unwrap();
-                // Deleting or stopping owns the Node from here on; a Node
-                // started now would escape their drain.
-                if supervisor.closing.load(Ordering::SeqCst) {
+                // Deleting, stopping, or changing the App owns the Node from
+                // here on; a Node started now would escape them.
+                if supervisor.closing.load(Ordering::SeqCst) || node.retired() {
                     return;
                 }
-                if !apps.get(&app).is_some_and(|entry| !entry.deleting) {
+                let Some(index) = apps
+                    .get(&app)
+                    .filter(|entry| !entry.deleting)
+                    .and_then(|entry| entry.nodes.iter().position(|held| Arc::ptr_eq(held, &node)))
+                else {
                     return;
-                }
-                if restart > PORT_COLLISION_RESTARTS {
-                    let failure = node.failure().unwrap_or_default();
-                    node.set_failure(format!(
-                        "{failure}; gave up after {PORT_COLLISION_RESTARTS} restarts on new ports"
-                    ));
-                    return;
-                }
-                let mut allocated = allocated_ports(&apps);
-                let entry = apps.get_mut(&app).expect("checked above");
-                let prefix = format!("[{app}/{}]", node.name);
-                match supervisor.spawn_node(&entry.app, index, &mut allocated) {
+                };
+                match supervisor.spawn_node(&apps, &app, index, node.restarts + 1) {
                     Ok(replacement) => {
-                        log_line(
-                            false,
-                            &prefix,
-                            &format!(
+                        let message = match port_restarts {
+                            0 => format!("organism: restarted ({})", replacement.restarts),
+                            restart => format!(
                                 "organism: restarted on public port {} ({restart}/{PORT_COLLISION_RESTARTS})",
                                 replacement.public
                             ),
-                        );
+                        };
+                        log_line(false, &prefix, &message);
                         let replacement = Arc::new(replacement);
-                        entry.nodes[index] = replacement.clone();
+                        apps.get_mut(&app).expect("checked above").nodes[index] =
+                            replacement.clone();
                         node = replacement;
                     }
                     Err(error) => {
-                        node.set_failure(format!("restart on a new port failed: {error:#}"));
+                        node.set_failure(format!("restart failed: {error:#}"));
                         return;
                     }
                 }
@@ -506,25 +601,51 @@ impl Supervisor {
         self.data_dir.join("apps").join(app)
     }
 
+    /// Starts Node `index` of the tracked App `name` with the App's current
+    /// config and share of the host.
     fn spawn_node(
         &self,
-        app: &App,
+        apps: &BTreeMap<String, Entry>,
+        name: &str,
         index: usize,
-        allocated: &mut HashSet<u16>,
+        restarts: u32,
     ) -> anyhow::Result<Node> {
-        let name = index.to_string();
-        let public = free_loopback_port(allocated)?;
-        allocated.insert(public.port());
-        self.celld.spawn(NodeSpec {
+        let app = &apps[name].app;
+        let node = index.to_string();
+        let public = free_loopback_port(&allocated_ports(apps))?;
+        let mut node = self.celld.spawn(NodeSpec {
             app: app.name.clone(),
             // Stable across restarts, so celld can reload cleanly, and unique
             // across Apps sharing the host.
-            id: format!("{}.{name}", app.name),
+            id: format!("{}.{node}", app.name),
             bucket: self.fleet_bucket(&app.name),
             public,
-            data_dir: self.app_dir(&app.name).join("nodes").join(&name),
-            name,
-        })
+            data_dir: self.app_dir(&app.name).join("nodes").join(&node),
+            env: self.node_env(apps, app)?,
+            name: node,
+        })?;
+        node.restarts = restarts;
+        Ok(node)
+    }
+
+    /// The environment a Node of `app` starts with: the App's own, its share
+    /// of the host, and its OTEL service name unless the App names one.
+    fn node_env(
+        &self,
+        apps: &BTreeMap<String, Entry>,
+        app: &App,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let live: Vec<&App> = live(apps).collect();
+        let share = resources::of(&self.budget, &live, app).map_err(anyhow::Error::msg)?;
+        let mut env = app.env.clone();
+        env.entry("OTEL_SERVICE_NAME".to_string())
+            .or_insert_with(|| app.name.clone());
+        env.insert("CELLD_MAX_RSS_MB".to_string(), share.memory_mb.to_string());
+        env.insert(
+            "CELLD_PLACEMENT_WEIGHT".to_string(),
+            share.placement_weight.to_string(),
+        );
+        Ok(env.into_iter().collect())
     }
 }
 
@@ -537,6 +658,13 @@ impl Error {
             Self::Internal(error) => format!("{error:#}"),
         }
     }
+}
+
+/// Every App whose Nodes count against the host budget.
+fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
+    apps.values()
+        .filter(|entry| !entry.deleting)
+        .map(|entry| &entry.app)
 }
 
 /// Refuses a name an App, even one still being deleted, already holds.
@@ -579,6 +707,9 @@ impl Entry {
             name: self.app.name.clone(),
             hosts: self.app.hosts.clone(),
             owner: self.app.owner.clone(),
+            memory_mb: self.app.memory_mb,
+            placement_weight: self.app.placement_weight,
+            env: self.app.env.clone(),
             deleting: self.deleting,
             version: self.version.clone(),
             nodes: self
@@ -594,10 +725,20 @@ impl Entry {
                     healthy: node.healthy(),
                     exit_code: node.exit_code(),
                     error: node.failure(),
+                    restarts: node.restarts,
+                    memory_mb: node_setting(node, "CELLD_MAX_RSS_MB"),
+                    placement_weight: node_setting(node, "CELLD_PLACEMENT_WEIGHT"),
                 })
                 .collect(),
         }
     }
+}
+
+fn node_setting(node: &Node, key: &str) -> Option<u64> {
+    node.env
+        .iter()
+        .find(|(name, _)| name == key)
+        .and_then(|(_, value)| value.parse().ok())
 }
 
 /// Every public port a Node holds, including the Nodes of an App being

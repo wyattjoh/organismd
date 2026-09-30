@@ -164,7 +164,7 @@ impl Supervisor {
 
     /// Runs `read` on the App's entry, failing when the App doesn't exist or
     /// is being deleted.
-    fn live_entry<T>(
+    pub(super) fn live_entry<T>(
         &self,
         name: &str,
         read: impl FnOnce(&mut super::Entry) -> T,

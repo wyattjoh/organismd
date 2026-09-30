@@ -17,7 +17,7 @@ use crate::lease;
 const APPS: &str = "_organism/apps";
 
 /// One App's record.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
     pub app: App,
