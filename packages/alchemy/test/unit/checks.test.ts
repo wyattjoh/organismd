@@ -82,15 +82,22 @@ describe("refuseUnsupported", () => {
     );
   });
 
-  test("allows string env values and refuses secrets and structured ones", async () => {
+  test("allows env values of every kind and refuses organism's reserved names", async () => {
     expect(
-      await sweep([worker({ env: { GREETING: "hi", JOBS: pending, NAME: Output.literal("x") } })]),
+      await sweep([
+        worker({
+          env: {
+            GREETING: "hi",
+            JOBS: pending,
+            NAME: Output.literal("x"),
+            TOKEN: Redacted.make("s"),
+            LIMITS: Output.literal({ max: 1 }),
+          },
+        }),
+      ]),
     ).toBeUndefined();
-    expect(await sweep([worker({ env: { TOKEN: Redacted.make("s") } })])).toContain(
-      "Worker Api: `env` value TOKEN is a secret",
-    );
-    expect(await sweep([worker({ env: { LIMITS: Output.literal({ max: 1 }) } })])).toContain(
-      "Worker Api: `env` value LIMITS is not a string",
+    expect(await sweep([worker({ env: { __ORGANISM_X: Output.literal("x") } })])).toContain(
+      "Worker Api: env name __ORGANISM_X starts with __ORGANISM_",
     );
   });
 });

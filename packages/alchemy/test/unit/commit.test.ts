@@ -1,0 +1,135 @@
+// commitWorker's side of App tokens: which token each Deployment carries and
+// when the others are revoked is organismd's, under the App's Commit lock
+// (see tests/commit_secrets.rs). Here: when a Commit asks for a token, and
+// how a pending revocation is carried to a later deploy.
+import { describe, expect, test } from "bun:test";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import { type Client, type CommitSecrets, OrganismApiError } from "../../src/client.ts";
+import { type Committed, commitWorker } from "../../src/commit.ts";
+
+type Outcome = "ok" | "revoke-failed" | "failed" | "no-broker";
+
+const fakeOrganism = () => {
+  const commits: { artifact: string; secrets: CommitSecrets | undefined }[] = [];
+  const commitOutcomes: Outcome[] = [];
+  const cleanupOutcomes: ("ok" | "failed")[] = [];
+  let cleanups = 0;
+  let versions = 0;
+  const failure = (status: number | undefined, message = "failed") =>
+    new OrganismApiError({ method: "X", path: "/", status, message });
+
+  const client = {
+    putSecrets: () => Effect.void,
+    commit: (_name: string, artifact: string, secrets?: CommitSecrets) =>
+      Effect.suspend(() => {
+        commits.push({ artifact, secrets });
+        const outcome = commitOutcomes.shift() ?? "ok";
+        if (outcome === "failed") return Effect.fail(failure(500));
+        if (outcome === "no-broker") {
+          return Effect.fail(failure(409, "the secret broker is not configured"));
+        }
+        versions += 1;
+        return Effect.succeed({
+          version: `v${versions}`,
+          revokePending: outcome === "revoke-failed",
+        });
+      }),
+    cleanupTokens: () =>
+      Effect.suspend(() => {
+        cleanups += 1;
+        return (cleanupOutcomes.shift() ?? "ok") === "ok" ? Effect.void : Effect.fail(failure(500));
+      }),
+  } as unknown as Client;
+
+  return {
+    client,
+    commits,
+    cleanups: () => cleanups,
+    nextCommit: (outcome: Outcome) => commitOutcomes.push(outcome),
+    nextCleanup: (outcome: "ok" | "failed") => cleanupOutcomes.push(outcome),
+  };
+};
+
+const deploy = (
+  organism: ReturnType<typeof fakeOrganism>,
+  previous: Committed | undefined,
+  secrets: Record<string, string>,
+  artifact = "a1",
+  onFailedFirstCommit: Effect.Effect<void> = Effect.void,
+) =>
+  Effect.runPromiseExit(
+    commitWorker(organism.client, "shop", { artifact, secrets }, previous, onFailedFirstCommit),
+  );
+
+const succeeded = (exit: Exit.Exit<Committed, unknown>) => {
+  if (!Exit.isSuccess(exit)) throw new Error(`deploy failed: ${exit.cause}`);
+  return exit.value;
+};
+
+describe("commitWorker", () => {
+  test("asks organismd for an App token only when the Worker has secrets", async () => {
+    const organism = fakeOrganism();
+    const first = succeeded(await deploy(organism, undefined, { API_KEY: "one" }));
+    succeeded(await deploy(organism, first, {}, "a2"));
+    expect(organism.commits.map((commit) => commit.secrets)).toEqual([
+      { urlVar: "__ORGANISM_SECRETS_URL", tokenVar: "__ORGANISM_SECRETS_TOKEN" },
+      undefined,
+    ]);
+  });
+
+  test("rotating a secret Commits again with a fresh token request", async () => {
+    const organism = fakeOrganism();
+    const first = succeeded(await deploy(organism, undefined, { API_KEY: "one" }));
+    const second = succeeded(await deploy(organism, first, { API_KEY: "two" }));
+    expect(organism.commits).toHaveLength(2);
+    expect(second.version).not.toBe(first.version);
+    expect(second.secrets).not.toBe(first.secrets);
+  });
+
+  test("a failed Commit leaves cleanup to organismd and records nothing", async () => {
+    const organism = fakeOrganism();
+    const first = succeeded(await deploy(organism, undefined, { API_KEY: "one" }));
+    organism.nextCommit("failed");
+    let deleted = false;
+    const failed = await deploy(
+      organism,
+      first,
+      { API_KEY: "two" },
+      "a1",
+      Effect.sync(() => {
+        deleted = true;
+      }),
+    );
+    expect(Exit.isFailure(failed)).toBe(true);
+    // Only a new App's failed first Commit deletes it.
+    expect(deleted).toBe(false);
+    expect(organism.cleanups()).toBe(0);
+  });
+
+  test("a revocation that fails stays pending until a later deploy's cleanup completes it", async () => {
+    const organism = fakeOrganism();
+    const first = succeeded(await deploy(organism, undefined, { API_KEY: "one" }));
+    organism.nextCommit("revoke-failed");
+    const second = succeeded(await deploy(organism, first, { API_KEY: "two" }));
+    expect(second.revokePending).toBe(true);
+
+    organism.nextCleanup("failed");
+    const third = succeeded(await deploy(organism, second, { API_KEY: "two" }));
+    expect(third.revokePending).toBe(true);
+    expect(third.version).toBe(second.version);
+
+    const fourth = succeeded(await deploy(organism, third, { API_KEY: "two" }));
+    expect(fourth.revokePending).toBe(false);
+    expect(organism.cleanups()).toBe(2);
+    // Retrying the cleanup never Commits again.
+    expect(organism.commits).toHaveLength(2);
+  });
+
+  test("refuses secrets when organismd brokers none", async () => {
+    const organism = fakeOrganism();
+    organism.nextCommit("no-broker");
+    const exit = await deploy(organism, undefined, { API_KEY: "one" });
+    expect(String(exit)).toContain("SecretBrokerError");
+  });
+});

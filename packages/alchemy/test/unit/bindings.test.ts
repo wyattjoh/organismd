@@ -5,7 +5,6 @@ import {
   consumerEntry,
   hostedClasses,
   refusalOf,
-  varsConfig,
 } from "../../src/bindings.ts";
 
 const row = (sid: string, ...bindings: Record<string, unknown>[]): BindingRow => ({
@@ -80,12 +79,6 @@ describe("bindingConfig", () => {
     });
   });
 
-  test("deploys string env values as vars", () => {
-    expect(varsConfig({ JOBS: "jobs" })).toEqual({ vars: { JOBS: "jobs" } });
-    expect(varsConfig({})).toEqual({});
-    expect(varsConfig(undefined)).toEqual({});
-  });
-
   test("is empty for a Worker without bindings", () => {
     expect(bindingConfig([], "shop")).toEqual({});
     expect(bindingConfig([{ sid: "Cron", data: { crons: ["* * * * *"] } }], "shop")).toEqual({});
@@ -149,11 +142,6 @@ describe("refusalOf", () => {
       "Durable Object class Box runs a container",
     ],
     [
-      "env contributed through a binding",
-      [{ sid: "Extra", data: { env: { GREETING: "hi" } } }],
-      'env contributed through a binding is not supported yet (from "Extra")',
-    ],
-    [
       "one name bound to two resources",
       [
         row("Cache", { type: "kv_namespace", name: "Cache", namespaceId: "a" }),
@@ -178,6 +166,17 @@ describe("refusalOf", () => {
       "Durable Object class Counter would be deleted or renamed",
     );
     expect(refusal([], ["Counter"])).toContain("Durable Object class Counter");
+  });
+
+  test("allows env values, which the Entry wrapper delivers", () => {
+    expect(
+      refusal([
+        { sid: "Extra", data: { env: { GREETING: "hi" } } },
+        row("Key", { type: "secret_text", name: "Key", text: "s" }),
+        row("Flags", { type: "json", name: "Flags", json: { on: true } }),
+        row("Plain", { type: "plain_text", name: "Plain", text: "p" }),
+      ]),
+    ).toBeUndefined();
   });
 
   test("allows a new Durable Object class next to the existing ones", () => {

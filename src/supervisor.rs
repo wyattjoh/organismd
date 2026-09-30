@@ -3,6 +3,7 @@
 mod backoff;
 mod change;
 mod commit;
+pub use commit::CommitSecrets;
 mod resources;
 mod status;
 
@@ -72,6 +73,8 @@ struct Entry {
     created: u64,
     /// The Version of the App's last Commit.
     version: Option<String>,
+    /// The App token that Version's Deployment carries, if any.
+    token: Option<String>,
     /// Ingress's round-robin position among the App's healthy Nodes.
     next_node: AtomicUsize,
     /// Held for the whole of a Commit or a change to the App's Nodes, so
@@ -203,6 +206,7 @@ impl Supervisor {
         let record = Record {
             app,
             version: None,
+            token: None,
             created: self.next_created(),
             deleting: false,
         };
@@ -466,7 +470,7 @@ impl Supervisor {
         let held = self.broker_lock(name).await?;
         self.check_live(name)?;
         self.secrets
-            .issue(&held, name)
+            .issue(&held, name, false)
             .await
             .map_err(Error::Internal)
     }
@@ -802,6 +806,7 @@ impl Entry {
             deleting: false,
             created: record.created,
             version: record.version,
+            token: record.token,
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
             operators: watch::Sender::new(false),
@@ -813,6 +818,7 @@ impl Entry {
         Record {
             app: self.app.clone(),
             version: self.version.clone(),
+            token: self.token.clone(),
             created: self.created,
             deleting: false,
         }

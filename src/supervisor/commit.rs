@@ -2,15 +2,34 @@
 //! the Artifact, generate its `wrangler.json`, run `celld deploy` against the
 //! App's Prefix, then reload every Node until each serves the new Version.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
+
+use serde::Deserialize;
 
 use super::{Error, Supervisor};
 use crate::artifact::{self, Artifact};
 use crate::celld::log_line;
 use crate::lease;
+
+/// A Commit's request for an App token: the vars the broker's URL and the
+/// token go in.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitSecrets {
+    pub url_var: String,
+    pub token_var: String,
+}
+
+/// A Commit's outcome.
+pub struct Committed {
+    pub version: String,
+    /// Revoking superseded App tokens failed; `POST
+    /// /apps/{name}/tokens/cleanup` retries it.
+    pub revoke_pending: bool,
+}
 
 /// How long a Commit waits for every Node to serve the new Version. A first
 /// Commit includes the Nodes noticing their first Deployment and starting it.
@@ -30,15 +49,56 @@ impl Supervisor {
         Ok(id)
     }
 
-    /// Deploys the staged Artifact `id` as the App's new Deployment and
-    /// returns its Version once every Node serves it.
-    pub async fn commit(&self, name: &str, id: &str) -> Result<String, Error> {
+    /// Deploys the staged Artifact `id`, with `vars` added to its own, as the
+    /// App's new Deployment and returns its Version once every Node serves
+    /// it.
+    ///
+    /// With `secrets`, the Commit issues an App token for the Deployment and
+    /// adds the broker's URL and the token as the vars it names. The token is
+    /// recorded with the Version, and once every Node serves that Version
+    /// the tokens earlier Commits issued are revoked. All of it runs under
+    /// the App's Commit lock, so no other Commit or cleanup interleaves; a
+    /// Commit that fails revokes nothing, because its Deployment may be live.
+    pub async fn commit(
+        &self,
+        name: &str,
+        id: &str,
+        vars: &BTreeMap<String, String>,
+        secrets: Option<&CommitSecrets>,
+    ) -> Result<Committed, Error> {
         let lock = self.live_entry(name, |entry| entry.commit.clone())?;
         let _committing = lock.lock().await;
         // The App may have gone while this Commit waited for another.
         self.live_entry(name, |_| ())?;
 
         let artifact = self.load_artifact(id).await?;
+        let mut vars = vars.clone();
+        let token = match secrets {
+            None => None,
+            Some(secrets) => {
+                for var in [&secrets.url_var, &secrets.token_var] {
+                    if vars.contains_key(var) || secrets.url_var == secrets.token_var {
+                        return Err(Error::Invalid(format!(
+                            "secrets: the var {var} is set twice"
+                        )));
+                    }
+                }
+                let held = self.broker_lock(name).await?;
+                self.live_entry(name, |_| ())?;
+                let issued = self
+                    .secrets
+                    .issue(&held, name, true)
+                    .await
+                    .map_err(Error::Internal)?;
+                let url = issued.url.ok_or_else(|| {
+                    Error::Conflict("the secret broker has no URL to hand out".to_string())
+                })?;
+                vars.insert(secrets.url_var.clone(), url);
+                vars.insert(secrets.token_var.clone(), issued.token);
+                Some(issued.id)
+            }
+        };
+        let artifact = artifact.with_vars(&vars).map_err(Error::Invalid)?;
         // celld deploy writes to the bucket, so it is killed the moment the
         // Bucket lease's fence fires.
         let version = lease::guard(self.bucket.fence(), self.deploy(name, &artifact))
@@ -49,6 +109,7 @@ impl Supervisor {
         // The Deployment is the App's now, whether or not every Node adopts it.
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
+            entry.token = token.clone();
             entry.record()
         })?;
         if let Err(error) = self.registry.put(&record).await {
@@ -59,7 +120,58 @@ impl Supervisor {
             );
         }
         self.converge(name, &version).await?;
-        Ok(version)
+        let revoke_pending = self
+            .revoke_superseded_tokens(name, token.as_deref())
+            .await
+            .is_err();
+        Ok(Committed {
+            version,
+            revoke_pending,
+        })
+    }
+
+    /// Revokes the App tokens Commits issued for Deployments the App no
+    /// longer serves, once every Node serves the Version of its last Commit,
+    /// and returns how many it revoked. Runs under the App's Commit lock.
+    pub async fn clean_up_tokens(&self, name: &str) -> Result<usize, Error> {
+        let lock = self.live_entry(name, |entry| entry.commit.clone())?;
+        let _committing = lock.lock().await;
+        let (version, token) =
+            self.live_entry(name, |entry| (entry.version.clone(), entry.token.clone()))?;
+        if !self.secrets.configured() {
+            // Refused the same way every other broker route is.
+            self.broker_lock(name).await?;
+        }
+        if let Some(version) = &version {
+            self.converge(name, version).await?;
+        }
+        self.revoke_superseded_tokens(name, token.as_deref()).await
+    }
+
+    /// Revokes every Commit-issued token of the App except `keep`, the one
+    /// its served Version carries. Callers hold the App's Commit lock and
+    /// have seen every Node serve that Version.
+    async fn revoke_superseded_tokens(
+        &self,
+        name: &str,
+        keep: Option<&str>,
+    ) -> Result<usize, Error> {
+        if !self.secrets.configured() {
+            return Ok(0);
+        }
+        let held = self.secrets.lock(name).await;
+        self.live_entry(name, |_| ())?;
+        self.secrets
+            .revoke_managed_but(&held, name, keep)
+            .await
+            .map_err(|error| {
+                log_line(
+                    true,
+                    &format!("[{name}]"),
+                    &format!("organism: could not revoke superseded App tokens: {error:#}"),
+                );
+                Error::Internal(error)
+            })
     }
 
     /// Materializes the Artifact into a project directory of its own, runs

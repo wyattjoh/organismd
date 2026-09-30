@@ -123,6 +123,11 @@ export const object = async (key: string): Promise<any> => {
 };
 
 /**
+ * The object at `key` in the Organism's bucket, as text.
+ */
+export const read = (key: string): Promise<string> => bucket().file(key).text();
+
+/**
  * The outcome of one Alchemy CLI run.
  */
 export type Run = { exitCode: number; output: string };
@@ -179,6 +184,7 @@ import * as Alchemy from "alchemy";
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 
 export default Alchemy.Stack(
@@ -301,17 +307,31 @@ const forward = async (request: Request) => {
 };
 
 /**
- * A proxy in front of organismd's API that forwards everything, except that
- * the response to the first `POST /apps` is lost after organismd acted on it.
+ * A proxy in front of organismd's API that forwards everything, except the
+ * first request `matches` picks: by default its response is lost after
+ * organismd acted on it; with `refuse`, it fails without reaching organismd.
+ * The default picks the first `POST /apps`.
  */
-export const lossyProxy = () => {
+export const lossyProxy = (
+  matches: (method: string, path: string) => boolean = (method, path) =>
+    method === "POST" && path === "/apps",
+  { refuse = false }: { refuse?: boolean } = {},
+) => {
   let lost = false;
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
+    // A Commit waits for every Node to serve its Version.
+    idleTimeout: 0,
     fetch: async (request) => {
+      const url = new URL(request.url);
+      const picked = !lost && matches(request.method, url.pathname);
+      if (picked && refuse) {
+        lost = true;
+        return new Response("organismd is unavailable", { status: 503 });
+      }
       const response = await forward(request);
-      if (!lost && request.method === "POST" && new URL(request.url).pathname === "/apps") {
+      if (picked) {
         lost = true;
         return new Response("the connection dropped", { status: 502 });
       }

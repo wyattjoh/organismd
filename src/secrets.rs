@@ -92,6 +92,10 @@ struct TokenHash {
     id: String,
     /// The hex SHA-256 of the whole token.
     sha256: String,
+    /// Issued by a Commit for its Deployment, which revokes it once another
+    /// Commit's Deployment replaces that one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    managed: bool,
 }
 
 impl Broker {
@@ -150,8 +154,9 @@ impl Broker {
             .with_context(|| format!("write App {app}'s secrets"))
     }
 
-    /// Issues a new App token for `app`.
-    pub async fn issue(&self, _held: &Held, app: &str) -> anyhow::Result<Issued> {
+    /// Issues a new App token for `app`; a `managed` one belongs to a
+    /// Commit's Deployment.
+    pub async fn issue(&self, _held: &Held, app: &str, managed: bool) -> anyhow::Result<Issued> {
         self.identity()?;
         let id = hex(&random::<TOKEN_ID_BYTES>()?);
         let token = format!("{id}.{}", BASE64URL.encode(random::<TOKEN_SECRET_BYTES>()?));
@@ -159,6 +164,7 @@ impl Broker {
         tokens.tokens.push(TokenHash {
             id: id.clone(),
             sha256: hex(&Sha256::digest(token.as_bytes())),
+            managed,
         });
         self.put_tokens(app, &tokens).await?;
         Ok(Issued {
@@ -179,6 +185,28 @@ impl Broker {
         }
         self.put_tokens(app, &tokens).await?;
         Ok(true)
+    }
+
+    /// Revokes every token of `app` that a Commit issued, except `keep`,
+    /// and returns how many it revoked. Tokens issued through the API are
+    /// left alone.
+    pub async fn revoke_managed_but(
+        &self,
+        _held: &Held,
+        app: &str,
+        keep: Option<&str>,
+    ) -> anyhow::Result<usize> {
+        self.identity()?;
+        let mut tokens = self.tokens(app).await?;
+        let before = tokens.tokens.len();
+        tokens
+            .tokens
+            .retain(|held| !held.managed || Some(held.id.as_str()) == keep);
+        let revoked = before - tokens.tokens.len();
+        if revoked > 0 {
+            self.put_tokens(app, &tokens).await?;
+        }
+        Ok(revoked)
     }
 
     /// Deletes every secret and token of `app`.

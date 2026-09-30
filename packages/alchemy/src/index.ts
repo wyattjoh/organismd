@@ -12,5 +12,6 @@ export {
   TOKEN_ENV,
   URL_ENV,
 } from "./client.ts";
+export { SecretBrokerError } from "./commit.ts";
 export { providers } from "./providers.ts";
 export { StackLeaseError, type StateOptions, state } from "./state.ts";

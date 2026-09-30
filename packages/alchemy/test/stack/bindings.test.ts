@@ -217,9 +217,9 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
     "Durable Object class Box runs a container, which an Organism does not support",
   ],
   [
-    "env contributed through a binding",
-    `yield* worker.bind("Extra", { env: { GREETING: "hi" } });`,
-    `env contributed through a binding is not supported yet (from "Extra")`,
+    "an env name organism reserves",
+    `yield* worker.bind("Extra", { env: { __ORGANISM_SECRETS_TOKEN: "mine" } });`,
+    "env name __ORGANISM_SECRETS_TOKEN starts with __ORGANISM_",
   ],
   // Alchemy plans a new resource whose props wait on another resource's
   // output without calling its own provider at all, so these are caught by

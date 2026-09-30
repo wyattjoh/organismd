@@ -5,6 +5,7 @@ mod state;
 
 pub use secrets::broker;
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
@@ -303,6 +304,14 @@ async fn stage(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommitRequest {
     artifact: String,
+    /// Worker vars this Commit adds to the Artifact's own, such as an App
+    /// token, which must not ride in a content-addressed Artifact.
+    #[serde(default)]
+    vars: BTreeMap<String, String>,
+    /// Issue an App token for the Deployment and add the broker URL and the
+    /// token as these vars.
+    #[serde(default)]
+    secrets: Option<supervisor::CommitSecrets>,
 }
 
 async fn commit(
@@ -314,11 +323,20 @@ async fn commit(
         Ok(body) => body,
         Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
     };
-    match supervisor.commit(&name, &request.artifact).await {
-        Ok(version) => Json(json!({
+    match supervisor
+        .commit(
+            &name,
+            &request.artifact,
+            &request.vars,
+            request.secrets.as_ref(),
+        )
+        .await
+    {
+        Ok(committed) => Json(json!({
             "app": name,
             "artifact": request.artifact,
-            "version": version,
+            "version": committed.version,
+            "revokePending": committed.revoke_pending,
         }))
         .into_response(),
         Err(failure) => failure.into_response(),

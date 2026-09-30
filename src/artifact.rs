@@ -3,6 +3,7 @@
 //! config already in celld's `wrangler.json` shapes (ADR 0004). It is stored
 //! content-addressed under `_organism/artifacts/`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Context;
@@ -86,6 +87,28 @@ impl Artifact {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    /// The Artifact with `vars` added to its Worker vars. A name the Artifact
+    /// already has is refused, so a Commit never silently overrides it.
+    pub fn with_vars(mut self, vars: &BTreeMap<String, String>) -> Result<Self, String> {
+        if vars.is_empty() {
+            return Ok(self);
+        }
+        let own = self
+            .config
+            .entry("vars")
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(own) = own else {
+            return Err("config.vars: the Artifact's vars must be an object".to_string());
+        };
+        for (name, value) in vars {
+            if own.contains_key(name) {
+                return Err(format!("vars.{name}: the Artifact already sets this var"));
+            }
+            own.insert(name.clone(), value.clone().into());
+        }
+        Ok(self)
     }
 
     /// Writes the module, its wasm, and a `wrangler.json` that deploys them
@@ -198,6 +221,24 @@ mod tests {
             body.pointer_mut(parent).unwrap()[field] = value;
             assert!(artifact(body).validate().is_err(), "{pointer}");
         }
+    }
+
+    #[test]
+    fn adds_commit_vars_without_overriding_its_own() {
+        let vars = BTreeMap::from([("TOKEN".to_string(), "t".to_string())]);
+        let added = artifact(hello()).with_vars(&vars).unwrap();
+        assert_eq!(
+            added.config["vars"],
+            json!({ "A": "1", "B": "2", "TOKEN": "t" })
+        );
+
+        let mut bare = hello();
+        bare["config"] = json!({});
+        let added = artifact(bare).with_vars(&vars).unwrap();
+        assert_eq!(added.config["vars"], json!({ "TOKEN": "t" }));
+
+        let clash = BTreeMap::from([("A".to_string(), "x".to_string())]);
+        assert!(artifact(hello()).with_vars(&clash).is_err());
     }
 
     #[test]

@@ -9,8 +9,11 @@ import { Resource } from "alchemy/Resource";
 import { Stack } from "alchemy/Stack";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import { refuseUnsupported } from "./checks.ts";
 import * as Client from "./client.ts";
+import { commitWorker } from "./commit.ts";
+import { secretsDigest } from "./env.ts";
 import { defaultScriptName } from "./name.ts";
 
 /**
@@ -74,6 +77,15 @@ export type AppAttributes = {
    */
   version: string | undefined;
   /**
+   * A digest of the Brokered secrets last stored with organismd, if any.
+   */
+  secrets: string | undefined;
+  /**
+   * Whether revoking superseded App tokens failed; the next deploy retries
+   * it.
+   */
+  revokePending: boolean;
+  /**
    * `urls[0]`.
    */
   url: string | undefined;
@@ -107,7 +119,9 @@ export class AppConflictError extends Data.TaggedError("AppConflictError")<{
   readonly message: string;
 }> {}
 
-type WorkerAttributes = Cloudflare.Worker["Attributes"];
+type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
+  secrets?: unknown;
+};
 
 /**
  * The resolved props: the Worker reference arrives as its attributes.
@@ -137,6 +151,18 @@ const configOfAttributes = (attributes: AppAttributes): Config => ({
 });
 
 const artifactOf = (props: Resolved) => props.worker.hash?.bundle;
+
+/**
+ * The Worker's Brokered secrets (ADR 0005), which its provider hands over as
+ * a `Redacted` attribute.
+ */
+const secretsOf = (props: Resolved): Record<string, string> => {
+  const secrets = props.worker.secrets;
+  if (Redacted.isRedacted(secrets)) {
+    return Redacted.value(secrets) as Record<string, string>;
+  }
+  return {};
+};
 
 /**
  * The name of a new App: the pinned one, or the normalized physical name.
@@ -179,6 +205,9 @@ const attributesOfView = (view: Client.AppView): AppAttributes => {
     ...config,
     artifact: undefined,
     version: view.version ?? undefined,
+    // Unknown too, so the next reconcile stores the secrets again.
+    secrets: undefined,
+    revokePending: false,
     url: urls[0],
     urls,
   };
@@ -241,7 +270,9 @@ export const AppLive = () =>
             }
             const props = news as unknown as Resolved;
             return sameConfig(configOf(props), configOfAttributes(output)) &&
-              artifactOf(props) === output.artifact
+              artifactOf(props) === output.artifact &&
+              secretsDigest(secretsOf(props)) === output.secrets &&
+              !output.revokePending
               ? ({ action: "noop" } as const)
               : ({ action: "update" } as const);
           }).pipe(Effect.tap(() => refuseUnsupported())),
@@ -305,23 +336,23 @@ export const AppLive = () =>
             });
           }
 
-          const artifact = artifactOf(props);
-          let version = output?.version;
-          if (artifact !== undefined && artifact !== output?.artifact) {
-            const committed = client.commit(name, artifact);
-            version = yield* created
-              ? // A first Commit that fails leaves no App behind, so a retry
-                // can create it again under the same name.
-                committed.pipe(Effect.tapError(() => client.deleteApp(name).pipe(Effect.ignore)))
-              : committed;
-          }
+          // Brokered secrets and the App tokens that fetch them (ADR 0005)
+          // follow the Commit; see `commit.ts`.
+          const committed = yield* commitWorker(
+            client,
+            name,
+            { artifact: artifactOf(props), secrets: secretsOf(props) },
+            output,
+            // A first Commit that fails leaves no App behind, so a retry can
+            // create it again under the same name.
+            created ? client.deleteApp(name).pipe(Effect.ignore) : Effect.void,
+          );
 
           const urls = urlsOf(config.hosts);
           const attributes: AppAttributes = {
             name,
             ...config,
-            artifact,
-            version,
+            ...committed,
             url: urls[0],
             urls,
           };
@@ -348,6 +379,8 @@ export const AppLocal = () =>
         ...config,
         artifact: undefined,
         version: undefined,
+        secrets: undefined,
+        revokePending: false,
         url: props.worker.url,
         urls: props.worker.urls,
       };

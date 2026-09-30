@@ -1,0 +1,229 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import {
+  appFor,
+  expectSuccess,
+  ingress,
+  keys,
+  lossyProxy,
+  ORGANISM,
+  read,
+  stack,
+  stackSource,
+  unique,
+} from "./harness.ts";
+
+// A deploy starts Nodes and waits for every one to serve the new Version.
+const DEPLOY_TIMEOUT = 240_000;
+
+const secretsWorker = readFileSync(
+  path.join(import.meta.dirname, "fixtures/secrets-worker.ts"),
+  "utf8",
+);
+
+/**
+ * A stack whose ordinary Worker has the Brokered secret `apiKey`, a json
+ * value, a plain var, and two Durable Object classes.
+ */
+const source = (host: string, apiKey: string) =>
+  stackSource({
+    workerProps: `env: {
+      API_KEY: Redacted.make(${JSON.stringify(apiKey)}),
+      FLAGS: { beta: true, limit: 3 },
+      GREETING: "hello",
+      VAULT: Cloudflare.DurableObject("Vault"),
+      EAGER: Cloudflare.DurableObject("Eager"),
+    },`,
+    appProps: `hosts: [${JSON.stringify(host)}]`,
+  });
+
+/**
+ * Every object key the Organism's bucket holds for the App: its Prefix, its
+ * Brokered secrets, and every staged Artifact.
+ */
+const objectsOf = async (app: string) => [
+  ...(await keys(app)),
+  ...(await keys(`_organism/secrets/${app}`)),
+  ...(await keys("_organism/artifacts")),
+];
+
+describe("a Worker with Brokered secrets and json env values", () => {
+  const host = `${unique("secrets")}.test`;
+  const first = `sk-live-${unique("first")}`;
+  const rotated = `sk-live-${unique("rotated")}`;
+  const shop = stack({
+    "alchemy.run.ts": source(host, first),
+    "worker.ts": secretsWorker,
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  let name = "";
+
+  test(
+    "sees the secret in its handler and in Durable Object methods",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const app = await appFor(host);
+      expect(app).toBeDefined();
+      name = app!.name;
+      expect(await ingress(host, "/secret")).toEqual({ status: 200, body: first });
+      expect(await ingress(host, "/do")).toEqual({ status: 200, body: `vault ${first} 3` });
+      expect(await ingress(host, "/do-rpc")).toEqual({ status: 200, body: first });
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test("sees the json value parsed in its handler", async () => {
+    const response = await ingress(host, "/json");
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body)).toEqual({
+      flags: { beta: true, limit: 3 },
+      greeting: "hello",
+    });
+  });
+
+  test("a Durable Object constructor reading the secret gets a clear error", async () => {
+    const response = await ingress(host, "/eager");
+    expect(response.status).toBe(500);
+    expect(response.body).toContain(
+      "the constructor of Durable Object Eager read the secret API_KEY",
+    );
+  });
+
+  test(
+    "serves a rotated secret after redeploying",
+    async () => {
+      shop.write("alchemy.run.ts", source(host, rotated));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect(await ingress(host, "/secret")).toEqual({ status: 200, body: rotated });
+      expect(await ingress(host, "/do-rpc")).toEqual({ status: 200, body: rotated });
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test("writes no secret in plaintext to the bucket", async () => {
+    const objects = await objectsOf(name);
+    expect(objects.some((key) => key.startsWith(`${name}/`))).toBe(true);
+    expect(objects).toContain(`_organism/secrets/${name}/secrets.age`);
+    for (const key of objects) {
+      const content = await read(key);
+      expect(content).not.toContain(first);
+      expect(content).not.toContain(rotated);
+    }
+  });
+});
+
+const effectWorker = readFileSync(
+  path.join(import.meta.dirname, "fixtures/secrets-effect-worker.ts"),
+  "utf8",
+);
+
+describe("an Effect-native Worker reading a Brokered secret through Config", () => {
+  const host = `${unique("config")}.test`;
+  const secret = `sk-live-${unique("config")}`;
+  const shop = stack({
+    "alchemy.run.ts": `
+import * as Alchemy from "alchemy";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+import Api from "./worker.ts";
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Alchemy.localState() },
+  Effect.gen(function* () {
+    yield* Organism.App("Shop", { worker: yield* Api, hosts: [${JSON.stringify(host)}] });
+  }),
+);
+`,
+    "worker.ts": effectWorker,
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "sees it in its handler and in a Durable Object method",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy({ ORGANISM_TEST_API_KEY: secret }));
+      expect(await ingress(host, "/")).toEqual({ status: 200, body: secret });
+      expect(await ingress(host, "/do")).toEqual({ status: 200, body: `keeper ${secret}` });
+      const app = await appFor(host);
+      for (const key of await objectsOf(app!.name)) {
+        expect(await read(key)).not.toContain(secret);
+      }
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+/**
+ * Whether each App token the App's Deployments carry still fetches its
+ * secrets from the broker, keyed by token.
+ */
+const deployedTokens = async (app: string) => {
+  const found = new Map<string, string>();
+  for (const key of (await keys(app)).filter((key) => key.includes("/deploy/"))) {
+    const content = await read(key);
+    const url = content.match(/http:\/\/127\.0\.0\.1:\d+\/apps\/[^"\\]+\/secrets/)?.[0];
+    for (const [token] of content.matchAll(/[0-9a-f]{16}\.[A-Za-z0-9_-]{43}/g)) {
+      if (url !== undefined) found.set(token, url);
+    }
+  }
+  const valid = new Map<string, boolean>();
+  for (const [token, url] of found) {
+    const response = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
+    valid.set(token, response.status === 200);
+  }
+  return valid;
+};
+
+describe("App tokens across a lost Commit response", () => {
+  const host = `${unique("tokens")}.test`;
+  const shop = stack({
+    "alchemy.run.ts": source(host, "one"),
+    "worker.ts": secretsWorker,
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  let name = "";
+
+  test(
+    "a Commit whose response is lost leaves its live Deployment able to fetch",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      name = (await appFor(host))!.name;
+
+      shop.write("alchemy.run.ts", source(host, "two"));
+      const proxy = lossyProxy((method, path) => method === "POST" && path.endsWith("/commit"));
+      try {
+        expect((await shop.deploy(proxy.env)).exitCode).not.toBe(0);
+        expect(proxy.lost()).toBe(true);
+      } finally {
+        proxy.stop();
+      }
+      // organismd published the Deployment; its fresh isolates fetch with
+      // the token that Commit carried.
+      expect(await ingress(host, "/secret")).toEqual({ status: 200, body: "two" });
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "only the served Deployment's token still fetches once a Commit replaces the others",
+    async () => {
+      // The lost Commit completed inside organismd, which already revoked
+      // the first Deployment's token.
+      let tokens = await deployedTokens(name);
+      expect(tokens.size).toBe(2);
+      expect([...tokens.values()].filter(Boolean)).toEqual([true]);
+
+      shop.write("alchemy.run.ts", source(host, "three"));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect(await ingress(host, "/secret")).toEqual({ status: 200, body: "three" });
+      tokens = await deployedTokens(name);
+      expect(tokens.size).toBe(3);
+      expect([...tokens.values()].filter(Boolean)).toEqual([true]);
+    },
+    DEPLOY_TIMEOUT,
+  );
+});

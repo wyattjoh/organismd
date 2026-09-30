@@ -39,9 +39,14 @@ export type BuildInput = {
    */
   external: boolean;
   /**
-   * The Durable Object classes an Effect-native Worker exports.
+   * The Durable Object classes the Worker exports.
    */
   durableObjects: string[];
+  /**
+   * Whether to wrap the Worker in the Entry wrapper, which it needs for
+   * Brokered secrets and `json` env values (ADR 0005).
+   */
+  wrap: boolean;
   compatibility: { date: string; flags: string[] };
   /**
    * Cron triggers, deployed as celld's `triggers.crons`.
@@ -151,37 +156,84 @@ const RPC_VISIBLE = `const rpcVisible = (Base) => class extends Base {
 };`;
 
 /**
- * The generated entry. It is where the Entry wrapper (ADR 0005) hooks in; for
- * now it passes an ordinary Worker straight through and bridges an
- * Effect-native one as Alchemy's own entry does, adjusted for where celld
- * differs from workerd.
+ * The Entry wrapper's runtime, which the generated entry imports.
+ */
+const RUNTIME = JSON.stringify(fileURLToPath(new URL("./runtime.ts", import.meta.url)));
+
+/**
+ * The generated entry. It passes an ordinary Worker straight through and
+ * bridges an Effect-native one as Alchemy's own entry does, adjusted for
+ * where celld differs from workerd. A Worker with Brokered secrets or `json`
+ * env values also gets the Entry wrapper (ADR 0005) around its default
+ * export and each Durable Object class.
  */
 const entrySource = (input: BuildInput) => {
   const main = JSON.stringify(toFsPath(input.main));
-  if (input.external) {
-    return `export * from ${main};\nexport { default } from ${main};\n`;
-  }
   const doClasses = input.durableObjects;
+  const wrapperImport = input.wrap
+    ? [`import { wrapDurableObject, wrapWorker } from ${RUNTIME};`]
+    : [];
+  const wrapped = (expression: string) => (input.wrap ? `wrapWorker(${expression})` : expression);
+  const wrappedClass = (expression: string, name: string) =>
+    input.wrap ? `wrapDurableObject(${expression}, ${JSON.stringify(name)})` : expression;
+  if (input.external) {
+    if (!input.wrap) {
+      return `export * from ${main};\nexport { default } from ${main};\n`;
+    }
+    return [
+      ...wrapperImport,
+      `import * as user from ${main};`,
+      `export * from ${main};`,
+      `export default ${wrapped("user.default")};`,
+      ...doClasses.map((name) => `export const ${name} = ${wrappedClass(`user.${name}`, name)};`),
+      "",
+    ].join("\n");
+  }
   return [
     `import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";`,
     `import { makeDurableObjectBridge, makeWorkerBridge } from "alchemy/Cloudflare/Bridge";`,
+    ...wrapperImport,
     `import entrypoint from ${main};`,
     STDIN_SHIM,
     `const meta = { entrypoint, stack: ${JSON.stringify(input.stack)} };`,
     RPC_VISIBLE,
-    `export default rpcVisible(makeWorkerBridge(WorkerEntrypoint, meta));`,
+    `export default ${wrapped("rpcVisible(makeWorkerBridge(WorkerEntrypoint, meta))")};`,
     ...(doClasses.length > 0
       ? [
           `const DurableObjectBridge = makeDurableObjectBridge(DurableObject, meta);`,
           NOT_THENABLE,
           ...doClasses.map(
             (name) =>
-              `export class ${name} extends notThenable(DurableObjectBridge(${JSON.stringify(name)})) {}`,
+              `export class ${name} extends ${wrappedClass(`notThenable(DurableObjectBridge(${JSON.stringify(name)}))`, name)} {}`,
           ),
         ]
       : []),
     "",
   ].join("\n");
+};
+
+const WORKERS_VIEW = "\0organism:cloudflare-workers";
+
+/**
+ * With the Entry wrapper, every import of `cloudflare:workers` gets the
+ * module with its importable `env` replaced by the wrapper's view, so code
+ * reading it (Alchemy's Effect runtime among it) sees secrets and parsed
+ * `json` values too.
+ */
+const workersEnvView: rolldown.Plugin = {
+  name: "organism:cloudflare-workers-env",
+  resolveId: (id, importer) =>
+    id === "cloudflare:workers" && importer !== WORKERS_VIEW ? WORKERS_VIEW : null,
+  load: (id) =>
+    id === WORKERS_VIEW
+      ? [
+          `import { env as raw } from "cloudflare:workers";`,
+          `import { envView } from ${RUNTIME};`,
+          `export * from "cloudflare:workers";`,
+          `export const env = envView(raw);`,
+          "",
+        ].join("\n")
+      : null,
 };
 
 /**
@@ -239,6 +291,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
       external: ["lightningcss", "fsevents"],
       plugins: [
         stubPlanOnlyModules,
+        ...(input.wrap ? [workersEnvView] : []),
         ...rebindBuiltins([
           cloudflareRolldown({
             compatibilityDate: input.compatibility.date,

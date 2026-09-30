@@ -1,0 +1,212 @@
+// A Worker's env values (ADR 0005), sorted the way Alchemy's stock Worker
+// provider sorts them: `Redacted` values are Brokered secrets, strings are
+// plain vars, and anything else is a `json` value. Secrets never reach the
+// Artifact; `json` values ride as plain vars under a reserved prefix, which
+// the Entry wrapper parses back.
+import { createHash } from "node:crypto";
+import * as Redacted from "effect/Redacted";
+import { type BindingRow, UNRESOLVED } from "./bindings.ts";
+import type { Built } from "./build.ts";
+import { JSON_VAR_PREFIX, RESERVED_PREFIX, SECRET_NAMES_VAR } from "./runtime.ts";
+
+export {
+  JSON_VAR_PREFIX,
+  RESERVED_PREFIX,
+  SECRET_NAMES_VAR,
+  SECRETS_TOKEN_VAR,
+  SECRETS_URL_VAR,
+} from "./runtime.ts";
+
+/**
+ * A Worker's env values, by kind.
+ */
+export type WorkerEnv = {
+  /**
+   * Plain string vars.
+   */
+  plain: Record<string, string>;
+  /**
+   * Structured values, deployed as JSON under {@link JSON_VAR_PREFIX}.
+   */
+  json: Record<string, unknown>;
+  /**
+   * Brokered secrets, which organismd stores and the Entry wrapper fetches.
+   */
+  secrets: Record<string, string>;
+};
+
+/**
+ * The types of the binding entries Alchemy records for env values.
+ */
+const ENV_BINDING_TYPES = new Set(["plain_text", "secret_text", "json"]);
+
+type Item = Record<string, unknown> & { type: string; name: string };
+
+const itemsOf = (rows: readonly BindingRow[]) =>
+  rows.flatMap((row) => (row.data?.bindings as Item[] | undefined) ?? []);
+
+/**
+ * The shape Alchemy's state gives a `Redacted` value it has read back.
+ */
+const isRedactedMarker = (value: unknown): value is { _tag: "Redacted"; value: unknown } =>
+  typeof value === "object" &&
+  value !== null &&
+  (value as { _tag?: unknown })._tag === "Redacted" &&
+  "value" in value;
+
+const secretText = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
+
+/**
+ * Sorts one env value as the stock provider does: `Redacted` is a secret, a
+ * string is a plain var, and anything else is `json`.
+ */
+const classify = (env: WorkerEnv, name: string, value: unknown) => {
+  if (Redacted.isRedacted(value)) {
+    env.secrets[name] = secretText(Redacted.value(value));
+  } else if (isRedactedMarker(value)) {
+    env.secrets[name] = secretText(value.value);
+  } else if (typeof value === "string") {
+    env.plain[name] = value;
+  } else {
+    env.json[name] = value;
+  }
+};
+
+/**
+ * The Worker's env values: the `plain_text`, `secret_text` and `json`
+ * bindings its binding data records, then its `env` prop merged with the
+ * `env` its bindings contribute, skipping any name a binding already has
+ * (such as a resource bound through `env`). Values not resolved yet are left
+ * out.
+ *
+ * @param env - The Worker's `env` prop.
+ * @param rows - The Worker's binding data.
+ * @returns The env values by kind.
+ */
+export const workerEnv = (
+  env: Record<string, unknown> | undefined,
+  rows: readonly BindingRow[],
+): WorkerEnv => {
+  const result: WorkerEnv = { plain: {}, json: {}, secrets: {} };
+  const named = new Set<string>();
+  for (const item of itemsOf(rows)) {
+    if (named.has(item.name)) {
+      continue;
+    }
+    named.add(item.name);
+    if (!ENV_BINDING_TYPES.has(item.type)) {
+      continue;
+    }
+    const value = item.type === "json" ? item.json : item.text;
+    if (value === UNRESOLVED) {
+      continue;
+    }
+    if (item.type === "secret_text") {
+      result.secrets[item.name] = secretText(value);
+    } else if (item.type === "plain_text") {
+      result.plain[item.name] = String(value);
+    } else {
+      result.json[item.name] = value;
+    }
+  }
+  const merged: Record<string, unknown> = { ...env };
+  for (const row of rows) {
+    Object.assign(merged, (row.data?.env as Record<string, unknown> | undefined) ?? {});
+  }
+  for (const [name, value] of Object.entries(merged)) {
+    if (value === undefined || value === UNRESOLVED || named.has(name)) {
+      continue;
+    }
+    classify(result, name, value);
+  }
+  return result;
+};
+
+/**
+ * Why an Organism can't deploy the Worker's env values, or `undefined` when
+ * it can.
+ *
+ * @param env - The Worker's env values.
+ * @returns The first refusal, naming the value.
+ */
+export const envRefusal = (env: WorkerEnv): string | undefined => {
+  const names = [...Object.keys(env.plain), ...Object.keys(env.json), ...Object.keys(env.secrets)];
+  const reserved = names.find((name) => name.startsWith(RESERVED_PREFIX));
+  if (reserved !== undefined) {
+    return `env name ${reserved} starts with ${RESERVED_PREFIX}, which organism reserves for its own vars`;
+  }
+  // A json var's name is longer than the value's own, and must still be a
+  // name celld accepts.
+  const tooLong = Object.keys(env.json).find((name) => `${JSON_VAR_PREFIX}${name}`.length > 128);
+  if (tooLong !== undefined) {
+    return `json env value ${tooLong} has a name too long to deploy; use at most ${128 - JSON_VAR_PREFIX.length} characters`;
+  }
+  const unencodable = Object.entries(env.json).find(
+    ([, value]) => JSON.stringify(value) === undefined,
+  );
+  if (unencodable !== undefined) {
+    return `env value ${unencodable[0]} can't be encoded as JSON`;
+  }
+  return undefined;
+};
+
+/**
+ * Whether the Worker needs the Entry wrapper: it has a secret or a `json`
+ * value to put in `env`.
+ */
+export const needsWrapper = (env: WorkerEnv) =>
+  Object.keys(env.secrets).length > 0 || Object.keys(env.json).length > 0;
+
+const sorted = <T>(record: Record<string, T>) =>
+  Object.fromEntries(Object.entries(record).sort(([a], [b]) => a.localeCompare(b)));
+
+/**
+ * The celld `vars` for the Worker's env values: its plain vars, each `json`
+ * value as JSON under {@link JSON_VAR_PREFIX}, and the names of its secrets.
+ * The secrets' values stay out.
+ *
+ * @param env - The Worker's env values.
+ * @returns The config keys, empty when the Worker has no env values.
+ */
+export const envConfig = (env: WorkerEnv): Record<string, unknown> => {
+  const vars: Record<string, string> = { ...env.plain };
+  for (const [name, value] of Object.entries(env.json)) {
+    vars[`${JSON_VAR_PREFIX}${name}`] = JSON.stringify(value);
+  }
+  const secrets = Object.keys(env.secrets).sort();
+  if (secrets.length > 0) {
+    vars[SECRET_NAMES_VAR] = JSON.stringify(secrets);
+  }
+  return Object.keys(vars).length === 0 ? {} : { vars: sorted(vars) };
+};
+
+/**
+ * A digest of a secret set, which changes whenever a name or value does.
+ *
+ * @param secrets - The secrets.
+ * @returns A SHA-256, or `undefined` for no secrets.
+ */
+export const secretsDigest = (secrets: Record<string, string>): string | undefined =>
+  Object.keys(secrets).length === 0
+    ? undefined
+    : createHash("sha256")
+        .update(JSON.stringify(sorted(secrets)))
+        .digest("hex");
+
+/**
+ * The built Worker with its secrets folded into its digest, so changing a
+ * secret updates the Worker even though its Artifact stays the same.
+ *
+ * @param built - A built Worker.
+ * @param secrets - The Worker's secrets.
+ * @returns The Worker with its new digest.
+ */
+export const withSecrets = (built: Built, secrets: Record<string, string>): Built => {
+  const digest = secretsDigest(secrets);
+  return digest === undefined
+    ? built
+    : {
+        ...built,
+        digest: createHash("sha256").update(`${built.digest}:${digest}`).digest("hex"),
+      };
+};

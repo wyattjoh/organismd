@@ -79,9 +79,27 @@ export type Client = {
    */
   stage: (artifact: Artifact) => Effect.Effect<string, OrganismApiError>;
   /**
-   * Commits a staged Artifact to the App and returns the new Version.
+   * Commits a staged Artifact to the App. With `secrets`, organismd issues
+   * the Deployment an App token and adds the broker URL and token as the
+   * named vars.
    */
-  commit: (name: string, artifact: string) => Effect.Effect<string, OrganismApiError>;
+  commit: (
+    name: string,
+    artifact: string,
+    secrets?: CommitSecrets,
+  ) => Effect.Effect<CommitResult, OrganismApiError>;
+  /**
+   * Replaces the App's whole set of Brokered secrets.
+   */
+  putSecrets: (
+    name: string,
+    secrets: Record<string, string>,
+  ) => Effect.Effect<void, OrganismApiError>;
+  /**
+   * Revokes the App tokens organismd issued for Deployments the App no
+   * longer serves.
+   */
+  cleanupTokens: (name: string) => Effect.Effect<void, OrganismApiError>;
   /**
    * Takes the Stack lease of `stack` and `stage`; 409 while someone else
    * holds it.
@@ -107,6 +125,24 @@ export type Client = {
     token: string,
     timeoutMs: number,
   ) => Effect.Effect<void, OrganismApiError>;
+};
+
+/**
+ * The vars a Commit puts the secret broker's URL and the Deployment's App
+ * token in.
+ */
+export type CommitSecrets = { urlVar: string; tokenVar: string };
+
+/**
+ * A Commit's outcome.
+ */
+export type CommitResult = {
+  version: string;
+  /**
+   * Revoking superseded App tokens failed; {@link Client.cleanupTokens}
+   * retries it.
+   */
+  revokePending: boolean;
 };
 
 /**
@@ -308,10 +344,20 @@ export const make = (
       request<{ id: string }>("POST", "/artifacts", artifact).pipe(
         Effect.map((response) => response.body.id),
       ),
-    commit: (name, artifact) =>
-      request<{ version: string }>("POST", `${app(name)}/commit`, {
+    commit: (name, artifact, secrets) =>
+      request<CommitResult>("POST", `${app(name)}/commit`, {
         artifact,
-      }).pipe(Effect.map((response) => response.body.version)),
+        ...(secrets === undefined ? {} : { secrets }),
+      }).pipe(
+        Effect.map((response) => ({
+          version: response.body.version,
+          revokePending: response.body.revokePending === true,
+        })),
+      ),
+    putSecrets: (name, secrets) =>
+      request("PUT", `${app(name)}/secrets`, secrets).pipe(Effect.asVoid),
+    cleanupTokens: (name) =>
+      request("POST", `${app(name)}/tokens/cleanup`, undefined).pipe(Effect.asVoid),
     acquireStackLease: (stack, stage, body, timeoutMs) =>
       request<StackLease>("POST", lease(stack, stage), body, { timeoutMs }).pipe(
         Effect.map((response) => response.body),

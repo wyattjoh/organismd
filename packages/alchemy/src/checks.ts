@@ -16,8 +16,8 @@ import { isPlainData } from "alchemy/Util/data";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Redacted from "effect/Redacted";
 import { type BindingRow, refusalOf, UNRESOLVED } from "./bindings.ts";
+import { envRefusal, workerEnv } from "./env.ts";
 import { isScriptName } from "./name.ts";
 
 /**
@@ -116,17 +116,6 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
     if (props.main.endsWith(".py")) {
       return "Python Workers are not supported";
     }
-  }
-  // Plain strings deploy as celld `vars`, which is also how the stock layers
-  // hand a Worker its resources' names. Secrets and structured values wait
-  // for the Entry wrapper.
-  for (const [key, value] of Object.entries((props.env as Record<string, unknown>) ?? {})) {
-    if (value === UNRESOLVED || typeof value === "string") {
-      continue;
-    }
-    return Redacted.isRedacted(value)
-      ? `\`env\` value ${key} is a secret, which an Organism does not support yet`
-      : `\`env\` value ${key} is not a string; an Organism supports only string \`env\` values yet`;
   }
   // Besides its Durable Object classes, an Effect-native Worker exports its
   // own handlers as `default`.
@@ -418,7 +407,8 @@ export const refuseUnsupported = Effect.fn(function* () {
         refusalOf(rows, {
           script: typeof props.name === "string" ? props.name : undefined,
           previousClasses: [],
-        });
+        }) ??
+        envRefusal(workerEnv(props.env as Record<string, unknown> | undefined, rows));
       if (refusal !== undefined) {
         return yield* new UnsupportedWorkerError({
           message: `Organism: Worker ${resource.FQN}: ${refusal}`,

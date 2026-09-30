@@ -12,6 +12,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import type * as rolldown from "rolldown";
 import {
   type BindingRow,
@@ -19,7 +20,6 @@ import {
   consumerEntry,
   hostedClasses,
   refusalOf,
-  varsConfig,
 } from "./bindings.ts";
 import { type BuildInput, type Built, buildWorker, compatibility, withConfig } from "./build.ts";
 import {
@@ -30,9 +30,16 @@ import {
   workerPropsRefusal,
 } from "./checks.ts";
 import * as Client from "./client.ts";
+import { envConfig, envRefusal, needsWrapper, withSecrets, workerEnv } from "./env.ts";
 import { defaultScriptName } from "./name.ts";
 
-type WorkerAttributes = Cloudflare.Worker["Attributes"];
+/**
+ * The Worker's attributes, with the Brokered secrets its App stores with
+ * organismd (ADR 0005).
+ */
+type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
+  secrets?: Redacted.Redacted<Record<string, string>> | undefined;
+};
 
 /**
  * The Worker props the provider reads, with the flag Alchemy sets on a Worker
@@ -67,6 +74,14 @@ const validateBindings = (
   return refusal === undefined ? Effect.void : refuse(fqn, refusal);
 };
 
+/**
+ * Refuses env values an Organism can't deploy, naming the value.
+ */
+const validateEnv = (fqn: string, props: Props, rows: readonly BindingRow[]) => {
+  const refusal = envRefusal(workerEnv(props.env, rows));
+  return refusal === undefined ? Effect.void : refuse(fqn, refusal);
+};
+
 const refuse = (fqn: string, message: string) =>
   Effect.fail(new UnsupportedWorkerError({ message: `Organism: Worker ${fqn}: ${message}` }));
 
@@ -98,11 +113,14 @@ const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly
     main: props.main as string,
     external,
     // Only the class names: the exports themselves hold live constructors
-    // and services.
-    durableObjects: Object.entries(props.exports ?? {})
-      .filter(([, value]) => Cloudflare.isDurableObjectExport(value))
-      .map(([name]) => name)
-      .sort(),
+    // and services. An ordinary Worker exports the classes it binds.
+    durableObjects: external
+      ? hostedClasses(bindings, undefined)
+      : Object.entries(props.exports ?? {})
+          .filter(([, value]) => Cloudflare.isDurableObjectExport(value))
+          .map(([name]) => name)
+          .sort(),
+    wrap: needsWrapper(workerEnv(props.env, bindings)),
     compatibility: compatibility(props.compatibility, external),
     crons: cronsOf(props, bindings),
     stack: { name: stack.name, stage: stack.stage },
@@ -238,8 +256,8 @@ export const consumersWithin = (fqn: string, script: string, within: Duration.In
   );
 
 /**
- * The Worker built with its translated bindings, Queue Consumers, and string
- * `env` values.
+ * The Worker built with its translated bindings, Queue Consumers, and env
+ * vars. Its digest covers its secrets too, which the Artifact leaves out.
  */
 const buildWithBindings = Effect.fn(function* (
   fqn: string,
@@ -249,10 +267,11 @@ const buildWithBindings = Effect.fn(function* (
   consumers: readonly Record<string, unknown>[],
 ) {
   const built = yield* build(fqn, props, rows);
-  return withConfig(built, {
-    ...bindingConfig(rows, script, consumers),
-    ...varsConfig(props.env as Record<string, unknown> | undefined),
-  });
+  const env = workerEnv(props.env, rows);
+  return withSecrets(
+    withConfig(built, { ...bindingConfig(rows, script, consumers), ...envConfig(env) }),
+    env.secrets,
+  );
 });
 
 /**
@@ -268,8 +287,9 @@ const UPDATE = { action: "update" as const, stables: ["workerId", "accountId"] }
  * The returned attributes are synthetic (ADR 0003): the worker id and name
  * are the script name, the account id is the Organism's id, the URL is
  * empty, crons are echoed back, `durableObjectNamespaces` maps each hosted
- * Durable Object class to its namespace, and `hash.bundle` is the staged
- * Artifact's id, which the App Commits.
+ * Durable Object class to its namespace, `hash.bundle` is the staged
+ * Artifact's id, which the App Commits, and `secrets` holds the Worker's
+ * Brokered secrets for its App to store.
  */
 export const WorkerLive = () =>
   Provider.effect(
@@ -295,6 +315,7 @@ export const WorkerLive = () =>
           const script = yield* scriptName(id, instanceId, props, output);
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, script, classesOf(output));
+          yield* validateEnv(fqn, props, rows);
           yield* build(fqn, props, rows);
           return output;
         }),
@@ -309,6 +330,7 @@ export const WorkerLive = () =>
           const script = (yield* scriptName(id, instanceId, props, output)) as string;
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, script, classesOf(output));
+          yield* validateEnv(fqn, props, rows);
           if (!isResolved(newBindings)) {
             return UPDATE;
           }
@@ -332,6 +354,8 @@ export const WorkerLive = () =>
           // even if a binding changed after planning.
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, name, classesOf(output));
+          yield* validateEnv(fqn, props, rows);
+          const secrets = workerEnv(props.env, rows).secrets;
           const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
           if (consumers === undefined) {
             return yield* refuse(
@@ -362,6 +386,9 @@ export const WorkerLive = () =>
               input: built.digest,
               additionalWorkspaces: undefined,
             },
+            // The App hands these to organismd's secret broker; they never
+            // reach the Artifact.
+            secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
           };
           return attributes;
         }),

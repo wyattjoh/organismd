@@ -24,6 +24,7 @@ pub fn router(supervisor: Arc<Supervisor>) -> Router {
     Router::new()
         .route("/apps/{name}/secrets", axum::routing::put(set))
         .route("/apps/{name}/tokens", post(issue))
+        .route("/apps/{name}/tokens/cleanup", post(cleanup))
         .route("/apps/{name}/tokens/{id}", delete(revoke))
         .with_state(supervisor)
 }
@@ -54,6 +55,15 @@ async fn set(
 async fn issue(State(supervisor): Shared, Path(name): Path<String>) -> Response {
     match supervisor.issue_token(&name).await {
         Ok(issued) => (StatusCode::CREATED, no_store(), Json(issued)).into_response(),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+/// Revokes the tokens Commits issued for Deployments the App no longer
+/// serves, once every Node serves its last Commit's Version.
+async fn cleanup(State(supervisor): Shared, Path(name): Path<String>) -> Response {
+    match supervisor.clean_up_tokens(&name).await {
+        Ok(revoked) => Json(json!({ "revoked": revoked })).into_response(),
         Err(failure) => failure.into_response(),
     }
 }

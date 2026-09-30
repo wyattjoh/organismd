@@ -24,6 +24,10 @@ pub struct Record {
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The id of the App token the Version's Deployment carries, when its
+    /// Commit brokered secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
     /// Orders Apps by creation across restarts, so the App created last
     /// keeps winning a Host that several claim.
     #[serde(default)]

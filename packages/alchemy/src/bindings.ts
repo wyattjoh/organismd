@@ -45,6 +45,12 @@ export const DATA_BINDING_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The binding types of env values, which `env.ts` deploys as vars and
+ * Brokered secrets.
+ */
+const ENV_BINDING_TYPES: ReadonlySet<string> = new Set(["plain_text", "secret_text", "json"]);
+
+/**
  * Keys Alchemy adds to a binding for its own use, which celld never sees.
  */
 const ALCHEMY_ONLY_KEYS = new Set(["queueId", "shim"]);
@@ -112,7 +118,9 @@ export const refusalOf = (
         isEmpty(value) ||
         IGNORED_DATA.has(key) ||
         key === "crons" ||
-        key === "bindings"
+        key === "bindings" ||
+        // Env values the Entry wrapper delivers (see `env.ts`).
+        key === "env"
       ) {
         continue;
       }
@@ -122,9 +130,7 @@ export const refusalOf = (
         );
         return `Durable Object class ${classes.join(", ")} runs a container, which an Organism does not support`;
       }
-      const what =
-        key === "env" ? "env contributed through a binding is" : `binding data \`${key}\` is`;
-      return `${what} not supported yet (from ${JSON.stringify(sid)})`;
+      return `binding data \`${key}\` is not supported yet (from ${JSON.stringify(sid)})`;
     }
   }
 
@@ -136,7 +142,11 @@ export const refusalOf = (
     if (type === "service") {
       return `service binding ${name} reaches another Worker, but Co-hosted Workers are not supported on an Organism in v1; deploy that Worker as its own App`;
     }
-    if (!DATA_BINDING_TYPES.has(type) && type !== "durable_object_namespace") {
+    if (
+      !DATA_BINDING_TYPES.has(type) &&
+      !ENV_BINDING_TYPES.has(type) &&
+      type !== "durable_object_namespace"
+    ) {
       return `binding ${name} has type \`${type}\`, which an Organism does not support`;
     }
     if (!isBindingName(name)) {
@@ -221,16 +231,6 @@ export const consumerEntry = (props: Cloudflare.Queues.ConsumerProps): Record<st
   };
   return Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined));
 };
-
-/**
- * celld `vars` for a Worker's `env`, whose values the Worker props checks
- * have found to be plain strings.
- *
- * @param vars - The Worker's resolved `env` prop.
- * @returns The config keys, empty when the Worker sets no `env`.
- */
-export const varsConfig = (vars: Record<string, unknown> | undefined): Record<string, unknown> =>
-  vars === undefined || Object.keys(vars).length === 0 ? {} : { vars: { ...vars } };
 
 /**
  * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1

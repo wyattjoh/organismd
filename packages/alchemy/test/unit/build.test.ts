@@ -11,6 +11,7 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
   main: fixture("plain-worker.ts"),
   external: true,
   durableObjects: [],
+  wrap: false,
   compatibility: compatibility({ date: "2026-09-01" }, true),
   crons: [],
   stack: { name: "Test", stage: "unit" },
@@ -55,6 +56,31 @@ describe("buildWorker", () => {
     },
     BUILD_TIMEOUT,
   );
+
+  for (const [kind, main, external] of [
+    ["an ordinary", "plain-worker.ts", true],
+    ["an Effect-native", "effect-worker.ts", false],
+  ] as const) {
+    test(
+      `wraps ${kind} Worker in the Entry wrapper, still as one module`,
+      async () => {
+        const built = await Effect.runPromise(
+          buildWorker(
+            input({
+              fqn: `Wrapped${external}`,
+              main: fixture(main),
+              external,
+              wrap: true,
+              compatibility: compatibility({ date: "2026-09-01" }, external),
+            }),
+          ),
+        );
+        expect(built.artifact.module.content).toContain("before this isolate fetched its secrets");
+        expect(built.artifact.module.content).toContain("from a lazily imported module");
+      },
+      BUILD_TIMEOUT,
+    );
+  }
 
   test(
     "fails when the output splits into chunks",
