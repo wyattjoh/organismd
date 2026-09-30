@@ -2,6 +2,17 @@
 //! exact Host match to one of the claiming App's healthy Nodes, taking turns
 //! among them, and keeps every Node's health fresh from celld's own health
 //! endpoint.
+//!
+//! An HTTP/1.1 `GET` asking to upgrade to `websocket` keeps its upgrade
+//! headers on the way to the Node; when the Node answers 101, Ingress hands
+//! the client the 101 and splices the two connections both ways until either
+//! side closes. Ingress never speaks the WebSocket protocol itself: a Node
+//! that stops (a drain, a replacement, a crash) ends its sockets as celld
+//! does, with a 1012 Close when it sends one and otherwise by closing the
+//! connection, and the splice ends with the Node's connection, so a stop
+//! never waits on a socket and a client reconnects to a healthy Node. Any other `Upgrade` is declined: the request reaches the Node
+//! as an ordinary one without its upgrade headers, as a server that ignores
+//! the header would answer it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +24,7 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
@@ -23,6 +35,10 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 /// being picked and being reached; nothing was sent to it yet, so the next
 /// one can take the request.
 const CONNECT_ATTEMPTS: usize = 3;
+/// How long a spliced WebSocket keeps carrying the other direction once one
+/// side has closed its own, so a close frame still in flight reaches its
+/// peer without a client that never closes holding the splice open.
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 /// Headers that describe one connection rather than the request, so they
 /// never cross the proxy (RFC 9110 section 7.6.1).
@@ -110,7 +126,11 @@ fn host(request: &Request) -> Option<String> {
 }
 
 async fn forward(stream: TcpStream, host: &str, mut request: Request) -> anyhow::Result<Response> {
+    let client_upgrade = is_websocket_upgrade(&request).then(|| hyper::upgrade::on(&mut request));
     strip_hop_by_hop(request.headers_mut());
+    if client_upgrade.is_some() {
+        set_websocket_upgrade(request.headers_mut());
+    }
     if !request.headers().contains_key(header::HOST) {
         request
             .headers_mut()
@@ -126,10 +146,79 @@ async fn forward(stream: TcpStream, host: &str, mut request: Request) -> anyhow:
 
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake::<_, Body>(TokioIo::new(stream)).await?;
-    tokio::spawn(connection);
+    tokio::spawn(connection.with_upgrades());
     let mut response = sender.send_request(request).await?;
+    let upgrades = match client_upgrade {
+        Some(client) if response.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            Some((client, hyper::upgrade::on(&mut response)))
+        }
+        _ => None,
+    };
     strip_hop_by_hop(response.headers_mut());
-    Ok(response.map(Body::new))
+    let Some((client, node)) = upgrades else {
+        return Ok(response.map(Body::new));
+    };
+    set_websocket_upgrade(response.headers_mut());
+    tokio::spawn(async move {
+        let Ok((client, node)) = tokio::try_join!(client, node) else {
+            return;
+        };
+        splice(TokioIo::new(client), TokioIo::new(node)).await;
+    });
+    Ok(response.map(|_| Body::empty()))
+}
+
+/// Whether the request opens a WebSocket (RFC 6455 section 4.1): an HTTP/1.1
+/// `GET` whose `Connection` names `upgrade` and whose `Upgrade` names
+/// `websocket`.
+fn is_websocket_upgrade(request: &Request) -> bool {
+    request.method() == axum::http::Method::GET
+        && request.version() == Version::HTTP_11
+        && has_token(request.headers(), header::CONNECTION, "upgrade")
+        && has_token(request.headers(), header::UPGRADE, "websocket")
+}
+
+fn has_token(headers: &HeaderMap, name: HeaderName, token: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| value.trim().eq_ignore_ascii_case(token))
+}
+
+fn set_websocket_upgrade(headers: &mut HeaderMap) {
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+}
+
+/// Copies bytes both ways between an upgraded client and Node connection.
+/// Once either side stops sending, the other side's write half is shut and
+/// the remaining direction gets `CLOSE_GRACE` to finish before both drop.
+async fn splice<C, N>(client: C, node: N)
+where
+    C: AsyncRead + AsyncWrite,
+    N: AsyncRead + AsyncWrite,
+{
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut node_read, mut node_write) = tokio::io::split(node);
+    let upstream = async {
+        let _ = tokio::io::copy(&mut client_read, &mut node_write).await;
+        let _ = node_write.shutdown().await;
+    };
+    let downstream = async {
+        let _ = tokio::io::copy(&mut node_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    };
+    tokio::pin!(upstream, downstream);
+    tokio::select! {
+        () = &mut upstream => {
+            let _ = tokio::time::timeout(CLOSE_GRACE, downstream).await;
+        }
+        () = &mut downstream => {
+            let _ = tokio::time::timeout(CLOSE_GRACE, upstream).await;
+        }
+    }
 }
 
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
@@ -172,5 +261,64 @@ mod tests {
         strip_hop_by_hop(&mut headers);
         assert_eq!(headers.len(), 1);
         assert!(headers.contains_key(header::CONTENT_TYPE));
+    }
+
+    fn request(method: &str, connection: &str, upgrade: &str) -> Request {
+        Request::builder()
+            .method(method)
+            .header(header::CONNECTION, connection)
+            .header(header::UPGRADE, upgrade)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn recognizes_only_websocket_upgrades() {
+        assert!(is_websocket_upgrade(&request(
+            "GET",
+            "Upgrade",
+            "websocket"
+        )));
+        assert!(is_websocket_upgrade(&request(
+            "GET",
+            "keep-alive, Upgrade",
+            "WebSocket"
+        )));
+        assert!(!is_websocket_upgrade(&request(
+            "POST",
+            "upgrade",
+            "websocket"
+        )));
+        assert!(!is_websocket_upgrade(&request(
+            "GET",
+            "keep-alive",
+            "websocket"
+        )));
+        assert!(!is_websocket_upgrade(&request("GET", "upgrade", "h2c")));
+    }
+
+    #[tokio::test]
+    async fn a_splice_carries_both_ways_and_ends_when_one_side_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, client_end) = tokio::io::duplex(64);
+        let (mut node, node_end) = tokio::io::duplex(64);
+        let spliced = tokio::spawn(splice(client_end, node_end));
+        client.write_all(b"ping").await.unwrap();
+        let mut buffer = [0; 4];
+        node.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"ping");
+        node.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(&buffer, b"pong");
+
+        // The Node goes away; the client sees the end of the stream, and the
+        // splice finishes although the client never closes.
+        drop(node);
+        assert_eq!(client.read(&mut buffer).await.unwrap(), 0);
+        tokio::time::timeout(CLOSE_GRACE * 2, spliced)
+            .await
+            .expect("the splice ends")
+            .unwrap();
     }
 }

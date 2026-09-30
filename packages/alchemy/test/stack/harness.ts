@@ -101,6 +101,80 @@ export const ingress = (host: string, route = "/") =>
     request.end();
   });
 
+/**
+ * Opens a WebSocket to `route` with `Host: host` through Ingress, sends each
+ * of `messages` as a text frame, and answers each reply's text, then closes
+ * with 1000 and waits for the peer's Close. Frames are small, so this speaks
+ * only unfragmented frames under 64 KiB.
+ */
+export const websocketExchange = (host: string, route: string, messages: string[]) =>
+  new Promise<string[]>((resolve, reject) => {
+    const [hostname, port] = env.ingress.split(":");
+    const request = http.request({
+      hostname,
+      port: Number(port),
+      path: route,
+      headers: {
+        host,
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString(
+          "base64",
+        ),
+      },
+    });
+    request.on("error", reject);
+    request.on("response", (response) =>
+      reject(new Error(`expected 101, got ${response.statusCode}`)),
+    );
+    request.on("upgrade", (_response, socket, head) => {
+      const frame = (opcode: number, payload: Buffer) => {
+        const mask = Buffer.from(crypto.getRandomValues(new Uint8Array(4)));
+        const length =
+          payload.length < 126
+            ? Buffer.from([0x80 | payload.length])
+            : Buffer.from([0x80 | 126, payload.length >> 8, payload.length & 0xff]);
+        const masked = payload.map((byte, index) => byte ^ mask[index % 4]);
+        return Buffer.concat([Buffer.from([0x80 | opcode]), length, mask, masked]);
+      };
+      const replies: string[] = [];
+      let buffered = head;
+      socket.on("data", (chunk: Buffer) => {
+        buffered = Buffer.concat([buffered, chunk]);
+        while (buffered.length >= 2) {
+          const opcode = buffered[0] & 0x0f;
+          let length = buffered[1] & 0x7f;
+          let offset = 2;
+          if (length === 126) {
+            if (buffered.length < 4) return;
+            length = buffered.readUInt16BE(2);
+            offset = 4;
+          }
+          if (buffered.length < offset + length) return;
+          const payload = buffered.subarray(offset, offset + length);
+          buffered = buffered.subarray(offset + length);
+          if (opcode === 0x1) {
+            replies.push(payload.toString("utf8"));
+            const next = messages[replies.length];
+            socket.write(
+              next === undefined
+                ? frame(0x8, Buffer.from([0x03, 0xe8]))
+                : frame(0x1, Buffer.from(next)),
+            );
+          } else if (opcode === 0x8) {
+            socket.end();
+            resolve(replies);
+          }
+        }
+      });
+      socket.on("error", reject);
+      socket.on("close", () => reject(new Error(`closed after ${JSON.stringify(replies)}`)));
+      socket.write(frame(0x1, Buffer.from(messages[0])));
+    });
+    request.end();
+  });
+
 const bucket = () =>
   new S3Client({
     bucket: env.bucket,

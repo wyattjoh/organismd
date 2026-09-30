@@ -35,3 +35,6 @@ getrandom = "0.2"
 # to 700 MB. Backtraces through them still name their functions.
 [profile.dev.package."*"]
 debug = false
+
+[dev-dependencies]
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
