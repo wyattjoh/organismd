@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -10,11 +11,14 @@ use serde::Serialize;
 
 use crate::app::App;
 use crate::bucket::Bucket;
-use crate::celld::{Celld, Node, NodeSpec};
+use crate::celld::{Celld, Node, NodeSpec, log_line};
 
 /// Every App runs one Node until Node counts arrive with the supervision
 /// policy.
 const NODES_PER_APP: usize = 1;
+/// How often a Node whose public port was taken is moved to a new one before
+/// organismd gives up on it.
+const PORT_COLLISION_RESTARTS: u32 = 3;
 
 pub enum Error {
     Invalid(String),
@@ -29,6 +33,9 @@ pub struct Supervisor {
     bucket_name: String,
     data_dir: PathBuf,
     apps: Mutex<BTreeMap<String, Entry>>,
+    /// Set, under the `apps` lock, once organismd starts stopping; no Node is
+    /// restarted after that.
+    closing: AtomicBool,
 }
 
 struct Entry {
@@ -69,12 +76,13 @@ impl Supervisor {
             bucket_name,
             data_dir,
             apps: Mutex::new(BTreeMap::new()),
+            closing: AtomicBool::new(false),
         }
     }
 
     /// Registers the App and starts its Nodes. They wait for the App's first
     /// Deployment.
-    pub fn create(&self, app: App) -> Result<AppView, Error> {
+    pub fn create(self: &Arc<Self>, app: App) -> Result<AppView, Error> {
         let app = app.validated().map_err(Error::Invalid)?;
         let mut apps = self.apps.lock().unwrap();
         if let Some(existing) = apps.get(&app.name) {
@@ -89,12 +97,7 @@ impl Supervisor {
         // name left data behind.
         let app_dir = self.app_dir(&app.name);
         remove_dir(&app_dir).map_err(Error::Internal)?;
-        // Every live Node keeps its public port, including the Nodes of an App
-        // being deleted, until its entry is gone.
-        let mut allocated: HashSet<u16> = apps
-            .values()
-            .flat_map(|entry| entry.nodes.iter().map(|node| node.public.port()))
-            .collect();
+        let mut allocated = allocated_ports(&apps);
         let mut nodes = Vec::with_capacity(NODES_PER_APP);
         for index in 0..NODES_PER_APP {
             match self.spawn_node(&app, index, &mut allocated) {
@@ -115,6 +118,9 @@ impl Supervisor {
             deleting: false,
         };
         let view = entry.view();
+        for (index, node) in entry.nodes.iter().enumerate() {
+            self.watch_port(entry.app.name.clone(), index, node.clone());
+        }
         apps.insert(entry.app.name.clone(), entry);
         Ok(view)
     }
@@ -175,14 +181,71 @@ impl Supervisor {
 
     /// Drains every Node. Apps and their Prefixes are kept.
     pub async fn shutdown(&self) {
-        let nodes: Vec<_> = self
-            .apps
-            .lock()
-            .unwrap()
-            .values()
-            .flat_map(|entry| entry.nodes.clone())
-            .collect();
+        let nodes: Vec<_> = {
+            let apps = self.apps.lock().unwrap();
+            self.closing.store(true, Ordering::SeqCst);
+            apps.values()
+                .flat_map(|entry| entry.nodes.clone())
+                .collect()
+        };
         futures::future::join_all(nodes.iter().map(|node| node.stop())).await;
+    }
+
+    /// celld binds its public port only once the App has a Deployment, so a
+    /// process outside organismd can take the port first. When that makes
+    /// the Node exit, move it to a new port, up to a small cap.
+    fn watch_port(self: &Arc<Self>, app: String, index: usize, node: Arc<Node>) {
+        let supervisor = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut node = node;
+            for restart in 1.. {
+                node.exited().await;
+                if !node.lost_public_port() {
+                    return;
+                }
+                let Some(supervisor) = supervisor.upgrade() else {
+                    return;
+                };
+                let mut apps = supervisor.apps.lock().unwrap();
+                // Deleting or stopping owns the Node from here on; a Node
+                // started now would escape their drain.
+                if supervisor.closing.load(Ordering::SeqCst) {
+                    return;
+                }
+                if !apps.get(&app).is_some_and(|entry| !entry.deleting) {
+                    return;
+                }
+                if restart > PORT_COLLISION_RESTARTS {
+                    let failure = node.failure().unwrap_or_default();
+                    node.set_failure(format!(
+                        "{failure}; gave up after {PORT_COLLISION_RESTARTS} restarts on new ports"
+                    ));
+                    return;
+                }
+                let mut allocated = allocated_ports(&apps);
+                let entry = apps.get_mut(&app).expect("checked above");
+                let prefix = format!("[{app}/{}]", node.name);
+                match supervisor.spawn_node(&entry.app, index, &mut allocated) {
+                    Ok(replacement) => {
+                        log_line(
+                            false,
+                            &prefix,
+                            &format!(
+                                "organism: restarted on public port {} ({restart}/{PORT_COLLISION_RESTARTS})",
+                                replacement.public
+                            ),
+                        );
+                        let replacement = Arc::new(replacement);
+                        entry.nodes[index] = replacement.clone();
+                        node = replacement;
+                    }
+                    Err(error) => {
+                        node.set_failure(format!("restart on a new port failed: {error:#}"));
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     fn app_dir(&self, app: &str) -> PathBuf {
@@ -235,14 +298,22 @@ impl Entry {
     }
 }
 
+/// Every public port a Node holds, including the Nodes of an App being
+/// deleted, until its entry is gone.
+fn allocated_ports(apps: &BTreeMap<String, Entry>) -> HashSet<u16> {
+    apps.values()
+        .flat_map(|entry| entry.nodes.iter().map(|node| node.public.port()))
+        .collect()
+}
+
 /// How many ports the kernel may offer that another Node already holds.
 const PORT_ATTEMPTS: usize = 64;
 
 /// A loopback port that is free now and not held by any Node. celld only
 /// binds its public listener after the first Deployment, so organismd picks
 /// the port itself and must not hand the same one out twice meanwhile. A
-/// process outside organismd can still take it first; the Node then reports
-/// that failure (see `Node::failure`).
+/// process outside organismd can still take it first; `watch_port` then
+/// moves the Node to a new one.
 fn free_loopback_port(allocated: &HashSet<u16>) -> anyhow::Result<SocketAddr> {
     for _ in 0..PORT_ATTEMPTS {
         let listener =

@@ -151,32 +151,34 @@ fn a_deployed_node_announces_its_internal_port_and_drains_on_delete() {
 }
 
 #[test]
-fn a_public_port_taken_before_celld_binds_it_is_reported() {
+fn a_node_whose_public_port_was_taken_restarts_on_a_new_one() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
     let created = create_app(&daemon, "taken");
-    let public_port = only_node(&created)["publicPort"].as_u64().unwrap() as u16;
+    let first = only_node(&created).clone();
+    let taken_port = first["publicPort"].as_u64().unwrap();
 
     // celld binds its public port only once a Deployment exists, so another
     // process can claim it first.
-    let _squatter = TcpListener::bind(("127.0.0.1", public_port)).unwrap();
+    let _squatter = TcpListener::bind(("127.0.0.1", taken_port as u16)).unwrap();
     deploy(&harness, &bucket, "taken");
 
-    let node = wait_until("the Node to fail", NODE_TIMEOUT, || {
+    let node = wait_until("the Node to move to a new port", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/taken", None);
         let node = only_node(&app).clone();
-        (node["running"] == false).then_some(node)
+        (node["publicPort"] != taken_port && node["internalPort"].is_u64()).then_some(node)
     });
-    let error = node["error"].as_str().unwrap_or_default();
+    assert_eq!(node["running"], true, "{node}");
+    assert_ne!(node["pid"], first["pid"]);
+    assert_eq!(node["error"], Value::Null, "{node}");
+    assert!(get_body(node["publicPort"].as_u64().unwrap() as u16).contains("hello from celld"));
+    let logs = daemon.logs();
     assert!(
-        error.contains(&format!("public port 127.0.0.1:{public_port} was taken")),
-        "{node}"
-    );
-    let status = daemon.organismctl(&["status"]);
-    assert!(
-        String::from_utf8_lossy(&status.stdout).contains(&format!("taken/0: {error}")),
-        "{status:?}"
+        logs.contains(&format!(
+            "[taken/0] organism: public port 127.0.0.1:{taken_port} was taken"
+        )) && logs.contains("[taken/0] organism: restarted on public port"),
+        "{logs}"
     );
 }
 

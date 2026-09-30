@@ -30,7 +30,7 @@ Bumping celld means updating the version and hashes in `nix/celld.nix`, `CELLD_V
 
 `organismctl` is an orchestrator for [celld](https://github.com/denoland/celld) (self-hosted, distributed Durable Objects) that makes it easy to run more than one application at once.
 
-organismd runs as `organismctl daemon --config <file.jsonc>` with bucket credentials in `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`. `src/celld.rs` is the only module that invokes celld; `src/supervisor.rs` owns the Apps and their Nodes; `src/api.rs` is the HTTP/JSON API served on the Unix socket.
+organismd runs as `organismctl daemon --config <file.jsonc>` with bucket credentials in `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`. `src/celld.rs` is the only module that invokes celld; `src/supervisor.rs` owns the Apps and their Nodes; `src/api.rs` is the HTTP/JSON API served on the Unix socket, by default `$XDG_RUNTIME_DIR/organism/organismd.sock`, else `$XDG_STATE_HOME/organism/run/organismd.sock`; its directory must be private (0700) and owned by the daemon's user.
 
 Use the vocabulary in `CONTEXT.md` (App, Node, Prefix, Artifact, Commit, …) in code, docs, and discussion. Architectural decisions and their rationale live in `docs/adr/`; read them before changing how Apps are isolated, deployed, or configured.
 

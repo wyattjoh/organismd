@@ -9,6 +9,8 @@ use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -25,6 +27,7 @@ const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
 /// How much longer than celld's own bound organismd waits before SIGKILL.
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
 const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Settings organism controls. They are removed from the inherited
 /// environment so the daemon's own environment can't override a Node's
@@ -170,7 +173,7 @@ impl Celld {
         let (exit_tx, exit) = watch::channel(None);
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
+        let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
             if let Some(address) = internal_address(line) {
                 internal_tx.send_if_modified(|internal| internal.replace(address).is_none());
             }
@@ -178,21 +181,32 @@ impl Celld {
         // celld binds its public listener only once the App has a Deployment,
         // so a port that was free when organismd picked it can be taken by
         // then. Name that failure instead of leaving a bare exit code.
-        let (failure_tx, failure) = watch::channel(None);
+        let failure = Arc::new(Mutex::new(None));
+        let lost_public_port = Arc::new(AtomicBool::new(false));
         let bind_error = format!("Error: bind --listen {}", spec.public);
         let taken = format!(
-            "public port {} was taken by another process before celld could bind it; delete and recreate the App",
+            "public port {} was taken by another process before celld could bind it",
             spec.public
         );
+        let (failure_sink, lost_sink) = (failure.clone(), lost_public_port.clone());
         let failure_prefix = prefix.clone();
-        tokio::spawn(pass_through(stderr, prefix.clone(), true, move |line| {
+        let stderr = tokio::spawn(pass_through(stderr, prefix.clone(), true, move |line| {
             if line == bind_error {
                 log_line(true, &failure_prefix, &format!("organism: {taken}"));
-                failure_tx.send_replace(Some(taken.clone()));
+                *failure_sink.lock().unwrap() = Some(taken.clone());
+                lost_sink.store(true, Ordering::SeqCst);
             }
         }));
         tokio::spawn(async move {
             let status = child.wait().await;
+            // Publish the exit only once the Node's last words are read, so a
+            // watcher sees why it exited. Output held open by a straggling
+            // descendant doesn't hold the exit back for long.
+            let _ = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, async {
+                let _ = stdout.await;
+                let _ = stderr.await;
+            })
+            .await;
             match &status {
                 Ok(status) => {
                     log_line(false, &prefix, &format!("organism: node exited ({status})"))
@@ -210,6 +224,7 @@ impl Celld {
             internal,
             exit,
             failure,
+            lost_public_port,
             stop_grace: self.stop_grace,
         })
     }
@@ -225,7 +240,8 @@ pub struct Node {
     /// `Some` once the process has exited; the inner value is `None` when its
     /// status couldn't be read.
     exit: watch::Receiver<Option<Option<ExitStatus>>>,
-    failure: watch::Receiver<Option<String>>,
+    failure: Arc<Mutex<Option<String>>>,
+    lost_public_port: Arc<AtomicBool>,
     stop_grace: Duration,
 }
 
@@ -240,9 +256,23 @@ impl Node {
         self.exit.borrow().is_none()
     }
 
-    /// Why the Node failed, when organismd recognizes the cause.
+    /// Why the Node failed, when organismd knows the cause.
     pub fn failure(&self) -> Option<String> {
-        self.failure.borrow().clone()
+        self.failure.lock().unwrap().clone()
+    }
+
+    pub fn set_failure(&self, failure: String) {
+        *self.failure.lock().unwrap() = Some(failure);
+    }
+
+    /// Whether celld couldn't bind the public port organismd gave it.
+    pub fn lost_public_port(&self) -> bool {
+        self.lost_public_port.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the process has exited and its output is drained.
+    pub async fn exited(&self) {
+        let _ = self.exit.clone().wait_for(Option::is_some).await;
     }
 
     pub fn exit_code(&self) -> Option<i32> {
@@ -328,7 +358,7 @@ async fn pass_through(
     }
 }
 
-fn log_line(stderr: bool, prefix: &str, line: &str) {
+pub fn log_line(stderr: bool, prefix: &str, line: &str) {
     // A closed stdout must not take the daemon down with it.
     let _ = if stderr {
         writeln!(std::io::stderr().lock(), "{prefix} {line}")
