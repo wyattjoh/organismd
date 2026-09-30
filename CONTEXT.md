@@ -1,0 +1,105 @@
+# organism
+
+Runs several celld applications side by side on one host, deployed through Alchemy, so each app gets its own isolated celld fleet without hand-managing processes, ports, or bucket layout.
+
+## Language
+
+### The system
+
+**Organism**:
+One organismd together with the bucket it owns and every App it runs.
+_Avoid_: cluster, instance, installation
+
+**organismd**:
+The long-running daemon that supervises Nodes, routes traffic, and serves the API for organismctl and Alchemy.
+_Avoid_: server, agent, controller
+
+**organismctl**:
+The command-line client for an organismd.
+_Avoid_: CLI (when the specific tool is meant)
+
+**Bucket lease**:
+The claim that makes one organismd the sole owner of a bucket.
+_Avoid_: bucket lock
+
+### Apps and their parts
+
+**App**:
+A named, isolated application that an Organism runs, owning exactly one Fleet, one Prefix, and a set of Hosts.
+_Avoid_: project, service, tenant, site
+
+**Fleet**:
+celld's term for every Node sharing one Prefix; in an Organism each App has exactly one.
+_Avoid_: cluster, pool
+
+**Node**:
+One running celld process belonging to an App's Fleet.
+_Avoid_: instance, worker, replica, process
+
+**Prefix**:
+The bucket key prefix holding all of one App's state; its name is the App's name.
+_Avoid_: namespace, folder, path
+
+**Registry**:
+The Organism's authoritative record of which Apps exist and how they are configured.
+_Avoid_: config, catalog, inventory
+
+**Host**:
+A hostname an App claims so that Ingress routes its requests to that App.
+_Avoid_: domain, route, vhost
+
+**Ingress**:
+The Organism's single front door that routes each request to an App by its Host.
+_Avoid_: proxy, gateway, load balancer, router
+
+### Code and deployments
+
+**Worker**:
+The Workers-style script code an App runs, as authored in an Alchemy stack.
+_Avoid_: script, function, service
+
+**Primary Worker**:
+The one Worker an App serves publicly and whose crons fire.
+_Avoid_: main worker, entry worker
+
+**Co-hosted Worker**:
+A Worker committed into an App alongside its Primary Worker because the Primary Worker binds it.
+_Avoid_: sidecar, secondary worker, dependency
+
+**Artifact**:
+A built Worker that has been staged with organismd but is not yet part of any App.
+_Avoid_: bundle, build, package, upload
+
+**Deployment**:
+celld's immutable, versioned copy of an App's Workers inside its Prefix.
+_Avoid_: release, rollout, publish
+
+**Version**:
+The content-derived identifier of one Deployment.
+_Avoid_: revision, tag, build number
+
+**Commit**:
+Turning Artifacts into a new Deployment of an App and making it the one the App serves.
+_Avoid_: publish, promote, release, apply
+
+**Replacement**:
+Alchemy recreating an App under a new name, which gives it a fresh, empty Prefix.
+_Avoid_: redeploy, recreate, migration
+
+### Secrets and configuration
+
+**Brokered secret**:
+A secret value that organismd holds for an App and hands to its Workers at runtime instead of writing it into a Deployment.
+_Avoid_: env secret, secret var, vault secret
+
+**App token**:
+The revocable credential a Worker presents to organismd to fetch its App's Brokered secrets.
+_Avoid_: API key, secret token
+
+**Entry wrapper**:
+The code organism places around a Worker's entry point so Brokered secrets and structured values appear in the Worker's environment.
+_Avoid_: shim, polyfill, middleware, loader
+
+**Stack lease**:
+The claim that lets exactly one Alchemy deploy of a given stack and stage change its state at a time.
+_Avoid_: state lock, deploy lock
