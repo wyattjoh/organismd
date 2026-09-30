@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::app::App;
 use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, log_line};
+use crate::registry::{Record, Registry};
 
 /// How often a Node whose public port was taken is moved to a new one before
 /// organismd gives up on it.
@@ -31,7 +32,11 @@ pub struct Supervisor {
     bucket: Bucket,
     bucket_name: String,
     data_dir: PathBuf,
+    registry: Registry,
     apps: Mutex<BTreeMap<String, Entry>>,
+    /// Held across a create's Registry write, so no two creates of one name
+    /// both write their record.
+    creating: tokio::sync::Mutex<()>,
     /// Set, under the `apps` lock, once organismd starts stopping; no Node is
     /// restarted after that.
     closing: AtomicBool,
@@ -90,35 +95,106 @@ pub struct NodeView {
 }
 
 impl Supervisor {
-    pub fn new(celld: Celld, bucket: Bucket, bucket_name: String, data_dir: PathBuf) -> Self {
+    pub fn new(
+        celld: Celld,
+        bucket: Bucket,
+        bucket_name: String,
+        data_dir: PathBuf,
+        registry: Registry,
+    ) -> Self {
         Self {
             celld,
             bucket,
             bucket_name,
             data_dir,
+            registry,
             apps: Mutex::new(BTreeMap::new()),
+            creating: tokio::sync::Mutex::new(()),
             closing: AtomicBool::new(false),
             created: AtomicU64::new(0),
         }
     }
 
-    /// Registers the App and starts its Nodes. They wait for the App's first
-    /// Deployment.
-    pub fn create(self: &Arc<Self>, app: App) -> Result<AppView, Error> {
+    /// Records the App in the Registry and starts its Nodes. They wait for
+    /// the App's first Deployment.
+    pub async fn create(self: &Arc<Self>, app: App) -> Result<AppView, Error> {
         let app = app.validated().map_err(Error::Invalid)?;
-        let mut apps = self.apps.lock().unwrap();
-        if let Some(existing) = apps.get(&app.name) {
-            return Err(Error::Conflict(if existing.deleting {
-                format!("App {} is still being deleted", app.name)
-            } else {
-                format!("App {} already exists", app.name)
-            }));
+        let _creating = self.creating.lock().await;
+        self.refuse_while_closing()?;
+        conflict(&self.apps.lock().unwrap(), &app.name)?;
+        let record = Record {
+            app,
+            version: None,
+            deleting: false,
+        };
+        self.registry.put(&record).await.map_err(Error::Internal)?;
+        let name = record.app.name.clone();
+        let started = self.start(record.app, None, true);
+        if started.is_err()
+            && let Err(error) = self.registry.remove(&name).await
+        {
+            eprintln!("organismd: App {name} failed to start and stays in the Registry: {error:#}");
         }
+        started
+    }
+
+    /// Starts the Nodes of every App the Registry holds, and finishes the
+    /// delete of every App whose record is a tombstone. An App that fails to
+    /// start is reported and skipped; it stays in the Registry. Stops once
+    /// the Bucket lease's fence fires.
+    pub async fn restore(self: &Arc<Self>, records: Vec<Record>) {
+        for Record {
+            app,
+            version,
+            deleting,
+        } in records
+        {
+            if self.registry.fence().is_cancelled() {
+                return;
+            }
+            let name = app.name.clone();
+            if deleting {
+                match self.finish_delete(&name).await {
+                    Ok(()) => println!("organismd: finished deleting App {name}"),
+                    Err(error) => {
+                        eprintln!(
+                            "organismd: could not finish deleting App {name}; delete it again: {error:#}"
+                        );
+                        // Without Nodes, so a retried delete can finish it.
+                        let entry = Entry::new(app, Vec::new(), version, self.next_created());
+                        self.apps.lock().unwrap().insert(name, entry);
+                    }
+                }
+                continue;
+            }
+            match self.start(app, version, false) {
+                Ok(_) => println!("organismd: restored App {name}"),
+                Err(error) => eprintln!(
+                    "organismd: could not restore App {name}: {}",
+                    error.message()
+                ),
+            }
+        }
+    }
+
+    /// Starts the App's Nodes and tracks them. A `fresh` App starts from
+    /// nothing; a restored one keeps its Nodes' data directories and the
+    /// Version of its last Commit.
+    fn start(
+        self: &Arc<Self>,
+        app: App,
+        version: Option<String>,
+        fresh: bool,
+    ) -> Result<AppView, Error> {
+        let mut apps = self.apps.lock().unwrap();
+        self.refuse_while_closing()?;
+        conflict(&apps, &app.name)?;
 
         // A new App starts from nothing, even if an earlier App of the same
         // name left data behind.
-        let app_dir = self.app_dir(&app.name);
-        remove_dir(&app_dir).map_err(Error::Internal)?;
+        if fresh {
+            remove_dir(&self.app_dir(&app.name)).map_err(Error::Internal)?;
+        }
         let mut allocated = allocated_ports(&apps);
         let mut nodes = Vec::with_capacity(app.nodes);
         for index in 0..app.nodes {
@@ -134,15 +210,7 @@ impl Supervisor {
                 }
             }
         }
-        let entry = Entry {
-            app,
-            nodes,
-            deleting: false,
-            created: self.created.fetch_add(1, Ordering::SeqCst),
-            version: None,
-            next_node: AtomicUsize::new(0),
-            commit: Arc::default(),
-        };
+        let entry = Entry::new(app, nodes, version, self.next_created());
         let view = entry.view();
         for (index, node) in entry.nodes.iter().enumerate() {
             self.watch_port(entry.app.name.clone(), index, node.clone());
@@ -193,10 +261,11 @@ impl Supervisor {
             .collect()
     }
 
-    /// Drains the App's Nodes, then deletes its data directories and Prefix.
-    /// A Commit in progress finishes first, so nothing is removed while
-    /// celld deploy writes; marking the App deleting refuses new Commits and
-    /// ends the running one's wait for its Nodes.
+    /// Marks the App deleted in the Registry, drains its Nodes, then deletes
+    /// its data directories, Prefix, and record. A Commit in progress
+    /// finishes first, so nothing is removed while celld deploy writes;
+    /// marking the App deleting refuses new Commits and ends the running
+    /// one's wait for its Nodes.
     pub async fn delete(&self, name: &str) -> Result<(), Error> {
         let commit = {
             let mut apps = self.apps.lock().unwrap();
@@ -213,23 +282,30 @@ impl Supervisor {
         };
         let _commit = commit.lock().await;
         // Read after the Commit ends: no Node is replaced once deleting is set.
-        let nodes = self
+        let Some((record, nodes)) = self
             .apps
             .lock()
             .unwrap()
             .get(name)
-            .map(|entry| entry.nodes.clone())
-            .unwrap_or_default();
+            .map(|entry| (entry.record(), entry.nodes.clone()))
+        else {
+            return Err(Error::NotFound(format!("App {name} does not exist")));
+        };
+        // First, so a daemon that dies part-way finishes the delete when it
+        // restarts rather than restoring the App against a partial Prefix.
+        let tombstone = Record {
+            deleting: true,
+            ..record
+        };
+        if let Err(error) = self.registry.put(&tombstone).await {
+            if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+                entry.deleting = false;
+            }
+            return Err(Error::Internal(error));
+        }
         futures::future::join_all(nodes.iter().map(|node| node.stop())).await;
 
-        let removed = async {
-            remove_dir(&self.app_dir(name))?;
-            self.bucket
-                .delete_prefix(name)
-                .await
-                .with_context(|| format!("delete Prefix {name}"))
-        }
-        .await;
+        let removed = self.finish_delete(name).await;
         let mut apps = self.apps.lock().unwrap();
         match removed {
             Ok(_) => {
@@ -246,16 +322,49 @@ impl Supervisor {
         }
     }
 
+    /// Deletes a stopped App's data directories, Prefix, and, last, its
+    /// record, so an interrupted delete leaves an App to delete again rather
+    /// than an orphaned Prefix.
+    async fn finish_delete(&self, name: &str) -> anyhow::Result<()> {
+        remove_dir(&self.app_dir(name))?;
+        self.bucket
+            .delete_prefix(name)
+            .await
+            .with_context(|| format!("delete Prefix {name}"))?;
+        self.registry.remove(name).await
+    }
+
     /// Drains every Node. Apps and their Prefixes are kept.
     pub async fn shutdown(&self) {
-        let nodes: Vec<_> = {
-            let apps = self.apps.lock().unwrap();
-            self.closing.store(true, Ordering::SeqCst);
-            apps.values()
-                .flat_map(|entry| entry.nodes.clone())
-                .collect()
-        };
+        let nodes = self.close();
         futures::future::join_all(nodes.iter().map(|node| node.stop())).await;
+    }
+
+    /// Kills every Node of every App at once, with no drain, for when
+    /// organismd no longer owns the bucket and must stop writing to it.
+    pub async fn kill(&self) {
+        let nodes = self.close();
+        futures::future::join_all(nodes.iter().map(|node| node.kill())).await;
+    }
+
+    /// Stops organismd from starting any Node, and returns every Node.
+    fn close(&self) -> Vec<Arc<Node>> {
+        let apps = self.apps.lock().unwrap();
+        self.closing.store(true, Ordering::SeqCst);
+        apps.values()
+            .flat_map(|entry| entry.nodes.clone())
+            .collect()
+    }
+
+    fn refuse_while_closing(&self) -> Result<(), Error> {
+        match self.closing.load(Ordering::SeqCst) {
+            true => Err(Error::Conflict("organismd is stopping".to_string())),
+            false => Ok(()),
+        }
+    }
+
+    fn next_created(&self) -> u64 {
+        self.created.fetch_add(1, Ordering::SeqCst)
     }
 
     /// celld binds its public port only once the App has a Deployment, so a
@@ -341,7 +450,50 @@ impl Supervisor {
     }
 }
 
+impl Error {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Invalid(message) | Self::NotFound(message) | Self::Conflict(message) => {
+                message.clone()
+            }
+            Self::Internal(error) => format!("{error:#}"),
+        }
+    }
+}
+
+/// Refuses a name an App, even one still being deleted, already holds.
+fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
+    match apps.get(name) {
+        None => Ok(()),
+        Some(existing) if existing.deleting => Err(Error::Conflict(format!(
+            "App {name} is still being deleted"
+        ))),
+        Some(_) => Err(Error::Conflict(format!("App {name} already exists"))),
+    }
+}
+
 impl Entry {
+    fn new(app: App, nodes: Vec<Arc<Node>>, version: Option<String>, created: u64) -> Self {
+        Self {
+            app,
+            nodes,
+            deleting: false,
+            created,
+            version,
+            next_node: AtomicUsize::new(0),
+            commit: Arc::default(),
+        }
+    }
+
+    /// The App's Registry record.
+    fn record(&self) -> Record {
+        Record {
+            app: self.app.clone(),
+            version: self.version.clone(),
+            deleting: false,
+        }
+    }
+
     fn view(&self) -> AppView {
         AppView {
             name: self.app.name.clone(),

@@ -1,5 +1,6 @@
-//! organismd: loads the config, checks celld, serves the API and Ingress,
-//! and drains every Node when it stops.
+//! organismd: loads the config, checks celld, takes the Bucket lease,
+//! restores the Registry, serves the API and Ingress, and drains every Node
+//! when it stops, or kills them all when it loses the lease.
 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
@@ -13,6 +14,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
 use crate::config::{Config, Credentials};
+use crate::lease::Lease;
+use crate::registry::Registry;
 use crate::supervisor::Supervisor;
 use crate::{api, ingress};
 
@@ -25,58 +28,136 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     celld::check_version(&config.celld.version)?;
     let credentials = Credentials::from_env()?;
     let bucket = Bucket::new(&config, &credentials).context("configure the bucket client")?;
-    let celld = Celld::new(&config, credentials)?;
+    let lease = Lease::acquire(
+        bucket.clone(),
+        &config.bucket,
+        Duration::from_secs(config.lease.ttl_seconds),
+    )
+    .await?;
+    // From the moment the lease is taken, so a slow startup can't outlive it.
+    let renewal = lease.spawn_renewal();
+    let served = serve(
+        &config,
+        credentials,
+        bucket.fenced(lease.fence()),
+        lease.clone(),
+    )
+    .await;
+    renewal.abort();
+    lease.release().await;
+    served?;
+    println!("organismd: stopped");
+    Ok(())
+}
+
+/// Runs the Organism while organismd holds the Bucket lease. The moment the
+/// lease's fence fires, in any phase, every Node of every App is killed at
+/// once, with no handoff, and no Node starts again.
+async fn serve(
+    config: &Config,
+    credentials: Credentials,
+    bucket: Bucket,
+    lease: Arc<Lease>,
+) -> anyhow::Result<()> {
+    let fence = lease.fence();
+    let celld = Celld::new(config, credentials)?;
     let listener = bind_socket(&config.api.socket)?;
     let ingress_listener = TcpListener::bind(config.ingress.listen)
         .await
         .with_context(|| format!("listen for Ingress on {}", config.ingress.listen))?;
     let ingress_address = ingress_listener.local_addr()?;
+    let registry = Registry::new(bucket.clone());
     let supervisor = Arc::new(Supervisor::new(
         celld,
         bucket,
         config.bucket.clone(),
         config.data_dir.clone(),
+        registry.clone(),
     ));
+    let killer = tokio::spawn({
+        let fence = fence.clone();
+        let lease = lease.clone();
+        let supervisor = supervisor.clone();
+        async move {
+            fence.cancelled().await;
+            if let Err(error) = lease.check() {
+                eprintln!("organismd: {error:#}; killing every Node");
+            }
+            supervisor.kill().await;
+        }
+    });
 
-    println!(
-        "organismd: celld {} on bucket {}, API on {}, Ingress on {ingress_address}",
-        config.celld.version,
-        config.bucket,
-        config.api.socket.display()
-    );
-    let health_checks = ingress::spawn_health_checks(supervisor.clone());
-    let (stop_ingress, ingress_stopped) = tokio::sync::oneshot::channel::<()>();
-    let mut ingress = tokio::spawn(
-        axum::serve(ingress_listener, ingress::router(supervisor.clone()))
-            .with_graceful_shutdown(async {
-                let _ = ingress_stopped.await;
-            })
-            .into_future(),
-    );
-    let served = tokio::select! {
-        served = axum::serve(listener, api::router(supervisor.clone()))
-            .with_graceful_shutdown(shutdown_requested()) => served.context("serve the API"),
-        stopped = &mut ingress => Err(match stopped {
-            Ok(Ok(())) => anyhow::anyhow!("Ingress stopped unexpectedly"),
-            Ok(Err(error)) => anyhow::Error::from(error).context("serve Ingress"),
-            Err(error) => anyhow::Error::from(error).context("serve Ingress"),
-        }),
-    };
+    let served = async {
+        let records = registry.load().await?;
+        lease.check()?;
+        tokio::select! {
+            _ = supervisor.restore(records) => {}
+            _ = fence.cancelled() => {}
+        }
+        lease.check()?;
+        println!(
+            "organismd: celld {} on bucket {}, API on {}, Ingress on {ingress_address}",
+            config.celld.version,
+            config.bucket,
+            config.api.socket.display()
+        );
+        let health_checks = ingress::spawn_health_checks(supervisor.clone());
+        let (stop_ingress, ingress_stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut ingress = tokio::spawn(
+            axum::serve(ingress_listener, ingress::router(supervisor.clone()))
+                .with_graceful_shutdown(async {
+                    let _ = ingress_stopped.await;
+                })
+                .into_future(),
+        );
+        let stop = {
+            let fence = fence.clone();
+            async move {
+                tokio::select! {
+                    _ = shutdown_requested() => {}
+                    _ = fence.cancelled() => {}
+                }
+            }
+        };
+        let served = tokio::select! {
+            served = axum::serve(listener, api::router(supervisor.clone()))
+                .with_graceful_shutdown(stop) => served.context("serve the API"),
+            stopped = &mut ingress => Err(match stopped {
+                Ok(Ok(())) => anyhow::anyhow!("Ingress stopped unexpectedly"),
+                Ok(Err(error)) => anyhow::Error::from(error).context("serve Ingress"),
+                Err(error) => anyhow::Error::from(error).context("serve Ingress"),
+            }),
+        };
 
-    let _ = stop_ingress.send(());
-    if tokio::time::timeout(INGRESS_DRAIN_TIMEOUT, &mut ingress)
-        .await
-        .is_err()
-    {
-        ingress.abort();
+        let _ = stop_ingress.send(());
+        if tokio::time::timeout(INGRESS_DRAIN_TIMEOUT, &mut ingress)
+            .await
+            .is_err()
+        {
+            ingress.abort();
+        }
+        health_checks.abort();
+        served
     }
-    health_checks.abort();
-    println!("organismd: stopping every Node");
-    supervisor.shutdown().await;
+    .await;
+
+    if !fence.is_cancelled() {
+        println!("organismd: stopping every Node");
+        // A drain that outlasts the lease becomes a kill.
+        tokio::select! {
+            _ = supervisor.shutdown() => {}
+            _ = fence.cancelled() => {}
+        }
+    }
+    if fence.is_cancelled() {
+        supervisor.kill().await;
+    }
+    killer.abort();
     let _ = std::fs::remove_file(&config.api.socket);
-    served?;
-    println!("organismd: stopped");
-    Ok(())
+    match lease.check() {
+        Err(error) => Err(error),
+        Ok(()) => served,
+    }
 }
 
 fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {

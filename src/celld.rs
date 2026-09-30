@@ -434,6 +434,18 @@ impl Node {
         let _ = exit.wait_for(Option::is_some).await;
     }
 
+    /// Kills the Node's process group at once, with no drain, and waits for
+    /// it to exit.
+    pub async fn kill(&self) {
+        if self.running() {
+            // SAFETY: kill has no memory-safety preconditions.
+            unsafe {
+                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        self.exited().await;
+    }
+
     fn signal(&self, signal: libc::c_int) {
         if self.running() {
             // SAFETY: kill has no memory-safety preconditions.

@@ -10,6 +10,7 @@ use anyhow::{Context, anyhow};
 use super::{Error, Supervisor};
 use crate::artifact::{self, Artifact};
 use crate::celld::log_line;
+use crate::lease;
 
 /// How long a Commit waits for every Node to serve the new Version. A first
 /// Commit includes the Nodes noticing their first Deployment and starting it.
@@ -38,14 +39,25 @@ impl Supervisor {
         self.live_entry(name, |_| ())?;
 
         let artifact = self.load_artifact(id).await?;
-        let version = self
-            .deploy(name, &artifact)
+        // celld deploy writes to the bucket, so it is killed the moment the
+        // Bucket lease's fence fires.
+        let version = lease::guard(self.bucket.fence(), self.deploy(name, &artifact))
             .await
             .with_context(|| format!("Commit Artifact {id} to App {name}"))
             .map_err(Error::Internal)?;
 
         // The Deployment is the App's now, whether or not every Node adopts it.
-        self.live_entry(name, |entry| entry.version = Some(version.clone()))?;
+        let record = self.live_entry(name, |entry| {
+            entry.version = Some(version.clone());
+            entry.record()
+        })?;
+        if let Err(error) = self.registry.put(&record).await {
+            log_line(
+                true,
+                &format!("[{name}]"),
+                &format!("organism: could not record Version {version} in the Registry: {error:#}"),
+            );
+        }
         self.converge(name, &version).await?;
         Ok(version)
     }

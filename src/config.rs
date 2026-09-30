@@ -24,6 +24,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub api: ApiConfig,
+    #[serde(default)]
+    pub lease: LeaseConfig,
     pub ingress: IngressConfig,
     pub celld: CelldConfig,
     pub budget: Budget,
@@ -41,6 +43,24 @@ impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             socket: default_socket(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeaseConfig {
+    /// How long the Bucket lease outlives its last renewal, and so how long a
+    /// crashed daemon blocks another from taking over the bucket. organismd
+    /// renews it every third of this.
+    #[serde(default = "default_lease_ttl_seconds")]
+    pub ttl_seconds: u64,
+}
+
+impl Default for LeaseConfig {
+    fn default() -> Self {
+        Self {
+            ttl_seconds: default_lease_ttl_seconds(),
         }
     }
 }
@@ -102,6 +122,9 @@ impl Config {
         if self.region.is_empty() {
             bail!("region: must not be empty");
         }
+        if self.lease.ttl_seconds < 3 {
+            bail!("lease.ttlSeconds: must be at least 3");
+        }
         if self.celld.version.is_empty() {
             bail!("celld.version: must not be empty");
         }
@@ -152,6 +175,10 @@ impl Credentials {
         }
         env
     }
+}
+
+fn default_lease_ttl_seconds() -> u64 {
+    30
 }
 
 fn default_region() -> String {

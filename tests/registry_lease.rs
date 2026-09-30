@@ -1,0 +1,250 @@
+//! The Registry in the bucket brings the Organism back after a restart, and
+//! the Bucket lease keeps a second organismd off the same bucket.
+
+mod harness;
+
+use std::io::Write as _;
+use std::os::unix::net::UnixStream;
+use std::thread;
+use std::time::Duration;
+
+use harness::{DaemonConfig, Harness, process_alive, wait_until};
+use serde_json::{Value, json};
+
+const NODE_TIMEOUT: Duration = Duration::from_secs(30);
+const LEASE_TTL: Duration = Duration::from_secs(6);
+/// organismd's clock-skew margin, a sixth of the TTL, which a daemon taking
+/// over waits past the expiry it reads.
+const SKEW_MARGIN: Duration = Duration::from_secs(1);
+
+fn create_app(daemon: &harness::Daemon, name: &str) -> Value {
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": name, "hosts": [format!("{name}.test")] })),
+    );
+    assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
+    body
+}
+
+fn short_lease() -> DaemonConfig {
+    DaemonConfig {
+        lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+        ..DaemonConfig::default()
+    }
+}
+
+/// Waits until the App's only Node is running, returning its pid.
+fn running_node(daemon: &harness::Daemon, name: &str) -> u32 {
+    wait_until(&format!("App {name}'s Node to run"), NODE_TIMEOUT, || {
+        let (status, app) = daemon.request("GET", &format!("/apps/{name}"), None);
+        assert_eq!(status, 200, "get {name}: {app}\n{}", daemon.logs());
+        let node = &app["nodes"][0];
+        (node["running"] == true).then(|| node["pid"].as_u64().unwrap() as u32)
+    })
+}
+
+#[test]
+fn a_restarted_daemon_restores_every_app_from_the_registry() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = harness.daemon(&bucket);
+    create_app(&first, "shop");
+    create_app(&first, "blog");
+    let mut records = bucket.keys("_organism/apps");
+    records.sort();
+    assert_eq!(
+        records,
+        ["_organism/apps/blog.json", "_organism/apps/shop.json"]
+    );
+    first.stop();
+
+    // A clean stop hands the lease back, so a new daemon, here with a data
+    // directory of its own as on a fresh host, starts at once.
+    let second = harness.daemon(&bucket);
+    let (status, body) = second.request("GET", "/status", None);
+    assert_eq!(status, 200);
+    let names: Vec<_> = body["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|app| app["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["blog", "shop"], "{}", second.logs());
+    let (_, shop) = second.request("GET", "/apps/shop", None);
+    assert_eq!(shop["hosts"], json!(["shop.test"]));
+    assert!(process_alive(running_node(&second, "shop")));
+    assert!(process_alive(running_node(&second, "blog")));
+
+    // Deleting an App removes its record, so it stays gone.
+    let (status, _) = second.request("DELETE", "/apps/blog", None);
+    assert_eq!(status, 204, "{}", second.logs());
+    assert_eq!(bucket.keys("_organism/apps"), ["_organism/apps/shop.json"]);
+}
+
+#[test]
+fn a_second_daemon_on_the_same_bucket_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let first = harness.daemon(&bucket);
+    create_app(&first, "shop");
+
+    let output = harness.daemon_refusal(&bucket, DaemonConfig::default());
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "bucket {} is leased by another organismd",
+            bucket.name
+        )),
+        "{stderr}"
+    );
+    // The refused daemon touched nothing the first one runs.
+    let (status, _) = first.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200);
+    assert!(process_alive(running_node(&first, "shop")));
+}
+
+#[test]
+fn a_crashed_daemons_lease_expires_and_another_daemon_takes_over() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut crashed = harness.daemon_with(&bucket, short_lease());
+    create_app(&crashed, "shop");
+    let old_pid = running_node(&crashed, "shop");
+    crashed.kill();
+    // Its Nodes die with it.
+    wait_until("the crashed daemon's Node to exit", NODE_TIMEOUT, || {
+        (!process_alive(old_pid)).then_some(())
+    });
+
+    // Until the crashed daemon's lease runs out, no one may take over.
+    let output = harness.daemon_refusal(&bucket, short_lease());
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("is leased by another organismd"),
+        "{stderr}"
+    );
+
+    thread::sleep(LEASE_TTL + SKEW_MARGIN);
+    let successor = harness.daemon_with(&bucket, short_lease());
+    let pid = running_node(&successor, "shop");
+    assert_ne!(pid, old_pid);
+    assert!(process_alive(pid));
+}
+
+#[test]
+fn a_daemon_that_loses_its_lease_kills_every_node_and_stops() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = harness.daemon(&bucket);
+    let (status, body) = first.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "shop", "hosts": ["shop.test"], "nodes": 2 })),
+    );
+    assert_eq!(status, 201, "{body}");
+    first.stop();
+
+    // Every Node of an App restored from the Registry, not only of one
+    // created through this daemon.
+    let mut daemon = harness.daemon_with(&bucket, short_lease());
+    let pids: Vec<u32> = wait_until("shop's Nodes to run", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        let nodes = app["nodes"].as_array()?;
+        (nodes.len() == 2 && nodes.iter().all(|node| node["running"] == true)).then(|| {
+            nodes
+                .iter()
+                .map(|node| node["pid"].as_u64().unwrap() as u32)
+                .collect()
+        })
+    });
+
+    // Another daemon's write replaces the lease, so the next renewal fails
+    // its condition.
+    bucket.put(
+        "_organism/lease.json",
+        r#"{"holder":"another daemon","expiresAt":99999999999999}"#,
+    );
+
+    // Well within the TTL, and far shorter than a Node's drain grace.
+    let status = daemon.wait(LEASE_TTL);
+    assert!(!status.success());
+    for pid in pids {
+        assert!(!process_alive(pid), "Node {pid} survived");
+    }
+    let logs = daemon.logs();
+    assert!(logs.contains("lost the Bucket lease"), "{logs}");
+    assert!(!logs.contains("stopping every Node"), "{logs}");
+}
+
+#[test]
+fn a_restarted_daemon_finishes_an_interrupted_delete() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = harness.daemon(&bucket);
+    create_app(&first, "shop");
+    create_app(&first, "blog");
+    first.stop();
+
+    // A daemon died after marking shop deleted and deleting part of its
+    // Prefix.
+    bucket.put(
+        "_organism/apps/shop.json",
+        r#"{"app":{"name":"shop","hosts":["shop.test"]},"deleting":true}"#,
+    );
+    bucket.put("shop/leftover", "data");
+
+    let second = harness.daemon(&bucket);
+    let (status, _) = second.request("GET", "/apps/shop", None);
+    assert_eq!(status, 404, "{}", second.logs());
+    assert!(bucket.keys("shop").is_empty());
+    assert_eq!(bucket.keys("_organism/apps"), ["_organism/apps/blog.json"]);
+    assert!(process_alive(running_node(&second, "blog")));
+}
+
+#[test]
+fn a_fence_mid_delete_stops_every_bucket_write() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..short_lease()
+        },
+    );
+    create_app(&daemon, "shop");
+    running_node(&daemon, "shop");
+    bucket.put("shop/data", "kept");
+
+    // The bucket stops answering organismd, so its lease renewals hang until
+    // the fence fires, while a delete is under way.
+    proxy.stall();
+    let record = bucket
+        .get("_organism/apps/shop.json")
+        .expect("shop's record");
+    let mut keys = bucket.keys("shop");
+    keys.sort();
+    let mut delete = UnixStream::connect(&daemon.socket).expect("connect to organismd");
+    write!(
+        delete,
+        "DELETE /apps/shop HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    daemon.wait_for_log("killing every Node", LEASE_TTL * 2);
+
+    // Once the bucket answers again, nothing organismd started before the
+    // fence may land.
+    proxy.resume();
+    assert!(!daemon.wait(LEASE_TTL).success());
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(bucket.get("_organism/apps/shop.json"), Some(record));
+    let mut after = bucket.keys("shop");
+    after.sort();
+    assert_eq!(after, keys);
+    drop(delete);
+}

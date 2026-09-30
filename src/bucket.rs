@@ -1,14 +1,22 @@
 //! organismd's own view of the Organism's bucket.
 
 use futures::{StreamExt, TryStreamExt};
-use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Credentials};
+use crate::lease;
 
+/// S3's limit on keys per DeleteObjects request.
+const DELETE_BATCH: usize = 1000;
+
+#[derive(Clone)]
 pub struct Bucket {
     store: AmazonS3,
+    /// The Bucket lease's fence; every write through [`Bucket`] runs under it.
+    fence: CancellationToken,
 }
 
 impl Bucket {
@@ -17,7 +25,10 @@ impl Bucket {
             .with_bucket_name(&config.bucket)
             .with_region(&config.region)
             .with_access_key_id(&credentials.access_key_id)
-            .with_secret_access_key(&credentials.secret_access_key);
+            .with_secret_access_key(&credentials.secret_access_key)
+            // The Registry's Bucket lease relies on If-Match writes, as
+            // celld's own leases do.
+            .with_conditional_put(S3ConditionalPut::ETagMatch);
         if let Some(token) = &credentials.session_token {
             builder = builder.with_token(token);
         }
@@ -30,12 +41,32 @@ impl Bucket {
         }
         Ok(Self {
             store: builder.build()?,
+            fence: CancellationToken::new(),
         })
     }
 
+    /// The same bucket, with every write fenced by the Bucket lease.
+    pub fn fenced(self, fence: CancellationToken) -> Self {
+        Self { fence, ..self }
+    }
+
+    /// The object store behind the bucket, for the Bucket lease itself,
+    /// whose writes are conditional rather than fenced.
+    pub fn store(&self) -> &AmazonS3 {
+        &self.store
+    }
+
+    /// The fence every write through this bucket runs under.
+    pub fn fence(&self) -> &CancellationToken {
+        &self.fence
+    }
+
     pub async fn put(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
-        self.store.put(&Path::from(key), bytes.into()).await?;
-        Ok(())
+        lease::guard(&self.fence, async {
+            self.store.put(&Path::from(key), bytes.into()).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// The object at `key`, or `None` when there is none.
@@ -47,19 +78,29 @@ impl Bucket {
         }
     }
 
-    /// Deletes every object under `prefix/`. Listing is segment-based, so the
-    /// Prefix `app` never matches keys of a sibling Prefix such as `app-2`.
+    /// Deletes every object under `prefix/`, one batch at a time, each only
+    /// while organismd still holds the lease. Listing is segment-based, so
+    /// the Prefix `app` never matches keys of a sibling Prefix such as
+    /// `app-2`.
     pub async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
-        let locations = self
+        let locations: Vec<_> = self
             .store
             .list(Some(&Path::from(prefix)))
             .map_ok(|meta| meta.location)
-            .boxed();
-        let deleted = self
-            .store
-            .delete_stream(locations)
-            .try_collect::<Vec<_>>()
+            .try_collect()
             .await?;
-        Ok(deleted.len())
+        for batch in locations.chunks(DELETE_BATCH) {
+            let batch: Vec<_> = batch.iter().cloned().map(Ok).collect();
+            let batch = futures::stream::iter(batch).boxed();
+            lease::guard(&self.fence, async {
+                self.store
+                    .delete_stream(batch)
+                    .try_collect::<Vec<_>>()
+                    .await?;
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(locations.len())
     }
 }

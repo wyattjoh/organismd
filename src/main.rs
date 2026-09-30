@@ -8,6 +8,8 @@ mod config;
 mod daemon;
 mod http;
 mod ingress;
+mod lease;
+mod registry;
 mod supervisor;
 
 use std::path::PathBuf;

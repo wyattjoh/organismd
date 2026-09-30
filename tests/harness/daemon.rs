@@ -27,6 +27,10 @@ pub struct DaemonConfig {
     pub celld_version: String,
     /// The mode of the directory holding the API socket.
     pub socket_dir_mode: u32,
+    /// The Bucket lease's TTL; unset keeps organismd's default.
+    pub lease_ttl_seconds: Option<u64>,
+    /// The bucket endpoint, such as a [`super::Proxy`]'s; unset means MinIO.
+    pub endpoint: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -34,6 +38,8 @@ impl Default for DaemonConfig {
         Self {
             celld_version: CELLD_VERSION.to_string(),
             socket_dir_mode: 0o700,
+            lease_ttl_seconds: None,
+            endpoint: None,
         }
     }
 }
@@ -128,9 +134,9 @@ impl Harness {
         )
         .expect("set the socket dir mode");
         let path = dir.join("config.jsonc");
-        let body = json!({
+        let mut body = json!({
             "bucket": bucket.name,
-            "endpoint": self.minio.endpoint,
+            "endpoint": config.endpoint.as_ref().unwrap_or(&self.minio.endpoint),
             "region": self.minio.region,
             "dataDir": dir.join("data"),
             "api": { "socket": socket_path(dir) },
@@ -138,6 +144,9 @@ impl Harness {
             "celld": { "version": config.celld_version },
             "budget": { "memoryMb": 2048, "placementWeight": 4 },
         });
+        if let Some(ttl) = config.lease_ttl_seconds {
+            body["lease"] = json!({ "ttlSeconds": ttl });
+        }
         let text = format!("// Written by the integration harness.\n{body:#}\n");
         std::fs::write(&path, text).expect("write the daemon config");
 
@@ -273,6 +282,29 @@ impl Daemon {
             }
             thread::sleep(Duration::from_millis(100));
         };
+        self.exit = Some(status);
+        status
+    }
+}
+
+impl Daemon {
+    /// Waits for organismd to exit on its own, failing the test after
+    /// `timeout`.
+    pub fn wait(&mut self, timeout: Duration) -> ExitStatus {
+        let status = wait_until("organismd to exit", timeout, || {
+            self.child.try_wait().unwrap()
+        });
+        self.exit = Some(status);
+        status
+    }
+
+    /// Kills organismd with SIGKILL, as a crash would, and waits for it.
+    pub fn kill(&mut self) -> ExitStatus {
+        if let Some(status) = self.exit {
+            return status;
+        }
+        self.child.kill().expect("kill organismd");
+        let status = self.child.wait().expect("wait for organismd");
         self.exit = Some(status);
         status
     }

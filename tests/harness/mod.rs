@@ -10,13 +10,17 @@
 #![allow(dead_code)]
 
 mod daemon;
+mod proxy;
 
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
 pub use daemon::{Daemon, DaemonConfig};
+#[allow(unused_imports)]
+pub use proxy::Proxy;
 
 use std::env;
-use std::process::{Command, Output};
+use std::io::Write as _;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -95,6 +99,34 @@ impl TestBucket {
             .filter_map(|line| line.strip_prefix(&root))
             .map(str::to_string)
             .collect()
+    }
+
+    /// The object at `key`, if there is one.
+    pub fn get(&self, key: &str) -> Option<String> {
+        let output = mc(&["cat", &format!("{MC_ALIAS}/{}/{key}", self.name)]);
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Writes `body` to `key`, as another writer to the bucket would.
+    pub fn put(&self, key: &str, body: &str) {
+        let mut child = Command::new("mc")
+            .args(["pipe", &format!("{MC_ALIAS}/{}/{key}", self.name)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to run mc; run the integration tests through `devenv test`");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .expect("write to mc pipe");
+        let output = child.wait_with_output().expect("wait for mc pipe");
+        assert_success("mc pipe", &output);
     }
 }
 

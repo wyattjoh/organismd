@@ -1,0 +1,323 @@
+//! The Bucket lease: the record under `_organism/` that makes one organismd
+//! the sole owner of a bucket (ADR 0006). It is taken and renewed with
+//! conditional writes, so of two daemons racing for it exactly one wins, and
+//! it names an expiry, so a lease left by a crashed daemon runs out.
+//!
+//! The expiry in the record is wall-clock time, and hosts' clocks drift, so
+//! both sides keep a clock-skew margin of a sixth of the TTL: a daemon taking
+//! the lease over waits until the margin past the expiry it reads, and the
+//! holder fences itself the margin before that expiry by its own monotonic
+//! clock, even when its storage requests hang. Hosts sharing a bucket must
+//! keep their clocks within that margin of each other.
+//!
+//! The moment organismd stops holding the lease its fence token is
+//! cancelled. Every long-running path watches it, and every write to the
+//! bucket runs under [`guard`], so nothing mutates the bucket once another
+//! daemon may own it.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, bail};
+use object_store::path::Path;
+use object_store::{
+    ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::bucket::Bucket;
+
+const LEASE: &str = "_organism/lease.json";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    holder: String,
+    /// Milliseconds since the Unix epoch; 0 once the holder released it.
+    expires_at: u64,
+}
+
+pub struct Lease {
+    bucket: Bucket,
+    bucket_name: String,
+    holder: String,
+    ttl: Duration,
+    state: watch::Sender<State>,
+    fence: CancellationToken,
+}
+
+#[derive(Clone)]
+struct State {
+    /// The version organismd last wrote, which the next write must replace.
+    version: UpdateVersion,
+    /// When organismd stops trusting the lease: the TTL less the clock-skew
+    /// margin after the start of the write that set it, by this host's
+    /// monotonic clock.
+    fence: Instant,
+    /// Why organismd no longer holds the lease. Once set, it never clears.
+    lost: Option<String>,
+}
+
+enum WriteError {
+    /// Someone else has written the lease since organismd last did.
+    Lost,
+    Failed(anyhow::Error),
+}
+
+/// How far apart two hosts' clocks may be; see the module docs.
+fn clock_skew_margin(ttl: Duration) -> Duration {
+    ttl / 6
+}
+
+impl Lease {
+    /// Takes the lease, or refuses while another organismd may still hold it.
+    pub async fn acquire(
+        bucket: Bucket,
+        bucket_name: &str,
+        ttl: Duration,
+    ) -> anyhow::Result<Arc<Self>> {
+        let path = Path::from(LEASE);
+        let mode = match bucket.store().get(&path).await {
+            Err(object_store::Error::NotFound { .. }) => PutMode::Create,
+            Err(error) => return Err(error).context("read the Bucket lease"),
+            Ok(result) => {
+                let version = UpdateVersion {
+                    e_tag: result.meta.e_tag.clone(),
+                    version: result.meta.version.clone(),
+                };
+                let body = result.bytes().await.context("read the Bucket lease")?;
+                // An unreadable lease can't name a live holder, so it is taken
+                // over like an expired one.
+                if let Ok(record) = serde_json::from_slice::<Record>(&body)
+                    && record.expires_at != 0
+                {
+                    let free_at = record.expires_at + clock_skew_margin(ttl).as_millis() as u64;
+                    let remaining = free_at.saturating_sub(now_ms());
+                    if remaining > 0 {
+                        bail!(
+                            "bucket {bucket_name} is leased by another organismd ({}) for {:.1}s more; stop that daemon first, or, if it crashed, start again once its lease expires",
+                            record.holder,
+                            remaining as f64 / 1000.0
+                        );
+                    }
+                }
+                PutMode::Update(version)
+            }
+        };
+
+        let (state, _) = watch::channel(State {
+            version: UpdateVersion {
+                e_tag: None,
+                version: None,
+            },
+            fence: Instant::now(),
+            lost: None,
+        });
+        let lease = Arc::new(Self {
+            bucket,
+            bucket_name: bucket_name.to_string(),
+            holder: holder(),
+            ttl,
+            state,
+            fence: CancellationToken::new(),
+        });
+        match lease.write(mode, ttl).await {
+            Ok(()) => {
+                // Watches the lease until the process exits.
+                let watched = lease.clone();
+                tokio::spawn(async move {
+                    watched.watch().await;
+                    watched.fence.cancel();
+                });
+                Ok(lease)
+            }
+            Err(WriteError::Lost) => bail!(
+                "another organismd took the lease on bucket {bucket_name} first; stop that daemon first"
+            ),
+            Err(WriteError::Failed(error)) => Err(error.context("take the Bucket lease")),
+        }
+    }
+
+    /// Renews the lease every third of its TTL until it is lost. A renewal
+    /// that fails or hangs is retried on the next tick; [`Lease::fenced`]
+    /// decides when the lease has run out regardless.
+    pub fn spawn_renewal(self: &Arc<Self>) -> JoinHandle<()> {
+        let lease = self.clone();
+        tokio::spawn(async move {
+            let interval = lease.ttl / 3;
+            loop {
+                tokio::time::sleep(interval).await;
+                if lease.check().is_err() {
+                    return;
+                }
+                let version = lease.state.borrow().version.clone();
+                let written = tokio::time::timeout(
+                    interval,
+                    lease.write(PutMode::Update(version), lease.ttl),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(WriteError::Failed(anyhow::anyhow!(
+                        "timed out after {interval:?}"
+                    )))
+                });
+                match written {
+                    Ok(()) => {}
+                    Err(WriteError::Lost) => {
+                        lease.lose(format!(
+                            "lost the Bucket lease: another organismd took over bucket {}",
+                            lease.bucket_name
+                        ));
+                        return;
+                    }
+                    Err(WriteError::Failed(error)) => {
+                        eprintln!(
+                            "organismd: renewing the Bucket lease failed, retrying: {error:#}"
+                        );
+                    }
+                }
+            }
+        })
+    }
+
+    /// Whether organismd still holds the lease right now.
+    pub fn check(&self) -> anyhow::Result<()> {
+        let state = self.state.borrow();
+        if let Some(reason) = &state.lost {
+            bail!("{reason}");
+        }
+        if Instant::now() >= state.fence {
+            bail!(
+                "the Bucket lease on bucket {} expired before it could be renewed",
+                self.bucket_name
+            );
+        }
+        Ok(())
+    }
+
+    /// Cancelled once organismd no longer holds the lease, because another
+    /// daemon took it, because it ran out before a renewal landed, or
+    /// because organismd released it. [`Lease::check`] says why.
+    pub fn fence(&self) -> CancellationToken {
+        self.fence.clone()
+    }
+
+    /// Resolves once organismd no longer holds the lease.
+    async fn watch(&self) {
+        let mut state = self.state.subscribe();
+        loop {
+            if let Err(error) = self.check() {
+                self.lose(format!("{error:#}"));
+                return;
+            }
+            let fence = state.borrow_and_update().fence;
+            tokio::select! {
+                _ = tokio::time::sleep_until(fence.into()) => {}
+                _ = state.changed() => {}
+            }
+        }
+    }
+
+    /// Hands the lease back so another organismd can take it at once. Does
+    /// nothing if organismd no longer holds it.
+    pub async fn release(&self) {
+        if self.check().is_err() {
+            return;
+        }
+        let version = self.state.borrow().version.clone();
+        let released = self.write(PutMode::Update(version), Duration::ZERO).await;
+        self.lose("released the Bucket lease".to_string());
+        if let Err(WriteError::Failed(error)) = released {
+            eprintln!(
+                "organismd: releasing the Bucket lease failed; it expires in at most {}s: {error:#}",
+                self.ttl.as_secs()
+            );
+        }
+    }
+
+    fn lose(&self, reason: String) {
+        self.state.send_modify(|state| {
+            state.lost.get_or_insert(reason);
+        });
+    }
+
+    async fn write(&self, mode: PutMode, ttl: Duration) -> Result<(), WriteError> {
+        let started = Instant::now();
+        let record = Record {
+            holder: self.holder.clone(),
+            // A zero TTL releases the lease, which is free at once rather
+            // than after the clock-skew margin.
+            expires_at: match ttl.is_zero() {
+                true => 0,
+                false => now_ms() + ttl.as_millis() as u64,
+            },
+        };
+        let body = serde_json::to_vec(&record).expect("a lease record serializes");
+        let options = PutOptions {
+            mode,
+            ..PutOptions::default()
+        };
+        let written = self
+            .bucket
+            .store()
+            .put_opts(&Path::from(LEASE), PutPayload::from(body), options)
+            .await;
+        match written {
+            Ok(result) => {
+                self.state.send_modify(|state| {
+                    // A lease already given up stays given up, even if a
+                    // stalled renewal lands afterwards.
+                    if state.lost.is_some() {
+                        return;
+                    }
+                    state.version = UpdateVersion {
+                        e_tag: result.e_tag,
+                        version: result.version,
+                    };
+                    state.fence = started + ttl.saturating_sub(clock_skew_margin(ttl));
+                });
+                Ok(())
+            }
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => Err(WriteError::Lost),
+            Err(error) => Err(WriteError::Failed(error.into())),
+        }
+    }
+}
+
+/// Runs a write to the bucket only while organismd holds the lease, and
+/// abandons it, retries and all, the moment the fence fires.
+pub async fn guard<T>(
+    fence: &CancellationToken,
+    write: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let fenced = || anyhow::anyhow!("organismd no longer holds the Bucket lease");
+    if fence.is_cancelled() {
+        return Err(fenced());
+    }
+    tokio::select! {
+        biased;
+        _ = fence.cancelled() => Err(fenced()),
+        written = write => written,
+    }
+}
+
+/// Names this daemon in the lease, for the refusal another one prints.
+fn holder() -> String {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|host| host.trim().to_string())
+        .unwrap_or_else(|_| "unknown host".to_string());
+    format!("pid {} on {host}", std::process::id())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is before the Unix epoch")
+        .as_millis() as u64
+}

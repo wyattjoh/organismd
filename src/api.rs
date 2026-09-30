@@ -44,7 +44,7 @@ async fn create_app(
         Ok(body) => body,
         Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
     };
-    match supervisor.create(app) {
+    match supervisor.create(app).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(failure) => failure.into_response(),
     }
