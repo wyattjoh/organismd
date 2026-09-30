@@ -115,7 +115,7 @@ pub enum Route {
     Unknown,
     /// The App claiming the Host has no healthy Node.
     Unavailable(String),
-    Node(SocketAddr),
+    Node(Arc<Node>),
 }
 
 #[derive(Serialize)]
@@ -506,7 +506,7 @@ impl Supervisor {
             return Route::Unavailable(entry.app.name.clone());
         }
         let turn = entry.next_node.fetch_add(1, Ordering::Relaxed);
-        Route::Node(healthy[turn % healthy.len()].public)
+        Route::Node(Arc::clone(healthy[turn % healthy.len()]))
     }
 
     /// Every running Node of every App.

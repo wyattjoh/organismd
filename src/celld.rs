@@ -19,6 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Credentials};
 
@@ -32,6 +33,10 @@ const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
 /// How much longer than celld's own bound organismd waits before SIGKILL.
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
 const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a Node handing its cells off may close its own WebSockets (with
+/// a 1012 Close) before Ingress ends the ones still open, which celld's
+/// drain would otherwise wait on.
+const WEBSOCKET_HANDOFF_GRACE: Duration = Duration::from_secs(2);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -477,6 +482,7 @@ impl Celld {
             started: Instant::now(),
             restarts: 0,
             retired: AtomicBool::new(false),
+            websockets: CancellationToken::new(),
             internal,
             exit,
             failure,
@@ -504,6 +510,10 @@ pub struct Node {
     /// Set once organismd takes the Node out of service on purpose, so it
     /// is neither routed to nor restarted.
     retired: AtomicBool,
+    /// Cancelled when the Node stops, ending every WebSocket Ingress spliced
+    /// to it: celld's drain waits for its sockets to close, and a preserving
+    /// one never closes them itself.
+    websockets: CancellationToken,
     internal: watch::Receiver<Option<SocketAddr>>,
     /// `Some` once the process has exited; the inner value is `None` when its
     /// status couldn't be read.
@@ -543,6 +553,11 @@ impl Node {
 
     pub fn retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Cancelled once the Node's WebSockets must close.
+    pub fn websockets(&self) -> CancellationToken {
+        self.websockets.clone()
     }
 
     /// Asks celld's health endpoint on the public listener, records the
@@ -707,9 +722,20 @@ impl Node {
             self.signal(libc::SIGTERM);
         }
         let mut exit = self.exit.clone();
-        let exited = tokio::time::timeout(self.stop_grace, exit.wait_for(Option::is_some))
-            .await
-            .is_ok();
+        let stopped = async {
+            // A preserving Node keeps its cells' sockets open, so they end
+            // now; a handing-off one first gets to close its own with 1012.
+            if mode == Shutdown::Handoff {
+                let mut exit = self.exit.clone();
+                let _ =
+                    tokio::time::timeout(WEBSOCKET_HANDOFF_GRACE, exit.wait_for(Option::is_some))
+                        .await;
+            }
+            self.websockets.cancel();
+            let _ = exit.wait_for(Option::is_some).await;
+        };
+        let exited = tokio::time::timeout(self.stop_grace, stopped).await.is_ok();
+        self.websockets.cancel();
         if exited {
             return;
         }

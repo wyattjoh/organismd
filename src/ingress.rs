@@ -9,16 +9,24 @@
 //! side closes. Ingress never speaks the WebSocket protocol itself: a Node
 //! that stops (a drain, a replacement, a crash) ends its sockets as celld
 //! does, with a 1012 Close when it sends one and otherwise by closing the
-//! connection, and the splice ends with the Node's connection, so a stop
-//! never waits on a socket and a client reconnects to a healthy Node. Any other `Upgrade` is declined: the request reaches the Node
-//! as an ordinary one without its upgrade headers, as a server that ignores
-//! the header would answer it.
+//! connection. Each splice also belongs to the Node it was routed to and
+//! ends when that Node stops: celld's drain waits for its sockets, and a
+//! preserving one (a single-Node replacement, a delete, a daemon stop) never
+//! closes them itself, so Ingress closes the connection (the client sees
+//! 1006) instead of letting the drain wait out its deadline. A handing-off
+//! Node first gets a moment to send its own 1012 Close. Either way a client
+//! reconnects to a healthy Node. An upgrade request must carry no body: one
+//! with a nonzero `Content-Length` or a `Transfer-Encoding` gets a 400 and
+//! its connection is closed, since its body framing would otherwise be
+//! left outstanding on a switched connection. Any other `Upgrade` is
+//! declined: the request reaches the Node as an ordinary one without its
+//! upgrade headers, as a server that ignores the header would answer it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, HttpBody as _};
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{StatusCode, Version};
@@ -27,6 +35,7 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::supervisor::{Route, Supervisor};
 
@@ -77,8 +86,19 @@ async fn proxy(State(supervisor): State<Arc<Supervisor>>, request: Request) -> R
             "the request has no Host".to_string(),
         );
     };
+    let upgrade = is_websocket_upgrade(&request);
+    if upgrade && !request.body().is_end_stream() {
+        let mut response = plain(
+            StatusCode::BAD_REQUEST,
+            "a WebSocket upgrade request must not carry a body".to_string(),
+        );
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        return response;
+    }
     let mut attempt = 1;
-    let stream = loop {
+    let (stream, node) = loop {
         let node = match supervisor.route(&host) {
             Route::Unknown => {
                 return plain(StatusCode::NOT_FOUND, format!("no App claims Host {host}"));
@@ -95,8 +115,8 @@ async fn proxy(State(supervisor): State<Arc<Supervisor>>, request: Request) -> R
             }
             Route::Node(node) => node,
         };
-        match TcpStream::connect(node).await {
-            Ok(stream) => break stream,
+        match TcpStream::connect(node.public).await {
+            Ok(stream) => break (stream, node),
             Err(_) if attempt < CONNECT_ATTEMPTS => attempt += 1,
             Err(error) => {
                 return plain(
@@ -106,7 +126,8 @@ async fn proxy(State(supervisor): State<Arc<Supervisor>>, request: Request) -> R
             }
         }
     };
-    match forward(stream, &host, request).await {
+    let upgrade = upgrade.then(|| node.websockets());
+    match forward(stream, &host, request, upgrade).await {
         Ok(response) => response,
         Err(error) => plain(
             StatusCode::BAD_GATEWAY,
@@ -125,8 +146,15 @@ fn host(request: &Request) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
-async fn forward(stream: TcpStream, host: &str, mut request: Request) -> anyhow::Result<Response> {
-    let client_upgrade = is_websocket_upgrade(&request).then(|| hyper::upgrade::on(&mut request));
+/// Sends the request to the Node on `stream`. `upgrade`, given for a
+/// WebSocket upgrade, is the Node's token whose cancellation ends the splice.
+async fn forward(
+    stream: TcpStream,
+    host: &str,
+    mut request: Request,
+    upgrade: Option<CancellationToken>,
+) -> anyhow::Result<Response> {
+    let client_upgrade = upgrade.map(|stopped| (hyper::upgrade::on(&mut request), stopped));
     strip_hop_by_hop(request.headers_mut());
     if client_upgrade.is_some() {
         set_websocket_upgrade(request.headers_mut());
@@ -149,21 +177,28 @@ async fn forward(stream: TcpStream, host: &str, mut request: Request) -> anyhow:
     tokio::spawn(connection.with_upgrades());
     let mut response = sender.send_request(request).await?;
     let upgrades = match client_upgrade {
-        Some(client) if response.status() == StatusCode::SWITCHING_PROTOCOLS => {
-            Some((client, hyper::upgrade::on(&mut response)))
+        Some((client, stopped)) if response.status() == StatusCode::SWITCHING_PROTOCOLS => {
+            Some((client, hyper::upgrade::on(&mut response), stopped))
         }
         _ => None,
     };
     strip_hop_by_hop(response.headers_mut());
-    let Some((client, node)) = upgrades else {
+    let Some((client, node, stopped)) = upgrades else {
         return Ok(response.map(Body::new));
     };
     set_websocket_upgrade(response.headers_mut());
     tokio::spawn(async move {
-        let Ok((client, node)) = tokio::try_join!(client, node) else {
-            return;
+        let spliced = async {
+            let Ok((client, node)) = tokio::try_join!(client, node) else {
+                return;
+            };
+            splice(TokioIo::new(client), TokioIo::new(node)).await;
         };
-        splice(TokioIo::new(client), TokioIo::new(node)).await;
+        // Dropping the splice closes both connections.
+        tokio::select! {
+            () = spliced => {}
+            () = stopped.cancelled() => {}
+        }
     });
     Ok(response.map(|_| Body::empty()))
 }

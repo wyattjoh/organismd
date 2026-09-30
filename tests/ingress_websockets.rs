@@ -1,9 +1,10 @@
 //! WebSockets through Ingress: a Worker's own socket, a Durable Object's
-//! hibernatable one, a clean close, an unknown Host, and a Node replaced
-//! under an open socket.
+//! hibernatable one, a clean close, an unknown Host, an upgrade request
+//! carrying a body, and a Node replaced under open sockets.
 
 mod harness;
 
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,9 @@ use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, WebSocket};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a single-Node replacement may take with sockets open, well
+/// short of the 25 s celld's drain waits on a socket before giving up.
+const REPLACEMENT_BOUND: Duration = Duration::from_secs(15);
 
 /// A Worker that echoes on its own socket at `/`, and at `/room` hands the
 /// upgrade to a Durable Object that accepts it as hibernatable and answers
@@ -187,6 +191,73 @@ fn an_upgrade_to_an_unknown_host_is_refused() {
     }
 }
 
+/// Sends `head` and then `body` raw to Ingress and returns everything it
+/// answers until it closes the connection.
+fn raw(daemon: &Daemon, head: &str, body: &[u8]) -> String {
+    let mut stream = TcpStream::connect(daemon.ingress_address()).expect("connect to Ingress");
+    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut answer = Vec::new();
+    match stream.read_to_end(&mut answer) {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            panic!(
+                "Ingress kept the connection open after answering: {}",
+                String::from_utf8_lossy(&answer)
+            );
+        }
+        // A reset after the answer still closes the connection.
+        Err(_) => {}
+    }
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[test]
+fn an_upgrade_carrying_a_body_is_refused_and_closed() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    deploy(&daemon, "bodies", &["bodies.test"]);
+
+    let upgrade = "GET / HTTP/1.1\r\nHost: bodies.test\r\nConnection: Upgrade\r\n\
+                   Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                   Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
+    // Without a body, the same request upgrades.
+    let mut stream = TcpStream::connect(daemon.ingress_address()).unwrap();
+    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    stream
+        .write_all(format!("{upgrade}Content-Length: 0\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut answer = [0; 12];
+    stream.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 101");
+    drop(stream);
+
+    let answer = raw(
+        &daemon,
+        &format!("{upgrade}Content-Length: 1\r\n\r\n"),
+        b"x",
+    );
+    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    assert!(answer.contains("must not carry a body"), "{answer}");
+
+    // A chunked body whose last chunk never arrives.
+    let answer = raw(
+        &daemon,
+        &format!("{upgrade}Transfer-Encoding: chunked\r\n\r\n"),
+        b"1\r\nx\r\n",
+    );
+    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    assert!(!answer.contains("101"), "{answer}");
+}
+
 #[test]
 fn replacing_a_node_closes_its_websockets() {
     let harness = Harness::start();
@@ -199,8 +270,9 @@ fn replacing_a_node_closes_its_websockets() {
     let mut room = connect(&daemon, "live.test", "/room").expect("upgrade");
     assert_eq!(exchange(&mut room, "before"), "room 1: before");
 
-    // A changed env replaces the App's only Node. Its drain must not wait on
-    // the open sockets, and each ends as the old Node stops.
+    // A changed env replaces the App's only Node, which preserves its cells:
+    // celld's drain waits for its sockets, which it never closes itself, so
+    // Ingress must end them or the drain waits out celld's 25 s deadline.
     let started = Instant::now();
     let (status, body) = daemon.request(
         "PATCH",
@@ -209,7 +281,7 @@ fn replacing_a_node_closes_its_websockets() {
     );
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert!(
-        started.elapsed() < Duration::from_secs(60),
+        started.elapsed() < REPLACEMENT_BOUND,
         "the replacement took {:?}",
         started.elapsed()
     );
