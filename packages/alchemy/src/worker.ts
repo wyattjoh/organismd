@@ -1,7 +1,9 @@
 // The Organism provider for Alchemy's stock `Cloudflare.Worker` type (ADR
 // 0003): it builds the Worker into one module (ADR 0004) and stages it as an
 // Artifact. Its App Commits it. The Artifact also carries the Worker's Queue
-// Consumers, which celld attaches when the Worker is deployed.
+// Consumers, which celld attaches when the Worker is deployed, and the
+// manifest of its static assets, whose bodies are staged first.
+import { createHash } from "node:crypto";
 import * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
 import * as Output from "alchemy/Output";
@@ -14,6 +16,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import type * as rolldown from "rolldown";
+import { readSiteAssets, type SiteAssets, stageAssets } from "./assets.ts";
 import {
   type BindingRow,
   bindingConfig,
@@ -21,7 +24,14 @@ import {
   hostedClasses,
   refusalOf,
 } from "./bindings.ts";
-import { type BuildInput, type Built, buildWorker, compatibility, withConfig } from "./build.ts";
+import {
+  type BuildInput,
+  type Built,
+  buildWorker,
+  compatibility,
+  withAssets,
+  withConfig,
+} from "./build.ts";
 import {
   consumersOf,
   refuseUnsupported,
@@ -256,8 +266,9 @@ export const consumersWithin = (fqn: string, script: string, within: Duration.In
   );
 
 /**
- * The Worker built with its translated bindings, Queue Consumers, and env
- * vars. Its digest covers its secrets too, which the Artifact leaves out.
+ * The Worker built with its translated bindings, Queue Consumers, env
+ * vars, and static assets, which are read afresh each time. Its digest
+ * covers its secrets too, which the Artifact leaves out.
  */
 const buildWithBindings = Effect.fn(function* (
   fqn: string,
@@ -266,13 +277,26 @@ const buildWithBindings = Effect.fn(function* (
   script: string | undefined,
   consumers: readonly Record<string, unknown>[],
 ) {
-  const built = yield* build(fqn, props, rows);
   const env = workerEnv(props.env, rows);
-  return withSecrets(
-    withConfig(built, { ...bindingConfig(rows, script, consumers), ...envConfig(env) }),
-    env.secrets,
-  );
+  const configured = withConfig(yield* build(fqn, props, rows), {
+    ...bindingConfig(rows, script, consumers),
+    ...envConfig(env),
+  });
+  const site: SiteAssets | undefined =
+    props.assets === undefined ? undefined : yield* readSiteAssets(props.assets);
+  const built = site === undefined ? configured : withAssets(configured, site);
+  return { ...withSecrets(built, env.secrets), site };
 });
+
+/**
+ * A digest of the Worker's assets, which Alchemy records as `hash.assets`.
+ */
+const assetsHash = (built: Built) =>
+  built.artifact.assets === undefined
+    ? undefined
+    : createHash("sha256")
+        .update(JSON.stringify([built.artifact.config.assets, built.artifact.assets]))
+        .digest("hex");
 
 /**
  * The plan for a Worker that changes. Its `workerName` never changes in
@@ -317,6 +341,9 @@ export const WorkerLive = () =>
           yield* validateBindings(fqn, rows, script, classesOf(output));
           yield* validateEnv(fqn, props, rows);
           yield* build(fqn, props, rows);
+          if (props.assets !== undefined) {
+            yield* readSiteAssets(props.assets);
+          }
           return output;
         }),
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
@@ -364,6 +391,9 @@ export const WorkerLive = () =>
             );
           }
           const built = yield* buildWithBindings(fqn, props, rows, name, consumers);
+          if (built.site !== undefined) {
+            yield* stageAssets(client, built.site);
+          }
           const artifact = yield* client.stage(built.artifact);
           const attributes: WorkerAttributes = {
             workerId: name,
@@ -381,7 +411,7 @@ export const WorkerLive = () =>
             routes: [],
             crons: cronsOf(props, rows),
             hash: {
-              assets: undefined,
+              assets: assetsHash(built),
               bundle: artifact,
               input: built.digest,
               additionalWorkspaces: undefined,

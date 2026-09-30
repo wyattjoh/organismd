@@ -41,7 +41,6 @@ const UNSUPPORTED_WORKER_PROPS = [
   "script",
   "vite",
   "source",
-  "assets",
   "namespace",
   "version",
   "preview",
@@ -95,6 +94,47 @@ export const resolveKnown = (
 };
 
 /**
+ * Why celld can't serve the Worker's `assets` as given, or `undefined` when
+ * it can. celld's asset routing takes what Alchemy's does except the legacy
+ * `serveDirectly`, and it checks `runWorkerFirst` routes the same way.
+ */
+const assetsRefusal = (assets: unknown): string | undefined => {
+  if (assets === UNRESOLVED || typeof assets !== "object" || assets === null) {
+    return undefined;
+  }
+  const { serveDirectly, runWorkerFirst } = assets as Cloudflare.AssetsConfig;
+  if (serveDirectly !== undefined && (serveDirectly as unknown) !== UNRESOLVED) {
+    return "`assets.serveDirectly` is not supported; use `assets.runWorkerFirst`";
+  }
+  if (!Array.isArray(runWorkerFirst)) {
+    return undefined;
+  }
+  const routes = runWorkerFirst as unknown[];
+  if (routes.includes(UNRESOLVED)) {
+    return undefined;
+  }
+  const invalid = routes.find(
+    (route, index) =>
+      typeof route !== "string" ||
+      route.length === 0 ||
+      route.length > 100 ||
+      /[\\\0]/.test(route) ||
+      !(route.startsWith("/") || route.startsWith("!/")) ||
+      routes.indexOf(route) !== index,
+  );
+  if (invalid !== undefined) {
+    return `\`assets.runWorkerFirst\` route ${JSON.stringify(invalid)} is invalid; each route is unique, at most 100 characters, and starts with \`/\` or \`!/\``;
+  }
+  if (routes.length === 0 || routes.length > 100) {
+    return "`assets.runWorkerFirst` takes 1 to 100 routes";
+  }
+  if (!routes.some((route) => (route as string).startsWith("/"))) {
+    return "`assets.runWorkerFirst` needs at least one route that isn't excluded with `!`";
+  }
+  return undefined;
+};
+
+/**
  * Why an Organism can't deploy a Worker with these props, or `undefined`
  * when it can. A value that is {@link UNRESOLVED} is skipped.
  *
@@ -116,6 +156,10 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
     if (props.main.endsWith(".py")) {
       return "Python Workers are not supported";
     }
+  }
+  const assets = assetsRefusal(props.assets);
+  if (assets !== undefined) {
+    return assets;
   }
   // Besides its Durable Object classes, an Effect-native Worker exports its
   // own handlers as `default`.

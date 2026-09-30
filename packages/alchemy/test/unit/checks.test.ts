@@ -82,6 +82,29 @@ describe("refuseUnsupported", () => {
     );
   });
 
+  test("allows assets and refuses routing celld doesn't take", async () => {
+    expect(
+      await sweep([
+        worker({
+          assets: {
+            directory: "./public",
+            notFoundHandling: "404-page",
+            runWorkerFirst: ["/api/*", "!/api/docs"],
+          },
+        }),
+        worker({ assets: pending }),
+      ]),
+    ).toBeUndefined();
+    expect(
+      await sweep([worker({ assets: { directory: "./public", serveDirectly: false } })]),
+    ).toContain("Worker Api: `assets.serveDirectly` is not supported");
+    for (const routes of [["api/*"], ["/a", "/a"], ["!/a"], []]) {
+      expect(
+        await sweep([worker({ assets: { directory: "./public", runWorkerFirst: routes } })]),
+      ).toContain("Worker Api: `assets.runWorkerFirst`");
+    }
+  });
+
   test("allows env values of every kind and refuses organism's reserved names", async () => {
     expect(
       await sweep([

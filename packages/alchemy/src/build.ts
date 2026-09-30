@@ -12,7 +12,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as rolldown from "rolldown";
 import { esmExternalRequirePlugin } from "rolldown/plugins";
-import type { Artifact } from "./client.ts";
+import type { Artifact, AssetEntry } from "./client.ts";
 
 /**
  * A Worker that can't be built into a single module celld deploys.
@@ -370,6 +370,26 @@ export const withConfig = (built: Built, config: Record<string, unknown>): Built
   const artifact: Artifact = {
     ...built.artifact,
     config: { ...built.artifact.config, ...config },
+  };
+  return { artifact, digest: digestOf(artifact) };
+};
+
+/**
+ * The built Worker serving `assets` beside its code: celld's `assets` config
+ * and the manifest, whose digests change the Worker's digest.
+ *
+ * @param built - A built Worker.
+ * @param assets - celld's `assets` block and the asset manifest.
+ * @returns The Worker with its assets and its new digest.
+ */
+export const withAssets = (
+  built: Built,
+  assets: { config: Record<string, unknown>; files: AssetEntry[] },
+): Built => {
+  const artifact: Artifact = {
+    ...built.artifact,
+    config: { ...built.artifact.config, assets: assets.config },
+    assets: assets.files,
   };
   return { artifact, digest: digestOf(artifact) };
 };

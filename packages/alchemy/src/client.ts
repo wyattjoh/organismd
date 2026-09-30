@@ -79,6 +79,14 @@ export type Client = {
    */
   stage: (artifact: Artifact) => Effect.Effect<string, OrganismApiError>;
   /**
+   * The digests among `digests` whose asset bodies aren't staged yet.
+   */
+  missingAssets: (digests: string[]) => Effect.Effect<string[], OrganismApiError>;
+  /**
+   * Stages one asset body under its SHA-256 digest.
+   */
+  stageAsset: (sha256: string, body: Uint8Array) => Effect.Effect<void, OrganismApiError>;
+  /**
    * Commits a staged Artifact to the App. With `secrets`, organismd issues
    * the Deployment an App token and adds the broker URL and token as the
    * named vars.
@@ -165,13 +173,21 @@ export const STACK_LEASE_HEADER = "Organism-Stack-Lease";
 
 /**
  * A built Worker in the shape `POST /artifacts` takes: one JavaScript module,
- * wasm modules as base64, and celld `wrangler.json` keys.
+ * wasm modules as base64, celld `wrangler.json` keys, and the manifest of
+ * the static assets `config.assets` serves, whose bodies are staged first.
  */
 export type Artifact = {
   module: { name: string; content: string };
   wasm: { name: string; content: string }[];
   config: Record<string, unknown>;
+  assets?: AssetEntry[];
 };
+
+/**
+ * One static asset: its path in the asset directory, without a leading
+ * `/`, and its body's SHA-256 and size.
+ */
+export type AssetEntry = { path: string; sha256: string; size: number };
 
 /**
  * Reads the organismd URL and token from the environment.
@@ -281,9 +297,17 @@ export const make = (
           headers: {
             authorization: `Bearer ${token}`,
             ...headers,
-            ...(body === undefined ? {} : { "content-type": "application/json" }),
+            ...(body === undefined
+              ? {}
+              : {
+                  "content-type":
+                    body instanceof Uint8Array ? "application/octet-stream" : "application/json",
+                }),
           },
-          body: body === undefined ? undefined : JSON.stringify(body),
+          body:
+            body === undefined || body instanceof Uint8Array
+              ? (body as Uint8Array<ArrayBuffer> | undefined)
+              : JSON.stringify(body),
         });
         const text = await response.text();
         const parsed = text ? JSON.parse(text) : undefined;
@@ -344,6 +368,12 @@ export const make = (
       request<{ id: string }>("POST", "/artifacts", artifact).pipe(
         Effect.map((response) => response.body.id),
       ),
+    missingAssets: (digests) =>
+      request<{ missing: string[] }>("POST", "/artifacts/assets/missing", { digests }).pipe(
+        Effect.map((response) => response.body.missing),
+      ),
+    stageAsset: (sha256, body) =>
+      request("PUT", `/artifacts/assets/${sha256}`, body).pipe(Effect.asVoid),
     commit: (name, artifact, secrets) =>
       request<CommitResult>("POST", `${app(name)}/commit`, {
         artifact,
