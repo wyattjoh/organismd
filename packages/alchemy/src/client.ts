@@ -80,7 +80,47 @@ export type Client = {
    * Commits a staged Artifact to the App and returns the new Version.
    */
   commit: (name: string, artifact: string) => Effect.Effect<string, OrganismApiError>;
+  /**
+   * Takes the Stack lease of `stack` and `stage`; 409 while someone else
+   * holds it.
+   */
+  acquireStackLease: (
+    stack: string,
+    stage: string,
+    body: { ttlSeconds: number; holder: string },
+  ) => Effect.Effect<StackLease, OrganismApiError>;
+  /**
+   * Pushes the Stack lease's expiry out by its TTL.
+   */
+  renewStackLease: (
+    stack: string,
+    stage: string,
+    token: string,
+  ) => Effect.Effect<StackLease, OrganismApiError>;
+  releaseStackLease: (
+    stack: string,
+    stage: string,
+    token: string,
+  ) => Effect.Effect<void, OrganismApiError>;
 };
+
+/**
+ * A Stack lease as organismd grants it.
+ */
+export type StackLease = {
+  token: string;
+  holder: string;
+  ttlSeconds: number;
+  /**
+   * Milliseconds since the epoch.
+   */
+  expiresAt: number;
+};
+
+/**
+ * The header that presents a Stack lease's token.
+ */
+export const STACK_LEASE_HEADER = "Organism-Stack-Lease";
 
 /**
  * A built Worker in the shape `POST /artifacts` takes: one JavaScript module,
@@ -95,7 +135,7 @@ export type Artifact = {
 /**
  * Reads the organismd URL and token from the environment.
  */
-export const fromEnv = Effect.fn(function* () {
+export const settings = Effect.fn(function* () {
   const url = process.env[URL_ENV];
   const token = process.env[TOKEN_ENV];
   if (!url || !token) {
@@ -108,8 +148,13 @@ export const fromEnv = Effect.fn(function* () {
       message: `Organism: ${URL_ENV} must be an http:// or https:// URL, got ${JSON.stringify(url)}`,
     });
   }
-  return make(url.replace(/\/+$/, ""), token);
+  return { url: url.replace(/\/+$/, ""), token };
 });
+
+/**
+ * A client for the organismd the environment names.
+ */
+export const fromEnv = () => settings().pipe(Effect.map(({ url, token }) => make(url, token)));
 
 /**
  * A client for the organismd at `url`, authenticating with `token`.
@@ -120,6 +165,7 @@ export const make = (url: string, token: string): Client => {
     path: string,
     body: unknown,
     accept: (status: number) => boolean = (status) => status >= 200 && status < 300,
+    headers: Record<string, string> = {},
   ): Effect.Effect<{ status: number; body: T }, OrganismApiError> =>
     Effect.tryPromise({
       try: async () => {
@@ -127,6 +173,7 @@ export const make = (url: string, token: string): Client => {
           method,
           headers: {
             authorization: `Bearer ${token}`,
+            ...headers,
             ...(body === undefined ? {} : { "content-type": "application/json" }),
           },
           body: body === undefined ? undefined : JSON.stringify(body),
@@ -159,6 +206,9 @@ export const make = (url: string, token: string): Client => {
       ),
     );
   const app = (name: string) => `/apps/${encodeURIComponent(name)}`;
+  const lease = (stack: string, stage: string) =>
+    `/state/stacks/${encodeURIComponent(stack)}/stages/${encodeURIComponent(stage)}/lease`;
+  const presenting = (token: string) => ({ [STACK_LEASE_HEADER]: token });
   return {
     organismId: () =>
       request<{ id: string }>("GET", "/status", undefined).pipe(
@@ -187,5 +237,17 @@ export const make = (url: string, token: string): Client => {
       request<{ version: string }>("POST", `${app(name)}/commit`, {
         artifact,
       }).pipe(Effect.map((response) => response.body.version)),
+    acquireStackLease: (stack, stage, body) =>
+      request<StackLease>("POST", lease(stack, stage), body).pipe(
+        Effect.map((response) => response.body),
+      ),
+    renewStackLease: (stack, stage, token) =>
+      request<StackLease>("PUT", lease(stack, stage), undefined, undefined, presenting(token)).pipe(
+        Effect.map((response) => response.body),
+      ),
+    releaseStackLease: (stack, stage, token) =>
+      request("DELETE", lease(stack, stage), undefined, undefined, presenting(token)).pipe(
+        Effect.asVoid,
+      ),
   };
 };

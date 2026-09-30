@@ -3,7 +3,7 @@
 // a developer or an end user would: the Alchemy CLI's outcome, the API, HTTP
 // through Ingress, and the bucket.
 
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { S3Client } from "bun";
@@ -117,7 +117,12 @@ export const keys = async (prefix: string): Promise<string[]> => {
 export type Run = { exitCode: number; output: string };
 
 /**
- * A stack in its own directory and stage, with its own local state.
+ * A deploy still running, which a test can kill as a crash would.
+ */
+export type Running = { kill: () => void; done: Promise<Run> };
+
+/**
+ * A stack in its own directory and stage.
  */
 export type Stack = {
   dir: string;
@@ -131,6 +136,10 @@ export type Stack = {
    */
   plan: (env?: Record<string, string>) => Promise<Run>;
   deploy: (env?: Record<string, string>) => Promise<Run>;
+  /**
+   * Starts a deploy without waiting for it.
+   */
+  startDeploy: (env?: Record<string, string>) => Running;
   destroy: (env?: Record<string, string>) => Promise<Run>;
   /**
    * Destroys the stack and removes its directory.
@@ -142,9 +151,11 @@ export type Stack = {
  * The source of an `alchemy.run.ts` that deploys `./worker.ts` as the App
  * `appId` (default `Shop`), with `workerProps` and `appProps` spliced into the
  * declarations, `preamble` run before the Worker's, `statements` run after
- * it, and `appPipe` applied to the App's declaration.
+ * it, and `appPipe` applied to the App's declaration. Its state lives in the
+ * Organism, through `Organism.state(stateOptions)`.
  */
 export const stackSource = (options: {
+  stateOptions?: string;
   preamble?: string;
   workerProps?: string;
   appProps: string;
@@ -160,7 +171,7 @@ import * as Organism from ${JSON.stringify(ORGANISM)};
 
 export default Alchemy.Stack(
   "OrganismTest",
-  { providers: Organism.providers(), state: Alchemy.localState() },
+  { providers: Organism.providers(), state: Organism.state(${options.stateOptions ?? ""}) },
   Effect.gen(function* () {
     ${options.preamble ?? ""}
     const worker = yield* Cloudflare.Worker("Api", {
@@ -190,21 +201,37 @@ export default {
 `;
 
 /**
- * Creates a stack directory with `files` and a fresh stage.
+ * SIGKILLs `pid` and every process under it, as a crash would: Alchemy's CLI
+ * launcher runs the CLI itself as a child process.
  */
-export const stack = (files: Record<string, string>): Stack => {
-  const stage = unique("t");
-  const dir = path.join(STACKS_DIR, stage);
+const killTree = (pid: number) => {
+  let children: string[] = [];
+  try {
+    children = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").split(" ");
+  } catch {}
+  process.kill(pid, "SIGKILL");
+  for (const child of children.filter(Boolean)) {
+    killTree(Number(child));
+  }
+};
+
+/**
+ * Creates a stack directory with `files` and a fresh stage, or `stage` to
+ * deploy an existing stack's stage from another directory, as another
+ * machine would.
+ */
+export const stack = (files: Record<string, string>, stage = unique("t")): Stack => {
+  const dir = path.join(STACKS_DIR, unique(stage));
   mkdirSync(path.join(dir, "home"), { recursive: true });
   const write = (file: string, content: string) => writeFileSync(path.join(dir, file), content);
   for (const [file, content] of Object.entries(files)) {
     write(file, content);
   }
-  const run = async (
+  const start = (
     command: string,
     overrides: Record<string, string> = {},
     ...args: string[]
-  ): Promise<Run> => {
+  ): Running => {
     const childEnv: Record<string, string | undefined> = {
       ...process.env,
       ...overrides,
@@ -223,13 +250,15 @@ export const stack = (files: Record<string, string>): Stack => {
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [stdout, stderr, exitCode] = await Promise.all([
+    const done = Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
       child.exited,
-    ]);
-    return { exitCode, output: `${stdout}\n${stderr}` };
+    ]).then(([stdout, stderr, exitCode]) => ({ exitCode, output: `${stdout}\n${stderr}` }));
+    return { kill: () => killTree(child.pid), done };
   };
+  const run = (command: string, overrides?: Record<string, string>, ...args: string[]) =>
+    start(command, overrides, ...args).done;
   const destroy = (env?: Record<string, string>) => run("destroy", env, "--yes");
   return {
     dir,
@@ -237,12 +266,25 @@ export const stack = (files: Record<string, string>): Stack => {
     write,
     plan: (env) => run("plan", env),
     deploy: (env) => run("deploy", env, "--yes"),
+    startDeploy: (env) => start("deploy", env, "--yes"),
     destroy,
     dispose: async () => {
       await destroy();
       rmSync(dir, { recursive: true, force: true });
     },
   };
+};
+
+/**
+ * Forwards `request` to organismd's API.
+ */
+const forward = async (request: Request) => {
+  const url = new URL(request.url);
+  return fetch(`${env.url}${url.pathname}${url.search}`, {
+    method: request.method,
+    headers: request.headers,
+    body: request.method === "GET" ? undefined : await request.arrayBuffer(),
+  });
 };
 
 /**
@@ -255,13 +297,8 @@ export const lossyProxy = () => {
     port: 0,
     hostname: "127.0.0.1",
     fetch: async (request) => {
-      const url = new URL(request.url);
-      const response = await fetch(`${env.url}${url.pathname}${url.search}`, {
-        method: request.method,
-        headers: request.headers,
-        body: request.method === "GET" ? undefined : await request.arrayBuffer(),
-      });
-      if (!lost && request.method === "POST" && url.pathname === "/apps") {
+      const response = await forward(request);
+      if (!lost && request.method === "POST" && new URL(request.url).pathname === "/apps") {
         lost = true;
         return new Response("the connection dropped", { status: 502 });
       }
@@ -272,6 +309,40 @@ export const lossyProxy = () => {
     env: { ORGANISM_URL: `http://127.0.0.1:${server.port}` },
     lost: () => lost,
     stop: () => server.stop(true),
+  };
+};
+
+/**
+ * A proxy in front of organismd's API that forwards everything, except that
+ * it holds every Commit until `release` is called, so a deploy through it
+ * stays mid-flight with its Stack lease held.
+ */
+export const holdingProxy = () => {
+  const { promise: held, resolve: hold } = Promise.withResolvers<void>();
+  const { promise: released, resolve: release } = Promise.withResolvers<void>();
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    idleTimeout: 0,
+    fetch: async (request) => {
+      if (request.method === "POST" && new URL(request.url).pathname.endsWith("/commit")) {
+        hold();
+        await released;
+      }
+      return forward(request);
+    },
+  });
+  return {
+    env: { ORGANISM_URL: `http://127.0.0.1:${server.port}` },
+    /**
+     * Resolves once a Commit is being held.
+     */
+    held,
+    release: () => release(),
+    stop: () => {
+      release();
+      server.stop(true);
+    },
   };
 };
 

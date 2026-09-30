@@ -35,7 +35,7 @@ ${apps.map((app, index) => `import Worker${index} from ${JSON.stringify(app.modu
 
 export default Alchemy.Stack(
   "OrganismTest",
-  { providers: Organism.providers(), state: Alchemy.localState() },
+  { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
 ${apps
   .map(
