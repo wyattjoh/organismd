@@ -17,6 +17,13 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { type BindingRow, refusalOf, UNRESOLVED } from "./bindings.ts";
+import {
+  CONTAINER_TYPE,
+  type ContainerProps,
+  containerRefusal,
+  NODE_HEADROOM_MB,
+  neededMemoryMb,
+} from "./containers.ts";
 import { envRefusal, workerEnv } from "./env.ts";
 import { isScriptName } from "./name.ts";
 
@@ -430,9 +437,54 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
 });
 
 /**
+ * The Container resources whose classes the Worker `fqn` hosts, found
+ * through the `hash` each Container binding records on the Worker.
+ */
+const containersOf = (stack: Declared, fqn: string) =>
+  ((stack.bindings[fqn] ?? []) as BindingRow[])
+    .flatMap((row) => (row.data?.containers as { hash?: unknown }[] | undefined) ?? [])
+    .flatMap((container) =>
+      Output.isExpr(container.hash) ? Object.values(Output.upstreamAny(container.hash)) : [],
+    )
+    .filter((resource) => resource.Type === CONTAINER_TYPE);
+
+/**
+ * Why an App's Nodes can't run its Primary Worker's containers, or
+ * `undefined` when they can or its memory isn't set: a Node counts each
+ * running container's instance-type memory against its own limit, so an
+ * explicit `memoryMb` must hold the largest instance type plus celld itself,
+ * as organismd checks at Commit. An App on an automatic share is checked by
+ * organismd alone, since only it knows the share.
+ */
+const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
+  for (const app of Object.values(stack.resources)) {
+    if (app.Type !== "Organism.App") {
+      continue;
+    }
+    const worker = (propsOf(app).worker as { FQN?: string } | undefined)?.FQN;
+    const memoryMb = yield* resolveKnown(propsOf(app).memoryMb);
+    if (worker === undefined || typeof memoryMb !== "number") {
+      continue;
+    }
+    for (const container of containersOf(stack, worker)) {
+      const instanceType = yield* resolveKnown(propsOf(container).instanceType);
+      if (instanceType === UNRESOLVED) {
+        continue;
+      }
+      const needed = neededMemoryMb(instanceType as string | undefined);
+      if (needed !== undefined && memoryMb < needed) {
+        return `App ${app.FQN}: its Nodes have ${memoryMb} MB of memory each, but Container ${container.LogicalId}'s instance type ${String(instanceType ?? "lite")} needs ${needed} MB: the instance type's memory plus ${NODE_HEADROOM_MB} MB for celld itself; raise \`memoryMb\` or pick a smaller \`instanceType\``;
+      }
+    }
+  }
+  return undefined;
+});
+
+/**
  * Fails on the first Organism resource in the stack that an Organism can't
- * deploy: a Worker's props or binding data, a Queue Consumer, or a data
- * resource's props or pinned name. Values waiting
+ * deploy: a Worker's props or binding data, a Queue Consumer, a Container's
+ * props or an App too small for its containers, or a data resource's props
+ * or pinned name. Values waiting
  * on another resource's output are skipped; the resource's own checks see
  * them once they are resolved.
  */
@@ -442,8 +494,21 @@ export const refuseUnsupported = Effect.fn(function* () {
   if (consumers !== undefined) {
     return yield* new UnsupportedResourceError({ message: `Organism: ${consumers}` });
   }
+  const memory = yield* containerMemoryRefusal(stack);
+  if (memory !== undefined) {
+    return yield* new UnsupportedResourceError({ message: `Organism: ${memory}` });
+  }
   for (const resource of Object.values(stack.resources)) {
     const props = (yield* resolveKnown(resource.Props ?? {})) as Record<string, unknown>;
+    if (resource.Type === CONTAINER_TYPE) {
+      const refusal = containerRefusal(props as ContainerProps);
+      if (refusal !== undefined) {
+        return yield* new UnsupportedResourceError({
+          message: `Organism: Container ${resource.LogicalId}: ${refusal}`,
+        });
+      }
+      continue;
+    }
     if (resource.Type === Cloudflare.Worker.Type) {
       const rows = (yield* resolveKnown(stack.bindings[resource.FQN] ?? [])) as BindingRow[];
       const refusal =

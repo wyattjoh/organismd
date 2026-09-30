@@ -205,6 +205,80 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
   });
 });
 
+describe("refuseUnsupported for Containers", () => {
+  const api = resource({ Type: "Cloudflare.Worker", id: "Api", Props: { main: "./api.ts" } });
+  const container = (Props: Record<string, unknown>): Declared => ({
+    Type: "Cloudflare.Container",
+    id: "Box",
+    Props,
+  });
+  const app = (Props: Record<string, unknown>): Declared => ({
+    Type: "Organism.App",
+    id: "Shop",
+    Props: { worker: api, hosts: ["shop.test"], ...Props },
+  });
+  // The Worker's rows as Alchemy's Container binding records them.
+  const bound = (box: Declared) => ({
+    Api: [
+      {
+        sid: "Box",
+        data: {
+          bindings: [{ type: "durable_object_namespace", name: "Box", className: "Box" }],
+          containers: [
+            {
+              className: "Box",
+              hash: new Output.PropExpr(Output.of(resource(box) as any), "hash"),
+            },
+          ],
+        },
+      },
+    ],
+  });
+  const image = "docker.io/library/busybox:1.37";
+
+  test("allows a registry image", async () => {
+    const box = container({ image, instanceType: "basic", maxInstances: 2 });
+    expect(await sweep([worker({}), box, app({ memoryMb: 1280 })], bound(box))).toBeUndefined();
+  });
+
+  test("refuses a Dockerfile, a build and Cloudflare's registry", async () => {
+    for (const [Props, message] of [
+      [{ context: "./box" }, "`context` builds the image from a Dockerfile"],
+      [{ dockerfile: "Dockerfile" }, "`dockerfile` builds the image from a Dockerfile"],
+      [{ main: "./box.ts" }, "`main` builds an image from an Effect program"],
+      [{ image: "./Dockerfile" }, "is a Dockerfile or a file path"],
+      [{ image: "registry.cloudflare.com/acct/box:1" }, "is in Cloudflare's registry"],
+    ] as const) {
+      const refusal = await sweep([worker({}), container(Props)]);
+      expect(refusal).toContain("Organism: Container Box: ");
+      expect(refusal).toContain(message);
+      expect(refusal).toContain("the Organism needs an image its host can pull");
+    }
+  });
+
+  test("refuses settings celld can't honor", async () => {
+    expect(await sweep([container({ image, instanceType: "huge" })])).toContain(
+      'instance type "huge" is not one celld knows',
+    );
+    expect(await sweep([container({ image, vcpu: 2 })])).toContain(
+      "`vcpu` is not supported by an Organism",
+    );
+  });
+
+  test("refuses an instance type larger than the App's per-Node memory", async () => {
+    const box = container({ image, instanceType: "basic" });
+    expect(await sweep([worker({}), box, app({ memoryMb: 1024 })], bound(box))).toContain(
+      "App Shop: its Nodes have 1024 MB of memory each, but Container Box's instance type basic needs 1280 MB",
+    );
+    const lite = container({ image });
+    expect(await sweep([worker({}), lite, app({ memoryMb: 511 })], bound(lite))).toContain(
+      "instance type lite needs 512 MB",
+    );
+    // An automatic share is organismd's to check.
+    expect(await sweep([worker({}), box, app({})], bound(box))).toBeUndefined();
+  });
+});
+
 describe("refuseUnsupported", () => {
   test("skips only the values that wait on another resource", async () => {
     expect(

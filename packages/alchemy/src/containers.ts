@@ -1,0 +1,253 @@
+// Containers (celld's experimental support): a stock `Cloudflare.Container`
+// bound to a Worker's Durable Object class becomes one entry of the Worker's
+// celld `containers` list. organismd can't build an image or reach
+// Cloudflare's registry, so only an image the host's engine pulls from a
+// registry deploys; the rules here mirror organismd's own
+// (`src/artifact/containers.rs`, `src/supervisor/containers.rs`).
+import type * as Cloudflare from "alchemy/Cloudflare";
+import { UNRESOLVED } from "./bindings.ts";
+
+/**
+ * The resource type of Alchemy's `Cloudflare.Container` (its
+ * ContainerApplication).
+ */
+export const CONTAINER_TYPE = "Cloudflare.Container";
+
+/**
+ * The props of a `Cloudflare.Container`, across its image sources.
+ */
+export type ContainerProps = Cloudflare.AnyContainerApplicationProps;
+
+/**
+ * One class's container in celld's `containers` shape, without the class.
+ */
+export type ContainerSettings = {
+  image: string;
+  instance_type: string;
+  max_instances: number;
+};
+
+/**
+ * What a Node needs on top of its largest container: celld's own memory.
+ */
+export const NODE_HEADROOM_MB = 256;
+
+/**
+ * The memory cap, in MiB, of each instance type celld knows.
+ */
+const INSTANCE_MEMORY_MB: Record<string, number> = {
+  lite: 256,
+  dev: 256,
+  basic: 1024,
+  "standard-1": 4 * 1024,
+  standard: 4 * 1024,
+  "standard-2": 6 * 1024,
+  "standard-3": 8 * 1024,
+  "standard-4": 12 * 1024,
+};
+
+/**
+ * Alchemy's defaults for a container that sets no instance type or cap,
+ * which the Organism keeps so a stack behaves as it does on Cloudflare.
+ */
+const DEFAULT_INSTANCE_TYPE = "lite";
+export const DEFAULT_MAX_INSTANCES = 20;
+
+/**
+ * The memory, in MB, a Node needs to run a container of `instanceType`, or
+ * `undefined` for a type celld doesn't know.
+ */
+export const neededMemoryMb = (instanceType: string | undefined) => {
+  const memory = INSTANCE_MEMORY_MB[instanceType ?? DEFAULT_INSTANCE_TYPE];
+  return memory === undefined ? undefined : memory + NODE_HEADROOM_MB;
+};
+
+/**
+ * Props that tune Cloudflare's container control plane (placement,
+ * scheduling, rollout, logs), which have no effect on an Organism.
+ */
+const IGNORED_PROPS = new Set([
+  "name",
+  "className",
+  "schedulingPolicy",
+  "observability",
+  "constraints",
+  "affinities",
+  "rollout",
+  "maxInstances",
+  "instanceType",
+  "image",
+]);
+
+/**
+ * Where the Organism's host pulls an image from is the image itself; these
+ * say how Cloudflare would build or run one, which celld can't honor.
+ */
+const BUILD_PROPS = ["main", "context", "dockerfile"] as const;
+
+/**
+ * The message for a container whose image the host can't pull.
+ */
+const PULLABLE =
+  "the Organism needs an image its host can pull: push it to a registry the organismd host can reach and set `image` to that reference";
+
+const isSet = (value: unknown) =>
+  value !== UNRESOLVED &&
+  value !== undefined &&
+  value !== null &&
+  !(Array.isArray(value) && value.length === 0) &&
+  !(typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0);
+
+/**
+ * Why the host's engine can't pull `image`, or `undefined` when it can: a
+ * path or anything naming a Dockerfile, an image in Cloudflare's registry,
+ * or anything that isn't a registry reference.
+ */
+export const imageRefusal = (image: string): string | undefined => {
+  if (/^[./~]/.test(image) || image.toLowerCase().includes("dockerfile")) {
+    return `image ${JSON.stringify(image)} is a Dockerfile or a file path; ${PULLABLE}`;
+  }
+  if (image.split("/")[0]?.toLowerCase() === "registry.cloudflare.com") {
+    return `image ${JSON.stringify(image)} is in Cloudflare's registry; ${PULLABLE}`;
+  }
+  return isReference(image)
+    ? undefined
+    : `image ${JSON.stringify(image)} is not a registry image reference, such as docker.io/library/nginx:1.27 or ghcr.io/owner/app@sha256:…`;
+};
+
+/**
+ * `[registry/]path[:tag][@digest]`, as the distribution reference grammar
+ * spells it and organismd checks it.
+ */
+const isReference = (image: string) => {
+  const at = image.indexOf("@");
+  const [named, digest] =
+    at === -1 ? [image, undefined] : [image.slice(0, at), image.slice(at + 1)];
+  if (digest !== undefined && !/^[A-Za-z0-9+._-]+:[0-9A-Fa-f]{32,}$/.test(digest)) {
+    return false;
+  }
+  // A tag's `:` comes after the last `/`; one before it is a port.
+  const colon = named.lastIndexOf(":");
+  const tagged = colon !== -1 && !named.slice(colon + 1).includes("/");
+  const name = tagged ? named.slice(0, colon) : named;
+  const tag = tagged ? named.slice(colon + 1) : undefined;
+  if (tag !== undefined && !/^\w[\w.-]{0,127}$/.test(tag)) {
+    return false;
+  }
+  if (name.length === 0 || name.length > 255) {
+    return false;
+  }
+  const components = name.split("/");
+  const first = components[0]!;
+  const isDomain =
+    components.length > 1 && (first.includes(".") || first.includes(":") || first === "localhost");
+  if (
+    isDomain &&
+    !/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::\d{1,5})?$/.test(
+      first,
+    )
+  ) {
+    return false;
+  }
+  return (isDomain ? components.slice(1) : components).every((component) =>
+    /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/.test(component),
+  );
+};
+
+/**
+ * Why an Organism can't run a container with these props, or `undefined`
+ * when it can. A value that is {@link UNRESOLVED} is skipped.
+ *
+ * @param props - The `Cloudflare.Container`'s props.
+ * @returns The first refusal.
+ */
+export const containerRefusal = (props: ContainerProps): string | undefined => {
+  const build = BUILD_PROPS.find((key) => isSet(props[key]));
+  if (build === "main") {
+    return `\`main\` builds an image from an Effect program; ${PULLABLE}`;
+  }
+  if (build !== undefined) {
+    return `\`${build}\` builds the image from a Dockerfile; ${PULLABLE}`;
+  }
+  const image = props.image as unknown;
+  if (image === undefined) {
+    return `\`image\` is not set; ${PULLABLE}`;
+  }
+  if (image !== UNRESOLVED) {
+    if (typeof image !== "string") {
+      return "`image` is not a string (an Effect prop reaches the provider unevaluated)";
+    }
+    const refusal = imageRefusal(image);
+    if (refusal !== undefined) {
+      return refusal;
+    }
+  }
+  const instanceType = props.instanceType as unknown;
+  if (
+    instanceType !== UNRESOLVED &&
+    instanceType !== undefined &&
+    (typeof instanceType !== "string" || neededMemoryMb(instanceType) === undefined)
+  ) {
+    return `instance type ${JSON.stringify(instanceType)} is not one celld knows; use lite, basic, standard-1, standard-2, standard-3 or standard-4`;
+  }
+  const maxInstances = props.maxInstances as unknown;
+  if (
+    maxInstances !== UNRESOLVED &&
+    maxInstances !== undefined &&
+    !(Number.isInteger(maxInstances) && (maxInstances as number) >= 0)
+  ) {
+    return "`maxInstances` must be a non-negative integer";
+  }
+  const unsupported = Object.keys(props).find(
+    (key) =>
+      !IGNORED_PROPS.has(key) &&
+      isSet(props[key as keyof ContainerProps]) &&
+      !(key === "instances" && props.instances === 0),
+  );
+  if (unsupported !== undefined) {
+    return `\`${unsupported}\` is not supported by an Organism; celld runs a container from its image, instance type and instance cap, and the Durable Object's \`start()\` sets its entrypoint and env`;
+  }
+  return undefined;
+};
+
+/**
+ * The celld settings of a container with these (checked, resolved) props.
+ */
+export const containerSettings = (props: ContainerProps): ContainerSettings => ({
+  image: props.image as string,
+  instance_type: props.instanceType ?? DEFAULT_INSTANCE_TYPE,
+  max_instances: props.maxInstances ?? DEFAULT_MAX_INSTANCES,
+});
+
+/**
+ * The container's settings as its `hash.image` attribute carries them to
+ * the Worker hosting its class. Alchemy's binding layers hand a Worker only
+ * that value of a bound Container, and stock Alchemy uses it to notice an
+ * image changing, which this does too.
+ */
+export const encodeSettings = (settings: ContainerSettings) =>
+  JSON.stringify({
+    image: settings.image,
+    instance_type: settings.instance_type,
+    max_instances: settings.max_instances,
+  });
+
+/**
+ * The settings a container's `hash.image` carries, or `undefined` when it
+ * carries none, such as from a provider other than the Organism's.
+ */
+export const decodeSettings = (hash: unknown): ContainerSettings | undefined => {
+  if (typeof hash !== "string") {
+    return undefined;
+  }
+  try {
+    const value = JSON.parse(hash) as Partial<ContainerSettings>;
+    return typeof value?.image === "string" &&
+      typeof value.instance_type === "string" &&
+      typeof value.max_instances === "number"
+      ? (value as ContainerSettings)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};

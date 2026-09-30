@@ -6,6 +6,14 @@ import {
   hostedClasses,
   refusalOf,
 } from "../../src/bindings.ts";
+import { encodeSettings } from "../../src/containers.ts";
+
+// A bound Container's `hash.image`, as the Organism's provider gives it.
+const boxSettings = encodeSettings({
+  image: "docker.io/library/busybox:1.37",
+  instance_type: "basic",
+  max_instances: 3,
+});
 
 const row = (sid: string, ...bindings: Record<string, unknown>[]): BindingRow => ({
   sid,
@@ -79,6 +87,31 @@ describe("bindingConfig", () => {
     });
   });
 
+  test("gives each container-backed class its container, SQLite-backed", () => {
+    const bound: BindingRow[] = [
+      {
+        sid: "Box",
+        data: {
+          bindings: [{ type: "durable_object_namespace", name: "Box", className: "Box" }],
+          containers: [{ className: "Box", dev: undefined, hash: boxSettings }],
+        },
+      },
+    ];
+    expect(refusal(bound)).toBeUndefined();
+    expect(bindingConfig(bound, "shop")).toEqual({
+      durable_objects: { bindings: [{ name: "Box", class_name: "Box" }] },
+      containers: [
+        {
+          class_name: "Box",
+          image: "docker.io/library/busybox:1.37",
+          instance_type: "basic",
+          max_instances: 3,
+        },
+      ],
+      migrations: [{ tag: "class:Box", new_sqlite_classes: ["Box"] }],
+    });
+  });
+
   test("is empty for a Worker without bindings", () => {
     expect(bindingConfig([], "shop")).toEqual({});
     expect(bindingConfig([{ sid: "Cron", data: { crons: ["* * * * *"] } }], "shop")).toEqual({});
@@ -137,9 +170,17 @@ describe("refusalOf", () => {
       "Durable Object binding Counter reaches class Counter on another Worker (other)",
     ],
     [
-      "a container",
-      [{ sid: "Box", data: { containers: [{ className: "Box" }] } }],
-      "Durable Object class Box runs a container",
+      "a container on a class the Worker doesn't host",
+      [{ sid: "Box", data: { containers: [{ className: "Box", hash: boxSettings }] } }],
+      "Container class Box is not a Durable Object class this Worker hosts",
+    ],
+    [
+      "a container without the Organism provider's settings",
+      [
+        row("Box", { type: "durable_object_namespace", name: "Box", className: "Box" }),
+        { sid: "Box", data: { containers: [{ className: "Box", hash: "sha256:abc" }] } },
+      ],
+      "Container class Box's Container has no settings from the Organism provider",
     ],
     [
       "one name bound to two resources",

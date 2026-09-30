@@ -4,6 +4,7 @@
 // refused by name before anything is written.
 import type * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
+import { decodeSettings } from "./containers.ts";
 
 /**
  * One contribution to a Worker's binding data, as `worker.bind` records it.
@@ -68,6 +69,16 @@ const isEmpty = (value: unknown) =>
 const isBindingName = (name: string) =>
   name.length <= 128 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
 
+/**
+ * One container-backed class in a row's `containers`, as Alchemy's
+ * Container binding records it: the class, and the bound Container's
+ * `hash.image`, which carries its settings.
+ */
+type ContainerItem = { className: unknown; hash: unknown };
+
+const containersOf = (rows: readonly BindingRow[]) =>
+  rows.flatMap((row) => (row.data?.containers as ContainerItem[] | undefined) ?? []);
+
 const itemsOf = (rows: readonly BindingRow[]) =>
   rows.flatMap((row) => ((row.data?.bindings as Item[] | undefined) ?? []).map((item) => item));
 
@@ -125,10 +136,7 @@ export const refusalOf = (
         continue;
       }
       if (key === "containers") {
-        const classes = (value as { className?: unknown }[]).map((container) =>
-          String(container.className),
-        );
-        return `Durable Object class ${classes.join(", ")} runs a container, which an Organism does not support`;
+        continue;
       }
       return `binding data \`${key}\` is not supported yet (from ${JSON.stringify(sid)})`;
     }
@@ -178,6 +186,18 @@ export const refusalOf = (
   }
 
   const current = new Set(hostedClasses(rows, options.script));
+  for (const container of containersOf(rows)) {
+    const className = container.className;
+    if (!known(className)) {
+      continue;
+    }
+    if (!current.has(String(className))) {
+      return `Container class ${String(className)} is not a Durable Object class this Worker hosts; bind the class to this Worker`;
+    }
+    if (known(container.hash) && decodeSettings(container.hash) === undefined) {
+      return `Container class ${String(className)}'s Container has no settings from the Organism provider; declare it with \`Cloudflare.Container\` in a stack using \`Organism.providers()\``;
+    }
+  }
   const removed = options.previousClasses.filter((className) => !current.has(className));
   if (removed.length > 0) {
     return `Durable Object class ${removed.join(", ")} would be deleted or renamed, which an Organism does not support; keep binding it`;
@@ -233,10 +253,26 @@ export const consumerEntry = (props: Cloudflare.Queues.ConsumerProps): Record<st
 };
 
 /**
+ * The Worker's containers in celld's `containers` shape, one per class,
+ * sorted by class. Assumes {@link refusalOf} found nothing and every value
+ * is resolved.
+ */
+const containerEntries = (rows: readonly BindingRow[]) => {
+  const byClass = new Map<string, Record<string, unknown>>();
+  for (const container of containersOf(rows)) {
+    const className = String(container.className);
+    byClass.set(className, { class_name: className, ...decodeSettings(container.hash) });
+  }
+  return [...byClass.values()].sort((a, b) =>
+    String(a.class_name).localeCompare(String(b.class_name)),
+  );
+};
+
+/**
  * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
  * databases, R2 buckets, Queue producers and consumers, and the
  * Durable Object namespaces it hosts, each of whose classes a migration
- * creates as SQLite-backed. Assumes {@link refusalOf} found nothing and every
+ * creates as SQLite-backed, and the containers those classes run. Assumes {@link refusalOf} found nothing and every
  * value is resolved.
  *
  * @param rows - The Worker's binding data.
@@ -272,6 +308,7 @@ export const bindingConfig = (
     r2_buckets: entries("r2_bucket"),
     queues,
     durable_objects: durableObjects.length > 0 ? { bindings: durableObjects } : undefined,
+    containers: containerEntries(rows),
     // celld keeps no migration history of its own, so each class gets the
     // step that creates it, every time.
     migrations: classes.map((className) => ({

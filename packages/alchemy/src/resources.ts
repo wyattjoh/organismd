@@ -3,7 +3,8 @@
 // is just a name that celld resolves inside the binding App's Prefix, so
 // creating one writes nothing, its id is its name, and deleting it is a
 // no-op; the data goes when the App's Prefix does (ADR 0007). Queue Consumers
-// are identity-only too: the consuming Worker's Artifact carries them.
+// are identity-only too: the consuming Worker's Artifact carries them, and so
+// are Containers: the Worker hosting a Container's class carries it.
 import * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
 import { createPhysicalName } from "alchemy/PhysicalName";
@@ -23,6 +24,13 @@ import {
   UnsupportedResourceError,
 } from "./checks.ts";
 import * as Client from "./client.ts";
+import {
+  type ContainerProps,
+  containerRefusal,
+  containerSettings,
+  DEFAULT_MAX_INSTANCES,
+  encodeSettings,
+} from "./containers.ts";
 
 /**
  * How one data resource type maps onto an Organism.
@@ -279,3 +287,90 @@ export const ConsumerLive = () =>
       };
     }),
   );
+
+type ContainerAttributes = Cloudflare.ContainerApplication["Attributes"];
+
+/**
+ * The Container provider. A container is nothing on its own on an Organism:
+ * the Worker hosting its Durable Object class carries it in its Artifact, and
+ * `celld deploy` pulls its image when the App Commits it. So it writes
+ * nothing, its application id is its name, delete is a no-op, and its
+ * `hash.image` hands its settings to that Worker. A bound Container and its
+ * Worker read each other's attributes, so it precreates, with the same
+ * attributes its reconcile gives.
+ */
+export const ContainerLive = () =>
+  Provider.effect(
+    Cloudflare.Container,
+    Effect.gen(function* () {
+      const client = yield* Client.fromEnv().pipe(Effect.orDie);
+      const refuse = (id: string, message: string) =>
+        Effect.fail(
+          new UnsupportedResourceError({ message: `Organism: Container ${id}: ${message}` }),
+        );
+      const attributes = Effect.fn(function* (
+        id: string,
+        props: ContainerProps,
+        output: ContainerAttributes | undefined,
+      ) {
+        const name =
+          typeof props.name === "string"
+            ? props.name
+            : (output?.applicationName ?? (yield* createPhysicalName({ id })));
+        // A precreate may see props that wait on another resource; the
+        // Worker then sees no settings until the reconcile's.
+        const settings =
+          isResolved(props) && containerRefusal(props) === undefined
+            ? containerSettings(props)
+            : undefined;
+        return {
+          applicationId: name,
+          applicationName: name,
+          accountId: yield* client.organismId(),
+          schedulingPolicy: "default",
+          instances: 0,
+          maxInstances: settings?.max_instances ?? DEFAULT_MAX_INSTANCES,
+          constraints: undefined,
+          affinities: undefined,
+          configuration: {
+            image: settings?.image ?? "",
+            instanceType: settings?.instance_type,
+          } as ContainerAttributes["configuration"],
+          durableObjects: undefined,
+          createdAt: "",
+          version: 0,
+          hash: settings === undefined ? undefined : { image: encodeSettings(settings) },
+          dev: undefined,
+        } satisfies ContainerAttributes;
+      });
+      return {
+        stables: ["applicationId", "applicationName", "accountId"],
+        read: Effect.fn(function* ({ fqn, output }) {
+          if ((yield* Stack).resources[fqn] !== undefined) {
+            yield* refuseUnsupported();
+          }
+          return output;
+        }),
+        diff: Effect.fn(function* ({ id, news }) {
+          yield* refuseUnsupported();
+          if (!isResolved(news)) {
+            return undefined;
+          }
+          const refusal = containerRefusal(news as ContainerProps);
+          return refusal === undefined ? undefined : yield* refuse(id, refusal);
+        }),
+        precreate: Effect.fn(function* ({ id, news }) {
+          return yield* attributes(id, news as ContainerProps, undefined);
+        }),
+        reconcile: Effect.fn(function* ({ id, news, output }) {
+          const props = news as ContainerProps;
+          const refusal = containerRefusal(props);
+          if (refusal !== undefined) {
+            return yield* refuse(id, refusal);
+          }
+          return yield* attributes(id, props, output);
+        }),
+        delete: () => Effect.void,
+      };
+    }) as any,
+  ) as any;

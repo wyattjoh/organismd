@@ -373,6 +373,37 @@ export const WorkerLive = () =>
             ? ({ action: "noop" } as const)
             : UPDATE;
         }),
+        // A Container bound to one of the Worker's classes reads the
+        // Worker's `durableObjectNamespaces` while the Worker reads the
+        // Container's settings, so both precreate. Nothing is staged yet;
+        // Alchemy reconciles the Worker once the Container's attributes are
+        // known.
+        precreate: Effect.fn(function* ({ id, instanceId, news, bindings }) {
+          const name =
+            (yield* scriptName(id, instanceId, news as Props, undefined)) ??
+            (yield* defaultScriptName(id, instanceId));
+          return {
+            workerId: name,
+            workerName: name,
+            namespace: undefined,
+            logpush: undefined,
+            url: undefined,
+            urls: [],
+            domain: undefined,
+            tags: undefined,
+            durableObjectNamespaces: Object.fromEntries(
+              hostedClasses(bindings as BindingRow[], name).map((className) => [
+                className,
+                `${name}:${className}`,
+              ]),
+            ),
+            accountId: yield* client.organismId(),
+            routes: [],
+            crons: [],
+            hash: undefined,
+            secrets: undefined,
+          } satisfies WorkerAttributes;
+        }),
         reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, bindings, output }) {
           const props = news as Props;
           const rows = bindings as BindingRow[];
