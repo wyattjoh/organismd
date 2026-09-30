@@ -6,12 +6,19 @@ Guidance for coding agents working in this repository. `CLAUDE.md` is a symlink 
 
 ```sh
 devenv shell          # enter the pinned Rust/tooling environment
-devenv test           # fmt check, clippy, and tests in that environment
+devenv test           # fmt check, clippy, the Alchemy package's checks, and every test
 cargo build
 cargo test
+
+# The Alchemy provider package, in packages/alchemy
+bun install --cwd packages/alchemy --frozen-lockfile
+bun run --cwd packages/alchemy lint        # biome check
+bun run --cwd packages/alchemy typecheck   # tsc
+bun run --cwd packages/alchemy test        # unit tests, no daemon needed
+cargo test --test alchemy_stacks           # stack tests against a real organismd
 ```
 
-The devenv shell provides the pinned celld (packaged from its release binary in `nix/celld.nix`), Bun for the Alchemy package, and MinIO with its `mc` client.
+The devenv shell provides the pinned celld (packaged from its release binary in `nix/celld.nix`), Bun and Biome for the Alchemy package, and MinIO with its `mc` client.
 
 ## Integration tests
 
@@ -26,6 +33,8 @@ Each checkout gets its own MinIO ports so several worktrees can run `devenv test
 
 MinIO is not a celld-qualified backend. Record behavior that differs from qualified backends as a known gap instead of working around it. nixpkgs also flags MinIO insecure because upstream stopped maintaining it; `devenv.yaml` permits that one version for local testing only.
 
+The Alchemy stack tests (seam 2) live in `packages/alchemy/test/stack/` and run through `tests/alchemy_stacks.rs`, which installs the package, starts organismd with its TCP API on a test bucket, and runs `bun test test/stack` with `ORGANISM_URL`, `ORGANISM_API_TOKEN`, the Ingress address and the bucket's S3 details in the environment. Each test writes a stack into its own directory under `packages/alchemy/.stacks/` with a fresh stage and `Alchemy.localState()`, runs the real `alchemy` CLI there with no Cloudflare credentials, asserts through the API, Ingress and the bucket, and destroys the stack. `bun run test:stack` on its own fails fast because it needs that environment.
+
 Bumping celld means updating the version and hashes in `nix/celld.nix`, `CELLD_VERSION` in `tests/harness/mod.rs`, and the reference submodule together.
 
 ## Architecture
@@ -35,6 +44,8 @@ Bumping celld means updating the version and hashes in `nix/celld.nix`, `CELLD_V
 organismd runs as `organismctl daemon --config <file.jsonc>` with bucket credentials in `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`. `src/celld.rs` is the only module that invokes celld; `src/supervisor.rs` owns the Apps and their Nodes, and `src/supervisor/commit.rs` stages Artifacts (`src/artifact.rs`, stored under `_organism/artifacts/`) and Commits them with `celld deploy`; `src/ingress.rs` routes requests to Apps by Host on `ingress.listen`; `src/api.rs` is the HTTP/JSON API served on the Unix socket, by default `$XDG_RUNTIME_DIR/organism/organismd.sock`, else `$XDG_STATE_HOME/organism/run/organismd.sock`; its directory must be private (0700) and owned by the daemon's user. When `api.listen` is set, the same API is also served over TCP, and every request there needs the bearer token from `ORGANISM_API_TOKEN` in the daemon's environment. `POST /apps/{name}/celld` runs a celld operator command (`cell`, `diagnose`, `kv`, `queue`, `r2`) against the App's Fleet, with an allowlisted environment and no file arguments, and streams NDJSON frames (`stdout`/`stderr` as base64, then `exit`); `organismctl celld <app> -- <args>` is its client.
 
 `src/registry.rs` keeps one record per App under `_organism/apps/` in the bucket, written on every App change and restored when organismd starts; a delete first turns the record into a tombstone, which a restarted daemon finishes deleting instead of restoring. `src/lease.rs` holds the Bucket lease at `_organism/lease.json` with If-Match conditional writes. organismd renews it every third of `lease.ttlSeconds` (default 30) from the moment it takes it, and fences itself by its monotonic clock a clock-skew margin (a sixth of the TTL) before expiry, killing every Node at once when the lease is lost. Losing it cancels the lease's fence token, which restore, serving, and the shutdown drain all watch; every bucket write (Registry records, Artifacts, Prefix delete batches, and the `celld deploy` of a Commit) runs under `lease::guard` through the fenced `Bucket`, so none lands once the fence fires. A Registry record also keeps the App's last committed Version. Another daemon refuses to start until that margin past the recorded expiry; a clean stop releases the lease for immediate takeover.
+
+`packages/alchemy` is the Alchemy provider package (ADR 0003). `Organism.providers()` (`src/providers.ts`) is a provider collection registered under Alchemy's own `Cloudflare.Providers` tag, so stock `Cloudflare.Worker` code type-checks unchanged; live mode reads `ORGANISM_URL` and `ORGANISM_API_TOKEN`, and local mode (`alchemy dev`) delegates to Alchemy's stock workerd provider. The Worker provider (`src/worker.ts`) builds with `src/build.ts` into exactly one module plus wasm (ADR 0004) at plan time too, so a split bundle fails `alchemy plan`, stages it with `POST /artifacts`, and returns synthetic attributes whose `hash.bundle` is the Artifact id. `Organism.App` (`src/app.ts`) creates or updates the App (`POST /apps`, `PATCH /apps/{name}`), Commits the Worker's Artifact, and deletes the App and its Prefix on destroy; its default name is Alchemy's physical name including the instance ID (ADR 0007). Alchemy and Effect are pre-stable and pinned exactly, with `overrides` holding every `@effect/*` package at the same release. `GET /status` reports the Organism's id (derived from its bucket), which the Worker provider returns as the account id.
 
 Use the vocabulary in `CONTEXT.md` (App, Node, Prefix, Artifact, Commit, …) in code, docs, and discussion. Architectural decisions and their rationale live in `docs/adr/`; read them before changing how Apps are isolated, deployed, or configured.
 

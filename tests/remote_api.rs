@@ -46,7 +46,16 @@ fn the_tcp_api_requires_the_bearer_token() {
 
     let (status, body) = daemon.remote_request("GET", "/status", Some(TOKEN), None);
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body, json!({ "apps": [] }));
+    assert_eq!(body["apps"], json!([]));
+    // The Organism's id is 32 hex digits, the same on either listener.
+    let id = body["id"]
+        .as_str()
+        .expect("status reports the Organism's id");
+    assert!(
+        id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{id}"
+    );
+    assert_eq!(daemon.request("GET", "/status", None).1["id"], id);
     let (status, body) = daemon.remote_request("POST", "/apps", Some(TOKEN), Some(app));
     assert_eq!(status, 201, "{body}");
 

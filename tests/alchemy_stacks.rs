@@ -1,0 +1,64 @@
+//! Seam 2: the Alchemy provider package's stack tests, run against a real
+//! organismd. This starts the daemon with its TCP API and runs
+//! `packages/alchemy`'s `bun test test/stack`, which deploys, asserts and
+//! destroys real stacks on isolated stages.
+
+mod harness;
+
+use std::path::Path;
+use std::process::Command;
+
+use harness::{DaemonConfig, Harness};
+
+const TOKEN: &str = "stack-test-token";
+
+#[test]
+fn alchemy_stacks_deploy_through_organismd() {
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/alchemy");
+    let install = Command::new("bun")
+        .args(["install", "--frozen-lockfile"])
+        .current_dir(&package)
+        .output()
+        .expect("run bun install; run the tests through `devenv test`");
+    assert!(
+        install.status.success(),
+        "bun install failed:\n{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            api_token: Some(TOKEN.to_string()),
+            ..DaemonConfig::default()
+        },
+    );
+    let remote = daemon.remote.expect("the daemon serves its TCP API");
+
+    let output = Command::new("bun")
+        .args(["test", "test/stack"])
+        .current_dir(&package)
+        .env("ORGANISM_URL", format!("http://{remote}"))
+        .env("ORGANISM_API_TOKEN", TOKEN)
+        .env("ORGANISM_TEST_INGRESS", daemon.ingress_address())
+        .env("ORGANISM_TEST_BUCKET", &bucket.name)
+        .env("ORGANISM_TEST_S3_ENDPOINT", &harness.minio.endpoint)
+        .env("ORGANISM_TEST_S3_REGION", &harness.minio.region)
+        .env("ORGANISM_TEST_S3_ACCESS_KEY_ID", &harness.minio.access_key)
+        .env(
+            "ORGANISM_TEST_S3_SECRET_ACCESS_KEY",
+            &harness.minio.secret_key,
+        )
+        .output()
+        .expect("run bun test");
+    assert!(
+        output.status.success(),
+        "stack tests failed ({}):\nstdout: {}\nstderr: {}\norganismd:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        daemon.logs(),
+    );
+}

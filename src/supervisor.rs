@@ -33,6 +33,8 @@ pub struct Supervisor {
     celld: Celld,
     bucket: Bucket,
     bucket_name: String,
+    /// The Organism's id, derived from its bucket.
+    organism_id: String,
     data_dir: PathBuf,
     registry: Registry,
     apps: Mutex<BTreeMap<String, Entry>>,
@@ -119,6 +121,7 @@ impl Supervisor {
             celld,
             bucket,
             bucket_name,
+            organism_id: String::new(),
             data_dir,
             registry,
             apps: Mutex::new(BTreeMap::new()),
@@ -126,6 +129,17 @@ impl Supervisor {
             closing: AtomicBool::new(false),
             created: AtomicU64::new(0),
         }
+    }
+
+    /// Reports `id` as the Organism's id.
+    pub fn with_organism_id(mut self, id: String) -> Self {
+        self.organism_id = id;
+        self
+    }
+
+    /// The Organism's id, derived from its bucket.
+    pub fn organism_id(&self) -> &str {
+        &self.organism_id
     }
 
     /// Records the App in the Registry and starts its Nodes. They wait for

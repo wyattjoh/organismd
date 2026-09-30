@@ -219,7 +219,7 @@ fn kill_group(child: &Child) {
 }
 
 async fn status(State(supervisor): State<Arc<Supervisor>>) -> Response {
-    Json(json!({ "apps": supervisor.list() })).into_response()
+    Json(json!({ "id": supervisor.organism_id(), "apps": supervisor.list() })).into_response()
 }
 
 async fn create_app(

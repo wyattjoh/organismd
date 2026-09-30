@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -128,6 +129,21 @@ impl Config {
         })?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// The Organism's id: 32 hex digits derived from the bucket it owns, so
+    /// every daemon that ever holds the bucket reports the same one.
+    pub fn organism_id(&self) -> String {
+        let bucket = format!(
+            "{}\n{}\n{}",
+            self.endpoint.as_deref().unwrap_or(""),
+            self.region,
+            self.bucket
+        );
+        Sha256::digest(bucket.as_bytes())[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn validate(&self) -> anyhow::Result<()> {

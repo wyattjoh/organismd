@@ -47,6 +47,7 @@ in
   packages = [
     (pkgs.callPackage ./nix/celld.nix { })
     pkgs.bun
+    pkgs.biome
   ];
 
   # Local bucket for the integration harness. MinIO is not a celld-qualified
@@ -76,6 +77,11 @@ in
   enterTest = ''
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
+    bun install --cwd packages/alchemy --frozen-lockfile
+    bun run --cwd packages/alchemy lint
+    bun run --cwd packages/alchemy typecheck
+    bun run --cwd packages/alchemy test
+    # Includes the Alchemy stack tests (tests/alchemy_stacks.rs).
     cargo test
   '';
 }

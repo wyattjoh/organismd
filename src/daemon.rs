@@ -84,13 +84,16 @@ async fn serve(
         .with_context(|| format!("listen for Ingress on {}", config.ingress.listen))?;
     let ingress_address = ingress_listener.local_addr()?;
     let registry = Registry::new(bucket.clone());
-    let supervisor = Arc::new(Supervisor::new(
-        celld,
-        bucket,
-        config.bucket.clone(),
-        config.data_dir.clone(),
-        registry.clone(),
-    ));
+    let supervisor = Arc::new(
+        Supervisor::new(
+            celld,
+            bucket,
+            config.bucket.clone(),
+            config.data_dir.clone(),
+            registry.clone(),
+        )
+        .with_organism_id(config.organism_id()),
+    );
     let killer = tokio::spawn({
         let fence = fence.clone();
         let lease = lease.clone();

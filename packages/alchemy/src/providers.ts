@@ -1,0 +1,82 @@
+// The Organism provider collection (ADR 0003), registered under Alchemy's own
+// `Cloudflare.Providers` tag so stock Cloudflare resource types type-check
+// unchanged. Live mode talks to organismd; local mode (`alchemy dev`)
+// delegates to Alchemy's stock workerd providers.
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as ProviderLayer from "alchemy/Local/ProviderLayer";
+import * as Provider from "alchemy/Provider";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
+import { App, AppLive, AppLocal } from "./app.ts";
+import { WorkerLive } from "./worker.ts";
+
+/**
+ * The account id the synthetic Cloudflare environment reports. Only stock
+ * local providers read it; nothing in an Organism stack calls Cloudflare.
+ */
+const PLACEHOLDER_ACCOUNT_ID = "0".repeat(32);
+
+/**
+ * The stock local variant of a stock `ProviderLayer.dual` registration.
+ * Alchemy doesn't export `localRuntimeServices`, so instead of composing its
+ * local Worker provider directly, this builds the stock dual and takes its
+ * lazily built `modes.local` service.
+ */
+const stockLocal = (
+  cls: { Type: string },
+  stockDual: Layer.Layer<any, any, any>,
+): Layer.Layer<any, never, any> =>
+  Layer.effect(
+    Provider.Provider(cls.Type) as any,
+    Effect.gen(function* () {
+      const service: Provider.ProviderService = yield* Provider.Provider(cls.Type) as any;
+      return yield* service.modes!.local;
+    }),
+  ).pipe(Layer.provide(stockDual)) as any;
+
+/**
+ * A synthetic Cloudflare environment for the stock local providers, which
+ * read it for an account id.
+ */
+const PlaceholderCloudflareEnvironment = Layer.succeed(
+  Cloudflare.CloudflareEnvironment,
+  Effect.succeed({
+    type: "apiToken" as const,
+    apiToken: Redacted.make("organism-placeholder"),
+    accountId: PLACEHOLDER_ACCOUNT_ID,
+    source: { type: "env" as const },
+  }) as any,
+);
+
+/**
+ * Providers that deploy a stack's `Cloudflare.Worker` and `Organism.App`
+ * resources to an Organism. Swap them in for `Cloudflare.providers()`.
+ *
+ * Live mode reads organismd's API URL from `ORGANISM_URL` and its bearer token
+ * from `ORGANISM_API_TOKEN`. `alchemy dev` runs on Alchemy's stock local
+ * workerd provider instead, and still needs placeholder
+ * `CLOUDFLARE_ACCOUNT_ID` (32 hex digits) and `CLOUDFLARE_API_TOKEN` values or
+ * a Cloudflare profile.
+ *
+ * @returns The provider layer for `Alchemy.Stack`'s `providers` option.
+ */
+export const providers = () =>
+  Layer.effect(Cloudflare.Providers, Provider.collection([Cloudflare.Worker, App])).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ProviderLayer.dual(Cloudflare.Worker, {
+          live: () => WorkerLive(),
+          local: () => stockLocal(Cloudflare.Worker, Cloudflare.Workers.WorkerProvider()),
+        }),
+        ProviderLayer.dual(App, {
+          live: () => AppLive(),
+          local: () => AppLocal(),
+        }),
+      ),
+    ),
+    // Provider methods run against the stack's context, not this layer's
+    // build context, so the environment must be merged into the output.
+    Layer.provideMerge(PlaceholderCloudflareEnvironment),
+    Layer.orDie,
+  );
