@@ -55,9 +55,10 @@ pub struct Broker {
     identity: Option<age::x25519::Identity>,
     /// The secrets endpoint's origin, such as `http://127.0.0.1:7443`.
     origin: Option<String>,
-    /// Held across each change to an App's secrets or tokens, and across an
-    /// App delete's removal of them, so a change that saw the App live can't
-    /// land after its delete removed them.
+    /// Held across each change to an App's secrets or tokens, across an App
+    /// delete's removal of them, and across each fetch, so a change that saw
+    /// the App live can't land after its delete removed them, and a fetch
+    /// reads its token check and secrets from one state.
     changing: Mutex<()>,
 }
 
@@ -111,8 +112,8 @@ impl Broker {
             .map(|origin| format!("{origin}/apps/{app}/secrets"))
     }
 
-    /// Serializes changes to Apps' secrets and tokens. Check that the App is
-    /// live while holding it.
+    /// Serializes changes to Apps' secrets and tokens, and reads of them.
+    /// Check that the App is live while holding it.
     pub async fn lock(&self) -> MutexGuard<'_, ()> {
         self.changing.lock().await
     }
@@ -184,6 +185,7 @@ impl Broker {
     /// other Apps or revoked tokens.
     pub async fn fetch(
         &self,
+        _changing: &MutexGuard<'_, ()>,
         app: &str,
         token: &str,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {

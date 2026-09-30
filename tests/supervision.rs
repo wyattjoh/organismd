@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use harness::{Daemon, Harness, wait_until};
+use age::secrecy::ExposeSecret as _;
+use harness::{Daemon, DaemonConfig, Harness, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -441,4 +442,45 @@ fn scaling_only_adds_or_drains_nodes_and_an_update_survives_a_restart() {
         assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("512"));
     }
     assert_ne!(pids(&changed), pids(&restored));
+}
+
+#[test]
+fn a_node_inherits_none_of_the_daemons_own_environment() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let identity = age::x25519::Identity::generate();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            api_token: Some("a-test-token-that-is-long-enough".to_string()),
+            secrets_identity: Some(identity.to_string().expose_secret().to_string()),
+            env: vec![(
+                "ORGANISM_TEST_CANARY".to_string(),
+                "daemon-only".to_string(),
+            )],
+            ..DaemonConfig::default()
+        },
+    );
+    let app = create(
+        &daemon,
+        json!({ "name": "clean", "hosts": ["clean.test"], "env": { "GREETING": "hello" } }),
+    );
+    let pid = pids(&app)[0];
+
+    for key in [
+        "ORGANISM_TEST_CANARY",
+        "ORGANISM_API_TOKEN",
+        "ORGANISM_SECRETS_IDENTITY",
+    ] {
+        assert_eq!(process_env(pid, key), None, "{key} reached the Node");
+    }
+    // What the Node does get: the App's own env, the bucket credentials,
+    // and organism's own settings.
+    assert_eq!(process_env(pid, "GREETING").as_deref(), Some("hello"));
+    assert_eq!(
+        process_env(pid, "AWS_ACCESS_KEY_ID").as_deref(),
+        Some(harness.minio.access_key.as_str())
+    );
+    assert!(process_env(pid, "CELLD_SHUTDOWN_TOTAL_MS").is_some());
+    assert!(process_env(pid, "PATH").is_some());
 }

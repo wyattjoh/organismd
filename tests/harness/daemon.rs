@@ -35,6 +35,8 @@ pub struct DaemonConfig {
     pub api_token: Option<String>,
     /// Broker secrets on a loopback port, with this age identity.
     pub secrets_identity: Option<String>,
+    /// Further variables in organismd's own environment.
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for DaemonConfig {
@@ -46,6 +48,7 @@ impl Default for DaemonConfig {
             endpoint: None,
             api_token: None,
             secrets_identity: None,
+            env: Vec::new(),
         }
     }
 }
@@ -208,6 +211,7 @@ impl Harness {
         if let Some(identity) = &config.secrets_identity {
             command.env("ORGANISM_SECRETS_IDENTITY", identity);
         }
+        command.envs(config.env.iter().map(|(key, value)| (key, value)));
         command
     }
 }

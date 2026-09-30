@@ -479,16 +479,20 @@ impl Supervisor {
     }
 
     /// The App's secrets for a caller presenting `token`; `None` unless it
-    /// is a valid App token of that App, and the App is live.
+    /// is a valid App token of that App, and the App is live. The token is
+    /// checked and the secrets read under the broker's lock, so both come
+    /// from one incarnation of the App, and no revoke, set, or delete lands
+    /// between them.
     pub async fn fetch_secrets(
         &self,
         name: &str,
         token: &str,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
+        let changing = self.secrets.lock().await;
         if self.check_live(name).is_err() {
             return Ok(None);
         }
-        self.secrets.fetch(name, token).await
+        self.secrets.fetch(&changing, name, token).await
     }
 
     /// The broker's lock, refused when the daemon brokers no secrets.

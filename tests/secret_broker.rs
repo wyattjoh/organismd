@@ -3,8 +3,11 @@
 
 mod harness;
 
+use std::thread;
+use std::time::Duration;
+
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, TestBucket};
+use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket};
 use serde_json::{Value, json};
 
 const API_KEY: &str = "sk-live-canary-7c1e9f";
@@ -25,6 +28,23 @@ fn brokered(harness: &Harness, bucket: &TestBucket, identity: &str) -> Daemon {
             ..DaemonConfig::default()
         },
     )
+}
+
+/// How long a request is given to reach the stalled bucket.
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// A brokering daemon whose bucket requests go through a [`Proxy`].
+fn proxied(harness: &Harness, bucket: &TestBucket) -> (Proxy, Daemon) {
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    (proxy, daemon)
 }
 
 fn create(daemon: &Daemon, name: &str) {
@@ -235,4 +255,75 @@ fn refuses_to_broker_without_a_valid_identity() {
         assert!(stderr.contains("ORGANISM_SECRETS_IDENTITY"), "{stderr}");
         assert!(!stderr.contains("NOTAKEY"), "{stderr}");
     }
+}
+
+#[test]
+fn a_fetch_delayed_across_a_revoke_and_rotation_never_reads_the_new_secrets() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let (proxy, daemon) = proxied(&harness, &bucket);
+    create(&daemon, "shop");
+    set_secrets(&daemon, "shop", shop_secrets());
+    let (id, token) = issue(&daemon, "shop");
+
+    thread::scope(|scope| {
+        proxy.stall();
+        let fetched = scope.spawn(|| fetch(&daemon, "shop", Some(&token)));
+        // The fetch now waits on reading the App's tokens.
+        thread::sleep(SETTLE);
+        let revoked =
+            scope.spawn(|| daemon.request("DELETE", &format!("/apps/shop/tokens/{id}"), None));
+        let rotated = scope.spawn(|| {
+            let rotated = json!({ "API_KEY": "rotated" });
+            daemon.request("PUT", "/apps/shop/secrets", Some(rotated))
+        });
+        thread::sleep(SETTLE);
+        proxy.resume();
+
+        let (status, body) = fetched.join().unwrap();
+        assert!(
+            status == 401 || body == json!({ "secrets": shop_secrets() }),
+            "{status}: {body}"
+        );
+        assert_eq!(revoked.join().unwrap().0, 204);
+        assert_eq!(rotated.join().unwrap().0, 200);
+    });
+    assert_eq!(fetch(&daemon, "shop", Some(&token)).0, 401);
+}
+
+#[test]
+fn a_fetch_delayed_across_a_delete_and_recreate_never_reads_the_new_apps_secrets() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let (proxy, daemon) = proxied(&harness, &bucket);
+    create(&daemon, "shop");
+    set_secrets(&daemon, "shop", shop_secrets());
+    let (_, token) = issue(&daemon, "shop");
+
+    thread::scope(|scope| {
+        proxy.stall();
+        let fetched = scope.spawn(|| fetch(&daemon, "shop", Some(&token)));
+        thread::sleep(SETTLE);
+        let deleted = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        thread::sleep(SETTLE);
+        proxy.resume();
+
+        let (status, body) = deleted.join().unwrap();
+        assert_eq!(status, 204, "{body}");
+        create(&daemon, "shop");
+        set_secrets(&daemon, "shop", json!({ "API_KEY": "recreated" }));
+
+        let (status, body) = fetched.join().unwrap();
+        assert!(
+            status == 401 || body == json!({ "secrets": shop_secrets() }),
+            "{status}: {body}"
+        );
+    });
+    // The old incarnation's token never unlocks its replacement.
+    assert_eq!(fetch(&daemon, "shop", Some(&token)).0, 401);
+    let (_, fresh) = issue(&daemon, "shop");
+    assert_eq!(
+        fetch(&daemon, "shop", Some(&fresh)).1,
+        json!({ "secrets": { "API_KEY": "recreated" } })
+    );
 }

@@ -57,10 +57,6 @@ const CONTROLLED_ENV: &[&str] = &[
     "S3_ENDPOINT",
 ];
 
-/// organismd's own secrets in its environment, which neither a Node nor
-/// `celld deploy` may inherit.
-const DAEMON_SECRET_ENV: &[&str] = &[crate::config::API_TOKEN_ENV, crate::secrets::IDENTITY_ENV];
-
 /// celld's per-fleet operator commands, the only ones an App's operator may
 /// run through organismd. The rest would bypass organismd (`deploy`, `dev`)
 /// or act on something other than the App's Fleet (`connect`, `token`, …).
@@ -86,10 +82,12 @@ const KV_VALUE_FLAGS: &[&str] = &[
     "--metadata",
 ];
 
-/// The only environment an operator command inherits from organismd: enough
-/// to find programs and trust TLS certificates. The rest, such as the API
-/// token, must never reach it.
-const OPERATOR_INHERITED_ENV: &[&str] = &[
+/// The only environment any celld process (a Node, `celld deploy`, or an
+/// operator command) inherits from organismd: enough to find programs and
+/// trust TLS certificates. The rest, such as the API token, the secrets
+/// identity, or any other credential in the daemon's environment, must never
+/// reach it.
+const INHERITED_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "TMPDIR",
@@ -186,6 +184,19 @@ fn supervise(command: &mut Command) {
     }
 }
 
+/// `celld` with none of organismd's environment but [`INHERITED_ENV`]; the
+/// caller adds everything else explicitly.
+fn celld_command() -> Command {
+    let mut command = Command::new("celld");
+    command.env_clear();
+    for key in INHERITED_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+}
+
 /// Further settings organism sets on each Node itself: its resource share,
 /// its shutdown bound, which organismd's own stop grace follows, and the
 /// data directory and re-exec identity celld manages.
@@ -241,6 +252,8 @@ pub struct Celld {
     endpoint: Option<String>,
     region: String,
     credentials: Credentials,
+    /// The bound on a draining Node, set on every Node.
+    shutdown_ms: u64,
     stop_grace: Duration,
 }
 
@@ -269,6 +282,7 @@ impl Celld {
             endpoint: config.endpoint.clone(),
             region: config.region.clone(),
             credentials,
+            shutdown_ms,
             stop_grace: Duration::from_millis(shutdown_ms) + SHUTDOWN_MARGIN,
         })
     }
@@ -277,10 +291,7 @@ impl Celld {
     /// Deployment into the Fleet `bucket` (`<bucket>/<app>`), and returns its
     /// Version.
     pub async fn deploy(&self, project: &Path, bucket: &str) -> anyhow::Result<String> {
-        let mut command = Command::new("celld");
-        for key in CONTROLLED_ENV.iter().chain(DAEMON_SECRET_ENV) {
-            command.env_remove(key);
-        }
+        let mut command = celld_command();
         command.arg("deploy").arg(project).args([
             "--bucket",
             bucket,
@@ -323,13 +334,7 @@ impl Celld {
     /// output piped. The process leads its own process group and is killed
     /// if the returned child is dropped before it exits.
     pub fn operator(&self, bucket: &str, args: &[String]) -> anyhow::Result<Child> {
-        let mut command = Command::new("celld");
-        command.env_clear();
-        for key in OPERATOR_INHERITED_ENV {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
+        let mut command = celld_command();
         command
             .args(args)
             .envs(self.credentials.env())
@@ -360,10 +365,7 @@ impl Celld {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
 
-        let mut command = Command::new("celld");
-        for key in CONTROLLED_ENV.iter().chain(DAEMON_SECRET_ENV) {
-            command.env_remove(key);
-        }
+        let mut command = celld_command();
         let public = spec.public.to_string();
         command.args([
             "--no-control-plane",
@@ -385,6 +387,7 @@ impl Celld {
             .env("CELLD_WATCH", &watch_dir)
             .env("CELLD_NODE", &spec.id)
             .env("CELLD_ASSET_CACHE_DIR", &asset_cache)
+            .env("CELLD_SHUTDOWN_TOTAL_MS", self.shutdown_ms.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
