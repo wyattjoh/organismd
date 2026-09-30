@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
-use harness::{DaemonConfig, Harness, process_alive, wait_until};
+use harness::{DaemonConfig, Harness, TestBucket, process_alive, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -76,10 +76,21 @@ fn a_restarted_daemon_restores_every_app_from_the_registry() {
     assert!(process_alive(running_node(&second, "shop")));
     assert!(process_alive(running_node(&second, "blog")));
 
-    // Deleting an App removes its record, so it stays gone.
+    // Deleting an App marks its record deleted, so it stays gone; the
+    // record itself stays, so the name's object never becomes absent again.
     let (status, _) = second.request("DELETE", "/apps/blog", None);
     assert_eq!(status, 204, "{}", second.logs());
-    assert_eq!(bucket.keys("_organism/apps"), ["_organism/apps/shop.json"]);
+    assert_deleted(&bucket, "blog");
+}
+
+/// The App's Registry record is kept, marked deleted.
+fn assert_deleted(bucket: &TestBucket, app: &str) {
+    let record = bucket
+        .get(&format!("_organism/apps/{app}.json"))
+        .expect("the record is kept");
+    let record: Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(record["deleted"], true, "{record}");
+    assert_eq!(record.get("deleting"), None, "{record}");
 }
 
 #[test]
@@ -237,7 +248,7 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
     let (status, _) = second.request("GET", "/apps/shop", None);
     assert_eq!(status, 404, "{}", second.logs());
     assert!(bucket.keys("shop").is_empty());
-    assert_eq!(bucket.keys("_organism/apps"), ["_organism/apps/blog.json"]);
+    assert_deleted(&bucket, "shop");
     assert!(process_alive(running_node(&second, "blog")));
 }
 
