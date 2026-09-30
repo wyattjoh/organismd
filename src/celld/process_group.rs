@@ -1,59 +1,113 @@
 //! Running a celld command in a process group of its own, so everything it
 //! starts (such as `celld deploy`'s docker or podman pulls, builds and
 //! saves) goes with it when organismd gives up on it.
+//!
+//! A process group's id is its leader's pid, which the kernel can hand out
+//! again once the leader is reaped and the group is empty. So the leader is
+//! never reaped while the group may still be signalled: its exit is watched
+//! through a pidfd, which doesn't reap, and it is reaped only after the
+//! group is signalled or the run is known to be over.
 
+use std::io;
+use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::process::Command;
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::process::{Child, Command};
 
-/// SIGKILLs a process group when dropped, unless released first.
-struct Group(Option<libc::pid_t>);
+/// A running group leader. Until disarmed, dropping it SIGKILLs the whole
+/// group first and only then lets the leader go to be killed and reaped.
+struct Leader {
+    /// Dropped after [`Drop::drop`] runs; `kill_on_drop` then kills the
+    /// leader and has tokio reap it.
+    child: Option<Child>,
+    pgid: libc::pid_t,
+    armed: bool,
+}
 
-impl Group {
-    fn release(mut self) {
-        self.0 = None;
+impl Leader {
+    /// Stops guarding the group and reaps the leader.
+    async fn finish(mut self) -> io::Result<std::process::ExitStatus> {
+        self.armed = false;
+        let mut child = self.child.take().expect("the leader is still held");
+        child.wait().await
     }
 }
 
-impl Drop for Group {
+impl Drop for Leader {
     fn drop(&mut self) {
-        if let Some(pgid) = self.0 {
-            // SAFETY: kill has no memory-safety preconditions. The group's
-            // leader is not yet reaped while this runs (its Child is dropped
-            // after, and kill_on_drop reaps it), so the id still names it.
+        if self.armed {
+            // SAFETY: kill has no memory-safety preconditions. The leader is
+            // not reaped yet (its Child drops after this), so its pid, and
+            // with it the group id, can't have been handed out again.
             unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
+                libc::kill(-self.pgid, libc::SIGKILL);
             }
         }
     }
 }
 
+/// A pidfd for `pid`, readable once the process exits, without reaping it.
+fn pidfd(pid: libc::pid_t) -> io::Result<AsyncFd<OwnedFd>> {
+    // SAFETY: pidfd_open takes a pid and flags and returns a new fd or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the fd was just opened and nothing else owns it.
+    AsyncFd::new(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+async fn read_all(stream: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut stream) = stream {
+        stream.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
 /// Runs `command`, which [`super::supervise`] already put in a process
 /// group of its own, and collects its output, or `None` once `timeout`
-/// passes. When the run times out, or this future is dropped before it
-/// finishes (such as by `lease::guard`), the whole group is killed.
+/// passes. The run is over once the leader has exited and its output is
+/// closed, which a descendant holding the pipes delays. When the run times
+/// out, fails, or this future is dropped before it finishes (such as by
+/// `lease::guard`), the whole group is killed before the leader is reaped.
 pub async fn output(mut command: Command, timeout: Duration) -> anyhow::Result<Option<Output>> {
     command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = command.spawn()?;
-    let pgid = child
+    let mut child = command.spawn()?;
+    let pid = child
         .id()
-        .context("the process exited before it was tracked")?;
-    let group = Group(Some(pgid as libc::pid_t));
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(output) => {
-            group.release();
-            Ok(Some(output?))
-        }
-        Err(_) => {
-            drop(group);
-            Ok(None)
-        }
-    }
+        .context("the process exited before it was tracked")? as libc::pid_t;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let leader = Leader {
+        child: Some(child),
+        pgid: pid,
+        armed: true,
+    };
+    let exit = pidfd(pid).context("watch the process")?;
+    let run = async {
+        let exited = async {
+            exit.readable().await?.retain_ready();
+            io::Result::Ok(())
+        };
+        tokio::try_join!(read_all(stdout), read_all(stderr), exited)
+    };
+    let (stdout, stderr, ()) = match tokio::time::timeout(timeout, run).await {
+        Ok(ran) => ran.context("collect the output")?,
+        Err(_) => return Ok(None),
+    };
+    let status = leader.finish().await.context("reap the process")?;
+    Ok(Some(Output {
+        status,
+        stdout,
+        stderr,
+    }))
 }
 
 #[cfg(test)]
@@ -63,48 +117,63 @@ mod tests {
 
     use super::*;
 
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).process_group(0);
+        command
+    }
+
     /// A shell that starts a background `sleep`, records its pid, and waits
     /// on it, as celld waits on an engine CLI.
     fn hanging(pid_file: &Path) -> Command {
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(format!(
-                "sleep 600 & echo $! > {}; wait",
-                pid_file.display()
-            ))
-            .process_group(0);
-        command
+        shell(&format!(
+            "sleep 600 & echo $! > {}; wait",
+            pid_file.display()
+        ))
     }
 
-    async fn recorded_pid(pid_file: &Path) -> libc::pid_t {
+    /// A shell that records its own pid and a background `sleep`'s, then
+    /// exits at once, leaving the `sleep` holding its output open.
+    fn leaving(pid_file: &Path) -> Command {
+        shell(&format!("sleep 600 & echo $$ $! > {}", pid_file.display()))
+    }
+
+    async fn recorded_pids(pid_file: &Path, count: usize) -> Vec<libc::pid_t> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(pid) = std::fs::read_to_string(pid_file)
-                .ok()
-                .and_then(|text| text.trim().parse().ok())
-            {
-                return pid;
+            let pids: Vec<libc::pid_t> = std::fs::read_to_string(pid_file)
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|pid| pid.parse().ok())
+                .collect();
+            if pids.len() == count {
+                return pids;
             }
-            assert!(Instant::now() < deadline, "the descendant never started");
+            assert!(Instant::now() < deadline, "the processes never started");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
-    /// Whether `pid` is gone or only a zombie awaiting its new parent.
+    /// The process's state letter, or `None` once it is reaped.
+    fn state(pid: libc::pid_t) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.chars().next()
+    }
+
+    async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits until `pid` is gone, or only a zombie awaiting its new parent.
     async fn assert_dies(pid: libc::pid_t) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            let state = stat
-                .rsplit_once(") ")
-                .and_then(|(_, rest)| rest.chars().next());
-            if matches!(state, None | Some('Z' | 'X')) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "descendant {pid} survived");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_for(&format!("descendant {pid} survived"), || {
+            matches!(state(pid), None | Some('Z' | 'X'))
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -115,7 +184,7 @@ mod tests {
             .await
             .unwrap();
         assert!(output.is_none());
-        assert_dies(recorded_pid(&pid_file).await).await;
+        assert_dies(recorded_pids(&pid_file, 1).await[0]).await;
     }
 
     #[tokio::test]
@@ -125,22 +194,58 @@ mod tests {
         let run = output(hanging(&pid_file), Duration::from_secs(600));
         let pid = tokio::select! {
             _ = run => panic!("the run finished"),
-            pid = recorded_pid(&pid_file) => pid,
+            pids = recorded_pids(&pid_file, 1) => pids[0],
         };
         assert_dies(pid).await;
     }
 
+    /// The leader exits first and a descendant keeps its output open: the
+    /// leader stays an unreaped zombie, holding the group's id, until the
+    /// group is killed, and only then is it reaped.
     #[tokio::test]
-    async fn a_finished_run_returns_its_output() {
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "echo out; echo err >&2"])
-            .process_group(0);
-        let output = output(command, Duration::from_secs(10))
+    async fn an_exited_leader_stays_unreaped_until_its_group_is_killed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut run = Box::pin(output(leaving(&pid_file), Duration::from_secs(600)));
+        let pids = tokio::select! {
+            _ = &mut run => panic!("the run finished while its output was open"),
+            pids = recorded_pids(&pid_file, 2) => pids,
+        };
+        let (leader, sleep) = (pids[0], pids[1]);
+        // Keep the run going a while after the leader exits: it must not reap it.
+        let polled = tokio::time::timeout(Duration::from_millis(500), &mut run).await;
+        assert!(
+            polled.is_err(),
+            "the run finished while its output was open"
+        );
+        assert_eq!(state(leader), Some('Z'), "the leader was reaped early");
+        assert_eq!(state(sleep), Some('S'));
+        drop(run);
+        assert_dies(sleep).await;
+        wait_for("the leader was never reaped", || state(leader).is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn an_exited_leaders_timeout_kills_the_survivors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pid_file = dir.path().join("pid");
+        let output = output(leaving(&pid_file), Duration::from_millis(500))
             .await
-            .unwrap()
             .unwrap();
-        assert!(output.status.success());
+        assert!(output.is_none());
+        let pids = recorded_pids(&pid_file, 2).await;
+        assert_dies(pids[1]).await;
+        wait_for("the leader was never reaped", || state(pids[0]).is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_keeps_its_status_and_output() {
+        let run = output(
+            shell("echo out; echo err >&2; exit 7"),
+            Duration::from_secs(10),
+        );
+        let output = run.await.unwrap().unwrap();
+        assert_eq!(output.status.code(), Some(7));
         assert_eq!(output.stdout, b"out\n");
         assert_eq!(output.stderr, b"err\n");
     }
