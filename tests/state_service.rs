@@ -448,3 +448,69 @@ fn a_slow_write_neither_holds_up_a_rival_nor_outlives_its_lease() {
         started.elapsed()
     );
 }
+
+#[test]
+fn a_lease_taken_during_a_whole_stack_delete_waits_for_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    // prod has state but, once released, no live lease.
+    let prod = acquire(&daemon, "prod", "ci", 60);
+    let (status, _) = with_lease(
+        &daemon,
+        "PUT",
+        "/state/stacks/shop/stages/prod/resources/Db",
+        &prod,
+        Some(json!({})),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = with_lease(
+        &daemon,
+        "DELETE",
+        "/state/stacks/shop/stages/prod/lease",
+        &prod,
+        None,
+    );
+    assert_eq!(status, 204);
+    let dev = acquire(&daemon, "dev", "laptop", 60);
+
+    // The delete stalls in storage, and a rival asks for prod meanwhile.
+    proxy.stall();
+    let (deleted, acquired) = thread::scope(|scope| {
+        let delete = scope.spawn(|| {
+            let response = with_lease(&daemon, "DELETE", "/state/stacks/shop", &dev, None);
+            (response, Instant::now())
+        });
+        thread::sleep(Duration::from_millis(300));
+        let rival = scope.spawn(|| {
+            let response = daemon.request(
+                "POST",
+                "/state/stacks/shop/stages/prod/lease",
+                Some(json!({ "holder": "rival" })),
+            );
+            (response, Instant::now())
+        });
+        thread::sleep(Duration::from_millis(300));
+        proxy.resume();
+        (delete.join().unwrap(), rival.join().unwrap())
+    });
+
+    let ((status, body), deleted_at) = deleted;
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    let ((status, body), acquired_at) = acquired;
+    assert_eq!(status, 201, "{body}\n{}", daemon.logs());
+    // The rival got the lease only once prod's state was already gone.
+    assert!(
+        acquired_at >= deleted_at,
+        "the rival took prod's lease before the delete finished"
+    );
+    let (_, body) = daemon.request("GET", "/state/stacks/shop/stages/prod/resources", None);
+    assert_eq!(body, json!([]));
+}

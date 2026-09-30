@@ -17,7 +17,7 @@
 //! the lease its caller presents, then watches that lease while it runs,
 //! following renewals, and is abandoned the moment the lease expires, is
 //! released, or changes hands. Only a whole-stack delete excludes the
-//! stack's stage writes. Lease records and resource state are written with
+//! stack's stage writes and lease acquisitions. Lease records and resource state are written with
 //! conditional writes, so a write that races something else writing the
 //! same object fails instead of overwriting it.
 
@@ -118,8 +118,9 @@ pub struct Stacks {
     /// Fenced by the Bucket lease; every write runs under its fence.
     bucket: Bucket,
     leases: Mutex<HashMap<(String, String), Arc<StageLease>>>,
-    /// Per stack: held shared by its stage writes and exclusively by a
-    /// whole-stack delete.
+    /// Per stack: held shared by its stage writes and lease acquisitions,
+    /// and exclusively by a whole-stack delete through its lease scan and
+    /// deletion.
     gates: Mutex<HashMap<String, Arc<RwLock<()>>>>,
 }
 
@@ -228,8 +229,8 @@ impl Stacks {
     /// Deletes a stage's state, which needs its Stack lease. Deleting a whole
     /// stack needs `token` to name the live lease of one of its stages, and
     /// is refused while anyone else leases any of them; the stack's stage
-    /// writes wait until it is done, and it is abandoned if the caller's lease
-    /// runs out first.
+    /// writes and lease acquisitions wait until it is done, and it is
+    /// abandoned if the caller's lease runs out first.
     pub async fn delete_stack(
         &self,
         stack: &str,
@@ -304,7 +305,7 @@ impl Stacks {
     }
 
     /// Takes the Stack lease, or refuses at once while another deploy holds
-    /// it.
+    /// it. A whole-stack delete in progress holds it off until it is done.
     pub async fn acquire(
         &self,
         stack: &str,
@@ -325,10 +326,16 @@ impl Stacks {
             Known::Held(record, _) => record.remaining().map(|left| (record.clone(), left)),
             _ => None,
         };
-        // Refuses without waiting on another transition of the lease.
+        // Refuses without waiting on another transition of the lease, or on
+        // a whole-stack delete.
         if let Some((record, remaining)) = live(&lease.known.borrow()) {
             return Err(held_by(stack, stage, &record, remaining));
         }
+        // A whole-stack delete scans the stack's leases and then deletes its
+        // state, so no lease may be taken in between, or its new holder would
+        // read state that is about to vanish.
+        let gate = self.gate(stack);
+        let _shared = gate.read().await;
         let _transition = lease.transition.lock().await;
         let known = self.load(&lease, &path).await?;
         if let Some((record, remaining)) = live(&known) {
