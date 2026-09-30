@@ -83,6 +83,42 @@ fn a_restarted_daemon_restores_every_app_from_the_registry() {
 }
 
 #[test]
+fn an_apps_owner_is_reported_and_restored() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = harness.daemon(&bucket);
+    let (status, body) = first.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "shop", "hosts": ["shop.test"], "owner": "stack/dev/Shop/1" })),
+    );
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["owner"], "stack/dev/Shop/1");
+    create_app(&first, "blog");
+    let (status, body) = first.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "wiki", "hosts": ["wiki.test"], "owner": "" })),
+    );
+    assert_eq!(status, 400, "{body}");
+    first.stop();
+
+    let second = harness.daemon(&bucket);
+    assert_eq!(
+        second.request("GET", "/apps/shop", None).1["owner"],
+        "stack/dev/Shop/1"
+    );
+    // An App created without one reports none.
+    assert!(
+        second
+            .request("GET", "/apps/blog", None)
+            .1
+            .get("owner")
+            .is_none()
+    );
+}
+
+#[test]
 fn a_second_daemon_on_the_same_bucket_is_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();

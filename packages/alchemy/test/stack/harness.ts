@@ -123,9 +123,12 @@ export type Stack = {
    * Writes `content` to `file` in the stack's directory.
    */
   write: (file: string, content: string) => void;
-  plan: () => Promise<Run>;
-  deploy: () => Promise<Run>;
-  destroy: () => Promise<Run>;
+  /**
+   * Each command takes environment overrides, such as another `ORGANISM_URL`.
+   */
+  plan: (env?: Record<string, string>) => Promise<Run>;
+  deploy: (env?: Record<string, string>) => Promise<Run>;
+  destroy: (env?: Record<string, string>) => Promise<Run>;
   /**
    * Destroys the stack and removes its directory.
    */
@@ -134,9 +137,17 @@ export type Stack = {
 
 /**
  * The source of an `alchemy.run.ts` that deploys `./worker.ts` as the App
- * `Shop`, with `workerProps` and `appProps` spliced into the declarations.
+ * `appId` (default `Shop`), with `workerProps` and `appProps` spliced into the
+ * declarations, `statements` run after the Worker's, and `appPipe` applied to
+ * the App's declaration.
  */
-export const stackSource = (options: { workerProps?: string; appProps: string }) => `
+export const stackSource = (options: {
+  workerProps?: string;
+  appProps: string;
+  appId?: string;
+  appPipe?: string;
+  statements?: string;
+}) => `
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Effect from "effect/Effect";
@@ -151,7 +162,11 @@ export default Alchemy.Stack(
       compatibility: { date: "2026-09-01" },
       ${options.workerProps ?? ""}
     });
-    const app = yield* Organism.App("Shop", { worker, ${options.appProps} });
+    ${options.statements ?? ""}
+    const app = yield* Organism.App(${JSON.stringify(options.appId ?? "Shop")}, {
+      worker,
+      ${options.appProps}
+    })${options.appPipe ? `.pipe(${options.appPipe})` : ""};
     return { name: app.name, url: app.url };
   }),
 );
@@ -179,9 +194,14 @@ export const stack = (files: Record<string, string>): Stack => {
   for (const [file, content] of Object.entries(files)) {
     write(file, content);
   }
-  const run = async (command: string, ...args: string[]): Promise<Run> => {
+  const run = async (
+    command: string,
+    overrides: Record<string, string> = {},
+    ...args: string[]
+  ): Promise<Run> => {
     const childEnv: Record<string, string | undefined> = {
       ...process.env,
+      ...overrides,
       // No Cloudflare profile and no Cloudflare credentials: an Organism
       // stack never needs them.
       HOME: path.join(dir, "home"),
@@ -204,19 +224,59 @@ export const stack = (files: Record<string, string>): Stack => {
     ]);
     return { exitCode, output: `${stdout}\n${stderr}` };
   };
-  const destroy = () => run("destroy", "--yes");
+  const destroy = (env?: Record<string, string>) => run("destroy", env, "--yes");
   return {
     dir,
     stage,
     write,
-    plan: () => run("plan"),
-    deploy: () => run("deploy", "--yes"),
+    plan: (env) => run("plan", env),
+    deploy: (env) => run("deploy", env, "--yes"),
     destroy,
     dispose: async () => {
       await destroy();
       rmSync(dir, { recursive: true, force: true });
     },
   };
+};
+
+/**
+ * A proxy in front of organismd's API that forwards everything, except that
+ * the response to the first `POST /apps` is lost after organismd acted on it.
+ */
+export const lossyProxy = () => {
+  let lost = false;
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: async (request) => {
+      const url = new URL(request.url);
+      const response = await fetch(`${env.url}${url.pathname}${url.search}`, {
+        method: request.method,
+        headers: request.headers,
+        body: request.method === "GET" ? undefined : await request.arrayBuffer(),
+      });
+      if (!lost && request.method === "POST" && url.pathname === "/apps") {
+        lost = true;
+        return new Response("the connection dropped", { status: 502 });
+      }
+      return response;
+    },
+  });
+  return {
+    env: { ORGANISM_URL: `http://127.0.0.1:${server.port}` },
+    lost: () => lost,
+    stop: () => server.stop(true),
+  };
+};
+
+/**
+ * Every App that claims `host`.
+ */
+export const appsFor = async (host: string) => {
+  const { body } = await api("GET", "/status");
+  return (body.apps as { name: string; hosts: string[] }[]).filter((app) =>
+    app.hosts.includes(host),
+  );
 };
 
 /**

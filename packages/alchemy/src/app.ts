@@ -6,6 +6,7 @@ import type * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { Stack } from "alchemy/Stack";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Client from "./client.ts";
@@ -137,10 +138,50 @@ const configOfAttributes = (attributes: AppAttributes): Config => ({
 const artifactOf = (props: Resolved) => props.worker.hash?.bundle;
 
 /**
- * The App's name: the pinned one, or the normalized physical name.
+ * The name of a new App: the pinned one, or the normalized physical name.
+ * An existing App keeps the name it was created with (`output.name`), so a
+ * logical-ID rename through `renamedFrom` never moves its Prefix.
  */
-const nameOf = (id: string, instanceId: string, props: { name?: string }) =>
+const nameOf = (id: string, instanceId: string, props: { name?: string | undefined }) =>
   props.name === undefined ? defaultScriptName(id, instanceId) : Effect.succeed(props.name);
+
+/**
+ * The tag an App records as its owner: this Alchemy resource instance. A
+ * create whose response was lost finds its App again by it.
+ */
+const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
+  const stack = yield* Stack;
+  return `alchemy:${stack.name}/${stack.stage}/${fqn}/${instanceId}`;
+});
+
+/**
+ * The configuration organismd reports for an App. Settings it doesn't report
+ * read as unset.
+ */
+const configOfView = (view: Client.AppView): Config => ({
+  hosts: view.hosts,
+  nodes: view.nodes.length,
+  memoryMb: view.memoryMb ?? undefined,
+  placementWeight: view.placementWeight ?? undefined,
+  env: view.env ?? {},
+});
+
+/**
+ * Attributes for an App found on organismd rather than created by this run.
+ * The Artifact is unknown, so the next reconcile Commits again.
+ */
+const attributesOfView = (view: Client.AppView): AppAttributes => {
+  const config = configOfView(view);
+  const urls = urlsOf(config.hosts);
+  return {
+    name: view.name,
+    ...config,
+    artifact: undefined,
+    version: view.version ?? undefined,
+    url: urls[0],
+    urls,
+  };
+};
 
 /**
  * The live App provider, backed by organismd's API.
@@ -150,40 +191,70 @@ export const AppLive = () =>
     App,
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
+
+      /**
+       * The App named `name` if this resource instance created it.
+       */
+      const owned = Effect.fn(function* (name: string, fqn: string, instanceId: string) {
+        const view = yield* client.getApp(name);
+        const owner = yield* ownerOf(fqn, instanceId);
+        return view?.owner === owner ? view : undefined;
+      });
+
       return {
         stables: ["name"],
-        diff: Effect.fn(function* ({ id, instanceId, olds, news, output }) {
-          if (output === undefined) {
+        // Recovers a create that was interrupted after organismd made the
+        // App, for a retried deploy and for a destroy alike. Only an App this
+        // resource instance owns is reported; any other App under the name
+        // reads as absent, so a create still refuses it and a destroy never
+        // deletes it.
+        read: Effect.fn(function* ({ id, fqn, instanceId, olds, output }) {
+          const props = olds as { name?: unknown };
+          if (output === undefined && props.name !== undefined && typeof props.name !== "string") {
             return undefined;
           }
-          // A pinned name that changes is a new App under a new Prefix.
-          const pinned = (news as { name?: unknown }).name;
-          if (pinned !== (olds as AppProps).name) {
-            const name = isResolved(pinned)
-              ? yield* nameOf(id, instanceId, { name: pinned as string | undefined })
-              : undefined;
-            if (name !== output.name) {
-              return { action: "replace" } as const;
-            }
-          }
-          if (!isResolved(news)) {
-            return { action: "update" } as const;
-          }
-          const props = news as unknown as Resolved;
-          return sameConfig(configOf(props), configOfAttributes(output)) &&
-            artifactOf(props) === output.artifact
-            ? ({ action: "noop" } as const)
-            : ({ action: "update" } as const);
+          const name =
+            output?.name ??
+            (yield* nameOf(id, instanceId, { name: props.name as string | undefined }));
+          const view = yield* owned(name, fqn, instanceId);
+          return view === undefined ? undefined : attributesOfView(view);
         }),
-        reconcile: Effect.fn(function* ({ id, instanceId, news, output }) {
+        diff: ({ olds, news, output }) =>
+          Effect.sync(() => {
+            if (output === undefined) {
+              return undefined;
+            }
+            // Pinning a different name is a new App under a new Prefix.
+            // Unpinning keeps the App it already has.
+            const pinned = (news as { name?: unknown }).name;
+            if (pinned !== (olds as AppProps).name && pinned !== undefined) {
+              if (!isResolved(pinned) || pinned !== output.name) {
+                return { action: "replace" } as const;
+              }
+            }
+            if (!isResolved(news)) {
+              return { action: "update" } as const;
+            }
+            const props = news as unknown as Resolved;
+            return sameConfig(configOf(props), configOfAttributes(output)) &&
+              artifactOf(props) === output.artifact
+              ? ({ action: "noop" } as const)
+              : ({ action: "update" } as const);
+          }),
+        reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, output }) {
           const props = news as unknown as Resolved;
-          const name = yield* nameOf(id, instanceId, props);
+          const name = output?.name ?? (yield* nameOf(id, instanceId, props));
           const config = configOf(props);
-          const created = output === undefined;
-          if (created) {
-            yield* client
+          // What organismd holds now: nothing for a create, else the last
+          // configuration applied.
+          let current: Config | undefined = output && configOfAttributes(output);
+          let created = false;
+          if (output === undefined) {
+            const owner = yield* ownerOf(fqn, instanceId);
+            const createdView = yield* client
               .createApp({
                 name,
+                owner,
                 hosts: config.hosts,
                 nodes: config.nodes,
                 // organismd refuses fields it doesn't know, so unset
@@ -195,17 +266,31 @@ export const AppLive = () =>
                 ...(Object.keys(config.env).length === 0 ? {} : { env: config.env }),
               })
               .pipe(
+                Effect.map(() => true),
                 Effect.catchIf(
                   (error) => error.status === 409,
                   (error) =>
-                    Effect.fail(
-                      new AppConflictError({
-                        message: `Organism: App ${id} can't use the name ${name}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
-                      }),
+                    // An earlier attempt of this same create may have made
+                    // the App and lost the response; that App is ours.
+                    owned(name, fqn, instanceId).pipe(
+                      Effect.flatMap((view) =>
+                        view === undefined
+                          ? Effect.fail(
+                              new AppConflictError({
+                                message: `Organism: App ${id} can't use the name ${name}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
+                              }),
+                            )
+                          : Effect.sync(() => {
+                              current = configOfView(view);
+                              return false;
+                            }),
+                      ),
                     ),
                 ),
               );
-          } else if (!sameConfig(config, configOfAttributes(output))) {
+            created = createdView;
+          }
+          if (current !== undefined && !sameConfig(config, current)) {
             yield* client.updateApp(name, {
               hosts: config.hosts,
               nodes: config.nodes,
@@ -218,7 +303,7 @@ export const AppLive = () =>
 
           const artifact = artifactOf(props);
           let version = output?.version;
-          if (artifact !== undefined && (created || artifact !== output?.artifact)) {
+          if (artifact !== undefined && artifact !== output?.artifact) {
             const committed = client.commit(name, artifact);
             version = yield* created
               ? // A first Commit that fails leaves no App behind, so a retry

@@ -87,6 +87,9 @@ pub enum Route {
 pub struct AppView {
     pub name: String,
     pub hosts: Vec<String>,
+    /// Whoever created the App, as its create named them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub deleting: bool,
     /// The Version of the App's last Commit.
     pub version: Option<String>,
@@ -575,6 +578,7 @@ impl Entry {
         AppView {
             name: self.app.name.clone(),
             hosts: self.app.hosts.clone(),
+            owner: self.app.owner.clone(),
             deleting: self.deleting,
             version: self.version.clone(),
             nodes: self

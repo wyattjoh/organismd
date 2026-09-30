@@ -53,7 +53,7 @@ const UNSUPPORTED_PROPS = [
  * Refuses props and bindings an Organism can't deploy yet, so the plan fails
  * before anything is written.
  */
-const validate = Effect.fn(function* (fqn: string, props: Props, bindings: readonly unknown[]) {
+const validate = Effect.fn(function* (fqn: string, props: Props, bindings: readonly BindingRow[]) {
   const refuse = (message: string) =>
     Effect.fail(
       new UnsupportedWorkerError({
@@ -78,8 +78,18 @@ const validate = Effect.fn(function* (fqn: string, props: Props, bindings: reado
   if (props.env !== undefined && !isEmpty(props.env)) {
     return yield* refuse("`env` bindings are not supported yet");
   }
-  if (bindings.length > 0) {
-    return yield* refuse("bindings are not supported yet");
+  for (const { sid, data } of bindings) {
+    for (const [key, value] of Object.entries(data ?? {})) {
+      if (value === undefined || value === null || isEmpty(value)) continue;
+      if (IGNORED_BINDING_DATA.has(key) || key === "crons") continue;
+      const what =
+        key === "bindings"
+          ? "bindings are"
+          : key === "env"
+            ? "env contributed through a binding is"
+            : `binding data \`${key}\` is`;
+      return yield* refuse(`${what} not supported yet (from ${JSON.stringify(sid)})`);
+    }
   }
   if (
     Object.values(props.exports ?? {}).some((value) => !Cloudflare.isDurableObjectExport(value))
@@ -97,14 +107,32 @@ const isEmpty = (value: unknown) =>
   (Array.isArray(value) && value.length === 0) ||
   (typeof value === "object" && value !== null && Object.keys(value).length === 0);
 
-const bindingsOf = (bindings: readonly { data: { bindings?: unknown[] } }[]) =>
-  bindings.flatMap((binding) => binding.data.bindings ?? []);
+/**
+ * One contribution to a Worker's binding data, as `worker.bind` records it.
+ */
+type BindingRow = { sid: string; data: Record<string, unknown> | undefined };
+
+/**
+ * Binding data that only tunes Cloudflare features an Organism doesn't have,
+ * so it has no effect here.
+ */
+const IGNORED_BINDING_DATA = new Set(["cache", "observability"]);
+
+/**
+ * The Worker's crons: its own plus those its bindings contribute.
+ */
+const cronsOf = (props: Props, bindings: readonly BindingRow[]) => [
+  ...new Set([
+    ...(props.crons ?? []),
+    ...bindings.flatMap((row) => (row.data?.crons as string[] | undefined) ?? []),
+  ]),
+];
 
 // A plan builds each Worker to validate it and an apply builds it again; both
 // run in one process, so the second reuses the first's output.
 const builds = new Map<string, Built>();
 
-const build = Effect.fn(function* (fqn: string, props: Props) {
+const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly BindingRow[]) {
   const stack = yield* Stack;
   const external = props.isExternal === true;
   const input: BuildInput = {
@@ -113,7 +141,7 @@ const build = Effect.fn(function* (fqn: string, props: Props) {
     external,
     exports: (props.exports ?? {}) as Record<string, unknown>,
     compatibility: compatibility(props.compatibility, external),
-    crons: props.crons ?? [],
+    crons: cronsOf(props, bindings),
     stack: { name: stack.name, stage: stack.stage },
     output: props.build?.output,
   };
@@ -127,8 +155,21 @@ const build = Effect.fn(function* (fqn: string, props: Props) {
   return built;
 });
 
-const scriptName = (id: string, instanceId: string, props: Props) =>
-  props.name === undefined ? defaultScriptName(id, instanceId) : Effect.succeed(props.name);
+/**
+ * The Worker's script name: the pinned one, the one it already has, or the
+ * normalized physical name for a new Worker.
+ */
+const scriptName = (
+  id: string,
+  instanceId: string,
+  props: Props,
+  output: WorkerAttributes | undefined,
+) =>
+  props.name !== undefined
+    ? Effect.succeed(props.name)
+    : output !== undefined
+      ? Effect.succeed(output.workerName)
+      : defaultScriptName(id, instanceId);
 
 /**
  * The live Worker provider: builds and stages the Worker as an Artifact.
@@ -145,12 +186,20 @@ export const WorkerLive = () =>
       return {
         stables: ["workerId", "workerName", "accountId"],
         // For a create the engine calls `read` instead of `diff`, so the
-        // plan-time build happens here too. There is no cloud script to
-        // adopt, so it always reports whatever state already exists.
+        // plan-time checks and build happen here too, against the bindings
+        // the stack has registered so far. There is no cloud script to
+        // adopt, so it always reports whatever state already exists. A
+        // destroy recovering an interrupted create also calls `read`; the
+        // Worker isn't declared then, and there is nothing to check.
         read: Effect.fn(function* ({ fqn, olds, output }) {
+          const stack = yield* Stack;
+          if (stack.resources[fqn] === undefined) {
+            return output;
+          }
           const props = olds as Props;
-          yield* validate(fqn, props, []);
-          yield* build(fqn, props);
+          const bindings = (stack.bindings[fqn] ?? []) as BindingRow[];
+          yield* validate(fqn, props, bindings);
+          yield* build(fqn, props, bindings);
           return output;
         }),
         diff: Effect.fn(function* ({ fqn, olds, news, newBindings, output }) {
@@ -158,19 +207,23 @@ export const WorkerLive = () =>
             return { action: "update" } as const;
           }
           const props = news as Props;
-          yield* validate(fqn, props, bindingsOf(newBindings));
-          const built = yield* build(fqn, props);
+          const bindings = newBindings as BindingRow[];
+          yield* validate(fqn, props, bindings);
+          const built = yield* build(fqn, props, bindings);
           const renamed = (olds as Props | undefined)?.name !== props.name;
           return built.digest === output?.hash?.input && !renamed
             ? ({ action: "noop" } as const)
             : ({ action: "update" } as const);
         }),
-        reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, bindings }) {
+        reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, bindings, output }) {
           const props = news as Props;
-          yield* validate(fqn, props, bindingsOf(bindings));
-          const built = yield* build(fqn, props);
+          const rows = bindings as BindingRow[];
+          // The plan checked these already; nothing unsupported is staged
+          // even if a binding changed after planning.
+          yield* validate(fqn, props, rows);
+          const built = yield* build(fqn, props, rows);
           const artifact = yield* client.stage(built.artifact);
-          const name = yield* scriptName(id, instanceId, props);
+          const name = yield* scriptName(id, instanceId, props, output);
           const attributes: WorkerAttributes = {
             workerId: name,
             workerName: name,
@@ -183,7 +236,7 @@ export const WorkerLive = () =>
             durableObjectNamespaces: {},
             accountId: yield* client.organismId(),
             routes: [],
-            crons: props.crons ?? [],
+            crons: cronsOf(props, rows),
             hash: {
               assets: undefined,
               bundle: artifact,

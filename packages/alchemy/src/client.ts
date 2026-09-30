@@ -40,7 +40,15 @@ export class OrganismConfigError extends Data.TaggedError("OrganismConfigError")
 export type AppView = {
   name: string;
   hosts: string[];
+  /**
+   * Whoever created the App, as its create named them.
+   */
+  owner?: string | undefined;
   version: string | null;
+  nodes: unknown[];
+  memoryMb?: number | null | undefined;
+  placementWeight?: number | null | undefined;
+  env?: Record<string, string> | undefined;
 };
 
 /**
@@ -51,6 +59,10 @@ export type Client = {
    * The Organism's id, from `GET /status`.
    */
   organismId: () => Effect.Effect<string, OrganismApiError>;
+  /**
+   * The App, or `undefined` when it doesn't exist.
+   */
+  getApp: (name: string) => Effect.Effect<AppView | undefined, OrganismApiError>;
   createApp: (body: Record<string, unknown>) => Effect.Effect<AppView, OrganismApiError>;
   updateApp: (
     name: string,
@@ -152,6 +164,13 @@ export const make = (url: string, token: string): Client => {
       request<{ id: string }>("GET", "/status", undefined).pipe(
         Effect.map((response) => response.body.id),
       ),
+    getApp: (name) =>
+      request<AppView>(
+        "GET",
+        app(name),
+        undefined,
+        (status) => status === 200 || status === 404,
+      ).pipe(Effect.map((response) => (response.status === 404 ? undefined : response.body))),
     createApp: (body) =>
       request<AppView>("POST", "/apps", body).pipe(Effect.map((response) => response.body)),
     updateApp: (name, body) =>

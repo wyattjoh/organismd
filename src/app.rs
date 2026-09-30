@@ -8,6 +8,7 @@ const MAX_NAME_BYTES: usize = 63;
 const MAX_HOST_BYTES: usize = 253;
 /// The most Nodes one App may run on this host.
 const MAX_NODES: usize = 16;
+const MAX_OWNER_BYTES: usize = 512;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -17,6 +18,11 @@ pub struct App {
     /// How many Nodes the App's Fleet runs.
     #[serde(default = "default_nodes")]
     pub nodes: usize,
+    /// An opaque tag naming whoever created the App, such as an Alchemy
+    /// resource, so a creator whose create response was lost can recognize
+    /// the App as its own. Set on create only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 fn default_nodes() -> usize {
@@ -29,6 +35,13 @@ impl App {
         validate_name(&self.name)?;
         if !(1..=MAX_NODES).contains(&self.nodes) {
             return Err(format!("nodes: must be between 1 and {MAX_NODES}"));
+        }
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.is_empty() || owner.len() > MAX_OWNER_BYTES)
+        {
+            return Err(format!("owner: must be 1 to {MAX_OWNER_BYTES} bytes"));
         }
         if self.hosts.is_empty() {
             return Err("hosts: an App must declare at least one Host".to_string());
@@ -119,6 +132,7 @@ mod tests {
         let app = App {
             name: "shop".to_string(),
             nodes: 1,
+            owner: None,
             hosts: vec![
                 "Shop.Example".into(),
                 "shop.example".into(),
@@ -137,6 +151,7 @@ mod tests {
                 name: "shop".to_string(),
                 hosts: vec![host.to_string()],
                 nodes: 1,
+                owner: None,
             };
             assert!(app.validated().is_err(), "{host}");
         }
@@ -148,6 +163,7 @@ mod tests {
             name: "shop".to_string(),
             hosts: vec!["shop.test".to_string()],
             nodes,
+            owner: None,
         };
         assert!(app(1).validated().is_ok());
         assert!(app(MAX_NODES).validated().is_ok());
