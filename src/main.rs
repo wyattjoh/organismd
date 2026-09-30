@@ -1,11 +1,13 @@
 mod api;
 mod app;
+mod artifact;
 mod bucket;
 mod celld;
 mod client;
 mod config;
 mod daemon;
 mod http;
+mod ingress;
 mod supervisor;
 
 use std::path::PathBuf;

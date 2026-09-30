@@ -7,9 +7,9 @@
 
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +28,11 @@ const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
 const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const DEPLOY_TIMEOUT: Duration = Duration::from_secs(120);
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+/// celld's public health endpoint, the only path it reserves.
+const HEALTH_PATH: &str = "/.well-known/celld/health";
 
 /// Settings organism controls. They are removed from the inherited
 /// environment so the daemon's own environment can't override a Node's
@@ -109,6 +114,52 @@ impl Celld {
             credentials,
             stop_grace: Duration::from_millis(shutdown_ms) + SHUTDOWN_MARGIN,
         })
+    }
+
+    /// Runs `celld deploy --json` on the project in `project`, writing a new
+    /// Deployment into the Fleet `bucket` (`<bucket>/<app>`), and returns its
+    /// Version.
+    pub async fn deploy(&self, project: &Path, bucket: &str) -> anyhow::Result<String> {
+        let mut command = Command::new("celld");
+        for key in CONTROLLED_ENV {
+            command.env_remove(key);
+        }
+        command.arg("deploy").arg(project).args([
+            "--bucket",
+            bucket,
+            "--region",
+            &self.region,
+            "--json",
+        ]);
+        if let Some(endpoint) = &self.endpoint {
+            command.args(["--endpoint", endpoint]);
+        }
+        command
+            .envs(self.credentials.env())
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(DEPLOY_TIMEOUT, command.output())
+            .await
+            .with_context(|| format!("celld deploy took longer than {DEPLOY_TIMEOUT:?}"))?
+            .context("run celld deploy")?;
+        if !output.status.success() {
+            bail!(
+                "celld deploy failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        #[derive(serde::Deserialize)]
+        struct Deployed {
+            version: String,
+        }
+        let deployed: Deployed = serde_json::from_slice(&output.stdout).with_context(|| {
+            format!(
+                "read celld deploy's result: {}",
+                String::from_utf8_lossy(&output.stdout).trim()
+            )
+        })?;
+        Ok(deployed.version)
     }
 
     pub fn spawn(&self, spec: NodeSpec) -> anyhow::Result<Node> {
@@ -226,6 +277,8 @@ impl Celld {
             failure,
             lost_public_port,
             stop_grace: self.stop_grace,
+            health_checks: AtomicU64::new(0),
+            health: Mutex::new((0, false)),
         })
     }
 }
@@ -243,9 +296,76 @@ pub struct Node {
     failure: Arc<Mutex<Option<String>>>,
     lost_public_port: Arc<AtomicBool>,
     stop_grace: Duration,
+    /// Numbers each health check as it starts.
+    health_checks: AtomicU64,
+    /// The newest-started health check that has finished, and its result.
+    /// Checks overlap, so an older one finishing late must not overwrite it.
+    health: Mutex<(u64, bool)>,
 }
 
 impl Node {
+    /// Whether the Node is running and its last health check passed.
+    pub fn healthy(&self) -> bool {
+        self.running() && self.health.lock().unwrap().1
+    }
+
+    /// Asks celld's health endpoint on the public listener, records the
+    /// answer, and returns it.
+    pub async fn check_health(&self) -> bool {
+        let check = self.health_checks.fetch_add(1, Ordering::SeqCst) + 1;
+        let public = self.public;
+        let attempt = async {
+            let stream = TcpStream::connect(public).await?;
+            let (status, _) =
+                crate::http::request(stream, Method::GET, &public.to_string(), HEALTH_PATH, None)
+                    .await?;
+            anyhow::Ok(status.is_success())
+        };
+        let healthy = matches!(
+            tokio::time::timeout(HEALTH_TIMEOUT, attempt).await,
+            Ok(Ok(true))
+        );
+        let mut health = self.health.lock().unwrap();
+        if check > health.0 {
+            *health = (check, healthy);
+        }
+        healthy
+    }
+
+    /// Asks the Node to adopt the Fleet's current Deployment and returns the
+    /// Version it serves afterwards.
+    pub async fn reload(&self) -> anyhow::Result<String> {
+        let internal = self
+            .internal()
+            .context("its operator listener isn't up yet")?;
+        let attempt = async {
+            let stream = TcpStream::connect(internal).await?;
+            crate::http::request(stream, Method::POST, &internal.to_string(), "/reload", None).await
+        };
+        let (status, body) = tokio::time::timeout(RELOAD_TIMEOUT, attempt)
+            .await
+            .context("POST /reload timed out")?
+            .context("POST /reload")?;
+        #[derive(serde::Deserialize)]
+        struct Reloaded {
+            version: Option<String>,
+            error: Option<String>,
+        }
+        let reloaded: Reloaded = serde_json::from_slice(&body).with_context(|| {
+            format!(
+                "POST /reload answered {status}: {}",
+                String::from_utf8_lossy(&body)
+            )
+        })?;
+        match (status.is_success(), reloaded.version) {
+            (true, Some(version)) => Ok(version),
+            _ => bail!(
+                "POST /reload answered {status}: {}",
+                reloaded.error.unwrap_or_else(|| "no version".to_string())
+            ),
+        }
+    }
+
     /// The operator listener, known once celld announces it. celld binds it
     /// only after the App's first Deployment exists.
     pub fn internal(&self) -> Option<SocketAddr> {

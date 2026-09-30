@@ -2,6 +2,7 @@
 //! talks to it the way organismctl does: HTTP/JSON over its Unix socket.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -184,6 +185,48 @@ impl Daemon {
         (status, body)
     }
 
+    /// The address Ingress serves on, which organismd announces at startup.
+    pub fn ingress_address(&self) -> String {
+        let logs = self.logs();
+        logs.lines()
+            .find_map(|line| line.split_once(", Ingress on ").map(|(_, address)| address))
+            .unwrap_or_else(|| panic!("organismd never announced Ingress:\n{logs}"))
+            .to_string()
+    }
+
+    /// Sends `GET path` with `Host: host` through Ingress and returns the
+    /// status and body.
+    pub fn ingress(&self, host: &str, path: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(self.ingress_address()).expect("connect to Ingress");
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read the response");
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("malformed response: {response:?}"));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("malformed status line: {head:?}"));
+        let body = if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            dechunk(body)
+        } else {
+            body.to_string()
+        };
+        (status, body)
+    }
+
     /// Runs `organismctl` against this daemon's socket.
     pub fn organismctl(&self, args: &[&str]) -> Output {
         Command::new(ORGANISMCTL)
@@ -244,6 +287,20 @@ impl Drop for Daemon {
             let _ = self.child.wait();
         }
     }
+}
+
+/// Decodes a chunked HTTP/1.1 body.
+fn dechunk(mut body: &str) -> String {
+    let mut decoded = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let size = usize::from_str_radix(size.trim(), 16).expect("chunk size");
+        if size == 0 {
+            break;
+        }
+        decoded.push_str(&rest[..size]);
+        body = &rest[size + 2..];
+    }
+    decoded
 }
 
 fn socket_path(dir: &Path) -> PathBuf {

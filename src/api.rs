@@ -5,20 +5,30 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::App;
+use crate::artifact::Artifact;
 use crate::supervisor::{self, Supervisor};
+
+/// The largest Artifact the API accepts, wasm included.
+const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn router(supervisor: Arc<Supervisor>) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/apps", axum::routing::post(create_app))
         .route("/apps/{name}", get(get_app).delete(delete_app))
+        .route("/apps/{name}/commit", post(commit))
+        .route(
+            "/artifacts",
+            post(stage).layer(DefaultBodyLimit::max(MAX_ARTIFACT_BYTES)),
+        )
         .with_state(supervisor)
 }
 
@@ -53,6 +63,52 @@ async fn delete_app(
 ) -> Response {
     match supervisor.delete(&name).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+async fn stage(
+    State(supervisor): State<Arc<Supervisor>>,
+    body: Result<Json<Artifact>, JsonRejection>,
+) -> Response {
+    let Json(artifact) = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            let status = match rejection.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => StatusCode::PAYLOAD_TOO_LARGE,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return error(status, rejection.body_text());
+        }
+    };
+    match supervisor.stage(artifact).await {
+        Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id }))).into_response(),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitRequest {
+    artifact: String,
+}
+
+async fn commit(
+    State(supervisor): State<Arc<Supervisor>>,
+    Path(name): Path<String>,
+    body: Result<Json<CommitRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    match supervisor.commit(&name, &request.artifact).await {
+        Ok(version) => Json(json!({
+            "app": name,
+            "artifact": request.artifact,
+            "version": version,
+        }))
+        .into_response(),
         Err(failure) => failure.into_response(),
     }
 }

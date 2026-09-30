@@ -1,9 +1,11 @@
 //! Keeps each App's Nodes running and tears them down with the App.
 
+mod commit;
+
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -36,12 +38,31 @@ pub struct Supervisor {
     /// Set, under the `apps` lock, once organismd starts stopping; no Node is
     /// restarted after that.
     closing: AtomicBool,
+    /// Numbers Apps in the order they were created, so the newest claim on a
+    /// Host wins.
+    created: AtomicU64,
 }
 
 struct Entry {
     app: App,
     nodes: Vec<Arc<Node>>,
     deleting: bool,
+    created: u64,
+    /// The Version of the App's last Commit.
+    version: Option<String>,
+    /// Ingress's round-robin position among the App's healthy Nodes.
+    next_node: AtomicUsize,
+    /// Held for the whole of a Commit, so Commits to one App never overlap.
+    commit: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Where Ingress sends a request for one Host.
+pub enum Route {
+    /// No App claims the Host.
+    Unknown,
+    /// The App claiming the Host has no healthy Node.
+    Unavailable(String),
+    Node(SocketAddr),
 }
 
 #[derive(Serialize)]
@@ -50,6 +71,8 @@ pub struct AppView {
     pub name: String,
     pub hosts: Vec<String>,
     pub deleting: bool,
+    /// The Version of the App's last Commit.
+    pub version: Option<String>,
     pub nodes: Vec<NodeView>,
 }
 
@@ -64,6 +87,7 @@ pub struct NodeView {
     /// Deployment.
     pub internal_port: Option<u16>,
     pub running: bool,
+    pub healthy: bool,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
 }
@@ -77,6 +101,7 @@ impl Supervisor {
             data_dir,
             apps: Mutex::new(BTreeMap::new()),
             closing: AtomicBool::new(false),
+            created: AtomicU64::new(0),
         }
     }
 
@@ -116,6 +141,10 @@ impl Supervisor {
             app,
             nodes,
             deleting: false,
+            created: self.created.fetch_add(1, Ordering::SeqCst),
+            version: None,
+            next_node: AtomicUsize::new(0),
+            commit: Arc::default(),
         };
         let view = entry.view();
         for (index, node) in entry.nodes.iter().enumerate() {
@@ -135,6 +164,35 @@ impl Supervisor {
             .unwrap()
             .values()
             .map(Entry::view)
+            .collect()
+    }
+
+    /// Picks the Node that serves the next request for `host`: the newest
+    /// App claiming it wins, and its healthy Nodes take turns.
+    pub fn route(&self, host: &str) -> Route {
+        let apps = self.apps.lock().unwrap();
+        let Some(entry) = apps
+            .values()
+            .filter(|entry| !entry.deleting && entry.app.hosts.iter().any(|claim| claim == host))
+            .max_by_key(|entry| entry.created)
+        else {
+            return Route::Unknown;
+        };
+        let healthy: Vec<_> = entry.nodes.iter().filter(|node| node.healthy()).collect();
+        if healthy.is_empty() {
+            return Route::Unavailable(entry.app.name.clone());
+        }
+        let turn = entry.next_node.fetch_add(1, Ordering::Relaxed);
+        Route::Node(healthy[turn % healthy.len()].public)
+    }
+
+    /// Every running Node of every App.
+    pub fn nodes(&self) -> Vec<Arc<Node>> {
+        self.apps
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|entry| entry.nodes.iter().filter(|node| node.running()).cloned())
             .collect()
     }
 
@@ -280,6 +338,7 @@ impl Entry {
             name: self.app.name.clone(),
             hosts: self.app.hosts.clone(),
             deleting: self.deleting,
+            version: self.version.clone(),
             nodes: self
                 .nodes
                 .iter()
@@ -290,6 +349,7 @@ impl Entry {
                     public_port: node.public.port(),
                     internal_port: node.internal().map(|address| address.port()),
                     running: node.running(),
+                    healthy: node.healthy(),
                     exit_code: node.exit_code(),
                     error: node.failure(),
                 })

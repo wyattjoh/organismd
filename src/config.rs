@@ -24,7 +24,6 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub api: ApiConfig,
-    #[expect(dead_code, reason = "Ingress serves on it once it exists")]
     pub ingress: IngressConfig,
     pub celld: CelldConfig,
     pub budget: Budget,
@@ -50,7 +49,6 @@ impl Default for ApiConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngressConfig {
     /// The plain-HTTP address Ingress serves on.
-    #[expect(dead_code, reason = "Ingress serves on it once it exists")]
     pub listen: SocketAddr,
 }
 
