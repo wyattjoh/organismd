@@ -20,7 +20,7 @@ Integration tests live in `tests/` and share the harness in `tests/harness/`. Th
 - `devenv test` starts MinIO, runs the fmt check, clippy and every test, then stops MinIO.
 - For a faster loop, run `devenv up` in one terminal and `cargo test` inside `devenv shell` in another.
 
-`Harness::start()` connects to MinIO through `MINIO_PORT` and the `MINIO_ROOT_*` variables (devenv allocates the port, so never assume 9000). `Harness::bucket()` creates a bucket unique to the test and deletes it with its contents when dropped. Tests exercise organismd only through its HTTP API or bucket-visible outcomes, never internal modules.
+`Harness::start()` connects to MinIO through `MINIO_PORT` and the `MINIO_ROOT_*` variables (devenv allocates the port, so never assume 9000). `Harness::bucket()` creates a bucket unique to the test and deletes it with its contents when dropped. `Harness::daemon(&bucket)` starts a real `organismctl daemon` on that bucket with its own config, socket and data directory, and `Daemon::request` talks to its API over the Unix socket; dropping it stops the daemon with SIGTERM. Tests exercise organismd only through its HTTP API or bucket-visible outcomes, never internal modules.
 
 MinIO is not a celld-qualified backend. Record behavior that differs from qualified backends as a known gap instead of working around it. nixpkgs also flags MinIO insecure because upstream stopped maintaining it; `devenv.yaml` permits that one version for local testing only.
 
@@ -29,6 +29,8 @@ Bumping celld means updating the version and hashes in `nix/celld.nix`, `CELLD_V
 ## Architecture
 
 `organismctl` is an orchestrator for [celld](https://github.com/denoland/celld) (self-hosted, distributed Durable Objects) that makes it easy to run more than one application at once.
+
+organismd runs as `organismctl daemon --config <file.jsonc>` with bucket credentials in `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`. `src/celld.rs` is the only module that invokes celld; `src/supervisor.rs` owns the Apps and their Nodes; `src/api.rs` is the HTTP/JSON API served on the Unix socket.
 
 Use the vocabulary in `CONTEXT.md` (App, Node, Prefix, Artifact, Commit, …) in code, docs, and discussion. Architectural decisions and their rationale live in `docs/adr/`; read them before changing how Apps are isolated, deployed, or configured.
 

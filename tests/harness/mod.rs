@@ -9,6 +9,12 @@
 // part of it.
 #![allow(dead_code)]
 
+mod daemon;
+
+// Not every test binary drives a daemon.
+#[allow(unused_imports)]
+pub use daemon::{Daemon, DaemonConfig};
+
 use std::env;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -75,6 +81,21 @@ impl TestBucket {
     pub fn exists(&self) -> bool {
         bucket_exists(&self.name)
     }
+
+    /// Every object key under `prefix/`, relative to the bucket.
+    pub fn keys(&self, prefix: &str) -> Vec<String> {
+        let root = format!("{MC_ALIAS}/{}/", self.name);
+        let output = mc(&["find", &format!("{root}{prefix}/")]);
+        if !output.status.success() {
+            // `mc find` fails for a prefix with no objects.
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix(&root))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 impl Drop for TestBucket {
@@ -91,6 +112,30 @@ pub fn bucket_exists(name: &str) -> bool {
     mc(&["stat", &format!("{MC_ALIAS}/{name}")])
         .status
         .success()
+}
+
+/// Polls `check` until it returns `Some`, failing the test with `what` after
+/// `timeout`.
+pub fn wait_until<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Whether a process with this pid still exists (and isn't a zombie).
+pub fn process_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|stat| {
+            // The state follows the parenthesized command name.
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+        })
+        .unwrap_or(false)
 }
 
 fn require_env(key: &str) -> String {

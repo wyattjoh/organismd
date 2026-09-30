@@ -1,0 +1,246 @@
+//! Runs a real organismd (`organismctl daemon`) against a test bucket and
+//! talks to it the way organismctl does: HTTP/JSON over its Unix socket.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use super::{CELLD_VERSION, Harness, TestBucket, wait_until};
+
+const ORGANISMCTL: &str = env!("CARGO_BIN_EXE_organismctl");
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longer than organismd's own drain grace, so a slow drain still finishes.
+const STOP_TIMEOUT: Duration = Duration::from_secs(90);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The parts of the daemon config a test can vary.
+pub struct DaemonConfig {
+    pub celld_version: String,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            celld_version: CELLD_VERSION.to_string(),
+        }
+    }
+}
+
+pub struct Daemon {
+    child: Child,
+    pub socket: PathBuf,
+    pub data_dir: PathBuf,
+    logs: Arc<Mutex<String>>,
+    exit: Option<ExitStatus>,
+    _dir: TempDir,
+}
+
+impl Harness {
+    /// Starts organismd on `bucket` and waits until its API answers.
+    pub fn daemon(&self, bucket: &TestBucket) -> Daemon {
+        self.daemon_with(bucket, DaemonConfig::default())
+    }
+
+    pub fn daemon_with(&self, bucket: &TestBucket, config: DaemonConfig) -> Daemon {
+        let dir = TempDir::new().expect("create the daemon's temp dir");
+        let mut command = self.daemon_command(bucket, &config, dir.path());
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start organismctl daemon");
+        let logs = Arc::new(Mutex::new(String::new()));
+        collect(child.stdout.take().unwrap(), logs.clone());
+        collect(child.stderr.take().unwrap(), logs.clone());
+        let mut daemon = Daemon {
+            child,
+            socket: dir.path().join("api.sock"),
+            data_dir: dir.path().join("data"),
+            logs,
+            exit: None,
+            _dir: dir,
+        };
+        wait_until("organismd to serve its API", READY_TIMEOUT, || {
+            if let Some(status) = daemon.child.try_wait().unwrap() {
+                panic!(
+                    "organismd exited during startup ({status}):\n{}",
+                    daemon.logs()
+                );
+            }
+            UnixStream::connect(&daemon.socket).ok().map(|_| ())
+        });
+        daemon
+    }
+
+    /// Runs organismd with a config it is expected to refuse, returning its
+    /// output once it exits.
+    pub fn daemon_refusal(&self, bucket: &TestBucket, config: DaemonConfig) -> Output {
+        let dir = TempDir::new().expect("create the daemon's temp dir");
+        let mut child = self
+            .daemon_command(bucket, &config, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start organismctl daemon");
+        let status = wait_until("organismd to exit", READY_TIMEOUT, || {
+            child.try_wait().unwrap()
+        });
+        let mut output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut output.stdout)
+            .unwrap();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut output.stderr)
+            .unwrap();
+        output
+    }
+
+    /// Writes a config for `bucket` into `dir` and returns the command that
+    /// starts organismd on it, with the bucket credentials in its environment.
+    fn daemon_command(&self, bucket: &TestBucket, config: &DaemonConfig, dir: &Path) -> Command {
+        let path = dir.join("config.jsonc");
+        let body = json!({
+            "bucket": bucket.name,
+            "endpoint": self.minio.endpoint,
+            "region": self.minio.region,
+            "dataDir": dir.join("data"),
+            "api": { "socket": dir.join("api.sock") },
+            "ingress": { "listen": "127.0.0.1:0" },
+            "celld": { "version": config.celld_version },
+            "budget": { "memoryMb": 2048, "placementWeight": 4 },
+        });
+        let text = format!("// Written by the integration harness.\n{body:#}\n");
+        std::fs::write(&path, text).expect("write the daemon config");
+
+        let mut command = Command::new(ORGANISMCTL);
+        command
+            .args(["daemon", "--config"])
+            .arg(&path)
+            .env("AWS_ACCESS_KEY_ID", &self.minio.access_key)
+            .env("AWS_SECRET_ACCESS_KEY", &self.minio.secret_key)
+            .stdin(Stdio::null());
+        command
+    }
+}
+
+impl Daemon {
+    /// Sends one request to the API and returns the status and JSON body
+    /// (`Null` when the body is empty).
+    pub fn request(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut stream = UnixStream::connect(&self.socket).expect("connect to organismd");
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream
+            .read_to_string(&mut response)
+            .expect("read the response");
+        let (head, body) = response
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("malformed response: {response:?}"));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("malformed status line: {head:?}"));
+        let body = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(body).unwrap_or_else(|_| panic!("body is not JSON: {body:?}"))
+        };
+        (status, body)
+    }
+
+    /// Runs `organismctl` against this daemon's socket.
+    pub fn organismctl(&self, args: &[&str]) -> Output {
+        Command::new(ORGANISMCTL)
+            .args(args)
+            .env("ORGANISM_SOCKET", &self.socket)
+            .output()
+            .expect("run organismctl")
+    }
+
+    /// Everything organismd has written to stdout and stderr so far.
+    pub fn logs(&self) -> String {
+        self.logs.lock().unwrap().clone()
+    }
+
+    pub fn wait_for_log(&self, needle: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !self.logs().contains(needle) {
+            assert!(
+                Instant::now() < deadline,
+                "organismd never logged {needle:?}:\n{}",
+                self.logs()
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Stops organismd with SIGTERM and waits for it to exit.
+    pub fn stop(&mut self) -> ExitStatus {
+        if let Some(status) = self.exit {
+            return status;
+        }
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe {
+            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                panic!("organismd did not stop after SIGTERM:\n{}", self.logs());
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        self.exit = Some(status);
+        status
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if self.exit.is_none() && !thread::panicking() {
+            self.stop();
+        } else if self.exit.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn collect(stream: impl Read + Send + 'static, logs: Arc<Mutex<String>>) {
+    thread::spawn(move || {
+        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let mut logs = logs.lock().unwrap();
+            logs.push_str(&line);
+            logs.push('\n');
+        }
+    });
+}
