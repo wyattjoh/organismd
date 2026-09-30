@@ -17,7 +17,7 @@ use anyhow::{Context, bail};
 use hyper::Method;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 use crate::config::{Config, Credentials};
@@ -55,6 +55,131 @@ const CONTROLLED_ENV: &[&str] = &[
     "CELLD_WATCH",
     "S3_ENDPOINT",
 ];
+
+/// celld's per-fleet operator commands, the only ones an App's operator may
+/// run through organismd. The rest would bypass organismd (`deploy`, `dev`)
+/// or act on something other than the App's Fleet (`connect`, `token`, …).
+/// `d1` is left out: it always reads a project directory from disk.
+const OPERATOR_COMMANDS: &[&str] = &["cell", "diagnose", "kv", "queue", "r2"];
+
+/// Flags that choose the Fleet; organismd sets them to the App's own.
+const FLEET_FLAGS: &[&str] = &["--bucket", "--endpoint", "--region"];
+
+/// Flags that read or write a file, or stdin, on the host running celld.
+/// Through organismd that is the daemon's host, not the operator's.
+const FILE_FLAGS: &[&str] = &["--path", "--file", "--pipe"];
+
+/// `celld kv bulk get` options that take a value, so their value isn't
+/// mistaken for its optional output FILE.
+const KV_VALUE_FLAGS: &[&str] = &[
+    "--after",
+    "--limit",
+    "--prefix",
+    "--ttl",
+    "--expiration-ttl",
+    "--expiration",
+    "--metadata",
+];
+
+/// The only environment an operator command inherits from organismd: enough
+/// to find programs and trust TLS certificates. The rest, such as the API
+/// token, must never reach it.
+const OPERATOR_INHERITED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NIX_SSL_CERT_FILE",
+];
+
+/// Checks that `args` run an operator command against the Fleet organismd
+/// names, rather than one they pick themselves, and touch no file on the
+/// daemon's host.
+pub fn check_operator_args(args: &[String]) -> Result<(), String> {
+    let Some(command) = args.first() else {
+        return Err(format!(
+            "args: name a celld operator command ({})",
+            OPERATOR_COMMANDS.join(", ")
+        ));
+    };
+    if command == "d1" {
+        return Err(
+            "args: `celld d1` reads a project directory from disk, and file arguments aren't supported remotely"
+                .to_string(),
+        );
+    }
+    if !OPERATOR_COMMANDS.contains(&command.as_str()) {
+        return Err(format!(
+            "args: `celld {command}` is not an operator command organismd runs; use one of {}",
+            OPERATOR_COMMANDS.join(", ")
+        ));
+    }
+    let is = |arg: &str, flags: &[&str]| {
+        flags.iter().any(|flag| {
+            arg == *flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    };
+    if let Some(flag) = args.iter().find(|arg| is(arg, FLEET_FLAGS)) {
+        return Err(format!(
+            "args: {flag} is set by organismd to the App's own Fleet; leave it out"
+        ));
+    }
+    if let Some(flag) = args.iter().find(|arg| is(arg, FILE_FLAGS)) {
+        return Err(format!(
+            "args: {flag} reads or writes a file on organismd's host; file arguments aren't supported remotely"
+        ));
+    }
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["kv", "bulk", verb @ ("put" | "delete"), ..] => {
+            return Err(format!(
+                "args: `celld kv bulk {verb}` reads a FILE on organismd's host; file arguments aren't supported remotely"
+            ));
+        }
+        ["kv", "bulk", "get", _namespace, rest @ ..] => {
+            let mut rest = rest.iter();
+            while let Some(arg) = rest.next() {
+                if KV_VALUE_FLAGS.contains(arg) {
+                    rest.next();
+                } else if !arg.starts_with('-') {
+                    return Err(format!(
+                        "args: `celld kv bulk get` would write {arg} on organismd's host; file arguments aren't supported remotely, so leave it out to get the export on stdout"
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Makes the child die with organismd and live in its own process group, so
+/// only organismd decides when it stops.
+fn supervise(command: &mut Command) {
+    // A terminal's Ctrl-C reaches its whole foreground process group. A
+    // child in its own group is stopped only by organismd, which picks the
+    // path that suits it.
+    command.process_group(0);
+    let supervisor = std::process::id() as libc::pid_t;
+    // SAFETY: the closure only makes async-signal-safe syscalls. The kernel
+    // kills the child if organismd dies without stopping it; the parent check
+    // closes the race where organismd exits between fork and prctl.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != supervisor {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+}
 
 /// Refuses to run against any celld but the pinned release, because the
 /// operator HTTP API organismd relies on is alpha (ADR 0001).
@@ -162,6 +287,40 @@ impl Celld {
         Ok(deployed.version)
     }
 
+    /// Starts `celld <args>` against one Fleet, `<bucket>/<app>`, with its
+    /// output piped. The process leads its own process group and is killed
+    /// if the returned child is dropped before it exits.
+    pub fn operator(&self, bucket: &str, args: &[String]) -> anyhow::Result<Child> {
+        let mut command = Command::new("celld");
+        command.env_clear();
+        for key in OPERATOR_INHERITED_ENV {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command
+            .args(args)
+            .envs(self.credentials.env())
+            .env("CELLD_BUCKET", bucket)
+            .env("AWS_REGION", &self.region)
+            // `diagnose` bind-checks the listeners a Node would use. Nodes
+            // get their ports from organismd, so check ports that are free
+            // rather than celld's defaults, which the host may be using.
+            .env("CELLD_ADDR", "127.0.0.1:0")
+            .env("CELLD_INTERNAL_ADDR", "127.0.0.1:0")
+            // No daemon directory to resolve a relative path against.
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(endpoint) = &self.endpoint {
+            command.env("S3_ENDPOINT", endpoint);
+        }
+        supervise(&mut command);
+        command.spawn().context("start celld")
+    }
+
     pub fn spawn(&self, spec: NodeSpec) -> anyhow::Result<Node> {
         let watch_dir = spec.data_dir.join("watch");
         let asset_cache = spec.data_dir.join("assets");
@@ -196,26 +355,9 @@ impl Celld {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // A terminal's Ctrl-C reaches its whole foreground process group. A
-        // Node in its own group is stopped only by organismd, which picks the
+        // The Node is stopped only by organismd, which picks the
         // handoff-preserving path.
-        command.process_group(0);
-        let supervisor = std::process::id() as libc::pid_t;
-        // SAFETY: the closure only makes async-signal-safe syscalls. The
-        // kernel kills the Node if organismd dies without draining it; the
-        // parent check closes the race where organismd exits between fork and
-        // prctl.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != supervisor {
-                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
+        supervise(&mut command);
         let mut child = command.spawn().context("start celld")?;
         let pid = child.id().context("celld exited before it was tracked")?;
 
@@ -516,6 +658,44 @@ fn internal_address(line: &str) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_args_keep_to_the_apps_fleet() {
+        let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert!(check_operator_args(&args(&["kv", "get", "ns", "key"])).is_ok());
+        assert!(check_operator_args(&args(&["diagnose", "--json"])).is_ok());
+        assert!(check_operator_args(&args(&[])).is_err());
+        assert!(check_operator_args(&args(&["deploy", "."])).is_err());
+        assert!(check_operator_args(&args(&["kv", "list", "ns", "--bucket", "other"])).is_err());
+        assert!(check_operator_args(&args(&["kv", "list", "ns", "--region=eu"])).is_err());
+        assert!(check_operator_args(&args(&["kv", "get", "ns", "--bucketed"])).is_ok());
+        assert!(
+            check_operator_args(&args(&["d1", "execute", "db", "--command", "select 1"])).is_err()
+        );
+    }
+
+    #[test]
+    fn operator_args_touch_no_daemon_file() {
+        let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        for refused in [
+            &["kv", "put", "ns", "key", "--path", "/proc/self/environ"][..],
+            &["r2", "put", "bucket", "key", "--file", "/etc/passwd"],
+            &["r2", "put", "bucket", "key", "--path=/etc/passwd"],
+            &["r2", "put", "bucket", "key", "--pipe"],
+            &["kv", "bulk", "put", "ns", "seed.json"],
+            &["kv", "bulk", "delete", "ns", "keys.json"],
+            &["kv", "bulk", "get", "ns", "out.json"],
+            &["kv", "bulk", "get", "ns", "--prefix", "a", "out.json"],
+        ] {
+            let error = check_operator_args(&args(refused)).unwrap_err();
+            assert!(
+                error.contains("aren't supported remotely"),
+                "{refused:?}: {error}"
+            );
+        }
+        assert!(check_operator_args(&args(&["kv", "bulk", "get", "ns", "--prefix", "a"])).is_ok());
+        assert!(check_operator_args(&args(&["kv", "put", "ns", "key", "value"])).is_ok());
+    }
 
     #[test]
     fn parses_the_internal_announcement() {

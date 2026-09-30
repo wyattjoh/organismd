@@ -2,7 +2,7 @@
 //! talks to it the way organismctl does: HTTP/JSON over its Unix socket.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,8 @@ pub struct DaemonConfig {
     pub lease_ttl_seconds: Option<u64>,
     /// The bucket endpoint, such as a [`super::Proxy`]'s; unset means MinIO.
     pub endpoint: Option<String>,
+    /// Also serve the API on a loopback TCP port, requiring this bearer token.
+    pub api_token: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -40,14 +42,19 @@ impl Default for DaemonConfig {
             socket_dir_mode: 0o700,
             lease_ttl_seconds: None,
             endpoint: None,
+            api_token: None,
         }
     }
 }
+
+const REMOTE_ANNOUNCEMENT: &str = "organismd: remote API listening on ";
 
 pub struct Daemon {
     child: Child,
     pub socket: PathBuf,
     pub data_dir: PathBuf,
+    /// The TCP API's address, when [`DaemonConfig::api_token`] asked for one.
+    pub remote: Option<SocketAddr>,
     logs: Arc<Mutex<String>>,
     exit: Option<ExitStatus>,
     _dir: TempDir,
@@ -74,6 +81,7 @@ impl Harness {
             child,
             socket: socket_path(dir.path()),
             data_dir: dir.path().join("data"),
+            remote: None,
             logs,
             exit: None,
             _dir: dir,
@@ -87,6 +95,19 @@ impl Harness {
             }
             UnixStream::connect(&daemon.socket).ok().map(|_| ())
         });
+        if config.api_token.is_some() {
+            daemon.remote = Some(wait_until(
+                "organismd to serve its TCP API",
+                READY_TIMEOUT,
+                || {
+                    let logs = daemon.logs();
+                    let line = logs
+                        .lines()
+                        .find_map(|line| line.strip_prefix(REMOTE_ANNOUNCEMENT))?;
+                    line.trim().parse().ok()
+                },
+            ));
+        }
         daemon
     }
 
@@ -134,12 +155,16 @@ impl Harness {
         )
         .expect("set the socket dir mode");
         let path = dir.join("config.jsonc");
+        let mut api = json!({ "socket": socket_path(dir) });
+        if config.api_token.is_some() {
+            api["listen"] = json!("127.0.0.1:0");
+        }
         let mut body = json!({
             "bucket": bucket.name,
             "endpoint": config.endpoint.as_ref().unwrap_or(&self.minio.endpoint),
             "region": self.minio.region,
             "dataDir": dir.join("data"),
-            "api": { "socket": socket_path(dir) },
+            "api": api,
             "ingress": { "listen": "127.0.0.1:0" },
             "celld": { "version": config.celld_version },
             "budget": { "memoryMb": 2048, "placementWeight": 4 },
@@ -156,7 +181,11 @@ impl Harness {
             .arg(&path)
             .env("AWS_ACCESS_KEY_ID", &self.minio.access_key)
             .env("AWS_SECRET_ACCESS_KEY", &self.minio.secret_key)
+            .env_remove("ORGANISM_API_TOKEN")
             .stdin(Stdio::null());
+        if let Some(token) = &config.api_token {
+            command.env("ORGANISM_API_TOKEN", token);
+        }
         command
     }
 }
@@ -165,33 +194,27 @@ impl Daemon {
     /// Sends one request to the API and returns the status and JSON body
     /// (`Null` when the body is empty).
     pub fn request(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-        let mut stream = UnixStream::connect(&self.socket).expect("connect to organismd");
+        let stream = UnixStream::connect(&self.socket).expect("connect to organismd");
         stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
-        let body = body.map(|body| body.to_string()).unwrap_or_default();
-        write!(
-            stream,
-            "{method} {path} HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .expect("read the response");
-        let (head, body) = response
-            .split_once("\r\n\r\n")
-            .unwrap_or_else(|| panic!("malformed response: {response:?}"));
-        let status = head
-            .split(' ')
-            .nth(1)
-            .and_then(|code| code.parse().ok())
-            .unwrap_or_else(|| panic!("malformed status line: {head:?}"));
-        let body = if body.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str(body).unwrap_or_else(|_| panic!("body is not JSON: {body:?}"))
-        };
-        (status, body)
+        exchange(stream, method, path, "", body)
+    }
+
+    /// Sends one request to the TCP API, with `token` as the bearer token
+    /// when given.
+    pub fn remote_request(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let address = self.remote.expect("the daemon serves no TCP API");
+        let stream = TcpStream::connect(address).expect("connect to organismd over TCP");
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        let auth = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        exchange(stream, method, path, &auth, body)
     }
 
     /// The address Ingress serves on, which organismd announces at startup.
@@ -243,6 +266,11 @@ impl Daemon {
             .env("ORGANISM_SOCKET", &self.socket)
             .output()
             .expect("run organismctl")
+    }
+
+    /// organismd's process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Everything organismd has written to stdout and stderr so far.
@@ -333,6 +361,42 @@ fn dechunk(mut body: &str) -> String {
         body = &rest[size + 2..];
     }
     decoded
+}
+
+/// Writes one HTTP/1.1 request with `headers` (each ending in CRLF) and
+/// reads the whole response.
+fn exchange(
+    mut stream: impl Read + Write,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let body = body.map(|body| body.to_string()).unwrap_or_default();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read the response");
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed response: {response:?}"));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("malformed status line: {head:?}"));
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("body is not JSON: {body:?}"))
+    };
+    (status, body)
 }
 
 fn socket_path(dir: &Path) -> PathBuf {

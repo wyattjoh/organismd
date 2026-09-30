@@ -3,7 +3,8 @@
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, StatusCode};
+use hyper::body::Incoming;
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -14,6 +15,24 @@ pub async fn request<S>(
     path: &str,
     body: Option<Bytes>,
 ) -> anyhow::Result<(StatusCode, Bytes)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let response = send(stream, method, authority, path, body).await?;
+    let status = response.status();
+    let body = response.into_body().collect().await?.to_bytes();
+    Ok((status, body))
+}
+
+/// Like [`request`], but hands back the response as soon as its head
+/// arrives, so a streamed body can be read as it comes.
+pub async fn send<S>(
+    stream: S,
+    method: Method,
+    authority: &str,
+    path: &str,
+    body: Option<Bytes>,
+) -> anyhow::Result<Response<Incoming>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -28,8 +47,5 @@ where
         builder = builder.header(hyper::header::CONTENT_TYPE, "application/json");
     }
     let request = builder.body(Full::new(body.unwrap_or_default()))?;
-    let response = sender.send_request(request).await?;
-    let status = response.status();
-    let body = response.into_body().collect().await?.to_bytes();
-    Ok((status, body))
+    Ok(sender.send_request(request).await?)
 }

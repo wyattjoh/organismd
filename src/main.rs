@@ -42,16 +42,30 @@ enum Command {
         #[arg(long, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
         socket: PathBuf,
     },
+    /// Run a celld operator command (cell, d1, diagnose, kv, queue, r2)
+    /// against an App's Fleet, e.g. `organismctl celld shop -- kv list ns`.
+    Celld {
+        /// The App to run it against.
+        app: String,
+        /// celld's arguments, after `--`.
+        #[arg(last = true, required = true)]
+        args: Vec<String>,
+        /// organismd's API socket.
+        #[arg(long, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
+        socket: PathBuf,
+    },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Command::Daemon { config } => daemon::run(&config).await,
-        Command::Status { json, socket } => client::status(&socket, json).await,
+        Command::Daemon { config } => daemon::run(&config).await.map(|()| 0),
+        Command::Status { json, socket } => client::status(&socket, json).await.map(|()| 0),
+        Command::Celld { app, args, socket } => client::celld(&socket, &app, args).await,
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        // Exit codes outside 0..=255 wrap the way a shell reports them.
+        Ok(code) => ExitCode::from(code as u8),
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::FAILURE

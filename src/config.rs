@@ -37,13 +37,33 @@ pub struct ApiConfig {
     /// The Unix socket organismctl talks to.
     #[serde(default = "default_socket")]
     pub socket: PathBuf,
+    /// A TCP address that also serves the API, for Alchemy on a laptop or in
+    /// CI. Every request on it needs the bearer token from
+    /// [`API_TOKEN_ENV`] in the daemon's environment.
+    #[serde(default)]
+    pub listen: Option<SocketAddr>,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             socket: default_socket(),
+            listen: None,
         }
+    }
+}
+
+/// The daemon's environment variable holding the TCP API's bearer token.
+pub const API_TOKEN_ENV: &str = "ORGANISM_API_TOKEN";
+
+/// The bearer token the TCP API requires, read from the daemon's environment
+/// so it never sits in the config file.
+pub fn api_token_from_env() -> anyhow::Result<String> {
+    match env::var(API_TOKEN_ENV) {
+        Ok(token) if !token.trim().is_empty() => Ok(token),
+        _ => bail!(
+            "api.listen is set, but the API token is missing: set {API_TOKEN_ENV} in organismd's environment"
+        ),
     }
 }
 

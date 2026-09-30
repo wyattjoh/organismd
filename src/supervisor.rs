@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use serde::Serialize;
+use tokio::process::Child;
+use tokio::sync::watch;
 
 use crate::app::App;
 use crate::bucket::Bucket;
@@ -56,6 +58,17 @@ struct Entry {
     next_node: AtomicUsize,
     /// Held for the whole of a Commit, so Commits to one App never overlap.
     commit: Arc<tokio::sync::Mutex<()>>,
+    /// Tells the App's running operator commands to stop; each holds a
+    /// receiver until its process is reaped.
+    operators: watch::Sender<bool>,
+}
+
+/// A running celld operator command. Deleting its App kills it, and waits
+/// until this is dropped before removing the Prefix.
+pub struct Operator {
+    pub child: Child,
+    /// Flips to `true` when the App is being deleted.
+    pub cancelled: watch::Receiver<bool>,
 }
 
 /// Where Ingress sends a request for one Host.
@@ -259,13 +272,14 @@ impl Supervisor {
             .collect()
     }
 
-    /// Marks the App deleted in the Registry, drains its Nodes, then deletes
-    /// its data directories, Prefix, and record. A Commit in progress
-    /// finishes first, so nothing is removed while celld deploy writes;
-    /// marking the App deleting refuses new Commits and ends the running
-    /// one's wait for its Nodes.
+    /// Kills and reaps the App's operator commands, marks the App deleted in
+    /// the Registry, drains its Nodes, then deletes its data directories,
+    /// Prefix, and record. A Commit in progress finishes first, so nothing is
+    /// removed while celld deploy writes; marking the App deleting refuses
+    /// new Commits and operator commands, and ends the running Commit's wait
+    /// for its Nodes.
     pub async fn delete(&self, name: &str) -> Result<(), Error> {
-        let commit = {
+        let (commit, operators) = {
             let mut apps = self.apps.lock().unwrap();
             let entry = apps
                 .get_mut(name)
@@ -276,9 +290,10 @@ impl Supervisor {
                 )));
             }
             entry.deleting = true;
-            entry.commit.clone()
+            entry.operators.send_replace(true);
+            (entry.commit.clone(), entry.operators.clone())
         };
-        let _commit = commit.lock().await;
+        let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
         // Read after the Commit ends: no Node is replaced once deleting is set.
         let Some((record, nodes)) = self
             .apps
@@ -298,6 +313,7 @@ impl Supervisor {
         if let Err(error) = self.registry.put(&tombstone).await {
             if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
                 entry.deleting = false;
+                entry.operators.send_replace(false);
             }
             return Err(Error::Internal(error));
         }
@@ -314,6 +330,7 @@ impl Supervisor {
                 // The Nodes are stopped; a retried delete finishes the job.
                 if let Some(entry) = apps.get_mut(name) {
                     entry.deleting = false;
+                    entry.operators.send_replace(false);
                 }
                 Err(Error::Internal(error))
             }
@@ -332,6 +349,29 @@ impl Supervisor {
         self.registry.remove(name).await
     }
 
+    /// Starts a celld operator command against the App's Fleet.
+    pub fn operator(&self, name: &str, args: &[String]) -> Result<Operator, Error> {
+        crate::celld::check_operator_args(args).map_err(Error::Invalid)?;
+        let apps = self.apps.lock().unwrap();
+        // Under the lock `close` sets it with, so a command either starts
+        // before a fence cancels every App's commands or not at all.
+        self.refuse_while_closing()?;
+        let entry = apps
+            .get(name)
+            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+        if entry.deleting {
+            return Err(Error::Conflict(format!("App {name} is being deleted")));
+        }
+        let child = self
+            .celld
+            .operator(&self.fleet_bucket(name), args)
+            .map_err(Error::Internal)?;
+        Ok(Operator {
+            child,
+            cancelled: entry.operators.subscribe(),
+        })
+    }
+
     /// Drains every Node. Apps and their Prefixes are kept.
     pub async fn shutdown(&self) {
         let nodes = self.close();
@@ -342,7 +382,25 @@ impl Supervisor {
     /// organismd no longer owns the bucket and must stop writing to it.
     pub async fn kill(&self) {
         let nodes = self.close();
-        futures::future::join_all(nodes.iter().map(|node| node.kill())).await;
+        // Operator commands carry the bucket credentials, so they die with
+        // the Nodes rather than outlive the lease.
+        let operators = self.cancel_operators();
+        tokio::join!(
+            futures::future::join_all(nodes.iter().map(|node| node.kill())),
+            futures::future::join_all(operators.iter().map(|operators| operators.closed())),
+        );
+    }
+
+    /// Tells every App's operator commands to stop, and returns the senders
+    /// whose `closed` resolves once each command is reaped.
+    fn cancel_operators(&self) -> Vec<watch::Sender<bool>> {
+        let apps = self.apps.lock().unwrap();
+        apps.values()
+            .map(|entry| {
+                entry.operators.send_replace(true);
+                entry.operators.clone()
+            })
+            .collect()
     }
 
     /// Stops organismd from starting any Node, and returns every Node.
@@ -422,6 +480,11 @@ impl Supervisor {
         });
     }
 
+    /// The App's Fleet as celld names it: `<bucket>/<prefix>`.
+    fn fleet_bucket(&self, app: &str) -> String {
+        format!("{}/{app}", self.bucket_name)
+    }
+
     fn app_dir(&self, app: &str) -> PathBuf {
         self.data_dir.join("apps").join(app)
     }
@@ -440,7 +503,7 @@ impl Supervisor {
             // Stable across restarts, so celld can reload cleanly, and unique
             // across Apps sharing the host.
             id: format!("{}.{name}", app.name),
-            bucket: format!("{}/{}", self.bucket_name, app.name),
+            bucket: self.fleet_bucket(&app.name),
             public,
             data_dir: self.app_dir(&app.name).join("nodes").join(&name),
             name,
@@ -480,6 +543,7 @@ impl Entry {
             version: record.version,
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
+            operators: watch::Sender::new(false),
         }
     }
 

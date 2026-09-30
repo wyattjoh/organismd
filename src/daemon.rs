@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use axum::Extension;
 use tokio::net::{TcpListener, UnixListener};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
-use crate::config::{Config, Credentials};
+use crate::config::{self, Config, Credentials};
 use crate::lease::Lease;
 use crate::registry::Registry;
 use crate::supervisor::Supervisor;
@@ -22,6 +24,11 @@ use crate::{api, ingress};
 /// How long in-flight Ingress requests may take to finish once organismd
 /// stops.
 const INGRESS_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long in-flight API requests may take to finish once organismd is
+/// asked to stop; longer than a Node's drain, so a delete usually finishes.
+/// A client that stops reading can't hold organismd open past it, and an
+/// interrupted delete finishes from its tombstone at the next start.
+const API_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let config = Config::load(config_path)?;
@@ -61,6 +68,16 @@ async fn serve(
 ) -> anyhow::Result<()> {
     let fence = lease.fence();
     let celld = Celld::new(config, credentials)?;
+    let remote = match config.api.listen {
+        Some(address) => {
+            let token = config::api_token_from_env()?;
+            let listener = TcpListener::bind(address)
+                .await
+                .with_context(|| format!("listen on {address}"))?;
+            Some((listener, token))
+        }
+        None => None,
+    };
     let listener = bind_socket(&config.api.socket)?;
     let ingress_listener = TcpListener::bind(config.ingress.listen)
         .await
@@ -110,18 +127,56 @@ async fn serve(
                 })
                 .into_future(),
         );
-        let stop = {
+        // Flips on a shutdown request or a fence, and stops both API
+        // listeners and every running operator command.
+        let (stop, stopping) = watch::channel(false);
+        tokio::spawn({
             let fence = fence.clone();
             async move {
                 tokio::select! {
                     _ = shutdown_requested() => {}
                     _ = fence.cancelled() => {}
                 }
+                let _ = stop.send(true);
+            }
+        });
+        let stopping_api = stopping.clone();
+        let router =
+            api::router(supervisor.clone()).layer(Extension(api::Stopping(stopping.clone())));
+        let local = axum::serve(listener, router.clone())
+            .with_graceful_shutdown(stopped(stopping.clone()))
+            .into_future();
+        let remote = async {
+            let Some((listener, token)) = remote else {
+                return Ok(());
+            };
+            println!(
+                "organismd: remote API listening on {}",
+                listener.local_addr()?
+            );
+            axum::serve(listener, api::remote(router, token))
+                .with_graceful_shutdown(stopped(stopping))
+                .await
+        };
+        // After a fence no response matters, so no request is waited for.
+        let abandon = {
+            let fence = fence.clone();
+            let stopping = stopping_api.clone();
+            async move {
+                tokio::select! {
+                    _ = fence.cancelled() => {}
+                    _ = async {
+                        stopped(stopping).await;
+                        tokio::time::sleep(API_DRAIN_TIMEOUT).await;
+                    } => {}
+                }
             }
         };
         let served = tokio::select! {
-            served = axum::serve(listener, api::router(supervisor.clone()))
-                .with_graceful_shutdown(stop) => served.context("serve the API"),
+            served = async { tokio::try_join!(local, remote) } => {
+                served.map(|_| ()).context("serve the API")
+            }
+            () = abandon => Ok(()),
             stopped = &mut ingress => Err(match stopped {
                 Ok(Ok(())) => anyhow::anyhow!("Ingress stopped unexpectedly"),
                 Ok(Err(error)) => anyhow::Error::from(error).context("serve Ingress"),
@@ -158,6 +213,10 @@ async fn serve(
         Err(error) => Err(error),
         Ok(()) => served,
     }
+}
+
+async fn stopped(mut stopping: watch::Receiver<bool>) {
+    let _ = stopping.wait_for(|stopping| *stopping).await;
 }
 
 fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {

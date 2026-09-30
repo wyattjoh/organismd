@@ -1,20 +1,34 @@
 //! organismd's HTTP/JSON API.
 
+use std::convert::Infallible;
+use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
 
-use axum::Json;
-use axum::Router;
+use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use serde::Deserialize;
+use axum::{Extension, Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::process::Child;
+use tokio::sync::{mpsc, watch};
 
 use crate::app::App;
 use crate::artifact::Artifact;
-use crate::supervisor::{self, Supervisor};
+use crate::supervisor::{self, Operator, Supervisor};
+
+/// Flips to `true` once organismd starts stopping, so a running operator
+/// command is killed instead of holding the shutdown open.
+#[derive(Clone)]
+pub struct Stopping(pub watch::Receiver<bool>);
 
 /// The largest Artifact the API accepts, wasm included.
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
@@ -25,11 +39,183 @@ pub fn router(supervisor: Arc<Supervisor>) -> Router {
         .route("/apps", axum::routing::post(create_app))
         .route("/apps/{name}", get(get_app).delete(delete_app))
         .route("/apps/{name}/commit", post(commit))
+        .route("/apps/{name}/celld", post(run_celld))
         .route(
             "/artifacts",
             post(stage).layer(DefaultBodyLimit::max(MAX_ARTIFACT_BYTES)),
         )
         .with_state(supervisor)
+}
+
+/// The API as the TCP listener serves it: every request needs `token` as a
+/// bearer token. The Unix socket relies on filesystem permissions instead.
+pub fn remote(router: Router, token: String) -> Router {
+    router.layer(middleware::from_fn_with_state(
+        Arc::<str>::from(token),
+        authorize,
+    ))
+}
+
+async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let presented = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if !presented.is_some_and(|presented| same_secret(presented.as_bytes(), token.as_bytes())) {
+        let mut response = error(
+            StatusCode::UNAUTHORIZED,
+            "a valid bearer token is required".to_string(),
+        );
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    next.run(request).await
+}
+
+/// Compares in time that depends only on the lengths, so a guess can't be
+/// refined byte by byte.
+fn same_secret(presented: &[u8], expected: &[u8]) -> bool {
+    presented.len() == expected.len()
+        && presented
+            .iter()
+            .zip(expected)
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorCommand {
+    args: Vec<String>,
+}
+
+/// One line of an operator command's NDJSON response. Output is base64 so
+/// binary values (`kv get`, `r2 get`) survive; `exit` is always last.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Frame {
+    Stdout(String),
+    Stderr(String),
+    Exit(i32),
+}
+
+impl Frame {
+    fn line(&self) -> Bytes {
+        let mut line = serde_json::to_vec(self).expect("a frame serializes");
+        line.push(b'\n');
+        line.into()
+    }
+}
+
+/// Runs `celld <args>` against the App's Fleet and streams its stdout,
+/// stderr and exit code back as they happen.
+async fn run_celld(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(Stopping(stopping)): Extension<Stopping>,
+    Path(name): Path<String>,
+    body: Result<Json<OperatorCommand>, JsonRejection>,
+) -> Response {
+    let Json(command) = match body {
+        Ok(body) => body,
+        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    let operator = match supervisor.operator(&name, &command.args) {
+        Ok(operator) => operator,
+        Err(failure) => return failure.into_response(),
+    };
+    let (frames, body) = mpsc::channel(16);
+    tokio::spawn(stream_output(operator, frames, stopping));
+    let body = futures::stream::unfold(body, |mut body| async move {
+        let frame = body.recv().await?;
+        Some((Ok::<_, Infallible>(frame), body))
+    });
+    (
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from_stream(body),
+    )
+        .into_response()
+}
+
+/// Streams the command's output and exit code into `frames`. The command is
+/// killed, and reaped, when the client goes away, its App is deleted, or
+/// organismd stops, including while a frame waits on a client that isn't
+/// reading.
+async fn stream_output(
+    operator: Operator,
+    frames: mpsc::Sender<Bytes>,
+    mut stopping: watch::Receiver<bool>,
+) {
+    let Operator {
+        mut child,
+        mut cancelled,
+    } = operator;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let finished = tokio::select! {
+        finished = pump(stdout, stderr, &frames) => finished,
+        _ = frames.closed() => false,
+        _ = cancelled.wait_for(|cancelled| *cancelled) => false,
+        _ = stopping.wait_for(|stopping| *stopping) => false,
+    };
+    if !finished {
+        kill_group(&child);
+    }
+    let code = match child.wait().await {
+        Ok(status) => status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
+            .unwrap_or(1),
+        Err(_) => 1,
+    };
+    // The command is reaped, so a waiting delete may go on now, whatever
+    // happens to the exit frame.
+    drop(cancelled);
+    tokio::select! {
+        _ = frames.send(Frame::Exit(code).line()) => {}
+        _ = frames.closed() => {}
+        _ = stopping.wait_for(|stopping| *stopping) => {}
+    }
+}
+
+/// Copies stdout and stderr into `frames` until both close. Returns `false`
+/// if the client went away first.
+async fn pump(
+    mut stdout: impl AsyncRead + Unpin,
+    mut stderr: impl AsyncRead + Unpin,
+    frames: &mpsc::Sender<Bytes>,
+) -> bool {
+    let (mut out, mut err) = (vec![0; 8192], vec![0; 8192]);
+    let (mut out_open, mut err_open) = (true, true);
+    while out_open || err_open {
+        let frame = tokio::select! {
+            read = stdout.read(&mut out), if out_open => match read {
+                Ok(0) | Err(_) => { out_open = false; None }
+                Ok(n) => Some(Frame::Stdout(BASE64.encode(&out[..n]))),
+            },
+            read = stderr.read(&mut err), if err_open => match read {
+                Ok(0) | Err(_) => { err_open = false; None }
+                Ok(n) => Some(Frame::Stderr(BASE64.encode(&err[..n]))),
+            },
+        };
+        let Some(frame) = frame else { continue };
+        if frames.send(frame.line()).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Kills the command and anything it started; it leads its own group.
+fn kill_group(child: &Child) {
+    if let Some(pid) = child.id() {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
 }
 
 async fn status(State(supervisor): State<Arc<Supervisor>>) -> Response {
