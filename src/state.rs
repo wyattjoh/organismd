@@ -10,15 +10,20 @@
 //!
 //! A Stack lease names a TTL and an expiry, and runs out on its own unless
 //! its holder renews it. While organismd holds the Bucket lease it is the
-//! bucket's only writer, so it checks Stack leases itself: every state write
-//! holds `transitions` shared and checks the lease its caller presents, and
-//! taking, renewing or releasing a lease holds it exclusively, so no lease
-//! changes hands under a write in flight. A write that hasn't landed by the
-//! time its lease expires is abandoned. Lease records and resource state are
-//! written with conditional writes, so a write that races something else
-//! writing the same object fails instead of overwriting it.
+//! bucket's only writer, so once it has read a stage's lease from the bucket
+//! its own view of it is authoritative, and it checks Stack leases itself.
+//! Taking, renewing and releasing one stage's lease are serialized with each
+//! other and nothing else, and a state write never holds them up: it checks
+//! the lease its caller presents, then watches that lease while it runs,
+//! following renewals, and is abandoned the moment the lease expires, is
+//! released, or changes hands. Only a whole-stack delete excludes the
+//! stack's stage writes. Lease records and resource state are written with
+//! conditional writes, so a write that races something else writing the
+//! same object fails instead of overwriting it.
 
+use std::collections::HashMap;
 use std::io::Read as _;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -31,14 +36,20 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 
+use crate::api::same_secret;
 use crate::bucket::Bucket;
 use crate::lease::{self, now_ms};
 use crate::supervisor::Error;
 
 const STATE: &str = "_organism/state";
 const LEASES: &str = "_organism/stack-leases";
+
+/// The version of Alchemy's state store contract this service implements
+/// (`STATE_STORE_VERSION` in Alchemy 2.0.0-beta.79), which `getVersion`
+/// reports.
+pub const STATE_STORE_VERSION: u32 = 5;
 
 /// How long a Stack lease lasts when its taker names no TTL.
 pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
@@ -50,7 +61,7 @@ pub const MAX_TTL: Duration = Duration::from_secs(3600);
 const READ_CONCURRENCY: usize = 16;
 
 /// A Stack lease as it is stored.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LeaseRecord {
     /// SHA-256 of the lease's token, hex; the token itself never touches the
@@ -68,6 +79,29 @@ impl LeaseRecord {
         let remaining = self.expires_at.saturating_sub(now_ms());
         (remaining > 0).then(|| Duration::from_millis(remaining))
     }
+
+    /// Whether `digest` is this lease's token digest.
+    fn names(&self, digest: &str) -> bool {
+        same_secret(self.token.as_bytes(), digest.as_bytes())
+    }
+}
+
+/// organismd's view of one stage's Stack lease.
+#[derive(Clone)]
+enum Known {
+    /// Not read from the bucket yet, or its last write lost a race, so the
+    /// bucket must be read again.
+    Unloaded,
+    Absent,
+    /// The lease record and its version; possibly expired.
+    Held(LeaseRecord, UpdateVersion),
+}
+
+/// One stage's Stack lease.
+struct StageLease {
+    /// Serializes taking, renewing and releasing the lease, and loading it.
+    transition: tokio::sync::Mutex<()>,
+    known: watch::Sender<Known>,
 }
 
 /// A Stack lease as its holder sees it.
@@ -83,15 +117,18 @@ pub struct Grant {
 pub struct Stacks {
     /// Fenced by the Bucket lease; every write runs under its fence.
     bucket: Bucket,
-    /// Held shared by state writes and exclusively by Stack lease changes.
-    transitions: RwLock<()>,
+    leases: Mutex<HashMap<(String, String), Arc<StageLease>>>,
+    /// Per stack: held shared by its stage writes and exclusively by a
+    /// whole-stack delete.
+    gates: Mutex<HashMap<String, Arc<RwLock<()>>>>,
 }
 
 impl Stacks {
     pub fn new(bucket: Bucket) -> Self {
         Self {
             bucket,
-            transitions: RwLock::new(()),
+            leases: Mutex::default(),
+            gates: Mutex::default(),
         }
     }
 
@@ -189,9 +226,10 @@ impl Stacks {
     }
 
     /// Deletes a stage's state, which needs its Stack lease. Deleting a whole
-    /// stack spans every stage's lease, so it is refused while any of them is
-    /// held, except by the lease `token` names, and no lease can be taken
-    /// while it runs.
+    /// stack needs `token` to name the live lease of one of its stages, and
+    /// is refused while anyone else leases any of them; the stack's stage
+    /// writes wait until it is done, and it is abandoned if the caller's lease
+    /// runs out first.
     pub async fn delete_stack(
         &self,
         stack: &str,
@@ -206,8 +244,15 @@ impl Stacks {
                 .map(|_| ());
         }
         valid("stack", stack)?;
-        let _exclusive = self.transitions.write().await;
-        let leases: Vec<_> = self
+        let Some(token) = token else {
+            return Err(Error::Conflict(format!(
+                "deleting stack {stack} needs the Stack lease of one of its stages; no Stack lease token was presented"
+            )));
+        };
+        let token = digest(token);
+        let gate = self.gate(stack);
+        let _exclusive = gate.write().await;
+        let records: Vec<_> = self
             .bucket
             .store()
             .list(Some(&Path::from(LEASES).join(stack)))
@@ -215,34 +260,51 @@ impl Stacks {
             .await
             .context("list the stack's leases")
             .map_err(Error::Internal)?;
-        for meta in leases {
-            let Some((record, _)) = self.read_lease(&meta.location).await? else {
+        let mut mine = None;
+        for meta in records {
+            let Some(stage) = meta
+                .location
+                .filename()
+                .and_then(|name| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let stage = decode(stage)?;
+            let lease = self.stage_lease(stack, &stage);
+            let Known::Held(record, _) = self.known(&lease, stack, &stage).await? else {
                 continue;
             };
             let Some(remaining) = record.remaining() else {
                 continue;
             };
-            if token.is_some_and(|token| digest(token) == record.token) {
-                continue;
+            if !record.names(&token) {
+                return Err(held_by(stack, &stage, &record, remaining));
             }
-            let stage = meta
-                .location
-                .filename()
-                .and_then(|name| name.strip_suffix(".json"))
-                .map(decode)
-                .transpose()?
-                .unwrap_or_default();
-            return Err(held_by(stack, &stage, &record, remaining));
+            mine = Some(lease);
         }
-        self.bucket
-            .delete_under(&Path::from(STATE).join(stack))
-            .await
+        let Some(mine) = mine else {
+            return Err(Error::Conflict(format!(
+                "deleting stack {stack} needs the Stack lease of one of its stages, and the presented token names none that is live"
+            )));
+        };
+        let prefix = Path::from(STATE).join(stack);
+        let deleted = tokio::select! {
+            biased;
+            () = lost(mine.known.subscribe(), &token) => {
+                return Err(Error::Conflict(format!(
+                    "the Stack lease presented for deleting stack {stack} ran out before the delete finished; renew it more often"
+                )));
+            }
+            deleted = self.bucket.delete_under(&prefix) => deleted,
+        };
+        deleted
             .with_context(|| format!("delete stack {stack}"))
             .map_err(Error::Internal)?;
         Ok(())
     }
 
-    /// Takes the Stack lease, or refuses while another deploy holds it.
+    /// Takes the Stack lease, or refuses at once while another deploy holds
+    /// it.
     pub async fn acquire(
         &self,
         stack: &str,
@@ -258,15 +320,23 @@ impl Stacks {
                 MAX_TTL.as_secs()
             )));
         }
-        let _exclusive = self.transitions.write().await;
-        let mode = match self.read_lease(&path).await? {
-            None => PutMode::Create,
-            Some((record, version)) => {
-                if let Some(remaining) = record.remaining() {
-                    return Err(held_by(stack, stage, &record, remaining));
-                }
-                PutMode::Update(version)
-            }
+        let lease = self.stage_lease(stack, stage);
+        let live = |known: &Known| match known {
+            Known::Held(record, _) => record.remaining().map(|left| (record.clone(), left)),
+            _ => None,
+        };
+        // Refuses without waiting on another transition of the lease.
+        if let Some((record, remaining)) = live(&lease.known.borrow()) {
+            return Err(held_by(stack, stage, &record, remaining));
+        }
+        let _transition = lease.transition.lock().await;
+        let known = self.load(&lease, &path).await?;
+        if let Some((record, remaining)) = live(&known) {
+            return Err(held_by(stack, stage, &record, remaining));
+        }
+        let mode = match known {
+            Known::Held(_, version) => PutMode::Update(version),
+            _ => PutMode::Create,
         };
         let token = new_token()?;
         let record = LeaseRecord {
@@ -275,11 +345,13 @@ impl Stacks {
             ttl_seconds,
             expires_at: now_ms() + ttl.as_millis() as u64,
         };
-        self.write_lease(stack, stage, &path, &record, mode).await?;
+        self.write_lease(&lease, stack, stage, &path, record.clone(), mode)
+            .await?;
         Ok(grant(token, record))
     }
 
     /// Pushes the lease's expiry a full TTL out. Refused once it has expired.
+    /// It never waits on state writes, which follow the new expiry.
     pub async fn renew(
         &self,
         stack: &str,
@@ -287,19 +359,29 @@ impl Stacks {
         token: Option<&str>,
     ) -> Result<Grant, Error> {
         let path = lease_path(stack, stage)?;
-        let _exclusive = self.transitions.write().await;
-        let (record, version, _) = self.held(stack, stage, &path, token).await?;
+        let lease = self.stage_lease(stack, stage);
+        let _transition = lease.transition.lock().await;
+        let known = self.load(&lease, &path).await?;
+        let (record, version, _) = held(stack, stage, &known, token)?;
         let record = LeaseRecord {
             expires_at: now_ms() + record.ttl_seconds * 1000,
             ..record
         };
-        self.write_lease(stack, stage, &path, &record, PutMode::Update(version))
-            .await?;
+        self.write_lease(
+            &lease,
+            stack,
+            stage,
+            &path,
+            record.clone(),
+            PutMode::Update(version),
+        )
+        .await?;
         let token = token.expect("a held lease was presented").to_string();
         Ok(grant(token, record))
     }
 
-    /// Hands the lease back, so the next deploy can take it at once.
+    /// Hands the lease back, so the next deploy can take it at once. State
+    /// writes still in flight under it are abandoned.
     pub async fn release(
         &self,
         stack: &str,
@@ -307,15 +389,21 @@ impl Stacks {
         token: Option<&str>,
     ) -> Result<(), Error> {
         let path = lease_path(stack, stage)?;
-        let _exclusive = self.transitions.write().await;
-        self.held(stack, stage, &path, token).await?;
-        // Nothing else changes a lease while `transitions` is held exclusively.
-        self.remove(&path).await.map_err(Error::Internal)?;
-        Ok(())
+        let lease = self.stage_lease(stack, stage);
+        let _transition = lease.transition.lock().await;
+        let known = self.load(&lease, &path).await?;
+        held(stack, stage, &known, token)?;
+        // Nothing else changes the lease while its transition is held.
+        let removed = self.remove(&path).await;
+        lease.known.send_replace(match removed {
+            Ok(()) => Known::Absent,
+            Err(_) => Known::Unloaded,
+        });
+        removed.map_err(Error::Internal)
     }
 
     /// Runs a state write for the stage only if `token` names its live Stack
-    /// lease, and abandons it if the lease expires before it lands.
+    /// lease, and abandons it the moment that lease stops being live.
     async fn write<T>(
         &self,
         stack: &str,
@@ -323,16 +411,22 @@ impl Stacks {
         token: Option<&str>,
         write: impl Future<Output = anyhow::Result<T>>,
     ) -> Result<T, Error> {
-        let path = lease_path(stack, stage)?;
-        let _shared = self.transitions.read().await;
-        let (_, _, remaining) = self.held(stack, stage, &path, token).await?;
-        let written = tokio::time::timeout(remaining, write)
-            .await
-            .map_err(|_| {
-                Error::Conflict(format!(
-                    "the Stack lease of stack {stack} stage {stage} expired before the write landed; renew it more often"
-                ))
-            })?;
+        lease_path(stack, stage)?;
+        let gate = self.gate(stack);
+        let _shared = gate.read().await;
+        let lease = self.stage_lease(stack, stage);
+        let known = self.known(&lease, stack, stage).await?;
+        held(stack, stage, &known, token)?;
+        let token = digest(token.expect("a held lease was presented"));
+        let written = tokio::select! {
+            biased;
+            () = lost(lease.known.subscribe(), &token) => {
+                return Err(Error::Conflict(format!(
+                    "the Stack lease of stack {stack} stage {stage} ran out before the write landed; renew it more often"
+                )));
+            }
+            written = write => written,
+        };
         written.map_err(|error| match conflict(&error) {
             true => Error::Conflict(format!(
                 "the state of stack {stack} stage {stage} changed while it was being written; try again"
@@ -341,42 +435,51 @@ impl Stacks {
         })
     }
 
-    /// The live lease `token` names, its version, and how long it has left.
-    async fn held(
-        &self,
-        stack: &str,
-        stage: &str,
-        path: &Path,
-        token: Option<&str>,
-    ) -> Result<(LeaseRecord, UpdateVersion, Duration), Error> {
-        let refuse = |why: &str| {
-            Error::Conflict(format!(
-                "stack {stack} stage {stage}: {why}; take its Stack lease first"
-            ))
-        };
-        let Some(token) = token else {
-            return Err(refuse("no Stack lease token was presented"));
-        };
-        let Some((record, version)) = self.read_lease(path).await? else {
-            return Err(refuse("nobody holds its Stack lease"));
-        };
-        if record.token != digest(token) {
-            return Err(match record.remaining() {
-                Some(remaining) => held_by(stack, stage, &record, remaining),
-                None => refuse("the presented token is not its Stack lease's"),
-            });
-        }
-        let Some(remaining) = record.remaining() else {
-            return Err(refuse("its Stack lease expired"));
-        };
-        Ok((record, version, remaining))
+    fn stage_lease(&self, stack: &str, stage: &str) -> Arc<StageLease> {
+        let mut leases = self.leases.lock().expect("the lease map is never poisoned");
+        leases
+            .entry((stack.to_string(), stage.to_string()))
+            .or_insert_with(|| {
+                Arc::new(StageLease {
+                    transition: tokio::sync::Mutex::new(()),
+                    known: watch::Sender::new(Known::Unloaded),
+                })
+            })
+            .clone()
     }
 
-    /// The lease at `path` with its version, or `None` when there is none. An
-    /// unreadable lease can't name a live holder, so it reads as expired.
-    async fn read_lease(&self, path: &Path) -> Result<Option<(LeaseRecord, UpdateVersion)>, Error> {
+    fn gate(&self, stack: &str) -> Arc<RwLock<()>> {
+        let mut gates = self.gates.lock().expect("the gate map is never poisoned");
+        gates.entry(stack.to_string()).or_default().clone()
+    }
+
+    /// organismd's view of the stage's lease, read from the bucket the first
+    /// time.
+    async fn known(&self, lease: &StageLease, stack: &str, stage: &str) -> Result<Known, Error> {
+        let known = lease.known.borrow().clone();
+        if !matches!(known, Known::Unloaded) {
+            return Ok(known);
+        }
+        let _transition = lease.transition.lock().await;
+        self.load(lease, &lease_path(stack, stage)?).await
+    }
+
+    /// Like [`Stacks::known`], for a caller already holding the transition.
+    async fn load(&self, lease: &StageLease, path: &Path) -> Result<Known, Error> {
+        let known = lease.known.borrow().clone();
+        if !matches!(known, Known::Unloaded) {
+            return Ok(known);
+        }
+        let known = self.read_lease(path).await?;
+        lease.known.send_replace(known.clone());
+        Ok(known)
+    }
+
+    /// The lease at `path` with its version. An unreadable lease can't name a
+    /// live holder, so it reads as expired.
+    async fn read_lease(&self, path: &Path) -> Result<Known, Error> {
         let result = match self.bucket.store().get(path).await {
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(object_store::Error::NotFound { .. }) => return Ok(Known::Absent),
             result => result
                 .context("read the Stack lease")
                 .map_err(Error::Internal)?,
@@ -396,36 +499,53 @@ impl Stacks {
             ttl_seconds: 0,
             expires_at: 0,
         });
-        Ok(Some((record, version)))
+        Ok(Known::Held(record, version))
     }
 
+    /// Writes the lease record and makes it organismd's view of the lease.
     async fn write_lease(
         &self,
+        lease: &StageLease,
         stack: &str,
         stage: &str,
         path: &Path,
-        record: &LeaseRecord,
+        record: LeaseRecord,
         mode: PutMode,
     ) -> Result<(), Error> {
-        let body = serde_json::to_vec(record).expect("a lease record serializes");
+        let body = serde_json::to_vec(&record).expect("a lease record serializes");
         let options = PutOptions {
             mode,
             ..PutOptions::default()
         };
         let written = lease::guard(self.bucket.fence(), async {
-            self.bucket
+            let written = self
+                .bucket
                 .store()
                 .put_opts(path, PutPayload::from(body), options)
                 .await?;
-            Ok(())
+            Ok(written)
         })
         .await;
-        written.map_err(|error| match conflict(&error) {
-            true => Error::Conflict(format!(
-                "another deploy took the Stack lease of stack {stack} stage {stage} first"
-            )),
-            false => Error::Internal(error.context("write the Stack lease")),
-        })
+        match written {
+            Ok(written) => {
+                let version = UpdateVersion {
+                    e_tag: written.e_tag,
+                    version: written.version,
+                };
+                lease.known.send_replace(Known::Held(record, version));
+                Ok(())
+            }
+            Err(error) => {
+                // Whatever landed, the bucket is the only one who knows now.
+                lease.known.send_replace(Known::Unloaded);
+                Err(match conflict(&error) {
+                    true => Error::Conflict(format!(
+                        "another deploy took the Stack lease of stack {stack} stage {stage} first"
+                    )),
+                    false => Error::Internal(error.context("write the Stack lease")),
+                })
+            }
+        }
     }
 
     /// Writes `body` at `path` only if the object is still the version just
@@ -490,6 +610,59 @@ impl Stacks {
             .filter_map(|path| path.filename())
             .map(decode)
             .collect()
+    }
+}
+
+/// The live lease `token` names in `known`, its version, and how long it has
+/// left.
+fn held(
+    stack: &str,
+    stage: &str,
+    known: &Known,
+    token: Option<&str>,
+) -> Result<(LeaseRecord, UpdateVersion, Duration), Error> {
+    let refuse = |why: &str| {
+        Error::Conflict(format!(
+            "stack {stack} stage {stage}: {why}; take its Stack lease first"
+        ))
+    };
+    let Some(token) = token else {
+        return Err(refuse("no Stack lease token was presented"));
+    };
+    let Known::Held(record, version) = known else {
+        return Err(refuse("nobody holds its Stack lease"));
+    };
+    if !record.names(&digest(token)) {
+        return Err(match record.remaining() {
+            Some(remaining) => held_by(stack, stage, record, remaining),
+            None => refuse("the presented token is not its Stack lease's"),
+        });
+    }
+    let Some(remaining) = record.remaining() else {
+        return Err(refuse("its Stack lease expired"));
+    };
+    Ok((record.clone(), version.clone(), remaining))
+}
+
+/// Resolves once the lease whose token digest is `token` stops being live:
+/// it expires, is released, or changes hands. Renewals push it out.
+async fn lost(mut known: watch::Receiver<Known>, token: &str) {
+    loop {
+        let remaining = match &*known.borrow_and_update() {
+            Known::Held(record, _) if record.names(token) => record.remaining(),
+            _ => None,
+        };
+        let Some(remaining) = remaining else {
+            return;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(remaining) => {}
+            changed = known.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 

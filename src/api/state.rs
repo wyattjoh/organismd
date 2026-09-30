@@ -17,13 +17,14 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::error;
-use crate::state::{DEFAULT_TTL, Stacks};
+use crate::state::{DEFAULT_TTL, STATE_STORE_VERSION, Stacks};
 
 /// The header a state write, renewal or release presents its lease token in.
 pub const LEASE_HEADER: &str = "organism-stack-lease";
 
 pub fn router(stacks: Arc<Stacks>) -> Router {
     Router::new()
+        .route("/version", get(version))
         .route("/state/stacks", get(list_stacks))
         .route("/state/stacks/{stack}", axum::routing::delete(delete_stack))
         .route("/state/stacks/{stack}/stages", get(list_stages))
@@ -67,6 +68,11 @@ fn no_content(result: Result<(), crate::supervisor::Error>) -> Response {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => failure.into_response(),
     }
+}
+
+/// Alchemy's `getVersion`: the state store contract this service implements.
+async fn version() -> Response {
+    Json(serde_json::json!({ "version": STATE_STORE_VERSION })).into_response()
 }
 
 async fn list_stacks(State(stacks): Shared) -> Response {

@@ -81,7 +81,7 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
 
 /// Compares in time that depends only on the lengths, so a guess can't be
 /// refined byte by byte.
-fn same_secret(presented: &[u8], expected: &[u8]) -> bool {
+pub fn same_secret(presented: &[u8], expected: &[u8]) -> bool {
     presented.len() == expected.len()
         && presented
             .iter()

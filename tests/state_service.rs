@@ -4,7 +4,7 @@
 mod harness;
 
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness::{Daemon, DaemonConfig, Harness};
 use serde_json::{Value, json};
@@ -161,7 +161,12 @@ fn every_state_operation_round_trips_through_the_bucket() {
     let (_, body) = daemon.request("GET", "/state/stacks/shop/stages", None);
     assert_eq!(body, json!(["prod"]));
 
-    // Deleting the whole stack waits for no lease to be held but the caller's.
+    // Deleting the whole stack needs a live lease on one of its stages, and
+    // no other holder on any of them.
+    let (status, body) = daemon.request("DELETE", "/state/stacks/shop", None);
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = with_lease(&daemon, "DELETE", "/state/stacks/shop", "not-a-lease", None);
+    assert_eq!(status, 409, "{body}");
     let (status, body) = with_lease(&daemon, "DELETE", "/state/stacks/shop", &token, None);
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains("by ci"), "{body}");
@@ -368,7 +373,78 @@ fn the_tcp_api_serves_state_behind_the_bearer_token() {
     assert_eq!(status, 401);
     let (status, body) = daemon.remote_request("GET", "/state/stacks", Some(TOKEN), None);
     assert_eq!((status, body), (200, json!([])));
+    // Alchemy's getVersion: the state store contract organismd implements.
+    let (status, _) = daemon.remote_request("GET", "/version", None, None);
+    assert_eq!(status, 401);
+    let (status, body) = daemon.remote_request("GET", "/version", Some(TOKEN), None);
+    assert_eq!((status, body), (200, json!({ "version": 5 })));
     let (status, body) =
         daemon.remote_request("POST", &format!("{STAGE}/lease"), Some(TOKEN), None);
     assert_eq!(status, 201, "{body}");
+}
+
+#[test]
+fn a_slow_write_neither_holds_up_a_rival_nor_outlives_its_lease() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let token = acquire(&daemon, "dev", "laptop", SHORT_TTL.as_secs());
+
+    // The bucket stops answering, so the write hangs in storage.
+    proxy.stall();
+    let started = Instant::now();
+    let write = thread::scope(|scope| {
+        let write = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "PUT",
+                &format!("{STAGE}/resources/Worker"),
+                &token,
+                Some(json!({})),
+            )
+        });
+        thread::sleep(Duration::from_millis(300));
+        // A rival is refused at once rather than waiting on that write.
+        let asked = Instant::now();
+        let (status, body) = daemon.request(
+            "POST",
+            &format!("{STAGE}/lease"),
+            Some(json!({ "holder": "ci" })),
+        );
+        assert_eq!(status, 409, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("by laptop"),
+            "{body}"
+        );
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            asked.elapsed()
+        );
+        write.join().unwrap()
+    });
+    proxy.resume();
+
+    // The write is abandoned once the lease runs out under it.
+    let (status, body) = write;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("ran out before the write landed"),
+        "{body}"
+    );
+    assert!(
+        started.elapsed() < SHORT_TTL + Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
 }
