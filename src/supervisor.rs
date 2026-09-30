@@ -23,6 +23,7 @@ use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, Shutdown, log_line};
 use crate::config::Budget;
 use crate::registry::{Record, Registry};
+use crate::secrets::{self, Broker, Issued};
 use backoff::Backoff;
 
 /// How often a Node whose public port was taken is moved to a new one before
@@ -45,6 +46,8 @@ pub struct Supervisor {
     data_dir: PathBuf,
     budget: Budget,
     registry: Registry,
+    /// Each App's Brokered secrets and App tokens.
+    secrets: Arc<Broker>,
     apps: Mutex<BTreeMap<String, Entry>>,
     /// Held across a create's or an update's check and Registry write, so no
     /// two creates of one name both write their record, and no two changes
@@ -156,6 +159,7 @@ impl Supervisor {
         data_dir: PathBuf,
         budget: Budget,
         registry: Registry,
+        secrets: Arc<Broker>,
     ) -> Self {
         Self {
             celld,
@@ -165,6 +169,7 @@ impl Supervisor {
             data_dir,
             budget,
             registry,
+            secrets,
             apps: Mutex::new(BTreeMap::new()),
             changing: tokio::sync::Mutex::new(()),
             closing: AtomicBool::new(false),
@@ -419,16 +424,93 @@ impl Supervisor {
         }
     }
 
-    /// Deletes a stopped App's data directories, Prefix, and, last, its
-    /// record, so an interrupted delete leaves an App to delete again rather
-    /// than an orphaned Prefix.
+    /// Deletes a stopped App's data directories, Prefix, secrets and App
+    /// tokens, and, last, its record, so an interrupted delete leaves an App
+    /// to delete again rather than an orphaned Prefix or secret.
     async fn finish_delete(&self, name: &str) -> anyhow::Result<()> {
         remove_dir(&self.app_dir(name))?;
         self.bucket
             .delete_prefix(name)
             .await
             .with_context(|| format!("delete Prefix {name}"))?;
+        // Under the broker's lock: a change that saw the App live has landed
+        // by now, and every later one sees it deleting.
+        {
+            let changing = self.secrets.lock().await;
+            self.secrets.delete(&changing, name).await?;
+        }
         self.registry.remove(name).await
+    }
+
+    /// Replaces the App's Brokered secrets.
+    pub async fn set_secrets(
+        &self,
+        name: &str,
+        secrets: BTreeMap<String, String>,
+    ) -> Result<(), Error> {
+        secrets::validate(&secrets).map_err(Error::Invalid)?;
+        let changing = self.broker_lock().await?;
+        self.check_live(name)?;
+        self.secrets
+            .set(&changing, name, &secrets)
+            .await
+            .map_err(Error::Internal)
+    }
+
+    /// Issues an App token that fetches the App's secrets.
+    pub async fn issue_token(&self, name: &str) -> Result<Issued, Error> {
+        let changing = self.broker_lock().await?;
+        self.check_live(name)?;
+        self.secrets
+            .issue(&changing, name)
+            .await
+            .map_err(Error::Internal)
+    }
+
+    /// Revokes the App token `id`, which fetches nothing from then on.
+    pub async fn revoke_token(&self, name: &str, id: &str) -> Result<(), Error> {
+        let changing = self.broker_lock().await?;
+        self.check_live(name)?;
+        match self.secrets.revoke(&changing, name, id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::NotFound(format!("App {name} has no App token {id}"))),
+            Err(error) => Err(Error::Internal(error)),
+        }
+    }
+
+    /// The App's secrets for a caller presenting `token`; `None` unless it
+    /// is a valid App token of that App, and the App is live.
+    pub async fn fetch_secrets(
+        &self,
+        name: &str,
+        token: &str,
+    ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
+        if self.check_live(name).is_err() {
+            return Ok(None);
+        }
+        self.secrets.fetch(name, token).await
+    }
+
+    /// The broker's lock, refused when the daemon brokers no secrets.
+    async fn broker_lock(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+        if !self.secrets.configured() {
+            return Err(Error::Conflict(format!(
+                "the secret broker is not configured: set secrets.listen in the config and {} in organismd's environment",
+                secrets::IDENTITY_ENV
+            )));
+        }
+        Ok(self.secrets.lock().await)
+    }
+
+    /// Refuses an App that doesn't exist or is being deleted.
+    fn check_live(&self, name: &str) -> Result<(), Error> {
+        match self.apps.lock().unwrap().get(name) {
+            None => Err(Error::NotFound(format!("App {name} does not exist"))),
+            Some(entry) if entry.deleting => {
+                Err(Error::Conflict(format!("App {name} is being deleted")))
+            }
+            Some(_) => Ok(()),
+        }
     }
 
     /// Starts a celld operator command against the App's Fleet.

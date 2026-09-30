@@ -28,6 +28,9 @@ pub struct Config {
     #[serde(default)]
     pub lease: LeaseConfig,
     pub ingress: IngressConfig,
+    /// The secret broker; unset means organismd brokers no secrets.
+    #[serde(default)]
+    pub secrets: Option<SecretsConfig>,
     pub celld: CelldConfig,
     pub budget: Budget,
 }
@@ -95,6 +98,16 @@ pub struct IngressConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretsConfig {
+    /// The loopback address the secrets endpoint serves Nodes' Workers on.
+    /// Keep its port fixed: the URL rides in every Deployment. Setting it
+    /// needs the age identity from [`crate::secrets::IDENTITY_ENV`] in the
+    /// daemon's environment.
+    pub listen: SocketAddr,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CelldConfig {
     /// The celld release organismd is pinned to; `celld version` must match.
     pub version: String,
@@ -157,6 +170,11 @@ impl Config {
         }
         if self.region.is_empty() {
             bail!("region: must not be empty");
+        }
+        if let Some(secrets) = &self.secrets
+            && !secrets.listen.ip().is_loopback()
+        {
+            bail!("secrets.listen: must be a loopback address, which only this host's Nodes reach");
         }
         if self.lease.ttl_seconds < 3 {
             bail!("lease.ttlSeconds: must be at least 3");
@@ -285,5 +303,19 @@ mod tests {
     fn rejects_a_bucket_with_a_prefix() {
         let error = Config::parse(&VALID.replace("\"organism\"", "\"organism/x\"")).unwrap_err();
         assert!(error.to_string().starts_with("bucket: "), "{error}");
+    }
+
+    #[test]
+    fn serves_secrets_on_loopback_only() {
+        let with = |listen: &str| {
+            VALID.replace(
+                "\"budget\"",
+                &format!("\"secrets\": {{ \"listen\": \"{listen}\" }}, \"budget\""),
+            )
+        };
+        let config = Config::parse(&with("127.0.0.1:7443")).unwrap();
+        assert_eq!(config.secrets.unwrap().listen.port(), 7443);
+        let error = Config::parse(&with("0.0.0.0:7443")).unwrap_err();
+        assert!(error.to_string().starts_with("secrets.listen: "), "{error}");
     }
 }

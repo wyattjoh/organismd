@@ -1,0 +1,292 @@
+//! The secret broker (ADR 0005): each App's Brokered secrets, age-encrypted
+//! in the bucket under `_organism/secrets/<app>/`, and the App tokens that
+//! unlock them for that App's Workers alone.
+//!
+//! The identity that decrypts them comes from organismd's environment and is
+//! never logged or written anywhere. App tokens are stored only as SHA-256
+//! hashes, so the bucket alone reveals neither a secret nor a usable token.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::str::FromStr as _;
+
+use anyhow::{Context, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{Mutex, MutexGuard};
+
+use crate::api::same_secret;
+use crate::bucket::Bucket;
+
+/// The daemon's environment variable holding the age identity
+/// (`AGE-SECRET-KEY-1…`) Brokered secrets are encrypted to.
+pub const IDENTITY_ENV: &str = "ORGANISM_SECRETS_IDENTITY";
+
+/// `_` never appears in an App name, so no Prefix collides with this one.
+const SECRETS: &str = "_organism/secrets";
+
+/// The most secrets one App may hold.
+const MAX_SECRETS: usize = 256;
+/// The longest secret name.
+const MAX_NAME_BYTES: usize = 256;
+
+/// The age identity the Brokered secrets are encrypted to, read from the
+/// daemon's environment so it never sits in the config file.
+pub fn identity_from_env() -> anyhow::Result<age::x25519::Identity> {
+    let Some(identity) = env::var(IDENTITY_ENV)
+        .ok()
+        .filter(|identity| !identity.trim().is_empty())
+    else {
+        bail!(
+            "secrets.listen is set, but the secrets identity is missing: set {IDENTITY_ENV} in organismd's environment"
+        );
+    };
+    // The parse error never repeats the identity itself.
+    age::x25519::Identity::from_str(identity.trim())
+        .map_err(|error| anyhow::anyhow!("{IDENTITY_ENV} is not an age X25519 identity: {error}"))
+}
+
+pub struct Broker {
+    /// Fenced by the Bucket lease; every write runs under its fence.
+    bucket: Bucket,
+    /// Unset when the daemon runs without a secret broker.
+    identity: Option<age::x25519::Identity>,
+    /// The secrets endpoint's origin, such as `http://127.0.0.1:7443`.
+    origin: Option<String>,
+    /// Held across each change to an App's secrets or tokens, and across an
+    /// App delete's removal of them, so a change that saw the App live can't
+    /// land after its delete removed them.
+    changing: Mutex<()>,
+}
+
+/// An App token as issued, the only time its value is seen.
+#[derive(Serialize)]
+pub struct Issued {
+    pub id: String,
+    pub token: String,
+    /// Where the App's Workers fetch their secrets with it.
+    pub url: Option<String>,
+}
+
+/// The App tokens that may fetch one App's secrets, as their hashes.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Tokens {
+    tokens: Vec<TokenHash>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TokenHash {
+    id: String,
+    /// The hex SHA-256 of the whole token.
+    sha256: String,
+}
+
+impl Broker {
+    pub fn new(
+        bucket: Bucket,
+        identity: Option<age::x25519::Identity>,
+        origin: Option<String>,
+    ) -> Self {
+        Self {
+            bucket,
+            identity,
+            origin,
+            changing: Mutex::new(()),
+        }
+    }
+
+    /// Whether the daemon was given an identity to broker secrets with.
+    pub fn configured(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    /// The URL `app`'s Workers fetch their secrets from.
+    pub fn url(&self, app: &str) -> Option<String> {
+        self.origin
+            .as_ref()
+            .map(|origin| format!("{origin}/apps/{app}/secrets"))
+    }
+
+    /// Serializes changes to Apps' secrets and tokens. Check that the App is
+    /// live while holding it.
+    pub async fn lock(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock().await
+    }
+
+    /// Replaces the App's secret set with `secrets`.
+    pub async fn set(
+        &self,
+        _changing: &MutexGuard<'_, ()>,
+        app: &str,
+        secrets: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let identity = self.identity()?;
+        let plaintext = serde_json::to_vec(secrets)?;
+        let ciphertext =
+            age::encrypt(&identity.to_public(), &plaintext).context("encrypt the App's secrets")?;
+        self.bucket
+            .put(&secrets_key(app), ciphertext)
+            .await
+            .with_context(|| format!("write App {app}'s secrets"))
+    }
+
+    /// Issues a new App token for `app`.
+    pub async fn issue(&self, _changing: &MutexGuard<'_, ()>, app: &str) -> anyhow::Result<Issued> {
+        self.identity()?;
+        let id = hex(&random::<8>()?);
+        let token = format!("{id}.{}", BASE64URL.encode(random::<32>()?));
+        let mut tokens = self.tokens(app).await?;
+        tokens.tokens.push(TokenHash {
+            id: id.clone(),
+            sha256: hex(&Sha256::digest(token.as_bytes())),
+        });
+        self.put_tokens(app, &tokens).await?;
+        Ok(Issued {
+            id,
+            token,
+            url: self.url(app),
+        })
+    }
+
+    /// Revokes the App token `id`; `false` when the App has no such token.
+    pub async fn revoke(
+        &self,
+        _changing: &MutexGuard<'_, ()>,
+        app: &str,
+        id: &str,
+    ) -> anyhow::Result<bool> {
+        self.identity()?;
+        let mut tokens = self.tokens(app).await?;
+        let before = tokens.tokens.len();
+        tokens.tokens.retain(|held| held.id != id);
+        if tokens.tokens.len() == before {
+            return Ok(false);
+        }
+        self.put_tokens(app, &tokens).await?;
+        Ok(true)
+    }
+
+    /// Deletes every secret and token of `app`.
+    pub async fn delete(&self, _changing: &MutexGuard<'_, ()>, app: &str) -> anyhow::Result<()> {
+        self.bucket
+            .delete_prefix(&app_prefix(app))
+            .await
+            .with_context(|| format!("delete App {app}'s secrets and tokens"))?;
+        Ok(())
+    }
+
+    /// The App's secrets, when `token` is one of its App tokens; `None`
+    /// otherwise, whatever the reason, so a caller learns nothing about
+    /// other Apps or revoked tokens.
+    pub async fn fetch(
+        &self,
+        app: &str,
+        token: &str,
+    ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
+        let identity = self.identity()?;
+        let Some((id, _)) = token.split_once('.') else {
+            return Ok(None);
+        };
+        let presented = hex(&Sha256::digest(token.as_bytes()));
+        let tokens = self.tokens(app).await?;
+        let valid = tokens.tokens.iter().any(|held| {
+            same_secret(held.id.as_bytes(), id.as_bytes())
+                && same_secret(held.sha256.as_bytes(), presented.as_bytes())
+        });
+        if !valid {
+            return Ok(None);
+        }
+        let Some(ciphertext) = self.bucket.get(&secrets_key(app)).await? else {
+            return Ok(Some(BTreeMap::new()));
+        };
+        let plaintext = age::decrypt(identity, &ciphertext)
+            .with_context(|| format!("decrypt App {app}'s secrets"))?;
+        Ok(Some(serde_json::from_slice(&plaintext).with_context(
+            || format!("read App {app}'s decrypted secrets"),
+        )?))
+    }
+
+    fn identity(&self) -> anyhow::Result<&age::x25519::Identity> {
+        self.identity.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the secret broker is not configured: set secrets.listen in the config and {IDENTITY_ENV} in organismd's environment"
+            )
+        })
+    }
+
+    async fn tokens(&self, app: &str) -> anyhow::Result<Tokens> {
+        let Some(body) = self.bucket.get(&tokens_key(app)).await? else {
+            return Ok(Tokens::default());
+        };
+        serde_json::from_slice(&body).with_context(|| format!("read App {app}'s tokens"))
+    }
+
+    async fn put_tokens(&self, app: &str, tokens: &Tokens) -> anyhow::Result<()> {
+        self.bucket
+            .put(&tokens_key(app), serde_json::to_vec_pretty(tokens)?)
+            .await
+            .with_context(|| format!("write App {app}'s tokens"))
+    }
+}
+
+/// Refuses a secret set Workers couldn't take as `env` bindings.
+pub fn validate(secrets: &BTreeMap<String, String>) -> Result<(), String> {
+    if secrets.len() > MAX_SECRETS {
+        return Err(format!("an App may hold at most {MAX_SECRETS} secrets"));
+    }
+    for name in secrets.keys() {
+        let mut bytes = name.bytes();
+        let valid = name.len() <= MAX_NAME_BYTES
+            && bytes
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !valid {
+            return Err(format!(
+                "{name:?} is not a valid secret name; use up to {MAX_NAME_BYTES} letters, digits, or underscores, not starting with a digit"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn app_prefix(app: &str) -> String {
+    format!("{SECRETS}/{app}")
+}
+
+fn secrets_key(app: &str) -> String {
+    format!("{SECRETS}/{app}/secrets.age")
+}
+
+fn tokens_key(app: &str) -> String {
+    format!("{SECRETS}/{app}/tokens.json")
+}
+
+fn random<const N: usize>() -> anyhow::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::getrandom(&mut bytes).context("read random bytes")?;
+    Ok(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_secret_names() {
+        let set = |name: &str| BTreeMap::from([(name.to_string(), "value".to_string())]);
+        assert!(validate(&set("API_KEY")).is_ok());
+        assert!(validate(&set("_private2")).is_ok());
+        for bad in ["", "2FA", "api-key", "a.b", "é"] {
+            assert!(validate(&set(bad)).is_err(), "{bad:?}");
+        }
+    }
+}

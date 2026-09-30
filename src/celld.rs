@@ -57,6 +57,10 @@ const CONTROLLED_ENV: &[&str] = &[
     "S3_ENDPOINT",
 ];
 
+/// organismd's own secrets in its environment, which neither a Node nor
+/// `celld deploy` may inherit.
+const DAEMON_SECRET_ENV: &[&str] = &[crate::config::API_TOKEN_ENV, crate::secrets::IDENTITY_ENV];
+
 /// celld's per-fleet operator commands, the only ones an App's operator may
 /// run through organismd. The rest would bypass organismd (`deploy`, `dev`)
 /// or act on something other than the App's Fleet (`connect`, `token`, …).
@@ -274,7 +278,7 @@ impl Celld {
     /// Version.
     pub async fn deploy(&self, project: &Path, bucket: &str) -> anyhow::Result<String> {
         let mut command = Command::new("celld");
-        for key in CONTROLLED_ENV {
+        for key in CONTROLLED_ENV.iter().chain(DAEMON_SECRET_ENV) {
             command.env_remove(key);
         }
         command.arg("deploy").arg(project).args([
@@ -357,7 +361,7 @@ impl Celld {
         }
 
         let mut command = Command::new("celld");
-        for key in CONTROLLED_ENV {
+        for key in CONTROLLED_ENV.iter().chain(DAEMON_SECRET_ENV) {
             command.env_remove(key);
         }
         let public = spec.public.to_string();

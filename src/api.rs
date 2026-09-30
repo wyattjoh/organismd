@@ -1,6 +1,9 @@
 //! organismd's HTTP/JSON API.
 
+mod secrets;
 mod state;
+
+pub use secrets::broker;
 
 use std::convert::Infallible;
 use std::os::unix::process::ExitStatusExt as _;
@@ -50,7 +53,8 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
             "/artifacts",
             post(stage).layer(DefaultBodyLimit::max(MAX_ARTIFACT_BYTES)),
         )
-        .with_state(supervisor)
+        .with_state(supervisor.clone())
+        .merge(secrets::router(supervisor))
         .merge(state::router(stacks))
 }
 

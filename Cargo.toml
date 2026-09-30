@@ -28,6 +28,8 @@ sha2 = "0.11.0"
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-util = "0.7.19"
+age = "0.12.1"
+getrandom = "0.2"
 
 # Dependencies build without debug info, which takes target/ from about 1.1 GB
 # to 700 MB. Backtraces through them still name their functions.

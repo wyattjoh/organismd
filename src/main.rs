@@ -10,6 +10,7 @@ mod http;
 mod ingress;
 mod lease;
 mod registry;
+mod secrets;
 mod state;
 mod supervisor;
 

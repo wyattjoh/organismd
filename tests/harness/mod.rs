@@ -101,6 +101,18 @@ impl TestBucket {
             .collect()
     }
 
+    /// Every object key in the bucket.
+    pub fn all_keys(&self) -> Vec<String> {
+        let root = format!("{MC_ALIAS}/{}/", self.name);
+        let output = mc(&["find", &root]);
+        assert_success("mc find", &output);
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix(&root))
+            .map(str::to_string)
+            .collect()
+    }
+
     /// The object at `key`, if there is one.
     pub fn get(&self, key: &str) -> Option<String> {
         let output = mc(&["cat", &format!("{MC_ALIAS}/{}/{key}", self.name)]);

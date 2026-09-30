@@ -33,6 +33,8 @@ pub struct DaemonConfig {
     pub endpoint: Option<String>,
     /// Also serve the API on a loopback TCP port, requiring this bearer token.
     pub api_token: Option<String>,
+    /// Broker secrets on a loopback port, with this age identity.
+    pub secrets_identity: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -43,11 +45,13 @@ impl Default for DaemonConfig {
             lease_ttl_seconds: None,
             endpoint: None,
             api_token: None,
+            secrets_identity: None,
         }
     }
 }
 
 const REMOTE_ANNOUNCEMENT: &str = "organismd: remote API listening on ";
+const BROKER_ANNOUNCEMENT: &str = "organismd: secret broker listening on ";
 
 pub struct Daemon {
     child: Child,
@@ -55,6 +59,9 @@ pub struct Daemon {
     pub data_dir: PathBuf,
     /// The TCP API's address, when [`DaemonConfig::api_token`] asked for one.
     pub remote: Option<SocketAddr>,
+    /// The secrets endpoint's address, when
+    /// [`DaemonConfig::secrets_identity`] asked for one.
+    pub broker: Option<SocketAddr>,
     logs: Arc<Mutex<String>>,
     exit: Option<ExitStatus>,
     _dir: TempDir,
@@ -82,6 +89,7 @@ impl Harness {
             socket: socket_path(dir.path()),
             data_dir: dir.path().join("data"),
             remote: None,
+            broker: None,
             logs,
             exit: None,
             _dir: dir,
@@ -106,6 +114,13 @@ impl Harness {
                         .find_map(|line| line.strip_prefix(REMOTE_ANNOUNCEMENT))?;
                     line.trim().parse().ok()
                 },
+            ));
+        }
+        if config.secrets_identity.is_some() {
+            daemon.broker = Some(wait_until(
+                "organismd to serve its secret broker",
+                READY_TIMEOUT,
+                || announced(&daemon.logs(), BROKER_ANNOUNCEMENT),
             ));
         }
         daemon
@@ -169,6 +184,9 @@ impl Harness {
             "celld": { "version": config.celld_version },
             "budget": { "memoryMb": 2048, "placementWeight": 64 },
         });
+        if config.secrets_identity.is_some() {
+            body["secrets"] = json!({ "listen": "127.0.0.1:0" });
+        }
         if let Some(ttl) = config.lease_ttl_seconds {
             body["lease"] = json!({ "ttlSeconds": ttl });
         }
@@ -182,9 +200,13 @@ impl Harness {
             .env("AWS_ACCESS_KEY_ID", &self.minio.access_key)
             .env("AWS_SECRET_ACCESS_KEY", &self.minio.secret_key)
             .env_remove("ORGANISM_API_TOKEN")
+            .env_remove("ORGANISM_SECRETS_IDENTITY")
             .stdin(Stdio::null());
         if let Some(token) = &config.api_token {
             command.env("ORGANISM_API_TOKEN", token);
+        }
+        if let Some(identity) = &config.secrets_identity {
+            command.env("ORGANISM_SECRETS_IDENTITY", identity);
         }
         command
     }
@@ -232,6 +254,18 @@ impl Daemon {
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
         exchange(stream, method, path, &auth, body)
+    }
+
+    /// Sends `GET path` to the secret broker, as a Worker would, with
+    /// `token` as the bearer token when given.
+    pub fn broker_request(&self, path: &str, token: Option<&str>) -> (u16, Value) {
+        let address = self.broker.expect("the daemon brokers no secrets");
+        let stream = TcpStream::connect(address).expect("connect to the secret broker");
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        let auth = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        exchange(stream, "GET", path, &auth, None)
     }
 
     /// The address Ingress serves on, which organismd announces at startup.
@@ -414,6 +448,12 @@ fn exchange(
         serde_json::from_str(body).unwrap_or_else(|_| panic!("body is not JSON: {body:?}"))
     };
     (status, body)
+}
+
+/// The address organismd announced on the log line starting `prefix`.
+fn announced(logs: &str, prefix: &str) -> Option<SocketAddr> {
+    let line = logs.lines().find_map(|line| line.strip_prefix(prefix))?;
+    line.trim().parse().ok()
 }
 
 fn socket_path(dir: &Path) -> PathBuf {

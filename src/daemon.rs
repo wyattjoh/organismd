@@ -18,6 +18,7 @@ use crate::celld::{self, Celld};
 use crate::config::{self, Config, Credentials};
 use crate::lease::Lease;
 use crate::registry::Registry;
+use crate::secrets::{self, Broker};
 use crate::state::Stacks;
 use crate::supervisor::Supervisor;
 use crate::{api, ingress};
@@ -79,6 +80,16 @@ async fn serve(
         }
         None => None,
     };
+    let broker = match &config.secrets {
+        Some(settings) => {
+            let identity = secrets::identity_from_env()?;
+            let listener = TcpListener::bind(settings.listen)
+                .await
+                .with_context(|| format!("listen for secrets on {}", settings.listen))?;
+            Some((listener, identity))
+        }
+        None => None,
+    };
     let listener = bind_socket(&config.api.socket)?;
     let ingress_listener = TcpListener::bind(config.ingress.listen)
         .await
@@ -86,6 +97,12 @@ async fn serve(
     let ingress_address = ingress_listener.local_addr()?;
     let registry = Registry::new(bucket.clone());
     let stacks = Arc::new(Stacks::new(bucket.clone()));
+    let (broker_listener, identity) = broker.unzip();
+    let origin = match &broker_listener {
+        Some(listener) => Some(format!("http://{}", listener.local_addr()?)),
+        None => None,
+    };
+    let secrets = Arc::new(Broker::new(bucket.clone(), identity, origin));
     let supervisor = Arc::new(
         Supervisor::new(
             celld,
@@ -94,6 +111,7 @@ async fn serve(
             config.data_dir.clone(),
             config.budget.clone(),
             registry.clone(),
+            secrets,
         )
         .with_organism_id(config.organism_id()),
     );
@@ -108,6 +126,15 @@ async fn serve(
             }
             supervisor.kill().await;
         }
+    });
+
+    // Served from before the first Node starts until the last one stops, so
+    // a Worker can fetch its secrets whenever it runs.
+    let broker = broker_listener.map(|listener| {
+        if let Ok(address) = listener.local_addr() {
+            println!("organismd: secret broker listening on {address}");
+        }
+        tokio::spawn(axum::serve(listener, api::broker(supervisor.clone())).into_future())
     });
 
     let served = async {
@@ -214,6 +241,9 @@ async fn serve(
         supervisor.kill().await;
     }
     killer.abort();
+    if let Some(broker) = broker {
+        broker.abort();
+    }
     let _ = std::fs::remove_file(&config.api.socket);
     match lease.check() {
         Err(error) => Err(error),
