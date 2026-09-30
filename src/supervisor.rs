@@ -125,11 +125,12 @@ impl Supervisor {
         let record = Record {
             app,
             version: None,
+            created: self.next_created(),
             deleting: false,
         };
         self.registry.put(&record).await.map_err(Error::Internal)?;
         let name = record.app.name.clone();
-        let started = self.start(record.app, None, true);
+        let started = self.start(record, true);
         if started.is_err()
             && let Err(error) = self.registry.remove(&name).await
         {
@@ -143,17 +144,17 @@ impl Supervisor {
     /// start is reported and skipped; it stays in the Registry. Stops once
     /// the Bucket lease's fence fires.
     pub async fn restore(self: &Arc<Self>, records: Vec<Record>) {
-        for Record {
-            app,
-            version,
-            deleting,
-        } in records
-        {
+        // New Apps number above every restored one, so a Host claim still
+        // goes to the App created last, whatever order the records list in.
+        if let Some(newest) = records.iter().map(|record| record.created).max() {
+            self.created.fetch_max(newest + 1, Ordering::SeqCst);
+        }
+        for record in records {
             if self.registry.fence().is_cancelled() {
                 return;
             }
-            let name = app.name.clone();
-            if deleting {
+            let name = record.app.name.clone();
+            if record.deleting {
                 match self.finish_delete(&name).await {
                     Ok(()) => println!("organismd: finished deleting App {name}"),
                     Err(error) => {
@@ -161,13 +162,13 @@ impl Supervisor {
                             "organismd: could not finish deleting App {name}; delete it again: {error:#}"
                         );
                         // Without Nodes, so a retried delete can finish it.
-                        let entry = Entry::new(app, Vec::new(), version, self.next_created());
+                        let entry = Entry::new(record, Vec::new());
                         self.apps.lock().unwrap().insert(name, entry);
                     }
                 }
                 continue;
             }
-            match self.start(app, version, false) {
+            match self.start(record, false) {
                 Ok(_) => println!("organismd: restored App {name}"),
                 Err(error) => eprintln!(
                     "organismd: could not restore App {name}: {}",
@@ -177,15 +178,11 @@ impl Supervisor {
         }
     }
 
-    /// Starts the App's Nodes and tracks them. A `fresh` App starts from
-    /// nothing; a restored one keeps its Nodes' data directories and the
-    /// Version of its last Commit.
-    fn start(
-        self: &Arc<Self>,
-        app: App,
-        version: Option<String>,
-        fresh: bool,
-    ) -> Result<AppView, Error> {
+    /// Starts the Nodes of the App its record names and tracks them. A
+    /// `fresh` App starts from nothing; a restored one keeps its Nodes' data
+    /// directories.
+    fn start(self: &Arc<Self>, record: Record, fresh: bool) -> Result<AppView, Error> {
+        let app = &record.app;
         let mut apps = self.apps.lock().unwrap();
         self.refuse_while_closing()?;
         conflict(&apps, &app.name)?;
@@ -198,19 +195,20 @@ impl Supervisor {
         let mut allocated = allocated_ports(&apps);
         let mut nodes = Vec::with_capacity(app.nodes);
         for index in 0..app.nodes {
-            match self.spawn_node(&app, index, &mut allocated) {
+            match self.spawn_node(app, index, &mut allocated) {
                 Ok(node) => nodes.push(Arc::new(node)),
                 Err(error) => {
-                    // Nothing was registered yet, so undo what did start.
-                    let started = std::mem::take(&mut nodes);
-                    tokio::spawn(async move {
-                        futures::future::join_all(started.iter().map(|node| node.stop())).await;
-                    });
+                    // Nothing was registered, so nothing else would ever stop
+                    // what did start. None of it served a Deployment yet, so
+                    // it goes at once, with no drain.
+                    for node in nodes {
+                        node.kill_now();
+                    }
                     return Err(Error::Internal(error));
                 }
             }
         }
-        let entry = Entry::new(app, nodes, version, self.next_created());
+        let entry = Entry::new(record, nodes);
         let view = entry.view();
         for (index, node) in entry.nodes.iter().enumerate() {
             self.watch_port(entry.app.name.clone(), index, node.clone());
@@ -473,13 +471,13 @@ fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
 }
 
 impl Entry {
-    fn new(app: App, nodes: Vec<Arc<Node>>, version: Option<String>, created: u64) -> Self {
+    fn new(record: Record, nodes: Vec<Arc<Node>>) -> Self {
         Self {
-            app,
+            app: record.app,
             nodes,
             deleting: false,
-            created,
-            version,
+            created: record.created,
+            version: record.version,
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
         }
@@ -490,6 +488,7 @@ impl Entry {
         Record {
             app: self.app.clone(),
             version: self.version.clone(),
+            created: self.created,
             deleting: false,
         }
     }

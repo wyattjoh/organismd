@@ -24,6 +24,10 @@ pub struct Record {
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Orders Apps by creation across restarts, so the App created last
+    /// keeps winning a Host that several claim.
+    #[serde(default)]
+    pub created: u64,
     /// A tombstone: the App's delete began, so a restarted daemon finishes
     /// it instead of starting the App's Nodes against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

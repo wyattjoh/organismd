@@ -137,6 +137,43 @@ fn the_newest_app_claiming_a_host_receives_its_traffic() {
 }
 
 #[test]
+fn the_newest_claim_on_a_host_survives_a_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = harness.daemon(&bucket);
+    // Created last, yet listed first in the bucket.
+    create_app(&first, "z-old", &["shared.test"]);
+    create_app(&first, "a-new", &["shared.test"]);
+    let (old, new) = (
+        stage(&first, greeter("from z-old")),
+        stage(&first, greeter("from a-new")),
+    );
+    commit(&first, "z-old", &old);
+    let version = commit(&first, "a-new", &new);
+    assert_eq!(
+        first.ingress("shared.test", "/"),
+        (200, "from a-new".to_string())
+    );
+    first.stop();
+
+    let second = harness.daemon(&bucket);
+    let (_, app) = second.request("GET", "/apps/a-new", None);
+    assert_eq!(app["version"], version.as_str());
+    let served = wait_until("the restored Apps to serve", NODE_TIMEOUT, || {
+        let (status, body) = second.ingress("shared.test", "/");
+        (status == 200).then_some(body)
+    });
+    assert_eq!(served, "from a-new");
+    // Every healthy Node of a-new answers, never z-old's.
+    for _ in 0..4 {
+        assert_eq!(
+            second.ingress("shared.test", "/"),
+            (200, "from a-new".to_string())
+        );
+    }
+}
+
+#[test]
 fn refuses_invalid_artifacts_and_commits() {
     let harness = Harness::start();
     let bucket = harness.bucket();

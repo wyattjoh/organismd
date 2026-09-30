@@ -437,13 +437,18 @@ impl Node {
     /// Kills the Node's process group at once, with no drain, and waits for
     /// it to exit.
     pub async fn kill(&self) {
+        self.kill_now();
+        self.exited().await;
+    }
+
+    /// Sends SIGKILL to the Node's process group without waiting for it.
+    pub fn kill_now(&self) {
         if self.running() {
             // SAFETY: kill has no memory-safety preconditions.
             unsafe {
                 libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
             }
         }
-        self.exited().await;
     }
 
     fn signal(&self, signal: libc::c_int) {
