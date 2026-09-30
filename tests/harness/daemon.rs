@@ -230,6 +230,19 @@ impl Daemon {
         exchange(stream, method, path, "", body)
     }
 
+    /// Like [`Daemon::request`], with a raw `application/octet-stream` body.
+    pub fn request_bytes(&self, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
+        let stream = UnixStream::connect(&self.socket).expect("connect to organismd");
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        exchange_bytes(
+            stream,
+            method,
+            path,
+            "Content-Type: application/octet-stream\r\n",
+            body,
+        )
+    }
+
     /// Like [`Daemon::request`], with extra `(name, value)` headers.
     pub fn request_with(
         &self,
@@ -426,19 +439,37 @@ fn dechunk(mut body: &str) -> String {
 /// Writes one HTTP/1.1 request with `headers` (each ending in CRLF) and
 /// reads the whole response.
 fn exchange(
-    mut stream: impl Read + Write,
+    stream: impl Read + Write,
     method: &str,
     path: &str,
     headers: &str,
     body: Option<Value>,
 ) -> (u16, Value) {
     let body = body.map(|body| body.to_string()).unwrap_or_default();
+    exchange_bytes(
+        stream,
+        method,
+        path,
+        &format!("{headers}Content-Type: application/json\r\n"),
+        body.as_bytes(),
+    )
+}
+
+/// Sends one request; `headers` include its content type.
+fn exchange_bytes(
+    mut stream: impl Read + Write,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> (u16, Value) {
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n",
         body.len()
     )
     .unwrap();
+    stream.write_all(body).unwrap();
     let mut response = String::new();
     stream
         .read_to_string(&mut response)

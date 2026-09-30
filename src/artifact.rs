@@ -1,7 +1,10 @@
 //! Artifacts: pre-built Workers staged with organismd before an App Commits
 //! them. An Artifact is one JavaScript module, optional wasm modules, and
-//! config already in celld's `wrangler.json` shapes (ADR 0004). It is stored
-//! content-addressed under `_organism/artifacts/`.
+//! config already in celld's `wrangler.json` shapes (ADR 0004), plus the
+//! manifest of its static assets, whose bodies are staged on their own
+//! (`assets`). It is stored content-addressed under `_organism/artifacts/`.
+
+pub mod assets;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,6 +34,10 @@ pub struct Artifact {
     /// bindings, already in celld's shapes.
     #[serde(default)]
     pub config: Map<String, Value>,
+    /// The static assets `config.assets` serves. Left out when empty, so the
+    /// id of an Artifact without assets stays what it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<assets::Asset>,
 }
 
 /// A module file: UTF-8 source for the JavaScript module, base64 for wasm.
@@ -54,6 +61,13 @@ impl Artifact {
         for (index, wasm) in self.wasm.iter().enumerate() {
             let field = format!("wasm[{index}]");
             validate_path(&wasm.name).map_err(|error| format!("{field}.name: {error}"))?;
+            if wasm.name.split('/').next() == Some(assets::DIRECTORY) {
+                return Err(format!(
+                    "{field}.name: {:?} is inside the {}/ directory organismd writes assets into",
+                    wasm.name,
+                    assets::DIRECTORY
+                ));
+            }
             if !wasm.name.ends_with(".wasm") {
                 return Err(format!("{field}.name: {:?} must end in .wasm", wasm.name));
             }
@@ -72,11 +86,7 @@ impl Artifact {
                 ));
             }
         }
-        // Static assets need files an Artifact can't carry yet.
-        if self.config.contains_key("assets") {
-            return Err("config.assets: static assets are not supported in Artifacts".to_string());
-        }
-        Ok(())
+        assets::validate(&self.assets, self.config.get("assets"))
     }
 
     /// The content address: a SHA-256 over the Artifact's JSON, whose object
@@ -112,12 +122,20 @@ impl Artifact {
     }
 
     /// Writes the module, its wasm, and a `wrangler.json` that deploys them
-    /// unbundled as `script` into `dir`.
+    /// unbundled as `script` into `dir`. With `config.assets`, it also
+    /// creates the empty asset directory `assets.directory` names; the
+    /// bodies are the caller's to write there.
     pub fn materialize(&self, script: &str, dir: &Path) -> anyhow::Result<()> {
         let mut config = self.config.clone();
         config.insert("name".into(), script.into());
         config.insert("main".into(), self.module.name.clone().into());
         config.insert("no_bundle".into(), true.into());
+        if let Some(Value::Object(served)) = config.get_mut("assets") {
+            served.insert("directory".into(), assets::DIRECTORY.into());
+            let directory = dir.join(assets::DIRECTORY);
+            std::fs::create_dir_all(&directory)
+                .with_context(|| format!("create {}", directory.display()))?;
+        }
         write(
             &dir.join("wrangler.json"),
             serde_json::to_vec_pretty(&config)?,
@@ -163,7 +181,7 @@ fn validate_path(path: &str) -> Result<(), String> {
     }
 }
 
-fn write(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
+pub(crate) fn write(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -199,6 +217,17 @@ mod tests {
         let mut changed = hello();
         changed["module"]["content"] = "export default { x: 1 };".into();
         assert_ne!(a.id(), artifact(changed).id());
+
+        // An empty manifest serializes as before; any asset changes the id.
+        let mut empty = hello();
+        empty["assets"] = json!([]);
+        assert_eq!(a.id(), artifact(empty).id());
+        let mut with_assets = hello();
+        with_assets["config"]["assets"] = json!({});
+        with_assets["assets"] = json!([{ "path": "a.txt", "sha256": "a".repeat(64), "size": 1 }]);
+        let first = artifact(with_assets.clone()).id();
+        with_assets["assets"][0]["sha256"] = "b".repeat(64).into();
+        assert_ne!(first, artifact(with_assets).id());
     }
 
     #[test]
@@ -215,6 +244,7 @@ mod tests {
             ("/config/main", json!("other.js")),
             ("/config/no_bundle", json!(false)),
             ("/config/assets", json!({ "directory": "public" })),
+            ("/wasm/0/name", json!("assets/add.wasm")),
         ] {
             let mut body = hello();
             let (parent, field) = pointer.rsplit_once('/').unwrap();
@@ -256,5 +286,23 @@ mod tests {
             std::fs::read(dir.path().join("lib/add.wasm")).unwrap(),
             b"\0asm"
         );
+        assert!(config.get("assets").is_none());
+        assert!(!dir.path().join(assets::DIRECTORY).exists());
+    }
+
+    #[test]
+    fn materializes_the_asset_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut body = hello();
+        body["config"]["assets"] = json!({ "binding": "ASSETS" });
+        artifact(body).materialize("shop", dir.path()).unwrap();
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("wrangler.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["assets"],
+            json!({ "binding": "ASSETS", "directory": assets::DIRECTORY })
+        );
+        assert!(dir.path().join(assets::DIRECTORY).is_dir());
     }
 }

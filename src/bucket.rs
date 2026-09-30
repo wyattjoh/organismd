@@ -83,6 +83,15 @@ impl Bucket {
         }
     }
 
+    /// The size of the object at `key`, or `None` when there is none.
+    pub async fn size(&self, key: &str) -> anyhow::Result<Option<u64>> {
+        match self.store.head(&Path::from(key)).await {
+            Ok(meta) => Ok(Some(meta.size)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Deletes every object under `prefix/`, one batch at a time, each only
     /// while organismd still holds the lease. Listing is segment-based, so
     /// the Prefix `app` never matches keys of a sibling Prefix such as

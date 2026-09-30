@@ -1,5 +1,6 @@
 //! Keeps each App's Nodes running and tears them down with the App.
 
+mod assets;
 mod backoff;
 mod change;
 mod commit;

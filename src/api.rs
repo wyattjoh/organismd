@@ -16,7 +16,7 @@ use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -40,6 +40,9 @@ pub struct Stopping(pub watch::Receiver<bool>);
 /// The largest Artifact the API accepts, wasm included.
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
+/// The largest asset body the API accepts, celld's limit for one asset.
+const MAX_ASSET_BYTES: usize = crate::artifact::assets::MAX_FILE_BYTES as usize;
+
 pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
     Router::new()
         .route("/status", get(status))
@@ -54,6 +57,11 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
             "/artifacts",
             post(stage).layer(DefaultBodyLimit::max(MAX_ARTIFACT_BYTES)),
         )
+        .route(
+            "/artifacts/assets/{sha256}",
+            put(stage_asset).layer(DefaultBodyLimit::max(MAX_ASSET_BYTES)),
+        )
+        .route("/artifacts/assets/missing", post(missing_assets))
         .with_state(supervisor.clone())
         .merge(secrets::router(supervisor))
         .merge(state::router(stacks))
@@ -296,6 +304,41 @@ async fn stage(
     };
     match supervisor.stage(artifact).await {
         Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id }))).into_response(),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+async fn stage_asset(
+    State(supervisor): State<Arc<Supervisor>>,
+    Path(digest): Path<String>,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => return error(rejection.status(), rejection.body_text()),
+    };
+    match supervisor.stage_asset(&digest, body).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MissingAssets {
+    digests: Vec<String>,
+}
+
+async fn missing_assets(
+    State(supervisor): State<Arc<Supervisor>>,
+    body: Result<Json<MissingAssets>, JsonRejection>,
+) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
+    };
+    match supervisor.missing_assets(request.digests).await {
+        Ok(missing) => Json(json!({ "missing": missing })).into_response(),
         Err(failure) => failure.into_response(),
     }
 }

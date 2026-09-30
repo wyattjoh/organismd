@@ -67,6 +67,7 @@ impl Supervisor {
     /// Stores the Artifact content-addressed in the bucket and returns its id.
     pub async fn stage(&self, artifact: Artifact) -> Result<String, Error> {
         artifact.validate().map_err(Error::Invalid)?;
+        self.check_assets(&artifact).await?;
         let id = artifact.id();
         let bytes = serde_json::to_vec(&artifact).context("encode the Artifact");
         let stored = async { self.bucket.put(&artifact::key(&id), bytes?).await }
@@ -271,6 +272,7 @@ impl Supervisor {
             .with_context(|| format!("create a project directory in {}", commits.display()))?;
         let deployed = async {
             artifact.materialize(name, project.path())?;
+            self.write_assets(artifact, project.path()).await?;
             self.celld
                 .deploy(project.path(), &format!("{}/{name}", self.bucket_name))
                 .await
