@@ -170,13 +170,27 @@ impl Celld {
         let (exit_tx, exit) = watch::channel(None);
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        tokio::spawn(pass_through(
-            stdout,
-            prefix.clone(),
-            false,
-            Some(internal_tx),
-        ));
-        tokio::spawn(pass_through(stderr, prefix.clone(), true, None));
+        tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
+            if let Some(address) = internal_address(line) {
+                internal_tx.send_if_modified(|internal| internal.replace(address).is_none());
+            }
+        }));
+        // celld binds its public listener only once the App has a Deployment,
+        // so a port that was free when organismd picked it can be taken by
+        // then. Name that failure instead of leaving a bare exit code.
+        let (failure_tx, failure) = watch::channel(None);
+        let bind_error = format!("Error: bind --listen {}", spec.public);
+        let taken = format!(
+            "public port {} was taken by another process before celld could bind it; delete and recreate the App",
+            spec.public
+        );
+        let failure_prefix = prefix.clone();
+        tokio::spawn(pass_through(stderr, prefix.clone(), true, move |line| {
+            if line == bind_error {
+                log_line(true, &failure_prefix, &format!("organism: {taken}"));
+                failure_tx.send_replace(Some(taken.clone()));
+            }
+        }));
         tokio::spawn(async move {
             let status = child.wait().await;
             match &status {
@@ -195,6 +209,7 @@ impl Celld {
             public: spec.public,
             internal,
             exit,
+            failure,
             stop_grace: self.stop_grace,
         })
     }
@@ -210,6 +225,7 @@ pub struct Node {
     /// `Some` once the process has exited; the inner value is `None` when its
     /// status couldn't be read.
     exit: watch::Receiver<Option<Option<ExitStatus>>>,
+    failure: watch::Receiver<Option<String>>,
     stop_grace: Duration,
 }
 
@@ -222,6 +238,11 @@ impl Node {
 
     pub fn running(&self) -> bool {
         self.exit.borrow().is_none()
+    }
+
+    /// Why the Node failed, when organismd recognizes the cause.
+    pub fn failure(&self) -> Option<String> {
+        self.failure.borrow().clone()
     }
 
     pub fn exit_code(&self) -> Option<i32> {
@@ -292,22 +313,18 @@ async fn request_shutdown(internal: SocketAddr) -> bool {
     )
 }
 
-/// Copies a Node's output to organismd's, one prefixed line at a time, and
-/// learns the internal listener from the announcement on stdout.
+/// Copies a Node's output to organismd's, one prefixed line at a time,
+/// showing each line to `inspect` first.
 async fn pass_through(
     stream: impl AsyncRead + Unpin,
     prefix: String,
     stderr: bool,
-    mut internal: Option<watch::Sender<Option<SocketAddr>>>,
+    mut inspect: impl FnMut(&str),
 ) {
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(address) = internal_address(&line) {
-            if let Some(sender) = internal.take() {
-                let _ = sender.send(Some(address));
-            }
-        }
         log_line(stderr, &prefix, &line);
+        inspect(&line);
     }
 }
 

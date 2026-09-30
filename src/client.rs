@@ -29,6 +29,7 @@ struct Node {
     public_port: u16,
     internal_port: Option<u16>,
     running: bool,
+    error: Option<String>,
 }
 
 pub async fn status(socket: &Path, json: bool) -> anyhow::Result<()> {
@@ -91,7 +92,8 @@ fn render(status: &Status) -> String {
     let widths: Vec<usize> = (0..rows[0].len())
         .map(|column| rows.iter().map(|row| row[column].len()).max().unwrap_or(0))
         .collect();
-    rows.iter()
+    let table: String = rows
+        .iter()
         .map(|row| {
             let cells: Vec<String> = row
                 .iter()
@@ -100,5 +102,20 @@ fn render(status: &Status) -> String {
                 .collect();
             format!("{}\n", cells.join("  ").trim_end())
         })
-        .collect()
+        .collect();
+    let errors: String = status
+        .apps
+        .iter()
+        .flat_map(|app| {
+            app.nodes.iter().filter_map(move |node| {
+                let error = node.error.as_ref()?;
+                Some(format!("{}/{}: {error}\n", app.name, node.name))
+            })
+        })
+        .collect();
+    if errors.is_empty() {
+        table
+    } else {
+        format!("{table}\n{errors}")
+    }
 }

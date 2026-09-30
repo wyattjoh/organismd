@@ -3,7 +3,7 @@
 mod harness;
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::Duration;
 
@@ -44,6 +44,7 @@ fn refuses_to_start_when_celld_version_differs() {
         &bucket,
         DaemonConfig {
             celld_version: "0.0.1".to_string(),
+            ..DaemonConfig::default()
         },
     );
 
@@ -130,36 +131,7 @@ fn a_deployed_node_announces_its_internal_port_and_drains_on_delete() {
     let created = create_app(&daemon, "hello");
     let public_port = only_node(&created)["publicPort"].as_u64().unwrap();
 
-    // Stand in for a Commit: write a Deployment straight into the Prefix.
-    let project = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        project.path().join("wrangler.json"),
-        json!({
-            "name": "hello",
-            "main": "index.js",
-            "no_bundle": true,
-            "compatibility_date": "2026-09-01",
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        project.path().join("index.js"),
-        "export default { fetch() { return new Response('hello from celld'); } };",
-    )
-    .unwrap();
-    let deployed = Command::new("celld")
-        .arg("deploy")
-        .arg(project.path())
-        .args(["--bucket", &format!("{}/hello", bucket.name)])
-        .args(["--endpoint", &harness.minio.endpoint])
-        .args(["--region", &harness.minio.region])
-        .arg("--json")
-        .env("AWS_ACCESS_KEY_ID", &harness.minio.access_key)
-        .env("AWS_SECRET_ACCESS_KEY", &harness.minio.secret_key)
-        .output()
-        .unwrap();
-    assert!(deployed.status.success(), "celld deploy: {deployed:?}");
+    deploy(&harness, &bucket, "hello");
 
     let internal = wait_until("the internal port", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/hello", None);
@@ -175,6 +147,71 @@ fn a_deployed_node_announces_its_internal_port_and_drains_on_delete() {
     assert!(
         logs.contains("[hello/0] organism: node exited (exit status: 0)"),
         "the Node did not drain cleanly:\n{logs}"
+    );
+}
+
+#[test]
+fn a_public_port_taken_before_celld_binds_it_is_reported() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let created = create_app(&daemon, "taken");
+    let public_port = only_node(&created)["publicPort"].as_u64().unwrap() as u16;
+
+    // celld binds its public port only once a Deployment exists, so another
+    // process can claim it first.
+    let _squatter = TcpListener::bind(("127.0.0.1", public_port)).unwrap();
+    deploy(&harness, &bucket, "taken");
+
+    let node = wait_until("the Node to fail", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/taken", None);
+        let node = only_node(&app).clone();
+        (node["running"] == false).then_some(node)
+    });
+    let error = node["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains(&format!("public port 127.0.0.1:{public_port} was taken")),
+        "{node}"
+    );
+    let status = daemon.organismctl(&["status"]);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains(&format!("taken/0: {error}")),
+        "{status:?}"
+    );
+}
+
+#[test]
+fn nodes_never_share_a_public_port() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+
+    let mut ports = std::collections::HashSet::new();
+    for index in 0..8 {
+        let app = create_app(&daemon, &format!("app-{index}"));
+        let port = only_node(&app)["publicPort"].as_u64().unwrap();
+        assert!(ports.insert(port), "port {port} handed out twice");
+    }
+}
+
+#[test]
+fn refuses_a_socket_directory_others_can_reach() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+
+    let output = harness.daemon_refusal(
+        &bucket,
+        DaemonConfig {
+            socket_dir_mode: 0o755,
+            ..DaemonConfig::default()
+        },
+    );
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("its mode is 0755, but it must be private to its owner (0700)"),
+        "{stderr}"
     );
 }
 
@@ -231,6 +268,40 @@ fn refuses_invalid_and_duplicate_apps() {
     assert_eq!(status, 409);
     let (status, _) = daemon.request("DELETE", "/apps/missing", None);
     assert_eq!(status, 404);
+}
+
+/// Stands in for a Commit: writes a Deployment straight into the App's
+/// Prefix with celld's own deploy command.
+fn deploy(harness: &Harness, bucket: &TestBucket, app: &str) {
+    let project = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        project.path().join("wrangler.json"),
+        json!({
+            "name": app,
+            "main": "index.js",
+            "no_bundle": true,
+            "compatibility_date": "2026-09-01",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("index.js"),
+        "export default { fetch() { return new Response('hello from celld'); } };",
+    )
+    .unwrap();
+    let deployed = Command::new("celld")
+        .arg("deploy")
+        .arg(project.path())
+        .args(["--bucket", &format!("{}/{app}", bucket.name)])
+        .args(["--endpoint", &harness.minio.endpoint])
+        .args(["--region", &harness.minio.region])
+        .arg("--json")
+        .env("AWS_ACCESS_KEY_ID", &harness.minio.access_key)
+        .env("AWS_SECRET_ACCESS_KEY", &harness.minio.secret_key)
+        .output()
+        .unwrap();
+    assert!(deployed.status.success(), "celld deploy: {deployed:?}");
 }
 
 fn get_body(port: u16) -> String {

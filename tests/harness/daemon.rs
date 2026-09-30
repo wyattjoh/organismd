@@ -2,6 +2,7 @@
 //! talks to it the way organismctl does: HTTP/JSON over its Unix socket.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -23,12 +24,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// The parts of the daemon config a test can vary.
 pub struct DaemonConfig {
     pub celld_version: String,
+    /// The mode of the directory holding the API socket.
+    pub socket_dir_mode: u32,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             celld_version: CELLD_VERSION.to_string(),
+            socket_dir_mode: 0o700,
         }
     }
 }
@@ -61,7 +65,7 @@ impl Harness {
         collect(child.stderr.take().unwrap(), logs.clone());
         let mut daemon = Daemon {
             child,
-            socket: dir.path().join("api.sock"),
+            socket: socket_path(dir.path()),
             data_dir: dir.path().join("data"),
             logs,
             exit: None,
@@ -115,13 +119,20 @@ impl Harness {
     /// Writes a config for `bucket` into `dir` and returns the command that
     /// starts organismd on it, with the bucket credentials in its environment.
     fn daemon_command(&self, bucket: &TestBucket, config: &DaemonConfig, dir: &Path) -> Command {
+        let socket_dir = dir.join("run");
+        std::fs::create_dir(&socket_dir).expect("create the socket dir");
+        std::fs::set_permissions(
+            &socket_dir,
+            std::fs::Permissions::from_mode(config.socket_dir_mode),
+        )
+        .expect("set the socket dir mode");
         let path = dir.join("config.jsonc");
         let body = json!({
             "bucket": bucket.name,
             "endpoint": self.minio.endpoint,
             "region": self.minio.region,
             "dataDir": dir.join("data"),
-            "api": { "socket": dir.join("api.sock") },
+            "api": { "socket": socket_path(dir) },
             "ingress": { "listen": "127.0.0.1:0" },
             "celld": { "version": config.celld_version },
             "budget": { "memoryMb": 2048, "placementWeight": 4 },
@@ -233,6 +244,10 @@ impl Drop for Daemon {
             let _ = self.child.wait();
         }
     }
+}
+
+fn socket_path(dir: &Path) -> PathBuf {
+    dir.join("run/api.sock")
 }
 
 fn collect(stream: impl Read + Send + 'static, logs: Arc<Mutex<String>>) {

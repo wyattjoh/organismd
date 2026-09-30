@@ -1,6 +1,6 @@
 //! Keeps each App's Nodes running and tears them down with the App.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -58,6 +58,7 @@ pub struct NodeView {
     pub internal_port: Option<u16>,
     pub running: bool,
     pub exit_code: Option<i32>,
+    pub error: Option<String>,
 }
 
 impl Supervisor {
@@ -88,9 +89,15 @@ impl Supervisor {
         // name left data behind.
         let app_dir = self.app_dir(&app.name);
         remove_dir(&app_dir).map_err(Error::Internal)?;
+        // Every live Node keeps its public port, including the Nodes of an App
+        // being deleted, until its entry is gone.
+        let mut allocated: HashSet<u16> = apps
+            .values()
+            .flat_map(|entry| entry.nodes.iter().map(|node| node.public.port()))
+            .collect();
         let mut nodes = Vec::with_capacity(NODES_PER_APP);
         for index in 0..NODES_PER_APP {
-            match self.spawn_node(&app, index) {
+            match self.spawn_node(&app, index, &mut allocated) {
                 Ok(node) => nodes.push(Arc::new(node)),
                 Err(error) => {
                     // Nothing was registered yet, so undo what did start.
@@ -182,15 +189,22 @@ impl Supervisor {
         self.data_dir.join("apps").join(app)
     }
 
-    fn spawn_node(&self, app: &App, index: usize) -> anyhow::Result<Node> {
+    fn spawn_node(
+        &self,
+        app: &App,
+        index: usize,
+        allocated: &mut HashSet<u16>,
+    ) -> anyhow::Result<Node> {
         let name = index.to_string();
+        let public = free_loopback_port(allocated)?;
+        allocated.insert(public.port());
         self.celld.spawn(NodeSpec {
             app: app.name.clone(),
             // Stable across restarts, so celld can reload cleanly, and unique
             // across Apps sharing the host.
             id: format!("{}.{name}", app.name),
             bucket: format!("{}/{}", self.bucket_name, app.name),
-            public: free_loopback_port()?,
+            public,
             data_dir: self.app_dir(&app.name).join("nodes").join(&name),
             name,
         })
@@ -214,18 +228,31 @@ impl Entry {
                     internal_port: node.internal().map(|address| address.port()),
                     running: node.running(),
                     exit_code: node.exit_code(),
+                    error: node.failure(),
                 })
                 .collect(),
         }
     }
 }
 
-/// A loopback port the kernel just handed out. celld only announces its
-/// public listener after the first Deployment, so organismd picks the port
-/// itself rather than learning it.
-fn free_loopback_port() -> anyhow::Result<SocketAddr> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("pick a loopback port")?;
-    Ok(listener.local_addr()?)
+/// How many ports the kernel may offer that another Node already holds.
+const PORT_ATTEMPTS: usize = 64;
+
+/// A loopback port that is free now and not held by any Node. celld only
+/// binds its public listener after the first Deployment, so organismd picks
+/// the port itself and must not hand the same one out twice meanwhile. A
+/// process outside organismd can still take it first; the Node then reports
+/// that failure (see `Node::failure`).
+fn free_loopback_port(allocated: &HashSet<u16>) -> anyhow::Result<SocketAddr> {
+    for _ in 0..PORT_ATTEMPTS {
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("pick a loopback port")?;
+        let address = listener.local_addr()?;
+        if !allocated.contains(&address.port()) {
+            return Ok(address);
+        }
+    }
+    anyhow::bail!("found no free loopback port after {PORT_ATTEMPTS} attempts")
 }
 
 fn remove_dir(dir: &std::path::Path) -> anyhow::Result<()> {

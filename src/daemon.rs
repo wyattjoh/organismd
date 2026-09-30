@@ -1,7 +1,7 @@
 //! organismd: loads the config, checks celld, serves the API, and drains
 //! every Node when it stops.
 
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -48,9 +48,11 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
 }
 
 fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    ensure_private_dir(dir)?;
     if path.exists() {
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
             bail!("another organismd is already serving on {}", path.display());
@@ -64,6 +66,43 @@ fn bind_socket(path: &Path) -> anyhow::Result<UnixListener> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("restrict {}", path.display()))?;
     Ok(listener)
+}
+
+/// Anyone who can write the socket's directory can swap the socket for their
+/// own, so it must be a directory only this user controls. Missing
+/// directories are created with mode 0700; an existing one must already be
+/// owned by this user and closed to everyone else.
+fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    let metadata =
+        std::fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let mode = metadata.mode() & 0o777;
+    if !metadata.is_dir() {
+        bail!(
+            "refusing the API socket directory {}: it is not a directory",
+            dir.display()
+        );
+    }
+    if metadata.uid() != uid {
+        bail!(
+            "refusing the API socket directory {}: it is owned by uid {}, not by organismd's uid {uid}",
+            dir.display(),
+            metadata.uid()
+        );
+    }
+    if mode & 0o077 != 0 {
+        bail!(
+            "refusing the API socket directory {}: its mode is {mode:04o}, but it must be private to its owner (0700)",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 async fn shutdown_requested() {
