@@ -5,31 +5,17 @@ import os from "node:os";
 import { Stack } from "alchemy/Stack";
 import { makeHttpStateStore, State, type StateService } from "alchemy/State";
 import * as Context from "effect/Context";
-import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
+import * as FetchHttpClient from "effect/unstable/http/FetchHttpClient";
 import type * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
 import * as Client from "./client.ts";
 
-/**
- * Alchemy's marker for errors whose message its CLI prints as one line
- * (`alchemy/UserFacingError`, which the package doesn't export).
- */
-const UserFacing: unique symbol = Symbol.for("alchemy/UserFacingError") as any;
-
-/**
- * The deploy could not take its stack and stage's Stack lease, most often
- * because another deploy holds it, or lost it midway.
- */
-export class StackLeaseError extends Data.TaggedError("StackLeaseError")<{
-  readonly message: string;
-}> {
-  readonly [UserFacing] = true;
-}
+export { StackLeaseError } from "./client.ts";
 
 export type StateOptions = {
   /**
@@ -71,36 +57,78 @@ export const state = (options: StateOptions = {}): Layer.Layer<State, never, any
       const stack = yield* Stack;
       const scope = yield* Effect.scope;
       const context = yield* Effect.context<HttpClient.HttpClient>();
-      const fence = yield* makeFence;
+      const fence = makeFence(stack.name, stack.stage, (options.ttlSeconds ?? 60) * 1000);
       // Building the layer takes nothing: Alchemy also builds it to collect
       // auth providers, under a placeholder stage.
       const service = yield* Effect.cached(
         open(stack.name, stack.stage, options, scope, fence).pipe(Effect.provideContext(context)),
       );
-      return Context.make(State, service).pipe(
-        Context.add(Client.StackLeaseFence, { guard: fence.guard }),
-      );
+      return Context.make(State, service).pipe(Context.add(Client.StackLeaseFence, fence));
     }),
   );
 
-type Fence = Effect.Success<typeof makeFence>;
+type Fence = ReturnType<typeof makeFence>;
 
-const makeFence = Effect.gen(function* () {
-  const lost = yield* Deferred.make<never>();
-  let reason: StackLeaseError | undefined;
+/**
+ * The Stack lease's hold on this deploy. The lease is ours until a sixth of
+ * its TTL before it could expire, counted by the monotonic clock from when
+ * the request that set its expiry was sent, so no rival can take it while
+ * this deploy still acts. Every request checks that deadline as it's sent,
+ * so a stalled event loop can't slip one past it; the watchdog only aborts
+ * the requests already in flight.
+ */
+const makeFence = (stack: string, stage: string, ttlMs: number) => {
+  const where = `stack ${stack} stage ${stage}`;
+  const lost = Deferred.makeUnsafe<never>();
+  let reason: Client.StackLeaseError | undefined;
+  // Nothing to hold before the lease is taken.
+  let deadline = Number.POSITIVE_INFINITY;
+  const lose = (message: string) => {
+    if (!reason) {
+      reason = new Client.StackLeaseError({
+        message: `Organism: lost the Stack lease of ${where}: ${message}`,
+      });
+      Deferred.doneUnsafe(lost, Effect.die(reason));
+    }
+    return reason;
+  };
+  const check = () =>
+    reason ??
+    (performance.now() >= deadline
+      ? lose("it could not be renewed in time, so this deploy stopped before another could take it")
+      : undefined);
   return {
+    where,
     guard: <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
-      Effect.suspend(() =>
-        reason ? Effect.die(reason) : Effect.raceFirst(effect, Deferred.await(lost)),
-      ),
-    lose: (message: string) =>
       Effect.suspend(() => {
-        reason ??= new StackLeaseError({ message });
-        return Effect.logError(reason.message).pipe(Effect.andThen(Deferred.die(lost, reason)));
+        const refused = check();
+        return refused ? Effect.die(refused) : Effect.raceFirst(effect, Deferred.await(lost));
       }),
+    fetch: ((input, init) => {
+      const refused = check();
+      return refused ? Promise.reject(refused) : fetch(input, init);
+    }) as typeof globalThis.fetch,
+    /**
+     * Moves the deadline out after a grant or renewal sent at `sentAt`,
+     * unless the old one already passed; `false` once the lease is lost.
+     */
+    extend: (sentAt: number) => {
+      if (check()) return false;
+      deadline = sentAt + ttlMs - ttlMs / 6;
+      return true;
+    },
+    lose: (message: string) => Effect.sync(() => lose(message)),
+    /**
+     * Resolves once the lease is lost.
+     */
+    watch: Effect.gen(function* () {
+      while (!check()) {
+        yield* Effect.sleep(Duration.millis(Math.max(0, deadline - performance.now())));
+      }
+    }),
     isLost: () => reason !== undefined,
   };
-});
+};
 
 const open = Effect.fn(function* (
   stack: string,
@@ -112,13 +140,8 @@ const open = Effect.fn(function* (
   const { url, token } = yield* Client.settings().pipe(Effect.orDie);
   const client = Client.make(url, token);
   const ttlMs = (options.ttlSeconds ?? 60) * 1000;
-  const where = `stack ${stack} stage ${stage}`;
-  // The lease is ours until a sixth of its TTL before it could expire,
-  // counted by the monotonic clock from when the request that set its
-  // expiry was sent, so no rival can take it while this deploy still acts.
-  const margin = ttlMs / 6;
+  const { where } = fence;
   const sent = performance.now();
-  let deadline = sent + ttlMs - margin;
   // Renewals may hand out a new token; the release presents the latest.
   let leaseToken: string | undefined;
   // Acquire and registering the release are one uninterruptible step, so a
@@ -134,7 +157,7 @@ const open = Effect.fn(function* (
       .pipe(
         Effect.catchTag("OrganismApiError", (error) =>
           Effect.die(
-            new StackLeaseError({
+            new Client.StackLeaseError({
               message:
                 error.status === 409
                   ? `Organism: ${error.message}`
@@ -155,6 +178,7 @@ const open = Effect.fn(function* (
       ),
   ).pipe(Scope.provide(scope));
   leaseToken = grant.token;
+  fence.extend(sent);
 
   // Each renewal gets until the next would be due; a failed one is retried
   // until the deadline, and a refused one means the lease is gone.
@@ -163,16 +187,14 @@ const open = Effect.fn(function* (
     return client.renewStackLease(stack, stage, leaseToken!, ttlMs / 6).pipe(
       Effect.map((renewed) => {
         leaseToken = renewed.token;
-        deadline = at + ttlMs - margin;
+        fence.extend(at);
         return ttlMs / 3;
       }),
     );
   }).pipe(
     Effect.catch((error) =>
       error.status === 409
-        ? fence
-            .lose(`Organism: lost the Stack lease of ${where}: ${error.message}`)
-            .pipe(Effect.as(ttlMs / 3))
+        ? fence.lose(error.message).pipe(Effect.as(ttlMs / 3))
         : Effect.logWarning(
             `Organism: could not renew the Stack lease of ${where}, retrying: ${error.message}`,
           ).pipe(Effect.as(Math.min(1000, ttlMs / 12))),
@@ -185,17 +207,7 @@ const open = Effect.fn(function* (
       wait = yield* renew;
     }
   }).pipe(Effect.forkIn(scope));
-  yield* Effect.gen(function* () {
-    while (!fence.isLost()) {
-      const left = deadline - performance.now();
-      if (left <= 0) {
-        return yield* fence.lose(
-          `Organism: lost the Stack lease of ${where}: it could not be renewed in time, so this deploy stopped before another could take it`,
-        );
-      }
-      yield* Effect.sleep(Duration.millis(left));
-    }
-  }).pipe(Effect.forkIn(scope));
+  yield* fence.watch.pipe(Effect.forkIn(scope));
 
   const store = yield* makeHttpStateStore({
     id: "organism",
@@ -204,12 +216,18 @@ const open = Effect.fn(function* (
     transformClient: (request) =>
       HttpClientRequest.setHeader(request, Client.STACK_LEASE_HEADER, leaseToken!),
   });
-  // Every state request stops too once the lease is lost.
+  // Every state request stops too once the lease is lost, and none is sent
+  // past its deadline.
   return Object.fromEntries(
     Object.entries(store).map(([key, value]) => [
       key,
       typeof value === "function"
-        ? (...args: any[]) => fence.guard((value as any)(...args))
+        ? (...args: any[]) =>
+            fence.guard(
+              (value as any)(...args).pipe(
+                Effect.provideService(FetchHttpClient.Fetch, fence.fetch),
+              ),
+            )
         : value,
     ]),
   ) as unknown as StateService;

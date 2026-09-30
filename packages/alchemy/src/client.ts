@@ -157,14 +157,42 @@ export const settings = Effect.fn(function* () {
 });
 
 /**
- * Guards a deploy's organismd requests with its Stack lease: once the lease
- * is lost, `guard` interrupts every request in flight (aborting it) and
- * refuses every new one. `Organism.state()` provides it to the stack.
+ * Alchemy's marker for errors whose message its CLI prints as one line
+ * (`alchemy/UserFacingError`, which the package doesn't export).
  */
-export class StackLeaseFence extends Context.Service<
-  StackLeaseFence,
-  { readonly guard: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E> }
->()("organism/StackLeaseFence") {}
+const UserFacing: unique symbol = Symbol.for("alchemy/UserFacingError") as any;
+
+/**
+ * The deploy could not take its stack and stage's Stack lease, most often
+ * because another deploy holds it, or lost it midway.
+ */
+export class StackLeaseError extends Data.TaggedError("StackLeaseError")<{
+  readonly message: string;
+}> {
+  readonly [UserFacing] = true;
+}
+
+/**
+ * Guards a deploy's organismd requests with its Stack lease.
+ */
+export type Fence = {
+  /**
+   * Interrupts the effect, aborting its requests, once the lease is lost.
+   */
+  readonly guard: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
+  /**
+   * `fetch`, except that it throws `StackLeaseError` instead of sending
+   * anything once the lease is lost or overdue, checked as it sends.
+   */
+  readonly fetch: typeof globalThis.fetch;
+};
+
+/**
+ * The stack's Fence, which `Organism.state()` provides.
+ */
+export class StackLeaseFence extends Context.Service<StackLeaseFence, Fence>()(
+  "organism/StackLeaseFence",
+) {}
 
 /**
  * A client for the organismd the environment names.
@@ -172,7 +200,7 @@ export class StackLeaseFence extends Context.Service<
 export const fromEnv = Effect.fn(function* () {
   const { url, token } = yield* settings();
   const fence = yield* Effect.serviceOption(StackLeaseFence);
-  return make(url, token, Option.getOrUndefined(fence)?.guard);
+  return make(url, token, Option.getOrUndefined(fence));
 });
 
 type RequestOptions = {
@@ -191,7 +219,10 @@ type RequestOptions = {
 export const make = (
   url: string,
   token: string,
-  guard: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E> = (effect) => effect,
+  fence: Fence = {
+    guard: (effect) => effect,
+    fetch: ((input, init) => fetch(input, init)) as typeof globalThis.fetch,
+  },
 ): Client => {
   const request = <T>(
     method: string,
@@ -205,7 +236,7 @@ export const make = (
   ): Effect.Effect<{ status: number; body: T }, OrganismApiError> =>
     Effect.tryPromise({
       try: async (signal) => {
-        const response = await fetch(`${url}${path}`, {
+        const response = await fence.fetch(`${url}${path}`, {
           method,
           signal:
             timeoutMs === undefined
@@ -223,14 +254,17 @@ export const make = (
         return { status: response.status, body: parsed };
       },
       catch: (cause) =>
-        new OrganismApiError({
-          method,
-          path,
-          status: undefined,
-          message: `organismd at ${url} is unreachable: ${String(cause)}`,
-        }),
+        cause instanceof StackLeaseError
+          ? cause
+          : new OrganismApiError({
+              method,
+              path,
+              status: undefined,
+              message: `organismd at ${url} is unreachable: ${String(cause)}`,
+            }),
     }).pipe(
-      guard,
+      Effect.catchTag("StackLeaseError", (error) => Effect.die(error)),
+      fence.guard,
       Effect.flatMap((response) =>
         accept(response.status)
           ? Effect.succeed(response as { status: number; body: T })

@@ -187,3 +187,38 @@ test(
   },
   DEPLOY_TIMEOUT,
 );
+
+test(
+  "a deploy whose event loop stalls past its lease deadline sends nothing more",
+  async () => {
+    const host = `${unique("stalled")}.test`;
+    // Resolving the App's props blocks the event loop for longer than the
+    // whole TTL, so neither a renewal nor the watchdog can run meanwhile;
+    // the next request must still see that the lease is overdue.
+    const shop = stack({
+      "alchemy.run.ts": stackSource({
+        stateOptions: "{ ttlSeconds: 3 }",
+        appProps: `hosts: [${JSON.stringify(host)}],
+      nodes: worker.workerName.pipe(
+        Output.map(() => {
+          const until = performance.now() + 4000;
+          while (performance.now() < until) {}
+          return 1;
+        }),
+      ),`,
+      }),
+      "worker.ts": workerSource("hello"),
+    });
+    try {
+      const stalled = await shop.deploy();
+      expect(stalled.exitCode).not.toBe(0);
+      expect(stalled.output).toContain(
+        `lost the Stack lease of stack OrganismTest stage ${shop.stage}`,
+      );
+      expect(await appFor(host)).toBeUndefined();
+    } finally {
+      await shop.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
