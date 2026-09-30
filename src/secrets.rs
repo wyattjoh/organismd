@@ -6,16 +6,17 @@
 //! never logged or written anywhere. App tokens are stored only as SHA-256
 //! hashes, so the bucket alone reveals neither a secret nor a usable token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::str::FromStr as _;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::api::same_secret;
 use crate::bucket::Bucket;
@@ -31,6 +32,12 @@ const SECRETS: &str = "_organism/secrets";
 const MAX_SECRETS: usize = 256;
 /// The longest secret name.
 const MAX_NAME_BYTES: usize = 256;
+/// The random bytes in an App token's id and in its secret part.
+const TOKEN_ID_BYTES: usize = 8;
+const TOKEN_SECRET_BYTES: usize = 32;
+
+/// One App's broker lock, held; see [`Broker::lock`].
+pub type Held = OwnedMutexGuard<()>;
 
 /// The age identity the Brokered secrets are encrypted to, read from the
 /// daemon's environment so it never sits in the config file.
@@ -55,11 +62,12 @@ pub struct Broker {
     identity: Option<age::x25519::Identity>,
     /// The secrets endpoint's origin, such as `http://127.0.0.1:7443`.
     origin: Option<String>,
-    /// Held across each change to an App's secrets or tokens, across an App
-    /// delete's removal of them, and across each fetch, so a change that saw
-    /// the App live can't land after its delete removed them, and a fetch
-    /// reads its token check and secrets from one state.
-    changing: Mutex<()>,
+    /// One lock per App name, held across each change to that App's secrets
+    /// or tokens, across an App delete's removal of them, and across each
+    /// fetch, so a change that saw the App live can't land after its delete
+    /// removed them, and a fetch reads its token check and secrets from one
+    /// state. No App ever waits on another's.
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// An App token as issued, the only time its value is seen.
@@ -96,7 +104,7 @@ impl Broker {
             bucket,
             identity,
             origin,
-            changing: Mutex::new(()),
+            locks: Mutex::default(),
         }
     }
 
@@ -112,16 +120,23 @@ impl Broker {
             .map(|origin| format!("{origin}/apps/{app}/secrets"))
     }
 
-    /// Serializes changes to Apps' secrets and tokens, and reads of them.
+    /// Serializes changes to `app`'s secrets and tokens, and reads of them.
     /// Check that the App is live while holding it.
-    pub async fn lock(&self) -> MutexGuard<'_, ()> {
-        self.changing.lock().await
+    pub async fn lock(&self, app: &str) -> Held {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap();
+            // Every holder and waiter keeps its own reference, so a lock only
+            // the map refers to is idle and can go.
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(app.to_string()).or_default().clone()
+        };
+        lock.lock_owned().await
     }
 
     /// Replaces the App's secret set with `secrets`.
     pub async fn set(
         &self,
-        _changing: &MutexGuard<'_, ()>,
+        _held: &Held,
         app: &str,
         secrets: &BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
@@ -136,10 +151,10 @@ impl Broker {
     }
 
     /// Issues a new App token for `app`.
-    pub async fn issue(&self, _changing: &MutexGuard<'_, ()>, app: &str) -> anyhow::Result<Issued> {
+    pub async fn issue(&self, _held: &Held, app: &str) -> anyhow::Result<Issued> {
         self.identity()?;
-        let id = hex(&random::<8>()?);
-        let token = format!("{id}.{}", BASE64URL.encode(random::<32>()?));
+        let id = hex(&random::<TOKEN_ID_BYTES>()?);
+        let token = format!("{id}.{}", BASE64URL.encode(random::<TOKEN_SECRET_BYTES>()?));
         let mut tokens = self.tokens(app).await?;
         tokens.tokens.push(TokenHash {
             id: id.clone(),
@@ -154,12 +169,7 @@ impl Broker {
     }
 
     /// Revokes the App token `id`; `false` when the App has no such token.
-    pub async fn revoke(
-        &self,
-        _changing: &MutexGuard<'_, ()>,
-        app: &str,
-        id: &str,
-    ) -> anyhow::Result<bool> {
+    pub async fn revoke(&self, _held: &Held, app: &str, id: &str) -> anyhow::Result<bool> {
         self.identity()?;
         let mut tokens = self.tokens(app).await?;
         let before = tokens.tokens.len();
@@ -172,7 +182,7 @@ impl Broker {
     }
 
     /// Deletes every secret and token of `app`.
-    pub async fn delete(&self, _changing: &MutexGuard<'_, ()>, app: &str) -> anyhow::Result<()> {
+    pub async fn delete(&self, _held: &Held, app: &str) -> anyhow::Result<()> {
         self.bucket
             .delete_prefix(&app_prefix(app))
             .await
@@ -185,7 +195,7 @@ impl Broker {
     /// other Apps or revoked tokens.
     pub async fn fetch(
         &self,
-        _changing: &MutexGuard<'_, ()>,
+        _held: &Held,
         app: &str,
         token: &str,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
@@ -233,6 +243,21 @@ impl Broker {
             .await
             .with_context(|| format!("write App {app}'s tokens"))
     }
+}
+
+/// Whether `token` has an issued App token's shape, checked before any lock
+/// or bucket read so a bogus bearer costs nothing.
+pub fn well_formed(token: &str) -> bool {
+    let Some((id, secret)) = token.split_once('.') else {
+        return false;
+    };
+    id.len() == TOKEN_ID_BYTES * 2
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && BASE64URL
+            .decode(secret)
+            .is_ok_and(|bytes| bytes.len() == TOKEN_SECRET_BYTES)
 }
 
 /// Refuses a secret set Workers couldn't take as `env` bindings.
@@ -289,6 +314,23 @@ mod tests {
         assert!(validate(&set("_private2")).is_ok());
         for bad in ["", "2FA", "api-key", "a.b", "é"] {
             assert!(validate(&set(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn recognizes_an_issued_tokens_shape() {
+        let id = "0123456789abcdef";
+        let secret = BASE64URL.encode([7; TOKEN_SECRET_BYTES]);
+        assert!(well_formed(&format!("{id}.{secret}")));
+        for bad in [
+            String::new(),
+            "not-a-token".to_string(),
+            format!("{id}{secret}"),
+            format!("0123456789ABCDEF.{secret}"),
+            format!("{id}.{}", BASE64URL.encode([7; 16])),
+            format!("{id}.{secret}!"),
+        ] {
+            assert!(!well_formed(&bad), "{bad:?}");
         }
     }
 }

@@ -26,6 +26,10 @@ use crate::registry::{Record, Registry};
 use crate::secrets::{self, Broker, Issued};
 use backoff::Backoff;
 
+/// How long a Worker's secrets fetch may take, waiting for its App's broker
+/// lock included, so a slow bucket fails it rather than holding it open.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How often a Node whose public port was taken is moved to a new one before
 /// organismd gives up on it.
 const PORT_COLLISION_RESTARTS: u32 = 3;
@@ -436,8 +440,8 @@ impl Supervisor {
         // Under the broker's lock: a change that saw the App live has landed
         // by now, and every later one sees it deleting.
         {
-            let changing = self.secrets.lock().await;
-            self.secrets.delete(&changing, name).await?;
+            let held = self.secrets.lock(name).await;
+            self.secrets.delete(&held, name).await?;
         }
         self.registry.remove(name).await
     }
@@ -449,29 +453,29 @@ impl Supervisor {
         secrets: BTreeMap<String, String>,
     ) -> Result<(), Error> {
         secrets::validate(&secrets).map_err(Error::Invalid)?;
-        let changing = self.broker_lock().await?;
+        let held = self.broker_lock(name).await?;
         self.check_live(name)?;
         self.secrets
-            .set(&changing, name, &secrets)
+            .set(&held, name, &secrets)
             .await
             .map_err(Error::Internal)
     }
 
     /// Issues an App token that fetches the App's secrets.
     pub async fn issue_token(&self, name: &str) -> Result<Issued, Error> {
-        let changing = self.broker_lock().await?;
+        let held = self.broker_lock(name).await?;
         self.check_live(name)?;
         self.secrets
-            .issue(&changing, name)
+            .issue(&held, name)
             .await
             .map_err(Error::Internal)
     }
 
     /// Revokes the App token `id`, which fetches nothing from then on.
     pub async fn revoke_token(&self, name: &str, id: &str) -> Result<(), Error> {
-        let changing = self.broker_lock().await?;
+        let held = self.broker_lock(name).await?;
         self.check_live(name)?;
-        match self.secrets.revoke(&changing, name, id).await {
+        match self.secrets.revoke(&held, name, id).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::NotFound(format!("App {name} has no App token {id}"))),
             Err(error) => Err(Error::Internal(error)),
@@ -479,31 +483,42 @@ impl Supervisor {
     }
 
     /// The App's secrets for a caller presenting `token`; `None` unless it
-    /// is a valid App token of that App, and the App is live. The token is
-    /// checked and the secrets read under the broker's lock, so both come
-    /// from one incarnation of the App, and no revoke, set, or delete lands
-    /// between them.
+    /// is a valid App token of that App, and the App is live. A token of the
+    /// wrong shape is refused before anything else. The token is checked and
+    /// the secrets read under the App's broker lock, so both come from one
+    /// incarnation of the App, and no revoke, set, or delete lands between
+    /// them; the whole fetch gives up after [`FETCH_TIMEOUT`].
     pub async fn fetch_secrets(
         &self,
         name: &str,
         token: &str,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
-        let changing = self.secrets.lock().await;
-        if self.check_live(name).is_err() {
+        if !secrets::well_formed(token) || self.check_live(name).is_err() {
             return Ok(None);
         }
-        self.secrets.fetch(&changing, name, token).await
+        let fetch = async {
+            let held = self.secrets.lock(name).await;
+            if self.check_live(name).is_err() {
+                return Ok(None);
+            }
+            self.secrets.fetch(&held, name, token).await
+        };
+        tokio::time::timeout(FETCH_TIMEOUT, fetch)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("App {name}'s secrets took longer than {FETCH_TIMEOUT:?} to read")
+            })?
     }
 
-    /// The broker's lock, refused when the daemon brokers no secrets.
-    async fn broker_lock(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, Error> {
+    /// The App's broker lock, refused when the daemon brokers no secrets.
+    async fn broker_lock(&self, name: &str) -> Result<secrets::Held, Error> {
         if !self.secrets.configured() {
             return Err(Error::Conflict(format!(
                 "the secret broker is not configured: set secrets.listen in the config and {} in organismd's environment",
                 secrets::IDENTITY_ENV
             )));
         }
-        Ok(self.secrets.lock().await)
+        Ok(self.secrets.lock(name).await)
     }
 
     /// Refuses an App that doesn't exist or is being deleted.

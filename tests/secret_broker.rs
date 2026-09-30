@@ -4,7 +4,7 @@
 mod harness;
 
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
 use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket};
@@ -325,5 +325,56 @@ fn a_fetch_delayed_across_a_delete_and_recreate_never_reads_the_new_apps_secrets
     assert_eq!(
         fetch(&daemon, "shop", Some(&fresh)).1,
         json!({ "secrets": { "API_KEY": "recreated" } })
+    );
+}
+
+#[test]
+fn a_slow_read_for_one_app_never_holds_up_another() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let (proxy, daemon) = proxied(&harness, &bucket);
+    create(&daemon, "shop");
+    create(&daemon, "blog");
+    set_secrets(&daemon, "shop", shop_secrets());
+    set_secrets(&daemon, "blog", json!({ "BLOG_KEY": "blog-only" }));
+    let (_, shop) = issue(&daemon, "shop");
+    let (revoked_id, revoked) = issue(&daemon, "blog");
+    let (_, kept) = issue(&daemon, "blog");
+
+    proxy.hold_matching("_organism/secrets/shop/");
+    thread::scope(|scope| {
+        let started = Instant::now();
+        let stuck = scope.spawn(|| fetch(&daemon, "shop", Some(&shop)));
+        // The shop fetch now holds its App's lock, waiting on the bucket.
+        thread::sleep(SETTLE);
+
+        assert_eq!(
+            fetch(&daemon, "blog", Some(&kept)).1,
+            json!({ "secrets": { "BLOG_KEY": "blog-only" } })
+        );
+        set_secrets(&daemon, "blog", json!({ "BLOG_KEY": "rotated" }));
+        let path = format!("/apps/blog/tokens/{revoked_id}");
+        assert_eq!(daemon.request("DELETE", &path, None).0, 204);
+        assert_eq!(fetch(&daemon, "blog", Some(&revoked)).0, 401);
+        assert_eq!(
+            fetch(&daemon, "blog", Some(&kept)).1,
+            json!({ "secrets": { "BLOG_KEY": "rotated" } })
+        );
+        // A bearer that isn't shaped like an App token is refused at once,
+        // without waiting for the stuck App's lock.
+        let refused = Instant::now();
+        assert_eq!(fetch(&daemon, "shop", Some("not-a-token")).0, 401);
+        assert!(refused.elapsed() < Duration::from_secs(2));
+        assert!(!stuck.is_finished(), "the shop fetch was never held");
+
+        // The stuck fetch gives up at its deadline rather than hang.
+        let (status, body) = stuck.join().unwrap();
+        assert_eq!(status, 500, "{body}");
+        assert!(started.elapsed() < Duration::from_secs(20));
+    });
+    proxy.release_held();
+    assert_eq!(
+        fetch(&daemon, "shop", Some(&shop)).1,
+        json!({ "secrets": shop_secrets() })
     );
 }
