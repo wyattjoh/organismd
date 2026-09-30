@@ -67,6 +67,8 @@ export const neededMemoryMb = (instanceType: string | undefined) => {
  * scheduling, rollout, logs), which have no effect on an Organism.
  */
 const IGNORED_PROPS = new Set([
+  // Alchemy's marker for a declaration without an Effect implementation.
+  "isExternal",
   "name",
   "className",
   "schedulingPolicy",

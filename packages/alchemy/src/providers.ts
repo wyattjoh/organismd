@@ -82,7 +82,9 @@ export const providers = () =>
       Cloudflare.Queues.Queue,
       Cloudflare.Queues.Consumer,
       Cloudflare.R2.Bucket,
-      Cloudflare.Container,
+      // The Container's resource registers through its platform, as in
+      // Alchemy's own collection.
+      Cloudflare.ContainerPlatform,
     ]),
   ).pipe(
     Layer.provide(

@@ -30,6 +30,9 @@ fn alchemy_stacks_deploy_through_organismd() {
 
     let harness = Harness::start();
     let bucket = harness.bucket();
+    // The container stack tests read organismd's log to tell the host's
+    // known fence failure from a real one.
+    let logs = tempfile::NamedTempFile::new().expect("create the daemon's log file");
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
@@ -41,6 +44,7 @@ fn alchemy_stacks_deploy_through_organismd() {
                     .expose_secret()
                     .to_string(),
             ),
+            log_file: Some(logs.path().to_path_buf()),
             ..DaemonConfig::default()
         },
     );
@@ -57,6 +61,7 @@ fn alchemy_stacks_deploy_through_organismd() {
         .env("ORGANISM_API_TOKEN", TOKEN)
         .env("ORGANISM_TEST_INGRESS", daemon.ingress_address())
         .env("ORGANISM_TEST_BUCKET", &bucket.name)
+        .env("ORGANISM_TEST_DAEMON_LOG", logs.path())
         .env("ORGANISM_TEST_S3_ENDPOINT", &harness.minio.endpoint)
         .env("ORGANISM_TEST_S3_REGION", &harness.minio.region)
         .env("ORGANISM_TEST_S3_ACCESS_KEY_ID", &harness.minio.access_key)
@@ -66,6 +71,15 @@ fn alchemy_stacks_deploy_through_organismd() {
         )
         .output()
         .expect("run bun test");
+    // Say which stack tests skipped, such as the container ones on a host
+    // without a usable container engine.
+    for line in String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .skip_while(|line| !line.contains("SKIPPED"))
+        .take_while(|line| !line.trim().is_empty())
+    {
+        eprintln!("{line}");
+    }
     assert!(
         output.status.success(),
         "stack tests failed ({}):\nstdout: {}\nstderr: {}\norganismd:\n{}",

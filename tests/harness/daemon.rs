@@ -44,6 +44,9 @@ pub struct DaemonConfig {
     pub containers: Option<Value>,
     /// `celld.deployTimeoutSeconds`; unset keeps organismd's default.
     pub deploy_timeout_seconds: Option<u64>,
+    /// Also append organismd's log lines to this file, for a process other
+    /// than the test, such as the Alchemy stack tests, to read.
+    pub log_file: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -59,6 +62,7 @@ impl Default for DaemonConfig {
             env: Vec::new(),
             containers: None,
             deploy_timeout_seconds: None,
+            log_file: None,
         }
     }
 }
@@ -95,8 +99,16 @@ impl Harness {
             .spawn()
             .expect("start organismctl daemon");
         let logs = Arc::new(Mutex::new(String::new()));
-        collect(child.stdout.take().unwrap(), logs.clone());
-        collect(child.stderr.take().unwrap(), logs.clone());
+        let mirror = config.log_file.as_ref().map(|path| {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .expect("open the daemon's log file");
+            Arc::new(Mutex::new(file))
+        });
+        collect(child.stdout.take().unwrap(), logs.clone(), mirror.clone());
+        collect(child.stderr.take().unwrap(), logs.clone(), mirror);
         let mut daemon = Daemon {
             child,
             socket: socket_path(dir.path()),
@@ -514,9 +526,16 @@ fn socket_path(dir: &Path) -> PathBuf {
     dir.join("run/api.sock")
 }
 
-fn collect(stream: impl Read + Send + 'static, logs: Arc<Mutex<String>>) {
+fn collect(
+    stream: impl Read + Send + 'static,
+    logs: Arc<Mutex<String>>,
+    mirror: Option<Arc<Mutex<std::fs::File>>>,
+) {
     thread::spawn(move || {
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            if let Some(file) = &mirror {
+                writeln!(file.lock().unwrap(), "{line}").ok();
+            }
             let mut logs = logs.lock().unwrap();
             logs.push_str(&line);
             logs.push('\n');
