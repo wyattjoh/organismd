@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { BunServices } from "@effect/platform-bun";
 import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
@@ -22,6 +23,7 @@ const sweep = async (declared: Declared[], bindings: Record<string, unknown[]> =
   const resources = Object.fromEntries([cache, ...declared.map(resource)].map((r) => [r.FQN, r]));
   const exit = await Effect.runPromiseExit(
     refuseUnsupported().pipe(
+      Effect.provide(BunServices.layer),
       Effect.provideService(Stack, {
         name: "Test",
         stage: "unit",
@@ -256,6 +258,43 @@ describe("refuseUnsupported for Containers", () => {
     }
   });
 
+  test("refuses Cloudflare's registry behind an explicit port", async () => {
+    expect(await sweep([container({ image: "registry.cloudflare.com:443/acct/box:1" })])).toContain(
+      "is in Cloudflare's registry",
+    );
+  });
+
+  test("refuses two Containers bound to one class, naming both", async () => {
+    const one = container({ image });
+    const two = { ...container({ image: "docker.io/library/busybox:1.36" }), id: "Other" };
+    const hashOf = (box: Declared) => new Output.PropExpr(Output.of(resource(box) as any), "hash");
+    const binds = {
+      Api: [
+        {
+          sid: "One",
+          data: {
+            bindings: [{ type: "durable_object_namespace", name: "One", className: "Box" }],
+            containers: [{ className: "Box", hash: hashOf(one) }],
+          },
+        },
+        {
+          sid: "Two",
+          data: {
+            bindings: [{ type: "durable_object_namespace", name: "Two", className: "Box" }],
+            containers: [{ className: "Box", hash: hashOf(two) }],
+          },
+        },
+      ],
+    };
+    expect(await sweep([worker({}), one, two], binds)).toContain(
+      "Container class Box is declared by two Containers (Box and Other)",
+    );
+    // One Container bound twice is one declaration.
+    expect(await sweep([worker({}), one], { Api: [...bound(one).Api, ...bound(one).Api] })).toBe(
+      undefined,
+    );
+  });
+
   test("refuses settings celld can't honor", async () => {
     expect(await sweep([container({ image, instanceType: "huge" })])).toContain(
       'instance type "huge" is not one celld knows',
@@ -303,5 +342,40 @@ describe("refuseUnsupported", () => {
         ],
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("refuseUnsupported for a Container image naming a Worker's file", () => {
+  const bound = (image: string) => {
+    const box = resource({ Type: "Cloudflare.Container", id: "Box", Props: { image } });
+    return {
+      box: { Type: box.Type, id: "Box", Props: { image } },
+      bindings: {
+        Api: [
+          {
+            sid: "Box",
+            data: {
+              bindings: [{ type: "durable_object_namespace", name: "Box", className: "Box" }],
+              containers: [
+                { className: "Box", hash: new Output.PropExpr(Output.of(box as any), "hash") },
+              ],
+            },
+          },
+        ],
+      },
+    };
+  };
+
+  test("refuses wrangler.json and the module a plan knows it builds", async () => {
+    for (const image of ["wrangler.json", "entry.js"]) {
+      const { box, bindings } = bound(image);
+      expect(await sweep([worker({}), box], bindings)).toContain(
+        `Worker Api: Container class Box: image ${JSON.stringify(image)} is a Dockerfile or a file path`,
+      );
+    }
+    const { box, bindings } = bound("worker.js");
+    expect(
+      await sweep([worker({ build: { output: { entryFileNames: "worker.js" } } }), box], bindings),
+    ).toContain('image "worker.js" is a Dockerfile or a file path');
   });
 });

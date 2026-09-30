@@ -27,9 +27,9 @@ import * as Client from "./client.ts";
 import {
   type ContainerProps,
   containerRefusal,
-  containerSettings,
   DEFAULT_MAX_INSTANCES,
   encodeSettings,
+  provisionalSettings,
 } from "./containers.ts";
 
 /**
@@ -317,12 +317,10 @@ export const ContainerLive = () =>
           typeof props.name === "string"
             ? props.name
             : (output?.applicationName ?? (yield* createPhysicalName({ id })));
-        // A precreate may see props that wait on another resource; the
-        // Worker then sees no settings until the reconcile's.
-        const settings =
-          isResolved(props) && containerRefusal(props) === undefined
-            ? containerSettings(props)
-            : undefined;
+        // A precreate may see props that wait on another resource, so it
+        // gives the settings as soon as the image, type and cap are known,
+        // whatever else waits; while they aren't, the Worker stages nothing.
+        const settings = provisionalSettings(props);
         return {
           applicationId: name,
           applicationName: name,

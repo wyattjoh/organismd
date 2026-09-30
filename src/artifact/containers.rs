@@ -367,6 +367,54 @@ mod tests {
         }
     }
 
+    /// The rules the Alchemy provider checks at plan time too
+    /// (`packages/alchemy/test/unit/containers.test.ts` reads the same
+    /// table), so a plan and a Commit refuse the same things.
+    #[test]
+    fn matches_the_providers_rule_table() {
+        let rules: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/container-rules.json"))
+                .unwrap();
+        for (name, memory) in rules["instanceTypes"].as_object().unwrap() {
+            assert_eq!(instance_memory_mb(name), memory.as_u64(), "{name}");
+            let config = config(json!([entry(json!({ "instance_type": name }))]));
+            assert_eq!(validate(&config, &[]), Ok(()), "{name}");
+        }
+        for name in rules["unknownInstanceTypes"].as_array().unwrap() {
+            let config = config(json!([entry(json!({ "instance_type": name }))]));
+            let error = validate(&config, &[]).unwrap_err();
+            assert!(error.contains("not an instance type"), "{name}: {error}");
+        }
+        for (key, accepted) in [("accepted", true), ("refused", false)] {
+            for max in rules["maxInstances"][key].as_array().unwrap() {
+                let config = config(json!([entry(json!({ "max_instances": max }))]));
+                assert_eq!(validate(&config, &[]).is_ok(), accepted, "{max}");
+            }
+        }
+        for case in rules["images"].as_array().unwrap() {
+            let image = &case["image"];
+            let files: Vec<&str> = case["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file.as_str().unwrap())
+                .collect();
+            let result = validate(&config(json!([entry(json!({ "image": image }))])), &files);
+            // Only the provider refuses Cloudflare's registry.
+            match case["refusal"].as_str() {
+                None | Some("cloudflare") => assert_eq!(result, Ok(()), "{case}"),
+                Some("file") => assert!(result.unwrap_err().contains("Dockerfile"), "{case}"),
+                Some("reference") => assert!(
+                    result
+                        .unwrap_err()
+                        .contains("not a registry image reference"),
+                    "{case}"
+                ),
+                Some(other) => panic!("unknown refusal {other}"),
+            }
+        }
+    }
+
     #[test]
     fn refuses_what_celld_would_not_run() {
         for (containers, needle) in [

@@ -77,7 +77,29 @@ const isBindingName = (name: string) =>
 type ContainerItem = { className: unknown; hash: unknown };
 
 const containersOf = (rows: readonly BindingRow[]) =>
-  rows.flatMap((row) => (row.data?.containers as ContainerItem[] | undefined) ?? []);
+  rows.flatMap((row) =>
+    ((row.data?.containers as ContainerItem[] | undefined) ?? []).map((container) => ({
+      sid: row.sid,
+      ...container,
+    })),
+  );
+
+/**
+ * The container-backed classes whose Container's settings aren't known yet:
+ * its precreate ran while its image, type or cap waited on another resource.
+ * Alchemy reconciles the Worker again once they are known.
+ *
+ * @param rows - The Worker's resolved binding data.
+ * @returns The class names, sorted.
+ */
+export const pendingContainers = (rows: readonly BindingRow[]) =>
+  [
+    ...new Set(
+      containersOf(rows)
+        .filter((container) => container.hash === undefined)
+        .map((container) => String(container.className)),
+    ),
+  ].sort();
 
 const itemsOf = (rows: readonly BindingRow[]) =>
   rows.flatMap((row) => ((row.data?.bindings as Item[] | undefined) ?? []).map((item) => item));
@@ -186,17 +208,27 @@ export const refusalOf = (
   }
 
   const current = new Set(hostedClasses(rows, options.script));
-  for (const container of containersOf(rows)) {
-    const className = container.className;
+  const settingsByClass = new Map<string, { sid: string; hash: unknown }>();
+  for (const { sid, className, hash } of containersOf(rows)) {
     if (!known(className)) {
       continue;
     }
     if (!current.has(String(className))) {
       return `Container class ${String(className)} is not a Durable Object class this Worker hosts; bind the class to this Worker`;
     }
-    if (known(container.hash) && decodeSettings(container.hash) === undefined) {
+    // A precreated Container whose settings wait on another resource has no
+    // hash yet; the Worker stages nothing until it does.
+    if (!known(hash) || hash === undefined) {
+      continue;
+    }
+    if (decodeSettings(hash) === undefined) {
       return `Container class ${String(className)}'s Container has no settings from the Organism provider; declare it with \`Cloudflare.Container\` in a stack using \`Organism.providers()\``;
     }
+    const other = settingsByClass.get(String(className));
+    if (other !== undefined && other.hash !== hash) {
+      return `Container class ${String(className)} is declared by two Containers with different settings (${JSON.stringify(other.sid)} and ${JSON.stringify(sid)}); celld runs one container per class, so bind one Container to it`;
+    }
+    settingsByClass.set(String(className), { sid, hash });
   }
   const removed = options.previousClasses.filter((className) => !current.has(className));
   if (removed.length > 0) {

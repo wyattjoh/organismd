@@ -106,6 +106,21 @@ export const compatibility = (
   return { date, flags: [...flags, ...nodejsCompat] };
 };
 
+/**
+ * The name the build gives a Worker's module, from the entry it generates
+ * (`entry.mjs`) and the Worker's `build.output.entryFileNames`, or
+ * `undefined` when only building tells, such as a pattern with a hash.
+ *
+ * @param output - The Worker's rolldown output overrides.
+ * @returns The module's name.
+ */
+export const plannedModuleName = (output: rolldown.OutputOptions | undefined) => {
+  const pattern = output?.entryFileNames ?? "[name].js";
+  return typeof pattern === "string" && !/\[(?!name\])[^\]]*\]/.test(pattern)
+    ? pattern.replaceAll("[name]", "entry")
+    : undefined;
+};
+
 const toFsPath = (main: string) =>
   main.startsWith("file:") ? fileURLToPath(main) : path.resolve(main);
 

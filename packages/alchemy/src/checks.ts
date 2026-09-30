@@ -16,11 +16,17 @@ import { isPlainData } from "alchemy/Util/data";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import type * as rolldown from "rolldown";
+import { readSiteAssets } from "./assets.ts";
 import { type BindingRow, refusalOf, UNRESOLVED } from "./bindings.ts";
+import { plannedModuleName } from "./build.ts";
 import {
+  assetFile,
+  CONFIG_FILE,
   CONTAINER_TYPE,
   type ContainerProps,
   containerRefusal,
+  imageRefusal,
   NODE_HEADROOM_MB,
   neededMemoryMb,
 } from "./containers.ts";
@@ -437,16 +443,99 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
 });
 
 /**
- * The Container resources whose classes the Worker `fqn` hosts, found
- * through the `hash` each Container binding records on the Worker.
+ * The Container resources bound to the Worker `fqn`'s classes, each with the
+ * class, found through the `hash` each Container binding records on the
+ * Worker. A Container bound twice to one class counts once.
+ *
+ * @param stack - The stack's declared resources.
+ * @param fqn - The Worker's FQN.
+ * @returns The Containers, in binding order.
  */
-const containersOf = (stack: Declared, fqn: string) =>
-  ((stack.bindings[fqn] ?? []) as BindingRow[])
-    .flatMap((row) => (row.data?.containers as { hash?: unknown }[] | undefined) ?? [])
-    .flatMap((container) =>
-      Output.isExpr(container.hash) ? Object.values(Output.upstreamAny(container.hash)) : [],
-    )
-    .filter((resource) => resource.Type === CONTAINER_TYPE);
+export const containersOf = (stack: Declared, fqn: string) => {
+  const found = new Map<string, { className: string; resource: Declared["resources"][string] }>();
+  for (const row of (stack.bindings[fqn] ?? []) as BindingRow[]) {
+    const items = (row.data?.containers as { className?: unknown; hash?: unknown }[]) ?? [];
+    for (const { className, hash } of items) {
+      if (!Output.isExpr(hash)) {
+        continue;
+      }
+      for (const resource of Object.values(Output.upstreamAny(hash))) {
+        if (resource.Type === CONTAINER_TYPE) {
+          found.set(`${String(className)}\0${resource.FQN}`, {
+            className: String(className),
+            resource,
+          });
+        }
+      }
+    }
+  }
+  return [...found.values()];
+};
+
+/**
+ * The files organismd will materialize for the Worker with these props that
+ * a plan already knows: `wrangler.json`, the module (unless its name takes
+ * building), and each asset. Wasm names take building too, so the Worker
+ * provider checks them against the built Artifact before staging it.
+ */
+const plannedFiles = Effect.fn(function* (props: Record<string, unknown>) {
+  const module = plannedModuleName(
+    (props.build as { output?: rolldown.OutputOptions } | undefined)?.output,
+  );
+  const assets = props.assets as Cloudflare.WorkerAssetsConfig | undefined;
+  // An asset directory the Worker's own checks will refuse lists nothing.
+  const site =
+    assets === undefined || (assets as unknown) === UNRESOLVED
+      ? undefined
+      : yield* readSiteAssets(assets).pipe(Effect.catch(() => Effect.succeed(undefined)));
+  return [
+    ...(module === undefined ? [] : [module]),
+    CONFIG_FILE,
+    ...(site?.files ?? []).map((file) => assetFile(file.path)),
+  ];
+});
+
+/**
+ * Why an image of the Worker's Containers names a file organismd will
+ * materialize for it, which celld would take for a Dockerfile, or
+ * `undefined` when none does.
+ */
+const containerImagesRefusal = Effect.fn(function* (
+  stack: Declared,
+  fqn: string,
+  props: Record<string, unknown>,
+) {
+  const containers = containersOf(stack, fqn);
+  if (containers.length === 0) {
+    return undefined;
+  }
+  const files = yield* plannedFiles(props);
+  for (const { className, resource } of containers) {
+    const image = yield* resolveKnown(propsOf(resource).image);
+    const refusal = typeof image === "string" ? imageRefusal(image, files) : undefined;
+    if (refusal !== undefined) {
+      return `Container class ${className}: ${refusal}`;
+    }
+  }
+  return undefined;
+});
+
+/**
+ * Why a Worker's Containers can't all run, or `undefined` when they can:
+ * celld runs one container per class, so two Containers bound to one class
+ * are refused, naming both.
+ */
+const containerClassRefusal = (stack: Declared, fqn: string) => {
+  const byClass = new Map<string, string>();
+  for (const { className, resource } of containersOf(stack, fqn)) {
+    const other = byClass.get(className);
+    if (other !== undefined) {
+      return `Container class ${className} is declared by two Containers (${other} and ${resource.LogicalId}); celld runs one container per class, so bind one Container to it`;
+    }
+    byClass.set(className, resource.LogicalId);
+  }
+  return undefined;
+};
 
 /**
  * Why an App's Nodes can't run its Primary Worker's containers, or
@@ -466,7 +555,7 @@ const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
     if (worker === undefined || typeof memoryMb !== "number") {
       continue;
     }
-    for (const container of containersOf(stack, worker)) {
+    for (const { resource: container } of containersOf(stack, worker)) {
       const instanceType = yield* resolveKnown(propsOf(container).instanceType);
       if (instanceType === UNRESOLVED) {
         continue;
@@ -513,6 +602,8 @@ export const refuseUnsupported = Effect.fn(function* () {
       const rows = (yield* resolveKnown(stack.bindings[resource.FQN] ?? [])) as BindingRow[];
       const refusal =
         workerPropsRefusal(props as Cloudflare.WorkerProps) ??
+        containerClassRefusal(stack, resource.FQN) ??
+        (yield* containerImagesRefusal(stack, resource.FQN, props)) ??
         refusalOf(rows, {
           script: typeof props.name === "string" ? props.name : undefined,
           previousClasses: [],

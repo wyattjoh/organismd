@@ -39,13 +39,23 @@ export default {
 
 /**
  * A stack serving {@link webWorker} on `host`, its Container declared with
- * `container` (the props' source), and its App with `memoryMb`.
+ * `container` (the props' source) or, as `env`, its whole env, its App with
+ * `memoryMb`, and `preamble` run before the Worker's declaration.
  */
-const webStack = (host: string, container: string, memoryMb = 512) =>
+const webStack = (
+  host: string,
+  container: string,
+  options: { memoryMb?: number; preamble?: string; env?: string } = {},
+) =>
   stackSource({
-    workerProps: `env: { Web: Cloudflare.Container("Web", ${container}) },`,
-    appProps: `hosts: [${JSON.stringify(host)}], memoryMb: ${memoryMb},`,
+    preamble: options.preamble,
+    workerProps: `env: ${options.env ?? `{ Web: Cloudflare.Container("Web", ${container}) }`},`,
+    appProps: `hosts: [${JSON.stringify(host)}], memoryMb: ${options.memoryMb ?? 512},`,
   });
+
+// The Container's name waits on a KV namespace's output, so its precreate
+// runs while that prop is unresolved, as with any slow upstream.
+const delayed = { preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache");` };
 
 /**
  * Whether the docker CLI reaches a container engine, which `celld deploy`
@@ -112,7 +122,8 @@ describe("a stock Container Durable Object", () => {
   const web = stack({
     "alchemy.run.ts": webStack(
       host,
-      `{ image: "docker.io/library/busybox:1.37", maxInstances: 2 }`,
+      `{ image: "docker.io/library/busybox:1.37", maxInstances: 2, name: cache.title }`,
+      delayed,
     ),
     "worker.ts": webWorker,
   });
@@ -162,7 +173,11 @@ describe("a stock Container Durable Object", () => {
 
       web.write(
         "alchemy.run.ts",
-        webStack(host, `{ image: "docker.io/library/busybox:1.36", maxInstances: 2 }`),
+        webStack(
+          host,
+          `{ image: "docker.io/library/busybox:1.36", maxInstances: 2, name: cache.title }`,
+          delayed,
+        ),
       );
       const redeployed = await keys("_organism/artifacts");
       expectSuccess("alchemy deploy", await web.deploy());
@@ -183,33 +198,56 @@ describe("a stock Container Durable Object", () => {
 });
 
 describe("a Container an Organism can't run", () => {
-  const cases: [string, string, number, string][] = [
+  const cases: [string, string, Parameters<typeof webStack>[2], string][] = [
     [
       "a Dockerfile",
       `{ context: "./box" }`,
-      512,
+      {},
       "Container Web: `context` builds the image from a Dockerfile; the Organism needs an image its host can pull",
     ],
     [
       "Cloudflare's registry",
       `{ image: "registry.cloudflare.com/account/web:1" }`,
-      512,
+      {},
       "is in Cloudflare's registry; the Organism needs an image its host can pull",
+    ],
+    [
+      "Cloudflare's registry behind an explicit port",
+      `{ image: "registry.cloudflare.com:443/account/web:1" }`,
+      {},
+      "is in Cloudflare's registry; the Organism needs an image its host can pull",
+    ],
+    [
+      "an image naming a file organismd materializes",
+      `{ image: "wrangler.json" }`,
+      {},
+      'Container class Web: image "wrangler.json" is a Dockerfile or a file path',
+    ],
+    [
+      "two Containers for one class",
+      "",
+      {
+        env: `{
+          One: Cloudflare.Container("One", { image: "docker.io/library/busybox:1.37", className: "Web" }),
+          Two: Cloudflare.Container("Two", { image: "docker.io/library/busybox:1.36", className: "Web" }),
+        }`,
+      },
+      "Container class Web is declared by two Containers (One and Two)",
     ],
     [
       "an instance type larger than the App's memory",
       `{ image: "docker.io/library/busybox:1.37", instanceType: "basic" }`,
-      1024,
+      { memoryMb: 1024 },
       "its Nodes have 1024 MB of memory each, but Container Web's instance type basic needs 1280 MB",
     ],
   ];
-  for (const [what, container, memoryMb, message] of cases) {
+  for (const [what, container, options, message] of cases) {
     test(
       `fails \`alchemy plan\` for ${what} and writes nothing`,
       async () => {
         const host = `${unique("refused")}.test`;
         const refused = stack({
-          "alchemy.run.ts": webStack(host, container, memoryMb),
+          "alchemy.run.ts": webStack(host, container, options),
           "worker.ts": webWorker,
         });
         try {

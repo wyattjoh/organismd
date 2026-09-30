@@ -5,7 +5,9 @@
 // registry deploys; the rules here mirror organismd's own
 // (`src/artifact/containers.rs`, `src/supervisor/containers.rs`).
 import type * as Cloudflare from "alchemy/Cloudflare";
+import { isResolved } from "alchemy/Diff";
 import { UNRESOLVED } from "./bindings.ts";
+import type { Artifact } from "./client.ts";
 
 /**
  * The resource type of Alchemy's `Cloudflare.Container` (its
@@ -35,16 +37,16 @@ export const NODE_HEADROOM_MB = 256;
 /**
  * The memory cap, in MiB, of each instance type celld knows.
  */
-const INSTANCE_MEMORY_MB: Record<string, number> = {
-  lite: 256,
-  dev: 256,
-  basic: 1024,
-  "standard-1": 4 * 1024,
-  standard: 4 * 1024,
-  "standard-2": 6 * 1024,
-  "standard-3": 8 * 1024,
-  "standard-4": 12 * 1024,
-};
+const INSTANCE_MEMORY_MB: ReadonlyMap<string, number> = new Map([
+  ["lite", 256],
+  ["dev", 256],
+  ["basic", 1024],
+  ["standard-1", 4 * 1024],
+  ["standard", 4 * 1024],
+  ["standard-2", 6 * 1024],
+  ["standard-3", 8 * 1024],
+  ["standard-4", 12 * 1024],
+]);
 
 /**
  * Alchemy's defaults for a container that sets no instance type or cap,
@@ -58,7 +60,7 @@ export const DEFAULT_MAX_INSTANCES = 20;
  * `undefined` for a type celld doesn't know.
  */
 export const neededMemoryMb = (instanceType: string | undefined) => {
-  const memory = INSTANCE_MEMORY_MB[instanceType ?? DEFAULT_INSTANCE_TYPE];
+  const memory = INSTANCE_MEMORY_MB.get(instanceType ?? DEFAULT_INSTANCE_TYPE);
   return memory === undefined ? undefined : memory + NODE_HEADROOM_MB;
 };
 
@@ -101,15 +103,63 @@ const isSet = (value: unknown) =>
   !(typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0);
 
 /**
- * Why the host's engine can't pull `image`, or `undefined` when it can: a
- * path or anything naming a Dockerfile, an image in Cloudflare's registry,
- * or anything that isn't a registry reference.
+ * The celld config organismd writes beside the module.
  */
-export const imageRefusal = (image: string): string | undefined => {
-  if (/^[./~]/.test(image) || image.toLowerCase().includes("dockerfile")) {
+export const CONFIG_FILE = "wrangler.json";
+
+/**
+ * The directory organismd writes a Worker's static assets into.
+ */
+const ASSETS_DIRECTORY = "assets";
+
+/**
+ * The files organismd materializes for an Artifact, as its Commit writes
+ * them into the project `celld deploy` runs in: the module, each wasm file,
+ * `wrangler.json`, and each asset under `assets/`. celld takes an image
+ * naming one of them for a Dockerfile.
+ *
+ * @param artifact - The Worker's Artifact.
+ * @returns The project-relative paths.
+ */
+export const materializedFiles = (artifact: Artifact): string[] => [
+  artifact.module.name,
+  ...artifact.wasm.map((wasm) => wasm.name),
+  CONFIG_FILE,
+  ...(artifact.assets ?? []).map((asset) => assetFile(asset.path)),
+];
+
+/**
+ * Where organismd materializes the asset served at `path`.
+ */
+export const assetFile = (path: string) => `${ASSETS_DIRECTORY}/${path.replace(/^\/+/, "")}`;
+
+/**
+ * The registry host an image names, lowercased and without its port, or
+ * `undefined` when its first component isn't a registry (Docker Hub).
+ */
+const registryHost = (image: string) => {
+  const components = image.split("@")[0]!.split("/");
+  const first = components[0]!;
+  if (
+    components.length < 2 ||
+    !(first.includes(".") || first.includes(":") || first === "localhost")
+  ) {
+    return undefined;
+  }
+  return first.split(":")[0]!.toLowerCase();
+};
+
+/**
+ * Why the host's engine can't pull `image`, or `undefined` when it can: a
+ * path, anything naming a Dockerfile, or one of the `files` organismd
+ * materializes (see {@link materializedFiles}); an image in Cloudflare's
+ * registry; or anything that isn't a registry reference.
+ */
+export const imageRefusal = (image: string, files: readonly string[] = []): string | undefined => {
+  if (/^[./~]/.test(image) || image.toLowerCase().includes("dockerfile") || files.includes(image)) {
     return `image ${JSON.stringify(image)} is a Dockerfile or a file path; ${PULLABLE}`;
   }
-  if (image.split("/")[0]?.toLowerCase() === "registry.cloudflare.com") {
+  if (registryHost(image) === "registry.cloudflare.com") {
     return `image ${JSON.stringify(image)} is in Cloudflare's registry; ${PULLABLE}`;
   }
   return isReference(image)
@@ -196,9 +246,9 @@ export const containerRefusal = (props: ContainerProps): string | undefined => {
   if (
     maxInstances !== UNRESOLVED &&
     maxInstances !== undefined &&
-    !(Number.isInteger(maxInstances) && (maxInstances as number) >= 0)
+    !(Number.isSafeInteger(maxInstances) && (maxInstances as number) >= 0)
   ) {
-    return "`maxInstances` must be a non-negative integer";
+    return `\`maxInstances\` must be a non-negative integer of at most ${Number.MAX_SAFE_INTEGER}`;
   }
   const unsupported = Object.keys(props).find(
     (key) =>
@@ -210,6 +260,25 @@ export const containerRefusal = (props: ContainerProps): string | undefined => {
     return `\`${unsupported}\` is not supported by an Organism; celld runs a container from its image, instance type and instance cap, and the Durable Object's \`start()\` sets its entrypoint and env`;
   }
   return undefined;
+};
+
+/**
+ * The settings a container's precreate can already give: its image, instance
+ * type and cap, each resolved and valid, whatever its other props wait on.
+ * `undefined` while any of the three waits on another resource or is refused.
+ *
+ * @param props - The `Cloudflare.Container`'s props, possibly unresolved.
+ * @returns The settings, or `undefined` while they aren't known.
+ */
+export const provisionalSettings = (props: ContainerProps): ContainerSettings | undefined => {
+  const known: ContainerProps = {
+    image: props.image,
+    instanceType: props.instanceType,
+    maxInstances: props.maxInstances,
+  };
+  return isResolved(known) && containerRefusal(known) === undefined
+    ? containerSettings(known)
+    : undefined;
 };
 
 /**

@@ -4,6 +4,7 @@ import {
   bindingConfig,
   consumerEntry,
   hostedClasses,
+  pendingContainers,
   refusalOf,
 } from "../../src/bindings.ts";
 import { encodeSettings } from "../../src/containers.ts";
@@ -112,6 +113,21 @@ describe("bindingConfig", () => {
     });
   });
 
+  test("waits for a Container whose settings aren't known yet", () => {
+    const bound: BindingRow[] = [
+      {
+        sid: "Box",
+        data: {
+          bindings: [{ type: "durable_object_namespace", name: "Box", className: "Box" }],
+          containers: [{ className: "Box", dev: undefined, hash: undefined }],
+        },
+      },
+    ];
+    expect(refusal(bound)).toBeUndefined();
+    expect(pendingContainers(bound)).toEqual(["Box"]);
+    expect(pendingContainers(rows)).toEqual([]);
+  });
+
   test("is empty for a Worker without bindings", () => {
     expect(bindingConfig([], "shop")).toEqual({});
     expect(bindingConfig([{ sid: "Cron", data: { crons: ["* * * * *"] } }], "shop")).toEqual({});
@@ -181,6 +197,29 @@ describe("refusalOf", () => {
         { sid: "Box", data: { containers: [{ className: "Box", hash: "sha256:abc" }] } },
       ],
       "Container class Box's Container has no settings from the Organism provider",
+    ],
+    [
+      "two Containers with different settings for one class",
+      [
+        row("Box", { type: "durable_object_namespace", name: "Box", className: "Box" }),
+        { sid: "One", data: { containers: [{ className: "Box", hash: boxSettings }] } },
+        {
+          sid: "Two",
+          data: {
+            containers: [
+              {
+                className: "Box",
+                hash: encodeSettings({
+                  image: "docker.io/library/busybox:1.36",
+                  instance_type: "basic",
+                  max_instances: 3,
+                }),
+              },
+            ],
+          },
+        },
+      ],
+      'Container class Box is declared by two Containers with different settings ("One" and "Two")',
     ],
     [
       "one name bound to two resources",

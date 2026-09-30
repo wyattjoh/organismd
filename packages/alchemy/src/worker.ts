@@ -22,6 +22,7 @@ import {
   bindingConfig,
   consumerEntry,
   hostedClasses,
+  pendingContainers,
   refusalOf,
 } from "./bindings.ts";
 import {
@@ -34,12 +35,14 @@ import {
 } from "./build.ts";
 import {
   consumersOf,
+  containersOf,
   refuseUnsupported,
   resolveKnown,
   UnsupportedWorkerError,
   workerPropsRefusal,
 } from "./checks.ts";
 import * as Client from "./client.ts";
+import { decodeSettings, imageRefusal, materializedFiles } from "./containers.ts";
 import { envConfig, envRefusal, needsWrapper, withSecrets, workerEnv } from "./env.ts";
 import { defaultScriptName } from "./name.ts";
 
@@ -91,6 +94,43 @@ const validateEnv = (fqn: string, props: Props, rows: readonly BindingRow[]) => 
   const refusal = envRefusal(workerEnv(props.env, rows));
   return refusal === undefined ? Effect.void : refuse(fqn, refusal);
 };
+
+/**
+ * Refuses a Container image that names one of the files organismd
+ * materializes for the Worker's Artifact, which celld would take for a
+ * Dockerfile. The images are the declared Containers' (as far as they are
+ * known) and those the resolved binding data carries.
+ */
+const validateImages = Effect.fn(function* (
+  fqn: string,
+  artifact: Built["artifact"],
+  rows: readonly BindingRow[],
+) {
+  const stack = yield* Stack;
+  const images = new Map<string, string>();
+  for (const { className, resource } of containersOf(stack, fqn)) {
+    const image = yield* resolveKnown((resource.Props as { image?: unknown } | undefined)?.image);
+    if (typeof image === "string") {
+      images.set(image, className);
+    }
+  }
+  for (const row of rows) {
+    const items = (row.data?.containers as { className?: unknown; hash?: unknown }[]) ?? [];
+    for (const { className, hash } of items) {
+      const image = decodeSettings(hash)?.image;
+      if (image !== undefined) {
+        images.set(image, String(className));
+      }
+    }
+  }
+  const files = materializedFiles(artifact);
+  for (const [image, className] of images) {
+    const refusal = imageRefusal(image, files);
+    if (refusal !== undefined) {
+      return yield* refuse(fqn, `Container class ${className}: ${refusal}`);
+    }
+  }
+});
 
 const refuse = (fqn: string, message: string) =>
   Effect.fail(new UnsupportedWorkerError({ message: `Organism: Worker ${fqn}: ${message}` }));
@@ -340,10 +380,13 @@ export const WorkerLive = () =>
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, script, classesOf(output));
           yield* validateEnv(fqn, props, rows);
-          yield* build(fqn, props, rows);
-          if (props.assets !== undefined) {
-            yield* readSiteAssets(props.assets);
-          }
+          const built = yield* build(fqn, props, rows);
+          const site = props.assets === undefined ? undefined : yield* readSiteAssets(props.assets);
+          yield* validateImages(
+            fqn,
+            (site === undefined ? built : withAssets(built, site)).artifact,
+            rows,
+          );
           return output;
         }),
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
@@ -358,7 +401,9 @@ export const WorkerLive = () =>
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, script, classesOf(output));
           yield* validateEnv(fqn, props, rows);
-          if (!isResolved(newBindings)) {
+          // A Container whose settings aren't known yet changes the Worker
+          // once they are.
+          if (!isResolved(newBindings) || pendingContainers(rows).length > 0) {
             return UPDATE;
           }
           // A Consumer whose Queue this deploy creates is new, so the Worker
@@ -368,6 +413,7 @@ export const WorkerLive = () =>
             return UPDATE;
           }
           const built = yield* buildWithBindings(fqn, props, rows, script, consumers);
+          yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
           return built.digest === output?.hash?.input && !renamed
             ? ({ action: "noop" } as const)
@@ -422,10 +468,16 @@ export const WorkerLive = () =>
             );
           }
           const built = yield* buildWithBindings(fqn, props, rows, name, consumers);
-          if (built.site !== undefined) {
+          yield* validateImages(fqn, built.artifact, rows);
+          // A Container precreated while its settings waited on another
+          // resource carries none yet. Nothing is staged for it; Alchemy
+          // reconciles the Worker again once the Container's are known, and
+          // until then the App has no new Artifact to Commit.
+          const pending = pendingContainers(rows).length > 0;
+          if (!pending && built.site !== undefined) {
             yield* stageAssets(client, built.site);
           }
-          const artifact = yield* client.stage(built.artifact);
+          const artifact = pending ? undefined : yield* client.stage(built.artifact);
           const attributes: WorkerAttributes = {
             workerId: name,
             workerName: name,
@@ -441,12 +493,15 @@ export const WorkerLive = () =>
             accountId: yield* client.organismId(),
             routes: [],
             crons: cronsOf(props, rows),
-            hash: {
-              assets: assetsHash(built),
-              bundle: artifact,
-              input: built.digest,
-              additionalWorkspaces: undefined,
-            },
+            hash:
+              artifact === undefined
+                ? undefined
+                : {
+                    assets: assetsHash(built),
+                    bundle: artifact,
+                    input: built.digest,
+                    additionalWorkspaces: undefined,
+                  },
             // The App hands these to organismd's secret broker; they never
             // reach the Artifact.
             secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
