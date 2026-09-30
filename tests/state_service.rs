@@ -484,10 +484,8 @@ fn a_lease_taken_during_a_whole_stack_delete_waits_for_it() {
     // The delete stalls in storage, and a rival asks for prod meanwhile.
     proxy.stall();
     let (deleted, acquired) = thread::scope(|scope| {
-        let delete = scope.spawn(|| {
-            let response = with_lease(&daemon, "DELETE", "/state/stacks/shop", &dev, None);
-            (response, Instant::now())
-        });
+        let delete =
+            scope.spawn(|| with_lease(&daemon, "DELETE", "/state/stacks/shop", &dev, None));
         thread::sleep(Duration::from_millis(300));
         let rival = scope.spawn(|| {
             let response = daemon.request(
@@ -495,21 +493,25 @@ fn a_lease_taken_during_a_whole_stack_delete_waits_for_it() {
                 "/state/stacks/shop/stages/prod/lease",
                 Some(json!({ "holder": "rival" })),
             );
-            (response, Instant::now())
+            // What the rival reads the moment it holds the lease.
+            let (_, read) =
+                daemon.request("GET", "/state/stacks/shop/stages/prod/resources/Db", None);
+            (response, read)
         });
         thread::sleep(Duration::from_millis(300));
         proxy.resume();
         (delete.join().unwrap(), rival.join().unwrap())
     });
 
-    let ((status, body), deleted_at) = deleted;
+    let (status, body) = deleted;
     assert_eq!(status, 204, "{body}\n{}", daemon.logs());
-    let ((status, body), acquired_at) = acquired;
+    let ((status, body), read) = acquired;
     assert_eq!(status, 201, "{body}\n{}", daemon.logs());
     // The rival got the lease only once prod's state was already gone.
-    assert!(
-        acquired_at >= deleted_at,
-        "the rival took prod's lease before the delete finished"
+    assert_eq!(
+        read,
+        Value::Null,
+        "the rival took prod's lease and read state about to be deleted"
     );
     let (_, body) = daemon.request("GET", "/state/stacks/shop/stages/prod/resources", None);
     assert_eq!(body, json!([]));
