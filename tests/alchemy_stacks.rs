@@ -37,8 +37,12 @@ fn alchemy_stacks_deploy_through_organismd() {
     );
     let remote = daemon.remote.expect("the daemon serves its TCP API");
 
+    // ORGANISM_STACK_TESTS narrows the run to some test files, such as
+    // `test/stack/bindings.test.ts`, for a faster loop.
+    let tests = std::env::var("ORGANISM_STACK_TESTS").unwrap_or_else(|_| "test/stack".into());
     let output = Command::new("bun")
-        .args(["test", "test/stack"])
+        .arg("test")
+        .args(tests.split_whitespace())
         .current_dir(&package)
         .env("ORGANISM_URL", format!("http://{remote}"))
         .env("ORGANISM_API_TOKEN", TOKEN)

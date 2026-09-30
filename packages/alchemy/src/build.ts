@@ -8,7 +8,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import cloudflareRolldown from "@alchemy.run/cloudflare-runtime/rolldown";
 import * as Bundle from "alchemy/Bundle";
-import * as Cloudflare from "alchemy/Cloudflare";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as rolldown from "rolldown";
@@ -40,9 +39,9 @@ export type BuildInput = {
    */
   external: boolean;
   /**
-   * Durable Object exports of an Effect-native Worker.
+   * The Durable Object classes an Effect-native Worker exports.
    */
-  exports: Record<string, unknown>;
+  durableObjects: string[];
   compatibility: { date: string; flags: string[] };
   /**
    * Cron triggers, deployed as celld's `triggers.crons`.
@@ -106,30 +105,60 @@ const toFsPath = (main: string) =>
   main.startsWith("file:") ? fileURLToPath(main) : path.resolve(main);
 
 /**
+ * Alchemy's Worker bridge builds Effect's Node terminal, which subscribes to
+ * `process.stdin` events. workerd's stdin is an event emitter; celld's is a
+ * plain `{ fd, isTTY }` with no event methods, so the bridge would fail on
+ * the first request. Nothing ever reads stdin in a Worker, so no-op methods
+ * stand in.
+ */
+const STDIN_SHIM = `const stdin = globalThis.process?.stdin;
+if (stdin && typeof stdin.once !== "function") {
+  for (const method of ["on", "once", "off", "addListener", "removeListener"]) {
+    stdin[method] = () => stdin;
+  }
+}`;
+
+/**
+ * Alchemy's Durable Object bridge returns a Proxy that answers every unknown
+ * property with an RPC method, `then` included. celld awaits a new Durable
+ * Object instance, so it would call that `then` and wait forever; workerd
+ * never does. Each bridged class therefore hides `then`.
+ */
+const NOT_THENABLE = `const notThenable = (Base) => class extends Base {
+  constructor(...args) {
+    super(...args);
+    return new Proxy(this, {
+      get: (target, prop, receiver) => (prop === "then" ? undefined : Reflect.get(target, prop, receiver)),
+    });
+  }
+};`;
+
+/**
  * The generated entry. It is where the Entry wrapper (ADR 0005) hooks in; for
  * now it passes an ordinary Worker straight through and bridges an
- * Effect-native one exactly as Alchemy's own entry does.
+ * Effect-native one as Alchemy's own entry does, adjusted for where celld
+ * differs from workerd.
  */
 const entrySource = (input: BuildInput) => {
   const main = JSON.stringify(toFsPath(input.main));
   if (input.external) {
     return `export * from ${main};\nexport { default } from ${main};\n`;
   }
-  const doClasses = Object.entries(input.exports)
-    .filter(([, value]) => Cloudflare.isDurableObjectExport(value))
-    .map(([name]) => name);
+  const doClasses = input.durableObjects;
   return [
     `import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";`,
     `import { makeDurableObjectBridge, makeWorkerBridge } from "alchemy/Cloudflare/Bridge";`,
     `import entrypoint from ${main};`,
+    STDIN_SHIM,
     `const meta = { entrypoint, stack: ${JSON.stringify(input.stack)} };`,
     `export default makeWorkerBridge(WorkerEntrypoint, meta);`,
     ...(doClasses.length > 0
       ? [
           `const DurableObjectBridge = makeDurableObjectBridge(DurableObject, meta);`,
+          NOT_THENABLE,
           ...doClasses.map(
             (name) =>
-              `export class ${name} extends DurableObjectBridge(${JSON.stringify(name)}) {}`,
+              `export class ${name} extends notThenable(DurableObjectBridge(${JSON.stringify(name)})) {}`,
           ),
         ]
       : []),

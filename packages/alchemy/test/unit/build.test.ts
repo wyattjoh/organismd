@@ -10,7 +10,7 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
   fqn: "Api",
   main: fixture("plain-worker.ts"),
   external: true,
-  exports: {},
+  durableObjects: [],
   compatibility: compatibility({ date: "2026-09-01" }, true),
   crons: [],
   stack: { name: "Test", stage: "unit" },

@@ -11,7 +11,10 @@ import { S3Client } from "bun";
 const PACKAGE_DIR = path.resolve(import.meta.dirname, "../..");
 const STACKS_DIR = path.join(PACKAGE_DIR, ".stacks");
 const ALCHEMY_CLI = path.join(PACKAGE_DIR, "node_modules/alchemy/bin/cli.js");
-const ORGANISM = path.join(PACKAGE_DIR, "src/index.ts");
+/**
+ * The Organism package's entry, for stacks to import.
+ */
+export const ORGANISM = path.join(PACKAGE_DIR, "src/index.ts");
 
 const required = (key: string): string => {
   const value = process.env[key];

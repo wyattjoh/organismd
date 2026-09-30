@@ -76,10 +76,13 @@ const validateProps = Effect.fn(function* (fqn: string, props: Props) {
   if (props.env !== undefined && !isEmpty(props.env)) {
     return yield* refuse(fqn, "`env` bindings are not supported yet");
   }
-  if (
-    Object.values(props.exports ?? {}).some((value) => !Cloudflare.isDurableObjectExport(value))
-  ) {
-    return yield* refuse(fqn, "Workflows are not supported");
+  // Besides its Durable Object classes, an Effect-native Worker exports its
+  // own handlers as `default`.
+  const workflow = Object.entries(props.exports ?? {}).find(([, value]) =>
+    Cloudflare.isWorkflowExport(value),
+  );
+  if (workflow !== undefined) {
+    return yield* refuse(fqn, `Workflow ${workflow[0]} is not supported`);
   }
   if (props.name !== undefined && !isScriptName(props.name)) {
     return yield* refuse(
@@ -138,7 +141,12 @@ const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly
     fqn,
     main: props.main as string,
     external,
-    exports: (props.exports ?? {}) as Record<string, unknown>,
+    // Only the class names: the exports themselves hold live constructors
+    // and services.
+    durableObjects: Object.entries(props.exports ?? {})
+      .filter(([, value]) => Cloudflare.isDurableObjectExport(value))
+      .map(([name]) => name)
+      .sort(),
     compatibility: compatibility(props.compatibility, external),
     crons: cronsOf(props, bindings),
     stack: { name: stack.name, stage: stack.stage },
