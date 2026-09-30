@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import path from "node:path";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { type BuildInput, buildWorker, compatibility } from "../../src/build.ts";
+import { type BuildInput, buildWorker, compatibility, plannedModuleName } from "../../src/build.ts";
 
 const fixture = (file: string) => path.join(import.meta.dirname, "fixtures", file);
 
@@ -34,6 +34,22 @@ describe("buildWorker", () => {
         compatibility_date: "2026-09-01",
         compatibility_flags: [],
       });
+    },
+    BUILD_TIMEOUT,
+  );
+
+  test(
+    "names the module as a plan predicts, by its file name alone",
+    async () => {
+      for (const entryFileNames of ["library/worker.js", "[name].mjs", "out/[name].js"]) {
+        const output = { entryFileNames };
+        const built = await Effect.runPromise(
+          buildWorker(input({ fqn: `Named-${entryFileNames.replace(/\W/g, "_")}`, output })),
+        );
+        expect(built.artifact.module.name).toBe(plannedModuleName(output)!);
+      }
+      expect(plannedModuleName({ entryFileNames: "library/worker.js" })).toBe("worker.js");
+      expect(plannedModuleName({ entryFileNames: "[name]-[hash].js" })).toBeUndefined();
     },
     BUILD_TIMEOUT,
   );

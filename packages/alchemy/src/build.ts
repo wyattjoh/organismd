@@ -117,9 +117,19 @@ export const compatibility = (
 export const plannedModuleName = (output: rolldown.OutputOptions | undefined) => {
   const pattern = output?.entryFileNames ?? "[name].js";
   return typeof pattern === "string" && !/\[(?!name\])[^\]]*\]/.test(pattern)
-    ? pattern.replaceAll("[name]", "entry")
+    ? moduleName(pattern.replaceAll("[name]", "entry"))
     : undefined;
 };
+
+/**
+ * The name the Artifact gives the module rolldown writes at `output`, a
+ * path in the build's output directory: its file name alone, which is where
+ * organismd materializes it.
+ *
+ * @param output - The module's path as rolldown emits it.
+ * @returns The module's name in the Artifact.
+ */
+export const moduleName = (output: string) => path.basename(output);
 
 const toFsPath = (main: string) =>
   main.startsWith("file:") ? fileURLToPath(main) : path.resolve(main);
@@ -356,7 +366,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
     typeof content === "string" ? content : new TextDecoder().decode(content);
   const base64 = (content: string | Uint8Array) => Buffer.from(content).toString("base64");
   const artifact: Artifact = {
-    module: { name: path.basename(module.path), content: text(module.content) },
+    module: { name: moduleName(module.path), content: text(module.content) },
     wasm: wasm.map((file) => ({
       name: file.path,
       content: base64(file.content),

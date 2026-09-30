@@ -373,6 +373,23 @@ describe("refuseUnsupported for a Container image naming a Worker's file", () =>
         `Worker Api: Container class Box: image ${JSON.stringify(image)} is a Dockerfile or a file path`,
       );
     }
+    // The Artifact names the module by its file name alone, so a directory
+    // in the pattern collides only with the file name.
+    for (const [image, refused] of [
+      ["worker.js", true],
+      ["library/worker.js", false],
+    ] as const) {
+      const { box, bindings } = bound(image);
+      const refusal = await sweep(
+        [worker({ build: { output: { entryFileNames: "library/worker.js" } } }), box],
+        bindings,
+      );
+      if (refused) {
+        expect(refusal).toContain(`image ${JSON.stringify(image)} is a Dockerfile or a file path`);
+      } else {
+        expect(refusal).toBeUndefined();
+      }
+    }
     const { box, bindings } = bound("worker.js");
     expect(
       await sweep([worker({ build: { output: { entryFileNames: "worker.js" } } }), box], bindings),
