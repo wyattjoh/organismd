@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 
-use super::{Error, Supervisor, remove_dir};
+use super::{Error, Supervisor};
 use crate::artifact::{self, Artifact};
+use crate::celld::log_line;
 
 /// How long a Commit waits for every Node to serve the new Version. A first
 /// Commit includes the Nodes noticing their first Deployment and starting it.
@@ -37,17 +38,9 @@ impl Supervisor {
         self.live_entry(name, |_| ())?;
 
         let artifact = self.load_artifact(id).await?;
-        let project = self.app_dir(name).join("commit");
-        let deployed = async {
-            remove_dir(&project)?;
-            artifact.materialize(name, &project)?;
-            self.celld
-                .deploy(&project, &format!("{}/{name}", self.bucket_name))
-                .await
-        }
-        .await;
-        let _ = remove_dir(&project);
-        let version = deployed
+        let version = self
+            .deploy(name, &artifact)
+            .await
             .with_context(|| format!("Commit Artifact {id} to App {name}"))
             .map_err(Error::Internal)?;
 
@@ -55,6 +48,33 @@ impl Supervisor {
         self.live_entry(name, |entry| entry.version = Some(version.clone()))?;
         self.converge(name, &version).await?;
         Ok(version)
+    }
+
+    /// Materializes the Artifact into a project directory of its own, runs
+    /// `celld deploy` on it, and removes it again.
+    async fn deploy(&self, name: &str, artifact: &Artifact) -> anyhow::Result<String> {
+        let commits = self.app_dir(name).join("commits");
+        std::fs::create_dir_all(&commits)
+            .with_context(|| format!("create {}", commits.display()))?;
+        // Removed on drop too, should this future be dropped midway.
+        let project = tempfile::TempDir::new_in(&commits)
+            .with_context(|| format!("create a project directory in {}", commits.display()))?;
+        let deployed = async {
+            artifact.materialize(name, project.path())?;
+            self.celld
+                .deploy(project.path(), &format!("{}/{name}", self.bucket_name))
+                .await
+        }
+        .await;
+        let path = project.path().to_path_buf();
+        if let Err(error) = project.close() {
+            log_line(
+                true,
+                &format!("[{name}]"),
+                &format!("organism: could not remove {}: {error}", path.display()),
+            );
+        }
+        deployed
     }
 
     async fn load_artifact(&self, id: &str) -> Result<Artifact, Error> {

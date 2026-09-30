@@ -6,18 +6,30 @@ use serde::{Deserialize, Serialize};
 /// Primary Worker's script name.
 const MAX_NAME_BYTES: usize = 63;
 const MAX_HOST_BYTES: usize = 253;
+/// The most Nodes one App may run on this host.
+const MAX_NODES: usize = 16;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct App {
     pub name: String,
     pub hosts: Vec<String>,
+    /// How many Nodes the App's Fleet runs.
+    #[serde(default = "default_nodes")]
+    pub nodes: usize,
+}
+
+fn default_nodes() -> usize {
+    1
 }
 
 impl App {
     /// Validates the App and normalizes its Hosts to lowercase, deduplicated.
     pub fn validated(mut self) -> Result<Self, String> {
         validate_name(&self.name)?;
+        if !(1..=MAX_NODES).contains(&self.nodes) {
+            return Err(format!("nodes: must be between 1 and {MAX_NODES}"));
+        }
         if self.hosts.is_empty() {
             return Err("hosts: an App must declare at least one Host".to_string());
         }
@@ -106,6 +118,7 @@ mod tests {
     fn normalizes_hosts() {
         let app = App {
             name: "shop".to_string(),
+            nodes: 1,
             hosts: vec![
                 "Shop.Example".into(),
                 "shop.example".into(),
@@ -123,8 +136,22 @@ mod tests {
             let app = App {
                 name: "shop".to_string(),
                 hosts: vec![host.to_string()],
+                nodes: 1,
             };
             assert!(app.validated().is_err(), "{host}");
         }
+    }
+
+    #[test]
+    fn bounds_the_node_count() {
+        let app = |nodes| App {
+            name: "shop".to_string(),
+            hosts: vec!["shop.test".to_string()],
+            nodes,
+        };
+        assert!(app(1).validated().is_ok());
+        assert!(app(MAX_NODES).validated().is_ok());
+        assert!(app(0).validated().is_err());
+        assert!(app(MAX_NODES + 1).validated().is_err());
     }
 }

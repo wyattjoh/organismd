@@ -15,9 +15,6 @@ use crate::app::App;
 use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, log_line};
 
-/// Every App runs one Node until Node counts arrive with the supervision
-/// policy.
-const NODES_PER_APP: usize = 1;
 /// How often a Node whose public port was taken is moved to a new one before
 /// organismd gives up on it.
 const PORT_COLLISION_RESTARTS: u32 = 3;
@@ -123,8 +120,8 @@ impl Supervisor {
         let app_dir = self.app_dir(&app.name);
         remove_dir(&app_dir).map_err(Error::Internal)?;
         let mut allocated = allocated_ports(&apps);
-        let mut nodes = Vec::with_capacity(NODES_PER_APP);
-        for index in 0..NODES_PER_APP {
+        let mut nodes = Vec::with_capacity(app.nodes);
+        for index in 0..app.nodes {
             match self.spawn_node(&app, index, &mut allocated) {
                 Ok(node) => nodes.push(Arc::new(node)),
                 Err(error) => {
@@ -197,8 +194,11 @@ impl Supervisor {
     }
 
     /// Drains the App's Nodes, then deletes its data directories and Prefix.
+    /// A Commit in progress finishes first, so nothing is removed while
+    /// celld deploy writes; marking the App deleting refuses new Commits and
+    /// ends the running one's wait for its Nodes.
     pub async fn delete(&self, name: &str) -> Result<(), Error> {
-        let nodes = {
+        let commit = {
             let mut apps = self.apps.lock().unwrap();
             let entry = apps
                 .get_mut(name)
@@ -209,8 +209,17 @@ impl Supervisor {
                 )));
             }
             entry.deleting = true;
-            entry.nodes.clone()
+            entry.commit.clone()
         };
+        let _commit = commit.lock().await;
+        // Read after the Commit ends: no Node is replaced once deleting is set.
+        let nodes = self
+            .apps
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|entry| entry.nodes.clone())
+            .unwrap_or_default();
         futures::future::join_all(nodes.iter().map(|node| node.stop())).await;
 
         let removed = async {

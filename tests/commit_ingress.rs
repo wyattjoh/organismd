@@ -3,8 +3,12 @@
 
 mod harness;
 
-use harness::{Daemon, Harness};
+use std::time::Duration;
+
+use harness::{Daemon, Harness, wait_until};
 use serde_json::{Value, json};
+
+const NODE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn create_app(daemon: &Daemon, name: &str, hosts: &[&str]) {
     let (status, body) = daemon.request(
@@ -182,4 +186,131 @@ fn refuses_invalid_artifacts_and_commits() {
     );
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], Value::Null);
+}
+
+/// A Worker that answers with an id it picks on its first request, so
+/// responses tell apart the Nodes that served them.
+fn identifier() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": "let id; export default { fetch() { id ??= crypto.randomUUID(); return new Response(id); } };",
+        },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+/// Resumes a stopped process however the test ends, so organismd can
+/// still drain it.
+struct Resume(u32);
+
+impl Drop for Resume {
+    fn drop(&mut self) {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe {
+            libc::kill(self.0 as libc::pid_t, libc::SIGCONT);
+        }
+    }
+}
+
+#[test]
+fn ingress_takes_turns_across_healthy_nodes_only() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let (status, app) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "pair", "hosts": ["pair.test"], "nodes": 2 })),
+    );
+    assert_eq!(status, 201, "{app}");
+    let nodes = app["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2, "{app}");
+    assert_eq!(nodes[0]["id"], "pair.0");
+    assert_eq!(nodes[1]["id"], "pair.1");
+    assert_ne!(nodes[0]["publicPort"], nodes[1]["publicPort"]);
+    assert!(daemon.data_dir.join("apps/pair/nodes/0").is_dir());
+    assert!(daemon.data_dir.join("apps/pair/nodes/1").is_dir());
+
+    let artifact = stage(&daemon, identifier());
+    commit(&daemon, "pair", &artifact);
+
+    let served: Vec<String> = (0..6)
+        .map(|_| {
+            let (status, body) = daemon.ingress("pair.test", "/");
+            assert_eq!(status, 200, "{body}");
+            body
+        })
+        .collect();
+    for turn in 0..4 {
+        assert_ne!(served[turn], served[turn + 1], "{served:?}");
+        assert_eq!(served[turn], served[turn + 2], "{served:?}");
+    }
+
+    // A Node that stops answering celld's health endpoint gets no traffic.
+    let frozen = app["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe {
+        libc::kill(frozen as libc::pid_t, libc::SIGSTOP);
+    }
+    let _resume = Resume(frozen);
+    wait_until("Node 0 to turn unhealthy", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/pair", None);
+        (app["nodes"][0]["healthy"] == false && app["nodes"][1]["healthy"] == true).then_some(())
+    });
+    let remaining: Vec<String> = (0..4)
+        .map(|_| {
+            let (status, body) = daemon.ingress("pair.test", "/");
+            assert_eq!(status, 200, "{body}");
+            body
+        })
+        .collect();
+    assert!(
+        remaining.iter().all(|id| id == &remaining[0]),
+        "{remaining:?}"
+    );
+    assert!(served.contains(&remaining[0]), "{remaining:?} {served:?}");
+}
+
+#[test]
+fn deleting_an_app_waits_for_its_commit() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    create_app(&daemon, "race", &["race.test"]);
+    let artifact = stage(&daemon, greeter("racing"));
+
+    let (committed, deleted) = std::thread::scope(|scope| {
+        let committing = scope.spawn(|| {
+            daemon.request(
+                "POST",
+                "/apps/race/commit",
+                Some(json!({ "artifact": artifact })),
+            )
+        });
+        // Delete once the Commit has begun its deploy.
+        wait_until("the Commit to start", NODE_TIMEOUT, || {
+            daemon
+                .data_dir
+                .join("apps/race/commits")
+                .is_dir()
+                .then_some(())
+        });
+        let deleted = daemon.request("DELETE", "/apps/race", None);
+        (committing.join().unwrap(), deleted)
+    });
+
+    assert_eq!(deleted.0, 204, "{}", deleted.1);
+    assert!(
+        committed.0 == 200 || committed.0 == 409,
+        "{committed:?}\n{}",
+        daemon.logs()
+    );
+    // Nothing the Commit wrote outlives the App.
+    assert_eq!(bucket.keys("race"), Vec::<String>::new());
+    assert!(!daemon.data_dir.join("apps/race").exists());
+    let (status, _) = daemon.request("GET", "/apps/race", None);
+    assert_eq!(status, 404);
+    let (status, _) = daemon.ingress("race.test", "/");
+    assert_eq!(status, 404);
 }
