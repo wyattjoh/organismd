@@ -103,13 +103,10 @@ fn operator_commands_run_against_the_apps_fleet() {
         "{stdout}"
     );
     // diagnose's exit code summarizes its verdicts, and reaches the caller
-    // unchanged.
-    let direct = direct_celld(&harness, &bucket, "shop", &["diagnose", "--json"]);
-    assert_eq!(
-        diagnosed.status.code(),
-        direct.status.code(),
-        "{diagnosed:?}"
-    );
+    // unchanged. It is checked against this run's own verdicts rather than a
+    // second diagnose, whose peer probes may time out differently under load.
+    let failed = checks.iter().any(|check| check["verdict"] == "fail");
+    assert_eq!(diagnosed.status.success(), !failed, "{diagnosed:?}");
 
     let put = daemon.organismctl(&[
         "celld", "shop", "--", "kv", "put", NAMESPACE, "greeting", "hi there",

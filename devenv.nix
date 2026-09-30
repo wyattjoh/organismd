@@ -3,8 +3,12 @@
 let
   # Each checkout gets its own MinIO ports so several worktrees can run
   # `devenv test` or `devenv up` at once. The API port is derived from the
-  # checkout path (an even port in 20000-39998) and the console takes the next
+  # checkout path (an even port in 20000-32764) and the console takes the next
   # one; ORGANISM_MINIO_PORT overrides the API port.
+  #
+  # Both stay below Linux's ephemeral range (32768-60999). A port inside it can
+  # be handed to a client connecting to it while MinIO is down, so the client
+  # connects to itself, and the stuck socket then keeps MinIO from binding.
   #
   # The ports are strict: devenv's allocator never moves them, so the service,
   # MINIO_PORT, the `mc` alias and a shell entered before startup always agree.
@@ -15,7 +19,7 @@ let
     if minioOverride != "" then
       lib.toInt minioOverride
     else
-      20000 + 2 * lib.mod (lib.fromHexString (builtins.substring 0 8 rootHash)) 10000;
+      20000 + 2 * lib.mod (lib.fromHexString (builtins.substring 0 8 rootHash)) 6383;
   minioConsolePort = minioPort + 1;
   minioAddress = port: "127.0.0.1:${toString port}";
 
@@ -70,7 +74,24 @@ in
   # Ignore devenv's port allocator, which would move MinIO to the next free port
   # without telling a shell that is already open. The module still asks it for
   # ports, but nothing below uses the answer.
+  #
+  # That includes readiness. Without a probe, devenv counts MinIO ready once
+  # its allocated ports accept connections, and the allocator moves them when
+  # the fixed ports are busy while devenv evaluates (say, MinIO is still up for
+  # another command in this checkout). MinIO then never looked ready, and since
+  # devenv waits for a process to become ready before stopping it, `devenv test`
+  # hung after its steps until something killed it. The probe checks the port
+  # MinIO really binds, so the steps also start only once MinIO serves, and its
+  # deadline turns a MinIO that never comes up into a prompt failure.
   processes.minio.exec = lib.mkForce "${minioStart}";
+  processes.minio.ready = {
+    http.get = {
+      port = minioPort;
+      path = "/minio/health/live";
+    };
+    period = 1;
+    timeout = 30;
+  };
   env.MINIO_PORT = lib.mkForce minioPort;
   env.MINIO_CONSOLE_PORT = lib.mkForce minioConsolePort;
 

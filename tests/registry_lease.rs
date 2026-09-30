@@ -256,21 +256,36 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
     create_app(&daemon, "shop");
     running_node(&daemon, "shop");
     bucket.put("shop/data", "kept");
-
-    // The bucket stops answering organismd, so its lease renewals hang until
-    // the fence fires, while a delete is under way.
-    proxy.stall();
     let record = bucket
         .get("_organism/apps/shop.json")
         .expect("shop's record");
     let mut keys = bucket.keys("shop");
     keys.sort();
+
+    // The bucket stops answering organismd, so its lease renewals hang until
+    // the fence fires, while a delete is under way. The delete is connected
+    // before the stall and sent right after it: the fence is at least half a
+    // TTL away, but slow `mc` calls in between used to outlast it.
     let mut delete = UnixStream::connect(&daemon.socket).expect("connect to organismd");
+    proxy.stall();
     write!(
         delete,
         "DELETE /apps/shop HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     )
     .unwrap();
+    // The delete is under way, before the fence, once a create of the same
+    // name is refused as still being deleted: that refusal touches no bucket.
+    wait_until("shop's delete to start", LEASE_TTL / 2, || {
+        let (status, body) = daemon.request(
+            "POST",
+            "/apps",
+            Some(json!({ "name": "shop", "hosts": ["shop.test"] })),
+        );
+        assert_eq!(status, 409, "{body}");
+        body.to_string()
+            .contains("still being deleted")
+            .then_some(())
+    });
     daemon.wait_for_log("killing every Node", LEASE_TTL * 2);
 
     // Once the bucket answers again, nothing organismd started before the
