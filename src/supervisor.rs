@@ -73,8 +73,6 @@ struct Entry {
     created: u64,
     /// The Version of the App's last Commit.
     version: Option<String>,
-    /// The App token that Version's Deployment carries, if any.
-    token: Option<String>,
     /// Ingress's round-robin position among the App's healthy Nodes.
     next_node: AtomicUsize,
     /// Held for the whole of a Commit or a change to the App's Nodes, so
@@ -206,7 +204,6 @@ impl Supervisor {
         let record = Record {
             app,
             version: None,
-            token: None,
             created: self.next_created(),
             deleting: false,
         };
@@ -225,7 +222,13 @@ impl Supervisor {
     /// delete of every App whose record is a tombstone. An App that fails to
     /// start is reported and skipped; it stays in the Registry. Stops once
     /// the Bucket lease's fence fires.
-    pub async fn restore(self: &Arc<Self>, records: Vec<Record>) {
+    pub async fn restore(self: &Arc<Self>, mut records: Vec<Record>) {
+        // A Commit interrupted after celld published its Deployment (a crash,
+        // a lost lease, or a Registry write that failed) leaves the record
+        // behind what the App serves; the served Deployment wins.
+        for record in records.iter_mut().filter(|record| !record.deleting) {
+            self.adopt_served_version(record).await;
+        }
         // New Apps number above every restored one, so a Host claim still
         // goes to the App created last, whatever order the records list in.
         if let Some(newest) = records.iter().map(|record| record.created).max() {
@@ -806,7 +809,6 @@ impl Entry {
             deleting: false,
             created: record.created,
             version: record.version,
-            token: record.token,
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
             operators: watch::Sender::new(false),
@@ -818,7 +820,6 @@ impl Entry {
         Record {
             app: self.app.clone(),
             version: self.version.clone(),
-            token: self.token.clone(),
             created: self.created,
             deleting: false,
         }

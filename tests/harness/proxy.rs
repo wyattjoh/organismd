@@ -16,6 +16,8 @@ pub struct Proxy {
     stalled: Arc<AtomicBool>,
     /// Holds only the requests that mention these bytes, such as one key.
     held: Held,
+    /// Answers the requests that mention these bytes with a 403.
+    refused: Held,
 }
 
 type Held = Arc<Mutex<Option<Vec<u8>>>>;
@@ -33,19 +35,22 @@ impl Harness {
             .to_string();
         let stalled = Arc::new(AtomicBool::new(false));
         let held = Held::default();
-        let (state, holding) = (stalled.clone(), held.clone());
+        let refused = Held::default();
+        let (state, holding, refusing) = (stalled.clone(), held.clone(), refused.clone());
         thread::spawn(move || {
             for client in listener.incoming().map_while(Result::ok) {
                 let upstream = upstream.clone();
                 let stalled = state.clone();
                 let held = holding.clone();
-                thread::spawn(move || relay(client, &upstream, stalled, held));
+                let refused = refusing.clone();
+                thread::spawn(move || relay(client, &upstream, stalled, held, refused));
             }
         });
         Proxy {
             endpoint,
             stalled,
             held,
+            refused,
         }
     }
 }
@@ -71,9 +76,15 @@ impl Proxy {
     pub fn release_held(&self) {
         *self.held.lock().unwrap() = None;
     }
+
+    /// Answers every request whose bytes contain `needle` with a 403, as a
+    /// bucket that refuses writes to one object; `None` stops refusing.
+    pub fn refuse_matching(&self, needle: Option<&str>) {
+        *self.refused.lock().unwrap() = needle.map(|needle| needle.as_bytes().to_vec());
+    }
 }
 
-fn relay(client: TcpStream, upstream: &str, stalled: Arc<AtomicBool>, held: Held) {
+fn relay(client: TcpStream, upstream: &str, stalled: Arc<AtomicBool>, held: Held, refused: Held) {
     if stalled.load(Ordering::SeqCst) {
         wait_while_stalled(&stalled);
         let _ = client.shutdown(Shutdown::Both);
@@ -89,7 +100,7 @@ fn relay(client: TcpStream, upstream: &str, stalled: Arc<AtomicBool>, held: Held
         let ends = [client.try_clone().unwrap(), server.try_clone().unwrap()];
         thread::spawn(move || pump(server_in, client, &stalled, None, &ends))
     };
-    pump(client_in, server, &stalled, Some(&held), &ends);
+    pump(client_in, server, &stalled, Some((&held, &refused)), &ends);
     let _ = reverse.join();
 }
 
@@ -101,7 +112,7 @@ fn pump(
     mut from: TcpStream,
     mut to: TcpStream,
     stalled: &AtomicBool,
-    held: Option<&Held>,
+    requests: Option<(&Held, &Held)>,
     ends: &[TcpStream; 2],
 ) {
     let mut buffer = [0; 64 * 1024];
@@ -114,7 +125,19 @@ fn pump(
             wait_while_stalled(stalled);
             break;
         }
-        if let Some(held) = held
+        if let Some((_, refused)) = requests
+            && matches(refused, &buffer[..read])
+        {
+            let body = "<Error><Code>AccessDenied</Code><Message>refused by the test proxy</Message></Error>";
+            let mut client = &ends[0];
+            let _ = write!(
+                client,
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            break;
+        }
+        if let Some((held, _)) = requests
             && matches(held, &buffer[..read])
         {
             while matches(held, &buffer[..read]) {

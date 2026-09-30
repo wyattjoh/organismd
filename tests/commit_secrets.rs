@@ -236,3 +236,169 @@ fn a_commit_that_brokers_secrets_needs_a_broker() {
     let (status, _) = daemon.request("POST", "/apps/shop/tokens/cleanup", None);
     assert_eq!(status, 409);
 }
+
+/// How a Commit is interrupted after celld published its Deployment but
+/// before organismd recorded it in the Registry.
+#[derive(Clone, Copy, Debug)]
+enum Interruption {
+    /// organismd is killed.
+    Crash,
+    /// organismd loses its Bucket lease and stops.
+    LeaseLoss,
+    /// The Registry write fails, and organismd carries on.
+    RegistryFailure,
+}
+
+const LEASE_TTL: Duration = Duration::from_secs(6);
+const SKEW_MARGIN: Duration = Duration::from_secs(1);
+const REGISTRY_KEY: &str = "_organism/apps/shop";
+
+/// The Version celld serves for `app`, from its pointer in the Prefix.
+fn served_version(bucket: &TestBucket, app: &str) -> Option<String> {
+    let pointer: Value =
+        serde_json::from_str(&bucket.get(&format!("{app}/deploy/current.json"))?).unwrap();
+    Some(pointer["version"].as_str().unwrap().to_string())
+}
+
+/// Sends a Commit on its own connection, so the test can interrupt the
+/// daemon while it runs, and returns the response's status line, if any.
+fn send_commit(socket: &std::path::Path, artifact: &str) -> String {
+    use std::io::{Read, Write};
+    let body = commit_request(artifact).to_string();
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    write!(
+        stream,
+        "POST /apps/shop/commit HTTP/1.1\r\nHost: organismd\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    response.lines().next().unwrap_or_default().to_string()
+}
+
+fn interrupted_commit(interruption: Interruption, first: bool) {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    // A successor must serve the broker at the URL the Deployment carries.
+    let listen = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().to_string()
+    };
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        secrets_identity: Some(identity.clone()),
+        secrets_listen: Some(listen.clone()),
+        lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    create(&daemon, "shop");
+    if !first {
+        commit(&daemon, "shop", &fetcher(&daemon, "first"));
+    }
+    let before = served_version(&bucket, "shop");
+    let second = fetcher(&daemon, "second");
+
+    match interruption {
+        Interruption::Crash | Interruption::LeaseLoss => proxy.hold_matching(REGISTRY_KEY),
+        Interruption::RegistryFailure => proxy.refuse_matching(Some(REGISTRY_KEY)),
+    }
+    let socket = daemon.socket.clone();
+    let committing = std::thread::spawn(move || send_commit(&socket, &second));
+    let published = wait_until("celld to publish the Deployment", NODE_TIMEOUT, || {
+        served_version(&bucket, "shop").filter(|version| Some(version) != before.as_ref())
+    });
+
+    let live = match interruption {
+        Interruption::Crash => {
+            daemon.kill();
+            let _ = committing.join();
+            proxy.release_held();
+            std::thread::sleep(LEASE_TTL + SKEW_MARGIN);
+            harness.daemon_with(&bucket, config())
+        }
+        Interruption::LeaseLoss => {
+            bucket.put(
+                "_organism/lease.json",
+                r#"{"holder":"another daemon","expiresAt":99999999999999}"#,
+            );
+            daemon.wait(LEASE_TTL * 2);
+            let _ = committing.join();
+            proxy.release_held();
+            // The other daemon lets go, so a successor takes over at once.
+            bucket.put(
+                "_organism/lease.json",
+                r#"{"holder":"another daemon","expiresAt":0}"#,
+            );
+            harness.daemon_with(&bucket, config())
+        }
+        Interruption::RegistryFailure => {
+            let status = committing.join().unwrap();
+            assert!(status.contains(" 500 "), "{status}\n{}", daemon.logs());
+            proxy.refuse_matching(None);
+            daemon
+        }
+    };
+
+    // The published Deployment is served, and its token fetches.
+    let mut last = (0, String::new());
+    let served = std::time::Instant::now() + NODE_TIMEOUT;
+    while last != (200, "second sk-canary".to_string()) {
+        assert!(
+            std::time::Instant::now() < served,
+            "the published Deployment never served: {last:?}\n{}",
+            live.logs()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        last = live.ingress("shop.test", "/");
+    }
+    // Cleanup keeps the served Deployment's token and revokes the rest.
+    let (status, body) = live.request("POST", "/apps/shop/tokens/cleanup", None);
+    assert_eq!(status, 200, "{body}\n{}", live.logs());
+    assert_eq!(
+        live.ingress("shop.test", "/"),
+        (200, "second sk-canary".to_string())
+    );
+    assert_eq!(tokens(&bucket, "shop"), (1, 0), "{interruption:?}");
+    // A restored App adopts the Version celld serves.
+    if !matches!(interruption, Interruption::RegistryFailure) {
+        let (_, app) = live.request("GET", "/apps/shop", None);
+        assert_eq!(app["version"].as_str(), Some(published.as_str()), "{app}");
+    }
+}
+
+#[test]
+fn a_first_commit_interrupted_by_a_crash_keeps_its_served_token() {
+    interrupted_commit(Interruption::Crash, true);
+}
+
+#[test]
+fn a_later_commit_interrupted_by_a_crash_keeps_its_served_token() {
+    interrupted_commit(Interruption::Crash, false);
+}
+
+#[test]
+fn a_first_commit_interrupted_by_a_lost_lease_keeps_its_served_token() {
+    interrupted_commit(Interruption::LeaseLoss, true);
+}
+
+#[test]
+fn a_later_commit_interrupted_by_a_lost_lease_keeps_its_served_token() {
+    interrupted_commit(Interruption::LeaseLoss, false);
+}
+
+#[test]
+fn a_first_commit_whose_registry_write_fails_keeps_its_served_token() {
+    interrupted_commit(Interruption::RegistryFailure, true);
+}
+
+#[test]
+fn a_later_commit_whose_registry_write_fails_keeps_its_served_token() {
+    interrupted_commit(Interruption::RegistryFailure, false);
+}

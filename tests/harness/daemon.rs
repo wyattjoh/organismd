@@ -35,6 +35,9 @@ pub struct DaemonConfig {
     pub api_token: Option<String>,
     /// Broker secrets on a loopback port, with this age identity.
     pub secrets_identity: Option<String>,
+    /// The broker's address; unset picks a free port. Pin it across a
+    /// restart, as Deployments carry the broker's URL.
+    pub secrets_listen: Option<String>,
     /// Further variables in organismd's own environment.
     pub env: Vec<(String, String)>,
 }
@@ -48,6 +51,7 @@ impl Default for DaemonConfig {
             endpoint: None,
             api_token: None,
             secrets_identity: None,
+            secrets_listen: None,
             env: Vec::new(),
         }
     }
@@ -188,7 +192,8 @@ impl Harness {
             "budget": { "memoryMb": 2048, "placementWeight": 64 },
         });
         if config.secrets_identity.is_some() {
-            body["secrets"] = json!({ "listen": "127.0.0.1:0" });
+            let listen = config.secrets_listen.as_deref().unwrap_or("127.0.0.1:0");
+            body["secrets"] = json!({ "listen": listen });
         }
         if let Some(ttl) = config.lease_ttl_seconds {
             body["lease"] = json!({ "ttlSeconds": ttl });

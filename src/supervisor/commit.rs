@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow};
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{Error, Supervisor};
 use crate::artifact::{self, Artifact};
 use crate::celld::log_line;
 use crate::lease;
+use crate::registry::Record;
+use crate::secrets;
 
 /// A Commit's request for an App token: the vars the broker's URL and the
 /// token go in.
@@ -29,6 +32,30 @@ pub struct Committed {
     /// Revoking superseded App tokens failed; `POST
     /// /apps/{name}/tokens/cleanup` retries it.
     pub revoke_pending: bool,
+}
+
+/// The Deployment celld serves for an App.
+struct Served {
+    version: String,
+    /// The ids of the App tokens it carries.
+    tokens: Vec<String>,
+}
+
+/// Collects the id of every App token anywhere in `value`, such as a
+/// manifest's `plain_text` bindings.
+fn collect_tokens(value: &Value, tokens: &mut Vec<String>) {
+    match value {
+        Value::String(text) if secrets::well_formed(text) => {
+            if let Some((id, _)) = text.split_once('.') {
+                tokens.push(id.to_string());
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_tokens(item, tokens)),
+        Value::Object(fields) => fields
+            .values()
+            .for_each(|field| collect_tokens(field, tokens)),
+        _ => {}
+    }
 }
 
 /// How long a Commit waits for every Node to serve the new Version. A first
@@ -54,11 +81,11 @@ impl Supervisor {
     /// it.
     ///
     /// With `secrets`, the Commit issues an App token for the Deployment and
-    /// adds the broker's URL and the token as the vars it names. The token is
-    /// recorded with the Version, and once every Node serves that Version
-    /// the tokens earlier Commits issued are revoked. All of it runs under
-    /// the App's Commit lock, so no other Commit or cleanup interleaves; a
-    /// Commit that fails revokes nothing, because its Deployment may be live.
+    /// adds the broker's URL and the token as the vars it names. Once every
+    /// Node serves the new Version, the tokens earlier Commits issued are
+    /// revoked. All of it runs under the App's Commit lock, so no other
+    /// Commit or cleanup interleaves; a Commit that fails revokes nothing,
+    /// because its Deployment may be live.
     pub async fn commit(
         &self,
         name: &str,
@@ -73,31 +100,27 @@ impl Supervisor {
 
         let artifact = self.load_artifact(id).await?;
         let mut vars = vars.clone();
-        let token = match secrets {
-            None => None,
-            Some(secrets) => {
-                for var in [&secrets.url_var, &secrets.token_var] {
-                    if vars.contains_key(var) || secrets.url_var == secrets.token_var {
-                        return Err(Error::Invalid(format!(
-                            "secrets: the var {var} is set twice"
-                        )));
-                    }
+        if let Some(secrets) = secrets {
+            for var in [&secrets.url_var, &secrets.token_var] {
+                if vars.contains_key(var) || secrets.url_var == secrets.token_var {
+                    return Err(Error::Invalid(format!(
+                        "secrets: the var {var} is set twice"
+                    )));
                 }
-                let held = self.broker_lock(name).await?;
-                self.live_entry(name, |_| ())?;
-                let issued = self
-                    .secrets
-                    .issue(&held, name, true)
-                    .await
-                    .map_err(Error::Internal)?;
-                let url = issued.url.ok_or_else(|| {
-                    Error::Conflict("the secret broker has no URL to hand out".to_string())
-                })?;
-                vars.insert(secrets.url_var.clone(), url);
-                vars.insert(secrets.token_var.clone(), issued.token);
-                Some(issued.id)
             }
-        };
+            let held = self.broker_lock(name).await?;
+            self.live_entry(name, |_| ())?;
+            let issued = self
+                .secrets
+                .issue(&held, name, true)
+                .await
+                .map_err(Error::Internal)?;
+            let url = issued.url.ok_or_else(|| {
+                Error::Conflict("the secret broker has no URL to hand out".to_string())
+            })?;
+            vars.insert(secrets.url_var.clone(), url);
+            vars.insert(secrets.token_var.clone(), issued.token);
+        }
         let artifact = artifact.with_vars(&vars).map_err(Error::Invalid)?;
         // celld deploy writes to the bucket, so it is killed the moment the
         // Bucket lease's fence fires.
@@ -107,23 +130,19 @@ impl Supervisor {
             .map_err(Error::Internal)?;
 
         // The Deployment is the App's now, whether or not every Node adopts it.
+        // A record that can't be written fails the Commit: the Deployment
+        // is live regardless, so nothing is revoked, and a restarted daemon
+        // adopts the Version celld serves.
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
-            entry.token = token.clone();
             entry.record()
         })?;
-        if let Err(error) = self.registry.put(&record).await {
-            log_line(
-                true,
-                &format!("[{name}]"),
-                &format!("organism: could not record Version {version} in the Registry: {error:#}"),
-            );
-        }
+        let recorded = self.registry.put(&record).await;
         self.converge(name, &version).await?;
-        let revoke_pending = self
-            .revoke_superseded_tokens(name, token.as_deref())
-            .await
-            .is_err();
+        recorded
+            .with_context(|| format!("record Version {version} of App {name} in the Registry"))
+            .map_err(Error::Internal)?;
+        let revoke_pending = self.revoke_superseded_tokens(name).await.is_err();
         Ok(Committed {
             version,
             revoke_pending,
@@ -131,47 +150,114 @@ impl Supervisor {
     }
 
     /// Revokes the App tokens Commits issued for Deployments the App no
-    /// longer serves, once every Node serves the Version of its last Commit,
-    /// and returns how many it revoked. Runs under the App's Commit lock.
+    /// longer serves, and returns how many it revoked. Runs under the App's
+    /// Commit lock.
     pub async fn clean_up_tokens(&self, name: &str) -> Result<usize, Error> {
         let lock = self.live_entry(name, |entry| entry.commit.clone())?;
         let _committing = lock.lock().await;
-        let (version, token) =
-            self.live_entry(name, |entry| (entry.version.clone(), entry.token.clone()))?;
+        self.live_entry(name, |_| ())?;
         if !self.secrets.configured() {
             // Refused the same way every other broker route is.
             self.broker_lock(name).await?;
         }
-        if let Some(version) = &version {
-            self.converge(name, version).await?;
-        }
-        self.revoke_superseded_tokens(name, token.as_deref()).await
+        self.revoke_superseded_tokens(name).await
     }
 
-    /// Revokes every Commit-issued token of the App except `keep`, the one
-    /// its served Version carries. Callers hold the App's Commit lock and
-    /// have seen every Node serve that Version.
-    async fn revoke_superseded_tokens(
-        &self,
-        name: &str,
-        keep: Option<&str>,
-    ) -> Result<usize, Error> {
+    /// Revokes every Commit-issued token of the App except those the
+    /// Deployment celld serves carries. Which Deployment that is comes from
+    /// celld's own pointer in the Prefix, never from organismd's records, so
+    /// an interrupted Commit can't make a live token look superseded; every
+    /// Node must serve it first, so none still runs an older one. Anything
+    /// unknown (a pointer or manifest that can't be read) revokes nothing.
+    /// Callers hold the App's Commit lock.
+    async fn revoke_superseded_tokens(&self, name: &str) -> Result<usize, Error> {
         if !self.secrets.configured() {
             return Ok(0);
         }
+        let served = self
+            .served_deployment(name)
+            .await
+            .map_err(|error| self.revocation_failed(name, error))?;
+        let keep = match served {
+            None => Vec::new(),
+            Some(served) => {
+                self.converge(name, &served.version).await?;
+                served.tokens
+            }
+        };
         let held = self.secrets.lock(name).await;
         self.live_entry(name, |_| ())?;
         self.secrets
-            .revoke_managed_but(&held, name, keep)
+            .revoke_managed_but(&held, name, &keep)
             .await
-            .map_err(|error| {
-                log_line(
-                    true,
-                    &format!("[{name}]"),
-                    &format!("organism: could not revoke superseded App tokens: {error:#}"),
-                );
-                Error::Internal(error)
-            })
+            .map_err(|error| self.revocation_failed(name, error))
+    }
+
+    fn revocation_failed(&self, name: &str, error: anyhow::Error) -> Error {
+        log_line(
+            true,
+            &format!("[{name}]"),
+            &format!("organism: could not revoke superseded App tokens: {error:#}"),
+        );
+        Error::Internal(error)
+    }
+
+    /// The Deployment celld serves for the App, from `deploy/current.json`
+    /// in its Prefix, with the ids of the App tokens its manifest carries;
+    /// `None` when it serves none yet.
+    async fn served_deployment(&self, name: &str) -> anyhow::Result<Option<Served>> {
+        let Some(pointer) = self
+            .bucket
+            .get(&format!("{name}/deploy/current.json"))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let pointer: Value = serde_json::from_slice(&pointer)
+            .with_context(|| format!("read App {name}'s deploy pointer"))?;
+        let (Some(version), Some(prefix)) =
+            (pointer["version"].as_str(), pointer["prefix"].as_str())
+        else {
+            anyhow::bail!("App {name}'s deploy pointer names no Version and prefix");
+        };
+        let manifest = self
+            .bucket
+            .get(&format!("{name}/{prefix}/manifest.json"))
+            .await?
+            .with_context(|| format!("App {name}'s served Deployment has no manifest"))?;
+        let manifest: Value = serde_json::from_slice(&manifest)
+            .with_context(|| format!("read App {name}'s served manifest"))?;
+        let mut tokens = Vec::new();
+        collect_tokens(&manifest, &mut tokens);
+        Ok(Some(Served {
+            version: version.to_string(),
+            tokens,
+        }))
+    }
+
+    /// Sets `record`'s Version to the one celld serves, rewriting the record
+    /// when they differ. A pointer that can't be read leaves it as it was.
+    pub(super) async fn adopt_served_version(&self, record: &mut Record) {
+        let name = record.app.name.clone();
+        let served = match self.served_deployment(&name).await {
+            Ok(served) => served.map(|served| served.version),
+            Err(error) => {
+                eprintln!("organismd: could not read the Deployment App {name} serves: {error:#}");
+                return;
+            }
+        };
+        if served.is_none() || served == record.version {
+            return;
+        }
+        eprintln!(
+            "organismd: App {name} serves Version {}, not its recorded {}; adopting it",
+            served.as_deref().unwrap_or("-"),
+            record.version.as_deref().unwrap_or("-"),
+        );
+        record.version = served;
+        if let Err(error) = self.registry.put(record).await {
+            eprintln!("organismd: could not record App {name}'s served Version: {error:#}");
+        }
     }
 
     /// Materializes the Artifact into a project directory of its own, runs

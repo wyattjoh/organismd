@@ -187,21 +187,21 @@ impl Broker {
         Ok(true)
     }
 
-    /// Revokes every token of `app` that a Commit issued, except `keep`,
-    /// and returns how many it revoked. Tokens issued through the API are
-    /// left alone.
+    /// Revokes every token of `app` that a Commit issued, except those in
+    /// `keep`, and returns how many it revoked. Tokens issued through the
+    /// API are left alone.
     pub async fn revoke_managed_but(
         &self,
         _held: &Held,
         app: &str,
-        keep: Option<&str>,
+        keep: &[String],
     ) -> anyhow::Result<usize> {
         self.identity()?;
         let mut tokens = self.tokens(app).await?;
         let before = tokens.tokens.len();
         tokens
             .tokens
-            .retain(|held| !held.managed || Some(held.id.as_str()) == keep);
+            .retain(|held| !held.managed || keep.contains(&held.id));
         let revoked = before - tokens.tokens.len();
         if revoked > 0 {
             self.put_tokens(app, &tokens).await?;
