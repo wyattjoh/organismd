@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { App, AppLive, AppLocal } from "./app.ts";
-import { BucketLive, DatabaseLive, NamespaceLive, QueueLive } from "./resources.ts";
+import { BucketLive, ConsumerLive, DatabaseLive, NamespaceLive, QueueLive } from "./resources.ts";
 import { WorkerLive } from "./worker.ts";
 
 /**
@@ -53,8 +53,8 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
 /**
  * Providers that deploy a stack's `Cloudflare.Worker` and `Organism.App`
  * resources to an Organism, with identity-only providers for the KV
- * namespaces, D1 databases, Queues, and R2 buckets its Workers bind. Swap
- * them in for `Cloudflare.providers()`.
+ * namespaces, D1 databases, Queues, Queue Consumers, and R2 buckets its
+ * Workers use. Swap them in for `Cloudflare.providers()`.
  *
  * Live mode reads organismd's API URL from `ORGANISM_URL` and its bearer token
  * from `ORGANISM_API_TOKEN`. `alchemy dev` runs on Alchemy's stock local
@@ -73,6 +73,7 @@ export const providers = () =>
       Cloudflare.KV.Namespace,
       Cloudflare.D1.Database,
       Cloudflare.Queues.Queue,
+      Cloudflare.Queues.Consumer,
       Cloudflare.R2.Bucket,
     ]),
   ).pipe(
@@ -93,6 +94,10 @@ export const providers = () =>
         ProviderLayer.dual(Cloudflare.Queues.Queue, {
           live: () => QueueLive(),
           local: () => stockLocal(Cloudflare.Queues.Queue, Cloudflare.Queues.QueueProvider()),
+        }),
+        ProviderLayer.dual(Cloudflare.Queues.Consumer, {
+          live: () => ConsumerLive(),
+          local: () => stockLocal(Cloudflare.Queues.Consumer, Cloudflare.Queues.ConsumerProvider()),
         }),
         ProviderLayer.dual(Cloudflare.R2.Bucket, {
           live: () => BucketLive(),

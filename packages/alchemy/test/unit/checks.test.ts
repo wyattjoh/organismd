@@ -3,6 +3,7 @@ import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Redacted from "effect/Redacted";
 import { refuseUnsupported } from "../../src/checks.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
@@ -79,11 +80,97 @@ describe("refuseUnsupported", () => {
     expect(await sweep([worker({ routes: Output.literal([{ pattern: "a/*" }]) })])).toContain(
       "Worker Api: `routes` is not supported",
     );
-    expect(await sweep([worker({ env: { GREETING: pending } })])).toContain(
-      "Worker Api: `env` bindings are not supported yet",
-    );
   });
 
+  test("allows string env values and refuses secrets and structured ones", async () => {
+    expect(
+      await sweep([worker({ env: { GREETING: "hi", JOBS: pending, NAME: Output.literal("x") } })]),
+    ).toBeUndefined();
+    expect(await sweep([worker({ env: { TOKEN: Redacted.make("s") } })])).toContain(
+      "Worker Api: `env` value TOKEN is a secret",
+    );
+    expect(await sweep([worker({ env: { LIMITS: Output.literal({ max: 1 }) } })])).toContain(
+      "Worker Api: `env` value LIMITS is not a string",
+    );
+  });
+});
+
+describe("refuseUnsupported for Co-hosted Workers and Queue Consumers", () => {
+  const api = resource({ Type: "Cloudflare.Worker", id: "Api", Props: { main: "./api.ts" } });
+  const helperOf = (Props: Record<string, unknown>): Declared => ({
+    Type: "Cloudflare.Worker",
+    id: "Helper",
+    Props: { main: "./helper.ts", ...Props },
+  });
+  const helper = resource(helperOf({}));
+  const jobs = resource({ Type: "Cloudflare.Queues.Queue", id: "Jobs", Props: {} });
+  const nameOf = (worker: object) => new Output.PropExpr(Output.of(worker as any), "workerName");
+  const app = (id: string, worker: object): Declared => ({
+    Type: "Organism.App",
+    id,
+    Props: { worker, hosts: [`${id}.test`] },
+  });
+  const binds = {
+    Api: [
+      {
+        sid: "Helper",
+        data: { bindings: [{ type: "service", name: "Helper", service: nameOf(helper) }] },
+      },
+    ],
+  };
+  const consumer = (id: string, Props: Record<string, unknown>): Declared => ({
+    Type: "Cloudflare.Queues.Consumer",
+    id,
+    Props: { queueId: new Output.PropExpr(Output.of(jobs as any), "queueId"), ...Props },
+  });
+
+  test("refuses crons on a Worker that runs only as a Co-hosted Worker", async () => {
+    const declared = [worker({}), helperOf({ crons: ["* * * * *"] }), app("Shop", api)];
+    expect(await sweep(declared, binds)).toContain(
+      "Worker Helper has crons but runs only as a Co-hosted Worker (bound as a service by Api)",
+    );
+    expect(
+      await sweep([worker({}), helperOf({}), app("Shop", api)], {
+        ...binds,
+        Helper: [{ sid: "Cron(* * * * *)", data: { crons: ["* * * * *"] } }],
+      }),
+    ).toContain("Worker Helper has crons");
+    // A Primary Worker's crons fire, even where another App co-hosts it.
+    expect(await sweep([...declared, app("Admin", helper)], binds)).toBeUndefined();
+    expect(await sweep([worker({ crons: ["* * * * *"] }), app("Shop", api)])).toBeUndefined();
+  });
+
+  test("leaves a service binding that reaches no Worker to the Worker provider", async () => {
+    // The Worker provider refuses these when it folds its Co-hosted Workers;
+    // the sweep only has to leave them alone.
+    const loose = {
+      Api: [{ sid: "X", data: { bindings: [{ type: "service", name: "X", service: "x" }] } }],
+    };
+    expect(await sweep([worker({}), app("Shop", api)], loose)).toBeUndefined();
+  });
+
+  test("checks Queue Consumers", async () => {
+    expect(
+      await sweep([worker({}), consumer("Jobs1", { scriptName: nameOf(api) })]),
+    ).toBeUndefined();
+    expect(
+      await sweep([worker({ name: "shop" }), consumer("Jobs1", { scriptName: "shop" })]),
+    ).toBeUndefined();
+    expect(await sweep([worker({}), consumer("Jobs1", { scriptName: "elsewhere" })])).toContain(
+      "Queue Consumer Jobs1: `scriptName` must be the `workerName` of a Worker in this stack",
+    );
+    expect(
+      await sweep([
+        worker({}),
+        helperOf({}),
+        consumer("Jobs1", { scriptName: nameOf(api) }),
+        consumer("Jobs2", { scriptName: nameOf(helper) }),
+      ]),
+    ).toContain("Queue Consumers Jobs1 and Jobs2 consume the same queue");
+  });
+});
+
+describe("refuseUnsupported", () => {
   test("skips only the values that wait on another resource", async () => {
     expect(
       await sweep([worker({ main: pending, name: pending, domain: pending })]),

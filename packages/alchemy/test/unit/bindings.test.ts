@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { type BindingRow, bindingConfig, hostedClasses, refusalOf } from "../../src/bindings.ts";
+import {
+  type BindingRow,
+  bindingConfig,
+  consumerEntry,
+  hostedClasses,
+  refusalOf,
+  varsConfig,
+} from "../../src/bindings.ts";
 
 const row = (sid: string, ...bindings: Record<string, unknown>[]): BindingRow => ({
   sid,
@@ -42,6 +49,49 @@ describe("bindingConfig", () => {
     });
   });
 
+  test("translates service bindings and Queue Consumers", () => {
+    const bound = [
+      row("Helper", { type: "service", name: "Helper", service: "helper" }),
+      row("Admin", { type: "service", name: "Admin", service: "admin", entrypoint: "Admin" }),
+      row("Jobs", { type: "queue", name: "Jobs", queueName: "jobs", queueId: "jobs" }),
+    ];
+    expect(refusal(bound)).toBeUndefined();
+    const consumers = [
+      consumerEntry({ queueId: "later", scriptName: "shop" }),
+      consumerEntry({
+        queueId: "jobs",
+        scriptName: "shop",
+        deadLetterQueue: "dead",
+        settings: { batchSize: 5, maxWaitTimeMs: 1500, maxRetries: 2 },
+      }),
+    ];
+    expect(bindingConfig(bound, "shop", consumers)).toEqual({
+      queues: {
+        producers: [{ binding: "Jobs", queue: "jobs" }],
+        consumers: [
+          {
+            queue: "jobs",
+            max_batch_size: 5,
+            max_batch_timeout: 2,
+            max_retries: 2,
+            dead_letter_queue: "dead",
+          },
+          { queue: "later" },
+        ],
+      },
+      services: [
+        { binding: "Admin", service: "admin", entrypoint: "Admin" },
+        { binding: "Helper", service: "helper" },
+      ],
+    });
+  });
+
+  test("deploys string env values as vars", () => {
+    expect(varsConfig({ JOBS: "jobs" })).toEqual({ vars: { JOBS: "jobs" } });
+    expect(varsConfig({})).toEqual({});
+    expect(varsConfig(undefined)).toEqual({});
+  });
+
   test("is empty for a Worker without bindings", () => {
     expect(bindingConfig([], "shop")).toEqual({});
     expect(bindingConfig([{ sid: "Cron", data: { crons: ["* * * * *"] } }], "shop")).toEqual({});
@@ -64,11 +114,6 @@ describe("refusalOf", () => {
       "an unsupported binding type",
       [row("Ai", { type: "ai", name: "Ai" })],
       "binding Ai has type `ai`",
-    ],
-    [
-      "a service binding",
-      [row("Api", { type: "service", name: "Api", service: "api" })],
-      "binding Api has type `service`",
     ],
     [
       "service props",

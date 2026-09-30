@@ -1,6 +1,8 @@
 // A Worker's binding data, as the stock Cloudflare binding layers record it
-// through `worker.bind`, translated into celld's `wrangler.json` shapes. What
-// celld can't run is refused by name before anything is written.
+// through `worker.bind`, its Queue Consumers, and its string `env` values,
+// translated into celld's `wrangler.json` shapes. What celld can't run is
+// refused by name before anything is written.
+import type * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
 
 /**
@@ -132,7 +134,11 @@ export const refusalOf = (
     if (type === "service" && item.props !== UNRESOLVED && !isEmpty(item.props)) {
       return `service binding ${name} sets \`props\`, which celld does not support`;
     }
-    if (!DATA_BINDING_TYPES.has(type) && type !== "durable_object_namespace") {
+    if (
+      !DATA_BINDING_TYPES.has(type) &&
+      type !== "durable_object_namespace" &&
+      type !== "service"
+    ) {
       return `binding ${name} has type \`${type}\`, which an Organism does not support`;
     }
     if (!isBindingName(name)) {
@@ -189,6 +195,12 @@ const celldEntry = (item: Item): Record<string, unknown> => {
       return { binding: item.name, queue: item.queueName };
     case "durable_object_namespace":
       return { name: item.name, class_name: item.className ?? item.name };
+    case "service":
+      return {
+        binding: item.name,
+        service: item.service,
+        ...(item.entrypoint === undefined ? {} : { entrypoint: item.entrypoint }),
+      };
     default:
       return Object.fromEntries(
         Object.entries(item).filter(([key]) => !ALCHEMY_ONLY_KEYS.has(key)),
@@ -197,18 +209,54 @@ const celldEntry = (item: Item): Record<string, unknown> => {
 };
 
 /**
+ * One Queue Consumer in celld's `queues.consumers` shape. celld counts the
+ * batch timeout in whole seconds, so Alchemy's milliseconds round up.
+ *
+ * @param props - The Consumer resource's resolved props.
+ * @returns The consumer entry, without the settings left unset.
+ */
+export const consumerEntry = (props: Cloudflare.Queues.ConsumerProps): Record<string, unknown> => {
+  const settings = props.settings ?? {};
+  const entry: Record<string, unknown> = {
+    queue: props.queueId,
+    max_batch_size: settings.batchSize,
+    max_batch_timeout:
+      settings.maxWaitTimeMs === undefined ? undefined : Math.ceil(settings.maxWaitTimeMs / 1000),
+    max_retries: settings.maxRetries,
+    max_concurrency: settings.maxConcurrency,
+    retry_delay: settings.retryDelay,
+    dead_letter_queue: props.deadLetterQueue,
+  };
+  return Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined));
+};
+
+/**
+ * celld `vars` for a Worker's `env`, whose values the Worker props checks
+ * have found to be plain strings.
+ *
+ * @param vars - The Worker's resolved `env` prop.
+ * @returns The config keys, empty when the Worker sets no `env`.
+ */
+export const varsConfig = (vars: Record<string, unknown> | undefined): Record<string, unknown> =>
+  vars === undefined || Object.keys(vars).length === 0 ? {} : { vars: { ...vars } };
+
+/**
  * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
- * databases, R2 buckets, Queue producers, and the Durable Object namespaces
- * it hosts, each of whose classes a migration creates as SQLite-backed.
- * Assumes {@link refusalOf} found nothing and every value is resolved.
+ * databases, R2 buckets, Queue producers and consumers, services, and the
+ * Durable Object namespaces it hosts, each of whose classes a migration
+ * creates as SQLite-backed. Assumes {@link refusalOf} found nothing and every
+ * value is resolved.
  *
  * @param rows - The Worker's binding data.
  * @param script - The Worker's script name.
+ * @param consumers - The Worker's Queue Consumers, as {@link consumerEntry}
+ *   gives them.
  * @returns The config keys, empty when the Worker binds nothing.
  */
 export const bindingConfig = (
   rows: readonly BindingRow[],
   script: string | undefined,
+  consumers: readonly Record<string, unknown>[] = [],
 ): Record<string, unknown> => {
   const byName = new Map<string, Item>();
   for (const item of itemsOf(rows)) {
@@ -220,11 +268,18 @@ export const bindingConfig = (
   const classes = hostedClasses(rows, script);
   const producers = entries("queue");
   const durableObjects = entries("durable_object_namespace");
+  const queues = Object.fromEntries(
+    Object.entries({
+      producers,
+      consumers: [...consumers].sort((a, b) => String(a.queue).localeCompare(String(b.queue))),
+    }).filter(([, list]) => list.length > 0),
+  );
   const config: Record<string, unknown> = {
     kv_namespaces: entries("kv_namespace"),
     d1_databases: entries("d1"),
     r2_buckets: entries("r2_bucket"),
-    queues: producers.length > 0 ? { producers } : undefined,
+    queues,
+    services: entries("service"),
     durable_objects: durableObjects.length > 0 ? { bindings: durableObjects } : undefined,
     // celld keeps no migration history of its own, so each class gets the
     // step that creates it, every time.

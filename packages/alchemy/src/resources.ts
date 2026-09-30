@@ -2,7 +2,8 @@
 // namespaces, D1 databases, Queues, and R2 buckets. On an Organism each one
 // is just a name that celld resolves inside the binding App's Prefix, so
 // creating one writes nothing, its id is its name, and deleting it is a
-// no-op; the data goes when the App's Prefix does (ADR 0007).
+// no-op; the data goes when the App's Prefix does (ADR 0007). Queue Consumers
+// are identity-only too: the consuming Worker's Artifact carries them.
 import * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
 import { createPhysicalName } from "alchemy/PhysicalName";
@@ -242,3 +243,39 @@ export const BucketLive = () =>
     }),
     nameOf: (attributes) => attributes.bucketName,
   });
+
+/**
+ * The Queue Consumer provider. celld attaches a consumer when its Worker is
+ * deployed, so the Worker provider folds every Consumer into its Worker's
+ * Artifact (ADR 0004) and the Consumer itself writes nothing. Deleting one
+ * changes its Worker's Artifact, whose next Commit detaches it.
+ */
+export const ConsumerLive = () =>
+  Provider.effect(
+    Cloudflare.Queues.Consumer,
+    Effect.gen(function* () {
+      const client = yield* Client.fromEnv().pipe(Effect.orDie);
+      return {
+        stables: ["consumerId", "accountId"],
+        read: Effect.fn(function* ({ fqn, output }) {
+          if ((yield* Stack).resources[fqn] !== undefined) {
+            yield* refuseUnsupported();
+          }
+          return output;
+        }),
+        diff: () => refuseUnsupported().pipe(Effect.as(undefined)),
+        reconcile: Effect.fn(function* ({ news }) {
+          const props = news as Cloudflare.Queues.ConsumerProps;
+          return {
+            consumerId: `${props.scriptName}:${props.queueId}`,
+            queueId: props.queueId,
+            scriptName: props.scriptName,
+            accountId: yield* client.organismId(),
+            deadLetterQueue: props.deadLetterQueue,
+            settings: props.settings,
+          };
+        }),
+        delete: () => Effect.void,
+      };
+    }),
+  );

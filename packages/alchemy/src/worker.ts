@@ -1,15 +1,33 @@
 // The Organism provider for Alchemy's stock `Cloudflare.Worker` type (ADR
 // 0003): it builds the Worker into one module (ADR 0004) and stages it as an
-// Artifact. Its App Commits it.
+// Artifact. Its App Commits it. The Artifact also carries the Worker's Queue
+// Consumers, which celld attaches when the Worker is deployed, and names the
+// staged Artifact of each Co-hosted Worker it binds as a service.
 import * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
+import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
+import { isResourceState, State } from "alchemy/State";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import type * as rolldown from "rolldown";
-import { type BindingRow, bindingConfig, hostedClasses, refusalOf } from "./bindings.ts";
+import {
+  type BindingRow,
+  bindingConfig,
+  consumerEntry,
+  hostedClasses,
+  refusalOf,
+  varsConfig,
+} from "./bindings.ts";
 import { type BuildInput, type Built, buildWorker, compatibility, withConfig } from "./build.ts";
-import { refuseUnsupported, UnsupportedWorkerError, workerPropsRefusal } from "./checks.ts";
+import {
+  consumersOf,
+  refuseUnsupported,
+  servicesOf,
+  UnsupportedWorkerError,
+  workerPropsRefusal,
+} from "./checks.ts";
 import * as Client from "./client.ts";
 import { defaultScriptName } from "./name.ts";
 
@@ -117,17 +135,88 @@ const scriptName = (
       : defaultScriptName(id, instanceId);
 
 /**
- * The Worker built with its translated bindings.
+ * The attributes Alchemy last recorded for the resource `fqn`, if it has
+ * any. An upstream resource's are recorded before its dependents reconcile.
+ */
+const recorded = Effect.fn(function* (fqn: string) {
+  const stack = yield* Stack;
+  const state = yield* yield* State;
+  const persisted = yield* state.get({ stack: stack.name, stage: stack.stage, fqn });
+  return persisted !== undefined && isResourceState(persisted)
+    ? (persisted.attr as Record<string, unknown> | undefined)
+    : undefined;
+});
+
+/**
+ * What the Worker's Artifact carries besides its own code and bindings, or
+ * `undefined` while some of it isn't known yet: its Queue Consumers, read
+ * from the stack's Consumer resources, and the staged Artifact of each
+ * Co-hosted Worker it binds, by script name.
+ */
+type Extras = { consumers: Record<string, unknown>[]; cohosted: Record<string, string> };
+
+const extrasOf = Effect.fn(function* (fqn: string, script: string) {
+  const stack = yield* Stack;
+  const consumers: Record<string, unknown>[] = [];
+  for (const consumer of consumersOf(stack, fqn)) {
+    // Resolved against this Worker's name and the other upstreams' recorded
+    // attributes, the way Alchemy would resolve them for the Consumer.
+    const upstream: Record<string, unknown> = { [fqn]: { workerName: script } };
+    for (const other of Object.keys(Output.upstreamAny(consumer.Props))) {
+      if (other !== fqn) {
+        upstream[other] = yield* recorded(other);
+      }
+    }
+    const exit = yield* Effect.exit(Output.evaluate(consumer.Props, upstream));
+    if (Exit.isFailure(exit) || !isResolved(exit.value)) {
+      return undefined;
+    }
+    consumers.push(consumerEntry(exit.value as Cloudflare.Queues.ConsumerProps));
+  }
+  const cohosted: Record<string, string> = {};
+  for (const { name, target } of servicesOf(stack, fqn)) {
+    if (target === undefined) {
+      return yield* refuse(fqn, `service binding ${name} must reach a Worker in this stack`);
+    }
+    const attributes = (yield* recorded(target)) as WorkerAttributes | undefined;
+    const artifact = attributes?.hash?.bundle;
+    if (attributes === undefined || artifact === undefined) {
+      return undefined;
+    }
+    cohosted[attributes.workerName] = artifact;
+  }
+  return { consumers, cohosted } satisfies Extras;
+});
+
+/**
+ * The Worker built with its translated bindings, string `env` values, and
+ * `extras`.
  */
 const buildWithBindings = Effect.fn(function* (
   fqn: string,
   props: Props,
   rows: readonly BindingRow[],
   script: string | undefined,
+  extras: Extras,
 ) {
   const built = yield* build(fqn, props, rows);
-  return withConfig(built, bindingConfig(rows, script));
+  return withConfig(
+    built,
+    {
+      ...bindingConfig(rows, script, extras.consumers),
+      ...varsConfig(props.env as Record<string, unknown> | undefined),
+    },
+    extras.cohosted,
+  );
 });
+
+/**
+ * The plan for a Worker that changes. Its `workerName` never changes in
+ * place, but it stays out of the stable attributes here, so every resource
+ * reading it plans an update too: a Worker binding it as a service, whose
+ * Artifact names this one's, and its Queue Consumers.
+ */
+const UPDATE = { action: "update" as const, stables: ["workerId", "accountId"] };
 
 /**
  * The live Worker provider: builds and stages the Worker as an Artifact.
@@ -169,20 +258,26 @@ export const WorkerLive = () =>
           const rows = newBindings as BindingRow[];
           if (!isResolved(news)) {
             yield* validateBindings(fqn, rows, output?.workerName, classesOf(output));
-            return { action: "update" } as const;
+            return UPDATE;
           }
           const props = news as Props;
-          const script = yield* scriptName(id, instanceId, props, output);
+          const script = (yield* scriptName(id, instanceId, props, output)) as string;
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, script, classesOf(output));
           if (!isResolved(newBindings)) {
-            return { action: "update" } as const;
+            return UPDATE;
           }
-          const built = yield* buildWithBindings(fqn, props, rows, script);
+          // Consumers or Co-hosted Workers that aren't deployed yet are new,
+          // so the Worker changes.
+          const extras = yield* extrasOf(fqn, script);
+          if (extras === undefined) {
+            return UPDATE;
+          }
+          const built = yield* buildWithBindings(fqn, props, rows, script, extras);
           const renamed = (olds as Props | undefined)?.name !== props.name;
           return built.digest === output?.hash?.input && !renamed
             ? ({ action: "noop" } as const)
-            : ({ action: "update" } as const);
+            : UPDATE;
         }),
         reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, bindings, output }) {
           const props = news as Props;
@@ -192,7 +287,14 @@ export const WorkerLive = () =>
           // even if a binding changed after planning.
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, name, classesOf(output));
-          const built = yield* buildWithBindings(fqn, props, rows, name);
+          const extras = yield* extrasOf(fqn, name);
+          if (extras === undefined) {
+            return yield* refuse(
+              fqn,
+              "a Queue Consumer's Queue or a Co-hosted Worker it binds is not deployed yet; reference the Queue from this Worker so it deploys first",
+            );
+          }
+          const built = yield* buildWithBindings(fqn, props, rows, name, extras);
           const artifact = yield* client.stage(built.artifact);
           const attributes: WorkerAttributes = {
             workerId: name,

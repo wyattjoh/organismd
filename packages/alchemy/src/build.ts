@@ -134,6 +134,23 @@ const NOT_THENABLE = `const notThenable = (Base) => class extends Base {
 };`;
 
 /**
+ * Alchemy's Worker bridge answers RPC calls through a Proxy whose `get`
+ * dispatches any method the Worker's shape returns. celld looks an RPC
+ * method up with `in` before reading it, and the Proxy has no `has` trap, so
+ * every method would read as missing; workerd only reads it. The default
+ * export therefore reports every string property except `then` as present,
+ * and the bridge's `get` still decides what calling it does.
+ */
+const RPC_VISIBLE = `const rpcVisible = (Base) => class extends Base {
+  constructor(...args) {
+    super(...args);
+    return new Proxy(this, {
+      has: (target, prop) => (typeof prop === "string" && prop !== "then") || Reflect.has(target, prop),
+    });
+  }
+};`;
+
+/**
  * The generated entry. It is where the Entry wrapper (ADR 0005) hooks in; for
  * now it passes an ordinary Worker straight through and bridges an
  * Effect-native one as Alchemy's own entry does, adjusted for where celld
@@ -151,7 +168,8 @@ const entrySource = (input: BuildInput) => {
     `import entrypoint from ${main};`,
     STDIN_SHIM,
     `const meta = { entrypoint, stack: ${JSON.stringify(input.stack)} };`,
-    `export default makeWorkerBridge(WorkerEntrypoint, meta);`,
+    RPC_VISIBLE,
+    `export default rpcVisible(makeWorkerBridge(WorkerEntrypoint, meta));`,
     ...(doClasses.length > 0
       ? [
           `const DurableObjectBridge = makeDurableObjectBridge(DurableObject, meta);`,
@@ -289,16 +307,23 @@ const digestOf = (artifact: Artifact) =>
 
 /**
  * The built Worker with `config` added to its Artifact's celld config, such
- * as its translated bindings.
+ * as its translated bindings, and the Co-hosted Workers it binds.
  *
  * @param built - A built Worker.
  * @param config - celld `wrangler.json` keys to add.
+ * @param cohosted - The staged Artifact of each Co-hosted Worker, by script
+ *   name.
  * @returns The Worker with the combined config and its new digest.
  */
-export const withConfig = (built: Built, config: Record<string, unknown>): Built => {
+export const withConfig = (
+  built: Built,
+  config: Record<string, unknown>,
+  cohosted: Record<string, string> = {},
+): Built => {
   const artifact: Artifact = {
     ...built.artifact,
     config: { ...built.artifact.config, ...config },
+    ...(Object.keys(cohosted).length === 0 ? {} : { cohosted }),
   };
   return { artifact, digest: digestOf(artifact) };
 };
