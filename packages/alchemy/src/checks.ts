@@ -449,12 +449,16 @@ export const refuseUnsupported = Effect.fn(function* () {
     const props = (yield* resolveKnown(resource.Props ?? {})) as Record<string, unknown>;
     if (resource.Type === Cloudflare.Worker.Type) {
       const rows = (yield* resolveKnown(stack.bindings[resource.FQN] ?? [])) as BindingRow[];
+      const loose = servicesOf(stack, resource.FQN).find(({ target }) => target === undefined);
       const refusal =
         workerPropsRefusal(props as Cloudflare.WorkerProps) ??
         refusalOf(rows, {
           script: typeof props.name === "string" ? props.name : undefined,
           previousClasses: [],
-        });
+        }) ??
+        (loose === undefined
+          ? undefined
+          : `service binding ${loose.name} must reach a Worker in this stack`);
       if (refusal !== undefined) {
         return yield* new UnsupportedWorkerError({
           message: `Organism: Worker ${resource.FQN}: ${refusal}`,

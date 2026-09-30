@@ -140,13 +140,14 @@ describe("refuseUnsupported for Co-hosted Workers and Queue Consumers", () => {
     expect(await sweep([worker({ crons: ["* * * * *"] }), app("Shop", api)])).toBeUndefined();
   });
 
-  test("leaves a service binding that reaches no Worker to the Worker provider", async () => {
-    // The Worker provider refuses these when it folds its Co-hosted Workers;
-    // the sweep only has to leave them alone.
+  test("refuses a service binding that reaches no Worker in the stack", async () => {
     const loose = {
       Api: [{ sid: "X", data: { bindings: [{ type: "service", name: "X", service: "x" }] } }],
     };
-    expect(await sweep([worker({}), app("Shop", api)], loose)).toBeUndefined();
+    expect(await sweep([worker({}), app("Shop", api)], loose)).toContain(
+      "Worker Api: service binding X must reach a Worker in this stack",
+    );
+    expect(await sweep([worker({}), helperOf({}), app("Shop", api)], binds)).toBeUndefined();
   });
 
   test("checks Queue Consumers", async () => {
