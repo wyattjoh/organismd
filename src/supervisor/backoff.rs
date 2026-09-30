@@ -1,6 +1,7 @@
 //! When a Node that exited on its own starts again, following celld's exit
 //! codes: a crash waits out an exponential backoff, a fenced Node (exit 3)
-//! and a credential re-exec (exit 75) start again at once.
+//! and a credential re-exec (exit 75) start again almost at once without
+//! counting as a crash.
 
 use std::time::Duration;
 
@@ -11,9 +12,9 @@ const MAX_DELAY: Duration = Duration::from_secs(60);
 /// A Node that ran this long before it exited was stable, so its next crash
 /// starts the backoff over.
 const STABLE_UPTIME: Duration = Duration::from_secs(60);
-/// A fenced or re-exec exit this soon after starting counts as a crash, so a
-/// Node that can never start doesn't restart in a tight loop.
-const MIN_UPTIME: Duration = Duration::from_secs(1);
+/// The fixed pause before restarting a fenced or re-exec exit, so a Node
+/// that exits that way at once doesn't restart in a tight loop.
+const EXPECTED_EXIT_DELAY: Duration = Duration::from_millis(250);
 
 /// One Node place's backoff, carried from each Node to its replacement.
 pub struct Backoff {
@@ -33,8 +34,8 @@ impl Backoff {
         if uptime >= STABLE_UPTIME {
             self.next = FIRST_DELAY;
         }
-        if matches!(code, Some(EXIT_FENCED | EXIT_REEXEC)) && uptime >= MIN_UPTIME {
-            return Duration::ZERO;
+        if matches!(code, Some(EXIT_FENCED | EXIT_REEXEC)) {
+            return EXPECTED_EXIT_DELAY;
         }
         let delay = self.next;
         self.next = (self.next * 2).min(MAX_DELAY);
@@ -71,17 +72,11 @@ mod tests {
     fn fenced_and_reexec_exits_restart_at_once_without_counting() {
         let mut backoff = Backoff::default();
         backoff.delay(Some(1), BRIEF);
-        assert_eq!(backoff.delay(Some(EXIT_FENCED), BRIEF), Duration::ZERO);
-        assert_eq!(backoff.delay(Some(EXIT_REEXEC), BRIEF), Duration::ZERO);
+        for uptime in [Duration::ZERO, Duration::from_millis(100), BRIEF] {
+            for code in [EXIT_FENCED, EXIT_REEXEC] {
+                assert_eq!(backoff.delay(Some(code), uptime), EXPECTED_EXIT_DELAY);
+            }
+        }
         assert_eq!(backoff.delay(Some(1), BRIEF), FIRST_DELAY * 2);
-    }
-
-    #[test]
-    fn an_instant_fenced_exit_counts_as_a_crash() {
-        let mut backoff = Backoff::default();
-        assert_eq!(
-            backoff.delay(Some(EXIT_FENCED), Duration::from_millis(100)),
-            FIRST_DELAY
-        );
     }
 }

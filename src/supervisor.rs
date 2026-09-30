@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use crate::app::App;
 use crate::bucket::Bucket;
-use crate::celld::{Celld, Node, NodeSpec, log_line};
+use crate::celld::{Celld, Node, NodeSpec, Shutdown, log_line};
 use crate::config::Budget;
 use crate::registry::{Record, Registry};
 use backoff::Backoff;
@@ -167,7 +167,8 @@ impl Supervisor {
 
     /// Records the App in the Registry and starts its Nodes. They wait for
     /// the App's first Deployment. Refused when its limits don't fit the
-    /// host budget; the other Apps' shares follow it.
+    /// host budget. Other Apps' Nodes keep their share until they next
+    /// start, so a create never interrupts another App.
     pub async fn create(self: &Arc<Self>, app: App) -> Result<AppView, Error> {
         let app = app.validated().map_err(Error::Invalid)?;
         let _changing = self.changing.lock().await;
@@ -186,9 +187,9 @@ impl Supervisor {
         self.registry.put(&record).await.map_err(Error::Internal)?;
         let name = record.app.name.clone();
         let started = self.start(record, true);
-        if started.is_ok() {
-            self.rebalance(&name);
-        } else if let Err(error) = self.registry.remove(&name).await {
+        if started.is_err()
+            && let Err(error) = self.registry.remove(&name).await
+        {
             eprintln!("organismd: App {name} failed to start and stays in the Registry: {error:#}");
         }
         started
@@ -357,7 +358,7 @@ impl Supervisor {
     /// removed while celld deploy writes; marking the App deleting refuses
     /// new Commits and operator commands, and ends the running Commit's wait
     /// for its Nodes.
-    pub async fn delete(self: &Arc<Self>, name: &str) -> Result<(), Error> {
+    pub async fn delete(&self, name: &str) -> Result<(), Error> {
         let (commit, operators) = {
             let mut apps = self.apps.lock().unwrap();
             let entry = apps
@@ -396,15 +397,15 @@ impl Supervisor {
             }
             return Err(Error::Internal(error));
         }
-        futures::future::join_all(nodes.iter().map(|node| node.stop())).await;
+        // Every Node goes at once and the Prefix with them, so there is no
+        // one left to hand ownership to.
+        futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve))).await;
 
         let removed = self.finish_delete(name).await;
         let mut apps = self.apps.lock().unwrap();
         match removed {
             Ok(_) => {
                 apps.remove(name);
-                drop(apps);
-                self.rebalance(name);
                 Ok(())
             }
             Err(error) => {
@@ -456,7 +457,8 @@ impl Supervisor {
     /// Drains every Node. Apps and their Prefixes are kept.
     pub async fn shutdown(&self) {
         let nodes = self.close();
-        futures::future::join_all(nodes.iter().map(|node| node.stop())).await;
+        // Each Node starts again as itself when organismd does.
+        futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve))).await;
     }
 
     /// Kills every Node of every App at once, with no drain, for when

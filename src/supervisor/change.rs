@@ -1,10 +1,11 @@
 //! Changing a running App: recording the change in the Registry, then
 //! bringing its Nodes in line one at a time. A Node whose environment or
-//! share of the host changed is drained with a handoff-preserving shutdown
-//! and replaced, and the next waits until the replacement is healthy.
-//! Scaling only adds or drains Nodes, except that an App without explicit
-//! limits shares its part of the host between its Nodes, so its Nodes also
-//! roll out their new share.
+//! share of the host changed is drained and replaced, and the next waits
+//! until the replacement is healthy. Scaling only adds or drains Nodes,
+//! except that an App without explicit limits shares its part of the host
+//! between its Nodes, so scaling it up also rolls out their smaller share;
+//! a share that grew waits for each Node's next start. A change never
+//! touches another App's Nodes: their share changes when they next start.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use anyhow::anyhow;
 
 use super::{AppView, Error, Supervisor};
 use crate::app::Patch;
-use crate::celld::{Node, log_line};
+use crate::celld::{Node, Shutdown, log_line};
 use crate::registry::Record;
 
 /// How long a Node stays running once Ingress stops routing to it, so a
@@ -23,17 +24,10 @@ const RETIRE_GRACE: Duration = Duration::from_secs(1);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
 const HEALTH_POLL: Duration = Duration::from_millis(250);
 
-enum Step {
-    Done,
-    Keep,
-    Add,
-    Replace(Arc<Node>),
-}
-
 impl Supervisor {
     /// Applies `patch` to the App: refused when it no longer fits the host
     /// budget, written to the Registry, then rolled out to the App's Nodes.
-    /// The other Apps' shares follow it.
+    /// Other Apps' Nodes keep their share until they next start.
     pub async fn update(self: &Arc<Self>, name: &str, patch: Patch) -> Result<AppView, Error> {
         let lock = self.live_entry(name, |entry| entry.commit.clone())?;
         let supervisor = self.clone();
@@ -44,7 +38,6 @@ impl Supervisor {
             let _changing = lock.lock().await;
             supervisor.record_change(&name, patch).await?;
             supervisor.roll(&name).await?;
-            supervisor.rebalance(&name);
             supervisor.live_entry(&name, |entry| entry.view())
         })
         .await
@@ -74,20 +67,52 @@ impl Supervisor {
         self.live_entry(name, |entry| entry.app = record.app)
     }
 
-    /// Brings the App's Nodes in line with its config: drains the Nodes past
-    /// its count, then, one place at a time, starts a missing Node or
-    /// replaces one whose environment is no longer the one it would start
-    /// with, waiting for it to be healthy once the App has a Deployment.
-    /// Runs with the App's lock held.
+    /// Brings the App's Nodes in line with its config, never below the
+    /// Nodes it keeps serving with: first starts the missing Nodes, then
+    /// drains the ones past its count, handing their ownership to the rest,
+    /// then replaces, one at a time, each Node whose environment is no longer
+    /// the one it would start with. Each new Node must be healthy before the
+    /// next step once the App has a Deployment. Runs with the App's lock
+    /// held.
     async fn roll(self: &Arc<Self>, name: &str) -> Result<(), Error> {
         let prefix = format!("[{name}]");
         loop {
-            let surplus = self.live_entry(name, |entry| {
-                (entry.nodes.len() > entry.app.nodes).then(|| {
+            let (index, deployed) = {
+                let mut apps = self.apps.lock().unwrap();
+                self.refuse_while_closing()?;
+                let entry = live_in(&apps, name)?;
+                let index = entry.nodes.len();
+                if index >= entry.app.nodes {
+                    break;
+                }
+                let deployed = entry.version.is_some();
+                let node = Arc::new(
+                    self.spawn_node(&apps, name, index, 0)
+                        .map_err(Error::Internal)?,
+                );
+                log_line(
+                    false,
+                    &prefix,
+                    &format!("organism: adding Node {}", node.name),
+                );
+                let entry = apps.get_mut(name).expect("checked above");
+                entry.nodes.push(node.clone());
+                self.supervise(name.to_string(), node);
+                (index, deployed)
+            };
+            if deployed {
+                self.wait_healthy(name, index).await?;
+            }
+        }
+
+        loop {
+            let (surplus, deployed) = self.live_entry(name, |entry| {
+                let surplus = (entry.nodes.len() > entry.app.nodes).then(|| {
                     let node = entry.nodes.last().expect("more than zero").clone();
                     node.retire();
                     node
-                })
+                });
+                (surplus, entry.version.is_some())
             })?;
             let Some(node) = surplus else {
                 break;
@@ -97,68 +122,57 @@ impl Supervisor {
                 &prefix,
                 &format!("organism: draining Node {}", node.name),
             );
-            node.stop().await;
+            drain(&node, deployed, Shutdown::Handoff).await;
             self.live_entry(name, |entry| {
                 entry.nodes.retain(|held| !Arc::ptr_eq(held, &node));
             })?;
         }
 
         for index in 0.. {
-            let (step, deployed) = {
+            let (node, deployed, mode) = {
                 let apps = self.apps.lock().unwrap();
                 self.refuse_while_closing()?;
                 let entry = live_in(&apps, name)?;
-                let step = if index >= entry.app.nodes {
-                    Step::Done
-                } else if index >= entry.nodes.len() {
-                    Step::Add
-                } else {
-                    let node = &entry.nodes[index];
-                    let wanted = self.node_env(&apps, &entry.app).map_err(Error::Internal)?;
-                    if node.env == wanted {
-                        Step::Keep
-                    } else {
-                        node.retire();
-                        Step::Replace(node.clone())
-                    }
+                let Some(node) = entry.nodes.get(index) else {
+                    break;
                 };
-                (step, entry.version.is_some())
-            };
-            let replaced = match step {
-                Step::Done => break,
-                Step::Keep => continue,
-                Step::Add => None,
-                Step::Replace(node) => {
-                    if deployed && node.running() {
-                        tokio::time::sleep(RETIRE_GRACE).await;
-                    }
-                    log_line(
-                        false,
-                        &prefix,
-                        &format!(
-                            "organism: replacing Node {} with a changed config",
-                            node.name
-                        ),
-                    );
-                    node.stop().await;
-                    Some(node)
+                let wanted = self.node_env(&apps, &entry.app).map_err(Error::Internal)?;
+                if !outdated(node, &wanted) {
+                    continue;
                 }
+                node.retire();
+                // A lone Node has no peer to take its cells, so it keeps
+                // them and resumes them as itself.
+                let mode = match entry.nodes.len() {
+                    1 => Shutdown::Preserve,
+                    _ => Shutdown::Handoff,
+                };
+                (node.clone(), entry.version.is_some(), mode)
             };
+            log_line(
+                false,
+                &prefix,
+                &format!(
+                    "organism: replacing Node {} with a changed config",
+                    node.name
+                ),
+            );
+            drain(&node, deployed, mode).await;
             {
                 let mut apps = self.apps.lock().unwrap();
                 self.refuse_while_closing()?;
                 live_in(&apps, name)?;
-                let node = Arc::new(
+                let replacement = Arc::new(
                     self.spawn_node(&apps, name, index, 0)
                         .map_err(Error::Internal)?,
                 );
                 let nodes = &mut apps.get_mut(name).expect("checked above").nodes;
-                match replaced.and_then(|old| nodes.iter().position(|held| Arc::ptr_eq(held, &old)))
-                {
-                    Some(place) => nodes[place] = node.clone(),
-                    None => nodes.push(node.clone()),
-                }
-                self.supervise(name.to_string(), node);
+                let place = nodes
+                    .iter()
+                    .position(|held| Arc::ptr_eq(held, &node))
+                    .ok_or_else(|| Error::Conflict(format!("App {name} changed meanwhile")))?;
+                nodes[place] = replacement.clone();
+                self.supervise(name.to_string(), replacement);
             }
             if deployed {
                 self.wait_healthy(name, index).await?;
@@ -188,54 +202,38 @@ impl Supervisor {
             tokio::time::sleep(HEALTH_POLL).await;
         }
     }
-
-    /// Rolls out the new share of the host to every other App whose Nodes
-    /// run with more than it, since Apps coming, going, and changing their
-    /// limits move what the Apps without limits get. A share that grew waits
-    /// for each Node's next start instead, so it costs no App a restart.
-    pub(super) fn rebalance(self: &Arc<Self>, except: &str) {
-        let stale: Vec<_> = {
-            let apps = self.apps.lock().unwrap();
-            apps.iter()
-                .filter(|(name, entry)| *name != except && !entry.deleting)
-                .filter(|(_, entry)| {
-                    self.node_env(&apps, &entry.app).is_ok_and(|wanted| {
-                        entry.nodes.iter().any(|node| over_share(node, &wanted))
-                    })
-                })
-                .map(|(name, entry)| (name.clone(), entry.commit.clone()))
-                .collect()
-        };
-        for (name, lock) in stale {
-            let supervisor = self.clone();
-            tokio::spawn(async move {
-                let _changing = lock.lock().await;
-                // An App deleted meanwhile, or organismd stopping, has no
-                // Nodes left to roll.
-                if let Err(Error::Internal(error)) = supervisor.roll(&name).await {
-                    log_line(
-                        true,
-                        &format!("[{name}]"),
-                        &format!("organism: could not roll out a new share of the host: {error:#}"),
-                    );
-                }
-            });
-        }
-    }
 }
 
-/// Whether the Node runs with more of the host than the `wanted`
-/// environment gives it.
-fn over_share(node: &Node, wanted: &[(String, String)]) -> bool {
-    ["CELLD_MAX_RSS_MB", "CELLD_PLACEMENT_WEIGHT"]
-        .into_iter()
-        .any(|key| {
-            let share = wanted
-                .iter()
-                .find(|(name, _)| name == key)
-                .and_then(|(_, value)| value.parse::<u64>().ok());
-            matches!((super::node_setting(node, key), share), (Some(held), Some(share)) if held > share)
-        })
+/// The settings that are the Node's share of the host.
+const SHARE_ENV: [&str; 2] = ["CELLD_MAX_RSS_MB", "CELLD_PLACEMENT_WEIGHT"];
+
+/// Whether the Node must be replaced to run with the `wanted` environment:
+/// the App's own settings changed, or its share of the host shrank. A share
+/// that grew waits for the Node's next start, so it costs no restart.
+fn outdated(node: &Node, wanted: &[(String, String)]) -> bool {
+    let own = |env: &[(String, String)]| {
+        env.iter()
+            .filter(|(key, _)| !SHARE_ENV.contains(&key.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let shrank = SHARE_ENV.into_iter().any(|key| {
+        let share = wanted
+            .iter()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, value)| value.parse::<u64>().ok());
+        matches!((super::node_setting(node, key), share), (Some(held), Some(share)) if held > share)
+    });
+    own(&node.env) != own(wanted) || shrank
+}
+
+/// Stops a retired Node, first giving Ingress time to stop sending it
+/// requests it already routed there.
+async fn drain(node: &Node, deployed: bool, mode: Shutdown) {
+    if deployed && node.running() {
+        tokio::time::sleep(RETIRE_GRACE).await;
+    }
+    node.stop(mode).await;
 }
 
 fn live_in<'a>(

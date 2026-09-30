@@ -595,15 +595,16 @@ impl Node {
             .and_then(|status| status.code())
     }
 
-    /// Drains the Node: a handoff-preserving shutdown, or SIGTERM when the
-    /// operator listener can't take it, then SIGKILL once the grace period,
-    /// longer than celld's own shutdown bound, runs out.
-    pub async fn stop(&self) {
+    /// Drains the Node: celld's shutdown in `mode`, or SIGTERM, which hands
+    /// ownership off, when the operator listener can't take it; then SIGKILL
+    /// once the grace period, longer than celld's own shutdown bound, runs
+    /// out.
+    pub async fn stop(&self, mode: Shutdown) {
         if !self.running() {
             return;
         }
         let requested = match self.internal() {
-            Some(internal) => request_shutdown(internal).await,
+            Some(internal) => request_shutdown(internal, mode).await,
             None => false,
         };
         if !requested {
@@ -654,17 +655,26 @@ impl Node {
     }
 }
 
-async fn request_shutdown(internal: SocketAddr) -> bool {
+/// How a draining Node leaves its Fleet (celld's `ShutdownMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    /// The Node leaves for good: it hands its cells' ownership to the rest
+    /// of the Fleet so they stay reachable.
+    Handoff,
+    /// The same Node starts again at once: it keeps ownership and its local
+    /// replicas so it resumes them (`?handoff=preserve`).
+    Preserve,
+}
+
+async fn request_shutdown(internal: SocketAddr, mode: Shutdown) -> bool {
+    let path = match mode {
+        Shutdown::Handoff => "/shutdown",
+        Shutdown::Preserve => "/shutdown?handoff=preserve",
+    };
     let attempt = async {
         let stream = TcpStream::connect(internal).await?;
-        let (status, _) = crate::http::request(
-            stream,
-            Method::POST,
-            &internal.to_string(),
-            "/shutdown?handoff=preserve",
-            None,
-        )
-        .await?;
+        let (status, _) =
+            crate::http::request(stream, Method::POST, &internal.to_string(), path, None).await?;
         anyhow::Ok(status.is_success())
     };
     matches!(
