@@ -1,0 +1,144 @@
+//! Integration harness shared by every organismd API test.
+//!
+//! Tests run inside `devenv test` (or `devenv shell` with `devenv up`), which
+//! puts the pinned celld and the MinIO client on PATH and runs MinIO as a
+//! service. MinIO is not a celld-qualified backend: record behavior that
+//! differs from qualified backends as a known gap rather than working around it.
+
+// Each integration test binary compiles this module separately and uses only
+// part of it.
+#![allow(dead_code)]
+
+use std::env;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The celld version organismd is pinned to.
+pub const CELLD_VERSION: &str = "0.6.0";
+
+/// The `mc` alias devenv configures for its MinIO service.
+const MC_ALIAS: &str = "local";
+
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connection details for the devenv MinIO service.
+#[derive(Clone, Debug)]
+pub struct Minio {
+    pub endpoint: String,
+    pub access_key: String,
+    pub secret_key: String,
+    pub region: String,
+}
+
+pub struct Harness {
+    pub minio: Minio,
+}
+
+impl Harness {
+    /// Connects to the devenv MinIO service and waits until it serves requests.
+    pub fn start() -> Self {
+        let minio = Minio {
+            endpoint: format!("http://127.0.0.1:{}", require_env("MINIO_PORT")),
+            access_key: require_env("MINIO_ROOT_USER"),
+            secret_key: require_env("MINIO_ROOT_PASSWORD"),
+            region: require_env("MINIO_REGION"),
+        };
+        wait_for_minio();
+        Self { minio }
+    }
+
+    /// Creates a bucket no other test shares. It is deleted, with its contents,
+    /// when the returned value drops.
+    pub fn bucket(&self) -> TestBucket {
+        let name = unique_bucket_name();
+        let output = mc(&["mb", &format!("{MC_ALIAS}/{name}")]);
+        assert_success("mc mb", &output);
+        TestBucket { name }
+    }
+
+    /// A `celld` command resolved from PATH, which devenv pins.
+    pub fn celld(&self) -> Command {
+        Command::new("celld")
+    }
+}
+
+/// A bucket owned by one test.
+#[derive(Debug)]
+pub struct TestBucket {
+    pub name: String,
+}
+
+impl TestBucket {
+    /// Whether the bucket currently exists in MinIO.
+    pub fn exists(&self) -> bool {
+        bucket_exists(&self.name)
+    }
+}
+
+impl Drop for TestBucket {
+    fn drop(&mut self) {
+        let output = mc(&["rb", "--force", &format!("{MC_ALIAS}/{}", self.name)]);
+        if !output.status.success() && !thread::panicking() {
+            assert_success("mc rb", &output);
+        }
+    }
+}
+
+/// Whether a bucket with this name exists in MinIO.
+pub fn bucket_exists(name: &str) -> bool {
+    mc(&["stat", &format!("{MC_ALIAS}/{name}")])
+        .status
+        .success()
+}
+
+fn require_env(key: &str) -> String {
+    env::var(key).unwrap_or_else(|_| {
+        panic!("{key} is unset; run the integration tests through `devenv test`")
+    })
+}
+
+fn wait_for_minio() {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        let output = mc(&["ready", MC_ALIAS]);
+        if output.status.success() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            assert_success("MinIO did not become ready: mc ready", &output);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn unique_bucket_name() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is before the Unix epoch")
+        .as_nanos();
+    format!(
+        "organism-test-{}-{}-{nanos}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+    )
+}
+
+fn mc(args: &[&str]) -> Output {
+    Command::new("mc")
+        .args(args)
+        .output()
+        .expect("failed to run mc; run the integration tests through `devenv test`")
+}
+
+fn assert_success(what: &str, output: &Output) {
+    assert!(
+        output.status.success(),
+        "{what} failed ({}):\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
