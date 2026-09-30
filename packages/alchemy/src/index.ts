@@ -12,4 +12,5 @@ export {
   URL_ENV,
 } from "./client.ts";
 export { providers } from "./providers.ts";
+export { UnsupportedResourceError } from "./resources.ts";
 export { UnsupportedWorkerError } from "./worker.ts";

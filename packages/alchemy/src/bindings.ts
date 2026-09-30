@@ -1,0 +1,219 @@
+// A Worker's binding data, as the stock Cloudflare binding layers record it
+// through `worker.bind`, translated into celld's `wrangler.json` shapes. What
+// celld can't run is refused by name before anything is written.
+import { isResolved } from "alchemy/Diff";
+
+/**
+ * One contribution to a Worker's binding data, as `worker.bind` records it.
+ */
+export type BindingRow = { sid: string; data: Record<string, unknown> | undefined };
+
+/**
+ * One binding in a row's `bindings`, in Alchemy's metadata shape.
+ */
+type Item = Record<string, unknown> & { type: string; name: string };
+
+/**
+ * Binding data that only tunes Cloudflare features an Organism doesn't have,
+ * so it has no effect here.
+ */
+const IGNORED_DATA = new Set(["cache", "observability"]);
+
+/**
+ * The binding types that name a data resource (KV, D1, R2, and a Queue
+ * producer), which an Organism deploys alongside Durable Object namespaces.
+ */
+export const DATA_BINDING_TYPES: ReadonlySet<string> = new Set([
+  "kv_namespace",
+  "d1",
+  "r2_bucket",
+  "queue",
+]);
+
+/**
+ * Keys Alchemy adds to a binding for its own use, which celld never sees.
+ */
+const ALCHEMY_ONLY_KEYS = new Set(["queueId", "shim"]);
+
+const isEmpty = (value: unknown) =>
+  value === undefined ||
+  value === null ||
+  (Array.isArray(value) && value.length === 0) ||
+  (typeof value === "object" && Object.keys(value).length === 0);
+
+/**
+ * celld's rule for a binding name: a JavaScript identifier of at most 128
+ * characters.
+ */
+const isBindingName = (name: string) =>
+  name.length <= 128 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+
+const itemsOf = (rows: readonly BindingRow[]) =>
+  rows.flatMap((row) => ((row.data?.bindings as Item[] | undefined) ?? []).map((item) => item));
+
+/**
+ * Whether a Durable Object binding reaches a class this Worker hosts. A
+ * `scriptName` that isn't known yet counts as this Worker.
+ */
+const isHosted = (item: Item, script: string | undefined) =>
+  item.scriptName === undefined ||
+  !isResolved(item.scriptName) ||
+  script === undefined ||
+  item.scriptName === script;
+
+/**
+ * The Durable Object classes a Worker hosts, sorted.
+ *
+ * @param rows - The Worker's binding data.
+ * @param script - The Worker's script name, when known.
+ * @returns The class names of every Durable Object binding to this Worker.
+ */
+export const hostedClasses = (rows: readonly BindingRow[], script: string | undefined) =>
+  [
+    ...new Set(
+      itemsOf(rows)
+        .filter((item) => item.type === "durable_object_namespace" && isHosted(item, script))
+        .map((item) => String(item.className ?? item.name)),
+    ),
+  ].sort();
+
+/**
+ * Why an Organism can't deploy the Worker's binding data, or `undefined` when
+ * it can. Values that aren't resolved yet, such as the ids of resources a
+ * plan creates, are skipped; everything else is checked.
+ *
+ * @param rows - The Worker's binding data.
+ * @param options - `script` is the Worker's script name, when known;
+ *   `previousClasses` are the Durable Object classes it hosted before.
+ * @returns The first refusal, naming the binding or class.
+ */
+export const refusalOf = (
+  rows: readonly BindingRow[],
+  options: { script: string | undefined; previousClasses: readonly string[] },
+): string | undefined => {
+  for (const { sid, data } of rows) {
+    for (const [key, value] of Object.entries(data ?? {})) {
+      if (isEmpty(value) || IGNORED_DATA.has(key) || key === "crons" || key === "bindings") {
+        continue;
+      }
+      if (key === "containers") {
+        const classes = (value as { className?: unknown }[]).map((container) =>
+          String(container.className),
+        );
+        return `Durable Object class ${classes.join(", ")} runs a container, which an Organism does not support`;
+      }
+      const what =
+        key === "env" ? "env contributed through a binding is" : `binding data \`${key}\` is`;
+      return `${what} not supported yet (from ${JSON.stringify(sid)})`;
+    }
+  }
+
+  const seen = new Map<string, string>();
+  for (const item of itemsOf(rows)) {
+    const { type, name } = item;
+    if (type === "service" && !isEmpty(item.props)) {
+      return `service binding ${name} sets \`props\`, which celld does not support`;
+    }
+    if (!DATA_BINDING_TYPES.has(type) && type !== "durable_object_namespace") {
+      return `binding ${name} has type \`${type}\`, which an Organism does not support`;
+    }
+    if (!isBindingName(name)) {
+      return `binding name ${JSON.stringify(name)} is not one celld accepts; use a JavaScript identifier of at most 128 characters`;
+    }
+    if (type === "r2_bucket") {
+      const jurisdiction = item.jurisdiction;
+      if (isResolved(jurisdiction) && jurisdiction !== undefined && jurisdiction !== "default") {
+        return `R2 binding ${name} sets jurisdiction ${JSON.stringify(jurisdiction)}, which celld does not have`;
+      }
+    }
+    if (type === "durable_object_namespace") {
+      const className = String(item.className ?? name);
+      if (!isEmpty(item.transferredFrom)) {
+        return `Durable Object class ${className} is transferred from another Worker, which an Organism does not support`;
+      }
+      if (!isHosted(item, options.script)) {
+        return `Durable Object binding ${name} reaches class ${className} on another Worker (${String(item.scriptName)}), which an Organism does not support`;
+      }
+    }
+    // Stock layers bind the same resource from several places; identical
+    // entries collapse, but one name can't mean two things.
+    const key = JSON.stringify(celldEntry(item));
+    const previous = seen.get(name);
+    if (previous !== undefined && isResolved(item) && previous !== key) {
+      return `binding name ${name} is bound twice to different resources`;
+    }
+    seen.set(name, key);
+  }
+
+  const current = new Set(hostedClasses(rows, options.script));
+  const removed = options.previousClasses.filter((className) => !current.has(className));
+  if (removed.length > 0) {
+    return `Durable Object class ${removed.join(", ")} would be deleted or renamed, which an Organism does not support; keep binding it`;
+  }
+  return undefined;
+};
+
+/**
+ * One binding in the shape celld's `wrangler.json` section for its type
+ * takes, without the Alchemy-only keys.
+ */
+const celldEntry = (item: Item): Record<string, unknown> => {
+  switch (item.type) {
+    case "kv_namespace":
+      return { binding: item.name, id: item.namespaceId };
+    // celld identifies a D1 database by its name; an Organism's D1 ids are
+    // their names.
+    case "d1":
+      return { binding: item.name, database_name: item.databaseId };
+    case "r2_bucket":
+      return { binding: item.name, bucket_name: item.bucketName };
+    case "queue":
+      return { binding: item.name, queue: item.queueName };
+    case "durable_object_namespace":
+      return { name: item.name, class_name: item.className ?? item.name };
+    default:
+      return Object.fromEntries(
+        Object.entries(item).filter(([key]) => !ALCHEMY_ONLY_KEYS.has(key)),
+      );
+  }
+};
+
+/**
+ * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
+ * databases, R2 buckets, Queue producers, and the Durable Object namespaces
+ * it hosts, each of whose classes a migration creates as SQLite-backed.
+ * Assumes {@link refusalOf} found nothing and every value is resolved.
+ *
+ * @param rows - The Worker's binding data.
+ * @param script - The Worker's script name.
+ * @returns The config keys, empty when the Worker binds nothing.
+ */
+export const bindingConfig = (
+  rows: readonly BindingRow[],
+  script: string | undefined,
+): Record<string, unknown> => {
+  const byName = new Map<string, Item>();
+  for (const item of itemsOf(rows)) {
+    byName.set(item.name, item);
+  }
+  const items = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const entries = (type: string) =>
+    items.filter((item) => item.type === type).map((item) => celldEntry(item));
+  const classes = hostedClasses(rows, script);
+  const producers = entries("queue");
+  const durableObjects = entries("durable_object_namespace");
+  const config: Record<string, unknown> = {
+    kv_namespaces: entries("kv_namespace"),
+    d1_databases: entries("d1"),
+    r2_buckets: entries("r2_bucket"),
+    queues: producers.length > 0 ? { producers } : undefined,
+    durable_objects: durableObjects.length > 0 ? { bindings: durableObjects } : undefined,
+    // celld keeps no migration history of its own, so each class gets the
+    // step that creates it, every time.
+    migrations: classes.map((className) => ({
+      tag: `class:${className}`,
+      new_sqlite_classes: [className],
+    })),
+  };
+  return Object.fromEntries(Object.entries(config).filter(([, value]) => !isEmpty(value)));
+};

@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { App, AppLive, AppLocal } from "./app.ts";
+import { BucketLive, DatabaseLive, NamespaceLive, QueueLive } from "./resources.ts";
 import { WorkerLive } from "./worker.ts";
 
 /**
@@ -51,7 +52,9 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
 
 /**
  * Providers that deploy a stack's `Cloudflare.Worker` and `Organism.App`
- * resources to an Organism. Swap them in for `Cloudflare.providers()`.
+ * resources to an Organism, with identity-only providers for the KV
+ * namespaces, D1 databases, Queues, and R2 buckets its Workers bind. Swap
+ * them in for `Cloudflare.providers()`.
  *
  * Live mode reads organismd's API URL from `ORGANISM_URL` and its bearer token
  * from `ORGANISM_API_TOKEN`. `alchemy dev` runs on Alchemy's stock local
@@ -62,12 +65,38 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
  * @returns The provider layer for `Alchemy.Stack`'s `providers` option.
  */
 export const providers = () =>
-  Layer.effect(Cloudflare.Providers, Provider.collection([Cloudflare.Worker, App])).pipe(
+  Layer.effect(
+    Cloudflare.Providers,
+    Provider.collection([
+      Cloudflare.Worker,
+      App,
+      Cloudflare.KV.Namespace,
+      Cloudflare.D1.Database,
+      Cloudflare.Queues.Queue,
+      Cloudflare.R2.Bucket,
+    ]),
+  ).pipe(
     Layer.provide(
       Layer.mergeAll(
         ProviderLayer.dual(Cloudflare.Worker, {
           live: () => WorkerLive(),
           local: () => stockLocal(Cloudflare.Worker, Cloudflare.Workers.WorkerProvider()),
+        }),
+        ProviderLayer.dual(Cloudflare.KV.Namespace, {
+          live: () => NamespaceLive(),
+          local: () => stockLocal(Cloudflare.KV.Namespace, Cloudflare.KV.NamespaceProvider()),
+        }),
+        ProviderLayer.dual(Cloudflare.D1.Database, {
+          live: () => DatabaseLive(),
+          local: () => stockLocal(Cloudflare.D1.Database, Cloudflare.D1.DatabaseProvider()),
+        }),
+        ProviderLayer.dual(Cloudflare.Queues.Queue, {
+          live: () => QueueLive(),
+          local: () => stockLocal(Cloudflare.Queues.Queue, Cloudflare.Queues.QueueProvider()),
+        }),
+        ProviderLayer.dual(Cloudflare.R2.Bucket, {
+          live: () => BucketLive(),
+          local: () => stockLocal(Cloudflare.R2.Bucket, Cloudflare.R2.BucketProvider()),
         }),
         ProviderLayer.dual(App, {
           live: () => AppLive(),

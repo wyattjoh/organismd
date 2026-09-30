@@ -252,8 +252,24 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
       ...(input.crons.length > 0 ? { triggers: { crons: input.crons } } : {}),
     },
   };
-  return {
-    artifact,
-    digest: createHash("sha256").update(JSON.stringify(artifact)).digest("hex"),
-  } satisfies Built;
+  return { artifact, digest: digestOf(artifact) } satisfies Built;
 });
+
+const digestOf = (artifact: Artifact) =>
+  createHash("sha256").update(JSON.stringify(artifact)).digest("hex");
+
+/**
+ * The built Worker with `config` added to its Artifact's celld config, such
+ * as its translated bindings.
+ *
+ * @param built - A built Worker.
+ * @param config - celld `wrangler.json` keys to add.
+ * @returns The Worker with the combined config and its new digest.
+ */
+export const withConfig = (built: Built, config: Record<string, unknown>): Built => {
+  const artifact: Artifact = {
+    ...built.artifact,
+    config: { ...built.artifact.config, ...config },
+  };
+  return { artifact, digest: digestOf(artifact) };
+};
