@@ -66,6 +66,10 @@ pub struct Supervisor {
     /// two creates of one name both write their record, and no two changes
     /// both fit the host budget only on their own.
     changing: tokio::sync::Mutex<()>,
+    /// Per App name, the record to restore after a Registry write that
+    /// failed or was abandoned and whose restoring failed too. The name's
+    /// next write restores it first, and is refused until it can.
+    unrepaired: Mutex<BTreeMap<String, Record>>,
     /// Set, under the `apps` lock, once organismd starts stopping; no Node is
     /// restarted after that.
     closing: AtomicBool,
@@ -87,10 +91,6 @@ struct Entry {
     /// which its next write must still find; `None` when unknown, such as
     /// after a restore or a failed write.
     stored: Option<UpdateVersion>,
-    /// The record to restore after a write that failed or was abandoned and
-    /// whose restoring failed too. Every later write restores it first, and
-    /// is refused until it can.
-    unrepaired: Option<Record>,
     /// Ingress's round-robin position among the App's healthy Nodes.
     next_node: AtomicUsize,
     /// Held for the whole of a Commit or a change to the App's Nodes, so
@@ -198,6 +198,7 @@ impl Supervisor {
             secrets,
             apps: Mutex::new(BTreeMap::new()),
             changing: tokio::sync::Mutex::new(()),
+            unrepaired: Mutex::default(),
             closing: AtomicBool::new(false),
             created: AtomicU64::new(0),
         }
@@ -235,6 +236,7 @@ impl Supervisor {
             version: None,
             created: self.next_created(),
             deleting: false,
+            deleted: false,
             nonce: String::new(),
             stored: None,
         };
@@ -251,7 +253,7 @@ impl Supervisor {
             Err(error) => return Err(Error::Internal(error)),
         };
         let stored = self.write_record(&record, claim.as_ref(), fallback).await?;
-        let started = self.start(record, true);
+        let started = self.start(record.clone(), true);
         match &started {
             Ok(_) => {
                 if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
@@ -259,9 +261,14 @@ impl Supervisor {
                 }
             }
             Err(_) => {
-                if let Err(error) = self.registry.remove(&name).await {
+                let deleted = Record {
+                    deleted: true,
+                    ..record
+                };
+                if let Err(error) = self.write_record(&deleted, None, deleted.clone()).await {
                     eprintln!(
-                        "organismd: App {name} failed to start and stays in the Registry: {error:#}"
+                        "organismd: App {name} failed to start and stays in the Registry: {}",
+                        error.message()
                     );
                 }
             }
@@ -274,16 +281,18 @@ impl Supervisor {
     /// start is reported and skipped; it stays in the Registry. Stops once
     /// the Bucket lease's fence fires.
     pub async fn restore(self: &Arc<Self>, mut records: Vec<Record>) {
+        // New Apps number above every restored one, so a Host claim still
+        // goes to the App created last, whatever order the records list in,
+        // and above every deleted one too.
+        if let Some(newest) = records.iter().map(|record| record.created).max() {
+            self.created.fetch_max(newest + 1, Ordering::SeqCst);
+        }
+        records.retain(|record| !record.deleted);
         // A Commit interrupted after celld published its Deployment (a crash,
         // a lost lease, or a Registry write that failed) leaves the record
         // behind what the App serves; the served Deployment wins.
         for record in records.iter_mut().filter(|record| !record.deleting) {
             self.adopt_served_version(record).await;
-        }
-        // New Apps number above every restored one, so a Host claim still
-        // goes to the App created last, whatever order the records list in.
-        if let Some(newest) = records.iter().map(|record| record.created).max() {
-            self.created.fetch_max(newest + 1, Ordering::SeqCst);
         }
         // Every live App is tracked before any Node starts, so each Node's
         // share of the host counts every App.
@@ -306,11 +315,12 @@ impl Supervisor {
             }
             let name = record.app.name.clone();
             if record.deleting {
-                match self.finish_delete(&name).await {
+                match self.finish_delete(&record).await {
                     Ok(()) => println!("organismd: finished deleting App {name}"),
                     Err(error) => {
                         eprintln!(
-                            "organismd: could not finish deleting App {name}; delete it again: {error:#}"
+                            "organismd: could not finish deleting App {name}; delete it again: {}",
+                            error.message()
                         );
                         // Without Nodes, so a retried delete can finish it.
                         let entry = Entry::new(record, Vec::new());
@@ -435,15 +445,19 @@ impl Supervisor {
         };
         if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
             entry.stored = stored;
-            entry.unrepaired = unrepaired;
+        }
+        if let Some(unrepaired) = unrepaired {
+            self.unrepaired
+                .lock()
+                .unwrap()
+                .insert(name.clone(), unrepaired);
         }
         written
     }
 
     /// Restores the record a failed write left to restore, if any.
     async fn finish_repair(&self, name: &str) -> Result<(), Error> {
-        let pending =
-            (self.apps.lock().unwrap().get(name)).and_then(|entry| entry.unrepaired.clone());
+        let pending = self.unrepaired.lock().unwrap().get(name).cloned();
         let Some(pending) = pending else {
             return Ok(());
         };
@@ -454,8 +468,8 @@ impl Supervisor {
         })?;
         if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
             entry.stored = Some(version);
-            entry.unrepaired = None;
         }
+        self.unrepaired.lock().unwrap().remove(name);
         Ok(())
     }
 
@@ -565,40 +579,55 @@ impl Supervisor {
         // one left to hand ownership to.
         futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve))).await;
 
-        let removed = self.finish_delete(name).await;
-        let mut apps = self.apps.lock().unwrap();
-        match removed {
-            Ok(_) => {
-                apps.remove(name);
-                Ok(())
-            }
-            Err(error) => {
+        let removed = self.finish_delete(&tombstone).await;
+        {
+            let mut apps = self.apps.lock().unwrap();
+            if let Err(error) = removed {
                 // The Nodes are stopped; a retried delete finishes the job.
                 if let Some(entry) = apps.get_mut(name) {
                     entry.deleting = false;
                     entry.operators.send_replace(false);
                 }
-                Err(Error::Internal(error))
+                return Err(error);
             }
+            apps.remove(name);
         }
+        // The App is gone either way; the answer says whether the deploy
+        // that asked still held its lease.
+        state::check(claim.as_ref()).await.map_err(|refused| match refused {
+            Error::Conflict(why) => Error::Conflict(format!(
+                "App {name} was deleted, but the delete's Stack lease was lost before it finished: {why}"
+            )),
+            refused => refused,
+        })
     }
 
     /// Deletes a stopped App's data directories, Prefix, secrets and App
-    /// tokens, and, last, its record, so an interrupted delete leaves an App
-    /// to delete again rather than an orphaned Prefix or secret.
-    async fn finish_delete(&self, name: &str) -> anyhow::Result<()> {
-        remove_dir(&self.app_dir(name))?;
-        self.bucket
-            .delete_prefix(name)
-            .await
-            .with_context(|| format!("delete Prefix {name}"))?;
-        // Under the broker's lock: a change that saw the App live has landed
-        // by now, and every later one sees it deleting.
-        {
+    /// tokens, and, last, marks its record deleted, so an interrupted delete
+    /// leaves an App to delete again rather than an orphaned Prefix or
+    /// secret. The record itself stays (see [`Record::deleted`]).
+    async fn finish_delete(&self, tombstone: &Record) -> Result<(), Error> {
+        let name = &tombstone.app.name;
+        let cleared = async {
+            remove_dir(&self.app_dir(name))?;
+            self.bucket
+                .delete_prefix(name)
+                .await
+                .with_context(|| format!("delete Prefix {name}"))?;
+            // Under the broker's lock: a change that saw the App live has
+            // landed by now, and every later one sees it deleting.
             let held = self.secrets.lock(name).await;
-            self.secrets.delete(&held, name).await?;
-        }
-        self.registry.remove(name).await
+            self.secrets.delete(&held, name).await
+        };
+        cleared.await.map_err(Error::Internal)?;
+        let deleted = Record {
+            deleting: false,
+            deleted: true,
+            ..tombstone.clone()
+        };
+        self.write_record(&deleted, None, deleted.clone())
+            .await
+            .map(|_| ())
     }
 
     /// Replaces the App's Brokered secrets.
@@ -967,7 +996,6 @@ impl Entry {
             created: record.created,
             version: record.version,
             stored: record.stored,
-            unrepaired: None,
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
             operators: watch::Sender::new(false),
@@ -982,6 +1010,7 @@ impl Entry {
             version: self.version.clone(),
             created: self.created,
             deleting: false,
+            deleted: false,
             nonce: String::new(),
             stored: None,
         }

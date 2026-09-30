@@ -38,6 +38,11 @@ pub struct Record {
     /// it instead of starting the App's Nodes against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleting: bool,
+    /// The App's delete finished. The record stays, so no Registry object
+    /// ever becomes absent again once written, and a create abandoned in
+    /// flight, conditional on the object's absence, can never land later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
     /// Fresh on every write, so no write, not even one restoring an earlier
     /// record, recreates an earlier ETag that a write abandoned in flight
     /// could still match.
@@ -126,19 +131,6 @@ impl Registry {
         let body = (self.bucket.get_path(&record_path(name)).await)
             .with_context(|| format!("read App {name} from the Registry"))?;
         Ok(body.and_then(|body| serde_json::from_slice(&body).ok()))
-    }
-
-    pub async fn remove(&self, name: &str) -> anyhow::Result<()> {
-        lease::guard(self.bucket.fence(), async {
-            match self.bucket.store().delete(&record_path(name)).await {
-                Err(error) if !matches!(error, object_store::Error::NotFound { .. }) => {
-                    Err(error.into())
-                }
-                _ => Ok(()),
-            }
-        })
-        .await
-        .with_context(|| format!("remove App {name} from the Registry"))
     }
 
     /// Every record in the Registry. A record that no longer reads as a valid

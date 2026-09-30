@@ -130,7 +130,6 @@ impl Supervisor {
         self.check_container_memory(name, &artifact)?;
         let mut vars = vars.clone();
         if let Some(secrets) = secrets {
-            claimed().await?;
             for var in [&secrets.url_var, &secrets.token_var] {
                 if vars.contains_key(var) || secrets.url_var == secrets.token_var {
                     return Err(Error::Invalid(format!(
@@ -140,11 +139,29 @@ impl Supervisor {
             }
             let held = self.broker_lock(name).await?;
             self.live_entry(name, |_| ())?;
+            // Checked under the broker lock, so no wait for it can outlast the
+            // lease. The token record's write is never abandoned midway, since
+            // it is unconditional and could land after a later issue's; it
+            // runs to its end under the lock, and a lease lost meanwhile takes
+            // the token back before the lock is let go.
+            claimed().await?;
             let issued = self
                 .secrets
                 .issue(&held, name, true)
                 .await
                 .map_err(Error::Internal)?;
+            if let Err(refused) = claimed().await {
+                if let Err(error) = self.secrets.revoke(&held, name, &issued.id).await {
+                    log_line(
+                        true,
+                        &format!("[{name}]"),
+                        &format!(
+                            "organism: could not revoke the App token of a Commit that lost its Stack lease; the next Commit or cleanup does: {error:#}"
+                        ),
+                    );
+                }
+                return Err(refused);
+            }
             let url = issued.url.ok_or_else(|| {
                 Error::Conflict("the secret broker has no URL to hand out".to_string())
             })?;
@@ -179,14 +196,17 @@ impl Supervisor {
             failure => failure,
         })?;
         // A deploy that lost its lease revokes nothing; the next Commit or a
-        // cleanup does.
-        claimed().await.map_err(|refused| match refused {
+        // cleanup does. Checked again once the cleanup is done, since its
+        // reads and waits come between this check and the answer.
+        let lost = |refused| match refused {
             Error::Conflict(why) => Error::Conflict(format!(
                 "App {name} now serves Version {version}, but the Commit's Stack lease was lost before it finished: {why}"
             )),
             refused => refused,
-        })?;
+        };
+        claimed().await.map_err(lost)?;
         let revoke_pending = self.revoke_superseded_tokens(name).await.is_err();
+        claimed().await.map_err(lost)?;
         Ok(Committed {
             version,
             revoke_pending,

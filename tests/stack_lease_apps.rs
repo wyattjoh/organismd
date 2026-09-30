@@ -7,6 +7,7 @@ mod harness;
 use std::thread;
 use std::time::Duration;
 
+use age::secrecy::ExposeSecret as _;
 use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, wait_until};
 use serde_json::{Value, json};
 
@@ -468,4 +469,176 @@ fn a_request_held_while_its_app_is_replaced_leaves_the_replacement_alone() {
     );
     assert_eq!(app["version"], Value::Null, "{app}");
     assert_eq!(app["deleting"], false, "{app}");
+}
+
+#[test]
+fn an_abandoned_create_landing_after_its_name_was_reused_and_deleted_never_resurrects() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = proxied(&harness, &bucket, &proxy);
+    let lease = Lease::take(&daemon, "dev", 60);
+
+    // The create's Registry write, conditional on the record's absence, is
+    // on its way when the lease passes to the next deploy.
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+    let (next, (status, body)) = thread::scope(|scope| {
+        let create = scope.spawn(|| lease.request(&daemon, "POST", "/apps", Some(app())));
+        wait_held(&proxy);
+        lease.release(&daemon);
+        let next = Lease::take(&daemon, "dev", 60);
+        (next, create.join().unwrap())
+    });
+    assert_eq!(status, 409, "{body}");
+
+    // The next deploy creates the App under that name and deletes it again,
+    // and only then does the refused write reach the bucket.
+    let (status, body) = next.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "the next deploy's create: {body}");
+    let (status, body) = next.request(&daemon, "DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "the next deploy's delete: {body}");
+    proxy.forward_held();
+    thread::sleep(Duration::from_secs(2));
+
+    daemon.stop();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let (status, body) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 404, "the refused create came back: {body}");
+}
+
+/// A daemon that brokers secrets, its bucket requests through `proxy`.
+fn brokering(harness: &Harness, bucket: &TestBucket, proxy: &Proxy) -> Daemon {
+    let identity = age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    harness.daemon_with(
+        bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            secrets_identity: Some(identity),
+            ..DaemonConfig::default()
+        },
+    )
+}
+
+/// The App's App tokens that Commits issued.
+fn managed_tokens(bucket: &TestBucket) -> usize {
+    let stored: Value = serde_json::from_str(
+        &bucket
+            .get("_organism/secrets/shop/tokens.json")
+            .unwrap_or_else(|| r#"{"tokens":[]}"#.to_string()),
+    )
+    .unwrap();
+    let tokens = stored["tokens"].as_array().unwrap();
+    tokens
+        .iter()
+        .filter(|token| token["managed"] == true)
+        .count()
+}
+
+fn brokered_commit(lease: &Lease, daemon: &Daemon, artifact: &str) -> (u16, Value) {
+    lease.request(
+        daemon,
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "artifact": artifact,
+            "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
+        })),
+    )
+}
+
+/// Sets the App's secrets as an operator, whose write of them is held so
+/// that the App's broker lock stays taken until the proxy lets it go.
+fn hold_broker_lock<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    daemon: &'scope Daemon,
+    proxy: &Proxy,
+) -> thread::ScopedJoinHandle<'scope, (u16, Value)> {
+    proxy.hold_first_matching("_organism/secrets/shop/secrets.age");
+    let setting = scope.spawn(move || {
+        daemon.request(
+            "PUT",
+            "/apps/shop/secrets",
+            Some(json!({ "API_KEY": "sk-canary" })),
+        )
+    });
+    wait_held(proxy);
+    setting
+}
+
+#[test]
+fn a_commit_that_loses_its_lease_waiting_for_the_broker_issues_no_token() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+    let artifact = stage_with(&lease, &daemon, greeter("v1"));
+
+    let (status, body) = thread::scope(|scope| {
+        let setting = hold_broker_lock(scope, &daemon, &proxy);
+        // The Commit waits for the broker lock the operator holds, and the
+        // lease passes to the next deploy meanwhile.
+        let commit = scope.spawn(|| brokered_commit(&lease, &daemon, &artifact));
+        thread::sleep(Duration::from_secs(1));
+        lease.release(&daemon);
+        Lease::take(&daemon, "dev", 60);
+        proxy.forward_held();
+        assert_eq!(setting.join().unwrap().0, 200);
+        commit.join().unwrap()
+    });
+    assert_eq!(status, 409, "{body}\n{}", daemon.logs());
+    // Refused under the broker lock before it issued anything, so the App's
+    // token record was never even written.
+    let stored = bucket.get("_organism/secrets/shop/tokens.json");
+    assert_eq!(stored, None, "a token was issued");
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["version"], Value::Null, "{app}");
+}
+
+#[test]
+fn a_commit_that_loses_its_lease_during_token_cleanup_answers_409() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+    let first = stage_with(&lease, &daemon, greeter("v1"));
+    let (status, body) = brokered_commit(&lease, &daemon, &first);
+    assert_eq!(status, 200, "v1: {body}\n{}", daemon.logs());
+    let second = stage_with(&lease, &daemon, greeter("v2"));
+
+    let (status, body) = thread::scope(|scope| {
+        let commit = scope.spawn(|| brokered_commit(&lease, &daemon, &second));
+        // Once the Commit has its token, the operator takes the broker lock,
+        // which the Commit's cleanup of superseded tokens then waits for,
+        // after its Deployment is served.
+        wait_until("the Commit's token", HOLD_TIMEOUT, || {
+            (managed_tokens(&bucket) == 2).then_some(())
+        });
+        let setting = hold_broker_lock(scope, &daemon, &proxy);
+        wait_until("v2 to be served", Duration::from_secs(90), || {
+            (daemon.ingress("shop.test", "/") == (200, "v2".to_string())).then_some(())
+        });
+        thread::sleep(Duration::from_millis(1500));
+        lease.release(&daemon);
+        Lease::take(&daemon, "dev", 60);
+        proxy.forward_held();
+        assert_eq!(setting.join().unwrap().0, 200);
+        commit.join().unwrap()
+    });
+    assert_eq!(status, 409, "{body}\n{}", daemon.logs());
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("now serves Version"),
+        "{body}"
+    );
 }

@@ -33,7 +33,8 @@ impl Supervisor {
     /// unless the lease is live and its stack and stage manage the App, and
     /// its Registry write is abandoned the moment the lease stops being
     /// live. Once that write lands the change is the App's, and its Nodes
-    /// follow it whatever becomes of the lease.
+    /// follow it whatever becomes of the lease; the change then answers 409
+    /// if the lease was lost before it finished.
     pub async fn update(
         self: &Arc<Self>,
         name: &str,
@@ -49,10 +50,17 @@ impl Supervisor {
         tokio::spawn(async move {
             let _changing = lock.lock().await;
             let limits = supervisor
-                .record_change(&name, created, patch, claim)
+                .record_change(&name, created, patch, claim.clone())
                 .await?;
             supervisor.roll(&name, limits).await?;
-            supervisor.live_entry(&name, |entry| entry.view())
+            let view = supervisor.live_entry(&name, |entry| entry.view())?;
+            state::check(claim.as_ref()).await.map_err(|refused| match refused {
+                Error::Conflict(why) => Error::Conflict(format!(
+                    "the change to App {name} is recorded and rolled out, but its Stack lease was lost before it finished: {why}"
+                )),
+                refused => refused,
+            })?;
+            Ok(view)
         })
         .await
         .map_err(|error| Error::Internal(anyhow!("the change to App failed: {error}")))?
