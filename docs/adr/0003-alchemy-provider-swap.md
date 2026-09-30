@@ -13,3 +13,4 @@ Alchemy is the only way to deploy to an Organism. `Organism.providers()` supplie
 - One stack can't mix real Cloudflare resources with Organism ones, because Alchemy registers one provider per resource type.
 - Worker attributes like `accountId` and `url` are synthetic. The App exposes the real URLs.
 - `alchemy dev` uses Alchemy's stock local workerd provider, not an Organism.
+- `alchemy dev` still resolves Cloudflare auth to get an account id, so it needs placeholder `CLOUDFLARE_ACCOUNT_ID` (32 hex) and `CLOUDFLARE_API_TOKEN` values, or a Cloudflare profile, even though nothing reaches Cloudflare.
