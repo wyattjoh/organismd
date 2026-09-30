@@ -642,3 +642,56 @@ fn a_commit_that_loses_its_lease_during_token_cleanup_answers_409() {
         "{body}"
     );
 }
+
+#[test]
+fn a_create_after_a_failed_repair_never_writes_back_the_refused_create() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = proxied(&harness, &bucket, &proxy);
+    let first = Lease::take(&daemon, "dev", 60);
+
+    // Create A's write is on its way when its lease passes to the next
+    // deploy, and every attempt to restore the record after it fails.
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+    let (second, (status, body)) = thread::scope(|scope| {
+        let create = scope.spawn(|| first.request(&daemon, "POST", "/apps", Some(app())));
+        wait_held(&proxy);
+        proxy.refuse_matching(Some("_organism/apps/shop.json"));
+        first.release(&daemon);
+        let second = Lease::take(&daemon, "dev", 60);
+        (second, create.join().unwrap())
+    });
+    assert_eq!(status, 409, "{body}");
+
+    // A's refused write lands late, with nothing there to stop it.
+    proxy.forward_held();
+    thread::sleep(Duration::from_secs(2));
+    proxy.refuse_matching(None);
+    assert!(
+        bucket
+            .get("_organism/apps/shop.json")
+            .is_some_and(|record| record.contains("alchemy:shop")),
+        "A's write landed"
+    );
+
+    // Create B finishes A's pending repair, then its own write is refused
+    // the same way; its repair must not write A back.
+    let b = json!({ "name": "shop", "hosts": ["shop.test"], "owner": "alchemy:b" });
+    proxy.hold_first_matching("alchemy:b");
+    let (status, body) = thread::scope(|scope| {
+        let create = scope.spawn(|| second.request(&daemon, "POST", "/apps", Some(b)));
+        wait_held(&proxy);
+        second.release(&daemon);
+        Lease::take(&daemon, "dev", 60);
+        let refused = create.join().unwrap();
+        proxy.release_held();
+        refused
+    });
+    assert_eq!(status, 409, "{body}");
+
+    daemon.stop();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let (status, body) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 404, "a refused create came back: {body}");
+}

@@ -243,7 +243,12 @@ impl Supervisor {
         // A record left by an App that failed to restore stays as it was
         // should the write fail; without one, or with one that no longer
         // reads as a record and so restores nothing, a tombstone finishes
-        // the new App off, should its write land after it was refused.
+        // the new App off, should its write land after it was refused. A
+        // repair still pending for the name goes first, under the changing
+        // lock, so the record read is the repaired one and never a refused
+        // write that landed late, which this create's own repair would
+        // otherwise write back.
+        self.finish_repair(&name).await?;
         let fallback = match self.registry.get(&name).await {
             Ok(Some(stale)) => stale,
             Ok(None) => Record {
