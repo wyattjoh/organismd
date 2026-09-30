@@ -9,6 +9,18 @@ import { isResolved } from "alchemy/Diff";
 export type BindingRow = { sid: string; data: Record<string, unknown> | undefined };
 
 /**
+ * Stands in for a value that depends on another resource's output that
+ * isn't known yet, so the checks skip it.
+ */
+export const UNRESOLVED: unique symbol = Symbol("organism.unresolved");
+
+/**
+ * Whether a binding value is known: neither {@link UNRESOLVED} nor an
+ * Alchemy output still waiting on its upstream.
+ */
+const known = (value: unknown) => value !== UNRESOLVED && isResolved(value);
+
+/**
  * One binding in a row's `bindings`, in Alchemy's metadata shape.
  */
 type Item = Record<string, unknown> & { type: string; name: string };
@@ -57,7 +69,7 @@ const itemsOf = (rows: readonly BindingRow[]) =>
  */
 const isHosted = (item: Item, script: string | undefined) =>
   item.scriptName === undefined ||
-  !isResolved(item.scriptName) ||
+  !known(item.scriptName) ||
   script === undefined ||
   item.scriptName === script;
 
@@ -93,7 +105,13 @@ export const refusalOf = (
 ): string | undefined => {
   for (const { sid, data } of rows) {
     for (const [key, value] of Object.entries(data ?? {})) {
-      if (isEmpty(value) || IGNORED_DATA.has(key) || key === "crons" || key === "bindings") {
+      if (
+        value === UNRESOLVED ||
+        isEmpty(value) ||
+        IGNORED_DATA.has(key) ||
+        key === "crons" ||
+        key === "bindings"
+      ) {
         continue;
       }
       if (key === "containers") {
@@ -111,7 +129,7 @@ export const refusalOf = (
   const seen = new Map<string, string>();
   for (const item of itemsOf(rows)) {
     const { type, name } = item;
-    if (type === "service" && !isEmpty(item.props)) {
+    if (type === "service" && item.props !== UNRESOLVED && !isEmpty(item.props)) {
       return `service binding ${name} sets \`props\`, which celld does not support`;
     }
     if (!DATA_BINDING_TYPES.has(type) && type !== "durable_object_namespace") {
@@ -122,13 +140,13 @@ export const refusalOf = (
     }
     if (type === "r2_bucket") {
       const jurisdiction = item.jurisdiction;
-      if (isResolved(jurisdiction) && jurisdiction !== undefined && jurisdiction !== "default") {
+      if (known(jurisdiction) && jurisdiction !== undefined && jurisdiction !== "default") {
         return `R2 binding ${name} sets jurisdiction ${JSON.stringify(jurisdiction)}, which celld does not have`;
       }
     }
     if (type === "durable_object_namespace") {
       const className = String(item.className ?? name);
-      if (!isEmpty(item.transferredFrom)) {
+      if (item.transferredFrom !== UNRESOLVED && !isEmpty(item.transferredFrom)) {
         return `Durable Object class ${className} is transferred from another Worker, which an Organism does not support`;
       }
       if (!isHosted(item, options.script)) {
@@ -139,7 +157,7 @@ export const refusalOf = (
     // entries collapse, but one name can't mean two things.
     const key = JSON.stringify(celldEntry(item));
     const previous = seen.get(name);
-    if (previous !== undefined && isResolved(item) && previous !== key) {
+    if (previous !== undefined && Object.values(item).every(known) && previous !== key) {
       return `binding name ${name} is bound twice to different resources`;
     }
     seen.set(name, key);

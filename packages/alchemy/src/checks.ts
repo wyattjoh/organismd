@@ -6,14 +6,17 @@
 // resource becomes a `create` node without a diff). A new resource whose props
 // wait on another resource's output would reach no plan-time check of its
 // own. So every Organism provider's `read` and `diff` also sweeps the whole
-// stack, checking each Organism resource's props and binding data and
-// skipping only the individual values that aren't resolved yet.
+// stack, checking each Organism resource's props and binding data. Each value
+// is resolved the way Alchemy resolves it, with `Output.evaluate`, and only
+// the values that wait on another resource's output are skipped.
 import * as Cloudflare from "alchemy/Cloudflare";
-import { isResolved } from "alchemy/Diff";
+import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
+import { isPlainData } from "alchemy/Util/data";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
-import { type BindingRow, refusalOf } from "./bindings.ts";
+import * as Exit from "effect/Exit";
+import { type BindingRow, refusalOf, UNRESOLVED } from "./bindings.ts";
 import { isScriptName } from "./name.ts";
 
 /**
@@ -53,13 +56,48 @@ const isEmpty = (value: unknown) =>
   (Array.isArray(value) && value.length === 0) ||
   (typeof value === "object" && value !== null && Object.keys(value).length === 0);
 
-const isSet = (value: unknown) => value !== undefined && value !== null && !isEmpty(value);
+const isSet = (value: unknown) =>
+  value !== UNRESOLVED && value !== undefined && value !== null && !isEmpty(value);
+
+/**
+ * Resolves `value` as far as it can be without any other resource's output:
+ * plain data is walked, and every other value is evaluated as Alchemy would
+ * (literals, and expressions over them, resolve; anything else, such as a
+ * raw Effect, passes through as the provider would receive it). A value that
+ * waits on another resource's output becomes {@link UNRESOLVED}.
+ */
+const resolveKnown = (
+  value: unknown,
+  ancestors: ReadonlySet<object> = new Set(),
+): Effect.Effect<unknown> => {
+  if (isPlainData(value)) {
+    if (ancestors.has(value)) {
+      return Effect.succeed(undefined);
+    }
+    const nested = new Set(ancestors).add(value);
+    if (Array.isArray(value)) {
+      return Effect.forEach(value, (item) => resolveKnown(item, nested));
+    }
+    return Effect.forEach(Object.entries(value), ([key, item]) =>
+      resolveKnown(item, nested).pipe(Effect.map((resolved) => [key, resolved] as const)),
+    ).pipe(Effect.map(Object.fromEntries));
+  }
+  if (!Output.isExpr(value)) {
+    return Effect.succeed(value);
+  }
+  // With no upstream outputs supplied, evaluating anything that needs one
+  // fails, which is exactly what marks it unresolved.
+  return (Output.evaluate(value, {}) as Effect.Effect<unknown, unknown>).pipe(
+    Effect.exit,
+    Effect.map((exit) => (Exit.isSuccess(exit) ? exit.value : UNRESOLVED)),
+  );
+};
 
 /**
  * Why an Organism can't deploy a Worker with these props, or `undefined`
- * when it can. A prop that isn't resolved yet is checked only for being set.
+ * when it can. A value that is {@link UNRESOLVED} is skipped.
  *
- * @param props - The Worker's props, resolved or not.
+ * @param props - The Worker's props.
  * @returns The first refusal.
  */
 export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | undefined => {
@@ -70,7 +108,7 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
   if (props.bundle === false) {
     return "`bundle: false` is not supported; an Organism always builds the Worker";
   }
-  if (isResolved(props.main)) {
+  if ((props.main as unknown) !== UNRESOLVED) {
     if (typeof props.main !== "string") {
       return "`main` is required";
     }
@@ -89,7 +127,11 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
   if (workflow !== undefined) {
     return `Workflow ${workflow[0]} is not supported`;
   }
-  if (props.name !== undefined && isResolved(props.name) && !isScriptName(props.name)) {
+  if (
+    props.name !== undefined &&
+    (props.name as unknown) !== UNRESOLVED &&
+    !isScriptName(props.name)
+  ) {
     return `name ${JSON.stringify(props.name)} is not a valid script name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`;
   }
   return undefined;
@@ -149,14 +191,19 @@ const bucketName = (name: string) =>
 const unsupportedProp = (props: Record<string, unknown>, keys: readonly string[]) => {
   const key = keys.find((key) => {
     const value = props[key];
-    return value !== undefined && value !== false && !(Array.isArray(value) && value.length === 0);
+    return (
+      value !== UNRESOLVED &&
+      value !== undefined &&
+      value !== false &&
+      !(Array.isArray(value) && value.length === 0)
+    );
   });
   return key === undefined ? undefined : `\`${key}\` is not supported by an Organism`;
 };
 
 const jurisdiction = (value: unknown) =>
-  value !== undefined && value !== "default"
-    ? `jurisdiction ${JSON.stringify(value)} is not supported; celld has none`
+  value !== UNRESOLVED && value !== undefined && value !== "default"
+    ? `jurisdiction ${typeof value === "string" ? JSON.stringify(value) : "(not a string; an Effect prop reaches the provider unevaluated)"} is not supported; celld has none`
     : undefined;
 
 /**
@@ -222,11 +269,11 @@ const DATA_CHECKS: Record<string, DataCheck<any>> = {
 
 /**
  * Why an Organism can't provide a data resource with these props and name,
- * or `undefined` when it can. Props that aren't resolved yet are skipped, as
- * is a name that isn't known yet.
+ * or `undefined` when it can. Props that are {@link UNRESOLVED} are skipped,
+ * as is a name that isn't known yet.
  *
  * @param check - The resource type's checks.
- * @param props - The resource's props, resolved or not.
+ * @param props - The resource's props.
  * @param name - The resource's name, when known.
  * @returns The first refusal.
  */
@@ -235,12 +282,7 @@ export const dataRefusal = <Props>(
   props: Props,
   name: string | undefined,
 ): string | undefined => {
-  const resolved = Object.fromEntries(
-    Object.entries((props ?? {}) as Record<string, unknown>).filter(([, value]) =>
-      isResolved(value),
-    ),
-  ) as Props;
-  const propsRefusal = check.checkProps(resolved);
+  const propsRefusal = check.checkProps((props ?? {}) as Props);
   if (propsRefusal !== undefined) {
     return propsRefusal;
   }
@@ -253,19 +295,19 @@ export const dataRefusal = <Props>(
 /**
  * Fails on the first Organism resource in the stack that an Organism can't
  * deploy: a Worker's props or binding data, or a data resource's props or
- * pinned name. Values that aren't resolved yet are skipped; the resource's
- * own checks see them once they are.
+ * pinned name. Values waiting on another resource's output are skipped; the
+ * resource's own checks see them once they are resolved.
  */
 export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
   for (const resource of Object.values(stack.resources)) {
-    const props = (resource.Props ?? {}) as Record<string, unknown>;
+    const props = (yield* resolveKnown(resource.Props ?? {})) as Record<string, unknown>;
     if (resource.Type === Cloudflare.Worker.Type) {
-      const name = isResolved(props.name) ? (props.name as string | undefined) : undefined;
+      const rows = (yield* resolveKnown(stack.bindings[resource.FQN] ?? [])) as BindingRow[];
       const refusal =
         workerPropsRefusal(props as Cloudflare.WorkerProps) ??
-        refusalOf((stack.bindings[resource.FQN] ?? []) as BindingRow[], {
-          script: name,
+        refusalOf(rows, {
+          script: typeof props.name === "string" ? props.name : undefined,
           previousClasses: [],
         });
       if (refusal !== undefined) {
@@ -280,7 +322,7 @@ export const refuseUnsupported = Effect.fn(function* () {
       continue;
     }
     const pinned = check.pinned(props);
-    const refusal = dataRefusal(check, props, isResolved(pinned) ? pinned : undefined);
+    const refusal = dataRefusal(check, props, typeof pinned === "string" ? pinned : undefined);
     if (refusal !== undefined) {
       return yield* new UnsupportedResourceError({
         message: `Organism: ${check.kind} ${resource.LogicalId}: ${refusal}`,

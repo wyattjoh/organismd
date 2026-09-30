@@ -157,6 +157,29 @@ test(
   DEPLOY_TIMEOUT,
 );
 
+test(
+  "plans props backed by expressions that resolve to allowed values",
+  async () => {
+    const host = `${unique("expr")}.test`;
+    const allowed = stack({
+      "alchemy.run.ts": stackSource({
+        preamble: `yield* Cloudflare.R2.Bucket("Files", { jurisdiction: Output.literal("default"), cors: Output.literal([]) });`,
+        // Not `env`: Alchemy spreads a Worker's `env` into a new object before
+        // any provider sees it, so an expression there becomes a binding.
+        workerProps: "routes: Output.literal([]),",
+        appProps: `hosts: [${JSON.stringify(host)}]`,
+      }),
+      "worker.ts": workerSource("allowed"),
+    });
+    try {
+      expectSuccess("alchemy plan", await allowed.plan());
+    } finally {
+      await allowed.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
 // Everything below fails `alchemy plan` for a new Worker before anything is
 // written, naming the binding or class.
 const cases: [string, string, string, { preamble?: string; workerProps?: string }?][] = [
@@ -212,6 +235,36 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
       preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache");`,
       workerProps: "tags: [cache.namespaceId],",
     },
+  ],
+  // A value that resolves on its own is checked even when the same
+  // resource has another value waiting on an output.
+  [
+    "a jurisdiction from a literal Output on a bucket declared before the Worker, named by another resource's output",
+    "",
+    "R2 bucket Files: jurisdiction",
+    {
+      preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache"); yield* Cloudflare.R2.Bucket("Files", { name: cache.namespaceId, jurisdiction: Output.literal("eu") });`,
+    },
+  ],
+  [
+    "a jurisdiction from a literal Output on a bucket declared after the Worker, named by another resource's output",
+    `yield* Cloudflare.R2.Bucket("Files", { name: cache.namespaceId, jurisdiction: Output.literal("eu") });`,
+    "R2 bucket Files: jurisdiction",
+    { preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache");` },
+  ],
+  [
+    "a jurisdiction from a raw Effect on a bucket declared before the Worker, named by another resource's output",
+    "",
+    "R2 bucket Files: jurisdiction",
+    {
+      preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache"); yield* Cloudflare.R2.Bucket("Files", { name: cache.namespaceId, jurisdiction: Effect.succeed("eu") });`,
+    },
+  ],
+  [
+    "a jurisdiction from a raw Effect on a bucket declared after the Worker, named by another resource's output",
+    `yield* Cloudflare.R2.Bucket("Files", { name: cache.namespaceId, jurisdiction: Effect.succeed("eu") });`,
+    "R2 bucket Files: jurisdiction",
+    { preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache");` },
   ],
 ];
 for (const [what, statements, message, extra] of cases) {
