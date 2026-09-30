@@ -141,10 +141,11 @@ export type Stack = {
 /**
  * The source of an `alchemy.run.ts` that deploys `./worker.ts` as the App
  * `appId` (default `Shop`), with `workerProps` and `appProps` spliced into the
- * declarations, `statements` run after the Worker's, and `appPipe` applied to
- * the App's declaration.
+ * declarations, `preamble` run before the Worker's, `statements` run after
+ * it, and `appPipe` applied to the App's declaration.
  */
 export const stackSource = (options: {
+  preamble?: string;
   workerProps?: string;
   appProps: string;
   appId?: string;
@@ -160,6 +161,7 @@ export default Alchemy.Stack(
   "OrganismTest",
   { providers: Organism.providers(), state: Alchemy.localState() },
   Effect.gen(function* () {
+    ${options.preamble ?? ""}
     const worker = yield* Cloudflare.Worker("Api", {
       main: "./worker.ts",
       compatibility: { date: "2026-09-01" },

@@ -8,52 +8,38 @@ import { isResolved } from "alchemy/Diff";
 import { createPhysicalName } from "alchemy/PhysicalName";
 import * as Provider from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
-import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type { BindingRow } from "./bindings.ts";
+import {
+  D1_CHECK,
+  type DataCheck,
+  dataRefusal,
+  KV_CHECK,
+  QUEUE_CHECK,
+  R2_CHECK,
+  refuseUnsupported,
+  UnsupportedResourceError,
+} from "./checks.ts";
 import * as Client from "./client.ts";
-
-/**
- * A data resource that uses something an Organism can't provide.
- */
-export class UnsupportedResourceError extends Data.TaggedError("UnsupportedResourceError")<{
-  readonly message: string;
-}> {}
 
 /**
  * How one data resource type maps onto an Organism.
  */
 type Spec<Props, Attributes> = {
   /**
-   * What the resource is called in messages, such as `KV namespace`.
+   * What an Organism refuses about the resource.
    */
-  kind: string;
-  /**
-   * The binding type the stock binding layer records for it.
-   */
-  binding: string;
+  check: DataCheck<Props>;
   /**
    * Attributes that never change without a replacement: the name, the id,
    * and the account.
    */
   stables: (keyof Attributes & string)[];
   /**
-   * The name the resource's props pin, if any.
-   */
-  pinned: (props: Props) => string | undefined;
-  /**
    * The generated name for a resource that pins none.
    */
   generate: (id: string) => Effect.Effect<string, never, any>;
-  /**
-   * Why celld can't use `name`, or `undefined` when it can.
-   */
-  checkName: (name: string) => string | undefined;
-  /**
-   * Why an Organism can't honor the props, or `undefined` when it can.
-   */
-  checkProps: (props: Props) => string | undefined;
   /**
    * The resource's attributes, whose id is its name.
    */
@@ -63,44 +49,6 @@ type Spec<Props, Attributes> = {
    */
   nameOf: (attributes: Attributes) => string;
 };
-
-/**
- * celld's rule for a name that becomes a cell scope (KV, D1, and Queue): 1
- * to 255 ASCII letters, digits, and `_ - . : $`.
- */
-const cellScopeName = (name: string) =>
-  name.length > 0 &&
-  name.length <= 255 &&
-  name !== "." &&
-  name !== ".." &&
-  /^[A-Za-z0-9_.:$-]+$/.test(name)
-    ? undefined
-    : "use 1 to 255 ASCII letters, digits, and `_ - . : $`";
-
-/**
- * celld's rule for an R2 bucket name, which becomes one key segment in the
- * App's Prefix.
- */
-const bucketName = (name: string) =>
-  /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/.test(name)
-    ? undefined
-    : "use 1 to 64 letters, digits, `-` and `_`, not starting with `-`";
-
-/**
- * The first set prop in `keys`, as a refusal naming it.
- */
-const unsupportedProp = (props: Record<string, unknown>, keys: readonly string[]) => {
-  const key = keys.find((key) => {
-    const value = props[key];
-    return value !== undefined && value !== false && !(Array.isArray(value) && value.length === 0);
-  });
-  return key === undefined ? undefined : `\`${key}\` is not supported by an Organism`;
-};
-
-const jurisdiction = (value: unknown) =>
-  value !== undefined && value !== "default"
-    ? `jurisdiction ${JSON.stringify(value)} is not supported; celld has none`
-    : undefined;
 
 /**
  * Warns when the resource is bound from Workers of more than one App. Each
@@ -150,7 +98,9 @@ const identity = <Props, Attributes>(
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
       const refuse = (id: string, message: string) =>
         Effect.fail(
-          new UnsupportedResourceError({ message: `Organism: ${spec.kind} ${id}: ${message}` }),
+          new UnsupportedResourceError({
+            message: `Organism: ${spec.check.kind} ${id}: ${message}`,
+          }),
         );
       // The pinned name, else the one it already has, else a new one.
       const nameFor = Effect.fn(function* (
@@ -158,25 +108,16 @@ const identity = <Props, Attributes>(
         props: Props,
         output: Attributes | undefined,
       ) {
-        const pinned = spec.pinned(props);
+        const pinned = spec.check.pinned(props);
         if (pinned !== undefined) {
           return pinned;
         }
         return output !== undefined ? spec.nameOf(output) : yield* spec.generate(id);
       });
-      const check = Effect.fn(function* (id: string, props: Props, name: string) {
-        const propsRefusal = spec.checkProps(props);
-        if (propsRefusal !== undefined) {
-          return yield* refuse(id, propsRefusal);
-        }
-        const nameRefusal = spec.checkName(name);
-        if (nameRefusal !== undefined) {
-          return yield* refuse(
-            id,
-            `name ${JSON.stringify(name)} is not one celld accepts; ${nameRefusal}`,
-          );
-        }
-      });
+      const check = (id: string, props: Props, name: string) => {
+        const refusal = dataRefusal(spec.check, props, name);
+        return refusal === undefined ? Effect.void : refuse(id, refusal);
+      };
       return {
         stables: spec.stables,
         // A create plans through `read`. There is nothing on organismd to
@@ -184,20 +125,22 @@ const identity = <Props, Attributes>(
         read: Effect.fn(function* ({ id, fqn, olds, output }) {
           const stack = yield* Stack;
           const props = (olds ?? {}) as Props;
-          if (stack.resources[fqn] !== undefined && isResolved(props)) {
+          if (stack.resources[fqn] !== undefined) {
+            yield* refuseUnsupported();
             yield* check(id, props, yield* nameFor(id, props, output));
-            yield* warnShared(id, spec.kind, spec.binding);
+            yield* warnShared(id, spec.check.kind, spec.check.binding);
           }
           return output;
         }),
         diff: Effect.fn(function* ({ id, news, output }) {
+          yield* refuseUnsupported();
           if (!isResolved(news)) {
             return undefined;
           }
           const props = (news ?? {}) as Props;
           const name = yield* nameFor(id, props, output);
           yield* check(id, props, name);
-          yield* warnShared(id, spec.kind, spec.binding);
+          yield* warnShared(id, spec.check.kind, spec.check.binding);
           // The name is the identity, so a new one is a new resource.
           if (output !== undefined && name !== spec.nameOf(output)) {
             return { action: "replace" } as const;
@@ -222,13 +165,9 @@ export const NamespaceLive = () =>
   identity<Cloudflare.KV.NamespaceProps, Cloudflare.KV.Namespace["Attributes"]>(
     Cloudflare.KV.Namespace,
     {
-      kind: "KV namespace",
-      binding: "kv_namespace",
+      check: KV_CHECK,
       stables: ["title", "namespaceId", "accountId"],
-      pinned: (props) => props.title,
       generate: (id) => createPhysicalName({ id }),
-      checkName: cellScopeName,
-      checkProps: () => undefined,
       attributes: (title, _props, accountId) => ({
         title,
         namespaceId: title,
@@ -247,15 +186,9 @@ export const DatabaseLive = () =>
   identity<Cloudflare.D1.DatabaseProps, Cloudflare.D1.Database["Attributes"]>(
     Cloudflare.D1.Database,
     {
-      kind: "D1 database",
-      binding: "d1",
+      check: D1_CHECK,
       stables: ["databaseId", "databaseName", "accountId"],
-      pinned: (props) => props.name,
       generate: (id) => createPhysicalName({ id }),
-      checkName: cellScopeName,
-      checkProps: (props) =>
-        jurisdiction(props.jurisdiction) ??
-        unsupportedProp(props as Record<string, unknown>, ["migrations", "importFiles", "clone"]),
       attributes: (name, props, accountId) => ({
         databaseId: name,
         databaseName: name,
@@ -278,14 +211,10 @@ export const QueueLive = () =>
   identity<Cloudflare.Queues.QueueProps, Cloudflare.Queues.Queue["Attributes"]>(
     Cloudflare.Queues.Queue,
     {
-      kind: "Queue",
-      binding: "queue",
+      check: QUEUE_CHECK,
       stables: ["queueId", "queueName", "accountId"],
-      pinned: (props) => props.name,
       generate: (id) =>
         createPhysicalName({ id, maxLength: 63 }).pipe(Effect.map((name) => name.toLowerCase())),
-      checkName: cellScopeName,
-      checkProps: () => undefined,
       attributes: (name, _props, accountId) => ({ queueId: name, queueName: name, accountId }),
       nameOf: (attributes) => attributes.queueName,
     },
@@ -296,21 +225,10 @@ export const QueueLive = () =>
  */
 export const BucketLive = () =>
   identity<Cloudflare.R2.BucketProps, Cloudflare.R2.Bucket["Attributes"]>(Cloudflare.R2.Bucket, {
-    kind: "R2 bucket",
-    binding: "r2_bucket",
+    check: R2_CHECK,
     stables: ["bucketName", "accountId"],
-    pinned: (props) => props.name,
     generate: (id) =>
       createPhysicalName({ id, maxLength: 63 }).pipe(Effect.map((name) => name.toLowerCase())),
-    checkName: bucketName,
-    checkProps: (props) =>
-      jurisdiction(props.jurisdiction) ??
-      unsupportedProp(props as Record<string, unknown>, [
-        "domains",
-        "publicAccess",
-        "lifecycleRules",
-        "cors",
-      ]),
     attributes: (name, props, accountId) => ({
       bucketName: name as Cloudflare.R2.Bucket["Attributes"]["bucketName"],
       storageClass: props.storageClass ?? "Standard",

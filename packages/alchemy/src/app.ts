@@ -9,6 +9,7 @@ import { Resource } from "alchemy/Resource";
 import { Stack } from "alchemy/Stack";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import { refuseUnsupported } from "./checks.ts";
 import * as Client from "./client.ts";
 import { defaultScriptName } from "./name.ts";
 
@@ -209,6 +210,9 @@ export const AppLive = () =>
         // reads as absent, so a create still refuses it and a destroy never
         // deletes it.
         read: Effect.fn(function* ({ id, fqn, instanceId, olds, output }) {
+          if ((yield* Stack).resources[fqn] !== undefined) {
+            yield* refuseUnsupported();
+          }
           const props = olds as { name?: unknown };
           if (output === undefined && props.name !== undefined && typeof props.name !== "string") {
             return undefined;
@@ -240,7 +244,7 @@ export const AppLive = () =>
               artifactOf(props) === output.artifact
               ? ({ action: "noop" } as const)
               : ({ action: "update" } as const);
-          }),
+          }).pipe(Effect.tap(() => refuseUnsupported())),
         reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, output }) {
           const props = news as unknown as Resolved;
           const name = output?.name ?? (yield* nameOf(id, instanceId, props));

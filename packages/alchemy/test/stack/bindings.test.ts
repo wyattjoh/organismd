@@ -159,7 +159,7 @@ test(
 
 // Everything below fails `alchemy plan` for a new Worker before anything is
 // written, naming the binding or class.
-for (const [what, statements, message] of [
+const cases: [string, string, string, { preamble?: string; workerProps?: string }?][] = [
   [
     "an unsupported binding type",
     `yield* worker.bind("Ai", { bindings: [{ type: "ai", name: "Ai" }] });`,
@@ -195,13 +195,36 @@ for (const [what, statements, message] of [
     `yield* worker.bind("Extra", { env: { GREETING: "hi" } });`,
     `env contributed through a binding is not supported yet (from "Extra")`,
   ],
-] as const) {
+  // Alchemy plans a new resource whose props wait on another resource's
+  // output without calling its own provider at all, so these are caught by
+  // the stack-wide checks the other resources' plans run.
+  [
+    "an R2 jurisdiction on a bucket whose name is another resource's output",
+    `yield* Cloudflare.R2.Bucket("Files", { name: cache.namespaceId, jurisdiction: "eu" });`,
+    'R2 bucket Files: jurisdiction "eu" is not supported',
+    { preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache");` },
+  ],
+  [
+    "an unsupported binding on a Worker with a prop from another resource's output",
+    `yield* worker.bind("Ai", { bindings: [{ type: "ai", name: "Ai" }] });`,
+    "binding Ai has type `ai`, which an Organism does not support",
+    {
+      preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache");`,
+      workerProps: "tags: [cache.namespaceId],",
+    },
+  ],
+];
+for (const [what, statements, message, extra] of cases) {
   test(
     `refuses ${what} at plan time before writing anything`,
     async () => {
       const host = `${unique("refused")}.test`;
       const refused = stack({
-        "alchemy.run.ts": stackSource({ statements, appProps: `hosts: [${JSON.stringify(host)}]` }),
+        "alchemy.run.ts": stackSource({
+          ...extra,
+          statements,
+          appProps: `hosts: [${JSON.stringify(host)}]`,
+        }),
         "worker.ts": workerSource("refused"),
       });
       try {

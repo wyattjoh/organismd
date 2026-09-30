@@ -5,6 +5,7 @@ export {
   type AppProps,
 } from "./app.ts";
 export { WorkerBuildError } from "./build.ts";
+export { UnsupportedResourceError, UnsupportedWorkerError } from "./checks.ts";
 export {
   OrganismApiError,
   OrganismConfigError,
@@ -12,5 +13,3 @@ export {
   URL_ENV,
 } from "./client.ts";
 export { providers } from "./providers.ts";
-export { UnsupportedResourceError } from "./resources.ts";
-export { UnsupportedWorkerError } from "./worker.ts";

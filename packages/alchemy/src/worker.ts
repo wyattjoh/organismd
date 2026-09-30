@@ -5,20 +5,13 @@ import * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
-import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as rolldown from "rolldown";
 import { type BindingRow, bindingConfig, hostedClasses, refusalOf } from "./bindings.ts";
 import { type BuildInput, type Built, buildWorker, compatibility, withConfig } from "./build.ts";
+import { refuseUnsupported, UnsupportedWorkerError, workerPropsRefusal } from "./checks.ts";
 import * as Client from "./client.ts";
-import { defaultScriptName, isScriptName } from "./name.ts";
-
-/**
- * A Worker that uses something an Organism can't deploy.
- */
-export class UnsupportedWorkerError extends Data.TaggedError("UnsupportedWorkerError")<{
-  readonly message: string;
-}> {}
+import { defaultScriptName } from "./name.ts";
 
 type WorkerAttributes = Cloudflare.Worker["Attributes"];
 
@@ -32,65 +25,13 @@ type Props = Cloudflare.WorkerProps & {
 };
 
 /**
- * Worker props an Organism has no equivalent for, or that later work adds.
- */
-const UNSUPPORTED_PROPS = [
-  "script",
-  "vite",
-  "source",
-  "assets",
-  "namespace",
-  "version",
-  "preview",
-  "domain",
-  "routes",
-  "access",
-  "tailConsumers",
-  "streamingTailConsumers",
-  "rules",
-] as const satisfies (keyof Props)[];
-
-/**
  * Refuses props an Organism can't deploy yet, so the plan fails before
  * anything is written.
  */
-const validateProps = Effect.fn(function* (fqn: string, props: Props) {
-  for (const key of UNSUPPORTED_PROPS) {
-    const value = props[key];
-    if (value !== undefined && value !== null && !isEmpty(value)) {
-      return yield* refuse(fqn, `\`${key}\` is not supported by an Organism`);
-    }
-  }
-  if (props.bundle === false) {
-    return yield* refuse(
-      fqn,
-      "`bundle: false` is not supported; an Organism always builds the Worker",
-    );
-  }
-  if (typeof props.main !== "string") {
-    return yield* refuse(fqn, "`main` is required");
-  }
-  if (props.main.endsWith(".py")) {
-    return yield* refuse(fqn, "Python Workers are not supported");
-  }
-  if (props.env !== undefined && !isEmpty(props.env)) {
-    return yield* refuse(fqn, "`env` bindings are not supported yet");
-  }
-  // Besides its Durable Object classes, an Effect-native Worker exports its
-  // own handlers as `default`.
-  const workflow = Object.entries(props.exports ?? {}).find(([, value]) =>
-    Cloudflare.isWorkflowExport(value),
-  );
-  if (workflow !== undefined) {
-    return yield* refuse(fqn, `Workflow ${workflow[0]} is not supported`);
-  }
-  if (props.name !== undefined && !isScriptName(props.name)) {
-    return yield* refuse(
-      fqn,
-      `name ${JSON.stringify(props.name)} is not a valid script name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`,
-    );
-  }
-});
+const validateProps = (fqn: string, props: Props) => {
+  const refusal = workerPropsRefusal(props);
+  return refusal === undefined ? Effect.void : refuse(fqn, refusal);
+};
 
 /**
  * Refuses binding data an Organism can't deploy, naming the binding or
@@ -109,10 +50,6 @@ const validateBindings = (
 
 const refuse = (fqn: string, message: string) =>
   Effect.fail(new UnsupportedWorkerError({ message: `Organism: Worker ${fqn}: ${message}` }));
-
-const isEmpty = (value: unknown) =>
-  (Array.isArray(value) && value.length === 0) ||
-  (typeof value === "object" && value !== null && Object.keys(value).length === 0);
 
 /**
  * The Durable Object classes a deployed Worker hosts.
@@ -218,6 +155,7 @@ export const WorkerLive = () =>
           if (stack.resources[fqn] === undefined) {
             return output;
           }
+          yield* refuseUnsupported();
           const props = olds as Props;
           const rows = (stack.bindings[fqn] ?? []) as BindingRow[];
           const script = yield* scriptName(id, instanceId, props, output);
@@ -227,6 +165,7 @@ export const WorkerLive = () =>
           return output;
         }),
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
+          yield* refuseUnsupported();
           const rows = newBindings as BindingRow[];
           if (!isResolved(news)) {
             yield* validateBindings(fqn, rows, output?.workerName, classesOf(output));
