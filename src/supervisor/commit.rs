@@ -1,11 +1,8 @@
 //! Staging Artifacts and Committing them to an App (ADR 0004): materialize
-//! each Artifact, generate its `wrangler.json`, run `celld deploy` against the
+//! the Artifact, generate its `wrangler.json`, run `celld deploy` against the
 //! App's Prefix, then reload every Node until each serves the new Version.
-//! The Primary Worker's Artifact names the Co-hosted Workers it binds as
-//! services; each is deployed under its own script name before the Primary
-//! Worker, whose deploy selects the App's Deployment.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
@@ -41,10 +38,10 @@ impl Supervisor {
         // The App may have gone while this Commit waited for another.
         self.live_entry(name, |_| ())?;
 
-        let workers = self.load_workers(name, id).await?;
+        let artifact = self.load_artifact(id).await?;
         // celld deploy writes to the bucket, so it is killed the moment the
         // Bucket lease's fence fires.
-        let version = lease::guard(self.bucket.fence(), self.deploy(name, &workers))
+        let version = lease::guard(self.bucket.fence(), self.deploy(name, &artifact))
             .await
             .with_context(|| format!("Commit Artifact {id} to App {name}"))
             .map_err(Error::Internal)?;
@@ -65,28 +62,9 @@ impl Supervisor {
         Ok(version)
     }
 
-    /// Deploys each Worker in order and returns the last one's Version,
-    /// which is the Primary Worker's. Each `celld deploy` also points the
-    /// Fleet at the Worker it deployed, so the Primary Worker goes last.
-    async fn deploy(&self, name: &str, workers: &[(String, Artifact)]) -> anyhow::Result<String> {
-        let mut version = String::new();
-        for (script, artifact) in workers {
-            version = self
-                .deploy_worker(name, script, artifact)
-                .await
-                .with_context(|| format!("deploy Worker {script}"))?;
-        }
-        Ok(version)
-    }
-
-    /// Materializes the Artifact as `script` into a project directory of its
-    /// own, runs `celld deploy` on it, and removes it again.
-    async fn deploy_worker(
-        &self,
-        name: &str,
-        script: &str,
-        artifact: &Artifact,
-    ) -> anyhow::Result<String> {
+    /// Materializes the Artifact into a project directory of its own, runs
+    /// `celld deploy` on it, and removes it again.
+    async fn deploy(&self, name: &str, artifact: &Artifact) -> anyhow::Result<String> {
         let commits = self.app_dir(name).join("commits");
         std::fs::create_dir_all(&commits)
             .with_context(|| format!("create {}", commits.display()))?;
@@ -94,7 +72,7 @@ impl Supervisor {
         let project = tempfile::TempDir::new_in(&commits)
             .with_context(|| format!("create a project directory in {}", commits.display()))?;
         let deployed = async {
-            artifact.materialize(script, project.path())?;
+            artifact.materialize(name, project.path())?;
             self.celld
                 .deploy(project.path(), &format!("{}/{name}", self.bucket_name))
                 .await
@@ -109,38 +87,6 @@ impl Supervisor {
             );
         }
         deployed
-    }
-
-    /// The Workers one Commit deploys, in deploy order: every Co-hosted
-    /// Worker reachable from Artifact `id` through `cohosted`, each under its
-    /// script name, then the Primary Worker under the App's name.
-    async fn load_workers(&self, name: &str, id: &str) -> Result<Vec<(String, Artifact)>, Error> {
-        let primary = self.load_artifact(id).await?;
-        let mut scripts = BTreeMap::new();
-        let mut pending: VecDeque<_> = primary.cohosted.clone().into_iter().collect();
-        let mut workers = Vec::new();
-        while let Some((script, cohosted)) = pending.pop_front() {
-            if script == name {
-                return Err(Error::Invalid(format!(
-                    "Co-hosted Worker {script} has the App's name, which its Primary Worker is deployed under"
-                )));
-            }
-            match scripts.get(&script) {
-                Some(seen) if *seen == cohosted => continue,
-                Some(seen) => {
-                    return Err(Error::Invalid(format!(
-                        "Co-hosted Worker {script} is bound as two different Artifacts, {seen} and {cohosted}"
-                    )));
-                }
-                None => {}
-            }
-            let artifact = self.load_artifact(&cohosted).await?;
-            pending.extend(artifact.cohosted.clone());
-            scripts.insert(script.clone(), cohosted);
-            workers.push((script, artifact));
-        }
-        workers.push((name.to_string(), primary));
-        Ok(workers)
     }
 
     async fn load_artifact(&self, id: &str) -> Result<Artifact, Error> {

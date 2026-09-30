@@ -307,23 +307,16 @@ const digestOf = (artifact: Artifact) =>
 
 /**
  * The built Worker with `config` added to its Artifact's celld config, such
- * as its translated bindings, and the Co-hosted Workers it binds.
+ * as its translated bindings.
  *
  * @param built - A built Worker.
  * @param config - celld `wrangler.json` keys to add.
- * @param cohosted - The staged Artifact of each Co-hosted Worker, by script
- *   name.
  * @returns The Worker with the combined config and its new digest.
  */
-export const withConfig = (
-  built: Built,
-  config: Record<string, unknown>,
-  cohosted: Record<string, string> = {},
-): Built => {
+export const withConfig = (built: Built, config: Record<string, unknown>): Built => {
   const artifact: Artifact = {
     ...built.artifact,
     config: { ...built.artifact.config, ...config },
-    ...(Object.keys(cohosted).length === 0 ? {} : { cohosted }),
   };
   return { artifact, digest: digestOf(artifact) };
 };

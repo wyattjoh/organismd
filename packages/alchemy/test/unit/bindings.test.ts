@@ -49,10 +49,8 @@ describe("bindingConfig", () => {
     });
   });
 
-  test("translates service bindings and Queue Consumers", () => {
+  test("translates Queue Consumers next to the producers", () => {
     const bound = [
-      row("Helper", { type: "service", name: "Helper", service: "helper" }),
-      row("Admin", { type: "service", name: "Admin", service: "admin", entrypoint: "Admin" }),
       row("Jobs", { type: "queue", name: "Jobs", queueName: "jobs", queueId: "jobs" }),
     ];
     expect(refusal(bound)).toBeUndefined();
@@ -79,10 +77,6 @@ describe("bindingConfig", () => {
           { queue: "later" },
         ],
       },
-      services: [
-        { binding: "Admin", service: "admin", entrypoint: "Admin" },
-        { binding: "Helper", service: "helper" },
-      ],
     });
   });
 
@@ -116,9 +110,9 @@ describe("refusalOf", () => {
       "binding Ai has type `ai`",
     ],
     [
-      "service props",
-      [row("Api", { type: "service", name: "Api", service: "api", props: { tenant: "a" } })],
-      "service binding Api sets `props`",
+      "a service binding",
+      [row("Api", { type: "service", name: "Api", service: "api" })],
+      "service binding Api reaches another Worker, but Co-hosted Workers are not supported on an Organism in v1",
     ],
     [
       "an R2 jurisdiction",

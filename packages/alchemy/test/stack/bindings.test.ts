@@ -199,9 +199,12 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
     'R2 bucket Files: jurisdiction "eu" is not supported',
   ],
   [
-    "service props",
-    `yield* worker.bind("Auth", { bindings: [{ type: "service", name: "Auth", service: "auth", props: { tenant: "a" } }] });`,
-    "service binding Auth sets `props`, which celld does not support",
+    "a service binding to another Worker of the stack",
+    `yield* worker.bind("Helper", { bindings: [{ type: "service", name: "Helper", service: helper.workerName }] });`,
+    "service binding Helper reaches another Worker, but Co-hosted Workers are not supported on an Organism in v1",
+    {
+      preamble: `const helper = yield* Cloudflare.Worker("Helper", { main: "./worker.ts", compatibility: { date: "2026-09-01" } });`,
+    },
   ],
   [
     "a Durable Object transfer",

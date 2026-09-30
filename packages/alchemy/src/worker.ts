@@ -1,14 +1,14 @@
 // The Organism provider for Alchemy's stock `Cloudflare.Worker` type (ADR
 // 0003): it builds the Worker into one module (ADR 0004) and stages it as an
 // Artifact. Its App Commits it. The Artifact also carries the Worker's Queue
-// Consumers, which celld attaches when the Worker is deployed, and names the
-// staged Artifact of each Co-hosted Worker it binds as a service.
+// Consumers, which celld attaches when the Worker is deployed.
 import * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
 import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
 import { isResourceState, State } from "alchemy/State";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import type * as rolldown from "rolldown";
@@ -24,7 +24,7 @@ import { type BuildInput, type Built, buildWorker, compatibility, withConfig } f
 import {
   consumersOf,
   refuseUnsupported,
-  servicesOf,
+  resolveKnown,
   UnsupportedWorkerError,
   workerPropsRefusal,
 } from "./checks.ts";
@@ -135,36 +135,81 @@ const scriptName = (
       : defaultScriptName(id, instanceId);
 
 /**
- * The attributes Alchemy last recorded for the resource `fqn`, if it has
- * any. An upstream resource's are recorded before its dependents reconcile.
+ * What Alchemy last recorded for the resource `fqn`: its attributes once a
+ * create, update or replacement finished, else `undefined`.
  */
 const recorded = Effect.fn(function* (fqn: string) {
   const stack = yield* Stack;
   const state = yield* yield* State;
   const persisted = yield* state.get({ stack: stack.name, stage: stack.stage, fqn });
-  return persisted !== undefined && isResourceState(persisted)
+  return persisted !== undefined &&
+    isResourceState(persisted) &&
+    (persisted.status === "created" ||
+      persisted.status === "updated" ||
+      persisted.status === "replaced")
     ? (persisted.attr as Record<string, unknown> | undefined)
     : undefined;
 });
 
 /**
- * What the Worker's Artifact carries besides its own code and bindings, or
- * `undefined` while some of it isn't known yet: its Queue Consumers, read
- * from the stack's Consumer resources, and the staged Artifact of each
- * Co-hosted Worker it binds, by script name.
+ * How long a reconcile waits for a Queue its Consumers name to be created.
  */
-type Extras = { consumers: Record<string, unknown>[]; cohosted: Record<string, string> };
+const QUEUE_WAIT = Duration.minutes(2);
+const QUEUE_POLL = Duration.millis(250);
 
-const extrasOf = Effect.fn(function* (fqn: string, script: string) {
+/**
+ * The current identity of the Queue `fqn`, as the Queue provider gives it
+ * (its id and name are its name), or `undefined` while it isn't known.
+ *
+ * A Consumer depends on its Queue, but its Worker need not, so the Queue may
+ * be created or replaced alongside the Worker. A pinned name is the Queue's
+ * identity whatever state records, so a replacement that pins a new name is
+ * seen at once. An unpinned name is generated when the Queue is created and
+ * never changes, so the recorded one is current; a Queue created by this
+ * deploy has none yet, and with `wait` the reconcile waits for Alchemy to
+ * record it. A name pinned through another resource's output is read from
+ * the record the same way.
+ */
+const queueIdentity = Effect.fn(function* (fqn: string, wait: boolean) {
+  const stack = yield* Stack;
+  const pinned = yield* resolveKnown(
+    (stack.resources[fqn]?.Props as { name?: unknown } | undefined)?.name,
+  );
+  if (typeof pinned === "string") {
+    return { queueId: pinned, queueName: pinned };
+  }
+  const deadline = Date.now() + Duration.toMillis(QUEUE_WAIT);
+  for (;;) {
+    const attributes = yield* recorded(fqn);
+    if (typeof attributes?.queueName === "string") {
+      return attributes;
+    }
+    if (!wait || Date.now() >= deadline) {
+      return undefined;
+    }
+    yield* Effect.sleep(QUEUE_POLL);
+  }
+});
+
+/**
+ * The Worker's Queue Consumers in celld's `queues.consumers` shape, read from
+ * the stack's Consumer resources, or `undefined` while a Queue one of them
+ * names isn't known yet. With `wait`, the reconcile waits for such a Queue.
+ */
+const consumersFor = Effect.fn(function* (fqn: string, script: string, wait: boolean) {
   const stack = yield* Stack;
   const consumers: Record<string, unknown>[] = [];
   for (const consumer of consumersOf(stack, fqn)) {
-    // Resolved against this Worker's name and the other upstreams' recorded
-    // attributes, the way Alchemy would resolve them for the Consumer.
+    // Resolved the way Alchemy resolves them for the Consumer, against this
+    // Worker's name, each Queue's current identity, and anything else's
+    // recorded attributes.
     const upstream: Record<string, unknown> = { [fqn]: { workerName: script } };
-    for (const other of Object.keys(Output.upstreamAny(consumer.Props))) {
-      if (other !== fqn) {
-        upstream[other] = yield* recorded(other);
+    for (const resource of Object.values(Output.upstreamAny(consumer.Props))) {
+      if (resource.FQN !== fqn) {
+        upstream[resource.FQN] =
+          resource.Type === Cloudflare.Queues.Queue.Type
+            ? yield* queueIdentity(resource.FQN, wait)
+            : yield* recorded(resource.FQN);
       }
     }
     const exit = yield* Effect.exit(Output.evaluate(consumer.Props, upstream));
@@ -173,48 +218,32 @@ const extrasOf = Effect.fn(function* (fqn: string, script: string) {
     }
     consumers.push(consumerEntry(exit.value as Cloudflare.Queues.ConsumerProps));
   }
-  const cohosted: Record<string, string> = {};
-  for (const { name, target } of servicesOf(stack, fqn)) {
-    if (target === undefined) {
-      return yield* refuse(fqn, `service binding ${name} must reach a Worker in this stack`);
-    }
-    const attributes = (yield* recorded(target)) as WorkerAttributes | undefined;
-    const artifact = attributes?.hash?.bundle;
-    if (attributes === undefined || artifact === undefined) {
-      return undefined;
-    }
-    cohosted[attributes.workerName] = artifact;
-  }
-  return { consumers, cohosted } satisfies Extras;
+  return consumers;
 });
 
 /**
- * The Worker built with its translated bindings, string `env` values, and
- * `extras`.
+ * The Worker built with its translated bindings, Queue Consumers, and string
+ * `env` values.
  */
 const buildWithBindings = Effect.fn(function* (
   fqn: string,
   props: Props,
   rows: readonly BindingRow[],
   script: string | undefined,
-  extras: Extras,
+  consumers: readonly Record<string, unknown>[],
 ) {
   const built = yield* build(fqn, props, rows);
-  return withConfig(
-    built,
-    {
-      ...bindingConfig(rows, script, extras.consumers),
-      ...varsConfig(props.env as Record<string, unknown> | undefined),
-    },
-    extras.cohosted,
-  );
+  return withConfig(built, {
+    ...bindingConfig(rows, script, consumers),
+    ...varsConfig(props.env as Record<string, unknown> | undefined),
+  });
 });
 
 /**
  * The plan for a Worker that changes. Its `workerName` never changes in
  * place, but it stays out of the stable attributes here, so every resource
- * reading it plans an update too: a Worker binding it as a service, whose
- * Artifact names this one's, and its Queue Consumers.
+ * reading it, such as its Queue Consumers, plans an update too and is
+ * checked again against the Worker it will be.
  */
 const UPDATE = { action: "update" as const, stables: ["workerId", "accountId"] };
 
@@ -267,13 +296,13 @@ export const WorkerLive = () =>
           if (!isResolved(newBindings)) {
             return UPDATE;
           }
-          // Consumers or Co-hosted Workers that aren't deployed yet are new,
-          // so the Worker changes.
-          const extras = yield* extrasOf(fqn, script);
-          if (extras === undefined) {
+          // A Consumer whose Queue this deploy creates is new, so the Worker
+          // changes.
+          const consumers = yield* consumersFor(fqn, script, false);
+          if (consumers === undefined) {
             return UPDATE;
           }
-          const built = yield* buildWithBindings(fqn, props, rows, script, extras);
+          const built = yield* buildWithBindings(fqn, props, rows, script, consumers);
           const renamed = (olds as Props | undefined)?.name !== props.name;
           return built.digest === output?.hash?.input && !renamed
             ? ({ action: "noop" } as const)
@@ -287,14 +316,14 @@ export const WorkerLive = () =>
           // even if a binding changed after planning.
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, name, classesOf(output));
-          const extras = yield* extrasOf(fqn, name);
-          if (extras === undefined) {
+          const consumers = yield* consumersFor(fqn, name, true);
+          if (consumers === undefined) {
             return yield* refuse(
               fqn,
-              "a Queue Consumer's Queue or a Co-hosted Worker it binds is not deployed yet; reference the Queue from this Worker so it deploys first",
+              `a Queue one of its Queue Consumers names was not created within ${Duration.format(QUEUE_WAIT)}`,
             );
           }
-          const built = yield* buildWithBindings(fqn, props, rows, name, extras);
+          const built = yield* buildWithBindings(fqn, props, rows, name, consumers);
           const artifact = yield* client.stage(built.artifact);
           const attributes: WorkerAttributes = {
             workerId: name,

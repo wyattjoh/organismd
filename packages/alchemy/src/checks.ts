@@ -67,7 +67,7 @@ const isSet = (value: unknown) =>
  * raw Effect, passes through as the provider would receive it). A value that
  * waits on another resource's output becomes {@link UNRESOLVED}.
  */
-const resolveKnown = (
+export const resolveKnown = (
   value: unknown,
   ancestors: ReadonlySet<object> = new Set(),
 ): Effect.Effect<unknown> => {
@@ -318,8 +318,7 @@ const propsOf = (resource: { Props?: unknown }) =>
  * Worker whose `name` prop pins it.
  *
  * @param stack - The stack's declared resources.
- * @param value - A declared value, such as a Consumer's `scriptName` or a
- *   service binding's `service`.
+ * @param value - A declared value, such as a Consumer's `scriptName`.
  * @returns The Worker's FQN, or `undefined` when it names no Worker here.
  */
 export const workerNamedBy = (stack: Declared, value: unknown): string | undefined => {
@@ -337,20 +336,6 @@ export const workerNamedBy = (stack: Declared, value: unknown): string | undefin
 };
 
 /**
- * The service bindings a Worker's declared binding data records, each with
- * the FQN of the Worker it reaches, if any.
- *
- * @param stack - The stack's declared resources and binding data.
- * @param fqn - The binding Worker's FQN.
- * @returns One entry per service binding, by binding name.
- */
-export const servicesOf = (stack: Declared, fqn: string) =>
-  ((stack.bindings[fqn] ?? []) as BindingRow[])
-    .flatMap((row) => (row.data?.bindings as Record<string, unknown>[] | undefined) ?? [])
-    .filter((item) => item.type === "service")
-    .map((item) => ({ name: String(item.name), target: workerNamedBy(stack, item.service) }));
-
-/**
  * The Queue Consumer resources whose `scriptName` names the Worker `fqn`.
  *
  * @param stack - The stack's declared resources.
@@ -365,19 +350,37 @@ export const consumersOf = (stack: Declared, fqn: string) =>
   );
 
 /**
+ * The FQNs of the Workers an App in the stack serves as its Primary Worker.
+ */
+const primariesOf = (stack: Declared) =>
+  new Set(
+    Object.values(stack.resources)
+      .filter((resource) => resource.Type === "Organism.App")
+      .map((resource) => (propsOf(resource).worker as { FQN?: string } | undefined)?.FQN)
+      .filter((fqn) => fqn !== undefined),
+  );
+
+/**
  * Why a stack's Queue Consumers can't be deployed, or `undefined` when they
- * can: each must name a Worker of the stack, and no two may consume one
- * queue, because celld delivers a queue to one consumer.
+ * can: each must name a Worker the stack's Apps serve as their Primary
+ * Worker, because only a Primary Worker is deployed and its Artifact carries
+ * the consumer, and no two may consume one queue, because celld delivers a
+ * queue to one consumer.
  */
 const consumersRefusal = Effect.fn(function* (stack: Declared) {
+  const primaries = primariesOf(stack);
   const consumed = new Map<string, string>();
   for (const resource of Object.values(stack.resources)) {
     if (resource.Type !== Cloudflare.Queues.Consumer.Type) {
       continue;
     }
     const declared = propsOf(resource);
-    if (workerNamedBy(stack, declared.scriptName) === undefined) {
+    const worker = workerNamedBy(stack, declared.scriptName);
+    if (worker === undefined) {
       return `Queue Consumer ${resource.FQN}: \`scriptName\` must be the \`workerName\` of a Worker in this stack`;
+    }
+    if (!primaries.has(worker)) {
+      return `Queue Consumer ${resource.FQN}: Worker ${worker} is no App's Primary Worker, and only a Primary Worker's consumers are deployed; pass it as an \`Organism.App\`'s \`worker\``;
     }
     const queueId = yield* resolveKnown(declared.queueId);
     const queue =
@@ -394,53 +397,14 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
 });
 
 /**
- * Why a stack's Co-hosted Workers can't be deployed, or `undefined` when
- * they can: a Worker that runs only as a Co-hosted Worker can't have crons,
- * because celld fires only the Primary Worker's.
- */
-const cohostedRefusal = Effect.fn(function* (stack: Declared) {
-  const primaries = new Set(
-    Object.values(stack.resources)
-      .filter((resource) => resource.Type === "Organism.App")
-      .map((resource) => (propsOf(resource).worker as { FQN?: string } | undefined)?.FQN)
-      .filter((fqn) => fqn !== undefined),
-  );
-  const boundBy = new Map<string, string>();
-  const pending = [...primaries];
-  for (let binder = pending.pop(); binder !== undefined; binder = pending.pop()) {
-    for (const { target } of servicesOf(stack, binder)) {
-      if (target !== undefined && !primaries.has(target) && !boundBy.has(target)) {
-        boundBy.set(target, binder);
-        pending.push(target);
-      }
-    }
-  }
-  for (const [fqn, binder] of boundBy) {
-    const worker = stack.resources[fqn];
-    const crons = (yield* resolveKnown(propsOf(worker ?? {}).crons)) as unknown;
-    const rows = (yield* resolveKnown(stack.bindings[fqn] ?? [])) as BindingRow[];
-    const hasCrons =
-      (Array.isArray(crons) && crons.length > 0) || rows.some((row) => isSet(row.data?.crons));
-    if (hasCrons) {
-      return `Worker ${fqn} has crons but runs only as a Co-hosted Worker (bound as a service by ${binder}), and only a Primary Worker's crons fire; declare them on the Primary Worker`;
-    }
-  }
-  return undefined;
-});
-
-/**
  * Fails on the first Organism resource in the stack that an Organism can't
- * deploy: a Worker's props or binding data, a Co-hosted Worker's crons, a
- * Queue Consumer, or a data resource's props or pinned name. Values waiting
+ * deploy: a Worker's props or binding data, a Queue Consumer, or a data
+ * resource's props or pinned name. Values waiting
  * on another resource's output are skipped; the resource's own checks see
  * them once they are resolved.
  */
 export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
-  const cohosted = yield* cohostedRefusal(stack);
-  if (cohosted !== undefined) {
-    return yield* new UnsupportedWorkerError({ message: `Organism: ${cohosted}` });
-  }
   const consumers = yield* consumersRefusal(stack);
   if (consumers !== undefined) {
     return yield* new UnsupportedResourceError({ message: `Organism: ${consumers}` });
@@ -449,16 +413,12 @@ export const refuseUnsupported = Effect.fn(function* () {
     const props = (yield* resolveKnown(resource.Props ?? {})) as Record<string, unknown>;
     if (resource.Type === Cloudflare.Worker.Type) {
       const rows = (yield* resolveKnown(stack.bindings[resource.FQN] ?? [])) as BindingRow[];
-      const loose = servicesOf(stack, resource.FQN).find(({ target }) => target === undefined);
       const refusal =
         workerPropsRefusal(props as Cloudflare.WorkerProps) ??
         refusalOf(rows, {
           script: typeof props.name === "string" ? props.name : undefined,
           previousClasses: [],
-        }) ??
-        (loose === undefined
-          ? undefined
-          : `service binding ${loose.name} must reach a Worker in this stack`);
+        });
       if (refusal !== undefined) {
         return yield* new UnsupportedWorkerError({
           message: `Organism: Worker ${resource.FQN}: ${refusal}`,

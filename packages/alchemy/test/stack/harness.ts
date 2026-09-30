@@ -114,6 +114,15 @@ export const keys = async (prefix: string): Promise<string[]> => {
 };
 
 /**
+ * The object at `key` in the Organism's bucket as JSON, or `undefined` when
+ * there is none.
+ */
+export const object = async (key: string): Promise<any> => {
+  const file = bucket().file(key);
+  return (await file.exists()) ? JSON.parse(await file.text()) : undefined;
+};
+
+/**
  * The outcome of one Alchemy CLI run.
  */
 export type Run = { exitCode: number; output: string };

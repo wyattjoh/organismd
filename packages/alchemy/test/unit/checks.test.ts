@@ -95,7 +95,7 @@ describe("refuseUnsupported", () => {
   });
 });
 
-describe("refuseUnsupported for Co-hosted Workers and Queue Consumers", () => {
+describe("refuseUnsupported for service bindings and Queue Consumers", () => {
   const api = resource({ Type: "Cloudflare.Worker", id: "Api", Props: { main: "./api.ts" } });
   const helperOf = (Props: Record<string, unknown>): Declared => ({
     Type: "Cloudflare.Worker",
@@ -110,53 +110,44 @@ describe("refuseUnsupported for Co-hosted Workers and Queue Consumers", () => {
     id,
     Props: { worker, hosts: [`${id}.test`] },
   });
-  const binds = {
-    Api: [
-      {
-        sid: "Helper",
-        data: { bindings: [{ type: "service", name: "Helper", service: nameOf(helper) }] },
-      },
-    ],
-  };
   const consumer = (id: string, Props: Record<string, unknown>): Declared => ({
     Type: "Cloudflare.Queues.Consumer",
     id,
     Props: { queueId: new Output.PropExpr(Output.of(jobs as any), "queueId"), ...Props },
   });
 
-  test("refuses crons on a Worker that runs only as a Co-hosted Worker", async () => {
-    const declared = [worker({}), helperOf({ crons: ["* * * * *"] }), app("Shop", api)];
-    expect(await sweep(declared, binds)).toContain(
-      "Worker Helper has crons but runs only as a Co-hosted Worker (bound as a service by Api)",
+  test("refuses a service binding to another Worker", async () => {
+    const binds = {
+      Api: [
+        {
+          sid: "Helper",
+          data: { bindings: [{ type: "service", name: "Helper", service: nameOf(helper) }] },
+        },
+      ],
+    };
+    expect(await sweep([worker({}), helperOf({}), app("Shop", api)], binds)).toContain(
+      "Worker Api: service binding Helper reaches another Worker, but Co-hosted Workers are not supported on an Organism in v1",
     );
-    expect(
-      await sweep([worker({}), helperOf({}), app("Shop", api)], {
-        ...binds,
-        Helper: [{ sid: "Cron(* * * * *)", data: { crons: ["* * * * *"] } }],
-      }),
-    ).toContain("Worker Helper has crons");
-    // A Primary Worker's crons fire, even where another App co-hosts it.
-    expect(await sweep([...declared, app("Admin", helper)], binds)).toBeUndefined();
+  });
+
+  test("allows crons on a Primary Worker", async () => {
     expect(await sweep([worker({ crons: ["* * * * *"] }), app("Shop", api)])).toBeUndefined();
   });
 
-  test("refuses a service binding that reaches no Worker in the stack", async () => {
-    const loose = {
-      Api: [{ sid: "X", data: { bindings: [{ type: "service", name: "X", service: "x" }] } }],
-    };
-    expect(await sweep([worker({}), app("Shop", api)], loose)).toContain(
-      "Worker Api: service binding X must reach a Worker in this stack",
-    );
-    expect(await sweep([worker({}), helperOf({}), app("Shop", api)], binds)).toBeUndefined();
+  test("allows Consumers of a Primary Worker", async () => {
+    expect(
+      await sweep([worker({}), app("Shop", api), consumer("Jobs1", { scriptName: nameOf(api) })]),
+    ).toBeUndefined();
+    expect(
+      await sweep([
+        worker({ name: "shop" }),
+        app("Shop", api),
+        consumer("Jobs1", { scriptName: "shop" }),
+      ]),
+    ).toBeUndefined();
   });
 
-  test("checks Queue Consumers", async () => {
-    expect(
-      await sweep([worker({}), consumer("Jobs1", { scriptName: nameOf(api) })]),
-    ).toBeUndefined();
-    expect(
-      await sweep([worker({ name: "shop" }), consumer("Jobs1", { scriptName: "shop" })]),
-    ).toBeUndefined();
+  test("refuses Consumers that no Primary Worker runs", async () => {
     expect(await sweep([worker({}), consumer("Jobs1", { scriptName: "elsewhere" })])).toContain(
       "Queue Consumer Jobs1: `scriptName` must be the `workerName` of a Worker in this stack",
     );
@@ -164,6 +155,19 @@ describe("refuseUnsupported for Co-hosted Workers and Queue Consumers", () => {
       await sweep([
         worker({}),
         helperOf({}),
+        app("Shop", api),
+        consumer("Jobs1", { scriptName: nameOf(helper) }),
+      ]),
+    ).toContain("Queue Consumer Jobs1: Worker Helper is no App's Primary Worker");
+  });
+
+  test("refuses two Consumers of one queue", async () => {
+    expect(
+      await sweep([
+        worker({}),
+        helperOf({}),
+        app("Shop", api),
+        app("Admin", helper),
         consumer("Jobs1", { scriptName: nameOf(api) }),
         consumer("Jobs2", { scriptName: nameOf(helper) }),
       ]),

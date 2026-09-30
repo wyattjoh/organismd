@@ -129,15 +129,12 @@ export const STACK_LEASE_HEADER = "Organism-Stack-Lease";
 
 /**
  * A built Worker in the shape `POST /artifacts` takes: one JavaScript module,
- * wasm modules as base64, celld `wrangler.json` keys, and the staged
- * Artifact of each Co-hosted Worker its `services` config names, by script
- * name.
+ * wasm modules as base64, and celld `wrangler.json` keys.
  */
 export type Artifact = {
   module: { name: string; content: string };
   wasm: { name: string; content: string }[];
   config: Record<string, unknown>;
-  cohosted?: Record<string, string>;
 };
 
 /**
