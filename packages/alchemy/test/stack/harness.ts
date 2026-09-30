@@ -50,12 +50,14 @@ export const api = async (
   method: string,
   route: string,
   body?: unknown,
+  headers: Record<string, string> = {},
 ): Promise<{ status: number; body: any }> => {
   const response = await fetch(`${env.url}${route}`, {
     method,
     headers: {
       authorization: `Bearer ${env.token}`,
       "content-type": "application/json",
+      ...headers,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -117,9 +119,10 @@ export const keys = async (prefix: string): Promise<string[]> => {
 export type Run = { exitCode: number; output: string };
 
 /**
- * A deploy still running, which a test can kill as a crash would.
+ * A deploy still running, which a test can kill as a crash would, or
+ * interrupt as Ctrl-C would.
  */
-export type Running = { kill: () => void; done: Promise<Run> };
+export type Running = { kill: () => void; interrupt: () => void; done: Promise<Run> };
 
 /**
  * A stack in its own directory and stage.
@@ -255,7 +258,8 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
       new Response(child.stderr).text(),
       child.exited,
     ]).then(([stdout, stderr, exitCode]) => ({ exitCode, output: `${stdout}\n${stderr}` }));
-    return { kill: () => killTree(child.pid), done };
+    // The launcher forwards SIGINT to the CLI.
+    return { kill: () => killTree(child.pid), interrupt: () => child.kill("SIGINT"), done };
   };
   const run = (command: string, overrides?: Record<string, string>, ...args: string[]) =>
     start(command, overrides, ...args).done;
@@ -313,29 +317,63 @@ export const lossyProxy = () => {
 };
 
 /**
- * A proxy in front of organismd's API that forwards everything, except that
- * it holds every Commit until `release` is called, so a deploy through it
- * stays mid-flight with its Stack lease held.
+ * Picks requests by method and path.
  */
-export const holdingProxy = () => {
+export type Route = (method: string, pathname: string) => boolean;
+
+export const commits: Route = (method, pathname) =>
+  method === "POST" && pathname.endsWith("/commit");
+
+/**
+ * Stack lease requests: POST acquires, PUT renews, DELETE releases.
+ */
+export const leaseRequests =
+  (leaseMethod: string): Route =>
+  (method, pathname) =>
+    method === leaseMethod && pathname.endsWith("/lease");
+
+/**
+ * A proxy in front of organismd's API that forwards everything until
+ * `release` is called, except that it holds requests on `hold` (by default
+ * every Commit) back from organismd, and drops them if their client gave up
+ * meanwhile, holds the responses to `holdResponse` after organismd acted,
+ * and never answers `stall` at all.
+ */
+export const holdingProxy = (
+  routes: { hold?: Route; holdResponse?: Route; stall?: Route } = { hold: commits },
+) => {
   const { promise: held, resolve: hold } = Promise.withResolvers<void>();
   const { promise: released, resolve: release } = Promise.withResolvers<void>();
+  const matches = (route: Route | undefined, request: Request) =>
+    route?.(request.method, new URL(request.url).pathname) ?? false;
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     idleTimeout: 0,
     fetch: async (request) => {
-      if (request.method === "POST" && new URL(request.url).pathname.endsWith("/commit")) {
+      if (matches(routes.stall, request)) {
+        await released;
+        return new Response("stalled", { status: 504 });
+      }
+      if (matches(routes.hold, request)) {
+        hold();
+        await released;
+        if (request.signal.aborted) {
+          return new Response("the client gave up", { status: 499 });
+        }
+      }
+      const response = await forward(request);
+      if (matches(routes.holdResponse, request)) {
         hold();
         await released;
       }
-      return forward(request);
+      return response;
     },
   });
   return {
     env: { ORGANISM_URL: `http://127.0.0.1:${server.port}` },
     /**
-     * Resolves once a Commit is being held.
+     * Resolves once a request or response is being held.
      */
     held,
     release: () => release(),

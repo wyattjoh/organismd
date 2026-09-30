@@ -2,12 +2,15 @@ import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import {
+  api,
   appFor,
   appsFor,
+  commits,
   expectSuccess,
   holdingProxy,
   ingress,
   keys,
+  leaseRequests,
   stack,
   stackSource,
   unique,
@@ -111,6 +114,72 @@ test(
       expectSuccess("alchemy deploy after the lease expired", await shop.deploy());
       expect(await appsFor(host)).toHaveLength(1);
       expect(await ingress(host)).toEqual({ status: 200, body: "hello" });
+    } finally {
+      proxy.stop();
+      await shop.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test(
+  "a deploy that can't renew its lease stops before another deploy can take it",
+  async () => {
+    const host = `${unique("unrenewed")}.test`;
+    const ttlSeconds = 10;
+    const first = stack(files(host, "first", `{ ttlSeconds: ${ttlSeconds} }`));
+    const second = stack(files(host, "second"), first.stage);
+    // The first deploy's renewals never get an answer, and its Commit is held
+    // until it has given up.
+    const proxy = holdingProxy({ hold: commits, stall: leaseRequests("PUT") });
+    try {
+      const running = first.startDeploy(proxy.env);
+      await proxy.held;
+      const heldAt = performance.now();
+      const stopped = await running.done;
+      expect(stopped.exitCode).not.toBe(0);
+      expect(stopped.output).toContain(
+        `lost the Stack lease of stack OrganismTest stage ${first.stage}`,
+      );
+      // It stopped on its own, before organismd could let the lease go.
+      expect(performance.now() - heldAt).toBeLessThan(ttlSeconds * 1000);
+
+      // Its Commit was abandoned, so it never lands over the next deploy's.
+      proxy.release();
+      expectSuccess("the second alchemy deploy", await second.deploy());
+      await Bun.sleep(1000);
+      expect(await ingress(host)).toEqual({ status: 200, body: "second" });
+    } finally {
+      proxy.stop();
+      await first.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test(
+  "a deploy interrupted while its lease is being granted still releases it",
+  async () => {
+    const host = `${unique("interrupted")}.test`;
+    const shop = stack(files(host, "hello"));
+    // organismd grants the lease, but the deploy doesn't hear so until after
+    // it was interrupted.
+    const proxy = holdingProxy({ holdResponse: leaseRequests("POST") });
+    try {
+      const running = shop.startDeploy(proxy.env);
+      await proxy.held;
+      running.interrupt();
+      await Bun.sleep(1000);
+      proxy.release();
+      await running.done;
+
+      const lease = `/state/stacks/OrganismTest/stages/${shop.stage}/lease`;
+      const taken = await api("POST", lease, { holder: "the test" });
+      expect(taken.status).toBe(201);
+      expect(
+        (await api("DELETE", lease, undefined, { "Organism-Stack-Lease": taken.body.token }))
+          .status,
+      ).toBe(204);
     } finally {
       proxy.stop();
       await shop.dispose();

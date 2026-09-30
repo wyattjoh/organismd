@@ -1,7 +1,9 @@
 // The organismd HTTP/JSON API as the providers use it, over its TCP listener
 // with a bearer token.
+import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 /**
  * Environment variable holding organismd's TCP API URL, such as
@@ -88,6 +90,7 @@ export type Client = {
     stack: string,
     stage: string,
     body: { ttlSeconds: number; holder: string },
+    timeoutMs: number,
   ) => Effect.Effect<StackLease, OrganismApiError>;
   /**
    * Pushes the Stack lease's expiry out by its TTL.
@@ -96,11 +99,13 @@ export type Client = {
     stack: string,
     stage: string,
     token: string,
+    timeoutMs: number,
   ) => Effect.Effect<StackLease, OrganismApiError>;
   releaseStackLease: (
     stack: string,
     stage: string,
     token: string,
+    timeoutMs: number,
   ) => Effect.Effect<void, OrganismApiError>;
 };
 
@@ -152,25 +157,60 @@ export const settings = Effect.fn(function* () {
 });
 
 /**
+ * Guards a deploy's organismd requests with its Stack lease: once the lease
+ * is lost, `guard` interrupts every request in flight (aborting it) and
+ * refuses every new one. `Organism.state()` provides it to the stack.
+ */
+export class StackLeaseFence extends Context.Service<
+  StackLeaseFence,
+  { readonly guard: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E> }
+>()("organism/StackLeaseFence") {}
+
+/**
  * A client for the organismd the environment names.
  */
-export const fromEnv = () => settings().pipe(Effect.map(({ url, token }) => make(url, token)));
+export const fromEnv = Effect.fn(function* () {
+  const { url, token } = yield* settings();
+  const fence = yield* Effect.serviceOption(StackLeaseFence);
+  return make(url, token, Option.getOrUndefined(fence)?.guard);
+});
+
+type RequestOptions = {
+  accept?: (status: number) => boolean;
+  headers?: Record<string, string>;
+  /**
+   * Aborts the request after this long; by default it waits as long as
+   * organismd takes, which a Commit's health wait needs.
+   */
+  timeoutMs?: number;
+};
 
 /**
  * A client for the organismd at `url`, authenticating with `token`.
  */
-export const make = (url: string, token: string): Client => {
+export const make = (
+  url: string,
+  token: string,
+  guard: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E> = (effect) => effect,
+): Client => {
   const request = <T>(
     method: string,
     path: string,
     body: unknown,
-    accept: (status: number) => boolean = (status) => status >= 200 && status < 300,
-    headers: Record<string, string> = {},
+    {
+      accept = (status) => status >= 200 && status < 300,
+      headers = {},
+      timeoutMs,
+    }: RequestOptions = {},
   ): Effect.Effect<{ status: number; body: T }, OrganismApiError> =>
     Effect.tryPromise({
-      try: async () => {
+      try: async (signal) => {
         const response = await fetch(`${url}${path}`, {
           method,
+          signal:
+            timeoutMs === undefined
+              ? signal
+              : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
           headers: {
             authorization: `Bearer ${token}`,
             ...headers,
@@ -190,6 +230,7 @@ export const make = (url: string, token: string): Client => {
           message: `organismd at ${url} is unreachable: ${String(cause)}`,
         }),
     }).pipe(
+      guard,
       Effect.flatMap((response) =>
         accept(response.status)
           ? Effect.succeed(response as { status: number; body: T })
@@ -208,27 +249,27 @@ export const make = (url: string, token: string): Client => {
   const app = (name: string) => `/apps/${encodeURIComponent(name)}`;
   const lease = (stack: string, stage: string) =>
     `/state/stacks/${encodeURIComponent(stack)}/stages/${encodeURIComponent(stage)}/lease`;
-  const presenting = (token: string) => ({ [STACK_LEASE_HEADER]: token });
+  const presenting = (token: string, timeoutMs: number) => ({
+    headers: { [STACK_LEASE_HEADER]: token },
+    timeoutMs,
+  });
   return {
     organismId: () =>
       request<{ id: string }>("GET", "/status", undefined).pipe(
         Effect.map((response) => response.body.id),
       ),
     getApp: (name) =>
-      request<AppView>(
-        "GET",
-        app(name),
-        undefined,
-        (status) => status === 200 || status === 404,
-      ).pipe(Effect.map((response) => (response.status === 404 ? undefined : response.body))),
+      request<AppView>("GET", app(name), undefined, {
+        accept: (status) => status === 200 || status === 404,
+      }).pipe(Effect.map((response) => (response.status === 404 ? undefined : response.body))),
     createApp: (body) =>
       request<AppView>("POST", "/apps", body).pipe(Effect.map((response) => response.body)),
     updateApp: (name, body) =>
       request<AppView>("PATCH", app(name), body).pipe(Effect.map((response) => response.body)),
     deleteApp: (name) =>
-      request("DELETE", app(name), undefined, (status) => status === 204 || status === 404).pipe(
-        Effect.asVoid,
-      ),
+      request("DELETE", app(name), undefined, {
+        accept: (status) => status === 204 || status === 404,
+      }).pipe(Effect.asVoid),
     stage: (artifact) =>
       request<{ id: string }>("POST", "/artifacts", artifact).pipe(
         Effect.map((response) => response.body.id),
@@ -237,16 +278,16 @@ export const make = (url: string, token: string): Client => {
       request<{ version: string }>("POST", `${app(name)}/commit`, {
         artifact,
       }).pipe(Effect.map((response) => response.body.version)),
-    acquireStackLease: (stack, stage, body) =>
-      request<StackLease>("POST", lease(stack, stage), body).pipe(
+    acquireStackLease: (stack, stage, body, timeoutMs) =>
+      request<StackLease>("POST", lease(stack, stage), body, { timeoutMs }).pipe(
         Effect.map((response) => response.body),
       ),
-    renewStackLease: (stack, stage, token) =>
-      request<StackLease>("PUT", lease(stack, stage), undefined, undefined, presenting(token)).pipe(
+    renewStackLease: (stack, stage, token, timeoutMs) =>
+      request<StackLease>("PUT", lease(stack, stage), undefined, presenting(token, timeoutMs)).pipe(
         Effect.map((response) => response.body),
       ),
-    releaseStackLease: (stack, stage, token) =>
-      request("DELETE", lease(stack, stage), undefined, undefined, presenting(token)).pipe(
+    releaseStackLease: (stack, stage, token, timeoutMs) =>
+      request("DELETE", lease(stack, stage), undefined, presenting(token, timeoutMs)).pipe(
         Effect.asVoid,
       ),
   };
