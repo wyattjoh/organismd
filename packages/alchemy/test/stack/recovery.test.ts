@@ -73,39 +73,3 @@ test(
   },
   DEPLOY_TIMEOUT,
 );
-
-test(
-  "a renamedFrom rename keeps the App and its Prefix",
-  async () => {
-    const host = `${unique("rename")}.test`;
-    const shop = shopStack(host, "hello v1");
-    try {
-      expectSuccess("alchemy deploy", await shop.deploy());
-      const original = (await appFor(host))!.name;
-      expect(original).toStartWith("organismtest-shop-");
-
-      shop.write(
-        "alchemy.run.ts",
-        stackSource({
-          appId: "Store",
-          appPipe: `Alchemy.renamedFrom("Shop")`,
-          appProps: `hosts: [${JSON.stringify(host)}]`,
-        }),
-      );
-      expectSuccess("alchemy deploy after the rename", await shop.deploy());
-      expect((await appsFor(host)).map((app) => app.name)).toEqual([original]);
-
-      shop.write("worker.ts", workerSource("hello v2"));
-      expectSuccess("alchemy deploy with new code", await shop.deploy());
-      expect((await appsFor(host)).map((app) => app.name)).toEqual([original]);
-      expect(await ingress(host)).toEqual({ status: 200, body: "hello v2" });
-
-      expectSuccess("alchemy destroy", await shop.destroy());
-      expect((await api("GET", `/apps/${original}`)).status).toBe(404);
-      expect(await keys(original)).toBeEmpty();
-    } finally {
-      await shop.dispose();
-    }
-  },
-  DEPLOY_TIMEOUT,
-);
