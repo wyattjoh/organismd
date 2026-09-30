@@ -40,6 +40,10 @@ pub struct DaemonConfig {
     pub secrets_listen: Option<String>,
     /// Further variables in organismd's own environment.
     pub env: Vec<(String, String)>,
+    /// The config's `containers` section; unset leaves it out.
+    pub containers: Option<Value>,
+    /// `celld.deployTimeoutSeconds`; unset keeps organismd's default.
+    pub deploy_timeout_seconds: Option<u64>,
 }
 
 impl Default for DaemonConfig {
@@ -53,6 +57,8 @@ impl Default for DaemonConfig {
             secrets_identity: None,
             secrets_listen: None,
             env: Vec::new(),
+            containers: None,
+            deploy_timeout_seconds: None,
         }
     }
 }
@@ -194,6 +200,12 @@ impl Harness {
         if config.secrets_identity.is_some() {
             let listen = config.secrets_listen.as_deref().unwrap_or("127.0.0.1:0");
             body["secrets"] = json!({ "listen": listen });
+        }
+        if let Some(containers) = &config.containers {
+            body["containers"] = containers.clone();
+        }
+        if let Some(timeout) = config.deploy_timeout_seconds {
+            body["celld"]["deployTimeoutSeconds"] = json!(timeout);
         }
         if let Some(ttl) = config.lease_ttl_seconds {
             body["lease"] = json!({ "ttlSeconds": ttl });

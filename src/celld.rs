@@ -23,6 +23,7 @@ use tokio::sync::watch;
 use crate::config::{Config, Credentials};
 
 mod container_env;
+mod process_group;
 
 pub use container_env::ContainerEnv;
 
@@ -318,17 +319,19 @@ impl Celld {
         command
             .envs(self.credentials.env())
             .envs(self.containers.deploy.iter().cloned())
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(self.deploy_timeout, command.output())
+            .stdin(Stdio::null());
+        // Its own process group, so a timeout or a cancelled Commit also
+        // stops the engine CLI pulls and saves it runs.
+        supervise(&mut command);
+        let output = process_group::output(command, self.deploy_timeout)
             .await
+            .context("run celld deploy")?
             .with_context(|| {
                 format!(
                     "celld deploy took longer than {}s (celld.deployTimeoutSeconds)",
                     self.deploy_timeout.as_secs()
                 )
-            })?
-            .context("run celld deploy")?;
+            })?;
         if !output.status.success() {
             bail!(
                 "celld deploy failed ({}): {}",

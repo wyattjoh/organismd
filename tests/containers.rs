@@ -7,7 +7,7 @@ mod harness;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use harness::{Daemon, Harness, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, wait_until};
 use serde_json::{Value, json};
 
 const IMAGE: &str = "docker.io/library/busybox:1.37";
@@ -41,15 +41,31 @@ fn engine_reachable(test: &str) -> bool {
     false
 }
 
-/// The Node log line saying celld couldn't fence its container bridges, a
-/// host problem (such as a host nftables ruleset celld's fence image can't
-/// read) that no container starts past.
-fn unfenced(daemon: &Daemon) -> Option<String> {
-    daemon
-        .logs()
+/// celld's warning when a Node can't fence its container bridges, after
+/// which no container starts on it.
+const UNFENCED: &str = "the container bridges are not fenced";
+
+/// Classifies the fence failures App `app`'s Nodes logged. `Ok(Some(line))`
+/// when every one is the known host problem, celld 0.6.0's `alpine:3.20`
+/// fence image (nftables 1.0.9) segfaulting on the host's existing nftables
+/// ruleset, so the test can't run here; `Ok(None)` when there is none; and
+/// `Err(line)` for any other fence failure (a missing or unloadable image,
+/// a network or engine error), which is a real failure.
+fn host_cannot_fence(logs: &str, app: &str) -> Result<Option<String>, String> {
+    let node = format!("[{app}/");
+    let mut known = None;
+    for line in logs
         .lines()
-        .find(|line| line.contains("the container bridges are not fenced"))
-        .map(str::to_string)
+        .filter(|line| line.starts_with(&node) && line.contains(UNFENCED))
+    {
+        let segfault = line.contains("the fence container exited with 139")
+            && line.contains("Segmentation fault");
+        if !segfault {
+            return Err(line.to_string());
+        }
+        known.get_or_insert_with(|| line.to_string());
+    }
+    Ok(known)
 }
 
 /// App names no other run on this host's engine shares, since celld names
@@ -168,9 +184,14 @@ fn apps_serve_their_own_containers_and_a_delete_reaps_only_its_own() {
 
     for app in [&alpha, &beta] {
         let (status, body) = daemon.ingress(&format!("{app}.test"), "/");
-        if status != 200
-            && let Some(line) = unfenced(&daemon)
-        {
+        if status != 200 {
+            let logs = daemon.logs();
+            let known = host_cannot_fence(&logs, app).unwrap_or_else(|line| {
+                panic!("App {app}'s Node couldn't fence its container bridges: {line}\n{logs}")
+            });
+            let Some(line) = known else {
+                panic!("App {app} answered {status}: {body}\n{logs}");
+            };
             eprintln!(
                 "SKIPPED apps_serve_their_own_containers_and_a_delete_reaps_only_its_own: the host's engine is reachable, but celld can't fence its container bridges here, so no container starts:\n{line}"
             );
@@ -301,4 +322,86 @@ fn a_commit_whose_containers_outgrow_the_nodes_is_refused() {
         body["error"].as_str().unwrap().contains("1024 MB"),
         "{body}"
     );
+}
+
+/// Whether `pid` has exited: gone, or a zombie awaiting its new parent.
+fn exited(pid: &str) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let state = stat
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.chars().next());
+    matches!(state, None | Some('Z' | 'X'))
+}
+
+#[test]
+fn a_deploy_that_times_out_leaves_no_engine_cli_running() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    // An engine CLI whose pull never finishes, recording each process.
+    let engine = tempfile::TempDir::new().unwrap();
+    let pids = engine.path().join("pids");
+    let cli = engine.path().join("docker");
+    std::fs::write(
+        &cli,
+        format!("#!/bin/sh\necho $$ >> {}\nexec sleep 600\n", pids.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            containers: Some(json!({ "cli": cli })),
+            deploy_timeout_seconds: Some(3),
+            ..Default::default()
+        },
+    );
+    create_app(&daemon, json!({ "name": "shop", "hosts": ["shop.test"] }));
+    let artifact = stage(
+        &daemon,
+        boxed("x", json!({ "class_name": "Box", "image": IMAGE })),
+    );
+    let (status, body) = commit(&daemon, "shop", &artifact);
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("celld.deployTimeoutSeconds"),
+        "{body}"
+    );
+    let started = std::fs::read_to_string(&pids).expect("celld deploy ran the engine CLI");
+    assert!(!started.trim().is_empty());
+    for pid in started.split_whitespace() {
+        wait_until("the engine CLI to be killed", CONTAINER_TIMEOUT, || {
+            exited(pid).then_some(())
+        });
+    }
+}
+
+#[test]
+fn only_the_known_nftables_segfault_skips_the_container_test() {
+    let warn = "2026-09-30T19:12:38Z  WARN celld::container: the container bridges are not fenced; no container starts on this node error=fence the container bridges:";
+    let segfault = format!(
+        "[alpha/0] {warn} the fence container exited with 139: Segmentation fault (core dumped)"
+    );
+    let logs = format!("[alpha/0] starting\n{segfault}\n");
+    assert_eq!(
+        host_cannot_fence(&logs, "alpha"),
+        Ok(Some(segfault.clone()))
+    );
+    assert_eq!(host_cannot_fence("[alpha/0] starting\n", "alpha"), Ok(None));
+    // Another App's failure says nothing about this one's Node.
+    assert_eq!(host_cannot_fence(&logs, "beta"), Ok(None));
+    assert_eq!(host_cannot_fence(&logs, "alph"), Ok(None));
+    for other in [
+        "load image celld-image:fc9e: the bucket has no deploy/images/fc9e.tar",
+        "this deployment has no fence image; deploy it again with this celld",
+        "create network celld failed with [500] driver failed",
+        "the fence container exited with 1: Error: Could not process rule: Operation not permitted",
+        "the fence container exited with 139",
+    ] {
+        let failure = format!("[alpha/0] {warn} {other}");
+        let logs = format!("{segfault}\n{failure}\n");
+        assert_eq!(host_cannot_fence(&logs, "alpha"), Err(failure), "{other}");
+    }
 }

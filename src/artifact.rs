@@ -94,7 +94,13 @@ impl Artifact {
         let served: Vec<String> = self
             .assets
             .iter()
-            .map(|asset| format!("{}/{}", assets::DIRECTORY, asset.path.trim_start_matches('/')))
+            .map(|asset| {
+                format!(
+                    "{}/{}",
+                    assets::DIRECTORY,
+                    asset.path.trim_start_matches('/')
+                )
+            })
             .collect();
         let mut files = names;
         files.push("wrangler.json");
@@ -223,6 +229,21 @@ mod tests {
             "wasm": [{ "name": "lib/add.wasm", "content": BASE64.encode(b"\0asm") }],
             "config": { "compatibility_date": "2026-09-01", "vars": { "A": "1", "B": "2" } },
         })
+    }
+
+    #[test]
+    fn refuses_a_container_image_naming_a_materialized_file() {
+        for image in ["index.js", "lib/add.wasm", "wrangler.json", "assets/app.js"] {
+            let mut body = hello();
+            body["config"]["durable_objects"] =
+                json!({ "bindings": [{ "name": "BOX", "class_name": "Box" }] });
+            body["config"]["migrations"] = json!([{ "tag": "v1", "new_sqlite_classes": ["Box"] }]);
+            body["config"]["assets"] = json!({ "binding": "ASSETS" });
+            body["assets"] = json!([{ "path": "app.js", "sha256": "a".repeat(64), "size": 1 }]);
+            body["config"]["containers"] = json!([{ "class_name": "Box", "image": image }]);
+            let error = artifact(body).validate().unwrap_err();
+            assert!(error.contains("Dockerfile"), "{image}: {error}");
+        }
     }
 
     #[test]
