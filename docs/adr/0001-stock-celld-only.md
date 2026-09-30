@@ -5,4 +5,5 @@ organism runs the pinned, unmodified celld release and keeps all of its own beha
 ## Consequences
 
 - celld's operator HTTP API (`/state`, `/reload`) is alpha, so organismd checks `celld version` against the pinned version and refuses to start on a mismatch.
-- These celld gaps are refused at plan time: Durable Object migrations other than new classes, containers, and the Workers binding types celld doesn't support.
+- These celld gaps are refused at plan time: Durable Object migrations other than new classes and the Workers binding types celld doesn't support.
+- Containers are supported with registry images only. `celld deploy` can build a Dockerfile only from the project directory it deploys, and an Artifact carries no build context, so organismd refuses a Dockerfile rather than building images itself; the image is pushed to a registry the host can pull, and celld pulls, saves, and loads it as it ships. celld's experimental container caveats are recorded as known gaps, not worked around.
