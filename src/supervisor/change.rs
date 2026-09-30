@@ -190,16 +190,18 @@ impl Supervisor {
     }
 
     /// Rolls out the new share of the host to every other App whose Nodes
-    /// run with an old one, since Apps coming, going, and changing their
-    /// limits move what the Apps without limits get.
+    /// run with more than it, since Apps coming, going, and changing their
+    /// limits move what the Apps without limits get. A share that grew waits
+    /// for each Node's next start instead, so it costs no App a restart.
     pub(super) fn rebalance(self: &Arc<Self>, except: &str) {
         let stale: Vec<_> = {
             let apps = self.apps.lock().unwrap();
             apps.iter()
                 .filter(|(name, entry)| *name != except && !entry.deleting)
                 .filter(|(_, entry)| {
-                    self.node_env(&apps, &entry.app)
-                        .is_ok_and(|wanted| entry.nodes.iter().any(|node| node.env != wanted))
+                    self.node_env(&apps, &entry.app).is_ok_and(|wanted| {
+                        entry.nodes.iter().any(|node| over_share(node, &wanted))
+                    })
                 })
                 .map(|(name, entry)| (name.clone(), entry.commit.clone()))
                 .collect()
@@ -220,6 +222,20 @@ impl Supervisor {
             });
         }
     }
+}
+
+/// Whether the Node runs with more of the host than the `wanted`
+/// environment gives it.
+fn over_share(node: &Node, wanted: &[(String, String)]) -> bool {
+    ["CELLD_MAX_RSS_MB", "CELLD_PLACEMENT_WEIGHT"]
+        .into_iter()
+        .any(|key| {
+            let share = wanted
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, value)| value.parse::<u64>().ok());
+            matches!((super::node_setting(node, key), share), (Some(held), Some(share)) if held > share)
+        })
 }
 
 fn live_in<'a>(

@@ -21,7 +21,12 @@ fn create(daemon: &Daemon, app: Value) -> Value {
 
 fn update(daemon: &Daemon, name: &str, patch: Value) -> Value {
     let (status, body) = daemon.request("PATCH", &format!("/apps/{name}"), Some(patch.clone()));
-    assert_eq!(status, 200, "update {name} with {patch}: {body}\n{}", daemon.logs());
+    assert_eq!(
+        status,
+        200,
+        "update {name} with {patch}: {body}\n{}",
+        daemon.logs()
+    );
     body
 }
 
@@ -174,7 +179,7 @@ fn a_rolling_env_change_fails_no_request() {
 
 #[test]
 fn apps_split_the_host_budget() {
-    // The harness's budget is 2048 MB and a placement weight of 4.
+    // The harness's budget is 2048 MB and a placement weight of 64.
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
@@ -193,14 +198,17 @@ fn apps_split_the_host_budget() {
     );
 
     // Alone, an App without limits takes the rest.
-    let shared = create(&daemon, json!({ "name": "shared", "hosts": ["shared.test"] }));
+    let shared = create(
+        &daemon,
+        json!({ "name": "shared", "hosts": ["shared.test"] }),
+    );
     assert_eq!(shared["nodes"][0]["memoryMb"], 1536, "{shared}");
-    assert_eq!(shared["nodes"][0]["placementWeight"], 3, "{shared}");
+    assert_eq!(shared["nodes"][0]["placementWeight"], 63, "{shared}");
 
     // A second one halves it, and the first one's Node follows.
     let other = create(&daemon, json!({ "name": "other", "hosts": ["other.test"] }));
     assert_eq!(other["nodes"][0]["memoryMb"], 768, "{other}");
-    assert_eq!(other["nodes"][0]["placementWeight"], 1, "{other}");
+    assert_eq!(other["nodes"][0]["placementWeight"], 31, "{other}");
     let node = wait_until("shared's Node to take its new share", NODE_TIMEOUT, || {
         let node = get(&daemon, "shared")["nodes"][0].clone();
         (node["memoryMb"] == 768 && node["running"] == true).then_some(node)
@@ -272,7 +280,11 @@ fn scaling_only_adds_or_drains_nodes_and_an_update_survives_a_restart() {
     );
     let original = pids(&app)[0];
 
-    let grown = update(&first, "grow", json!({ "nodes": 3, "hosts": ["grown.test"] }));
+    let grown = update(
+        &first,
+        "grow",
+        json!({ "nodes": 3, "hosts": ["grown.test"] }),
+    );
     let grown_pids = pids(&grown);
     assert_eq!(grown_pids.len(), 3, "{grown}");
     assert_eq!(grown_pids[0], original, "scaling up leaves Node 0 alone");

@@ -167,7 +167,7 @@ impl Harness {
             "api": api,
             "ingress": { "listen": "127.0.0.1:0" },
             "celld": { "version": config.celld_version },
-            "budget": { "memoryMb": 2048, "placementWeight": 4 },
+            "budget": { "memoryMb": 2048, "placementWeight": 64 },
         });
         if let Some(ttl) = config.lease_ttl_seconds {
             body["lease"] = json!({ "ttlSeconds": ttl });
