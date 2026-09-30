@@ -63,7 +63,7 @@ The one Worker an App serves publicly and whose crons fire.
 _Avoid_: main worker, entry worker
 
 **Co-hosted Worker**:
-A Worker committed into an App alongside its Primary Worker because the Primary Worker binds it.
+A Worker committed into an App alongside its Primary Worker because the Primary Worker binds it. Not supported in v1: stock celld moves a Fleet's Primary selector on every deploy, so an App runs exactly one Worker and service bindings to other Workers are refused at plan time.
 _Avoid_: sidecar, secondary worker, dependency
 
 **Artifact**:
