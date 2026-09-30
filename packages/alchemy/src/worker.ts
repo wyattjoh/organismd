@@ -11,6 +11,7 @@ import { isResourceState, State } from "alchemy/State";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import type * as rolldown from "rolldown";
 import {
   type BindingRow,
@@ -152,7 +153,8 @@ const recorded = Effect.fn(function* (fqn: string) {
 });
 
 /**
- * How long a reconcile waits for a Queue its Consumers name to be created.
+ * How long a reconcile may spend resolving the Queues its Consumers name,
+ * state reads and waiting for new Queues included.
  */
 const QUEUE_WAIT = Duration.minutes(2);
 const QUEUE_POLL = Duration.millis(250);
@@ -167,8 +169,9 @@ const QUEUE_POLL = Duration.millis(250);
  * seen at once. An unpinned name is generated when the Queue is created and
  * never changes, so the recorded one is current; a Queue created by this
  * deploy has none yet, and with `wait` the reconcile waits for Alchemy to
- * record it. A name pinned through another resource's output is read from
- * the record the same way.
+ * record it, however long that takes; {@link consumersWithin} bounds the
+ * wait. A name pinned through another resource's output is read from the
+ * record the same way.
  */
 const queueIdentity = Effect.fn(function* (fqn: string, wait: boolean) {
   const stack = yield* Stack;
@@ -178,14 +181,10 @@ const queueIdentity = Effect.fn(function* (fqn: string, wait: boolean) {
   if (typeof pinned === "string") {
     return { queueId: pinned, queueName: pinned };
   }
-  const deadline = Date.now() + Duration.toMillis(QUEUE_WAIT);
   for (;;) {
     const attributes = yield* recorded(fqn);
-    if (typeof attributes?.queueName === "string") {
+    if (typeof attributes?.queueName === "string" || !wait) {
       return attributes;
-    }
-    if (!wait || Date.now() >= deadline) {
-      return undefined;
     }
     yield* Effect.sleep(QUEUE_POLL);
   }
@@ -220,6 +219,23 @@ const consumersFor = Effect.fn(function* (fqn: string, script: string, wait: boo
   }
   return consumers;
 });
+
+/**
+ * The Worker's Queue Consumers for a reconcile, waiting for the Queues they
+ * name, or `undefined` when they aren't all known `within` one budget. The
+ * budget covers every state read too, so a stalled state store can't hold
+ * the deploy.
+ *
+ * @param fqn - The Worker's FQN.
+ * @param script - The Worker's script name.
+ * @param within - How long every Queue together may take.
+ * @returns The consumer entries, or `undefined` once `within` runs out.
+ */
+export const consumersWithin = (fqn: string, script: string, within: Duration.Input) =>
+  consumersFor(fqn, script, true).pipe(
+    Effect.timeoutOption(within),
+    Effect.map(Option.getOrUndefined),
+  );
 
 /**
  * The Worker built with its translated bindings, Queue Consumers, and string
@@ -316,11 +332,11 @@ export const WorkerLive = () =>
           // even if a binding changed after planning.
           yield* validateProps(fqn, props);
           yield* validateBindings(fqn, rows, name, classesOf(output));
-          const consumers = yield* consumersFor(fqn, name, true);
+          const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
           if (consumers === undefined) {
             return yield* refuse(
               fqn,
-              `a Queue one of its Queue Consumers names was not created within ${Duration.format(QUEUE_WAIT)}`,
+              `the Queues its Queue Consumers name were not all known within ${Duration.format(QUEUE_WAIT)}`,
             );
           }
           const built = yield* buildWithBindings(fqn, props, rows, name, consumers);
