@@ -20,6 +20,8 @@ cargo test --test alchemy_stacks           # stack tests against a real organism
 
 The devenv shell provides the pinned celld (packaged from its release binary in `nix/celld.nix`), Bun and Biome for the Alchemy package, and MinIO with its `mc` client.
 
+Every checkout shares compiled dependencies through sccache, which the devenv shell sets as `RUSTC_WRAPPER` in client-side mode. It uses its own daemon on `${XDG_CACHE_HOME:-~/.cache}/organismctl/sccache.sock` with its disk cache beside it, so a daemon from outside this project doesn't matter, and entering the shell stops the project's daemon when the sccache build changes. Incremental compilation is off and dependencies build without debug info (`[profile.dev.package."*"]` in `Cargo.toml`), which keeps `target/` near 700 MB. Keep `RUSTC_WRAPPER` set; a second checkout's cold build gets most Rust crates from the cache.
+
 ## Integration tests
 
 Integration tests live in `tests/` and share the harness in `tests/harness/`. They need the devenv MinIO service, so run them one of two ways:

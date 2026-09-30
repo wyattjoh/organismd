@@ -48,7 +48,38 @@ in
 {
   languages.rust.enable = true;
 
+  # Checkouts share compiled dependencies through one sccache daemon and disk
+  # cache of their own, so a new worktree doesn't rebuild every crate. Client-side
+  # mode compiles in the calling process and uses the daemon only for storage,
+  # so the daemon never holds on to a rustc path that a GC or a removed worktree
+  # can take away. Incremental compilation can't be cached and costs about as
+  # much disk as the dependencies, so it's off.
+  #
+  # Rust cache keys need no base directories: dependencies build with their
+  # registry directory as cwd, and paths under target/ stay out of the key.
+  env.RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
+  env.SCCACHE_CLIENT_SIDE = "1";
+  env.CARGO_INCREMENTAL = "0";
+
+  # The daemon listens on its own socket, not the default port a daemon from
+  # outside this project may hold. A daemon started by another sccache build
+  # may not speak this one's protocol, so the stamp records which sccache it
+  # was and the daemon is stopped when that changes; the next compile starts a
+  # new one. If the old daemon won't take the stop request, removing its socket
+  # leaves it to exit at its idle timeout.
+  enterShell = ''
+    organism_cache="''${XDG_CACHE_HOME:-$HOME/.cache}/organismctl"
+    export SCCACHE_DIR="$organism_cache/sccache"
+    export SCCACHE_SERVER_UDS="$organism_cache/sccache.sock"
+    mkdir -p "$SCCACHE_DIR"
+    if [ "$(cat "$organism_cache/sccache.stamp" 2>/dev/null)" != "${pkgs.sccache}" ]; then
+      sccache --stop-server >/dev/null 2>&1 || rm -f "$SCCACHE_SERVER_UDS"
+      echo "${pkgs.sccache}" > "$organism_cache/sccache.stamp"
+    fi
+  '';
+
   packages = [
+    pkgs.sccache
     (pkgs.callPackage ./nix/celld.nix { })
     pkgs.bun
     pkgs.biome
