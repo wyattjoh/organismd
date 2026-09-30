@@ -43,6 +43,17 @@ pub struct App {
     pub env: BTreeMap<String, String>,
 }
 
+/// The Alchemy stack and stage whose deploys manage an App, recorded when a
+/// create presents their Stack lease. Only a request presenting that same
+/// stack and stage's lease may change the App under a lease; operators, who
+/// present none, still can.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedBy {
+    pub stack: String,
+    pub stage: String,
+}
+
 /// A change to a running App: every field present replaces the App's own,
 /// and a `null` limit clears it. The name never changes.
 #[derive(Debug, Deserialize)]

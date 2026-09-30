@@ -8,19 +8,91 @@ use std::time::Duration;
 use axum::Json;
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use bytes::Bytes;
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::error;
-use crate::state::{DEFAULT_TTL, STATE_STORE_VERSION, Stacks};
+use crate::app::ManagedBy;
+use crate::state::{Claim, DEFAULT_TTL, STATE_STORE_VERSION, Stacks};
+use crate::supervisor::Error;
 
 /// The header a state write, renewal or release presents its lease token in.
 pub const LEASE_HEADER: &str = "organism-stack-lease";
+/// The stack and stage whose lease a request that changes an App presents in
+/// [`LEASE_HEADER`], each percent-encoded.
+pub const STACK_HEADER: &str = "organism-stack";
+pub const STAGE_HEADER: &str = "organism-stage";
+
+/// The Stack lease a request that changes an App presents, if any, read with
+/// the [`Stacks`] the router carries as an extension. Only a request with
+/// none of the three headers, such as an operator's, goes unchecked; one
+/// with some of them, or with one that doesn't read, is refused as
+/// malformed.
+pub struct Leased(pub Option<Claim>);
+
+impl<S: Send + Sync> FromRequestParts<S> for Leased {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let stacks = parts
+            .extensions
+            .get::<Arc<Stacks>>()
+            .expect("the router carries the State service");
+        claim(stacks, &parts.headers)
+            .map(Leased)
+            .map_err(IntoResponse::into_response)
+    }
+}
+
+fn claim(stacks: &Arc<Stacks>, headers: &HeaderMap) -> Result<Option<Claim>, Error> {
+    let named = |header: &str| -> Result<Option<String>, Error> {
+        let Some(value) = headers.get(header) else {
+            return Ok(None);
+        };
+        let decoded = value
+            .to_str()
+            .ok()
+            .and_then(|value| percent_decode_str(value).decode_utf8().ok())
+            .ok_or_else(|| Error::Invalid(format!("{header}: not a percent-encoded UTF-8 name")))?;
+        Ok(Some(decoded.into_owned()))
+    };
+    let (stack, stage) = (named(STACK_HEADER)?, named(STAGE_HEADER)?);
+    // A token that doesn't read as text is a malformed lease, never none.
+    let token = match headers.get(LEASE_HEADER) {
+        None => None,
+        Some(value) => Some(
+            value
+                .to_str()
+                .map_err(|_| Error::Invalid(format!("{LEASE_HEADER}: not a Stack lease token")))?,
+        ),
+    };
+    let Some(token) = token else {
+        return match (stack, stage) {
+            (None, None) => Ok(None),
+            _ => Err(Error::Invalid(format!(
+                "{STACK_HEADER} and {STAGE_HEADER} name a Stack lease, whose token {LEASE_HEADER} must present"
+            ))),
+        };
+    };
+    let (Some(stack), Some(stage)) = (stack, stage) else {
+        return Err(Error::Invalid(format!(
+            "a Stack lease presented in {LEASE_HEADER} needs its stack in {STACK_HEADER} and its stage in {STAGE_HEADER}"
+        )));
+    };
+    let claim = Claim::new(
+        stacks.clone(),
+        ManagedBy { stack, stage },
+        token.to_string(),
+    )?;
+    Ok(Some(claim))
+}
 
 pub fn router(stacks: Arc<Stacks>) -> Router {
     Router::new()

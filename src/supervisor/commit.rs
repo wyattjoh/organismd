@@ -10,12 +10,13 @@ use anyhow::{Context, anyhow};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Error, Supervisor};
+use super::{Error, Supervisor, replaced};
 use crate::artifact::{self, Artifact};
 use crate::celld::log_line;
 use crate::lease;
 use crate::registry::Record;
 use crate::secrets;
+use crate::state::{self, Claim};
 
 /// A Commit's request for an App token: the vars the broker's URL and the
 /// token go in.
@@ -65,15 +66,21 @@ const CONVERGE_POLL: Duration = Duration::from_millis(500);
 
 impl Supervisor {
     /// Stores the Artifact content-addressed in the bucket and returns its id.
-    pub async fn stage(&self, artifact: Artifact) -> Result<String, Error> {
+    /// Refused if it presents a Stack lease that isn't live, and abandoned
+    /// the moment that lease stops being live.
+    pub async fn stage(&self, artifact: Artifact, claim: Option<Claim>) -> Result<String, Error> {
         artifact.validate().map_err(Error::Invalid)?;
         self.check_assets(&artifact).await?;
         let id = artifact.id();
         let bytes = serde_json::to_vec(&artifact).context("encode the Artifact");
-        let stored = async { self.bucket.put(&artifact::key(&id), bytes?).await }
-            .await
-            .with_context(|| format!("store Artifact {id}"));
-        stored.map_err(Error::Internal)?;
+        let stored = async { self.bucket.put(&artifact::key(&id), bytes?).await };
+        let what = format!("Artifact {id} was stored");
+        state::fence(claim.as_ref(), &what, async {
+            (stored.await)
+                .with_context(|| format!("store Artifact {id}"))
+                .map_err(Error::Internal)
+        })
+        .await?;
         Ok(id)
     }
 
@@ -87,22 +94,43 @@ impl Supervisor {
     /// revoked. All of it runs under the App's Commit lock, so no other
     /// Commit or cleanup interleaves; a Commit that fails revokes nothing,
     /// because its Deployment may be live.
+    ///
+    /// A Commit that presents a Stack lease needs it live, and held by the
+    /// stack and stage that manage the App, when it arrives, before it
+    /// issues an App token, again immediately before `celld deploy` starts,
+    /// and again before it reports success. A started deploy runs to its end
+    /// even if the lease is lost meanwhile: the Deployment is recorded as the
+    /// App's and served, and the Commit answers 409.
     pub async fn commit(
         &self,
         name: &str,
         id: &str,
         vars: &BTreeMap<String, String>,
         secrets: Option<&CommitSecrets>,
+        claim: Option<Claim>,
     ) -> Result<Committed, Error> {
-        let lock = self.live_entry(name, |entry| entry.commit.clone())?;
+        let (lock, managed_by, created) = self.live_entry(name, |entry| {
+            (
+                entry.commit.clone(),
+                entry.managed_by.clone(),
+                entry.created,
+            )
+        })?;
+        let claimed = || state::check_for(claim.as_ref(), name, managed_by.as_ref());
+        claimed().await?;
         let _committing = lock.lock().await;
-        // The App may have gone while this Commit waited for another.
-        self.live_entry(name, |_| ())?;
+        // The App may have gone, or been deleted and created again, while
+        // this Commit waited. The App it checked keeps its managers, and no
+        // delete finishes while this Commit holds its lock.
+        self.live_entry(name, |entry| entry.created == created)?
+            .then_some(())
+            .ok_or_else(|| replaced(name))?;
 
         let artifact = self.load_artifact(id).await?;
         self.check_container_memory(name, &artifact)?;
         let mut vars = vars.clone();
         if let Some(secrets) = secrets {
+            claimed().await?;
             for var in [&secrets.url_var, &secrets.token_var] {
                 if vars.contains_key(var) || secrets.url_var == secrets.token_var {
                     return Err(Error::Invalid(format!(
@@ -124,12 +152,15 @@ impl Supervisor {
             vars.insert(secrets.token_var.clone(), issued.token);
         }
         let artifact = artifact.with_vars(&vars).map_err(Error::Invalid)?;
-        // celld deploy writes to the bucket, so it is killed the moment the
-        // Bucket lease's fence fires.
-        let version = lease::guard(self.bucket.fence(), self.deploy(name, &artifact))
+        let version = self
+            .deploy(name, &artifact, claim.as_ref())
             .await
-            .with_context(|| format!("Commit Artifact {id} to App {name}"))
-            .map_err(Error::Internal)?;
+            .map_err(|failure| match failure {
+                Error::Internal(error) => {
+                    Error::Internal(error.context(format!("Commit Artifact {id} to App {name}")))
+                }
+                failure => failure,
+            })?;
 
         // The Deployment is the App's now, whether or not every Node adopts it.
         // A record that can't be written fails the Commit: the Deployment
@@ -139,11 +170,22 @@ impl Supervisor {
             entry.version = Some(version.clone());
             entry.record()
         })?;
-        let recorded = self.registry.put(&record).await;
+        let recorded = self.write_record(&record, None, record.clone()).await;
         self.converge(name, &version).await?;
-        recorded
-            .with_context(|| format!("record Version {version} of App {name} in the Registry"))
-            .map_err(Error::Internal)?;
+        recorded.map_err(|failure| match failure {
+            Error::Internal(error) => Error::Internal(error.context(format!(
+                "record Version {version} of App {name} in the Registry"
+            ))),
+            failure => failure,
+        })?;
+        // A deploy that lost its lease revokes nothing; the next Commit or a
+        // cleanup does.
+        claimed().await.map_err(|refused| match refused {
+            Error::Conflict(why) => Error::Conflict(format!(
+                "App {name} now serves Version {version}, but the Commit's Stack lease was lost before it finished: {why}"
+            )),
+            refused => refused,
+        })?;
         let revoke_pending = self.revoke_superseded_tokens(name).await.is_err();
         Ok(Committed {
             version,
@@ -257,26 +299,40 @@ impl Supervisor {
             record.version.as_deref().unwrap_or("-"),
         );
         record.version = served;
-        if let Err(error) = self.registry.put(record).await {
+        if let Err(error) = self.registry.put(record, None).await {
             eprintln!("organismd: could not record App {name}'s served Version: {error:#}");
         }
     }
 
     /// Materializes the Artifact into a project directory of its own, runs
-    /// `celld deploy` on it, and removes it again.
-    async fn deploy(&self, name: &str, artifact: &Artifact) -> anyhow::Result<String> {
+    /// `celld deploy` on it, and removes it again. celld deploy starts only
+    /// while the Commit's Stack lease, if it presented one, is live, and then
+    /// runs to its end whatever becomes of that lease: celld publishes Queue
+    /// consumer attachments before it moves either Deployment pointer, and a
+    /// deploy stopped in between would leave attachments no later deploy
+    /// cleans up. Only losing the Bucket lease kills it.
+    async fn deploy(
+        &self,
+        name: &str,
+        artifact: &Artifact,
+        claim: Option<&Claim>,
+    ) -> Result<String, Error> {
         let commits = self.app_dir(name).join("commits");
-        std::fs::create_dir_all(&commits)
-            .with_context(|| format!("create {}", commits.display()))?;
-        // Removed on drop too, should this future be dropped midway.
-        let project = tempfile::TempDir::new_in(&commits)
-            .with_context(|| format!("create a project directory in {}", commits.display()))?;
+        let project = async {
+            std::fs::create_dir_all(&commits)
+                .with_context(|| format!("create {}", commits.display()))?;
+            // Removed on drop too, should this future be dropped midway.
+            tempfile::TempDir::new_in(&commits)
+                .with_context(|| format!("create a project directory in {}", commits.display()))
+        };
+        let project = project.await.map_err(Error::Internal)?;
         let deployed = async {
-            artifact.materialize(name, project.path())?;
-            self.write_assets(artifact, project.path()).await?;
-            self.celld
-                .deploy(project.path(), &format!("{}/{name}", self.bucket_name))
-                .await
+            (artifact.materialize(name, project.path())).map_err(Error::Internal)?;
+            (self.write_assets(artifact, project.path()).await).map_err(Error::Internal)?;
+            state::check(claim).await?;
+            let bucket = format!("{}/{name}", self.bucket_name);
+            let run = self.celld.deploy(project.path(), &bucket);
+            (lease::guard(self.bucket.fence(), run).await).map_err(Error::Internal)
         }
         .await;
         let path = project.path().to_path_buf();

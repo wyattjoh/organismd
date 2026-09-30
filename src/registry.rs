@@ -5,11 +5,13 @@
 use anyhow::Context;
 use futures::TryStreamExt;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
+use object_store::{
+    ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::App;
+use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::lease;
 
@@ -21,6 +23,10 @@ const APPS: &str = "_organism/apps";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
     pub app: App,
+    /// The stack and stage that manage the App, kept beside its `owner`.
+    /// Set on create only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<ManagedBy>,
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -32,6 +38,17 @@ pub struct Record {
     /// it instead of starting the App's Nodes against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleting: bool,
+    /// Fresh on every write, so no write, not even one restoring an earlier
+    /// record, recreates an earlier ETag that a write abandoned in flight
+    /// could still match.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nonce: String,
+}
+
+impl Record {
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(self).expect("a Registry record serializes")
+    }
 }
 
 #[derive(Clone)]
@@ -50,19 +67,61 @@ impl Registry {
         Self { bucket }
     }
 
-    /// Writes the App's record, replacing any earlier one.
-    pub async fn put(&self, record: &Record) -> anyhow::Result<()> {
-        let app = &record.app;
-        let body = serde_json::to_vec_pretty(record)?;
-        lease::guard(self.bucket.fence(), async {
-            self.bucket
-                .store()
-                .put(&record_path(&app.name), PutPayload::from(body))
-                .await?;
-            Ok(())
-        })
-        .await
-        .with_context(|| format!("write App {} to the Registry", app.name))
+    /// Writes the App's record, with a fresh nonce, only if the stored one
+    /// is still `version`, or, with `None`, still the one read just before,
+    /// and returns the new record's version. A write abandoned in flight that
+    /// lands late then finds the record changed and fails instead of
+    /// overwriting it.
+    pub async fn put(
+        &self,
+        record: &Record,
+        version: Option<UpdateVersion>,
+    ) -> anyhow::Result<UpdateVersion> {
+        let name = &record.app.name;
+        let path = record_path(name);
+        let body = Record {
+            nonce: nonce()?,
+            ..record.clone()
+        }
+        .encode();
+        let written = async {
+            let store = self.bucket.store();
+            let mode = match version {
+                Some(version) => PutMode::Update(version),
+                None => match store.head(&path).await {
+                    Ok(meta) => PutMode::Update(UpdateVersion {
+                        e_tag: meta.e_tag,
+                        version: meta.version,
+                    }),
+                    Err(object_store::Error::NotFound { .. }) => PutMode::Create,
+                    Err(error) => return Err(error.into()),
+                },
+            };
+            let options = PutOptions {
+                mode,
+                ..PutOptions::default()
+            };
+            lease::guard(self.bucket.fence(), async {
+                let written = store
+                    .put_opts(&path, PutPayload::from(body), options)
+                    .await?;
+                Ok(UpdateVersion {
+                    e_tag: written.e_tag,
+                    version: written.version,
+                })
+            })
+            .await
+        };
+        written
+            .await
+            .with_context(|| format!("write App {name} to the Registry"))
+    }
+
+    /// The App's record as stored, if there is one that reads as a record.
+    pub async fn get(&self, name: &str) -> anyhow::Result<Option<Record>> {
+        let body = (self.bucket.get_path(&record_path(name)).await)
+            .with_context(|| format!("read App {name} from the Registry"))?;
+        Ok(body.and_then(|body| serde_json::from_slice(&body).ok()))
     }
 
     pub async fn remove(&self, name: &str) -> anyhow::Result<()> {
@@ -115,6 +174,22 @@ impl Registry {
         }
         Ok(apps)
     }
+}
+
+fn nonce() -> anyhow::Result<String> {
+    let mut bytes = [0; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| std::io::Read::read_exact(&mut random, &mut bytes))
+        .context("generate a Registry record nonce")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Whether a Registry write failed because the record changed under it.
+pub fn changed(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<object_store::Error>(),
+        Some(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })
+    )
 }
 
 fn record_path(name: &str) -> Path {

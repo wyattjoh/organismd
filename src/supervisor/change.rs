@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 
-use super::{AppView, Error, Supervisor};
+use super::{AppView, Error, Supervisor, replaced};
 use crate::app::Patch;
 use crate::celld::{Node, Shutdown, log_line};
 use crate::registry::Record;
+use crate::state::{self, Claim};
 
 /// How long a Node stays running once Ingress stops routing to it, so a
 /// request already routed there reaches it before it drains.
@@ -27,16 +28,29 @@ const HEALTH_POLL: Duration = Duration::from_millis(250);
 impl Supervisor {
     /// Applies `patch` to the App: refused when it no longer fits the host
     /// budget, written to the Registry, then rolled out to the App's Nodes.
-    /// Other Apps' Nodes keep their share until they next start.
-    pub async fn update(self: &Arc<Self>, name: &str, patch: Patch) -> Result<AppView, Error> {
-        let lock = self.live_entry(name, |entry| entry.commit.clone())?;
+    /// Other Apps' Nodes keep their share until they next start. A change
+    /// that presents a Stack lease is refused, before anything is written,
+    /// unless the lease is live and its stack and stage manage the App, and
+    /// its Registry write is abandoned the moment the lease stops being
+    /// live. Once that write lands the change is the App's, and its Nodes
+    /// follow it whatever becomes of the lease.
+    pub async fn update(
+        self: &Arc<Self>,
+        name: &str,
+        patch: Patch,
+        claim: Option<Claim>,
+    ) -> Result<AppView, Error> {
+        let (lock, created) =
+            self.live_entry(name, |entry| (entry.commit.clone(), entry.created))?;
         let supervisor = self.clone();
         let name = name.to_string();
         // Its own task, so a caller that goes away can't leave the change
         // half rolled out.
         tokio::spawn(async move {
             let _changing = lock.lock().await;
-            let limits = supervisor.record_change(&name, patch).await?;
+            let limits = supervisor
+                .record_change(&name, created, patch, claim)
+                .await?;
             supervisor.roll(&name, limits).await?;
             supervisor.live_entry(&name, |entry| entry.view())
         })
@@ -44,11 +58,31 @@ impl Supervisor {
         .map_err(|error| Error::Internal(anyhow!("the change to App failed: {error}")))?
     }
 
-    /// Records the change and returns which of the App's own limits it
-    /// changed.
-    async fn record_change(&self, name: &str, patch: Patch) -> Result<Limits, Error> {
+    /// Records the change to incarnation `created` of the App and returns
+    /// which of the App's own limits it changed.
+    async fn record_change(
+        &self,
+        name: &str,
+        created: u64,
+        patch: Patch,
+        claim: Option<Claim>,
+    ) -> Result<Limits, Error> {
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
+        // Neither a create nor, while this change holds the App's lock, a
+        // delete can replace the App from here on.
+        let (managed_by, fallback) = {
+            let apps = self.apps.lock().unwrap();
+            let entry = apps
+                .get(name)
+                .filter(|entry| !entry.deleting)
+                .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+            if entry.created != created {
+                return Err(replaced(name));
+            }
+            (entry.managed_by.clone(), entry.record())
+        };
+        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let (record, changed) = {
             let apps = self.apps.lock().unwrap();
             let entry = apps
@@ -70,7 +104,7 @@ impl Supervisor {
             };
             (record, changed)
         };
-        self.registry.put(&record).await.map_err(Error::Internal)?;
+        self.write_record(&record, claim.as_ref(), fallback).await?;
         self.live_entry(name, |entry| entry.app = record.app)?;
         Ok(changed)
     }

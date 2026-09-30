@@ -172,6 +172,18 @@ export type StackLease = {
 export const STACK_LEASE_HEADER = "Organism-Stack-Lease";
 
 /**
+ * The headers naming the stack and stage, each percent-encoded, whose Stack
+ * lease a request that changes an App presents.
+ */
+export const STACK_HEADER = "Organism-Stack";
+export const STAGE_HEADER = "Organism-Stage";
+
+/**
+ * The Stack lease a deploy holds, as its requests present it.
+ */
+export type HeldLease = { stack: string; stage: string; token: string };
+
+/**
  * A built Worker in the shape `POST /artifacts` takes: one JavaScript module,
  * wasm modules as base64, celld `wrangler.json` keys, and the manifest of
  * the static assets `config.assets` serves, whose bodies are staged first.
@@ -237,6 +249,11 @@ export type Fence = {
    * anything once the lease is lost or overdue, checked as it sends.
    */
   readonly fetch: typeof globalThis.fetch;
+  /**
+   * The lease as it stands, once taken, which every request that changes an
+   * App presents so organismd refuses it once the lease is no longer live.
+   */
+  readonly held: () => HeldLease | undefined;
 };
 
 /**
@@ -257,6 +274,10 @@ export const fromEnv = Effect.fn(function* () {
 
 type RequestOptions = {
   accept?: (status: number) => boolean;
+  /**
+   * Presents the deploy's Stack lease, when it holds one.
+   */
+  leased?: boolean;
   headers?: Record<string, string>;
   /**
    * Aborts the request after this long; by default it waits as long as
@@ -264,6 +285,18 @@ type RequestOptions = {
    */
   timeoutMs?: number;
 };
+
+/**
+ * The headers that present `held`, or none without a lease.
+ */
+const presentHeld = (held: HeldLease | undefined): Record<string, string> =>
+  held === undefined
+    ? {}
+    : {
+        [STACK_LEASE_HEADER]: held.token,
+        [STACK_HEADER]: encodeURIComponent(held.stack),
+        [STAGE_HEADER]: encodeURIComponent(held.stage),
+      };
 
 /**
  * A client for the organismd at `url`, authenticating with `token`.
@@ -274,6 +307,7 @@ export const make = (
   fence: Fence = {
     guard: (effect) => effect,
     fetch: ((input, init) => fetch(input, init)) as typeof globalThis.fetch,
+    held: () => undefined,
   },
 ): Client => {
   const request = <T>(
@@ -283,6 +317,7 @@ export const make = (
     {
       accept = (status) => status >= 200 && status < 300,
       headers = {},
+      leased = false,
       timeoutMs,
     }: RequestOptions = {},
   ): Effect.Effect<{ status: number; body: T }, OrganismApiError> =>
@@ -296,6 +331,7 @@ export const make = (
               : AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
           headers: {
             authorization: `Bearer ${token}`,
+            ...(leased ? presentHeld(fence.held()) : {}),
             ...headers,
             ...(body === undefined
               ? {}
@@ -357,15 +393,20 @@ export const make = (
         accept: (status) => status === 200 || status === 404,
       }).pipe(Effect.map((response) => (response.status === 404 ? undefined : response.body))),
     createApp: (body) =>
-      request<AppView>("POST", "/apps", body).pipe(Effect.map((response) => response.body)),
+      request<AppView>("POST", "/apps", body, { leased: true }).pipe(
+        Effect.map((response) => response.body),
+      ),
     updateApp: (name, body) =>
-      request<AppView>("PATCH", app(name), body).pipe(Effect.map((response) => response.body)),
+      request<AppView>("PATCH", app(name), body, { leased: true }).pipe(
+        Effect.map((response) => response.body),
+      ),
     deleteApp: (name) =>
       request("DELETE", app(name), undefined, {
         accept: (status) => status === 204 || status === 404,
+        leased: true,
       }).pipe(Effect.asVoid),
     stage: (artifact) =>
-      request<{ id: string }>("POST", "/artifacts", artifact).pipe(
+      request<{ id: string }>("POST", "/artifacts", artifact, { leased: true }).pipe(
         Effect.map((response) => response.body.id),
       ),
     missingAssets: (digests) =>
@@ -373,12 +414,14 @@ export const make = (
         Effect.map((response) => response.body.missing),
       ),
     stageAsset: (sha256, body) =>
-      request("PUT", `/artifacts/assets/${sha256}`, body).pipe(Effect.asVoid),
+      request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
     commit: (name, artifact, secrets) =>
-      request<CommitResult>("POST", `${app(name)}/commit`, {
-        artifact,
-        ...(secrets === undefined ? {} : { secrets }),
-      }).pipe(
+      request<CommitResult>(
+        "POST",
+        `${app(name)}/commit`,
+        { artifact, ...(secrets === undefined ? {} : { secrets }) },
+        { leased: true },
+      ).pipe(
         Effect.map((response) => ({
           version: response.body.version,
           revokePending: response.body.revokePending === true,

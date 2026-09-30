@@ -17,21 +17,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::Context;
+use object_store::UpdateVersion;
 use serde::Serialize;
 use tokio::process::Child;
 use tokio::sync::watch;
 
-use crate::app::App;
+use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, Shutdown, log_line};
 use crate::config::Budget;
-use crate::registry::{Record, Registry};
+use crate::registry::{self, Record, Registry};
 use crate::secrets::{self, Broker, Issued};
+use crate::state::{self, Claim};
 use backoff::Backoff;
 
 /// How long a Worker's secrets fetch may take, waiting for its App's broker
 /// lock included, so a slow bucket fails it rather than holding it open.
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How often organismd tries to rewrite an App's Registry record after a
+/// write to it failed or was abandoned.
+const REPAIR_ATTEMPTS: usize = 3;
 
 /// How often a Node whose public port was taken is moved to a new one before
 /// organismd gives up on it.
@@ -70,11 +76,21 @@ pub struct Supervisor {
 
 struct Entry {
     app: App,
+    /// The stack and stage that manage the App, if a create named them.
+    managed_by: Option<ManagedBy>,
     nodes: Vec<Arc<Node>>,
     deleting: bool,
     created: u64,
     /// The Version of the App's last Commit.
     version: Option<String>,
+    /// The version of the App's Registry record as organismd last wrote it,
+    /// which its next write must still find; `None` when unknown, such as
+    /// after a restore or a failed write.
+    stored: Option<UpdateVersion>,
+    /// The record to restore after a write that failed or was abandoned and
+    /// whose restoring failed too. Every later write restores it first, and
+    /// is refused until it can.
+    unrepaired: Option<Record>,
     /// Ingress's round-robin position among the App's healthy Nodes.
     next_node: AtomicUsize,
     /// Held for the whole of a Commit or a change to the App's Nodes, so
@@ -110,6 +126,9 @@ pub struct AppView {
     /// Whoever created the App, as its create named them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The stack and stage whose Stack lease a leased change must present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<ManagedBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,8 +212,14 @@ impl Supervisor {
     /// Records the App in the Registry and starts its Nodes. They wait for
     /// the App's first Deployment. Refused when its limits don't fit the
     /// host budget. Other Apps' Nodes keep their share until they next
-    /// start, so a create never interrupts another App.
-    pub async fn create(self: &Arc<Self>, app: App) -> Result<AppView, Error> {
+    /// start, so a create never interrupts another App. A create that
+    /// presents a Stack lease is refused unless it is live, and makes its
+    /// stack and stage the App's managers.
+    pub async fn create(
+        self: &Arc<Self>,
+        app: App,
+        claim: Option<Claim>,
+    ) -> Result<AppView, Error> {
         let app = app.validated().map_err(Error::Invalid)?;
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
@@ -203,19 +228,42 @@ impl Supervisor {
             conflict(&apps, &app.name)?;
             self.check_budget(&apps, &app)?;
         }
+        let name = app.name.clone();
         let record = Record {
             app,
+            managed_by: claim.as_ref().map(|claim| claim.managed_by.clone()),
             version: None,
             created: self.next_created(),
             deleting: false,
+            nonce: String::new(),
         };
-        self.registry.put(&record).await.map_err(Error::Internal)?;
-        let name = record.app.name.clone();
+        // A record left by an App that failed to restore stays as it was
+        // should the write fail; without one, or with one that no longer
+        // reads as a record and so restores nothing, a tombstone finishes
+        // the new App off, should its write land after it was refused.
+        let fallback = match self.registry.get(&name).await {
+            Ok(Some(stale)) => stale,
+            Ok(None) => Record {
+                deleting: true,
+                ..record.clone()
+            },
+            Err(error) => return Err(Error::Internal(error)),
+        };
+        let stored = self.write_record(&record, claim.as_ref(), fallback).await?;
         let started = self.start(record, true);
-        if started.is_err()
-            && let Err(error) = self.registry.remove(&name).await
-        {
-            eprintln!("organismd: App {name} failed to start and stays in the Registry: {error:#}");
+        match &started {
+            Ok(_) => {
+                if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
+                    entry.stored = Some(stored);
+                }
+            }
+            Err(_) => {
+                if let Err(error) = self.registry.remove(&name).await {
+                    eprintln!(
+                        "organismd: App {name} failed to start and stays in the Registry: {error:#}"
+                    );
+                }
+            }
         }
         started
     }
@@ -341,6 +389,87 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Writes the App's Registry record, under the request's Stack lease
+    /// when it presented one, only if the stored record is still the one
+    /// organismd last wrote, and returns its new version. A write that fails
+    /// or is abandoned may still land, so `fallback`, the record as it
+    /// stands without the write, is written over it. Every write carries a
+    /// fresh nonce and is conditional on the ETag last written, so the
+    /// refused one, landing late, either lands first and is overwritten or
+    /// finds the record changed and fails. Should that restoring fail, the
+    /// App's writes are refused until it succeeds.
+    async fn write_record(
+        &self,
+        record: &Record,
+        claim: Option<&Claim>,
+        fallback: Record,
+    ) -> Result<UpdateVersion, Error> {
+        let name = &record.app.name;
+        // Refused before anything is sent, there is nothing to repair.
+        state::check(claim).await?;
+        self.finish_repair(name).await?;
+        let stored =
+            (self.apps.lock().unwrap().get_mut(name)).and_then(|entry| entry.stored.take());
+        let what = format!("the Registry record of App {name} was written");
+        let written = state::fence(claim, &what, async {
+            (self.registry.put(record, stored).await).map_err(|error| match registry::changed(&error) {
+                true => Error::Conflict(format!(
+                    "the Registry record of App {name} changed while it was being written; try again"
+                )),
+                false => Error::Internal(error),
+            })
+        })
+        .await;
+        let (stored, unrepaired, written) = match written {
+            Ok(version) => (Some(version.clone()), None, Ok(version)),
+            Err(error) => match self.repair(&fallback).await {
+                Ok(version) => (Some(version), None, Err(error)),
+                Err(failure) => {
+                    eprintln!(
+                        "organismd: could not restore the Registry record of App {name} after a failed write; its next write retries: {failure:#}"
+                    );
+                    (None, Some(fallback), Err(error))
+                }
+            },
+        };
+        if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+            entry.stored = stored;
+            entry.unrepaired = unrepaired;
+        }
+        written
+    }
+
+    /// Restores the record a failed write left to restore, if any.
+    async fn finish_repair(&self, name: &str) -> Result<(), Error> {
+        let pending =
+            (self.apps.lock().unwrap().get(name)).and_then(|entry| entry.unrepaired.clone());
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        let version = self.repair(&pending).await.map_err(|failure| {
+            Error::Internal(failure.context(format!(
+                "the Registry record of App {name} is not yet restored after a failed write"
+            )))
+        })?;
+        if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+            entry.stored = Some(version);
+            entry.unrepaired = None;
+        }
+        Ok(())
+    }
+
+    /// Writes `record` over whatever a failed or abandoned write left.
+    async fn repair(&self, record: &Record) -> anyhow::Result<UpdateVersion> {
+        let mut attempt = 1;
+        loop {
+            match self.registry.put(record, None).await {
+                Ok(version) => return Ok(version),
+                Err(error) if attempt >= REPAIR_ATTEMPTS => return Err(error),
+                Err(_) => attempt += 1,
+            }
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<AppView> {
         self.apps.lock().unwrap().get(name).map(Entry::view)
     }
@@ -375,13 +504,28 @@ impl Supervisor {
     /// Prefix, and record. A Commit in progress finishes first, so nothing is
     /// removed while celld deploy writes; marking the App deleting refuses
     /// new Commits and operator commands, and ends the running Commit's wait
-    /// for its Nodes.
-    pub async fn delete(&self, name: &str) -> Result<(), Error> {
+    /// for its Nodes. A delete that presents a Stack lease is refused unless
+    /// the lease is live and its stack and stage manage the App, checked
+    /// before the App is marked deleting and again once the Commit ends.
+    pub async fn delete(&self, name: &str, claim: Option<Claim>) -> Result<(), Error> {
+        let (managed_by, created) = self
+            .apps
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|entry| (entry.managed_by.clone(), entry.created))
+            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let (commit, operators) = {
             let mut apps = self.apps.lock().unwrap();
             let entry = apps
                 .get_mut(name)
                 .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+            // The App checked above, not one created again under its name
+            // meanwhile; once it is deleting, no other can take its name.
+            if entry.created != created {
+                return Err(replaced(name));
+            }
             if entry.deleting {
                 return Err(Error::Conflict(format!(
                     "App {name} is already being deleted"
@@ -406,14 +550,15 @@ impl Supervisor {
         // restarts rather than restoring the App against a partial Prefix.
         let tombstone = Record {
             deleting: true,
-            ..record
+            ..record.clone()
         };
-        if let Err(error) = self.registry.put(&tombstone).await {
+        let marked = (self.write_record(&tombstone, claim.as_ref(), record).await).map(|_| ());
+        if let Err(error) = marked {
             if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
                 entry.deleting = false;
                 entry.operators.send_replace(false);
             }
-            return Err(Error::Internal(error));
+            return Err(error);
         }
         // Every Node goes at once and the Prefix with them, so there is no
         // one left to hand ownership to.
@@ -793,6 +938,14 @@ fn claimants<'a>(apps: &'a BTreeMap<String, Entry>, host: &str) -> Vec<&'a Entry
 }
 
 /// Refuses a name an App, even one still being deleted, already holds.
+/// The refusal for a request whose App was deleted and created again under
+/// its name while the request waited.
+fn replaced(name: &str) -> Error {
+    Error::Conflict(format!(
+        "App {name} was deleted and created again while this request waited"
+    ))
+}
+
 fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
     match apps.get(name) {
         None => Ok(()),
@@ -807,10 +960,13 @@ impl Entry {
     fn new(record: Record, nodes: Vec<Arc<Node>>) -> Self {
         Self {
             app: record.app,
+            managed_by: record.managed_by,
             nodes,
             deleting: false,
             created: record.created,
             version: record.version,
+            stored: None,
+            unrepaired: None,
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
             operators: watch::Sender::new(false),
@@ -821,9 +977,11 @@ impl Entry {
     fn record(&self) -> Record {
         Record {
             app: self.app.clone(),
+            managed_by: self.managed_by.clone(),
             version: self.version.clone(),
             created: self.created,
             deleting: false,
+            nonce: String::new(),
         }
     }
 
@@ -832,6 +990,7 @@ impl Entry {
             name: self.app.name.clone(),
             hosts: self.app.hosts.clone(),
             owner: self.app.owner.clone(),
+            managed_by: self.managed_by.clone(),
             memory_mb: self.app.memory_mb,
             placement_weight: self.app.placement_weight,
             env: self.app.env.clone(),

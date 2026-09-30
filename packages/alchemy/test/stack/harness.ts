@@ -70,9 +70,14 @@ export const api = async (
  */
 export const appFor = async (host: string) => {
   const { body } = await api("GET", "/status");
-  return (body.apps as { name: string; hosts: string[]; version: string | null }[]).find((app) =>
-    app.hosts.includes(host),
-  );
+  return (
+    body.apps as {
+      name: string;
+      hosts: string[];
+      version: string | null;
+      managedBy?: { stack: string; stage: string };
+    }[]
+  ).find((app) => app.hosts.includes(host));
 };
 
 /**

@@ -40,6 +40,8 @@ test(
       expectSuccess("alchemy deploy", await laptop.deploy());
       const app = await appFor(host);
       expect(app).toBeDefined();
+      // The deploy presented its Stack lease, so the App names its managers.
+      expect(app!.managedBy).toEqual({ stack: "OrganismTest", stage: laptop.stage });
       expect(await keys(`${stateOf(laptop.stage)}/resources`)).not.toBeEmpty();
       expect(existsSync(path.join(laptop.dir, ".alchemy/state"))).toBe(false);
 

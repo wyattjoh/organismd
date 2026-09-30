@@ -39,6 +39,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{RwLock, watch};
 
 use crate::api::same_secret;
+use crate::app::ManagedBy;
 use crate::bucket::Bucket;
 use crate::lease::{self, now_ms};
 use crate::supervisor::Error;
@@ -409,8 +410,34 @@ impl Stacks {
         removed.map_err(Error::Internal)
     }
 
-    /// Runs a state write for the stage only if `token` names its live Stack
-    /// lease, and abandons it the moment that lease stops being live.
+    /// Runs `work` only if `token` names the stage's live Stack lease, as
+    /// organismd's own view of it has it, and abandons it the moment that
+    /// lease stops being live: it expires, is released, or changes hands.
+    /// Renewals push that moment out. `what` names the work in the refusal.
+    pub async fn fenced<T>(
+        &self,
+        stack: &str,
+        stage: &str,
+        token: Option<&str>,
+        what: &str,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        lease_path(stack, stage)?;
+        let lease = self.stage_lease(stack, stage);
+        let known = self.known(&lease, stack, stage).await?;
+        held(stack, stage, &known, token)?;
+        let token = digest(token.expect("a held lease was presented"));
+        tokio::select! {
+            biased;
+            () = lost(lease.known.subscribe(), &token) => Err(Error::Conflict(format!(
+                "the Stack lease of stack {stack} stage {stage} ran out before {what}; renew it more often"
+            ))),
+            done = work => done,
+        }
+    }
+
+    /// Runs a state write for the stage under its Stack lease, as
+    /// [`Stacks::fenced`] does.
     async fn write<T>(
         &self,
         stack: &str,
@@ -421,25 +448,16 @@ impl Stacks {
         lease_path(stack, stage)?;
         let gate = self.gate(stack);
         let _shared = gate.read().await;
-        let lease = self.stage_lease(stack, stage);
-        let known = self.known(&lease, stack, stage).await?;
-        held(stack, stage, &known, token)?;
-        let token = digest(token.expect("a held lease was presented"));
-        let written = tokio::select! {
-            biased;
-            () = lost(lease.known.subscribe(), &token) => {
-                return Err(Error::Conflict(format!(
-                    "the Stack lease of stack {stack} stage {stage} ran out before the write landed; renew it more often"
-                )));
-            }
-            written = write => written,
+        let write = async {
+            write.await.map_err(|error| match conflict(&error) {
+                true => Error::Conflict(format!(
+                    "the state of stack {stack} stage {stage} changed while it was being written; try again"
+                )),
+                false => Error::Internal(error),
+            })
         };
-        written.map_err(|error| match conflict(&error) {
-            true => Error::Conflict(format!(
-                "the state of stack {stack} stage {stage} changed while it was being written; try again"
-            )),
-            false => Error::Internal(error),
-        })
+        self.fenced(stack, stage, token, "the write landed", write)
+            .await
     }
 
     fn stage_lease(&self, stack: &str, stage: &str) -> Arc<StageLease> {
@@ -617,6 +635,93 @@ impl Stacks {
             .filter_map(|path| path.filename())
             .map(decode)
             .collect()
+    }
+}
+
+/// The Stack lease a request that changes an App presents, and the stack
+/// and stage it belongs to. A request presenting one is refused once the
+/// lease is no longer live, so a deploy that lost its lease can't race the
+/// deploy that took it next.
+#[derive(Clone)]
+pub struct Claim {
+    stacks: Arc<Stacks>,
+    pub managed_by: ManagedBy,
+    token: String,
+}
+
+impl Claim {
+    pub fn new(stacks: Arc<Stacks>, managed_by: ManagedBy, token: String) -> Result<Self, Error> {
+        lease_path(&managed_by.stack, &managed_by.stage)?;
+        Ok(Self {
+            stacks,
+            managed_by,
+            token,
+        })
+    }
+
+    /// Refuses unless the lease is live.
+    pub async fn check(&self) -> Result<(), Error> {
+        self.fence("", async { Ok(()) }).await
+    }
+
+    /// Runs `work` only while the lease is live, abandoning it, and dropping
+    /// whatever it runs, the moment the lease stops being live.
+    pub async fn fence<T>(
+        &self,
+        what: &str,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        let ManagedBy { stack, stage } = &self.managed_by;
+        self.stacks
+            .fenced(stack, stage, Some(&self.token), what, work)
+            .await
+    }
+
+    /// Refuses unless the lease is live and belongs to the stack and stage
+    /// that manage App `app`, when any do.
+    pub async fn check_for(&self, app: &str, managed_by: Option<&ManagedBy>) -> Result<(), Error> {
+        if let Some(managed_by) = managed_by
+            && *managed_by != self.managed_by
+        {
+            return Err(Error::Conflict(format!(
+                "App {app} is managed by stack {} stage {}, not by stack {} stage {} whose Stack lease was presented",
+                managed_by.stack, managed_by.stage, self.managed_by.stack, self.managed_by.stage
+            )));
+        }
+        self.check().await
+    }
+}
+
+/// Runs [`Claim::check`] when a request presented a lease.
+pub async fn check(claim: Option<&Claim>) -> Result<(), Error> {
+    match claim {
+        Some(claim) => claim.check().await,
+        None => Ok(()),
+    }
+}
+
+/// Runs `work` under [`Claim::fence`] when a request presented a lease, and
+/// as it is otherwise.
+pub async fn fence<T>(
+    claim: Option<&Claim>,
+    what: &str,
+    work: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    match claim {
+        Some(claim) => claim.fence(what, work).await,
+        None => work.await,
+    }
+}
+
+/// Runs [`Claim::check_for`] when a request presented a lease.
+pub async fn check_for(
+    claim: Option<&Claim>,
+    app: &str,
+    managed_by: Option<&ManagedBy>,
+) -> Result<(), Error> {
+    match claim {
+        Some(claim) => claim.check_for(app, managed_by).await,
+        None => Ok(()),
     }
 }
 

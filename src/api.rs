@@ -31,6 +31,7 @@ use crate::app::{App, Patch};
 use crate::artifact::Artifact;
 use crate::state::Stacks;
 use crate::supervisor::{self, Operator, Supervisor};
+use state::Leased;
 
 /// Flips to `true` once organismd starts stopping, so a running operator
 /// command is killed instead of holding the shutdown open.
@@ -62,6 +63,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
             put(stage_asset).layer(DefaultBodyLimit::max(MAX_ASSET_BYTES)),
         )
         .route("/artifacts/assets/missing", post(missing_assets))
+        .layer(Extension(stacks.clone()))
         .with_state(supervisor.clone())
         .merge(secrets::router(supervisor))
         .merge(state::router(stacks))
@@ -244,13 +246,14 @@ async fn status(State(supervisor): State<Arc<Supervisor>>) -> Response {
 
 async fn create_app(
     State(supervisor): State<Arc<Supervisor>>,
+    Leased(claim): Leased,
     body: Result<Json<App>, JsonRejection>,
 ) -> Response {
     let Json(app) = match body {
         Ok(body) => body,
         Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
     };
-    match supervisor.create(app).await {
+    match supervisor.create(app, claim).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -266,13 +269,14 @@ async fn get_app(State(supervisor): State<Arc<Supervisor>>, Path(name): Path<Str
 async fn update_app(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
+    Leased(claim): Leased,
     body: Result<Json<Patch>, JsonRejection>,
 ) -> Response {
     let Json(patch) = match body {
         Ok(body) => body,
         Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
     };
-    match supervisor.update(&name, patch).await {
+    match supervisor.update(&name, patch, claim).await {
         Ok(view) => Json(view).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -281,8 +285,9 @@ async fn update_app(
 async fn delete_app(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
+    Leased(claim): Leased,
 ) -> Response {
-    match supervisor.delete(&name).await {
+    match supervisor.delete(&name, claim).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -290,6 +295,7 @@ async fn delete_app(
 
 async fn stage(
     State(supervisor): State<Arc<Supervisor>>,
+    Leased(claim): Leased,
     body: Result<Json<Artifact>, JsonRejection>,
 ) -> Response {
     let Json(artifact) = match body {
@@ -302,7 +308,7 @@ async fn stage(
             return error(status, rejection.body_text());
         }
     };
-    match supervisor.stage(artifact).await {
+    match supervisor.stage(artifact, claim).await {
         Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id }))).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -311,13 +317,14 @@ async fn stage(
 async fn stage_asset(
     State(supervisor): State<Arc<Supervisor>>,
     Path(digest): Path<String>,
+    Leased(claim): Leased,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
     let body = match body {
         Ok(body) => body,
         Err(rejection) => return error(rejection.status(), rejection.body_text()),
     };
-    match supervisor.stage_asset(&digest, body).await {
+    match supervisor.stage_asset(&digest, body, claim).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -360,6 +367,7 @@ struct CommitRequest {
 async fn commit(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
+    Leased(claim): Leased,
     body: Result<Json<CommitRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -372,6 +380,7 @@ async fn commit(
             &request.artifact,
             &request.vars,
             request.secrets.as_ref(),
+            claim,
         )
         .await
     {

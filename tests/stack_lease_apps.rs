@@ -1,0 +1,471 @@
+//! organismd checks the Stack lease a deploy presents on the routes that
+//! change Apps, so a deploy that lost its lease can't race the next one,
+//! while operators, who present none, keep working.
+
+mod harness;
+
+use std::thread;
+use std::time::Duration;
+
+use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, wait_until};
+use serde_json::{Value, json};
+
+const STAGE: &str = "/state/stacks/shop/stages";
+/// How long a request is given to reach the held bucket request.
+const HOLD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A Stack lease of stack `shop` as a deploy presents it.
+struct Lease {
+    stage: String,
+    token: String,
+}
+
+impl Lease {
+    fn take(daemon: &Daemon, stage: &str, ttl_seconds: u64) -> Self {
+        let (status, body) = daemon.request(
+            "POST",
+            &format!("{STAGE}/{stage}/lease"),
+            Some(json!({ "holder": "a deploy", "ttlSeconds": ttl_seconds })),
+        );
+        assert_eq!(status, 201, "acquire: {body}\n{}", daemon.logs());
+        Self {
+            stage: stage.to_string(),
+            token: body["token"].as_str().unwrap().to_string(),
+        }
+    }
+
+    fn release(&self, daemon: &Daemon) {
+        let (status, body) = self.request(
+            daemon,
+            "DELETE",
+            &format!("{STAGE}/{}/lease", self.stage),
+            None,
+        );
+        assert_eq!(status, 204, "release: {body}");
+    }
+
+    fn request(
+        &self,
+        daemon: &Daemon,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        daemon.request_with(
+            method,
+            path,
+            &[
+                ("Organism-Stack-Lease", &self.token),
+                ("Organism-Stack", "shop"),
+                ("Organism-Stage", &self.stage),
+            ],
+            body,
+        )
+    }
+}
+
+fn greeter(greeting: &str) -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": "export default { fetch(request, env) { return new Response(env.GREETING); } };",
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "vars": { "GREETING": greeting },
+        },
+    })
+}
+
+fn app() -> Value {
+    json!({ "name": "shop", "hosts": ["shop.test"], "owner": "alchemy:shop" })
+}
+
+/// A daemon whose bucket requests, celld's included, go through `proxy`.
+fn proxied(harness: &Harness, bucket: &TestBucket, proxy: &Proxy) -> Daemon {
+    harness.daemon_with(
+        bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    )
+}
+
+fn wait_held(proxy: &Proxy) {
+    wait_until("a held bucket request", HOLD_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+}
+
+#[test]
+fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+    assert_eq!(
+        body["managedBy"],
+        json!({ "stack": "shop", "stage": "dev" })
+    );
+    let (status, body) = lease.request(&daemon, "POST", "/artifacts", Some(greeter("v1")));
+    assert_eq!(status, 201, "stage: {body}");
+    let artifact = body["id"].as_str().unwrap().to_string();
+    lease.release(&daemon);
+
+    // The Commit arrives under a live lease, then waits on the bucket for
+    // its Artifact until the lease has run out.
+    let lease = Lease::take(&daemon, "dev", 2);
+    proxy.hold_matching(&format!("_organism/artifacts/{artifact}"));
+    let (status, body) = thread::scope(|scope| {
+        let commit = scope.spawn(|| {
+            lease.request(
+                &daemon,
+                "POST",
+                "/apps/shop/commit",
+                Some(json!({ "artifact": artifact })),
+            )
+        });
+        thread::sleep(Duration::from_millis(2500));
+        proxy.release_held();
+        commit.join().unwrap()
+    });
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("expired"),
+        "{body}"
+    );
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["version"], Value::Null, "no Deployment: {app}");
+    assert_eq!(daemon.ingress("shop.test", "/").0, 503);
+
+    // Staging under the expired lease is refused too.
+    let (status, body) = lease.request(&daemon, "POST", "/artifacts", Some(greeter("v2")));
+    assert_eq!(status, 409, "{body}");
+
+    // An operator presents no lease, and Commits as before.
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({ "artifact": artifact })),
+    );
+    assert_eq!(status, 200, "operator commit: {body}\n{}", daemon.logs());
+    assert_eq!(daemon.ingress("shop.test", "/"), (200, "v1".to_string()));
+}
+
+#[test]
+fn a_change_under_a_lost_or_foreign_lease_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+    let (status, body) = lease.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 2 })));
+    assert_eq!(
+        (status, &body["nodes"].as_array().unwrap().len()),
+        (200, &2),
+        "{body}"
+    );
+
+    // The deploy lost its lease, so its PATCH and delete change nothing.
+    lease.release(&daemon);
+    let (status, body) = lease.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = lease.request(&daemon, "DELETE", "/apps/shop", None);
+    assert_eq!(status, 409, "{body}");
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["nodes"].as_array().unwrap().len(), 2, "{app}");
+    assert_eq!(app["deleting"], false);
+
+    // Another stage's live lease doesn't manage the App.
+    let prod = Lease::take(&daemon, "prod", 60);
+    let (status, body) = prod.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("managed by stack shop stage dev"),
+        "{body}"
+    );
+    let (status, body) = prod.request(&daemon, "DELETE", "/apps/shop", None);
+    assert_eq!(status, 409, "{body}");
+
+    // A lease token without its stack and stage is malformed, as are a
+    // stack and stage without a token, and a token that isn't text; none is
+    // taken for an operator's request.
+    let malformed: [&[(&str, &str)]; 3] = [
+        &[("Organism-Stack-Lease", &prod.token)],
+        &[("Organism-Stack", "shop"), ("Organism-Stage", "dev")],
+        &[
+            ("Organism-Stack-Lease", "t\u{f6}ken"),
+            ("Organism-Stack", "shop"),
+            ("Organism-Stage", "dev"),
+        ],
+    ];
+    for headers in malformed {
+        let (status, body) =
+            daemon.request_with("PATCH", "/apps/shop", headers, Some(json!({ "nodes": 1 })));
+        assert_eq!(status, 400, "{headers:?}: {body}");
+    }
+
+    // The App remembers its managers across a restart.
+    daemon.stop();
+    let daemon = harness.daemon(&bucket);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(
+        app["managedBy"],
+        json!({ "stack": "shop", "stage": "dev" }),
+        "{app}"
+    );
+    let (status, _) = prod.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+    assert_eq!(status, 409);
+
+    // An operator presents no lease, and changes and deletes the App as before.
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+    assert_eq!(status, 200, "{body}");
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "hosts": ["shop.example"] })),
+    );
+    assert_eq!(status, 200, "the managing stage's new lease: {body}");
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
+}
+
+#[test]
+fn a_change_whose_lease_is_taken_over_while_it_writes_is_abandoned() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = proxied(&harness, &bucket, &proxy);
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+
+    // The PATCH passed its check and its Registry write is on its way when
+    // the lease passes to the next deploy.
+    proxy.hold_matching("_organism/apps/shop.json");
+    let (status, body) = thread::scope(|scope| {
+        let patch = scope
+            .spawn(|| lease.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 2 }))));
+        wait_held(&proxy);
+        lease.release(&daemon);
+        Lease::take(&daemon, "dev", 60);
+        proxy.release_held();
+        patch.join().unwrap()
+    });
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("ran out before"),
+        "{body}"
+    );
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["nodes"].as_array().unwrap().len(), 1, "{app}");
+
+    // Nor did it land in the Registry.
+    daemon.stop();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["nodes"].as_array().unwrap().len(), 1, "{app}");
+}
+
+/// A Worker that sends to Queue `jobs`, and consumes it when `consume`.
+fn queued(greeting: &str, consume: bool) -> Value {
+    let mut queues = json!({ "producers": [{ "binding": "JOBS", "queue": "jobs" }] });
+    if consume {
+        queues["consumers"] = json!([{ "queue": "jobs" }]);
+    }
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": "export default { fetch(request, env) { return new Response(env.GREETING); }, queue(batch) { batch.ackAll(); } };",
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "vars": { "GREETING": greeting },
+            "queues": queues,
+        },
+    })
+}
+
+fn stage_with(lease: &Lease, daemon: &Daemon, artifact: Value) -> String {
+    let (status, body) = lease.request(daemon, "POST", "/artifacts", Some(artifact));
+    assert_eq!(status, 201, "stage: {body}");
+    body["id"].as_str().unwrap().to_string()
+}
+
+fn commit_with(lease: &Lease, daemon: &Daemon, artifact: &str) -> (u16, Value) {
+    lease.request(
+        daemon,
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({ "artifact": artifact })),
+    )
+}
+
+#[test]
+fn a_commit_whose_lease_is_lost_mid_deploy_finishes_and_answers_409() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = proxied(&harness, &bucket, &proxy);
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+    let first = stage_with(&lease, &daemon, queued("v1", false));
+    let (status, body) = commit_with(&lease, &daemon, &first);
+    assert_eq!(status, 200, "v1: {body}\n{}", daemon.logs());
+    let first_version = body["version"].as_str().unwrap().to_string();
+
+    // celld deploy has published the new Consumer's attachment and is about
+    // to move the named Deployment pointer when the lease passes to the
+    // next deploy. It runs on to the end regardless.
+    let consuming = stage_with(&lease, &daemon, queued("v2", true));
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/shop/deploy/shop/current.json",
+        bucket.name
+    ));
+    let (next, (status, body)) = thread::scope(|scope| {
+        let commit = scope.spawn(|| commit_with(&lease, &daemon, &consuming));
+        wait_held(&proxy);
+        lease.release(&daemon);
+        let next = Lease::take(&daemon, "dev", 60);
+        proxy.forward_held();
+        (next, commit.join().unwrap())
+    });
+    assert_eq!(status, 409, "{body}\n{}", daemon.logs());
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("now serves Version"),
+        "{body}"
+    );
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    let served = app["version"].as_str().expect("a Version is recorded");
+    assert_ne!(served, first_version, "{app}");
+    assert_eq!(daemon.ingress("shop.test", "/"), (200, "v2".to_string()));
+
+    // The next deploy drops the Consumer, and its Commit converges.
+    let dropped = stage_with(&next, &daemon, queued("v3", false));
+    let (status, body) = commit_with(&next, &daemon, &dropped);
+    assert_eq!(status, 200, "v3: {body}\n{}", daemon.logs());
+    assert_eq!(daemon.ingress("shop.test", "/"), (200, "v3".to_string()));
+
+    // And the App's Nodes start again cleanly on it.
+    daemon.stop();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    wait_until(
+        "the restarted App serves v3",
+        Duration::from_secs(60),
+        || (daemon.ingress("shop.test", "/") == (200, "v3".to_string())).then_some(()),
+    );
+}
+
+/// A PATCH whose Registry write was sent but held is refused when its lease
+/// passes to the next deploy; the write then reaches the bucket late, after
+/// the record was restored and, with `replacement_write`, after the next
+/// deploy wrote the same configuration again. It must not land.
+fn a_refused_write_landing_late_never_survives(replacement_write: bool) {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = proxied(&harness, &bucket, &proxy);
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+
+    proxy.hold_first_matching("_organism/apps/shop.json");
+    let (next, (status, body)) = thread::scope(|scope| {
+        let patch = scope
+            .spawn(|| lease.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 2 }))));
+        wait_held(&proxy);
+        lease.release(&daemon);
+        let next = Lease::take(&daemon, "dev", 60);
+        (next, patch.join().unwrap())
+    });
+    assert_eq!(status, 409, "{body}");
+    if replacement_write {
+        let (status, body) =
+            next.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+        assert_eq!(status, 200, "the next deploy's write: {body}");
+    }
+    proxy.forward_held();
+    thread::sleep(Duration::from_secs(2));
+
+    daemon.stop();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["nodes"].as_array().unwrap().len(), 1, "{app}");
+}
+
+#[test]
+fn a_refused_write_landing_after_its_repair_never_survives() {
+    a_refused_write_landing_late_never_survives(false);
+}
+
+#[test]
+fn a_refused_write_landing_after_the_next_deploys_write_never_survives() {
+    a_refused_write_landing_late_never_survives(true);
+}
+
+#[test]
+fn a_request_held_while_its_app_is_replaced_leaves_the_replacement_alone() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = proxied(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    let (status, body) = dev.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+    let (status, body) = dev.request(&daemon, "POST", "/artifacts", Some(greeter("v1")));
+    assert_eq!(status, 201, "stage: {body}");
+    let artifact = body["id"].as_str().unwrap().to_string();
+
+    // A restarted daemon reads the lease from the bucket the first time it
+    // is presented, and that read is held.
+    daemon.stop();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    proxy.hold_matching("_organism/stack-leases/shop/dev.json");
+    let (commit, delete) = thread::scope(|scope| {
+        let commit = scope.spawn(|| {
+            dev.request(
+                &daemon,
+                "POST",
+                "/apps/shop/commit",
+                Some(json!({ "artifact": artifact })),
+            )
+        });
+        let delete = scope.spawn(|| dev.request(&daemon, "DELETE", "/apps/shop", None));
+        wait_held(&proxy);
+
+        // Meanwhile an operator deletes the App, and another stage creates
+        // one of the same name.
+        let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+        assert_eq!(status, 204, "operator delete: {body}");
+        let prod = Lease::take(&daemon, "prod", 60);
+        let (status, body) = prod.request(&daemon, "POST", "/apps", Some(app()));
+        assert_eq!(status, 201, "the replacement: {body}");
+
+        proxy.release_held();
+        (commit.join().unwrap(), delete.join().unwrap())
+    });
+    assert_eq!(commit.0, 409, "commit: {}", commit.1);
+    assert_eq!(delete.0, 409, "delete: {}", delete.1);
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{app}");
+    assert_eq!(
+        app["managedBy"],
+        json!({ "stack": "shop", "stage": "prod" })
+    );
+    assert_eq!(app["version"], Value::Null, "{app}");
+    assert_eq!(app["deleting"], false, "{app}");
+}

@@ -81,6 +81,7 @@ const makeFence = (stack: string, stage: string, ttlMs: number) => {
   const where = `stack ${stack} stage ${stage}`;
   const lost = Deferred.makeUnsafe<never>();
   let reason: Client.StackLeaseError | undefined;
+  let token: string | undefined;
   // Nothing to hold before the lease is taken.
   let deadline = Number.POSITIVE_INFINITY;
   const lose = (message: string) => {
@@ -108,13 +109,17 @@ const makeFence = (stack: string, stage: string, ttlMs: number) => {
       const refused = check();
       return refused ? Promise.reject(refused) : fetch(input, init);
     }) as typeof globalThis.fetch,
+    held: (): Client.HeldLease | undefined =>
+      token === undefined ? undefined : { stack, stage, token },
     /**
-     * Moves the deadline out after a grant or renewal sent at `sentAt`,
-     * unless the old one already passed; `false` once the lease is lost.
+     * Moves the deadline out after a grant or renewal of `granted` sent at
+     * `sentAt`, unless the old one already passed; `false` once the lease is
+     * lost.
      */
-    extend: (sentAt: number) => {
+    extend: (sentAt: number, granted: string) => {
       if (check()) return false;
       deadline = sentAt + ttlMs - ttlMs / 6;
+      token = granted;
       return true;
     },
     lose: (message: string) => Effect.sync(() => lose(message)),
@@ -178,7 +183,7 @@ const open = Effect.fn(function* (
       ),
   ).pipe(Scope.provide(scope));
   leaseToken = grant.token;
-  fence.extend(sent);
+  fence.extend(sent, grant.token);
 
   // Each renewal gets until the next would be due; a failed one is retried
   // until the deadline, and a refused one means the lease is gone.
@@ -187,7 +192,7 @@ const open = Effect.fn(function* (
     return client.renewStackLease(stack, stage, leaseToken!, ttlMs / 6).pipe(
       Effect.map((renewed) => {
         leaseToken = renewed.token;
-        fence.extend(at);
+        fence.extend(at, renewed.token);
         return ttlMs / 3;
       }),
     );

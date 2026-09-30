@@ -11,6 +11,7 @@ use sha2::{Digest as _, Sha256};
 use super::{Error, Supervisor};
 use crate::artifact::assets::{self, Asset};
 use crate::artifact::{self, Artifact};
+use crate::state::{self, Claim};
 
 /// How many asset bodies are checked or fetched from the bucket at once.
 const CONCURRENCY: usize = 16;
@@ -20,7 +21,14 @@ const NAMED_MISSING: usize = 5;
 
 impl Supervisor {
     /// Stores one asset body under its SHA-256 digest, which must match.
-    pub async fn stage_asset(&self, digest: &str, body: bytes::Bytes) -> Result<(), Error> {
+    /// Refused if it presents a Stack lease that isn't live, and abandoned
+    /// the moment that lease stops being live.
+    pub async fn stage_asset(
+        &self,
+        digest: &str,
+        body: bytes::Bytes,
+        claim: Option<Claim>,
+    ) -> Result<(), Error> {
         if !assets::valid_digest(digest) {
             return Err(Error::Invalid(format!(
                 "{digest:?} is not a lowercase hex SHA-256"
@@ -44,10 +52,14 @@ impl Supervisor {
                 return Ok(());
             }
             self.bucket.put(&key, body.to_vec()).await
-        }
+        };
+        let what = format!("asset {digest} was stored");
+        state::fence(claim.as_ref(), &what, async {
+            (stored.await)
+                .with_context(|| format!("store asset {digest}"))
+                .map_err(Error::Internal)
+        })
         .await
-        .with_context(|| format!("store asset {digest}"));
-        stored.map_err(Error::Internal)
     }
 
     /// The digests among `digests` whose bodies aren't staged, in order.

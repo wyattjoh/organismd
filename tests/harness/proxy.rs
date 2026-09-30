@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -20,7 +20,19 @@ pub struct Proxy {
     refused: Held,
 }
 
-type Held = Arc<Mutex<Option<Vec<u8>>>>;
+#[derive(Clone, Default)]
+struct Held {
+    needle: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Holds only the first request that matches, letting later ones by.
+    first_only: Arc<AtomicBool>,
+    /// How many requests are being held right now.
+    holding: Arc<AtomicUsize>,
+    /// Counts releases; a held request waits for the next.
+    released: Arc<AtomicUsize>,
+    /// Sends held requests on to MinIO once released, instead of dropping
+    /// them.
+    forward: Arc<AtomicBool>,
+}
 
 impl Harness {
     /// Starts a proxy to MinIO that forwards until stalled.
@@ -70,17 +82,44 @@ impl Proxy {
     /// `needle`, such as the key of one object; every other request goes
     /// through.
     pub fn hold_matching(&self, needle: &str) {
-        *self.held.lock().unwrap() = Some(needle.as_bytes().to_vec());
+        self.hold(needle, false);
     }
 
+    /// Holds, as [`Proxy::hold_matching`] does, only the first request that
+    /// contains `needle`.
+    pub fn hold_first_matching(&self, needle: &str) {
+        self.hold(needle, true);
+    }
+
+    fn hold(&self, needle: &str, first_only: bool) {
+        self.held.forward.store(false, Ordering::SeqCst);
+        self.held.first_only.store(first_only, Ordering::SeqCst);
+        *self.held.needle.lock().unwrap() = Some(needle.as_bytes().to_vec());
+    }
+
+    /// Stops holding, and drops every held request without it reaching
+    /// MinIO.
     pub fn release_held(&self) {
-        *self.held.lock().unwrap() = None;
+        *self.held.needle.lock().unwrap() = None;
+        self.held.released.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Stops holding, and sends every held request on to MinIO late, as a
+    /// request the client gave up on can still arrive.
+    pub fn forward_held(&self) {
+        self.held.forward.store(true, Ordering::SeqCst);
+        self.release_held();
+    }
+
+    /// Whether a request is being held now.
+    pub fn holding(&self) -> bool {
+        self.held.holding.load(Ordering::SeqCst) > 0
     }
 
     /// Answers every request whose bytes contain `needle` with a 403, as a
     /// bucket that refuses writes to one object; `None` stops refusing.
     pub fn refuse_matching(&self, needle: Option<&str>) {
-        *self.refused.lock().unwrap() = needle.map(|needle| needle.as_bytes().to_vec());
+        *self.refused.needle.lock().unwrap() = needle.map(|needle| needle.as_bytes().to_vec());
     }
 }
 
@@ -106,8 +145,9 @@ fn relay(client: TcpStream, upstream: &str, stalled: Arc<AtomicBool>, held: Held
 
 /// Copies `from` to `to` until either end closes. A chunk read while stalled
 /// is dropped and both connections closed once the stall ends.
-/// A request chunk that matches `held` is dropped the same way, once the
-/// hold is released.
+/// A request chunk that matches `held` is dropped the same way once the hold
+/// is released, or sent on if it is forwarded, leaving the connection open
+/// for MinIO to answer even if the client has gone.
 fn pump(
     mut from: TcpStream,
     mut to: TcpStream,
@@ -116,6 +156,7 @@ fn pump(
     ends: &[TcpStream; 2],
 ) {
     let mut buffer = [0; 64 * 1024];
+    let mut forwarded = false;
     loop {
         let read = match from.read(&mut buffer) {
             Ok(0) | Err(_) => break,
@@ -140,14 +181,27 @@ fn pump(
         if let Some((held, _)) = requests
             && matches(held, &buffer[..read])
         {
-            while matches(held, &buffer[..read]) {
+            let released = held.released.load(Ordering::SeqCst);
+            if held.first_only.load(Ordering::SeqCst) {
+                *held.needle.lock().unwrap() = None;
+            }
+            held.holding.fetch_add(1, Ordering::SeqCst);
+            while held.released.load(Ordering::SeqCst) == released {
                 thread::sleep(Duration::from_millis(50));
             }
-            break;
+            held.holding.fetch_sub(1, Ordering::SeqCst);
+            if !held.forward.load(Ordering::SeqCst) {
+                break;
+            }
+            forwarded = true;
         }
         if to.write_all(&buffer[..read]).is_err() {
             break;
         }
+    }
+    // The other direction closes both once MinIO has answered.
+    if forwarded {
+        return;
     }
     for end in ends {
         let _ = end.shutdown(Shutdown::Both);
@@ -155,7 +209,7 @@ fn pump(
 }
 
 fn matches(held: &Held, chunk: &[u8]) -> bool {
-    held.lock().unwrap().as_ref().is_some_and(|needle| {
+    held.needle.lock().unwrap().as_ref().is_some_and(|needle| {
         chunk
             .windows(needle.len())
             .any(|window| window == needle.as_slice())
