@@ -1,0 +1,70 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # The job runs as root in a rootless podman container: no systemd for a
+      # Nix daemon, no nixbld users, and no namespaces for the build sandbox.
+      - name: Install Nix
+        run: |
+          mkdir -p /etc/nix
+          cat > /etc/nix/nix.conf <<'EOF'
+          experimental-features = nix-command flakes
+          build-users-group =
+          sandbox = false
+          max-jobs = auto
+          extra-substituters = https://devenv.cachix.org
+          extra-trusted-public-keys = devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
+          EOF
+          curl -sSfL https://nixos.org/nix/install | sh -s -- --no-daemon --yes
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+
+      - name: Install devenv
+        run: nix profile install nixpkgs#devenv
+
+      # devenv.yaml fetches the agents input over SSH; fetch it over HTTPS
+      # instead, with a token when the repository is private.
+      - name: Rewrite GitHub SSH inputs to HTTPS
+        env:
+          DEVENV_AGENTS_TOKEN: ${{ secrets.DEVENV_AGENTS_TOKEN }}
+        run: |
+          auth=""
+          if [ -n "$DEVENV_AGENTS_TOKEN" ]; then
+            auth="x-access-token:${DEVENV_AGENTS_TOKEN}@"
+          fi
+          git config --global url."https://${auth}github.com/".insteadOf "ssh://git@github.com/"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/organismctl/sccache
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'devenv.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/alchemy/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      # Starts MinIO, runs the fmt check, clippy, the Alchemy package's checks
+      # and every test, then stops MinIO. Container tests skip themselves when
+      # no engine is reachable, as none is inside the job's container.
+      - name: devenv test
+        run: devenv test
