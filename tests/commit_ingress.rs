@@ -225,6 +225,81 @@ fn refuses_invalid_artifacts_and_commits() {
     assert_eq!(app["version"], Value::Null);
 }
 
+/// A Worker that answers with what the Co-hosted Worker `script` answers
+/// over its `HELPER` service binding, which `cohosted` stages it as.
+fn binder(script: &str, cohosted: &str) -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": "export default { async fetch(request, env) { const reply = await env.HELPER.fetch(request); return new Response(`helper says ${await reply.text()}`); } };",
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "services": [{ "binding": "HELPER", "service": script }],
+        },
+        "cohosted": { script: cohosted },
+    })
+}
+
+#[test]
+fn co_hosted_workers_commit_with_their_primary_worker() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    create_app(&daemon, "shop", &["shop.test"]);
+
+    let helper = stage(&daemon, greeter("hello v1"));
+    let primary = stage(&daemon, binder("helper", &helper));
+    let version = commit(&daemon, "shop", &primary);
+    assert_eq!(
+        daemon.ingress("shop.test", "/"),
+        (200, "helper says hello v1".to_string())
+    );
+    // Each Worker is deployed under its own script name in the App's Prefix.
+    let keys = bucket.keys("shop/deploy");
+    for pointer in [
+        "shop/deploy/helper/current.json",
+        "shop/deploy/shop/current.json",
+    ] {
+        assert!(keys.iter().any(|key| key == pointer), "{pointer}: {keys:?}");
+    }
+
+    // A new Co-hosted Worker is a new Primary Worker Artifact, whose Commit
+    // serves it even though the Primary Worker's own code is unchanged.
+    let helper = stage(&daemon, greeter("hello v2"));
+    let primary = stage(&daemon, binder("helper", &helper));
+    assert_eq!(commit(&daemon, "shop", &primary), version);
+    assert_eq!(
+        daemon.ingress("shop.test", "/"),
+        (200, "helper says hello v2".to_string())
+    );
+
+    // A service binding needs its Co-hosted Worker in the Artifact.
+    let mut unbacked = binder("helper", &helper);
+    unbacked["cohosted"] = json!({});
+    let (status, body) = daemon.request("POST", "/artifacts", Some(unbacked));
+    assert_eq!(status, 400, "{body}");
+
+    // A Co-hosted Worker that isn't staged, or that takes the App's own
+    // script name, fails the Commit without changing what the App serves.
+    for (script, cohosted, expected) in [
+        ("helper", "0".repeat(64), 404),
+        ("shop", helper.clone(), 400),
+    ] {
+        let artifact = stage(&daemon, binder(script, &cohosted));
+        let (status, body) = daemon.request(
+            "POST",
+            "/apps/shop/commit",
+            Some(json!({ "artifact": artifact })),
+        );
+        assert_eq!(status, expected, "{script}: {body}");
+    }
+    assert_eq!(
+        daemon.ingress("shop.test", "/"),
+        (200, "helper says hello v2".to_string())
+    );
+}
+
 /// A Worker that answers with an id it picks on its first request, so
 /// responses tell apart the Nodes that served them.
 fn identifier() -> Value {

@@ -1,8 +1,10 @@
 //! Artifacts: pre-built Workers staged with organismd before an App Commits
 //! them. An Artifact is one JavaScript module, optional wasm modules, and
-//! config already in celld's `wrangler.json` shapes (ADR 0004). It is stored
-//! content-addressed under `_organism/artifacts/`.
+//! config already in celld's `wrangler.json` shapes (ADR 0004), plus the
+//! staged Artifacts of the Co-hosted Workers it binds as services. It is
+//! stored content-addressed under `_organism/artifacts/`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Context;
@@ -30,6 +32,12 @@ pub struct Artifact {
     /// bindings, already in celld's shapes.
     #[serde(default)]
     pub config: Map<String, Value>,
+    /// The Co-hosted Workers this Worker binds as services: each script name
+    /// its `services` config names, and the staged Artifact deployed under
+    /// it. Left out of the JSON when empty, so the ids of Artifacts without
+    /// any stay what they were.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cohosted: BTreeMap<String, String>,
 }
 
 /// A module file: UTF-8 source for the JavaScript module, base64 for wasm.
@@ -75,7 +83,47 @@ impl Artifact {
         if self.config.contains_key("assets") {
             return Err("config.assets: static assets are not supported in Artifacts".to_string());
         }
+        for (script, id) in &self.cohosted {
+            // Script names follow the same rules as App names.
+            crate::app::validate_name(script).map_err(|_| {
+                format!(
+                    "cohosted: {script:?} is not a script name celld accepts; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit"
+                )
+            })?;
+            if !valid_id(id) {
+                return Err(format!("cohosted.{script}: {id:?} is not an Artifact id"));
+            }
+        }
+        // Every service binding must reach a Co-hosted Worker the Artifact
+        // carries, or the Deployment would fail to load on every Node.
+        for service in self.services()? {
+            if !self.cohosted.contains_key(&service) {
+                return Err(format!(
+                    "config.services: service {service:?} is not in cohosted; stage its Worker and name its Artifact there"
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// The script names the `services` config binds.
+    fn services(&self) -> Result<Vec<String>, String> {
+        let Some(services) = self.config.get("services") else {
+            return Ok(Vec::new());
+        };
+        let invalid = || "config.services: must be an array of objects each naming a `service`";
+        services
+            .as_array()
+            .ok_or_else(|| invalid().to_string())?
+            .iter()
+            .map(|service| {
+                service
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| invalid().to_string())
+            })
+            .collect()
     }
 
     /// The content address: a SHA-256 over the Artifact's JSON, whose object
@@ -192,12 +240,34 @@ mod tests {
             ("/config/main", json!("other.js")),
             ("/config/no_bundle", json!(false)),
             ("/config/assets", json!({ "directory": "public" })),
+            ("/cohosted", json!({ "Helper": "0".repeat(64) })),
+            ("/cohosted", json!({ "helper": "not-an-id" })),
+            (
+                "/config/services",
+                json!([{ "binding": "HELPER", "service": "helper" }]),
+            ),
+            ("/config/services", json!({ "HELPER": "helper" })),
         ] {
             let mut body = hello();
             let (parent, field) = pointer.rsplit_once('/').unwrap();
             body.pointer_mut(parent).unwrap()[field] = value;
             assert!(artifact(body).validate().is_err(), "{pointer}");
         }
+    }
+
+    #[test]
+    fn cohosted_workers_back_every_service_binding() {
+        let mut body = hello();
+        body["config"]["services"] = json!([{ "binding": "HELPER", "service": "helper" }]);
+        body["cohosted"] = json!({ "helper": "a".repeat(64) });
+        let bound = artifact(body);
+        assert!(bound.validate().is_ok());
+        assert_ne!(bound.id(), artifact(hello()).id());
+        // An Artifact without Co-hosted Workers keeps the id it had before
+        // they existed.
+        let mut empty = hello();
+        empty["cohosted"] = json!({});
+        assert_eq!(artifact(empty).id(), artifact(hello()).id());
     }
 
     #[test]
