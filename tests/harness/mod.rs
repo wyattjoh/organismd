@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// The celld version organismd is pinned to.
 pub const CELLD_VERSION: &str = "0.6.0";
 
-/// The `mc` alias devenv configures for its MinIO service.
+/// The `mc` alias the harness defines for the devenv MinIO service.
 const MC_ALIAS: &str = "local";
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -112,20 +112,10 @@ impl TestBucket {
 
     /// Writes `body` to `key`, as another writer to the bucket would.
     pub fn put(&self, key: &str, body: &str) {
-        let mut child = Command::new("mc")
-            .args(["pipe", &format!("{MC_ALIAS}/{}/{key}", self.name)])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to run mc; run the integration tests through `devenv test`");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(body.as_bytes())
-            .expect("write to mc pipe");
-        let output = child.wait_with_output().expect("wait for mc pipe");
+        let output = mc_with_input(
+            &["pipe", &format!("{MC_ALIAS}/{}/{key}", self.name)],
+            body.as_bytes(),
+        );
         assert_success("mc pipe", &output);
     }
 }
@@ -203,11 +193,40 @@ fn unique_bucket_name() -> String {
     )
 }
 
+/// Runs `mc` with a configuration no other invocation shares. devenv's `mc`
+/// wrapper rewrites `config.json` in `MINIO_CLIENT_CONFIG_DIR` on every call, so
+/// parallel tests sharing that directory read each other's half-written files.
+/// Each call gets a fresh directory, and `MC_HOST_<alias>` points the alias at
+/// this checkout's MinIO without reading any config file.
 fn mc(args: &[&str]) -> Output {
-    Command::new("mc")
+    mc_with_input(args, &[])
+}
+
+/// Runs `mc` like [`mc`], writing `input` to its stdin.
+fn mc_with_input(args: &[&str], input: &[u8]) -> Output {
+    let config_dir = tempfile::tempdir().expect("failed to create an mc config directory");
+    let host = format!(
+        "http://{}:{}@127.0.0.1:{}",
+        require_env("MINIO_ROOT_USER"),
+        require_env("MINIO_ROOT_PASSWORD"),
+        require_env("MINIO_PORT"),
+    );
+    let mut child = Command::new("mc")
         .args(args)
-        .output()
-        .expect("failed to run mc; run the integration tests through `devenv test`")
+        .env("MINIO_CLIENT_CONFIG_DIR", config_dir.path())
+        .env(format!("MC_HOST_{MC_ALIAS}"), host)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run mc; run the integration tests through `devenv test`");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input)
+        .expect("write to mc stdin");
+    child.wait_with_output().expect("wait for mc")
 }
 
 fn assert_success(what: &str, output: &Output) {
