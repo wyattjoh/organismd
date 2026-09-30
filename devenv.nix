@@ -23,6 +23,8 @@ let
   minioConsolePort = minioPort + 1;
   minioAddress = port: "127.0.0.1:${toString port}";
 
+  sccacheId = builtins.substring 0 12 (builtins.hashString "sha256" "${pkgs.sccache}");
+
   minioStart = pkgs.writeShellScript "minio-start" ''
     for port in ${toString minioPort} ${toString minioConsolePort}; do
       if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
@@ -62,20 +64,15 @@ in
   env.CARGO_INCREMENTAL = "0";
 
   # The daemon listens on its own socket, not the default port a daemon from
-  # outside this project may hold. A daemon started by another sccache build
-  # may not speak this one's protocol, so the stamp records which sccache it
-  # was and the daemon is stopped when that changes; the next compile starts a
-  # new one. If the old daemon won't take the stop request, removing its socket
-  # leaves it to exit at its idle timeout.
+  # outside this project may hold. Each sccache build gets its own socket, since
+  # another build's daemon may not speak its protocol, so checkouts on different
+  # sccache builds never stop each other's daemon mid-build; an unused one exits
+  # at its idle timeout. They all share the disk cache.
   enterShell = ''
     organism_cache="''${XDG_CACHE_HOME:-$HOME/.cache}/organismctl"
     export SCCACHE_DIR="$organism_cache/sccache"
-    export SCCACHE_SERVER_UDS="$organism_cache/sccache.sock"
+    export SCCACHE_SERVER_UDS="$organism_cache/sccache-${sccacheId}.sock"
     mkdir -p "$SCCACHE_DIR"
-    if [ "$(cat "$organism_cache/sccache.stamp" 2>/dev/null)" != "${pkgs.sccache}" ]; then
-      sccache --stop-server >/dev/null 2>&1 || rm -f "$SCCACHE_SERVER_UDS"
-      echo "${pkgs.sccache}" > "$organism_cache/sccache.stamp"
-    fi
   '';
 
   packages = [
