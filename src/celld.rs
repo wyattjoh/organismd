@@ -31,6 +31,7 @@ const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const DEPLOY_TIMEOUT: Duration = Duration::from_secs(120);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const STATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// celld's public health endpoint, the only path it reserves.
 const HEALTH_PATH: &str = "/.well-known/celld/health";
 
@@ -453,6 +454,7 @@ impl Celld {
             stop_grace: self.stop_grace,
             health_checks: AtomicU64::new(0),
             health: Mutex::new((0, false)),
+            restart: Mutex::new(None),
         })
     }
 }
@@ -484,6 +486,17 @@ pub struct Node {
     /// The newest-started health check that has finished, and its result.
     /// Checks overlap, so an older one finishing late must not overwrite it.
     health: Mutex<(u64, bool)>,
+    /// When organismd starts this exited Node's replacement, and the backoff
+    /// it waits out until then.
+    restart: Mutex<Option<(Instant, Duration)>>,
+}
+
+/// What a Node reports about itself on celld's `GET /state`.
+pub struct NodeState {
+    pub owned_cells: u64,
+    pub rss_bytes: u64,
+    /// The Version of the Deployment the Node serves.
+    pub version: Option<String>,
 }
 
 impl Node {
@@ -557,6 +570,59 @@ impl Node {
                 reloaded.error.unwrap_or_else(|| "no version".to_string())
             ),
         }
+    }
+
+    /// Reads the Node's snapshot from celld's `GET /state`.
+    pub async fn state(&self) -> anyhow::Result<NodeState> {
+        let internal = self
+            .internal()
+            .context("its operator listener isn't up yet")?;
+        let attempt = async {
+            let stream = TcpStream::connect(internal).await?;
+            crate::http::request(stream, Method::GET, &internal.to_string(), "/state", None).await
+        };
+        let (status, body) = tokio::time::timeout(STATE_TIMEOUT, attempt)
+            .await
+            .context("GET /state timed out")?
+            .context("GET /state")?;
+        #[derive(serde::Deserialize)]
+        struct Deployment {
+            version: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Snapshot {
+            owned_cells: u64,
+            rss_bytes: u64,
+            deployment: Option<Deployment>,
+        }
+        let snapshot: Snapshot = serde_json::from_slice(&body)
+            .ok()
+            .filter(|_| status.is_success())
+            .with_context(|| {
+                format!(
+                    "GET /state answered {status}: {}",
+                    String::from_utf8_lossy(&body)
+                )
+            })?;
+        Ok(NodeState {
+            owned_cells: snapshot.owned_cells,
+            rss_bytes: snapshot.rss_bytes,
+            version: snapshot
+                .deployment
+                .and_then(|deployment| deployment.version),
+        })
+    }
+
+    /// Records that organismd starts this exited Node's replacement after
+    /// `delay`, or, with `None`, that it no longer will.
+    pub fn set_restart(&self, delay: Option<Duration>) {
+        *self.restart.lock().unwrap() = delay.map(|delay| (Instant::now() + delay, delay));
+    }
+
+    /// When organismd starts this exited Node's replacement, and the backoff
+    /// it waits out until then.
+    pub fn restart(&self) -> Option<(Instant, Duration)> {
+        *self.restart.lock().unwrap()
     }
 
     /// The operator listener, known once celld announces it. celld binds it

@@ -14,8 +14,10 @@ use serde_json::json;
 use tokio::net::UnixStream;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Status {
     apps: Vec<App>,
+    host_conflicts: Vec<HostConflict>,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +26,8 @@ struct App {
     name: String,
     hosts: Vec<String>,
     deleting: bool,
+    version: Option<String>,
+    converged: bool,
     nodes: Vec<Node>,
 }
 
@@ -35,7 +39,35 @@ struct Node {
     public_port: u16,
     internal_port: Option<u16>,
     running: bool,
+    healthy: bool,
+    exit_code: Option<i32>,
     error: Option<String>,
+    restarts: u32,
+    uptime_seconds: Option<u64>,
+    backoff: Option<Backoff>,
+    celld: Option<Celld>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Backoff {
+    delay_ms: u64,
+    remaining_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Celld {
+    owned_cells: Option<u64>,
+    rss_bytes: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostConflict {
+    host: String,
+    apps: Vec<String>,
+    winner: String,
 }
 
 pub async fn status(socket: &Path, json: bool) -> anyhow::Result<()> {
@@ -127,47 +159,80 @@ async fn get(socket: &Path, path: &str) -> anyhow::Result<bytes::Bytes> {
     Ok(body)
 }
 
+/// How many characters of a Version the table shows.
+const SHORT_VERSION: usize = 12;
+
 fn render(status: &Status) -> String {
     if status.apps.is_empty() {
         return "No Apps.\n".to_string();
     }
-    let mut rows = vec![
-        [
-            "APP", "HOSTS", "NODE", "PID", "PUBLIC", "INTERNAL", "RUNNING",
-        ]
-        .map(String::from),
-    ];
+    let mut apps = vec![["APP", "VERSION", "CONVERGED", "HOSTS"].map(String::from)];
     for app in &status.apps {
         let name = if app.deleting {
             format!("{} (deleting)", app.name)
         } else {
             app.name.clone()
         };
+        let hosts: Vec<String> = app
+            .hosts
+            .iter()
+            .map(|host| {
+                let winner = status
+                    .host_conflicts
+                    .iter()
+                    .find(|conflict| &conflict.host == host)
+                    .map(|conflict| &conflict.winner);
+                match winner {
+                    Some(winner) if winner != &app.name => format!("{host} (lost to {winner})"),
+                    _ => host.clone(),
+                }
+            })
+            .collect();
+        apps.push([
+            name,
+            app.version.as_deref().map_or_else(
+                || "-".to_string(),
+                |version| version.chars().take(SHORT_VERSION).collect(),
+            ),
+            if app.converged { "yes" } else { "no" }.to_string(),
+            hosts.join(","),
+        ]);
+    }
+    let mut nodes = vec![
+        [
+            "NODE", "PID", "PUBLIC", "INTERNAL", "STATE", "UPTIME", "RESTARTS", "CELLS", "RSS",
+        ]
+        .map(String::from),
+    ];
+    for app in &status.apps {
         for node in &app.nodes {
-            rows.push([
-                name.clone(),
-                app.hosts.join(","),
-                node.name.clone(),
+            let celld = node.celld.as_ref();
+            nodes.push([
+                format!("{}/{}", app.name, node.name),
                 node.pid.to_string(),
                 node.public_port.to_string(),
-                node.internal_port
-                    .map_or_else(|| "-".to_string(), |port| port.to_string()),
-                if node.running { "yes" } else { "no" }.to_string(),
+                optional(node.internal_port),
+                state(node, app.version.is_some()),
+                node.uptime_seconds
+                    .map_or_else(|| "-".to_string(), duration),
+                node.restarts.to_string(),
+                optional(celld.and_then(|celld| celld.owned_cells)),
+                celld
+                    .and_then(|celld| celld.rss_bytes)
+                    .map_or_else(|| "-".to_string(), mebibytes),
             ]);
         }
     }
-    let widths: Vec<usize> = (0..rows[0].len())
-        .map(|column| rows.iter().map(|row| row[column].len()).max().unwrap_or(0))
-        .collect();
-    let table: String = rows
+    let conflicts: String = status
+        .host_conflicts
         .iter()
-        .map(|row| {
-            let cells: Vec<String> = row
-                .iter()
-                .zip(&widths)
-                .map(|(cell, width)| format!("{cell:<width$}"))
-                .collect();
-            format!("{}\n", cells.join("  ").trim_end())
+        .map(|conflict| {
+            format!(
+                "Host {} is claimed by {}; {} wins\n",
+                conflict.host,
+                conflict.apps.join(", "),
+                conflict.winner
+            )
         })
         .collect();
     let errors: String = status
@@ -180,9 +245,72 @@ fn render(status: &Status) -> String {
             })
         })
         .collect();
-    if errors.is_empty() {
-        table
-    } else {
-        format!("{table}\n{errors}")
+    [table(&apps), table(&nodes), conflicts, errors]
+        .into_iter()
+        .filter(|section| !section.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What the Node is doing, as a word or a short phrase.
+fn state(node: &Node, deployed: bool) -> String {
+    if node.running {
+        return match (node.healthy, deployed) {
+            (true, _) => "healthy",
+            (false, true) => "unhealthy",
+            // celld serves nothing, health included, before a Deployment.
+            (false, false) => "no Deployment",
+        }
+        .to_string();
     }
+    if let Some(backoff) = &node.backoff {
+        return format!(
+            "restarting in {} (backoff {})",
+            duration(backoff.remaining_ms.div_ceil(1000)),
+            duration(backoff.delay_ms.div_ceil(1000))
+        );
+    }
+    match node.exit_code {
+        Some(code) => format!("exited ({code})"),
+        None => "exited".to_string(),
+    }
+}
+
+fn optional(value: Option<impl ToString>) -> String {
+    value.map_or_else(|| "-".to_string(), |value| value.to_string())
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds {
+        ..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m{}s", seconds / 60, seconds % 60),
+        3600..86400 => format!("{}h{}m", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}d{}h", seconds / 86400, seconds % 86400 / 3600),
+    }
+}
+
+fn mebibytes(bytes: u64) -> String {
+    format!("{}MiB", bytes.div_ceil(1024 * 1024))
+}
+
+/// Lays out rows in left-aligned columns under their header.
+fn table<const N: usize>(rows: &[[String; N]]) -> String {
+    let widths: Vec<usize> = (0..N)
+        .map(|column| {
+            rows.iter()
+                .map(|row| row[column].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    rows.iter()
+        .map(|row| {
+            let cells: Vec<String> = row
+                .iter()
+                .zip(&widths)
+                .map(|(cell, width)| format!("{cell:<width$}"))
+                .collect();
+            format!("{}\n", cells.join("  ").trim_end())
+        })
+        .collect()
 }

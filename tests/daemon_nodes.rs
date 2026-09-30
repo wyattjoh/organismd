@@ -90,10 +90,10 @@ fn creating_an_app_runs_its_node_until_the_app_is_deleted() {
     let listed = String::from_utf8_lossy(&listed.stdout);
     let row = listed
         .lines()
-        .find(|line| line.starts_with("shop "))
-        .unwrap_or_else(|| panic!("no row for shop:\n{listed}"));
+        .find(|line| line.starts_with("shop/0 "))
+        .unwrap_or_else(|| panic!("no row for shop/0:\n{listed}"));
     assert!(row.contains(&pid.to_string()), "{listed}");
-    assert!(row.ends_with("yes"), "{listed}");
+    assert!(row.contains("no Deployment"), "{listed}");
 
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}");

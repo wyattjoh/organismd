@@ -4,12 +4,14 @@ mod backoff;
 mod change;
 mod commit;
 mod resources;
+mod status;
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::Context;
 use serde::Serialize;
@@ -128,6 +130,22 @@ pub struct NodeView {
     /// The Node's share of the host, as it started with it.
     pub memory_mb: Option<u64>,
     pub placement_weight: Option<u64>,
+    /// How long the Node has been running; `None` once it exited.
+    pub uptime_seconds: Option<u64>,
+    /// Set while organismd waits out a backoff before restarting the Node.
+    pub backoff: Option<BackoffView>,
+    /// What celld itself reports about the Node. Only status reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub celld: Option<status::CelldView>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackoffView {
+    /// The whole backoff this restart waits out.
+    pub delay_ms: u64,
+    /// What is left of it.
+    pub remaining_ms: u64,
 }
 
 impl Supervisor {
@@ -158,11 +176,6 @@ impl Supervisor {
     pub fn with_organism_id(mut self, id: String) -> Self {
         self.organism_id = id;
         self
-    }
-
-    /// The Organism's id, derived from its bucket.
-    pub fn organism_id(&self) -> &str {
-        &self.organism_id
     }
 
     /// Records the App in the Registry and starts its Nodes. They wait for
@@ -314,24 +327,11 @@ impl Supervisor {
         self.apps.lock().unwrap().get(name).map(Entry::view)
     }
 
-    pub fn list(&self) -> Vec<AppView> {
-        self.apps
-            .lock()
-            .unwrap()
-            .values()
-            .map(Entry::view)
-            .collect()
-    }
-
     /// Picks the Node that serves the next request for `host`: the newest
     /// App claiming it wins, and its healthy Nodes take turns.
     pub fn route(&self, host: &str) -> Route {
         let apps = self.apps.lock().unwrap();
-        let Some(entry) = apps
-            .values()
-            .filter(|entry| !entry.deleting && entry.app.hosts.iter().any(|claim| claim == host))
-            .max_by_key(|entry| entry.created)
-        else {
+        let Some(&entry) = claimants(&apps, host).last() else {
             return Route::Unknown;
         };
         let healthy: Vec<_> = entry.nodes.iter().filter(|node| node.healthy()).collect();
@@ -550,6 +550,7 @@ impl Supervisor {
                         &prefix,
                         &format!("organism: restarting in {}s", delay.as_secs_f32()),
                     );
+                    node.set_restart(Some(delay));
                     delay
                 };
                 tokio::time::sleep(delay).await;
@@ -586,6 +587,7 @@ impl Supervisor {
                         node = replacement;
                     }
                     Err(error) => {
+                        node.set_restart(None);
                         node.set_failure(format!("restart failed: {error:#}"));
                         return;
                     }
@@ -669,6 +671,17 @@ fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
         .map(|entry| &entry.app)
 }
 
+/// The Apps that claim `host`, oldest first; the last one wins it. An App
+/// being deleted claims nothing.
+fn claimants<'a>(apps: &'a BTreeMap<String, Entry>, host: &str) -> Vec<&'a Entry> {
+    let mut claimants: Vec<&Entry> = apps
+        .values()
+        .filter(|entry| !entry.deleting && entry.app.hosts.iter().any(|claim| claim == host))
+        .collect();
+    claimants.sort_by_key(|entry| entry.created);
+    claimants
+}
+
 /// Refuses a name an App, even one still being deleted, already holds.
 fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
     match apps.get(name) {
@@ -730,6 +743,13 @@ impl Entry {
                     restarts: node.restarts,
                     memory_mb: node_setting(node, "CELLD_MAX_RSS_MB"),
                     placement_weight: node_setting(node, "CELLD_PLACEMENT_WEIGHT"),
+                    uptime_seconds: node.running().then(|| node.started.elapsed().as_secs()),
+                    backoff: node.restart().map(|(at, delay)| BackoffView {
+                        delay_ms: delay.as_millis() as u64,
+                        remaining_ms: at.saturating_duration_since(Instant::now()).as_millis()
+                            as u64,
+                    }),
+                    celld: None,
                 })
                 .collect(),
         }
