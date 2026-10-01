@@ -770,6 +770,84 @@ fn an_abandoned_secret_put_cannot_overwrite_the_successor_or_a_recreated_app() {
 }
 
 #[test]
+fn an_abandoned_secret_put_arriving_before_the_successor_cannot_change_secrets() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
+    let token = secret_token(&daemon);
+    assert_eq!(replace_secret(&dev, &daemon, "initial").0, 200);
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/secrets/shop/", bucket.name));
+    let next = thread::scope(|scope| {
+        let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
+        wait_held(&proxy);
+        dev.release(&daemon);
+        assert_eq!(abandoned.join().unwrap().0, 409);
+        Lease::take(&daemon, "dev", 60)
+    });
+    // No successor secret write has changed the ETag yet. A refused request
+    // forwarded NOW must not become visible to the App token, even briefly.
+    proxy.forward_held();
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "initial"}));
+    assert_eq!(replace_secret(&next, &daemon, "successor").0, 200);
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "successor"}));
+}
+
+#[test]
+fn a_refused_first_secret_set_cannot_arrive_late_after_its_409() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
+    let token = secret_token(&daemon);
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/secrets/shop/", bucket.name));
+    thread::scope(|scope| {
+        let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
+        wait_held(&proxy);
+        dev.release(&daemon);
+        assert_eq!(abandoned.join().unwrap().0, 409);
+        proxy.forward_held();
+    });
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(secret(&daemon, &token), json!({}));
+}
+
+#[test]
+fn failed_secret_repair_blocks_fetch_until_storage_recovers() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
+    let token = secret_token(&daemon);
+    assert_eq!(replace_secret(&dev, &daemon, "initial").0, 200);
+    let key = format!("PUT /{}/_organism/secrets/shop/", bucket.name);
+    proxy.hold_first_matching(&key);
+    thread::scope(|scope| {
+        let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
+        wait_held(&proxy);
+        proxy.refuse_matching(Some(&key));
+        dev.release(&daemon);
+        assert_eq!(abandoned.join().unwrap().0, 500);
+        assert_eq!(
+            daemon.broker_request("/apps/shop/secrets", Some(&token)).0,
+            500
+        );
+        proxy.refuse_matching(None);
+        assert_eq!(secret(&daemon, &token), json!({"API_KEY": "initial"}));
+        proxy.forward_held();
+    });
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "initial"}));
+}
+
+#[test]
 fn a_secret_put_arriving_after_delete_and_recreate_cannot_affect_the_new_app() {
     let harness = Harness::start();
     let bucket = harness.bucket();

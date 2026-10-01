@@ -769,7 +769,16 @@ impl Supervisor {
             .then_some(())
             .ok_or_else(|| replaced(name))?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        state::fence(claim.as_ref(), "the secret replacement landed", async {
+        let previous = self
+            .secrets
+            .snapshot(&held, name, created)
+            .await
+            .map_err(Error::Internal)?;
+        // Checking again after the snapshot avoids sending a mutation once
+        // authority has already been lost; any sent write is repaired below.
+        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
+        self.secrets.begin_set(&held, name, created, previous);
+        let written = state::fence(claim.as_ref(), "the secret replacement landed", async {
             self.secrets
                 .set(&held, name, created, &secrets)
                 .await
@@ -783,7 +792,20 @@ impl Supervisor {
                     _ => Error::Internal(error),
                 })
         })
-        .await
+        .await;
+        if let Err(refused) = written {
+            // The storage request may still arrive after this future was
+            // dropped. Bump its ETag with fresh encrypted ciphertext *before*
+            // answering 409, including when the original key was absent.
+            self.secrets.restore(&held, name).await.map_err(|failure| {
+                Error::Internal(failure.context(format!(
+                    "App {name}'s refused secret replacement could not be repaired"
+                )))
+            })?;
+            return Err(refused);
+        }
+        self.secrets.accept_set(&held, name);
+        Ok(())
     }
 
     /// Issues an App token that fetches the App's secrets.

@@ -37,12 +37,20 @@ const SECRETS: &str = "_organism/secrets";
 const MAX_SECRETS: usize = 256;
 /// The longest secret name.
 const MAX_NAME_BYTES: usize = 256;
+/// A repair retries if an earlier abandoned write lands during its read/PUT.
+const REPAIR_ATTEMPTS: usize = 3;
 /// The random bytes in an App token's id and in its secret part.
 const TOKEN_ID_BYTES: usize = 8;
 const TOKEN_SECRET_BYTES: usize = 32;
 
 /// One App's broker lock, held; see [`Broker::lock`].
 pub type Held = OwnedMutexGuard<()>;
+
+#[derive(Clone)]
+struct PendingRepair {
+    created: u64,
+    previous: BTreeMap<String, String>,
+}
 
 /// The age identity the Brokered secrets are encrypted to, read from the
 /// daemon's environment so it never sits in the config file.
@@ -73,6 +81,9 @@ pub struct Broker {
     /// removed them, and a fetch reads its token check and secrets from one
     /// state. No App ever waits on another's.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// A failed restoration blocks reads and further sets for that App until
+    /// another repair succeeds. Only accessed under the corresponding lock.
+    unrepaired: Mutex<HashMap<String, PendingRepair>>,
 }
 
 /// An App token as issued, the only time its value is seen.
@@ -114,6 +125,7 @@ impl Broker {
             identity,
             origin,
             locks: Mutex::default(),
+            unrepaired: Mutex::default(),
         }
     }
 
@@ -150,6 +162,15 @@ impl Broker {
         created: u64,
         secrets: &BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
+        self.put_set(app, created, secrets).await
+    }
+
+    async fn put_set(
+        &self,
+        app: &str,
+        created: u64,
+        secrets: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
         let identity = self.identity()?;
         let plaintext = serde_json::to_vec(secrets)?;
         let ciphertext =
@@ -179,6 +200,68 @@ impl Broker {
         })
         .await
         .with_context(|| format!("write App {app}'s secrets"))
+    }
+
+    /// Reads the current set without a token. A caller holds the App's broker
+    /// lock, so this is the fallback if a following write is abandoned.
+    pub async fn snapshot(
+        &self,
+        _held: &Held,
+        app: &str,
+        created: u64,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        self.finish_repair(app).await?;
+        self.read_set(app, created).await
+    }
+
+    /// Mark the snapshot before sending the write, so even cancellation of
+    /// the HTTP handler causes the next broker read to repair it first.
+    pub fn begin_set(
+        &self,
+        _held: &Held,
+        app: &str,
+        created: u64,
+        previous: BTreeMap<String, String>,
+    ) {
+        self.unrepaired
+            .lock()
+            .unwrap()
+            .insert(app.to_string(), PendingRepair { created, previous });
+    }
+
+    /// The conditional write completed; the snapshot no longer needs repair.
+    pub fn accept_set(&self, _held: &Held, app: &str) {
+        self.unrepaired.lock().unwrap().remove(app);
+    }
+
+    /// Restores a fresh, conditional encrypted version of `previous` after
+    /// an ambiguous write. A late write prepared with the old ETag can then
+    /// neither land before this repair without being overwritten, nor land
+    /// after it. Keep an unsuccessful repair fail-closed for this daemon.
+    pub async fn restore(&self, _held: &Held, app: &str) -> anyhow::Result<()> {
+        self.finish_repair(app).await
+    }
+
+    async fn finish_repair(&self, app: &str) -> anyhow::Result<()> {
+        let pending = self.unrepaired.lock().unwrap().get(app).cloned();
+        let Some(PendingRepair { created, previous }) = pending else {
+            return Ok(());
+        };
+        for attempt in 1..=REPAIR_ATTEMPTS {
+            match self.put_set(app, created, &previous).await {
+                Ok(()) => {
+                    self.unrepaired.lock().unwrap().remove(app);
+                    return Ok(());
+                }
+                Err(error) if attempt == REPAIR_ATTEMPTS => {
+                    return Err(error.context(format!(
+                        "restore App {app}'s secrets after an abandoned write"
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
+        unreachable!()
     }
 
     /// Issues a new App token for `app`; a `managed` one belongs to a
@@ -248,6 +331,7 @@ impl Broker {
             .delete_prefix(&app_prefix(app))
             .await
             .with_context(|| format!("delete App {app}'s secrets and tokens"))?;
+        self.unrepaired.lock().unwrap().remove(app);
         Ok(())
     }
 
@@ -261,7 +345,7 @@ impl Broker {
         created: u64,
         token: &str,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
-        let identity = self.identity()?;
+        self.identity()?;
         let Some((id, _)) = token.split_once('.') else {
             return Ok(None);
         };
@@ -274,6 +358,11 @@ impl Broker {
         if !valid {
             return Ok(None);
         }
+        self.finish_repair(app).await?;
+        Ok(Some(self.read_set(app, created).await?))
+    }
+
+    async fn read_set(&self, app: &str, created: u64) -> anyhow::Result<BTreeMap<String, String>> {
         let ciphertext = self.bucket.get(&scoped_secrets_key(app, created)).await?;
         let ciphertext = match ciphertext {
             Some(ciphertext) => Some(ciphertext),
@@ -283,13 +372,12 @@ impl Broker {
             None => None,
         };
         let Some(ciphertext) = ciphertext else {
-            return Ok(Some(BTreeMap::new()));
+            return Ok(BTreeMap::new());
         };
-        let plaintext = age::decrypt(identity, &ciphertext)
+        let plaintext = age::decrypt(self.identity()?, &ciphertext)
             .with_context(|| format!("decrypt App {app}'s secrets"))?;
-        Ok(Some(serde_json::from_slice(&plaintext).with_context(
-            || format!("read App {app}'s decrypted secrets"),
-        )?))
+        serde_json::from_slice(&plaintext)
+            .with_context(|| format!("read App {app}'s decrypted secrets"))
     }
 
     fn identity(&self) -> anyhow::Result<&age::x25519::Identity> {
