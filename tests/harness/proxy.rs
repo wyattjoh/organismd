@@ -34,6 +34,8 @@ struct Held {
     /// Sends held requests on to MinIO once released, instead of dropping
     /// them.
     forward: Arc<AtomicBool>,
+    /// Responses received from MinIO for requests forwarded after a hold.
+    answered: Arc<AtomicUsize>,
 }
 
 impl Harness {
@@ -143,6 +145,10 @@ impl Proxy {
         self.response.released.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub fn forwarded_answers(&self) -> usize {
+        self.held.answered.load(Ordering::SeqCst)
+    }
+
     /// Answers every request whose bytes contain `needle` with a 403, as a
     /// bucket that refuses writes to one object; `None` stops refusing.
     pub fn refuse_matching(&self, needle: Option<&str>) {
@@ -176,11 +182,14 @@ fn relay(
     let (client_in, server_in) = (client.try_clone().unwrap(), server.try_clone().unwrap());
     let ends = [client.try_clone().unwrap(), server.try_clone().unwrap()];
     let targeted = Arc::new(AtomicBool::new(false));
+    let forwarded = Arc::new(AtomicBool::new(false));
     let reverse = {
         let stalled = stalled.clone();
         let ends = [client.try_clone().unwrap(), server.try_clone().unwrap()];
         let response = response.clone();
         let targeted = targeted.clone();
+        let forwarded = forwarded.clone();
+        let held = held.clone();
         thread::spawn(move || {
             pump(
                 server_in,
@@ -189,6 +198,7 @@ fn relay(
                 None,
                 Some((&response, &targeted)),
                 &ends,
+                Some((&forwarded, &held)),
             )
         })
     };
@@ -199,6 +209,7 @@ fn relay(
         Some((&held, &refused)),
         Some((&response, &targeted)),
         &ends,
+        Some((&forwarded, &held)),
     );
     let _ = reverse.join();
 }
@@ -215,6 +226,7 @@ fn pump(
     requests: Option<(&Held, &Held)>,
     response: Option<(&Held, &AtomicBool)>,
     ends: &[TcpStream; 2],
+    forwarded_response: Option<(&AtomicBool, &Held)>,
 ) {
     let mut buffer = [0; 64 * 1024];
     let mut forwarded = false;
@@ -275,6 +287,14 @@ fn pump(
                 break;
             }
             forwarded = true;
+        }
+        if let Some((forwarded_request, held)) = forwarded_response {
+            if requests.is_none() && forwarded_request.swap(false, Ordering::SeqCst) {
+                held.answered.fetch_add(1, Ordering::SeqCst);
+            }
+            if requests.is_some() && forwarded {
+                forwarded_request.store(true, Ordering::SeqCst);
+            }
         }
         if to.write_all(&buffer[..read]).is_err() {
             break;

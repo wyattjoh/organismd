@@ -8,6 +8,12 @@
 //! - `_organism/state/{stack}/{stage}/output.json`: the stack's output
 //! - `_organism/stack-leases/{stack}/{stage}.json`: the Stack lease
 //!
+//! Current State objects carry a fresh nonce on every conditional write,
+//! including logical deletion. Legacy raw JSON objects are read unchanged and
+//! converted lazily on their next mutation. Resource tombstones are not
+//! reclaimed by individual deletion: removing one would let an abandoned
+//! conditional create land after deletion. Bulk deletion is fenced separately.
+//!
 //! A Stack lease names a TTL and an expiry, and runs out on its own unless
 //! its holder renews it. While organismd holds the Bucket lease it is the
 //! bucket's only writer, so once it has read a stage's lease from the bucket
@@ -19,7 +25,8 @@
 //! released, or changes hands. Only a whole-stack delete excludes the
 //! stack's stage writes and lease acquisitions. Lease records and resource state are written with
 //! conditional writes, so a write that races something else writing the
-//! same object fails instead of overwriting it.
+//! same object fails instead of overwriting it. Fresh nonces prevent the
+//! same JSON value from restoring an earlier ETag.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -46,6 +53,18 @@ use crate::supervisor::Error;
 
 const STATE: &str = "_organism/state";
 const LEASES: &str = "_organism/stack-leases";
+/// Reserved internal envelope key; existing raw JSON is otherwise read as-is.
+const ENVELOPE: &str = "_organismStateV1";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateGeneration {
+    nonce: String,
+    #[serde(default)]
+    deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
+}
 
 /// The version of Alchemy's state store contract this service implements
 /// (`STATE_STORE_VERSION` in Alchemy 2.0.0-beta.79), which `getVersion`
@@ -135,12 +154,30 @@ impl Stacks {
     }
 
     pub async fn stacks(&self) -> Result<Vec<String>, Error> {
-        self.children(&Path::from(STATE)).await
+        let names = self.children(&Path::from(STATE)).await?;
+        let live: Vec<_> = futures::stream::iter(names)
+            .map(|stack| async move {
+                Ok::<_, Error>((!self.stages(&stack).await?.is_empty()).then_some(stack))
+            })
+            .buffered(READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(live.into_iter().flatten().collect())
     }
 
     pub async fn stages(&self, stack: &str) -> Result<Vec<String>, Error> {
         valid("stack", stack)?;
-        self.children(&Path::from(STATE).join(stack)).await
+        let names = self.children(&Path::from(STATE).join(stack)).await?;
+        let live: Vec<_> = futures::stream::iter(names)
+            .map(|stage| async move {
+                let has_output = self.output(stack, &stage).await?.is_some();
+                let has_resources = !self.list(stack, &stage).await?.is_empty();
+                Ok::<_, Error>((has_output || has_resources).then_some(stage))
+            })
+            .buffered(READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(live.into_iter().flatten().collect())
     }
 
     /// The FQN of every resource in the stage.
@@ -154,11 +191,22 @@ impl Stacks {
             .await
             .context("list the stage's resources")
             .map_err(Error::Internal)?;
-        listed
-            .iter()
-            .filter_map(|meta| meta.location.filename())
-            .filter_map(|name| name.strip_suffix(".json"))
-            .map(decode)
+        let live: Vec<_> = futures::stream::iter(listed)
+            .map(|meta| async move {
+                let name = meta
+                    .location
+                    .filename()
+                    .and_then(|name| name.strip_suffix(".json"));
+                let Some(name) = name else { return Ok(None) };
+                let value = self.read(&meta.location).await?;
+                Ok::<_, Error>(value.map(|_| name.to_string()))
+            })
+            .buffered(READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        live.into_iter()
+            .flatten()
+            .map(|name| decode(&name))
             .collect()
     }
 
@@ -191,10 +239,8 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
-        let body = serde_json::to_vec(value)
-            .context("encode the state")
-            .map_err(Error::Internal)?;
-        self.write(stack, stage, token, self.put(&path, body)).await
+        self.write(stack, stage, token, self.put_state(&path, Some(value)))
+            .await
     }
 
     pub async fn delete(
@@ -205,7 +251,8 @@ impl Stacks {
         token: Option<&str>,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
-        self.write(stack, stage, token, self.remove(&path)).await
+        self.write(stack, stage, token, self.put_state(&path, None))
+            .await
     }
 
     /// The stack's output at the stage, or `None` when it has none.
@@ -221,10 +268,8 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = output(stack, stage)?;
-        let body = serde_json::to_vec(value)
-            .context("encode the output")
-            .map_err(Error::Internal)?;
-        self.write(stack, stage, token, self.put(&path, body)).await
+        self.write(stack, stage, token, self.put_state(&path, Some(value)))
+            .await
     }
 
     /// Deletes a stage's state, which needs its Stack lease. Deleting a whole
@@ -346,7 +391,7 @@ impl Stacks {
             Known::Held(_, version) => PutMode::Update(version),
             _ => PutMode::Create,
         };
-        let token = new_token()?;
+        let token = new_token().map_err(Error::Internal)?;
         let record = LeaseRecord {
             token: digest(&token),
             holder,
@@ -573,9 +618,18 @@ impl Stacks {
         }
     }
 
-    /// Writes `body` at `path` only if the object is still the version just
-    /// read, or still absent.
-    async fn put(&self, path: &Path, body: Vec<u8>) -> anyhow::Result<()> {
+    /// Writes a new durable generation only if the previous one is still
+    /// current, including when deleting a missing resource. Neither a
+    /// tombstone nor a live value is ever written twice with the same bytes.
+    async fn put_state(&self, path: &Path, value: Option<&Value>) -> anyhow::Result<()> {
+        let generation = StateGeneration {
+            nonce: new_token()?,
+            deleted: value.is_none(),
+            value: value.cloned(),
+        };
+        let mut envelope = serde_json::Map::new();
+        envelope.insert(ENVELOPE.to_string(), serde_json::to_value(generation)?);
+        let body = serde_json::to_vec(&envelope).context("encode the state generation")?;
         let store = self.bucket.store();
         let mode = match store.head(path).await {
             Ok(meta) => PutMode::Update(UpdateVersion {
@@ -614,10 +668,24 @@ impl Stacks {
         let Some(body) = self.bucket.get_path(path).await.map_err(Error::Internal)? else {
             return Ok(None);
         };
-        let value = serde_json::from_slice(&body)
+        let value: Value = serde_json::from_slice(&body)
             .with_context(|| format!("parse {path}"))
             .map_err(Error::Internal)?;
-        Ok(Some(value))
+        let Some(generation) = value
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.get(ENVELOPE))
+        else {
+            return Ok(Some(value));
+        };
+        let generation: StateGeneration = serde_json::from_value(generation.clone())
+            .with_context(|| format!("parse the state generation at {path}"))
+            .map_err(Error::Internal)?;
+        Ok(if generation.deleted {
+            None
+        } else {
+            generation.value
+        })
     }
 
     /// The decoded names of the segments directly under `prefix`.
@@ -851,11 +919,10 @@ fn digest(token: &str) -> String {
         .collect()
 }
 
-fn new_token() -> Result<String, Error> {
+fn new_token() -> anyhow::Result<String> {
     let mut bytes = [0; 32];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut random| random.read_exact(&mut bytes))
-        .context("generate a Stack lease token")
-        .map_err(Error::Internal)?;
+        .context("generate a fresh State or Stack lease nonce")?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }

@@ -6,7 +6,7 @@ mod harness;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use harness::{Daemon, DaemonConfig, Harness};
+use harness::{Daemon, DaemonConfig, Harness, wait_until};
 use serde_json::{Value, json};
 
 const LEASE: &str = "Organism-Stack-Lease";
@@ -447,6 +447,323 @@ fn a_slow_write_neither_holds_up_a_rival_nor_outlives_its_lease() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn a_late_resource_delete_cannot_erase_a_successor_even_after_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let resource = format!("{STAGE}/resources/Worker");
+    let key = "_organism/state/shop/dev/resources/Worker.json";
+    let first = acquire(&daemon, "dev", "first", 60);
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "PUT",
+            &resource,
+            &first,
+            Some(json!({"version": 1}))
+        )
+        .0,
+        200
+    );
+    // Deletion is now a conditional PUT of a tombstone, not an S3 DELETE.
+    proxy.hold_first_matching(&format!("PUT /{}/{key}", bucket.name));
+    thread::scope(|scope| {
+        let deleting = scope.spawn(|| with_lease(&daemon, "DELETE", &resource, &first, None));
+        wait_until("held resource tombstone", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &first, None).0,
+            204
+        );
+        let (status, body) = deleting.join().unwrap();
+        assert_eq!(status, 409, "{body}");
+    });
+    let next = acquire(&daemon, "dev", "successor", 60);
+    let current = json!({"version": 2});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &next, Some(current.clone())).0,
+        200
+    );
+    // The abandoned request is not protected by the daemon's memory or its
+    // cancelled future: it can still arrive after a clean daemon restart.
+    daemon.stop();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    proxy.forward_held();
+    wait_until(
+        "late tombstone answered by storage",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 0).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, current));
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!(["Worker"])
+    );
+}
+
+#[test]
+fn late_writes_cannot_resurrect_a_recreated_resource_or_replace_output() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let resource = format!("{STAGE}/resources/Worker");
+    let output = format!("{STAGE}/output");
+    let first = acquire(&daemon, "dev", "first", 60);
+    let same = json!({"status": "replaced", "value": 1});
+    let current = json!({"status": "created", "value": 2});
+    let key = "_organism/state/shop/dev/resources/Worker.json";
+    // Legacy raw State is readable, and its first update uses its ETag.
+    bucket.put(key, &same.to_string());
+    assert_eq!(daemon.request("GET", &resource, None).1, same);
+    proxy.hold_first_matching(&format!("PUT /{}/{key}", bucket.name));
+    thread::scope(|scope| {
+        let stale = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "PUT",
+                &resource,
+                &first,
+                Some(json!({"stale": true})),
+            )
+        });
+        wait_until("held old write", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &first, None).0,
+            204
+        );
+        assert_eq!(stale.join().unwrap().0, 409);
+    });
+    let second = acquire(&daemon, "dev", "successor", 60);
+    assert_eq!(
+        with_lease(&daemon, "DELETE", &resource, &second, None).0,
+        204
+    );
+    assert_eq!(daemon.request("GET", &resource, None).1, Value::Null);
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!([])
+    );
+    assert_eq!(
+        daemon
+            .request("GET", &format!("{STAGE}/replaced-resources"), None)
+            .1,
+        json!([])
+    );
+    assert_eq!(daemon.request("GET", "/state/stacks", None).1, json!([]));
+    assert_eq!(
+        daemon.request("GET", "/state/stacks/shop/stages", None).1,
+        json!([])
+    );
+    assert!(
+        bucket.get(key).is_some(),
+        "the tombstone must remain durable"
+    );
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &second, Some(same.clone())).0,
+        200
+    );
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &second, Some(current.clone())).0,
+        200
+    );
+    proxy.forward_held();
+    wait_until(
+        "late resource write answered",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 0).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &resource, None).1, current);
+    assert_eq!(
+        daemon
+            .request("GET", &format!("{STAGE}/replaced-resources"), None)
+            .1,
+        json!([])
+    );
+
+    let original = json!({"old": true});
+    let replacement = json!({"new": true});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &output, &second, Some(original)).0,
+        200
+    );
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/state/shop/dev/output.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let stale = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "PUT",
+                &output,
+                &second,
+                Some(json!({"stale": true})),
+            )
+        });
+        wait_until("held output write", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &second, None).0,
+            204
+        );
+        assert_eq!(stale.join().unwrap().0, 409);
+    });
+    let third = acquire(&daemon, "dev", "third", 60);
+    assert_eq!(
+        with_lease(&daemon, "PUT", &output, &third, Some(replacement.clone())).0,
+        200
+    );
+    proxy.forward_held();
+    wait_until(
+        "late output write answered",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 1).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &output, None), (200, replacement));
+}
+
+#[test]
+fn repeated_payloads_have_distinct_generations_across_lease_handoff() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let resource = format!("{STAGE}/resources/Worker");
+    let key = "_organism/state/shop/dev/resources/Worker.json";
+    let same = json!({"status": "created"});
+    let first = acquire(&daemon, "dev", "first", 60);
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &first, Some(same.clone())).0,
+        200
+    );
+    let initial = bucket.get(key).unwrap();
+    proxy.hold_first_matching(&format!("PUT /{}/{key}", bucket.name));
+    thread::scope(|scope| {
+        let stale = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "PUT",
+                &resource,
+                &first,
+                Some(json!({"stale": true})),
+            )
+        });
+        wait_until("held conditional update", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &first, None).0,
+            204
+        );
+        assert_eq!(stale.join().unwrap().0, 409);
+    });
+    let second = acquire(&daemon, "dev", "second", 60);
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &second, Some(same.clone())).0,
+        200
+    );
+    assert_ne!(
+        bucket.get(key).unwrap(),
+        initial,
+        "identical JSON must change its stored generation"
+    );
+    proxy.forward_held();
+    wait_until(
+        "late repeated-payload update answered",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 0).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, same));
+}
+
+#[test]
+fn deletion_of_an_absent_resource_fences_an_abandoned_create() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let resource = format!("{STAGE}/resources/New");
+    let first = acquire(&daemon, "dev", "first", 60);
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/state/shop/dev/resources/New.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let stale = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "PUT",
+                &resource,
+                &first,
+                Some(json!({"stale": true})),
+            )
+        });
+        wait_until("held conditional create", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &first, None).0,
+            204
+        );
+        assert_eq!(stale.join().unwrap().0, 409);
+    });
+    let second = acquire(&daemon, "dev", "second", 60);
+    assert_eq!(
+        with_lease(&daemon, "DELETE", &resource, &second, None).0,
+        204
+    );
+    assert_eq!(daemon.request("GET", &resource, None).1, Value::Null);
+    let current = json!({"current": true});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &second, Some(current.clone())).0,
+        200
+    );
+    proxy.forward_held();
+    wait_until(
+        "late conditional create answered",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 0).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, current));
 }
 
 #[test]
