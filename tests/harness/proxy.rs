@@ -27,6 +27,8 @@ struct Held {
     needle: Arc<Mutex<Option<Vec<u8>>>>,
     /// Holds only the first request that matches, letting later ones by.
     first_only: Arc<AtomicBool>,
+    /// Matching requests to let through before applying the rule.
+    skip: Arc<AtomicUsize>,
     /// How many requests are being held right now.
     holding: Arc<AtomicUsize>,
     /// Counts releases; a held request waits for the next.
@@ -153,13 +155,20 @@ impl Proxy {
     /// bucket that refuses writes to one object; `None` stops refusing.
     pub fn refuse_matching(&self, needle: Option<&str>) {
         self.refused.first_only.store(false, Ordering::SeqCst);
+        self.refused.skip.store(0, Ordering::SeqCst);
         *self.refused.needle.lock().unwrap() = needle.map(|needle| needle.as_bytes().to_vec());
+    }
+
+    /// Lets `skip` matching requests through, then refuses the next one.
+    pub fn refuse_after_matching(&self, needle: &str, skip: usize) {
+        self.refused.first_only.store(true, Ordering::SeqCst);
+        self.refused.skip.store(skip, Ordering::SeqCst);
+        *self.refused.needle.lock().unwrap() = Some(needle.as_bytes().to_vec());
     }
 
     /// Refuses one matching request and permits the following repair write.
     pub fn refuse_first_matching(&self, needle: &str) {
-        self.refused.first_only.store(true, Ordering::SeqCst);
-        *self.refused.needle.lock().unwrap() = Some(needle.as_bytes().to_vec());
+        self.refuse_after_matching(needle, 0);
     }
 }
 
@@ -258,6 +267,12 @@ fn pump(
         }
         if let Some((_, refused)) = requests
             && matches(refused, &buffer[..read])
+            && refused
+                .skip
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    (left > 0).then(|| left - 1)
+                })
+                .is_err()
         {
             if refused.first_only.load(Ordering::SeqCst) {
                 *refused.needle.lock().unwrap() = None;

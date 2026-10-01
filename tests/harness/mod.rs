@@ -20,6 +20,7 @@ pub use proxy::Proxy;
 
 use std::env;
 use std::io::Write as _;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
@@ -132,6 +133,16 @@ impl TestBucket {
             .status
             .success()
             .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Copies a directory of test objects into a Prefix in one mc invocation.
+    pub fn mirror(&self, directory: &Path, prefix: &str) {
+        let output = mc(&[
+            "mirror",
+            directory.to_str().expect("test directory is UTF-8"),
+            &format!("{MC_ALIAS}/{}/{prefix}/", self.name),
+        ]);
+        assert_success("mc mirror", &output);
     }
 
     /// Writes `body` to `key`, as another writer to the bucket would.

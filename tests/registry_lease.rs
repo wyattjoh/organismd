@@ -3,6 +3,7 @@
 
 mod harness;
 
+use std::fs;
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::thread;
@@ -82,6 +83,15 @@ fn a_restarted_daemon_restores_every_app_from_the_registry() {
     let (status, _) = second.request("DELETE", "/apps/blog", None);
     assert_eq!(status, 204, "{}", second.logs());
     assert_deleted(&bucket, "blog");
+}
+
+/// Fills an App Prefix through the test bucket without one mc process per key.
+fn fill_prefix(bucket: &TestBucket, app: &str, count: usize) {
+    let directory = tempfile::tempdir().unwrap();
+    for index in 0..count {
+        fs::write(directory.path().join(format!("object-{index:04}")), b"data").unwrap();
+    }
+    bucket.mirror(directory.path(), app);
 }
 
 /// The App's Registry record is kept, marked deleted.
@@ -226,6 +236,75 @@ fn a_daemon_that_loses_its_lease_kills_every_node_and_stops() {
     let logs = daemon.logs();
     assert!(logs.contains("lost the Bucket lease"), "{logs}");
     assert!(!logs.contains("stopping every Node"), "{logs}");
+}
+
+#[test]
+fn deleting_a_large_prefix_removes_only_that_apps_objects() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    create_app(&daemon, "shop");
+    create_app(&daemon, "shop-2");
+    fill_prefix(&bucket, "shop", 1007);
+    bucket.put("shop-2/kept", "other App's data");
+
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
+    assert_eq!(
+        bucket.get("shop-2/kept").as_deref(),
+        Some("other App's data")
+    );
+    assert_eq!(daemon.request("GET", "/apps/shop-2", None).0, 200);
+}
+
+#[test]
+fn partial_prefix_deletion_can_be_retried_after_a_listing_failure() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    fill_prefix(&bucket, "shop", 1007);
+    bucket.put("shop-2/kept", "other App's data");
+    // The first page is deleted; the fresh listing for the remainder fails.
+    proxy.refuse_after_matching("list-type=2", 1);
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{response}\n{}", daemon.logs());
+    let remaining = bucket.keys("shop");
+    assert!(
+        !remaining.is_empty() && remaining.len() < 1007,
+        "{} keys remain",
+        remaining.len()
+    );
+    assert_eq!(
+        daemon.request("GET", "/apps/shop", None).1["deleting"],
+        true
+    );
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleting"], true, "{record}");
+    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
+    assert_eq!(
+        bucket.get("shop-2/kept").as_deref(),
+        Some("other App's data")
+    );
+
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
+    assert_eq!(
+        bucket.get("shop-2/kept").as_deref(),
+        Some("other App's data")
+    );
 }
 
 #[test]

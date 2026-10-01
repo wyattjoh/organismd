@@ -102,15 +102,24 @@ impl Bucket {
 
     /// Deletes every object under `prefix`, as [`Bucket::delete_prefix`] does.
     pub async fn delete_under(&self, prefix: &Path) -> anyhow::Result<usize> {
-        let locations: Vec<_> = self
-            .store
-            .list(Some(prefix))
-            .map_ok(|meta| meta.location)
-            .try_collect()
-            .await?;
-        for batch in locations.chunks(DELETE_BATCH) {
-            let batch: Vec<_> = batch.iter().cloned().map(Ok).collect();
-            let batch = futures::stream::iter(batch).boxed();
+        let mut deleted = 0;
+        loop {
+            // Start a fresh listing after each batch: a continuation token
+            // from a listing whose preceding keys were deleted need not be
+            // valid on every S3-compatible store. Never retain the entire
+            // Prefix (or mistake a failed listing for an empty one).
+            let locations: Vec<_> = self
+                .store
+                .list(Some(prefix))
+                .map_ok(|meta| meta.location)
+                .take(DELETE_BATCH)
+                .try_collect()
+                .await?;
+            if locations.is_empty() {
+                return Ok(deleted);
+            }
+            let count = locations.len();
+            let batch = futures::stream::iter(locations.into_iter().map(Ok)).boxed();
             lease::guard(&self.fence, async {
                 self.store
                     .delete_stream(batch)
@@ -119,7 +128,7 @@ impl Bucket {
                 Ok(())
             })
             .await?;
+            deleted += count;
         }
-        Ok(locations.len())
     }
 }
