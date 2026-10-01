@@ -65,7 +65,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
         .route("/artifacts/assets/missing", post(missing_assets))
         .layer(Extension(stacks.clone()))
         .with_state(supervisor.clone())
-        .merge(secrets::router(supervisor))
+        .merge(secrets::router(supervisor, stacks.clone()))
         .merge(state::router(stacks))
 }
 

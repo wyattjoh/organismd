@@ -14,12 +14,17 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
+use object_store::path::Path;
+use object_store::{
+    ObjectStore as _, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::api::same_secret;
 use crate::bucket::Bucket;
+use crate::lease;
 
 /// The daemon's environment variable holding the age identity
 /// (`AGE-SECRET-KEY-1…`) Brokered secrets are encrypted to.
@@ -142,16 +147,38 @@ impl Broker {
         &self,
         _held: &Held,
         app: &str,
+        created: u64,
         secrets: &BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
         let identity = self.identity()?;
         let plaintext = serde_json::to_vec(secrets)?;
         let ciphertext =
             age::encrypt(&identity.to_public(), &plaintext).context("encrypt the App's secrets")?;
-        self.bucket
-            .put(&secrets_key(app), ciphertext)
-            .await
-            .with_context(|| format!("write App {app}'s secrets"))
+        let path = Path::from(scoped_secrets_key(app, created));
+        let store = self.bucket.store();
+        let mode = match store.head(&path).await {
+            Ok(meta) => PutMode::Update(UpdateVersion {
+                e_tag: meta.e_tag,
+                version: meta.version,
+            }),
+            Err(object_store::Error::NotFound { .. }) => PutMode::Create,
+            Err(error) => return Err(error.into()),
+        };
+        lease::guard(self.bucket.fence(), async {
+            store
+                .put_opts(
+                    &path,
+                    PutPayload::from(ciphertext),
+                    PutOptions {
+                        mode,
+                        ..PutOptions::default()
+                    },
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+        .with_context(|| format!("write App {app}'s secrets"))
     }
 
     /// Issues a new App token for `app`; a `managed` one belongs to a
@@ -211,6 +238,12 @@ impl Broker {
 
     /// Deletes every secret and token of `app`.
     pub async fn delete(&self, _held: &Held, app: &str) -> anyhow::Result<()> {
+        // A pre-upgrade secrets.age write may still be in flight. Permanently
+        // disable its legacy fallback before removing the App's keys, so a
+        // recreated App cannot read a late legacy write.
+        self.bucket
+            .put(&retired_key(app), b"retired".to_vec())
+            .await?;
         self.bucket
             .delete_prefix(&app_prefix(app))
             .await
@@ -225,6 +258,7 @@ impl Broker {
         &self,
         _held: &Held,
         app: &str,
+        created: u64,
         token: &str,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
         let identity = self.identity()?;
@@ -240,7 +274,15 @@ impl Broker {
         if !valid {
             return Ok(None);
         }
-        let Some(ciphertext) = self.bucket.get(&secrets_key(app)).await? else {
+        let ciphertext = self.bucket.get(&scoped_secrets_key(app, created)).await?;
+        let ciphertext = match ciphertext {
+            Some(ciphertext) => Some(ciphertext),
+            None if self.bucket.get(&retired_key(app)).await?.is_none() => {
+                self.bucket.get(&secrets_key(app)).await?
+            }
+            None => None,
+        };
+        let Some(ciphertext) = ciphertext else {
             return Ok(Some(BTreeMap::new()));
         };
         let plaintext = age::decrypt(identity, &ciphertext)
@@ -315,6 +357,14 @@ fn app_prefix(app: &str) -> String {
 
 fn secrets_key(app: &str) -> String {
     format!("{SECRETS}/{app}/secrets.age")
+}
+
+fn scoped_secrets_key(app: &str, created: u64) -> String {
+    format!("{SECRETS}/{app}/{created}/secrets.age")
+}
+
+fn retired_key(app: &str) -> String {
+    format!("_organism/secrets-retired/{app}")
 }
 
 fn tokens_key(app: &str) -> String {

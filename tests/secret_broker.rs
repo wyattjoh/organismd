@@ -200,6 +200,12 @@ fn deleting_an_app_deletes_its_secrets_and_tokens() {
     create(&daemon, "shop");
     assert_eq!(fetch(&daemon, "shop", Some(&token)).0, 401);
     let (_, fresh) = issue(&daemon, "shop");
+    // An abandoned pre-upgrade write to the legacy key must not become the
+    // recreated App's secrets, even if it arrives after cleanup.
+    bucket.put(
+        "_organism/secrets/shop/secrets.age",
+        "late legacy ciphertext",
+    );
     assert_eq!(
         fetch(&daemon, "shop", Some(&fresh)).1,
         json!({ "secrets": {} })

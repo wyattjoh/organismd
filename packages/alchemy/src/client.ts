@@ -428,7 +428,7 @@ export const make = (
         })),
       ),
     putSecrets: (name, secrets) =>
-      request("PUT", `${app(name)}/secrets`, secrets).pipe(Effect.asVoid),
+      request("PUT", `${app(name)}/secrets`, secrets, { leased: true }).pipe(Effect.asVoid),
     cleanupTokens: (name) =>
       request("POST", `${app(name)}/tokens/cleanup`, undefined).pipe(Effect.asVoid),
     acquireStackLease: (stack, stage, body, timeoutMs) =>

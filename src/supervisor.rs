@@ -752,14 +752,38 @@ impl Supervisor {
         &self,
         name: &str,
         secrets: BTreeMap<String, String>,
+        claim: Option<Claim>,
     ) -> Result<(), Error> {
         secrets::validate(&secrets).map_err(Error::Invalid)?;
+        if !self.secrets.configured() {
+            return Err(Error::Conflict(format!(
+                "the secret broker is not configured: set secrets.listen in the config and {} in organismd's environment",
+                secrets::IDENTITY_ENV
+            )));
+        }
+        let (created, managed_by) =
+            self.live_entry(name, |entry| (entry.created, entry.managed_by.clone()))?;
+        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let held = self.broker_lock(name).await?;
-        self.check_live(name)?;
-        self.secrets
-            .set(&held, name, &secrets)
-            .await
-            .map_err(Error::Internal)
+        self.live_entry(name, |entry| entry.created == created)?
+            .then_some(())
+            .ok_or_else(|| replaced(name))?;
+        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
+        state::fence(claim.as_ref(), "the secret replacement landed", async {
+            self.secrets
+                .set(&held, name, created, &secrets)
+                .await
+                .map_err(|error| match error.downcast_ref::<object_store::Error>() {
+                    Some(
+                        object_store::Error::Precondition { .. }
+                        | object_store::Error::AlreadyExists { .. },
+                    ) => Error::Conflict(format!(
+                        "App {name}'s secrets changed while being written; try again"
+                    )),
+                    _ => Error::Internal(error),
+                })
+        })
+        .await
     }
 
     /// Issues an App token that fetches the App's secrets.
@@ -802,7 +826,11 @@ impl Supervisor {
             if self.check_live(name).is_err() {
                 return Ok(None);
             }
-            self.secrets.fetch(&held, name, token).await
+            let created = self.live_entry(name, |entry| entry.created).ok();
+            match created {
+                Some(created) => self.secrets.fetch(&held, name, created, token).await,
+                None => Ok(None),
+            }
         };
         tokio::time::timeout(FETCH_TIMEOUT, fetch)
             .await

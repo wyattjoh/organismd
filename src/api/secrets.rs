@@ -8,21 +8,26 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use serde_json::json;
 
 use super::error;
+use super::state::Leased;
+use crate::state::Stacks;
 use crate::supervisor::Supervisor;
 
 type Shared = State<Arc<Supervisor>>;
 
 /// The API's secret routes.
-pub fn router(supervisor: Arc<Supervisor>) -> Router {
+pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
     Router::new()
-        .route("/apps/{name}/secrets", axum::routing::put(set))
+        .route(
+            "/apps/{name}/secrets",
+            axum::routing::put(set).layer(Extension(stacks)),
+        )
         .route("/apps/{name}/tokens", post(issue))
         .route("/apps/{name}/tokens/cleanup", post(cleanup))
         .route("/apps/{name}/tokens/{id}", delete(revoke))
@@ -39,6 +44,7 @@ pub fn broker(supervisor: Arc<Supervisor>) -> Router {
 async fn set(
     State(supervisor): Shared,
     Path(name): Path<String>,
+    Leased(claim): Leased,
     body: Result<Json<BTreeMap<String, String>>, JsonRejection>,
 ) -> Response {
     let Json(secrets) = match body {
@@ -46,7 +52,7 @@ async fn set(
         Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
     };
     let names: Vec<String> = secrets.keys().cloned().collect();
-    match supervisor.set_secrets(&name, secrets).await {
+    match supervisor.set_secrets(&name, secrets, claim).await {
         Ok(()) => Json(json!({ "app": name, "names": names })).into_response(),
         Err(failure) => failure.into_response(),
     }

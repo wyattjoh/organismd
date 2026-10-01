@@ -6,6 +6,8 @@ import {
   expectSuccess,
   ingress,
   keys,
+  holdingProxy,
+  leaseRequests,
   lossyProxy,
   ORGANISM,
   read,
@@ -26,8 +28,9 @@ const secretsWorker = readFileSync(
  * A stack whose ordinary Worker has the Brokered secret `apiKey`, a json
  * value, a plain var, and two Durable Object classes.
  */
-const source = (host: string, apiKey: string) =>
+const source = (host: string, apiKey: string, stateOptions: string | undefined = undefined) =>
   stackSource({
+    stateOptions,
     workerProps: `env: {
       API_KEY: Redacted.make(${JSON.stringify(apiKey)}),
       FLAGS: { beta: true, limit: 3 },
@@ -105,7 +108,11 @@ describe("a Worker with Brokered secrets and json env values", () => {
   test("writes no secret in plaintext to the bucket", async () => {
     const objects = await objectsOf(name);
     expect(objects.some((key) => key.startsWith(`${name}/`))).toBe(true);
-    expect(objects).toContain(`_organism/secrets/${name}/secrets.age`);
+    expect(
+      objects.some(
+        (key) => key.startsWith(`_organism/secrets/${name}/`) && key.endsWith("/secrets.age"),
+      ),
+    ).toBe(true);
     for (const key of objects) {
       const content = await read(key);
       expect(content).not.toContain(first);
@@ -113,6 +120,47 @@ describe("a Worker with Brokered secrets and json env values", () => {
     }
   });
 });
+
+test(
+  "a secret rotation presents the Stack lease and stops when it loses authority",
+  async () => {
+    const host = `${unique("leased-secret")}.test`;
+    const shop = stack({
+      "alchemy.run.ts": source(host, "original", "{ ttlSeconds: 10 }"),
+      "worker.ts": secretsWorker,
+    });
+    const secretWrites = (method: string, pathname: string) =>
+      method === "PUT" && pathname.endsWith("/secrets");
+    try {
+      expectSuccess("initial deploy", await shop.deploy());
+      const app = (await appFor(host))!;
+      shop.write("alchemy.run.ts", source(host, "abandoned", "{ ttlSeconds: 10 }"));
+      const proxy = holdingProxy({ hold: secretWrites, stall: leaseRequests("PUT") });
+      try {
+        const running = shop.startDeploy(proxy.env);
+        await proxy.held;
+        const headers = proxy.headers()!;
+        expect(headers.get("Organism-Stack-Lease")).toBeTruthy();
+        expect(headers.get("Organism-Stack")).toBe("OrganismTest");
+        expect(headers.get("Organism-Stage")).toBe(shop.stage);
+        const stopped = await running.done;
+        expect(stopped.exitCode).not.toBe(0);
+        expect(stopped.output).toContain("lost the Stack lease");
+        proxy.release();
+      } finally {
+        proxy.stop();
+      }
+      expect((await appFor(host))!.name).toBe(app.name);
+      expect(await ingress(host, "/secret")).toEqual({ status: 200, body: "original" });
+      shop.write("alchemy.run.ts", source(host, "successor", "{ ttlSeconds: 10 }"));
+      expectSuccess("successor deploy", await shop.deploy());
+      expect(await ingress(host, "/secret")).toEqual({ status: 200, body: "successor" });
+    } finally {
+      await shop.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
 
 const effectWorker = readFileSync(
   path.join(import.meta.dirname, "fixtures/secrets-effect-worker.ts"),

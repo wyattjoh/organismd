@@ -610,7 +610,7 @@ fn hold_broker_lock<'scope>(
     daemon: &'scope Daemon,
     proxy: &Proxy,
 ) -> thread::ScopedJoinHandle<'scope, (u16, Value)> {
-    proxy.hold_first_matching("_organism/secrets/shop/secrets.age");
+    proxy.hold_first_matching("/secrets.age");
     let setting = scope.spawn(move || {
         daemon.request(
             "PUT",
@@ -620,6 +620,186 @@ fn hold_broker_lock<'scope>(
     });
     wait_held(proxy);
     setting
+}
+
+fn secret(daemon: &Daemon, token: &str) -> Value {
+    let (status, body) = daemon.broker_request("/apps/shop/secrets", Some(token));
+    assert_eq!(status, 200, "{body}");
+    body["secrets"].clone()
+}
+
+fn secret_token(daemon: &Daemon) -> String {
+    let (status, body) = daemon.request("POST", "/apps/shop/tokens", None);
+    assert_eq!(status, 201, "{body}");
+    body["token"].as_str().unwrap().to_string()
+}
+
+fn replace_secret(lease: &Lease, daemon: &Daemon, value: &str) -> (u16, Value) {
+    lease.request(
+        daemon,
+        "PUT",
+        "/apps/shop/secrets",
+        Some(json!({ "API_KEY": value })),
+    )
+}
+
+#[test]
+fn secret_replacement_requires_a_live_matching_lease_or_no_headers() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
+    let token = secret_token(&daemon);
+    assert_eq!(replace_secret(&dev, &daemon, "first").0, 200);
+    let prod = Lease::take(&daemon, "prod", 60);
+    assert_eq!(replace_secret(&prod, &daemon, "wrong-stage").0, 409);
+    let other = daemon.request("POST", "/state/stacks/other/stages/dev/lease", None);
+    assert_eq!(other.0, 201, "{}", other.1);
+    let (status, body) = daemon.request_with(
+        "PUT",
+        "/apps/shop/secrets",
+        &[
+            ("Organism-Stack-Lease", other.1["token"].as_str().unwrap()),
+            ("Organism-Stack", "other"),
+            ("Organism-Stage", "dev"),
+        ],
+        Some(json!({"API_KEY": "wrong-stack"})),
+    );
+    assert_eq!(status, 409, "{body}");
+    for headers in [
+        vec![("Organism-Stack-Lease", dev.token.as_str())],
+        vec![("Organism-Stack", "shop"), ("Organism-Stage", "dev")],
+        vec![
+            ("Organism-Stack-Lease", "t\u{f6}ken"),
+            ("Organism-Stack", "shop"),
+            ("Organism-Stage", "dev"),
+        ],
+    ] {
+        assert_eq!(
+            daemon
+                .request_with(
+                    "PUT",
+                    "/apps/shop/secrets",
+                    &headers,
+                    Some(json!({"API_KEY": "malformed"}))
+                )
+                .0,
+            400
+        );
+    }
+    dev.release(&daemon);
+    assert_eq!(replace_secret(&dev, &daemon, "released").0, 409);
+    let expired = Lease::take(&daemon, "dev", 1);
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(replace_secret(&expired, &daemon, "expired").0, 409);
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "first"}));
+    assert_eq!(
+        daemon
+            .request(
+                "PUT",
+                "/apps/shop/secrets",
+                Some(json!({"API_KEY": "operator"}))
+            )
+            .0,
+        200
+    );
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "operator"}));
+}
+
+#[test]
+fn a_queued_secret_replacement_losing_its_lease_does_not_write() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
+    let token = secret_token(&daemon);
+    thread::scope(|scope| {
+        let setting = hold_broker_lock(scope, &daemon, &proxy);
+        let queued = scope.spawn(|| replace_secret(&dev, &daemon, "queued"));
+        thread::sleep(Duration::from_millis(300));
+        dev.release(&daemon);
+        proxy.forward_held();
+        assert_eq!(setting.join().unwrap().0, 200);
+        assert_eq!(queued.join().unwrap().0, 409);
+    });
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "sk-canary"}));
+}
+
+#[test]
+fn an_abandoned_secret_put_cannot_overwrite_the_successor_or_a_recreated_app() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
+    let token = secret_token(&daemon);
+    assert_eq!(replace_secret(&dev, &daemon, "initial").0, 200);
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/secrets/shop/", bucket.name));
+    thread::scope(|scope| {
+        let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
+        wait_held(&proxy);
+        dev.release(&daemon);
+        let next = Lease::take(&daemon, "dev", 60);
+        assert_eq!(abandoned.join().unwrap().0, 409);
+        assert_eq!(replace_secret(&next, &daemon, "successor").0, 200);
+        proxy.forward_held();
+    });
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "successor"}));
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(daemon.request("POST", "/apps", Some(app())).0, 201);
+    let fresh = secret_token(&daemon);
+    assert_eq!(secret(&daemon, &fresh), json!({}));
+    assert_eq!(
+        daemon
+            .request(
+                "PUT",
+                "/apps/shop/secrets",
+                Some(json!({"API_KEY": "new-app"}))
+            )
+            .0,
+        200
+    );
+    assert_eq!(secret(&daemon, &fresh), json!({"API_KEY": "new-app"}));
+}
+
+#[test]
+fn a_secret_put_arriving_after_delete_and_recreate_cannot_affect_the_new_app() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = brokering(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/secrets/shop/", bucket.name));
+    thread::scope(|scope| {
+        let old = scope.spawn(|| replace_secret(&dev, &daemon, "old-app"));
+        wait_held(&proxy);
+        dev.release(&daemon);
+        assert_eq!(old.join().unwrap().0, 409);
+        assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 204);
+        assert_eq!(daemon.request("POST", "/apps", Some(app())).0, 201);
+        let fresh = secret_token(&daemon);
+        assert_eq!(
+            daemon
+                .request(
+                    "PUT",
+                    "/apps/shop/secrets",
+                    Some(json!({"API_KEY": "new-app"}))
+                )
+                .0,
+            200
+        );
+        proxy.forward_held();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(secret(&daemon, &fresh), json!({"API_KEY": "new-app"}));
+    });
 }
 
 #[test]

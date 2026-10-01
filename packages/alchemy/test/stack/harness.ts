@@ -452,6 +452,7 @@ export const holdingProxy = (
 ) => {
   const { promise: held, resolve: hold } = Promise.withResolvers<void>();
   const { promise: released, resolve: release } = Promise.withResolvers<void>();
+  let heldHeaders: Headers | undefined;
   const matches = (route: Route | undefined, request: Request) =>
     route?.(request.method, new URL(request.url).pathname) ?? false;
   const server = Bun.serve({
@@ -464,6 +465,7 @@ export const holdingProxy = (
         return new Response("stalled", { status: 504 });
       }
       if (matches(routes.hold, request)) {
+        heldHeaders = new Headers(request.headers);
         hold();
         await released;
         if (request.signal.aborted) {
@@ -484,6 +486,7 @@ export const holdingProxy = (
      * Resolves once a request or response is being held.
      */
     held,
+    headers: () => heldHeaders,
     release: () => release(),
     stop: () => {
       release();
