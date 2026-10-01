@@ -11,42 +11,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.forgejo/actions/devenv
+        with:
+          agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/alchemy/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      # No MinIO, celld or integration-test compilation in the feedback lane.
+      - name: Formatting and Alchemy checks
+        run: |
+          devenv shell -- bash -ec '
+            cargo fmt --check
+            bun install --cwd packages/alchemy --frozen-lockfile
+            bun run --cwd packages/alchemy format:check
+            bun run --cwd packages/alchemy lint
+            bun run --cwd packages/alchemy typecheck
+            bun run --cwd packages/alchemy test
+          '
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
-      # The runner image uses an unprivileged user with passwordless sudo.
-      # Install Nix for that user, without a daemon or build sandbox in podman.
-      - name: Install Nix
-        run: |
-          sudo mkdir -p /etc/nix
-          sudo tee /etc/nix/nix.conf > /dev/null <<'EOF'
-          experimental-features = nix-command flakes
-          build-users-group =
-          sandbox = false
-          max-jobs = auto
-          extra-substituters = https://devenv.cachix.org
-          extra-trusted-public-keys = devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
-          EOF
-          curl -sSfL https://nixos.org/nix/install | sh -s -- --no-daemon --yes
-          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
-
-      - name: Install devenv
-        run: nix profile install nixpkgs#devenv
-
-      # devenv.yaml fetches the agents input over SSH; fetch it over HTTPS
-      # instead, with a token when the repository is private.
-      - name: Rewrite GitHub SSH inputs to HTTPS
-        env:
-          DEVENV_AGENTS_TOKEN: ${{ secrets.DEVENV_AGENTS_TOKEN }}
-        run: |
-          auth=""
-          if [ -n "$DEVENV_AGENTS_TOKEN" ]; then
-            auth="x-access-token:${DEVENV_AGENTS_TOKEN}@"
-          fi
-          git config --global url."https://${auth}github.com/".insteadOf "ssh://git@github.com/"
+      - uses: ./.forgejo/actions/devenv
+        with:
+          agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
 
       - uses: actions/cache@v4
         with:
@@ -68,3 +67,10 @@ jobs:
       # no engine is reachable, as none is inside the job's container.
       - name: devenv test
         run: devenv test
+
+  # One stable check only passes when both the quick checks and full tests pass.
+  ci-complete:
+    needs: [fast, test]
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "all required CI jobs passed"

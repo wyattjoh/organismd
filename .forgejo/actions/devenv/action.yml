@@ -1,0 +1,45 @@
+name: Install devenv
+description: Install Nix and devenv in the Forgejo runner container
+
+inputs:
+  agents-token:
+    description: GitHub token for the optional private devenv-agents input
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    # The runner image uses an unprivileged user with passwordless sudo.
+    # Install Nix for that user, without a daemon or build sandbox in podman.
+    - name: Install Nix
+      shell: bash
+      run: |
+        sudo mkdir -p /etc/nix
+        sudo tee /etc/nix/nix.conf > /dev/null <<'EOF'
+        experimental-features = nix-command flakes
+        build-users-group =
+        sandbox = false
+        max-jobs = auto
+        extra-substituters = https://devenv.cachix.org
+        extra-trusted-public-keys = devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
+        EOF
+        curl -sSfL https://nixos.org/nix/install | sh -s -- --no-daemon --yes
+        echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+
+    - name: Install devenv
+      shell: bash
+      run: nix profile install nixpkgs#devenv
+
+    # devenv.yaml fetches the agents input over SSH; fetch it over HTTPS
+    # instead, with a token when the repository is private.
+    - name: Rewrite GitHub SSH inputs to HTTPS
+      shell: bash
+      env:
+        DEVENV_AGENTS_TOKEN: ${{ inputs.agents-token }}
+      run: |
+        auth=""
+        if [ -n "$DEVENV_AGENTS_TOKEN" ]; then
+          auth="x-access-token:${DEVENV_AGENTS_TOKEN}@"
+        fi
+        git config --global url."https://${auth}github.com/".insteadOf "ssh://git@github.com/"

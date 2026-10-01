@@ -53,7 +53,7 @@ fn alchemy_stacks_deploy_through_organismd() {
     // ORGANISM_STACK_TESTS narrows the run to some test files, such as
     // `test/stack/bindings.test.ts`, for a faster loop.
     let tests = std::env::var("ORGANISM_STACK_TESTS").unwrap_or_else(|_| "test/stack".into());
-    let output = Command::new("bun")
+    let status = Command::new("bun")
         .arg("test")
         .args(tests.split_whitespace())
         .current_dir(&package)
@@ -69,23 +69,11 @@ fn alchemy_stacks_deploy_through_organismd() {
             "ORGANISM_TEST_S3_SECRET_ACCESS_KEY",
             &harness.minio.secret_key,
         )
-        .output()
+        .status()
         .expect("run bun test");
-    // Say which stack tests skipped, such as the container ones on a host
-    // without a usable container engine.
-    for line in String::from_utf8_lossy(&output.stderr)
-        .lines()
-        .skip_while(|line| !line.contains("SKIPPED"))
-        .take_while(|line| !line.trim().is_empty())
-    {
-        eprintln!("{line}");
-    }
     assert!(
-        output.status.success(),
-        "stack tests failed ({}):\nstdout: {}\nstderr: {}\norganismd:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        status.success(),
+        "stack tests failed ({status}):\norganismd:\n{}",
         daemon.logs(),
     );
 }

@@ -134,7 +134,8 @@ in
     bun run --cwd packages/alchemy lint
     bun run --cwd packages/alchemy typecheck
     bun run --cwd packages/alchemy test
-    # Includes the Alchemy stack tests (tests/alchemy_stacks.rs).
-    cargo test
+    cargo test -- --skip alchemy_stacks_deploy_through_organismd
+    # Show each stack test as it finishes instead of buffering the entire suite.
+    cargo test --test alchemy_stacks -- --nocapture
   '';
 }
