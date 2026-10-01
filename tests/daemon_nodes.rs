@@ -253,12 +253,16 @@ export default {{ fetch() {{
     let startup = startup_logs
         .find("startup: normal Worker log")
         .expect("Worker startup log");
+    let spoof = startup_logs[startup..]
+        .find(&announcement)
+        .map(|offset| startup + offset)
+        .expect("forged announcement from Worker startup");
     let discovered = startup_logs
         .find("organism: verified operator listener")
         .expect("trusted Node listener discovery");
     assert!(
-        startup < discovered,
-        "the spoof must precede discovery:\n{startup_logs}"
+        startup < spoof && spoof < discovered,
+        "the forged announcement must precede discovery:\n{startup_logs}"
     );
     let first = real_node(&daemon, &version, forged);
     let (code, body) = daemon.ingress("spoof.test", "/");
@@ -338,8 +342,17 @@ fn commit_worker(daemon: &harness::Daemon, content: &str) -> String {
 }
 
 fn real_node(daemon: &harness::Daemon, version: &str, forged: u16) -> Value {
-    let (status, body) = daemon.request("GET", "/status", None);
-    assert_eq!(status, 200, "{body}");
+    let body = wait_until(
+        "the Node to report the committed Version",
+        NODE_TIMEOUT,
+        || {
+            let (status, body) = daemon.request("GET", "/status", None);
+            assert_eq!(status, 200, "{body}");
+            (body["apps"][0]["converged"] == true
+                && body["apps"][0]["nodes"][0]["celld"]["version"] == version)
+                .then_some(body)
+        },
+    );
     let app = &body["apps"]
         .as_array()
         .unwrap()
