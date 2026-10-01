@@ -14,13 +14,14 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use object_store::UpdateVersion;
 use serde::Serialize;
 use tokio::process::Child;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
@@ -38,6 +39,35 @@ const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often organismd tries to rewrite an App's Registry record after a
 /// write to it failed or was abandoned.
 const REPAIR_ATTEMPTS: usize = 3;
+
+const CLEANUP_FIRST_DELAY: Duration = Duration::from_secs(1);
+const CLEANUP_MAX_DELAY: Duration = Duration::from_secs(60);
+
+fn next_cleanup_delay(delay: Duration) -> Duration {
+    (delay * 2).min(CLEANUP_MAX_DELAY)
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_doubles_and_stays_capped_without_an_attempt_limit() {
+        let mut delay = CLEANUP_FIRST_DELAY;
+        let first: Vec<u64> = (0..9)
+            .map(|_| {
+                let seconds = delay.as_secs();
+                delay = next_cleanup_delay(delay);
+                seconds
+            })
+            .collect();
+        assert_eq!(first, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        for _ in 0..100 {
+            delay = next_cleanup_delay(delay);
+            assert_eq!(delay, CLEANUP_MAX_DELAY);
+        }
+    }
+}
 
 /// How often a Node whose public port was taken is moved to a new one before
 /// organismd gives up on it.
@@ -73,6 +103,8 @@ pub struct Supervisor {
     /// Set, under the `apps` lock, once organismd starts stopping; no Node is
     /// restarted after that.
     closing: AtomicBool,
+    /// Cancels sleeping and in-flight background cleanup on shutdown.
+    cleanup_stop: CancellationToken,
     /// Numbers Apps in the order they were created, so the newest claim on a
     /// Host wins.
     created: AtomicU64,
@@ -109,6 +141,9 @@ struct Entry {
     /// Tells the App's running operator commands to stop; each holds a
     /// receiver until its process is reaped.
     operators: watch::Sender<bool>,
+    /// Only the Registry tombstone grants authority to retry cleanup.
+    retry_delay: Duration,
+    cleanup_failures: u64,
 }
 
 /// A running celld operator command. Deleting its App kills it, and waits
@@ -210,6 +245,7 @@ impl Supervisor {
             changing: tokio::sync::Mutex::new(()),
             unrepaired: Mutex::default(),
             closing: AtomicBool::new(false),
+            cleanup_stop: CancellationToken::new(),
             created: AtomicU64::new(0),
         }
     }
@@ -341,18 +377,7 @@ impl Supervisor {
                         self.apps.lock().unwrap().remove(&name);
                         println!("organismd: finished deleting App {name}");
                     }
-                    Err(error) => {
-                        eprintln!(
-                            "organismd: could not finish deleting App {name}; delete it again: {}",
-                            error.message()
-                        );
-                        self.apps
-                            .lock()
-                            .unwrap()
-                            .get_mut(&name)
-                            .expect("tracked")
-                            .deletion = Deletion::Pending;
-                    }
+                    Err(error) => self.schedule_cleanup(&name, record.created, &error),
                 }
                 continue;
             }
@@ -588,7 +613,16 @@ impl Supervisor {
     /// for its Nodes. A delete that presents a Stack lease is refused unless
     /// the lease is live and its stack and stage manage the App, checked
     /// before the App is marked deleting and again once the Commit ends.
-    pub async fn delete(&self, name: &str, claim: Option<Claim>) -> Result<(), Error> {
+    pub async fn delete(self: &Arc<Self>, name: &str, claim: Option<Claim>) -> Result<(), Error> {
+        self.delete_incarnation(name, claim, None).await
+    }
+
+    async fn delete_incarnation(
+        self: &Arc<Self>,
+        name: &str,
+        claim: Option<Claim>,
+        expected_created: Option<u64>,
+    ) -> Result<(), Error> {
         let (managed_by, created) = self
             .apps
             .lock()
@@ -596,9 +630,13 @@ impl Supervisor {
             .get(name)
             .map(|entry| (entry.managed_by.clone(), entry.created))
             .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+        if expected_created.is_some_and(|expected| expected != created) {
+            return Err(replaced(name));
+        }
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let (commit, operators, pending, uncertain) = {
             let mut apps = self.apps.lock().unwrap();
+            self.refuse_while_closing()?;
             let entry = apps
                 .get_mut(name)
                 .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
@@ -670,10 +708,10 @@ impl Supervisor {
                 futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve)))
                     .await;
             }
-            if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
-                entry.deletion = if pending {
-                    Deletion::Pending
-                } else if unrepaired || uncertain {
+            if pending {
+                self.schedule_cleanup(name, created, &error);
+            } else if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+                entry.deletion = if unrepaired || uncertain {
                     Deletion::Uncertain
                 } else {
                     Deletion::Live
@@ -691,9 +729,7 @@ impl Supervisor {
         // during the Node drain. Keep it delete-only for another authorized
         // DELETE rather than removing the Prefix under a stale lease.
         if let Err(error) = state::check_for(claim.as_ref(), name, managed_by.as_ref()).await {
-            if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
-                entry.deletion = Deletion::Pending;
-            }
+            self.schedule_cleanup(name, created, &error);
             return Err(error);
         }
 
@@ -702,9 +738,8 @@ impl Supervisor {
             let mut apps = self.apps.lock().unwrap();
             if let Err(error) = removed {
                 // The Nodes are stopped; a retried delete finishes the job.
-                if let Some(entry) = apps.get_mut(name) {
-                    entry.deletion = Deletion::Pending;
-                }
+                drop(apps);
+                self.schedule_cleanup(name, created, &error);
                 return Err(error);
             }
             apps.remove(name);
@@ -717,6 +752,58 @@ impl Supervisor {
             )),
             refused => refused,
         })
+    }
+
+    /// Only a confirmed tombstone reaches here. A timer carries the original
+    /// incarnation, and DELETE's Active transition arbitrates with manual
+    /// retries. No timer is installed for an uncertain tombstone.
+    fn schedule_cleanup(self: &Arc<Self>, name: &str, created: u64, error: &Error) {
+        let (delay, report) = {
+            let mut apps = self.apps.lock().unwrap();
+            let Some(entry) = apps.get_mut(name).filter(|entry| entry.created == created) else {
+                return;
+            };
+            entry.deletion = Deletion::Pending;
+            entry.cleanup_failures += 1;
+            let delay = entry.retry_delay;
+            entry.retry_delay = next_cleanup_delay(delay);
+            (delay, entry.cleanup_failures.is_power_of_two())
+        };
+        if report {
+            eprintln!(
+                "organismd: could not finish deleting App {name}; retrying in {delay:?}: {}",
+                error.message()
+            );
+        }
+        let supervisor = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                _ = supervisor.registry.fence().cancelled() => return,
+                _ = supervisor.cleanup_stop.cancelled() => return,
+            }
+            if supervisor.closing.load(Ordering::SeqCst)
+                || supervisor.registry.fence().is_cancelled()
+                || !supervisor
+                    .apps
+                    .lock()
+                    .unwrap()
+                    .get(&name)
+                    .is_some_and(|entry| {
+                        entry.created == created && entry.deletion == Deletion::Pending
+                    })
+            {
+                return;
+            }
+            // The incarnation is checked again inside DELETE, after any
+            // asynchronous lease check; a replacement cannot be removed.
+            tokio::select! {
+                _ = supervisor.cleanup_stop.cancelled() => {}
+                _ = supervisor.registry.fence().cancelled() => {}
+                _ = supervisor.delete_incarnation(&name, None, Some(created)) => {}
+            }
+        });
     }
 
     /// Deletes a stopped App's data directories, Prefix, secrets and App
@@ -951,6 +1038,7 @@ impl Supervisor {
     fn close(&self) -> Vec<Arc<Node>> {
         let apps = self.apps.lock().unwrap();
         self.closing.store(true, Ordering::SeqCst);
+        self.cleanup_stop.cancel();
         apps.values()
             .flat_map(|entry| entry.nodes.clone())
             .collect()
@@ -1185,6 +1273,8 @@ impl Entry {
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
             operators: watch::Sender::new(false),
+            retry_delay: CLEANUP_FIRST_DELAY,
+            cleanup_failures: 0,
         }
     }
 

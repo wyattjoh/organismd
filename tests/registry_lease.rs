@@ -355,6 +355,142 @@ fn partial_prefix_deletion_can_be_retried_after_a_listing_failure() {
 }
 
 #[test]
+fn a_failed_cleanup_retries_without_another_delete() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/leftover", "intact");
+    proxy.refuse_matching(Some("list-type=2"));
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{response}");
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["deleting"], true);
+    wait_until("another failed automatic cleanup", NODE_TIMEOUT, || {
+        (daemon
+            .logs()
+            .matches("could not finish deleting App shop")
+            .count()
+            >= 2)
+            .then_some(())
+    });
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
+    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
+    proxy.refuse_matching(None);
+    wait_until(
+        "automatic cleanup after storage recovers",
+        NODE_TIMEOUT,
+        || (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(()),
+    );
+    assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
+}
+
+#[test]
+fn a_manual_delete_cannot_overlap_a_held_automatic_retry_or_delete_its_replacement() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/old", "old data");
+    proxy.refuse_first_matching("list-type=2");
+    assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
+    proxy.hold_matching("list-type=2");
+    wait_until("automatic retry listing the Prefix", NODE_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 409, "{response}");
+    proxy.release_held();
+    wait_until("automatic retry finishes", NODE_TIMEOUT, || {
+        (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
+    assert_deleted(&bucket, "shop");
+    create_app(&daemon, "shop");
+    bucket.put("shop/new", "replacement data");
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(bucket.get("shop/new").as_deref(), Some("replacement data"));
+    assert_eq!(daemon.request("GET", "/apps/shop", None).0, 200);
+}
+
+#[test]
+fn a_held_cleanup_retry_stops_with_organismd_and_restart_resumes_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    create_app(&daemon, "shop");
+    bucket.put("shop/leftover", "intact");
+    proxy.refuse_first_matching("list-type=2");
+    assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
+    proxy.hold_matching("list-type=2");
+    wait_until("held cleanup retry before shutdown", NODE_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    daemon.stop();
+    proxy.forward_held();
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
+    let restarted = harness.daemon_with(&bucket, config());
+    wait_until("restored tombstone cleanup", NODE_TIMEOUT, || {
+        (restarted.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
+    assert_deleted(&bucket, "shop");
+    assert!(bucket.keys("shop").is_empty());
+}
+
+#[test]
+fn a_held_cleanup_retry_stops_on_bucket_lease_loss() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..short_lease()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/leftover", "intact");
+    proxy.refuse_first_matching("list-type=2");
+    assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
+    proxy.hold_matching("list-type=2");
+    wait_until("held cleanup retry", NODE_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    bucket.put(
+        "_organism/lease.json",
+        r#"{"holder":"another daemon","expiresAt":99999999999999}"#,
+    );
+    assert!(!daemon.wait(LEASE_TTL).success());
+    proxy.forward_held();
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleting"], true, "{record}");
+}
+
+#[test]
 fn a_restarted_daemon_finishes_an_interrupted_delete() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -558,6 +694,8 @@ fn failure_before_the_delete_tombstone_keeps_the_app_live() {
     let (status, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(status, 200);
     assert_eq!(app["deleting"], false, "{app}");
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
     assert_ne!(
         serde_json::from_str::<Value>(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap()["deleting"],
         true
@@ -669,6 +807,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
         let (status, response) = delete.join().unwrap();
         assert_eq!(status, 500, "{response}");
     });
+    thread::sleep(Duration::from_secs(2));
     assert_eq!(
         bucket.get("shop/leftover").as_deref(),
         Some("intact until tombstone is proved")
