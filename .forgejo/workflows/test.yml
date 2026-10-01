@@ -17,12 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The job runs as root in a rootless podman container: no systemd for a
-      # Nix daemon, no nixbld users, and no namespaces for the build sandbox.
+      # The runner image uses an unprivileged user with passwordless sudo.
+      # Install Nix for that user, without a daemon or build sandbox in podman.
       - name: Install Nix
         run: |
-          mkdir -p /etc/nix
-          cat > /etc/nix/nix.conf <<'EOF'
+          sudo mkdir -p /etc/nix
+          sudo tee /etc/nix/nix.conf > /dev/null <<'EOF'
           experimental-features = nix-command flakes
           build-users-group =
           sandbox = false
