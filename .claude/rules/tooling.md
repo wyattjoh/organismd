@@ -1,0 +1,15 @@
+---
+paths:
+  - "devenv.nix"
+  - "devenv.yaml"
+  - "Cargo.toml"
+  - "nix/**"
+---
+
+# Tooling
+
+Keep the pinned devenv toolchain and shared Rust cache behavior when changing build configuration.
+
+The devenv shell provides the pinned celld (packaged from its release binary in `nix/celld.nix`), Bun and Biome for the Alchemy package, the docker CLI `celld deploy` pulls container images with (the engine itself is the host's), and MinIO with its `mc` client.
+
+Every checkout shares compiled dependencies through sccache, which the devenv shell sets as `RUSTC_WRAPPER` in client-side mode. It uses a daemon of its own on `${XDG_CACHE_HOME:-~/.cache}/organismctl/sccache-<hash>.sock`, one per sccache build so checkouts on different builds never stop each other's daemon, and every daemon shares the disk cache in `organismctl/sccache` beside it. Incremental compilation is off and dependencies build without debug info (`[profile.dev.package."*"]` in `Cargo.toml`), which keeps `target/` near 700 MB. Keep `RUSTC_WRAPPER` set; a second checkout's cold build gets most Rust crates from the cache.
