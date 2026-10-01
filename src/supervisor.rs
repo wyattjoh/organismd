@@ -52,6 +52,30 @@ mod cleanup_tests {
     use super::*;
 
     #[test]
+    fn a_delete_target_captured_before_spawn_refuses_a_replacement_on_first_poll() {
+        let entry = |created| {
+            let record: Record = serde_json::from_value(serde_json::json!({
+                "app": { "name": "shop", "hosts": [] },
+                "created": created
+            }))
+            .unwrap();
+            Entry::new(record, Vec::new())
+        };
+        let mut apps = BTreeMap::from([("shop".to_string(), entry(1))]);
+        let accepted = delete_target(&apps, "shop").ok().expect("App exists");
+        // No spawned task has been polled yet: the same name now resolves to
+        // a different App. The first-poll check uses the accepted target.
+        apps.insert("shop".to_string(), entry(2));
+        let at_first_poll = delete_target(&apps, "shop")
+            .ok()
+            .expect("replacement exists");
+        assert!(matches!(
+            check_delete_target("shop", accepted, at_first_poll),
+            Err(Error::Conflict(message)) if message.contains("deleted and created again")
+        ));
+    }
+
+    #[test]
     fn retry_delay_doubles_and_stays_capped_without_an_attempt_limit() {
         let mut delay = CLEANUP_FIRST_DELAY;
         let first: Vec<u64> = (0..9)
@@ -623,13 +647,7 @@ impl Supervisor {
         // Bind the request to the App it addressed before it can be queued
         // behind another task. A replacement may take this name before the
         // spawned task is first polled or finishes its Stack lease check.
-        let created = self
-            .apps
-            .lock()
-            .unwrap()
-            .get(name)
-            .map(|entry| entry.created)
-            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+        let created = delete_target(&self.apps.lock().unwrap(), name)?;
         let supervisor = self.clone();
         let name = name.to_string();
         tokio::spawn(async move {
@@ -655,8 +673,8 @@ impl Supervisor {
             .get(name)
             .map(|entry| (entry.managed_by.clone(), entry.created))
             .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
-        if expected_created.is_some_and(|expected| expected != created) {
-            return Err(replaced(name));
+        if let Some(expected) = expected_created {
+            check_delete_target(name, expected, created)?;
         }
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let (commit, operators, pending, uncertain) = {
@@ -667,9 +685,7 @@ impl Supervisor {
                 .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
             // The App checked above, not one created again under its name
             // meanwhile; once it is deleting, no other can take its name.
-            if entry.created != created {
-                return Err(replaced(name));
-            }
+            check_delete_target(name, created, entry.created)?;
             if entry.deletion == Deletion::Active {
                 return Err(Error::Conflict(format!(
                     "App {name} is already being deleted"
@@ -1280,6 +1296,19 @@ fn claimants<'a>(apps: &'a BTreeMap<String, Entry>, host: &str) -> Vec<&'a Entry
 /// Refuses a name an App, even one still being deleted, already holds.
 /// The refusal for a request whose App was deleted and created again under
 /// its name while the request waited.
+fn delete_target(apps: &BTreeMap<String, Entry>, name: &str) -> Result<u64, Error> {
+    apps.get(name)
+        .map(|entry| entry.created)
+        .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))
+}
+
+fn check_delete_target(name: &str, expected: u64, current: u64) -> Result<(), Error> {
+    if expected != current {
+        return Err(replaced(name));
+    }
+    Ok(())
+}
+
 fn replaced(name: &str) -> Error {
     Error::Conflict(format!(
         "App {name} was deleted and created again while this request waited"

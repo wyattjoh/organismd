@@ -472,7 +472,7 @@ fn a_request_held_while_its_app_is_replaced_leaves_the_replacement_alone() {
 }
 
 #[test]
-fn a_queued_delete_cannot_remove_an_app_recreated_before_it_runs() {
+fn a_started_delete_waiting_on_its_stack_lease_cannot_remove_a_replacement() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -482,9 +482,9 @@ fn a_queued_delete_cannot_remove_an_app_recreated_before_it_runs() {
     assert_eq!(status, 201, "{body}");
     daemon.stop();
 
-    // The first leased DELETE waits for the restarted daemon to read its
-    // Stack lease. A second, operator DELETE completes and the name is
-    // reused before the queued request may proceed.
+    // The first leased DELETE has started but waits for the restarted daemon
+    // to read its Stack lease. An operator DELETE completes and the name is
+    // reused before that started request may proceed.
     let daemon = proxied(&harness, &bucket, &proxy);
     proxy.hold_matching("_organism/stack-leases/shop/dev.json");
     let deleted = thread::scope(|scope| {
