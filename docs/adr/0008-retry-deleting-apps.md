@@ -1,0 +1,21 @@
+---
+status: proposed
+---
+
+# Retry cleanup of a deleting App while organismd holds the Bucket lease
+
+ADR 0007 makes destroying an App delete its Prefix and data. A durable delete tombstone already makes interrupted cleanup resumable after organismd restarts, but a failure while organismd stays running currently needs another DELETE. Once the tombstone is confirmed durable, organismd should also retry cleanup with capped backoff while it holds the Bucket lease. This favors eventual removal over requiring an operator to repeatedly retry a delete that has already become irreversible.
+
+## Considered Options
+
+- **Operator retries only.** Keeps the current behavior but leaves a deleting App stuck until another request or restart.
+- **Bounded automatic attempts.** Limits retry work but still requires intervention after a persistent failure; choose ongoing, rate-limited retries instead.
+- **Acknowledge the tombstone as a completed DELETE.** Refused: the API and Alchemy client should not report success until the Prefix and other App data are gone.
+
+## Consequences
+
+- An incomplete DELETE still returns an error, even though organismd may finish it later. Callers must check the App's state before interpreting the error as meaning that nothing was deleted.
+- Only a confirmed durable tombstone authorizes background cleanup. A retry must not act on a new App that later takes the same name, overlap an operator's retry, or continue after organismd loses its Bucket lease or stops.
+- `GET /apps/{name}` and status should expose the latest cleanup failure and next retry alongside the App's existing `deleting` flag; logs should report failures without flooding. On restart, tombstone restoration continues to resume cleanup.
+
+This is a proposed decision; automatic retries and retry status are not implemented yet.
