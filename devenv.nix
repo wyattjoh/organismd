@@ -134,7 +134,9 @@ in
     bun run --cwd packages/alchemy lint
     bun run --cwd packages/alchemy typecheck
     bun run --cwd packages/alchemy test
-    cargo test -- --skip alchemy_stacks_deploy_through_organismd
+    # Each integration test starts its own organismd/celld processes. Running
+    # several at once exhausts the Forgejo runner's shared memory budget.
+    cargo test -- --test-threads=1 --skip alchemy_stacks_deploy_through_organismd
     # Show each stack test as it finishes instead of buffering the entire suite.
     cargo test --test alchemy_stacks -- --nocapture
   '';
