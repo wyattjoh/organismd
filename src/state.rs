@@ -417,17 +417,48 @@ impl Stacks {
                 stages.sort();
                 stages.dedup();
                 for stage in stages {
+                    // A release may already have committed while its storage
+                    // response is held, leaving the in-memory watcher live.
+                    // Check the durable lease before touching another stage.
+                    self.delete_authority(stack, &mine_stage, &token_digest).await?;
                     // A legacy stage may have State but no Stack lease yet.
                     // Install an inactive, retained root before tombstoning it.
                     self.ensure_stage_root(stack, &stage).await?;
-                    self.publish(
+                    if let Err(error) = self.publish(
                         stack, &stage, STAGE_TOMBSTONE.to_string(),
                         (stage == mine_stage).then_some(token), None,
-                    ).await.map_err(Error::Internal)?;
+                    ).await {
+                        // A presenting-stage publish can fail after a release
+                        // committed but before its response updated the watcher.
+                        self.delete_authority(stack, &mine_stage, &token_digest).await?;
+                        return Err(Error::Internal(error));
+                    }
                 }
-                Ok(())
+                // Even an empty stack must not answer 204 after authority
+                // ended during its scan or last tombstone.
+                self.delete_authority(stack, &mine_stage, &token_digest).await
             } => deleted,
         }
+    }
+
+    /// Read through a possibly stale in-memory lease view. Renew/release
+    /// remain independent of the stack gate and of blocked State requests.
+    async fn delete_authority(&self, stack: &str, stage: &str, token: &str) -> Result<(), Error> {
+        let known = self.read_lease(&lease_path(stack, stage)?).await?;
+        if let Known::Held(record, _) = known
+            && record.names(token)
+        {
+            if record.remaining().is_some() {
+                return Ok(());
+            }
+            // A timed-out lease needs a durable CAS before a 409, even if
+            // its in-memory watch has not observed the expiry yet.
+            self.fence_expired(&self.stage_lease(stack, stage), stack, stage, token)
+                .await?;
+        }
+        Err(Error::Conflict(format!(
+            "the Stack lease presented for deleting stack {stack} ran out before the delete finished; renew it more often"
+        )))
     }
 
     /// Give a legacy stage an inactive root without ever creating an absent

@@ -1403,6 +1403,139 @@ fn a_late_whole_stack_batch_cannot_erase_recreated_state() {
 }
 
 #[test]
+fn whole_stack_delete_rechecks_a_release_before_tombstoning_other_stages() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let token = acquire(&daemon, "zzz", "first", 60);
+    let legacy = "/state/stacks/shop/stages/aaa/resources/Legacy";
+    let original = json!({"status": "replaced"});
+    bucket.put(
+        "_organism/state/shop/aaa/resources/Legacy.json",
+        &original.to_string(),
+    );
+    proxy.hold_first_response_matching(&format!(
+        "PUT /{}/_organism/stack-leases/shop/zzz.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let release = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "DELETE",
+                "/state/stacks/shop/stages/zzz/lease",
+                &token,
+                None,
+            )
+        });
+        wait_until(
+            "committed release with held response",
+            Duration::from_secs(10),
+            || proxy.holding_response().then_some(()),
+        );
+        let stored: Value =
+            serde_json::from_str(&bucket.get("_organism/stack-leases/shop/zzz.json").unwrap())
+                .unwrap();
+        assert_eq!(stored["expiresAt"], 0, "release did not commit: {stored}");
+        let (status, body) = with_lease(&daemon, "DELETE", "/state/stacks/shop", &token, None);
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(daemon.request("GET", legacy, None), (200, original));
+        assert_eq!(
+            daemon.request("GET", "/state/stacks/shop/stages", None).1,
+            json!(["aaa"])
+        );
+        proxy.drop_held_response();
+        let _ = release.join().unwrap();
+    });
+}
+
+#[test]
+fn whole_stack_delete_maps_a_presenting_stage_release_to_conflict() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let token = acquire(&daemon, "zzz", "first", 60);
+    let legacy = "/state/stacks/shop/stages/aaa/resources/Legacy";
+    let presenting = "/state/stacks/shop/stages/zzz/resources/Worker";
+    bucket.put(
+        "_organism/state/shop/aaa/resources/Legacy.json",
+        "{\"old\":true}",
+    );
+    bucket.put(
+        "_organism/state/shop/zzz/resources/Worker.json",
+        "{\"old\":true}",
+    );
+    // Hold the presenting stage's journal PUT after the earlier stage's
+    // tombstone lands. The release commits in MinIO but its reply never
+    // reaches organismd, so the in-memory watcher still names the old holder.
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/state-journal/shop/zzz/",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let deleting =
+            scope.spawn(|| with_lease(&daemon, "DELETE", "/state/stacks/shop", &token, None));
+        wait_until(
+            "held presenting stage tombstone",
+            Duration::from_secs(10),
+            || proxy.holding().then_some(()),
+        );
+        assert_eq!(daemon.request("GET", legacy, None).1, Value::Null);
+        proxy.hold_first_response_matching(&format!(
+            "PUT /{}/_organism/stack-leases/shop/zzz.json",
+            bucket.name
+        ));
+        let release = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "DELETE",
+                "/state/stacks/shop/stages/zzz/lease",
+                &token,
+                None,
+            )
+        });
+        wait_until(
+            "committed mid-delete release",
+            Duration::from_secs(10),
+            || proxy.holding_response().then_some(()),
+        );
+        let stored: Value =
+            serde_json::from_str(&bucket.get("_organism/stack-leases/shop/zzz.json").unwrap())
+                .unwrap();
+        assert_eq!(stored["expiresAt"], 0, "release did not commit: {stored}");
+        proxy.forward_held();
+        wait_until(
+            "abandoned journal request answered",
+            Duration::from_secs(10),
+            || (proxy.forwarded_answers() > 0).then_some(()),
+        );
+        let (status, body) = deleting.join().unwrap();
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(
+            daemon.request("GET", presenting, None).1,
+            json!({"old": true})
+        );
+        assert_eq!(daemon.request("GET", legacy, None).1, Value::Null);
+        proxy.drop_held_response();
+        let _ = release.join().unwrap();
+    });
+}
+
+#[test]
 fn a_lease_taken_during_a_whole_stack_delete_waits_for_it() {
     let harness = Harness::start();
     let bucket = harness.bucket();
