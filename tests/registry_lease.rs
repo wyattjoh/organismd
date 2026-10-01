@@ -349,6 +349,13 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
     })));
     assert_eq!(status, 201, "{staged}");
     let artifact = staged["id"].as_str().unwrap();
+    let (status, committed) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({ "artifact": artifact })),
+    );
+    assert_eq!(status, 200, "{committed}\n{}", daemon.logs());
+    assert_eq!(daemon.ingress("shop.test", "/"), (200, "ok".to_string()));
     bucket.put("shop/leftover", "Prefix data");
 
     // Hold cleanup after the Prefix is gone. While it is active a second
@@ -416,10 +423,11 @@ fn failure_before_the_delete_tombstone_keeps_the_app_live() {
     );
     create_app(&daemon, "shop");
     bucket.put("shop/leftover", "intact");
-    proxy.refuse_matching(Some("_organism/apps/shop.json"));
+    // The first PUT never reaches MinIO; the fallback repair succeeds, so
+    // returning the App to live operation is safe.
+    proxy.refuse_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 500, "{response}");
-    proxy.refuse_matching(None);
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
     let (status, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(status, 200);
@@ -438,6 +446,86 @@ fn failure_before_the_delete_tombstone_keeps_the_app_live() {
         daemon.request("GET", "/apps/shop", None).1["hosts"],
         json!(["new.test"])
     );
+}
+
+#[test]
+fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_only() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/leftover", "intact until tombstone is proved");
+
+    // The Registry accepted the tombstone, but its reply was lost. The
+    // fallback cannot be confirmed either: no cleanup may start and the
+    // in-memory App cannot return to live just because DELETE answered 500.
+    proxy.hold_first_response_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+    thread::scope(|scope| {
+        let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        wait_until("the tombstone response", NODE_TIMEOUT, || {
+            proxy.holding_response().then_some(())
+        });
+        let record: Value =
+            serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+        assert_eq!(record["deleting"], true, "{record}");
+        proxy.refuse_matching(Some("_organism/apps/shop.json"));
+        proxy.drop_held_response();
+        let (status, response) = delete.join().unwrap();
+        assert_eq!(status, 500, "{response}");
+    });
+    assert_eq!(
+        bucket.get("shop/leftover").as_deref(),
+        Some("intact until tombstone is proved")
+    );
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{app}");
+    assert_eq!(app["deleting"], true, "{app}");
+    assert!(
+        app["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["running"] == false),
+        "{app}"
+    );
+    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
+    // Without storage, retry cannot prove a tombstone and cannot destroy
+    // the Prefix; after recovery, it repairs the fallback and tombstones
+    // again before cleanup.
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{response}");
+    assert!(bucket.get("shop/leftover").is_some());
+    proxy.refuse_matching(None);
+    for (method, path, body) in [
+        (
+            "PATCH",
+            "/apps/shop",
+            Some(json!({ "hosts": ["new.test"] })),
+        ),
+        ("POST", "/apps/shop/tokens", None),
+        (
+            "POST",
+            "/apps/shop/celld",
+            Some(json!({ "args": ["diagnose"] })),
+        ),
+    ] {
+        let (status, response) = daemon.request(method, path, body);
+        assert_eq!(status, 409, "{method} {path}: {response}");
+    }
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleting"], true, "{record}");
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
 }
 
 #[test]

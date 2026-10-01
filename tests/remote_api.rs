@@ -8,6 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::process::Output;
 use std::time::Duration;
 
+use age::secrecy::ExposeSecret as _;
 use harness::{Daemon, DaemonConfig, Harness, TestBucket, process_alive, wait_until};
 use serde_json::{Value, json};
 
@@ -289,6 +290,60 @@ fn deleting_an_app_kills_its_operator_commands_first() {
     let response = deleting.join().unwrap();
     assert!(response.starts_with("HTTP/1.1 204"), "{response}");
     assert!(bucket.keys("shop").is_empty());
+}
+
+#[test]
+fn failed_delete_cancels_an_existing_operator_and_unroutes_a_served_host() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            secrets_identity: Some(identity),
+            ..DaemonConfig::default()
+        },
+    );
+    serving_app(&harness, &bucket, &daemon, "shop");
+    let (status, response) =
+        daemon.request("PUT", "/apps/shop/secrets", Some(json!({ "KEY": "value" })));
+    assert_eq!(status, 200, "{response}");
+    wait_until("the App to serve its Host", NODE_TIMEOUT, || {
+        let (status, body) = daemon.ingress("shop.test", "/");
+        (status == 200 && body == "hello from celld").then_some(())
+    });
+    let node = freeze_node(&daemon, "shop");
+    let mut client = start_kv_get(&daemon, "shop");
+    let command = wait_for_operator(&daemon, "kv");
+    proxy.refuse_matching(Some("_organism/secrets/shop"));
+
+    let deleting = std::thread::scope(|scope| {
+        let deleting = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        // The running command is cancelled even though cleanup will fail.
+        client.set_read_timeout(Some(KILL_TIMEOUT)).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.contains(r#"{"exit":137}"#), "{response}");
+        assert!(!process_alive(command));
+        thaw(node);
+        deleting.join().unwrap()
+    });
+    assert_eq!(deleting.0, 500, "{}", deleting.1);
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{app}");
+    assert_eq!(app["deleting"], true, "{app}");
+    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
+    let (status, response) = daemon.request(
+        "POST",
+        "/apps/shop/celld",
+        Some(json!({ "args": ["diagnose"] })),
+    );
+    assert_eq!(status, 409, "{response}");
 }
 
 #[test]

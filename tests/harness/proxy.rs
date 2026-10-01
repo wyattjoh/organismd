@@ -18,6 +18,8 @@ pub struct Proxy {
     held: Held,
     /// Answers the requests that mention these bytes with a 403.
     refused: Held,
+    /// Holds a response after its matching request reached MinIO.
+    response: Held,
 }
 
 #[derive(Clone, Default)]
@@ -48,14 +50,21 @@ impl Harness {
         let stalled = Arc::new(AtomicBool::new(false));
         let held = Held::default();
         let refused = Held::default();
-        let (state, holding, refusing) = (stalled.clone(), held.clone(), refused.clone());
+        let response = Held::default();
+        let (state, holding, refusing, answering) = (
+            stalled.clone(),
+            held.clone(),
+            refused.clone(),
+            response.clone(),
+        );
         thread::spawn(move || {
             for client in listener.incoming().map_while(Result::ok) {
                 let upstream = upstream.clone();
                 let stalled = state.clone();
                 let held = holding.clone();
                 let refused = refusing.clone();
-                thread::spawn(move || relay(client, &upstream, stalled, held, refused));
+                let response = answering.clone();
+                thread::spawn(move || relay(client, &upstream, stalled, held, refused, response));
             }
         });
         Proxy {
@@ -63,6 +72,7 @@ impl Harness {
             stalled,
             held,
             refused,
+            response,
         }
     }
 }
@@ -116,14 +126,45 @@ impl Proxy {
         self.held.holding.load(Ordering::SeqCst) > 0
     }
 
+    /// Holds the first reply to a request mentioning `needle`, after MinIO
+    /// processes the request. Dropping it simulates a committed write whose
+    /// caller cannot know whether it landed.
+    pub fn hold_first_response_matching(&self, needle: &str) {
+        self.response.forward.store(false, Ordering::SeqCst);
+        *self.response.needle.lock().unwrap() = Some(needle.as_bytes().to_vec());
+    }
+
+    pub fn holding_response(&self) -> bool {
+        self.response.holding.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn drop_held_response(&self) {
+        *self.response.needle.lock().unwrap() = None;
+        self.response.released.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Answers every request whose bytes contain `needle` with a 403, as a
     /// bucket that refuses writes to one object; `None` stops refusing.
     pub fn refuse_matching(&self, needle: Option<&str>) {
+        self.refused.first_only.store(false, Ordering::SeqCst);
         *self.refused.needle.lock().unwrap() = needle.map(|needle| needle.as_bytes().to_vec());
+    }
+
+    /// Refuses one matching request and permits the following repair write.
+    pub fn refuse_first_matching(&self, needle: &str) {
+        self.refused.first_only.store(true, Ordering::SeqCst);
+        *self.refused.needle.lock().unwrap() = Some(needle.as_bytes().to_vec());
     }
 }
 
-fn relay(client: TcpStream, upstream: &str, stalled: Arc<AtomicBool>, held: Held, refused: Held) {
+fn relay(
+    client: TcpStream,
+    upstream: &str,
+    stalled: Arc<AtomicBool>,
+    held: Held,
+    refused: Held,
+    response: Held,
+) {
     if stalled.load(Ordering::SeqCst) {
         wait_while_stalled(&stalled);
         let _ = client.shutdown(Shutdown::Both);
@@ -134,12 +175,31 @@ fn relay(client: TcpStream, upstream: &str, stalled: Arc<AtomicBool>, held: Held
     };
     let (client_in, server_in) = (client.try_clone().unwrap(), server.try_clone().unwrap());
     let ends = [client.try_clone().unwrap(), server.try_clone().unwrap()];
+    let targeted = Arc::new(AtomicBool::new(false));
     let reverse = {
         let stalled = stalled.clone();
         let ends = [client.try_clone().unwrap(), server.try_clone().unwrap()];
-        thread::spawn(move || pump(server_in, client, &stalled, None, &ends))
+        let response = response.clone();
+        let targeted = targeted.clone();
+        thread::spawn(move || {
+            pump(
+                server_in,
+                client,
+                &stalled,
+                None,
+                Some((&response, &targeted)),
+                &ends,
+            )
+        })
     };
-    pump(client_in, server, &stalled, Some((&held, &refused)), &ends);
+    pump(
+        client_in,
+        server,
+        &stalled,
+        Some((&held, &refused)),
+        Some((&response, &targeted)),
+        &ends,
+    );
     let _ = reverse.join();
 }
 
@@ -153,6 +213,7 @@ fn pump(
     mut to: TcpStream,
     stalled: &AtomicBool,
     requests: Option<(&Held, &Held)>,
+    response: Option<(&Held, &AtomicBool)>,
     ends: &[TcpStream; 2],
 ) {
     let mut buffer = [0; 64 * 1024];
@@ -166,9 +227,29 @@ fn pump(
             wait_while_stalled(stalled);
             break;
         }
+        if let Some((response, targeted)) = response {
+            if requests.is_some() && matches(response, &buffer[..read]) {
+                targeted.store(true, Ordering::SeqCst);
+                *response.needle.lock().unwrap() = None;
+            } else if requests.is_none() && targeted.load(Ordering::SeqCst) {
+                let released = response.released.load(Ordering::SeqCst);
+                response.holding.fetch_add(1, Ordering::SeqCst);
+                while response.released.load(Ordering::SeqCst) == released {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                response.holding.fetch_sub(1, Ordering::SeqCst);
+                if !response.forward.load(Ordering::SeqCst) {
+                    break;
+                }
+                targeted.store(false, Ordering::SeqCst);
+            }
+        }
         if let Some((_, refused)) = requests
             && matches(refused, &buffer[..read])
         {
+            if refused.first_only.load(Ordering::SeqCst) {
+                *refused.needle.lock().unwrap() = None;
+            }
             let body = "<Error><Code>AccessDenied</Code><Message>refused by the test proxy</Message></Error>";
             let mut client = &ends[0];
             let _ = write!(

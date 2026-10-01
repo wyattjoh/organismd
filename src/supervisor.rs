@@ -78,12 +78,14 @@ pub struct Supervisor {
     created: AtomicU64,
 }
 
-/// A tombstone remains delete-only after cleanup fails, but can be retried.
+/// A tombstone remains delete-only after cleanup fails. If its write or
+/// fallback repair is uncertain, cleanup must first establish a tombstone.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Deletion {
     Live,
     Active,
     Pending,
+    Uncertain,
 }
 
 struct Entry {
@@ -556,7 +558,7 @@ impl Supervisor {
             .map(|entry| (entry.managed_by.clone(), entry.created))
             .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        let (commit, operators, pending) = {
+        let (commit, operators, pending, uncertain) = {
             let mut apps = self.apps.lock().unwrap();
             let entry = apps
                 .get_mut(name)
@@ -572,9 +574,15 @@ impl Supervisor {
                 )));
             }
             let pending = entry.deletion == Deletion::Pending;
+            let uncertain = entry.deletion == Deletion::Uncertain;
             entry.deletion = Deletion::Active;
             entry.operators.send_replace(true);
-            (entry.commit.clone(), entry.operators.clone(), pending)
+            (
+                entry.commit.clone(),
+                entry.operators.clone(),
+                pending,
+                uncertain,
+            )
         };
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
         // Read after the Commit ends: no Node is replaced once deleting is set.
@@ -597,6 +605,13 @@ impl Supervisor {
         let marked = async {
             state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
             if !pending {
+                // An earlier tombstone write may have landed without its
+                // answer. Repair its live fallback before writing a fresh
+                // tombstone; never run destructive cleanup on an unproved
+                // Registry state.
+                if uncertain {
+                    self.finish_repair(name).await?;
+                }
                 self.write_record(&tombstone, claim.as_ref(), record)
                     .await?;
             }
@@ -604,13 +619,23 @@ impl Supervisor {
         }
         .await;
         if let Err(error) = marked {
+            let unrepaired = self.unrepaired.lock().unwrap().contains_key(name);
+            if (unrepaired || uncertain) && !pending {
+                // A tombstone may have landed. Stop the Nodes as well as
+                // blocking Ingress, and keep the delete active until they
+                // have stopped so a retry cannot overlap their drain.
+                futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve)))
+                    .await;
+            }
             if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
                 entry.deletion = if pending {
                     Deletion::Pending
+                } else if unrepaired || uncertain {
+                    Deletion::Uncertain
                 } else {
                     Deletion::Live
                 };
-                if !pending {
+                if entry.deletion == Deletion::Live {
                     entry.operators.send_replace(false);
                 }
             }
