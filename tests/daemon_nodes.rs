@@ -249,6 +249,17 @@ export default {{ fetch() {{
 "#
     );
     let version = commit_worker(&daemon, &code);
+    let startup_logs = daemon.logs();
+    let startup = startup_logs
+        .find("startup: normal Worker log")
+        .expect("Worker startup log");
+    let discovered = startup_logs
+        .find("organism: verified operator listener")
+        .expect("trusted Node listener discovery");
+    assert!(
+        startup < discovered,
+        "the spoof must precede discovery:\n{startup_logs}"
+    );
     let first = real_node(&daemon, &version, forged);
     let (code, body) = daemon.ingress("spoof.test", "/");
     assert_eq!((code, body.as_str()), (200, "spoof served"));
@@ -286,6 +297,14 @@ export default {{ fetch() {{
     assert_eq!(status, 200, "{shrunk}\n{}", daemon.logs());
     real_node(&daemon, &next, forged);
     let logs = daemon.logs();
+    assert!(
+        logs.contains("[spoof/0] organism: celld accepted Preserve shutdown"),
+        "the replacement may have fallen back to SIGTERM:\n{logs}"
+    );
+    assert!(
+        logs.contains("[spoof/1] organism: celld accepted Handoff shutdown"),
+        "the scale-down may have fallen back to SIGTERM:\n{logs}"
+    );
     assert!(logs.contains("[spoof] organism: draining Node 1"), "{logs}");
     assert!(
         logs.contains("[spoof/0] organism: node exited (exit status: 0)"),

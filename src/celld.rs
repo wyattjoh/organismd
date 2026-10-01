@@ -41,6 +41,9 @@ const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const STATE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound waiting for celld to accept a connected operator socket so its
+/// process can be verified before sending any privileged HTTP request.
+const OPERATOR_ACCEPT_TIMEOUT: Duration = Duration::from_millis(500);
 /// celld's public health endpoint, the only path it reserves.
 const HEALTH_PATH: &str = "/.well-known/celld/health";
 
@@ -436,6 +439,7 @@ impl Celld {
         let (exit_tx, exit) = watch::channel(None);
         let discovery = tokio::spawn(discover_operator(
             pid,
+            spec.id.clone(),
             spec.internal,
             internal_tx.clone(),
             exit.clone(),
@@ -604,10 +608,7 @@ impl Node {
     pub async fn reload(&self) -> anyhow::Result<String> {
         let internal = self.operator;
         let attempt = async {
-            if !owns_operator(self.pid, internal) {
-                bail!("the Node does not own its operator listener");
-            }
-            let stream = TcpStream::connect(internal).await?;
+            let stream = node_connection(self.pid, internal).await?;
             crate::http::request(stream, Method::POST, &internal.to_string(), "/reload", None).await
         };
         let (status, body) = tokio::time::timeout(RELOAD_TIMEOUT, attempt)
@@ -630,13 +631,13 @@ impl Node {
         }
         match (status.is_success(), reloaded.version) {
             (true, Some(version)) => {
-                self.internal_tx.send_if_modified(|current| {
-                    if current.is_some() {
-                        return false;
-                    }
-                    *current = Some(internal);
-                    true
-                });
+                if publish_operator(&self.internal_tx, internal) {
+                    log_line(
+                        false,
+                        &format!("[{}]", self.id.replace('.', "/")),
+                        &format!("organism: verified operator listener {internal}"),
+                    );
+                }
                 Ok(version)
             }
             _ => bail!(
@@ -652,10 +653,7 @@ impl Node {
             .internal()
             .context("its operator listener isn't up yet")?;
         let attempt = async {
-            if !owns_operator(self.pid, internal) {
-                bail!("the Node does not own its operator listener");
-            }
-            let stream = TcpStream::connect(internal).await?;
+            let stream = node_connection(self.pid, internal).await?;
             crate::http::request(stream, Method::GET, &internal.to_string(), "/state", None).await
         };
         let (status, body) = tokio::time::timeout(STATE_TIMEOUT, attempt)
@@ -753,12 +751,16 @@ impl Node {
             return;
         }
         let requested = match self.internal() {
-            Some(internal) if owns_operator(self.pid, internal) => {
-                request_shutdown(internal, mode).await
-            }
-            _ => false,
+            Some(internal) => request_shutdown(self.pid, internal, mode).await,
+            None => false,
         };
-        if !requested {
+        if requested {
+            log_line(
+                false,
+                &format!("[{}]", self.id.replace('.', "/")),
+                &format!("organism: celld accepted {mode:?} shutdown"),
+            );
+        } else {
             self.signal(libc::SIGTERM);
         }
         let mut exit = self.exit.clone();
@@ -828,13 +830,13 @@ pub enum Shutdown {
     Preserve,
 }
 
-async fn request_shutdown(internal: SocketAddr, mode: Shutdown) -> bool {
+async fn request_shutdown(pid: u32, internal: SocketAddr, mode: Shutdown) -> bool {
     let path = match mode {
         Shutdown::Handoff => "/shutdown",
         Shutdown::Preserve => "/shutdown?handoff=preserve",
     };
     let attempt = async {
-        let stream = TcpStream::connect(internal).await?;
+        let stream = node_connection(pid, internal).await?;
         let (status, _) =
             crate::http::request(stream, Method::POST, &internal.to_string(), path, None).await?;
         anyhow::Ok(status.is_success())
@@ -850,6 +852,7 @@ async fn request_shutdown(internal: SocketAddr, mode: Shutdown) -> bool {
 /// listener announcement. A failed bind exits through ordinary supervision.
 async fn discover_operator(
     pid: u32,
+    node_id: String,
     operator: SocketAddr,
     internal: watch::Sender<Option<SocketAddr>>,
     mut exit: watch::Receiver<Option<Option<ExitStatus>>>,
@@ -859,10 +862,7 @@ async fn discover_operator(
             return;
         }
         let attempt = async {
-            if !owns_operator(pid, operator) {
-                bail!("the Node does not own its operator listener");
-            }
-            let stream = TcpStream::connect(operator).await?;
+            let stream = node_connection(pid, operator).await?;
             let (status, body) =
                 crate::http::request(stream, Method::GET, &operator.to_string(), "/state", None)
                     .await?;
@@ -877,13 +877,13 @@ async fn discover_operator(
             tokio::time::timeout(STATE_TIMEOUT, attempt).await,
             Ok(Ok(true))
         ) {
-            internal.send_if_modified(|current| {
-                if current.is_some() {
-                    return false;
-                }
-                *current = Some(operator);
-                true
-            });
+            if publish_operator(&internal, operator) {
+                log_line(
+                    false,
+                    &format!("[{}]", node_id.replace('.', "/")),
+                    &format!("organism: verified operator listener {operator}"),
+                );
+            }
             return;
         }
         tokio::select! {
@@ -893,28 +893,83 @@ async fn discover_operator(
     }
 }
 
-/// Confirms that the selected TCP listener belongs to this Node rather than
-/// another process that took the port between selection and celld's bind (or
-/// after its exit). Linux exposes the listening socket's inode in the Node's
-/// network namespace and the Node's open descriptors under /proc.
+/// Publishes only once. A suppressed watch notification must not replace a
+/// previously established address.
+fn publish_operator(internal: &watch::Sender<Option<SocketAddr>>, operator: SocketAddr) -> bool {
+    internal.send_if_modified(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(operator);
+        true
+    })
+}
+
+/// Connect first, then prove the *accepted connection*, not just the
+/// listening port, belongs to the Node before sending any HTTP bytes. A
+/// different process can bind the same port after a listener check; the
+/// connected stream itself cannot switch to that process once verified.
+async fn node_connection(pid: u32, operator: SocketAddr) -> anyhow::Result<TcpStream> {
+    if !owns_operator(pid, operator) {
+        bail!("the Node does not own its operator listener");
+    }
+    let stream = TcpStream::connect(operator).await?;
+    let client = stream.local_addr()?;
+    let accepted = tokio::time::timeout(OPERATOR_ACCEPT_TIMEOUT, async {
+        loop {
+            if owns_socket(pid, operator, Some(client)) {
+                return true;
+            }
+            if !owns_operator(pid, operator) {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !accepted {
+        bail!("the Node did not accept its operator connection");
+    }
+    Ok(stream)
+}
+
+/// Linux exposes the socket inode, local/remote addresses and state in the
+/// Node's network namespace, and its open descriptors under /proc. Checking
+/// the accepted (ESTABLISHED) socket by both endpoint ports ensures a port
+/// rebind between the listener check and connect cannot redirect the request.
 fn owns_operator(pid: u32, operator: SocketAddr) -> bool {
+    owns_socket(pid, operator, None)
+}
+
+fn owns_socket(pid: u32, operator: SocketAddr, client: Option<SocketAddr>) -> bool {
     let SocketAddr::V4(address) = operator else {
         return false;
     };
     if *address.ip() != Ipv4Addr::LOCALHOST {
         return false;
     }
+    let remote = match client {
+        Some(SocketAddr::V4(peer)) if *peer.ip() == Ipv4Addr::LOCALHOST => {
+            format!("0100007F:{:04X}", peer.port())
+        }
+        Some(_) => return false,
+        None => String::new(),
+    };
     let Ok(sockets) = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")) else {
         return false;
     };
     let local = format!("0100007F:{:04X}", operator.port());
+    let state = if client.is_some() { "01" } else { "0A" };
     let inodes: Vec<&str> = sockets
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            (fields.get(1) == Some(&local.as_str()) && fields.get(3) == Some(&"0A"))
-                .then(|| fields.get(9).copied())
-                .flatten()
+            (fields.get(1) == Some(&local.as_str())
+                && fields.get(3) == Some(&state)
+                && (client.is_none() || fields.get(2) == Some(&remote.as_str())))
+            .then(|| fields.get(9).copied())
+            .flatten()
         })
         .collect();
     if inodes.is_empty() {
@@ -960,6 +1015,96 @@ pub fn log_line(stderr: bool, prefix: &str, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only run in a child of the peer-ownership test, never in a normal
+    /// test process. The separate pid stands in for a listener that rebound
+    /// a selected operator port after the original listener closed.
+    #[test]
+    fn foreign_operator_for_peer_check() {
+        let Ok(port) = std::env::var("ORGANISM_TEST_FOREIGN_OPERATOR_PORT") else {
+            return;
+        };
+        let listener =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap()))
+                .unwrap();
+        println!("foreign ready");
+        let (mut accepted, _) = listener.accept().unwrap();
+        println!("foreign accepted");
+        accepted
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut byte = [0];
+        assert_eq!(std::io::Read::read(&mut accepted, &mut byte).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_rebound_operator_port_is_not_a_node_connection() {
+        let original = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let operator = original.local_addr().unwrap();
+        let pid = std::process::id();
+        assert!(owns_operator(pid, operator));
+        drop(original);
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "celld::tests::foreign_operator_for_peer_check",
+                "--nocapture",
+            ])
+            .env(
+                "ORGANISM_TEST_FOREIGN_OPERATOR_PORT",
+                operator.port().to_string(),
+            )
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = async {
+            loop {
+                let line = output
+                    .next_line()
+                    .await?
+                    .context("foreign listener exited before bind")?;
+                if line == "foreign ready" {
+                    break;
+                }
+            }
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let stream = TcpStream::connect(operator).await.unwrap();
+        let accepted = async {
+            loop {
+                let line = output
+                    .next_line()
+                    .await?
+                    .context("foreign listener exited before accept")?;
+                if line == "foreign accepted" {
+                    break;
+                }
+            }
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), accepted)
+            .await
+            .unwrap()
+            .unwrap();
+        let client = stream.local_addr().unwrap();
+        assert!(owns_socket(child.id().unwrap(), operator, Some(client)));
+        assert!(!owns_socket(pid, operator, Some(client)));
+        drop(stream);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
 
     #[test]
     fn operator_args_keep_to_the_apps_fleet() {
