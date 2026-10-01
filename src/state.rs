@@ -6,17 +6,19 @@
 //!
 //! - `_organism/state/{stack}/{stage}/...`: legacy State and shadow writes
 //! - `_organism/state-baselines/{stack}/{stage}/...`: immutable legacy values
-//! - `_organism/state-journal/{stack}/{stage}/{nonce}.json`: immutable changes
+//! - `_organism/state-journal/{stack}/{stage}/{nonce}.json`: immutable stage snapshots
 //! - `_organism/stack-leases/{stack}/{stage}.json`: the Stack lease and the
-//!   accepted journal root, retained when the lease is released.
+//!   accepted snapshot id, retained when the lease is released.
 //!
 //! A resource write records its baseline before any shadow write, then
-//! creates an immutable journal entry and conditionally advances the Stack
-//! lease's accepted root. Reads resolve that root or the legacy baseline;
-//! an abandoned shadow or unreferenced journal entry is never visible.
-//! Stage tombstones use the same root. Bulk deletion never physically removes
-//! the legacy shadows, baselines, journal or retained lease roots: a late
-//! storage request must not regain authority through an absent-key window.
+//! creates an immutable snapshot and conditionally advances the Stack
+//! lease's accepted root. Reads resolve that snapshot in constant bucket
+//! requests, falling back to the baseline only for untouched legacy keys;
+//! an abandoned shadow or unreferenced snapshot is never visible.
+//! Stage tombstones clear the snapshot and disable legacy fallback. Bulk
+//! deletion never physically removes shadows, baselines, snapshots or
+//! retained lease roots: a late storage request must not regain authority
+//! through an absent-key window.
 //!
 //! A Stack lease names a TTL and an expiry, and runs out on its own unless
 //! its holder renews it. While organismd holds the Bucket lease it is the
@@ -31,7 +33,7 @@
 //! State-root commits use conditional writes and fresh nonces, so an old
 //! commit CAS cannot succeed again after lease handoff or identical payloads.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -60,12 +62,18 @@ const BASELINES: &str = "_organism/state-baselines";
 const JOURNAL: &str = "_organism/state-journal";
 const STAGE_TOMBSTONE: &str = "*";
 
-/// Immutable entry: only a root committed in the Stack lease record makes it
-/// visible. Entries from interrupted requests may remain unreferenced.
+/// Immutable materialized stage view. Only a root committed in the Stack
+/// lease record makes it visible. Interrupted candidates remain unreferenced.
+/// Missing entries in a cleared stage must not fall back to old shadow keys.
+#[derive(Default, Serialize, Deserialize)]
+struct StateSnapshot {
+    values: BTreeMap<String, StateValue>,
+    cleared: bool,
+}
+
+/// JSON `null` is a stored value, distinct from a logical deletion.
 #[derive(Serialize, Deserialize)]
-struct StateCommit {
-    previous: Option<String>,
-    key: String,
+struct StateValue {
     deleted: bool,
     value: Value,
 }
@@ -112,7 +120,7 @@ struct LeaseRecord {
     ttl_seconds: u64,
     /// Milliseconds since the Unix epoch.
     expires_at: u64,
-    /// Root of the accepted, immutable per-stage State journal. Preserved
+    /// Id of the accepted, immutable per-stage snapshot. Preserved
     /// across release and reacquisition, including daemon restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state_root: Option<String>,
@@ -905,9 +913,9 @@ impl Stacks {
         }
     }
 
-    /// Write an immutable candidate, then atomically publish its id by CAS
+    /// Write an immutable snapshot, then atomically publish its id by CAS
     /// of the Stack lease record. Renew/release never wait on a blocked
-    /// candidate or commit CAS; they race it and the loser retries or stops.
+    /// snapshot PUT or commit CAS; they race it and the loser retries or stops.
     async fn commit_state(
         &self,
         stack: &str,
@@ -950,14 +958,25 @@ impl Stacks {
             {
                 anyhow::bail!("the Stack lease expired before the State commit");
             }
+            let mut snapshot = self
+                .snapshot(stack, stage, record.state_root.as_deref())
+                .await?;
+            if key == STAGE_TOMBSTONE {
+                snapshot.values.clear();
+                snapshot.cleared = true;
+            } else {
+                // Retain explicit deletions: a missing entry could still
+                // refer to an untouched raw State key before the first clear.
+                snapshot.values.insert(
+                    key.clone(),
+                    StateValue {
+                        deleted: value.is_none(),
+                        value: value.cloned().unwrap_or(Value::Null),
+                    },
+                );
+            }
             let id = new_token()?;
-            let node = StateCommit {
-                previous: record.state_root.clone(),
-                key: key.clone(),
-                deleted: value.is_none(),
-                value: value.cloned().unwrap_or(Value::Null),
-            };
-            let bytes = serde_json::to_vec(&node)?;
+            let bytes = serde_json::to_vec(&snapshot)?;
             lease::guard(self.bucket.fence(), async {
                 self.bucket
                     .store()
@@ -1050,35 +1069,42 @@ impl Stacks {
         .await
     }
 
-    /// Resolve only generations reachable from the durable accepted root.
-    /// An abandoned write may still change the old State object, but it can
-    /// never change this root after a successor changes the lease record.
+    /// Read the accepted snapshot in one bucket GET, independent of the
+    /// number of writes. The lease root is the only publication point.
+    async fn snapshot(
+        &self,
+        stack: &str,
+        stage: &str,
+        root: Option<&str>,
+    ) -> anyhow::Result<StateSnapshot> {
+        let Some(id) = root else {
+            return Ok(StateSnapshot::default());
+        };
+        let bytes = self
+            .bucket
+            .get_path(&journal_path(stack, stage, id))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing committed State snapshot {id}"))?;
+        serde_json::from_slice(&bytes).context("parse the committed State snapshot")
+    }
+
+    /// An abandoned shadow cannot change the accepted snapshot. Untouched
+    /// keys in stages containing raw State still use their prepared baseline.
     async fn read(&self, stack: &str, stage: &str, path: &Path) -> Result<Option<Value>, Error> {
         let lease = self.stage_lease(stack, stage);
-        let mut root = match self.known(&lease, stack, stage).await? {
+        let root = match self.known(&lease, stack, stage).await? {
             Known::Held(record, _) => record.state_root,
             _ => None,
         };
-        let key = state_key(path);
-        while let Some(id) = root {
-            let node = self
-                .bucket
-                .get_path(&journal_path(stack, stage, &id))
-                .await
-                .map_err(Error::Internal)?
-                .ok_or_else(|| {
-                    Error::Internal(anyhow::anyhow!("missing committed State generation {id}"))
-                })?;
-            let node: StateCommit = serde_json::from_slice(&node)
-                .context("parse the committed State generation")
-                .map_err(Error::Internal)?;
-            if node.key == key {
-                return Ok((!node.deleted).then_some(node.value));
-            }
-            if node.key == STAGE_TOMBSTONE {
-                return Ok(None);
-            }
-            root = node.previous;
+        let snapshot = self
+            .snapshot(stack, stage, root.as_deref())
+            .await
+            .map_err(Error::Internal)?;
+        if let Some(value) = snapshot.values.get(&state_key(path)) {
+            return Ok((!value.deleted).then(|| value.value.clone()));
+        }
+        if snapshot.cleared {
+            return Ok(None);
         }
         if let Some(bytes) = self
             .bucket
