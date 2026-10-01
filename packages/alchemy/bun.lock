@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "spike-02",
+      "name": "@wyattjoh/organism-alchemy",
       "dependencies": {
         "@alchemy.run/cloudflare-runtime": "2.0.0-beta.79",
         "@effect/platform-bun": "4.0.0-rc.117",
