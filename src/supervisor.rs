@@ -78,12 +78,20 @@ pub struct Supervisor {
     created: AtomicU64,
 }
 
+/// A tombstone remains delete-only after cleanup fails, but can be retried.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deletion {
+    Live,
+    Active,
+    Pending,
+}
+
 struct Entry {
     app: App,
     /// The stack and stage that manage the App, if a create named them.
     managed_by: Option<ManagedBy>,
     nodes: Vec<Arc<Node>>,
-    deleting: bool,
+    deletion: Deletion,
     created: u64,
     /// The Version of the App's last Commit.
     version: Option<String>,
@@ -303,7 +311,7 @@ impl Supervisor {
         // share of the host counts every App.
         {
             let mut apps = self.apps.lock().unwrap();
-            for record in records.iter().filter(|record| !record.deleting) {
+            for record in &records {
                 let entry = Entry::new(record.clone(), Vec::new());
                 apps.insert(record.app.name.clone(), entry);
             }
@@ -320,16 +328,28 @@ impl Supervisor {
             }
             let name = record.app.name.clone();
             if record.deleting {
+                self.apps
+                    .lock()
+                    .unwrap()
+                    .get_mut(&name)
+                    .expect("tracked")
+                    .deletion = Deletion::Active;
                 match self.finish_delete(&record).await {
-                    Ok(()) => println!("organismd: finished deleting App {name}"),
+                    Ok(()) => {
+                        self.apps.lock().unwrap().remove(&name);
+                        println!("organismd: finished deleting App {name}");
+                    }
                     Err(error) => {
                         eprintln!(
                             "organismd: could not finish deleting App {name}; delete it again: {}",
                             error.message()
                         );
-                        // Without Nodes, so a retried delete can finish it.
-                        let entry = Entry::new(record, Vec::new());
-                        self.apps.lock().unwrap().insert(name, entry);
+                        self.apps
+                            .lock()
+                            .unwrap()
+                            .get_mut(&name)
+                            .expect("tracked")
+                            .deletion = Deletion::Pending;
                     }
                 }
                 continue;
@@ -536,7 +556,7 @@ impl Supervisor {
             .map(|entry| (entry.managed_by.clone(), entry.created))
             .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        let (commit, operators) = {
+        let (commit, operators, pending) = {
             let mut apps = self.apps.lock().unwrap();
             let entry = apps
                 .get_mut(name)
@@ -546,24 +566,23 @@ impl Supervisor {
             if entry.created != created {
                 return Err(replaced(name));
             }
-            if entry.deleting {
+            if entry.deletion == Deletion::Active {
                 return Err(Error::Conflict(format!(
                     "App {name} is already being deleted"
                 )));
             }
-            entry.deleting = true;
+            let pending = entry.deletion == Deletion::Pending;
+            entry.deletion = Deletion::Active;
             entry.operators.send_replace(true);
-            (entry.commit.clone(), entry.operators.clone())
+            (entry.commit.clone(), entry.operators.clone(), pending)
         };
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
         // Read after the Commit ends: no Node is replaced once deleting is set.
-        let Some((record, nodes)) = self
-            .apps
-            .lock()
-            .unwrap()
-            .get(name)
-            .map(|entry| (entry.record(), entry.nodes.clone()))
-        else {
+        let Some((record, nodes)) = self.apps.lock().unwrap().get(name).map(|entry| {
+            let mut record = entry.record();
+            record.deleting = pending;
+            (record, entry.nodes.clone())
+        }) else {
             return Err(Error::NotFound(format!("App {name} does not exist")));
         };
         // First, so a daemon that dies part-way finishes the delete when it
@@ -572,11 +591,28 @@ impl Supervisor {
             deleting: true,
             ..record.clone()
         };
-        let marked = (self.write_record(&tombstone, claim.as_ref(), record).await).map(|_| ());
+        // A retry already has a durable tombstone: never write a live
+        // fallback over it. Both paths recheck authority after the Commit
+        // lock wait, before cleanup can destroy anything.
+        let marked = async {
+            state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
+            if !pending {
+                self.write_record(&tombstone, claim.as_ref(), record)
+                    .await?;
+            }
+            Ok::<(), Error>(())
+        }
+        .await;
         if let Err(error) = marked {
             if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
-                entry.deleting = false;
-                entry.operators.send_replace(false);
+                entry.deletion = if pending {
+                    Deletion::Pending
+                } else {
+                    Deletion::Live
+                };
+                if !pending {
+                    entry.operators.send_replace(false);
+                }
             }
             return Err(error);
         }
@@ -590,8 +626,7 @@ impl Supervisor {
             if let Err(error) = removed {
                 // The Nodes are stopped; a retried delete finishes the job.
                 if let Some(entry) = apps.get_mut(name) {
-                    entry.deleting = false;
-                    entry.operators.send_replace(false);
+                    entry.deletion = Deletion::Pending;
                 }
                 return Err(error);
             }
@@ -630,7 +665,7 @@ impl Supervisor {
             deleted: true,
             ..tombstone.clone()
         };
-        self.write_record(&deleted, None, deleted.clone())
+        self.write_record(&deleted, None, tombstone.clone())
             .await
             .map(|_| ())
     }
@@ -714,7 +749,7 @@ impl Supervisor {
     fn check_live(&self, name: &str) -> Result<(), Error> {
         match self.apps.lock().unwrap().get(name) {
             None => Err(Error::NotFound(format!("App {name} does not exist"))),
-            Some(entry) if entry.deleting => {
+            Some(entry) if entry.deletion != Deletion::Live => {
                 Err(Error::Conflict(format!("App {name} is being deleted")))
             }
             Some(_) => Ok(()),
@@ -731,7 +766,7 @@ impl Supervisor {
         let entry = apps
             .get(name)
             .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
-        if entry.deleting {
+        if entry.deletion != Deletion::Live {
             return Err(Error::Conflict(format!("App {name} is being deleted")));
         }
         let child = self
@@ -856,7 +891,7 @@ impl Supervisor {
                 }
                 let Some(index) = apps
                     .get(&app)
-                    .filter(|entry| !entry.deleting)
+                    .filter(|entry| entry.deletion == Deletion::Live)
                     .and_then(|entry| entry.nodes.iter().position(|held| Arc::ptr_eq(held, &node)))
                 else {
                     return;
@@ -961,7 +996,7 @@ impl Error {
 /// Every App whose Nodes count against the host budget.
 fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
     apps.values()
-        .filter(|entry| !entry.deleting)
+        .filter(|entry| entry.deletion == Deletion::Live)
         .map(|entry| &entry.app)
 }
 
@@ -970,7 +1005,9 @@ fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
 fn claimants<'a>(apps: &'a BTreeMap<String, Entry>, host: &str) -> Vec<&'a Entry> {
     let mut claimants: Vec<&Entry> = apps
         .values()
-        .filter(|entry| !entry.deleting && entry.app.hosts.iter().any(|claim| claim == host))
+        .filter(|entry| {
+            entry.deletion == Deletion::Live && entry.app.hosts.iter().any(|claim| claim == host)
+        })
         .collect();
     claimants.sort_by_key(|entry| entry.created);
     claimants
@@ -988,7 +1025,7 @@ fn replaced(name: &str) -> Error {
 fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
     match apps.get(name) {
         None => Ok(()),
-        Some(existing) if existing.deleting => Err(Error::Conflict(format!(
+        Some(existing) if existing.deletion != Deletion::Live => Err(Error::Conflict(format!(
             "App {name} is still being deleted"
         ))),
         Some(_) => Err(Error::Conflict(format!("App {name} already exists"))),
@@ -1001,7 +1038,11 @@ impl Entry {
             app: record.app,
             managed_by: record.managed_by,
             nodes,
-            deleting: false,
+            deletion: if record.deleting {
+                Deletion::Pending
+            } else {
+                Deletion::Live
+            },
             created: record.created,
             version: record.version,
             stored: record.stored,
@@ -1018,7 +1059,7 @@ impl Entry {
             managed_by: self.managed_by.clone(),
             version: self.version.clone(),
             created: self.created,
-            deleting: false,
+            deleting: self.deletion != Deletion::Live,
             deleted: false,
             nonce: String::new(),
             stored: None,
@@ -1034,7 +1075,7 @@ impl Entry {
             memory_mb: self.app.memory_mb,
             placement_weight: self.app.placement_weight,
             env: self.app.env.clone(),
-            deleting: self.deleting,
+            deleting: self.deletion != Deletion::Live,
             version: self.version.clone(),
             nodes: self
                 .nodes

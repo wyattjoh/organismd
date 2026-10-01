@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 
-use super::{AppView, Error, Supervisor, replaced};
+use super::{AppView, Deletion, Error, Supervisor, replaced};
 use crate::app::Patch;
 use crate::celld::{Node, Shutdown, log_line};
 use crate::registry::Record;
@@ -83,7 +83,7 @@ impl Supervisor {
             let apps = self.apps.lock().unwrap();
             let entry = apps
                 .get(name)
-                .filter(|entry| !entry.deleting)
+                .filter(|entry| entry.deletion == Deletion::Live)
                 .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
             if entry.created != created {
                 return Err(replaced(name));
@@ -95,7 +95,7 @@ impl Supervisor {
             let apps = self.apps.lock().unwrap();
             let entry = apps
                 .get(name)
-                .filter(|entry| !entry.deleting)
+                .filter(|entry| entry.deletion == Deletion::Live)
                 .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
             let app = patch
                 .apply(&entry.app)
@@ -315,7 +315,7 @@ fn live_in<'a>(
     let entry = apps
         .get(name)
         .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
-    if entry.deleting {
+    if entry.deletion != Deletion::Live {
         return Err(Error::Conflict(format!("App {name} is being deleted")));
     }
     Ok(entry)

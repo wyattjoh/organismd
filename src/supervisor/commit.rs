@@ -454,7 +454,7 @@ impl Supervisor {
         let entry = apps
             .get_mut(name)
             .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
-        if entry.deleting {
+        if entry.deletion != super::Deletion::Live {
             return Err(Error::Conflict(format!("App {name} is being deleted")));
         }
         Ok(read(entry))

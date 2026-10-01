@@ -8,7 +8,8 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
-use harness::{DaemonConfig, Harness, TestBucket, process_alive, wait_until};
+use age::secrecy::ExposeSecret as _;
+use harness::{Daemon, DaemonConfig, Harness, TestBucket, process_alive, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -250,6 +251,193 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
     assert!(bucket.keys("shop").is_empty());
     assert_deleted(&bucket, "shop");
     assert!(process_alive(running_node(&second, "blog")));
+}
+
+/// A failed cleanup must keep its durable tombstone, including after restore.
+fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, token: &str, artifact: &str) {
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{app}");
+    assert_eq!(app["deleting"], true, "{app}");
+    assert!(
+        app["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["running"] == false)
+    );
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleting"], true, "{record}");
+    assert_ne!(record["deleted"], true, "{record}");
+    assert!(bucket.keys("shop").is_empty());
+    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
+    assert_eq!(
+        daemon.broker_request("/apps/shop/secrets", Some(token)).0,
+        401
+    );
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert!(status["hostConflicts"].as_array().unwrap().is_empty());
+
+    for (method, path, body) in [
+        (
+            "PATCH",
+            "/apps/shop",
+            Some(json!({ "hosts": ["revived.test"] })),
+        ),
+        (
+            "POST",
+            "/apps/shop/commit",
+            Some(json!({ "artifact": artifact })),
+        ),
+        (
+            "PUT",
+            "/apps/shop/secrets",
+            Some(json!({ "KEY": "revived" })),
+        ),
+        ("POST", "/apps/shop/tokens", None),
+        ("DELETE", "/apps/shop/tokens/unknown", None),
+        ("POST", "/apps/shop/tokens/cleanup", None),
+        (
+            "POST",
+            "/apps/shop/celld",
+            Some(json!({ "args": ["diagnose"] })),
+        ),
+    ] {
+        let (status, response) = daemon.request(method, path, body);
+        assert_eq!(status, 409, "{method} {path}: {response}");
+    }
+    let (status, response) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "shop", "hosts": ["shop.test"] })),
+    );
+    assert_eq!(status, 409, "{response}");
+    assert_eq!(
+        daemon.request("GET", "/apps/shop", None).1["deleting"],
+        true
+    );
+}
+
+#[test]
+fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        secrets_identity: Some(identity.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    create_app(&daemon, "shop");
+    let (status, _) = daemon.request(
+        "PUT",
+        "/apps/shop/secrets",
+        Some(json!({ "KEY": "original" })),
+    );
+    assert_eq!(status, 200);
+    let (status, issued) = daemon.request("POST", "/apps/shop/tokens", None);
+    assert_eq!(status, 201, "{issued}");
+    let token = issued["token"].as_str().unwrap();
+    let (status, staged) = daemon.request("POST", "/artifacts", Some(json!({
+        "module": { "name": "worker.js", "content": "export default { fetch() { return new Response('ok'); } };" },
+        "config": { "compatibility_date": "2026-09-01" }
+    })));
+    assert_eq!(status, 201, "{staged}");
+    let artifact = staged["id"].as_str().unwrap();
+    bucket.put("shop/leftover", "Prefix data");
+
+    // Hold cleanup after the Prefix is gone. While it is active a second
+    // DELETE must refuse; release the request into a fault to fail cleanup.
+    proxy.hold_matching("_organism/secrets/shop");
+    thread::scope(|scope| {
+        let deleting = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        wait_until("secret cleanup to start", NODE_TIMEOUT, || {
+            proxy.holding().then_some(())
+        });
+        assert!(bucket.keys("shop").is_empty());
+        let record: Value =
+            serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+        assert_eq!(record["deleting"], true, "{record}");
+        let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+        assert_eq!(status, 409, "{response}");
+        proxy.refuse_matching(Some("_organism/secrets/shop"));
+        proxy.release_held();
+        let (status, response) = deleting.join().unwrap();
+        assert_eq!(status, 500, "{response}");
+    });
+    assert_pending_delete(&daemon, &bucket, token, artifact);
+    assert!(!bucket.keys("_organism/secrets/shop").is_empty());
+
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config());
+    // Restore tries cleanup while the storage fault remains. Its API must
+    // never serve the tombstone as a live App, even before retry.
+    wait_until("failed restored cleanup", NODE_TIMEOUT, || {
+        daemon
+            .logs()
+            .contains("could not finish deleting App shop")
+            .then_some(())
+    });
+    assert_pending_delete(&daemon, &bucket, token, artifact);
+    proxy.refuse_matching(None);
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert!(bucket.keys("shop").is_empty());
+    assert!(bucket.keys("_organism/secrets/shop").is_empty());
+    assert_deleted(&bucket, "shop");
+    assert_eq!(daemon.request("GET", "/apps/shop", None).0, 404);
+    assert_eq!(
+        daemon.broker_request("/apps/shop/secrets", Some(token)).0,
+        401
+    );
+    create_app(&daemon, "shop");
+    assert_eq!(
+        daemon.broker_request("/apps/shop/secrets", Some(token)).0,
+        401
+    );
+}
+
+#[test]
+fn failure_before_the_delete_tombstone_keeps_the_app_live() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/leftover", "intact");
+    proxy.refuse_matching(Some("_organism/apps/shop.json"));
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{response}");
+    proxy.refuse_matching(None);
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200);
+    assert_eq!(app["deleting"], false, "{app}");
+    assert_ne!(
+        serde_json::from_str::<Value>(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap()["deleting"],
+        true
+    );
+    let (status, response) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "hosts": ["new.test"] })),
+    );
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(
+        daemon.request("GET", "/apps/shop", None).1["hosts"],
+        json!(["new.test"])
+    );
 }
 
 #[test]
