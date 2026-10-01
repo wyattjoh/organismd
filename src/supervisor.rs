@@ -144,6 +144,9 @@ struct Entry {
     /// Only the Registry tombstone grants authority to retry cleanup.
     retry_delay: Duration,
     cleanup_failures: u64,
+    /// Invalidates a sleeping retry when a manual DELETE or later failure
+    /// takes ownership of this App's cleanup.
+    cleanup_generation: u64,
 }
 
 /// A running celld operator command. Deleting its App kills it, and waits
@@ -614,7 +617,18 @@ impl Supervisor {
     /// the lease is live and its stack and stage manage the App, checked
     /// before the App is marked deleting and again once the Commit ends.
     pub async fn delete(self: &Arc<Self>, name: &str, claim: Option<Claim>) -> Result<(), Error> {
-        self.delete_incarnation(name, claim, None).await
+        // The daemon owns the operation once it starts. Dropping the HTTP
+        // request must not abandon an Active App after its durable tombstone
+        // was written (or leave an ambiguous tombstone write unrepaired).
+        let supervisor = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            supervisor
+                .delete_incarnation(&name, claim, None, None)
+                .await
+        })
+        .await
+        .map_err(|error| Error::Internal(error.into()))?
     }
 
     async fn delete_incarnation(
@@ -622,6 +636,7 @@ impl Supervisor {
         name: &str,
         claim: Option<Claim>,
         expected_created: Option<u64>,
+        expected_generation: Option<u64>,
     ) -> Result<(), Error> {
         let (managed_by, created) = self
             .apps
@@ -650,9 +665,17 @@ impl Supervisor {
                     "App {name} is already being deleted"
                 )));
             }
+            if expected_generation.is_some_and(|expected| {
+                entry.deletion != Deletion::Pending || entry.cleanup_generation != expected
+            }) {
+                return Err(Error::Conflict(format!(
+                    "App {name}'s cleanup retry was superseded"
+                )));
+            }
             let pending = entry.deletion == Deletion::Pending;
             let uncertain = entry.deletion == Deletion::Uncertain;
             entry.deletion = Deletion::Active;
+            entry.cleanup_generation = entry.cleanup_generation.wrapping_add(1);
             entry.operators.send_replace(true);
             (
                 entry.commit.clone(),
@@ -758,16 +781,21 @@ impl Supervisor {
     /// incarnation, and DELETE's Active transition arbitrates with manual
     /// retries. No timer is installed for an uncertain tombstone.
     fn schedule_cleanup(self: &Arc<Self>, name: &str, created: u64, error: &Error) {
-        let (delay, report) = {
+        let (delay, report, generation) = {
             let mut apps = self.apps.lock().unwrap();
             let Some(entry) = apps.get_mut(name).filter(|entry| entry.created == created) else {
                 return;
             };
             entry.deletion = Deletion::Pending;
+            entry.cleanup_generation = entry.cleanup_generation.wrapping_add(1);
             entry.cleanup_failures += 1;
             let delay = entry.retry_delay;
             entry.retry_delay = next_cleanup_delay(delay);
-            (delay, entry.cleanup_failures.is_power_of_two())
+            (
+                delay,
+                entry.cleanup_failures.is_power_of_two(),
+                entry.cleanup_generation,
+            )
         };
         if report {
             eprintln!(
@@ -791,7 +819,9 @@ impl Supervisor {
                     .unwrap()
                     .get(&name)
                     .is_some_and(|entry| {
-                        entry.created == created && entry.deletion == Deletion::Pending
+                        entry.created == created
+                            && entry.deletion == Deletion::Pending
+                            && entry.cleanup_generation == generation
                     })
             {
                 return;
@@ -801,7 +831,7 @@ impl Supervisor {
             tokio::select! {
                 _ = supervisor.cleanup_stop.cancelled() => {}
                 _ = supervisor.registry.fence().cancelled() => {}
-                _ = supervisor.delete_incarnation(&name, None, Some(created)) => {}
+                _ = supervisor.delete_incarnation(&name, None, Some(created), Some(generation)) => {}
             }
         });
     }
@@ -1275,6 +1305,7 @@ impl Entry {
             operators: watch::Sender::new(false),
             retry_delay: CLEANUP_FIRST_DELAY,
             cleanup_failures: 0,
+            cleanup_generation: 0,
         }
     }
 

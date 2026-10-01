@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
 use harness::{Daemon, DaemonConfig, Harness, TestBucket, process_alive, wait_until};
@@ -391,6 +391,102 @@ fn a_failed_cleanup_retries_without_another_delete() {
         || (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(()),
     );
     assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
+}
+
+#[test]
+fn disconnecting_after_a_durable_tombstone_does_not_strand_cleanup() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/leftover", "intact");
+    proxy.hold_matching("list-type=2");
+    let mut request = UnixStream::connect(&daemon.socket).unwrap();
+    write!(
+        request,
+        "DELETE /apps/shop HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    )
+    .unwrap();
+    wait_until("cleanup after the durable tombstone", NODE_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleting"], true, "{record}");
+    drop(request);
+    // The disconnected request's first attempt fails. Its daemon-owned
+    // operation must release Active and schedule a retry without a client.
+    proxy.refuse_matching(Some("list-type=2"));
+    proxy.release_held();
+    wait_until("cleanup failure after disconnect", NODE_TIMEOUT, || {
+        daemon
+            .logs()
+            .contains("could not finish deleting App shop")
+            .then_some(())
+    });
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
+    proxy.refuse_matching(None);
+    wait_until("cleanup without another DELETE", NODE_TIMEOUT, || {
+        (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
+    assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
+}
+
+#[test]
+fn a_manual_failure_supersedes_an_older_retry_timer() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/leftover", "intact");
+    proxy.refuse_matching(Some("list-type=2"));
+    assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
+    wait_until("first automatic failure", NODE_TIMEOUT, || {
+        (daemon
+            .logs()
+            .matches("could not finish deleting App shop")
+            .count()
+            >= 2)
+            .then_some(())
+    });
+    let automatic_failure = Instant::now();
+    // A manual retry fails before the pending two-second timer fires. Its
+    // new four-second deadline replaces the earlier one.
+    assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
+    assert!(automatic_failure.elapsed() < Duration::from_secs(2));
+    proxy.refuse_matching(None);
+    proxy.hold_matching("list-type=2");
+    thread::sleep(Duration::from_millis(2500).saturating_sub(automatic_failure.elapsed()));
+    assert!(
+        !proxy.holding(),
+        "the superseded timer started cleanup early"
+    );
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
+    wait_until("the manual failure's own retry", NODE_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 409, "{response}");
+    proxy.release_held();
+    wait_until("automatic cleanup finishes", NODE_TIMEOUT, || {
+        (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
     assert_deleted(&bucket, "shop");
 }
 
@@ -875,6 +971,9 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
         .get("_organism/apps/shop.json")
         .expect("shop's record");
     let mut keys = bucket.keys("shop");
+    // celld may write a probe range while the Node starts, independently of
+    // App deletion. Compare the App's keys, not those transient probe keys.
+    keys.retain(|key| !key.starts_with("shop/probe/"));
     keys.sort();
 
     // The bucket stops answering organismd, so its lease renewals hang until
@@ -910,6 +1009,7 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
     thread::sleep(Duration::from_secs(1));
     assert_eq!(bucket.get("_organism/apps/shop.json"), Some(record));
     let mut after = bucket.keys("shop");
+    after.retain(|key| !key.starts_with("shop/probe/"));
     after.sort();
     assert_eq!(after, keys);
     drop(delete);
