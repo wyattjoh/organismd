@@ -68,6 +68,21 @@ jobs:
       - name: devenv test
         run: devenv test
 
+      # Preserve the runner's cgroup counters even when an integration test fails.
+      - name: Runner resource counters
+        if: always()
+        run: |
+          for counter in pids.max pids.current pids.events memory.max memory.current memory.events; do
+            path="/sys/fs/cgroup/$counter"
+            if [ -r "$path" ]; then
+              printf '%s: ' "$counter"
+              tr '\n' ' ' < "$path"
+              printf '\n'
+            fi
+          done
+          printf 'ulimit -u: '
+          ulimit -u
+
   # One stable check only passes when both the quick checks and full tests pass.
   ci-complete:
     needs: [fast, test]
