@@ -434,8 +434,11 @@ impl Supervisor {
     /// stands without the write, is written over it. Every write carries a
     /// fresh nonce and is conditional on the ETag last written, so the
     /// refused one, landing late, either lands first and is overwritten or
-    /// finds the record changed and fails. Should that restoring fail, the
-    /// App's writes are refused until it succeeds.
+    /// finds the record changed and fails. For an initial delete, a live
+    /// fallback is only safe when conditionally written against the original
+    /// version: a committed tombstone must never be replaced with live data.
+    /// If that proof fails, repair the tombstone instead. Should repair fail,
+    /// the App's writes are refused until it succeeds.
     async fn write_record(
         &self,
         record: &Record,
@@ -448,6 +451,7 @@ impl Supervisor {
         self.finish_repair(name).await?;
         let stored =
             (self.apps.lock().unwrap().get_mut(name)).and_then(|entry| entry.stored.take());
+        let previous = stored.clone();
         let what = format!("the Registry record of App {name} was written");
         let written = state::fence(claim, &what, async {
             (self.registry.put(record, stored).await).map_err(|error| match registry::changed(&error) {
@@ -460,6 +464,31 @@ impl Supervisor {
         .await;
         let (stored, unrepaired, written) = match written {
             Ok(version) => (Some(version.clone()), None, Ok(version)),
+            Err(error) if record.deleting && !fallback.deleting => {
+                // Only the *original* version proves the tombstone did not
+                // commit. A read-then-write fallback could overwrite a
+                // tombstone whose response was lost. If conditional repair
+                // fails or has no known version, establish a tombstone (or
+                // leave that repair pending), never restore a live App.
+                let live = match previous {
+                    Some(version) => self.registry.put(&fallback, Some(version)).await,
+                    None => Err(anyhow::anyhow!(
+                        "no pre-delete Registry version to prove live"
+                    )),
+                };
+                match live {
+                    Ok(version) => (Some(version), None, Err(error)),
+                    Err(_) => match self.repair(record).await {
+                        Ok(version) => (Some(version.clone()), None, Ok(version)),
+                        Err(failure) => {
+                            eprintln!(
+                                "organismd: could not ensure App {name}'s delete tombstone after an uncertain write; its next DELETE retries: {failure:#}"
+                            );
+                            (None, Some(record.clone()), Err(error))
+                        }
+                    },
+                }
+            }
             Err(error) => match self.repair(&fallback).await {
                 Ok(version) => (Some(version), None, Err(error)),
                 Err(failure) => {
@@ -606,13 +635,14 @@ impl Supervisor {
             state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
             if !pending {
                 // An earlier tombstone write may have landed without its
-                // answer. Repair its live fallback before writing a fresh
-                // tombstone; never run destructive cleanup on an unproved
-                // Registry state.
+                // answer. First complete any pending repair, then write a
+                // tombstone without a live fallback. The pending repair may
+                // also belong to a prior live change that never finished.
                 if uncertain {
                     self.finish_repair(name).await?;
                 }
-                self.write_record(&tombstone, claim.as_ref(), record)
+                let fallback = if uncertain { tombstone.clone() } else { record };
+                self.write_record(&tombstone, claim.as_ref(), fallback)
                     .await?;
             }
             Ok::<(), Error>(())

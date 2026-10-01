@@ -449,6 +449,69 @@ fn failure_before_the_delete_tombstone_keeps_the_app_live() {
 }
 
 #[test]
+fn a_committed_tombstone_with_a_lost_response_cannot_be_repaired_live() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            secrets_identity: Some(identity),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    let (status, response) = daemon.request(
+        "PUT",
+        "/apps/shop/secrets",
+        Some(json!({ "KEY": "original" })),
+    );
+    assert_eq!(status, 200, "{response}");
+    bucket.put("shop/leftover", "data");
+
+    // MinIO commits the tombstone but its response is lost. The fallback
+    // write itself is allowed through the proxy: it must not succeed by
+    // reading the new tombstone's ETag and putting a live record over it.
+    proxy.hold_first_response_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+    thread::scope(|scope| {
+        let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        wait_until("the committed tombstone response", NODE_TIMEOUT, || {
+            proxy.holding_response().then_some(())
+        });
+        let record: Value =
+            serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+        assert_eq!(record["deleting"], true, "{record}");
+        proxy.refuse_matching(Some("_organism/secrets/shop"));
+        proxy.drop_held_response();
+        let (status, response) = delete.join().unwrap();
+        assert_eq!(status, 500, "{response}");
+    });
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{app}");
+    assert_eq!(app["deleting"], true, "{app}");
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleting"], true, "{record}");
+    assert!(bucket.keys("shop").is_empty());
+    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
+    let (status, response) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "hosts": ["revived.test"] })),
+    );
+    assert_eq!(status, 409, "{response}");
+    proxy.refuse_matching(None);
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}");
+    assert_deleted(&bucket, "shop");
+}
+
+#[test]
 fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_only() {
     let harness = Harness::start();
     let bucket = harness.bucket();
