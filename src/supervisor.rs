@@ -51,8 +51,30 @@ fn next_cleanup_delay(delay: Duration) -> Duration {
 mod cleanup_tests {
     use super::*;
 
-    #[test]
-    fn a_delete_target_captured_before_spawn_refuses_a_replacement_on_first_poll() {
+    #[tokio::test]
+    async fn a_prepared_delete_refuses_a_replacement_before_its_first_poll() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = crate::config::Config::parse(&format!(
+            r#"{{"bucket":"test-delete","endpoint":"http://{}","ingress":{{"listen":"127.0.0.1:0"}},"celld":{{"version":"test"}},"budget":{{"memoryMb":2048,"placementWeight":64}}}}"#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let credentials = crate::config::Credentials {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+        };
+        let bucket = Bucket::new(&config, &credentials).unwrap();
+        let supervisor = Arc::new(Supervisor::new(
+            Celld::new(&config, credentials).unwrap(),
+            bucket.clone(),
+            config.bucket.clone(),
+            config.data_dir.clone(),
+            config.budget.clone(),
+            Registry::new(bucket.clone()),
+            Arc::new(Broker::new(bucket, None, None)),
+        ));
         let entry = |created| {
             let record: Record = serde_json::from_value(serde_json::json!({
                 "app": { "name": "shop", "hosts": [] },
@@ -61,18 +83,36 @@ mod cleanup_tests {
             .unwrap();
             Entry::new(record, Vec::new())
         };
-        let mut apps = BTreeMap::from([("shop".to_string(), entry(1))]);
-        let accepted = delete_target(&apps, "shop").ok().expect("App exists");
-        // No spawned task has been polled yet: the same name now resolves to
-        // a different App. The first-poll check uses the accepted target.
-        apps.insert("shop".to_string(), entry(2));
-        let at_first_poll = delete_target(&apps, "shop")
+        supervisor
+            .apps
+            .lock()
+            .unwrap()
+            .insert("shop".to_string(), entry(1));
+        // This is the production path used by delete() before it spawns the
+        // owned future. Do not poll that future until the name is reused.
+        let prepared = supervisor
+            .prepare_delete("shop", None)
             .ok()
-            .expect("replacement exists");
+            .expect("the old App exists");
+        supervisor
+            .apps
+            .lock()
+            .unwrap()
+            .insert("shop".to_string(), entry(2));
+        let result = tokio::time::timeout(Duration::from_secs(1), prepared)
+            .await
+            .expect("a stale DELETE must not contact the bucket");
         assert!(matches!(
-            check_delete_target("shop", accepted, at_first_poll),
+            result,
             Err(Error::Conflict(message)) if message.contains("deleted and created again")
         ));
+        assert!(supervisor.apps.lock().unwrap()["shop"].deletion == Deletion::Live);
+        assert!(
+            listener
+                .accept()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
+            "no tombstone request may reach storage"
+        );
     }
 
     #[test]
@@ -644,19 +684,27 @@ impl Supervisor {
         // The daemon owns the operation once it starts. Dropping the HTTP
         // request must not abandon an Active App after its durable tombstone
         // was written (or leave an ambiguous tombstone write unrepaired).
-        // Bind the request to the App it addressed before it can be queued
-        // behind another task. A replacement may take this name before the
-        // spawned task is first polled or finishes its Stack lease check.
+        tokio::spawn(self.prepare_delete(name, claim)?)
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
+    }
+
+    /// Captures the addressed App before the owned task can be scheduled.
+    /// This is synchronous: the returned future may not run until the name
+    /// has been reused, so it must carry the original incarnation with it.
+    fn prepare_delete(
+        self: &Arc<Self>,
+        name: &str,
+        claim: Option<Claim>,
+    ) -> Result<impl std::future::Future<Output = Result<(), Error>> + Send + 'static, Error> {
         let created = delete_target(&self.apps.lock().unwrap(), name)?;
         let supervisor = self.clone();
         let name = name.to_string();
-        tokio::spawn(async move {
+        Ok(async move {
             supervisor
                 .delete_incarnation(&name, claim, Some(created), None)
                 .await
         })
-        .await
-        .map_err(|error| Error::Internal(error.into()))?
     }
 
     async fn delete_incarnation(
