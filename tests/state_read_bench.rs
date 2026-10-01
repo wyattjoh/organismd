@@ -119,3 +119,68 @@ fn state_read_latency() {
         drop(bucket);
     }
 }
+
+#[test]
+#[ignore = "run explicitly with devenv MinIO; creates a disposable bucket"]
+fn mixed_raw_and_snapshot_listing_latency() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let stage = format!("/state/stacks/{STACK}/stages/mixed");
+    for index in 0..24 {
+        bucket.put(
+            &format!("_organism/state/{STACK}/mixed/resources/R{index:03}.json"),
+            &json!({ "status": if index == 0 { "replaced" } else { "created" } }).to_string(),
+        );
+    }
+    let (status, grant) = daemon.request(
+        "POST",
+        &format!("{stage}/lease"),
+        Some(json!({ "holder": "mixed-read-bench", "ttlSeconds": 3600 })),
+    );
+    assert_eq!(status, 201, "{grant}");
+    let (status, body) = daemon.request_with(
+        "PUT",
+        &format!("{stage}/resources/New"),
+        &[("Organism-Stack-Lease", grant["token"].as_str().unwrap())],
+        Some(json!({ "status": "replaced" })),
+    );
+    assert_eq!(status, 200, "{body}");
+    proxy.response_delay(Duration::from_millis(10));
+    for (operation, path, expected_count) in [
+        ("mixed_list", format!("{stage}/resources"), 25),
+        ("mixed_replaced", format!("{stage}/replaced-resources"), 2),
+    ] {
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for sample in 0..=SAMPLES {
+            let before = proxy.requests();
+            let answered = proxy.responses();
+            let started = Instant::now();
+            let (status, body) = daemon.request("GET", &path, None);
+            assert_eq!(status, 200, "{operation}: {body}");
+            assert_eq!(body.as_array().unwrap().len(), expected_count);
+            if sample > 0 {
+                samples.push((
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    proxy.requests() - before,
+                    proxy.responses() - answered,
+                ));
+            }
+        }
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!(
+            "{operation}: +10ms p50_ms/requests/responses={:?}, worst_of_5_ms/requests/responses={:?}",
+            samples[SAMPLES / 2],
+            samples[SAMPLES - 1]
+        );
+    }
+    drop(daemon);
+    drop(bucket);
+}

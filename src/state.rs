@@ -283,22 +283,26 @@ impl Stacks {
         }
         names.sort();
         names.dedup();
-        let mut live = Vec::new();
-        for name in names {
-            let fqn = decode(&name)?;
-            let path = resource(stack, stage, &fqn)?;
-            let value = if let Some(value) = snapshot.values.get(&state_key(&path)) {
-                (!value.deleted).then(|| value.value.clone())
-            } else if snapshot.cleared {
-                None
-            } else {
-                self.read_fallback(&path).await?
-            };
-            if let Some(value) = value {
-                live.push((fqn, value));
-            }
-        }
-        Ok(live)
+        let live: Vec<_> = futures::stream::iter(names)
+            .map(|name| {
+                let snapshot = &snapshot;
+                async move {
+                    let fqn = decode(&name)?;
+                    let path = resource(stack, stage, &fqn)?;
+                    let value = if let Some(value) = snapshot.values.get(&state_key(&path)) {
+                        (!value.deleted).then(|| value.value.clone())
+                    } else if snapshot.cleared {
+                        None
+                    } else {
+                        self.read_fallback(&path).await?
+                    };
+                    Ok::<_, Error>(value.map(|value| (fqn, value)))
+                }
+            })
+            .buffered(READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        Ok(live.into_iter().flatten().collect())
     }
 
     /// The resource's state, or `None` when there is none.
@@ -1010,7 +1014,29 @@ impl Stacks {
                         .map_ok(|meta| meta.location)
                         .try_collect()
                         .await?;
-                    snapshot.legacy_resources = listed.iter().any(|path| state_key(path) != key);
+                    for path in listed {
+                        if state_key(&path) == key {
+                            continue;
+                        }
+                        // A competing, uncommitted first write may have
+                        // prepared its shadow already. Its immutable baseline
+                        // distinguishes a real raw value from a new key whose
+                        // original value was absent.
+                        if let Some(bytes) = self.bucket.get_path(&baseline(&path)).await? {
+                            let original: Baseline = serde_json::from_slice(&bytes)
+                                .context("parse the State baseline")?;
+                            if !original.deleted {
+                                snapshot.legacy_resources = true;
+                                break;
+                            }
+                        } else if self.bucket.get_path(&path).await?.is_some() {
+                            // Raw JSON predates this mutation; even a shadow
+                            // marker without a baseline is ambiguous, so
+                            // conservatively keep the fallback.
+                            snapshot.legacy_resources = true;
+                            break;
+                        }
+                    }
                 }
                 // Retain explicit deletions: a missing entry could still
                 // refer to an untouched raw State key before the first clear.

@@ -823,6 +823,99 @@ fn legacy_values_resembling_state_envelopes_round_trip() {
 }
 
 #[test]
+fn abandoned_first_shadow_does_not_force_legacy_listing_after_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let token = acquire(&daemon, "dev", "first", 60);
+    let stale = format!("{STAGE}/resources/Stale");
+    let accepted = format!("{STAGE}/resources/Accepted");
+    let value = json!({"status": "replaced", "source": "accepted"});
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/state-journal/shop/dev/",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "PUT",
+                &stale,
+                &token,
+                Some(json!({"status": "replaced", "source": "stale"})),
+            )
+        });
+        wait_until("held first snapshot", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        assert_eq!(
+            with_lease(&daemon, "PUT", &accepted, &token, Some(value.clone())).0,
+            200
+        );
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &token, None).0,
+            204
+        );
+        assert_eq!(pending.join().unwrap().0, 409);
+    });
+    daemon.stop();
+    daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    proxy.forward_held();
+    wait_until("late snapshot answered", Duration::from_secs(10), || {
+        (proxy.forwarded_answers() > 0).then_some(())
+    });
+    // The first read on a restarted daemon also loads the Stack lease.
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!(["Accepted"])
+    );
+    for (path, expected) in [
+        (format!("{STAGE}/resources"), json!(["Accepted"])),
+        (format!("{STAGE}/replaced-resources"), json!([value])),
+    ] {
+        let before = proxy.requests();
+        assert_eq!(daemon.request("GET", &path, None), (200, expected));
+        assert_eq!(
+            proxy.requests() - before,
+            1,
+            "{path} must use only the accepted snapshot"
+        );
+    }
+    assert_eq!(daemon.request("GET", &stale, None).1, Value::Null);
+    let next = acquire(&daemon, "dev", "successor", 60);
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "DELETE",
+            "/state/stacks/shop?stage=dev",
+            &next,
+            None
+        )
+        .0,
+        204
+    );
+    assert_eq!(
+        daemon
+            .request("GET", &format!("{STAGE}/replaced-resources"), None)
+            .1,
+        json!([])
+    );
+}
+
+#[test]
 fn listing_keeps_untouched_raw_state_and_fences_deleted_generations() {
     let harness = Harness::start();
     let bucket = harness.bucket();
