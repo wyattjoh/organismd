@@ -160,6 +160,10 @@ fn commit(daemon: &Daemon, app: &str, artifact: &str) -> (u16, Value) {
 #[test]
 fn apps_serve_their_own_containers_and_a_delete_reaps_only_its_own() {
     if !engine_reachable("apps_serve_their_own_containers_and_a_delete_reaps_only_its_own") {
+        assert!(
+            std::env::var_os("ORGANISM_REQUIRE_CONTAINER_SERVING").is_none(),
+            "container serving is required but the engine is unreachable"
+        );
         return;
     }
     let harness = Harness::start();
@@ -192,6 +196,11 @@ fn apps_serve_their_own_containers_and_a_delete_reaps_only_its_own() {
             let Some(line) = known else {
                 panic!("App {app} answered {status}: {body}\n{logs}");
             };
+            if std::env::var_os("ORGANISM_REQUIRE_CONTAINER_SERVING").is_some() {
+                panic!(
+                    "container serving is required but celld can't fence its container bridges: {line}"
+                );
+            }
             eprintln!(
                 "SKIPPED apps_serve_their_own_containers_and_a_delete_reaps_only_its_own: the host's engine is reachable, but celld can't fence its container bridges here, so no container starts:\n{line}"
             );

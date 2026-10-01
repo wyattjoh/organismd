@@ -134,6 +134,9 @@ describe("a stock Container Durable Object", () => {
     "answers through Ingress, and a changed image tag redeploys",
     async () => {
       if (!engineReachable(name)) {
+        if (process.env.ORGANISM_REQUIRE_CONTAINER_SERVING) {
+          throw new Error("container serving is required but the engine is unreachable");
+        }
         return;
       }
       const before = await keys("_organism/artifacts");
@@ -162,6 +165,11 @@ describe("a stock Container Durable Object", () => {
         const known = hostCannotFence(app!.name);
         if (known === undefined) {
           throw new Error(`the container answered ${first.status}: ${first.body}`);
+        }
+        if (process.env.ORGANISM_REQUIRE_CONTAINER_SERVING) {
+          throw new Error(
+            `container serving is required but celld can't fence its container bridges: ${known}`,
+          );
         }
         console.warn(
           `SKIPPED ${name} (serving): the host's engine is reachable, but celld can't fence its container bridges here, so no container starts:\n${known}`,

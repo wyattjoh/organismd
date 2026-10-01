@@ -75,6 +75,66 @@ jobs:
           RUST_TEST_THREADS: "1"
         run: devenv test
 
+  # Informational: this probe has its own log even when the serving job skips.
+  # The smoke test uses celld's actual bridge fencing, not a Docker-only proxy.
+  container-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+      reason: ${{ steps.check.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.forgejo/actions/devenv
+        with:
+          agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
+      - name: Test probe classification
+        run: bash .forgejo/scripts/container-probe-test.sh
+      - name: Probe engine and celld bridge fencing
+        id: check
+        env:
+          ORGANISM_TEST_MEMORY_MB: "16384"
+          RUST_TEST_THREADS: "1"
+        run: timeout 25m devenv shell -- bash .forgejo/scripts/container-probe.sh
+
+  # Deliberately not in ci-complete's needs: container support is experimental.
+  container-serving:
+    needs: [container-probe]
+    if: needs.container-probe.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.forgejo/actions/devenv
+        with:
+          agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/organismctl/sccache
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'devenv.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/alchemy/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Rust and Alchemy container serving
+        env:
+          ORGANISM_REQUIRE_CONTAINER_SERVING: "1"
+          ORGANISM_STACK_TESTS: test/stack/containers.test.ts
+          ORGANISM_TEST_MEMORY_MB: "16384"
+          RUST_TEST_THREADS: "1"
+        run: |
+          timeout 2m devenv up -d
+          trap 'timeout 2m devenv down || echo "MinIO cleanup failed" >&2' EXIT
+          timeout 60m devenv shell -- bash -ec '
+            timeout 25m cargo test --test containers apps_serve_their_own_containers_and_a_delete_reaps_only_its_own -- --exact --nocapture
+            timeout 25m cargo test --test alchemy_stacks -- --nocapture
+          '
+
   # One stable check only passes when both the quick checks and full tests pass.
   ci-complete:
     needs: [fast, test]
