@@ -395,6 +395,114 @@ fn a_failed_cleanup_retries_without_another_delete() {
 }
 
 #[test]
+fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    create_app(&daemon, "shop");
+    bucket.put("shop/leftover", "intact");
+    proxy.refuse_matching(Some("prefix=shop%2F"));
+    let (code, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(code, 500, "{response}");
+
+    let observe = |daemon: &Daemon| {
+        let (code, app) = daemon.request("GET", "/apps/shop", None);
+        assert_eq!(code, 200, "{app}");
+        let (code, status) = daemon.request("GET", "/status", None);
+        assert_eq!(code, 200, "{status}");
+        let listed = status["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == "shop")
+            .unwrap();
+        assert_eq!(app["deleting"], true, "{app}");
+        assert_eq!(listed["cleanupError"], app["cleanupError"], "{status}");
+        assert_eq!(
+            listed["nextCleanupRetry"], app["nextCleanupRetry"],
+            "{status}"
+        );
+        assert!(
+            app["cleanupError"]
+                .as_str()
+                .unwrap()
+                .contains("delete Prefix shop"),
+            "{app}"
+        );
+        assert!(app["nextCleanupRetry"].as_u64().is_some(), "{app}");
+        app
+    };
+    let first = observe(&daemon);
+    let first_at = first["nextCleanupRetry"].as_u64().unwrap();
+    let second = wait_until(
+        "updated cleanup retry after another failure",
+        NODE_TIMEOUT,
+        || {
+            let app = observe(&daemon);
+            (app["nextCleanupRetry"].as_u64().unwrap() > first_at).then_some(app)
+        },
+    );
+    let second_at = second["nextCleanupRetry"].as_u64().unwrap();
+    wait_until("third cleanup failure", NODE_TIMEOUT, || {
+        let app = observe(&daemon);
+        (app["nextCleanupRetry"].as_u64().unwrap() > second_at).then_some(())
+    });
+    let reports = daemon
+        .logs()
+        .matches("could not finish deleting App shop")
+        .count();
+    assert_eq!(
+        reports,
+        2,
+        "duplicate failures are rate-limited: {}",
+        daemon.logs()
+    );
+    let text = daemon.organismctl(&["status"]);
+    assert!(text.status.success(), "{text:?}");
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("shop (deleting)"), "{text}");
+    assert!(
+        text.contains("shop: cleanup failed: ") && text.contains("retry in "),
+        "{text}"
+    );
+    let json = daemon.organismctl(&["status", "--json"]);
+    assert!(json.status.success(), "{json:?}");
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(json["apps"][0]["nextCleanupRetry"].is_u64(), "{json}");
+    // The diagnostics are never written into the Registry.
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert!(
+        record.get("cleanupError").is_none() && record.get("nextCleanupRetry").is_none(),
+        "{record}"
+    );
+
+    assert!(daemon.stop().success());
+    let restarted = harness.daemon_with(&bucket, config());
+    let restored = observe(&restarted);
+    assert!(restored["nextCleanupRetry"].as_u64().unwrap() > 0);
+    proxy.refuse_matching(None);
+    wait_until("restored cleanup completes", NODE_TIMEOUT, || {
+        (restarted.request("GET", "/apps/shop", None).0 == 404).then_some(())
+    });
+    let (_, status) = restarted.request("GET", "/status", None);
+    assert!(status["apps"].as_array().unwrap().is_empty(), "{status}");
+    create_app(&restarted, "shop");
+    let (_, new_app) = restarted.request("GET", "/apps/shop", None);
+    assert_eq!(new_app["deleting"], false);
+    assert_eq!(new_app["cleanupError"], Value::Null);
+    assert_eq!(new_app["nextCleanupRetry"], Value::Null);
+    let (_, status) = restarted.request("GET", "/status", None);
+    assert_eq!(status["apps"][0]["cleanupError"], Value::Null);
+    assert_eq!(status["apps"][0]["nextCleanupRetry"], Value::Null);
+}
+
+#[test]
 fn disconnecting_after_a_durable_tombstone_does_not_strand_cleanup() {
     let harness = Harness::start();
     let bucket = harness.bucket();

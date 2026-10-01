@@ -14,7 +14,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use object_store::UpdateVersion;
@@ -208,6 +208,9 @@ struct Entry {
     /// Only the Registry tombstone grants authority to retry cleanup.
     retry_delay: Duration,
     cleanup_failures: u64,
+    /// In-memory diagnostics only; the Registry tombstone grants delete authority.
+    cleanup_error: Option<String>,
+    next_cleanup_retry: Option<SystemTime>,
     /// Invalidates a sleeping retry when a manual DELETE or later failure
     /// takes ownership of this App's cleanup.
     cleanup_generation: u64,
@@ -247,6 +250,10 @@ pub struct AppView {
     pub placement_weight: Option<u64>,
     pub env: BTreeMap<String, String>,
     pub deleting: bool,
+    /// Latest cleanup failure for this incarnation, not durable authority.
+    pub cleanup_error: Option<String>,
+    /// Scheduled retry deadline in milliseconds since the Unix epoch.
+    pub next_cleanup_retry: Option<u64>,
     /// The Version of the App's last Commit.
     pub version: Option<String>,
     pub nodes: Vec<NodeView>,
@@ -749,6 +756,7 @@ impl Supervisor {
             let pending = entry.deletion == Deletion::Pending;
             let uncertain = entry.deletion == Deletion::Uncertain;
             entry.deletion = Deletion::Active;
+            entry.next_cleanup_retry = None;
             entry.cleanup_generation = entry.cleanup_generation.wrapping_add(1);
             entry.operators.send_replace(true);
             (
@@ -863,8 +871,11 @@ impl Supervisor {
             entry.deletion = Deletion::Pending;
             entry.cleanup_generation = entry.cleanup_generation.wrapping_add(1);
             entry.cleanup_failures += 1;
+            let message = error.message();
+            entry.cleanup_error = Some(message);
             let delay = entry.retry_delay;
             entry.retry_delay = next_cleanup_delay(delay);
+            entry.next_cleanup_retry = SystemTime::now().checked_add(delay);
             (
                 delay,
                 entry.cleanup_failures.is_power_of_two(),
@@ -1392,6 +1403,8 @@ impl Entry {
             operators: watch::Sender::new(false),
             retry_delay: CLEANUP_FIRST_DELAY,
             cleanup_failures: 0,
+            cleanup_error: None,
+            next_cleanup_retry: None,
             cleanup_generation: 0,
         }
     }
@@ -1420,6 +1433,12 @@ impl Entry {
             placement_weight: self.app.placement_weight,
             env: self.app.env.clone(),
             deleting: self.deletion != Deletion::Live,
+            cleanup_error: self.cleanup_error.clone(),
+            next_cleanup_retry: self.next_cleanup_retry.and_then(|at| {
+                at.duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+            }),
             version: self.version.clone(),
             nodes: self
                 .nodes

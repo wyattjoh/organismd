@@ -18,4 +18,4 @@ ADR 0007 makes destroying an App delete its Prefix and data. A durable delete to
 - Only a confirmed durable tombstone authorizes background cleanup. A retry must not act on a new App that later takes the same name, overlap an operator's retry, or continue after organismd loses its Bucket lease or stops.
 - `GET /apps/{name}` and status should expose the latest cleanup failure and next retry alongside the App's existing `deleting` flag; logs should report failures without flooding. On restart, tombstone restoration continues to resume cleanup.
 
-Automatic cleanup retry is implemented. Exposing the latest cleanup failure and next retry in App and Organism status remains separate work.
+Automatic cleanup retry and its App and Organism status diagnostics are implemented. `cleanupError` and `nextCleanupRetry` (Unix milliseconds) are ephemeral, reset for a recreated App, and never grant cleanup authority; the Registry tombstone remains authoritative. Failures are logged on power-of-two attempts rather than every attempt, while status always carries the latest full reason.
