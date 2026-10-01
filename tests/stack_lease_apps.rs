@@ -472,6 +472,60 @@ fn a_request_held_while_its_app_is_replaced_leaves_the_replacement_alone() {
 }
 
 #[test]
+fn lost_lease_cannot_repair_an_uncommitted_delete_into_a_tombstone() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let lease = Lease::take(&daemon, "dev", 60);
+    let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "{body}");
+    bucket.put("shop/leftover", "must survive");
+
+    // Drop the initial tombstone PUT after the lease is released, and
+    // refuse the first conditional live fallback. Without a Stack-lease
+    // fence, the next (unconditional) tombstone repair would succeed and
+    // allow this stale DELETE to destroy the Prefix.
+    let key = format!("PUT /{}/_organism/apps/shop.json", bucket.name);
+    proxy.hold_first_matching(&key);
+    let (status, body) = thread::scope(|scope| {
+        let deleting = scope.spawn(|| lease.request(&daemon, "DELETE", "/apps/shop", None));
+        wait_held(&proxy);
+        proxy.refuse_first_matching(&key);
+        lease.release(&daemon);
+        let result = deleting.join().unwrap();
+        proxy.release_held();
+        result
+    });
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(bucket.get("shop/leftover").as_deref(), Some("must survive"));
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_ne!(record["deleting"], true, "{record}");
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{app}");
+    assert_eq!(
+        app["deleting"], true,
+        "the uncertain App remains delete-only: {app}"
+    );
+    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
+    let (status, response) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "hosts": ["revived.test"] })),
+    );
+    assert_eq!(status, 409, "{response}");
+
+    let successor = Lease::take(&daemon, "dev", 60);
+    let (status, response) = successor.request(&daemon, "DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert!(bucket.keys("shop").is_empty());
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleted"], true, "{record}");
+}
+
+#[test]
 fn an_abandoned_create_landing_after_its_name_was_reused_and_deleted_never_resurrects() {
     let harness = Harness::start();
     let bucket = harness.bucket();

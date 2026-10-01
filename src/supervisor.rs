@@ -478,15 +478,25 @@ impl Supervisor {
                 };
                 match live {
                     Ok(version) => (Some(version), None, Err(error)),
-                    Err(_) => match self.repair(record).await {
-                        Ok(version) => (Some(version.clone()), None, Ok(version)),
-                        Err(failure) => {
-                            eprintln!(
-                                "organismd: could not ensure App {name}'s delete tombstone after an uncertain write; its next DELETE retries: {failure:#}"
-                            );
-                            (None, Some(record.clone()), Err(error))
+                    Err(_) => {
+                        // Unlike a live fallback, this repair commits a
+                        // delete. A lease lost during the first PUT cannot
+                        // authorize another, unleased tombstone write.
+                        match state::fence(claim, &what, async {
+                            self.repair(record).await.map_err(Error::Internal)
+                        })
+                        .await
+                        {
+                            Ok(version) => (Some(version.clone()), None, Ok(version)),
+                            Err(failure) => {
+                                eprintln!(
+                                    "organismd: could not ensure App {name}'s delete tombstone after an uncertain write; its next DELETE retries: {}",
+                                    failure.message()
+                                );
+                                (None, Some(record.clone()), Err(error))
+                            }
                         }
-                    },
+                    }
                 }
             }
             Err(error) => match self.repair(&fallback).await {
@@ -639,7 +649,10 @@ impl Supervisor {
                 // tombstone without a live fallback. The pending repair may
                 // also belong to a prior live change that never finished.
                 if uncertain {
-                    self.finish_repair(name).await?;
+                    state::fence(claim.as_ref(), "the delete tombstone was repaired", async {
+                        self.finish_repair(name).await
+                    })
+                    .await?;
                 }
                 let fallback = if uncertain { tombstone.clone() } else { record };
                 self.write_record(&tombstone, claim.as_ref(), fallback)
@@ -674,6 +687,15 @@ impl Supervisor {
         // Every Node goes at once and the Prefix with them, so there is no
         // one left to hand ownership to.
         futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve))).await;
+        // A tombstone can commit just before the lease is lost, including
+        // during the Node drain. Keep it delete-only for another authorized
+        // DELETE rather than removing the Prefix under a stale lease.
+        if let Err(error) = state::check_for(claim.as_ref(), name, managed_by.as_ref()).await {
+            if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+                entry.deletion = Deletion::Pending;
+            }
+            return Err(error);
+        }
 
         let removed = self.finish_delete(&tombstone).await;
         {
