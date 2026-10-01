@@ -47,6 +47,18 @@ pub struct Harness {
 }
 
 impl Harness {
+    /// Host budget for test Nodes. CI needs room for the shared job cgroup's
+    /// Nix and Cargo working set; local tests keep the smaller default.
+    pub fn memory_budget_mb() -> u64 {
+        env::var("ORGANISM_TEST_MEMORY_MB")
+            .map(|value| {
+                value
+                    .parse()
+                    .expect("ORGANISM_TEST_MEMORY_MB must be a number")
+            })
+            .unwrap_or(2048)
+    }
+
     /// Connects to the devenv MinIO service and waits until it serves requests.
     pub fn start() -> Self {
         let minio = Minio {

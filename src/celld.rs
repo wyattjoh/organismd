@@ -570,18 +570,12 @@ impl Node {
             let (status, _) =
                 crate::http::request(stream, Method::GET, &public.to_string(), HEALTH_PATH, None)
                     .await?;
-            anyhow::Ok(status)
+            anyhow::Ok(status.is_success())
         };
-        let result = tokio::time::timeout(HEALTH_TIMEOUT, attempt).await;
-        let healthy = matches!(&result, Ok(Ok(status)) if status.is_success());
-        if !healthy && (check <= 3 || check % 20 == 0) {
-            let detail = match &result {
-                Ok(Ok(status)) => format!("HTTP {status}"),
-                Ok(Err(error)) => format!("{error:#}"),
-                Err(error) => format!("{error}"),
-            };
-            eprintln!("[DEBUG-ci-health] {public}: {detail}");
-        }
+        let healthy = matches!(
+            tokio::time::timeout(HEALTH_TIMEOUT, attempt).await,
+            Ok(Ok(true))
+        );
         let mut health = self.health.lock().unwrap();
         if check > health.0 {
             *health = (check, healthy);

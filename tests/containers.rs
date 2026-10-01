@@ -281,7 +281,15 @@ fn an_app_cannot_set_the_container_engine() {
 fn a_commit_whose_containers_outgrow_the_nodes_is_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    // The 2048 MB budget makes two Apps too small for a basic container,
+    // regardless of the larger CI default used for serving tests.
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            budget_memory_mb: Some(2048),
+            ..DaemonConfig::default()
+        },
+    );
     create_app(
         &daemon,
         json!({ "name": "small", "hosts": ["small.test"], "memoryMb": 512 }),

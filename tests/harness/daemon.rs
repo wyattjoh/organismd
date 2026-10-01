@@ -25,6 +25,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// The parts of the daemon config a test can vary.
 pub struct DaemonConfig {
     pub celld_version: String,
+    /// Override the host budget for tests of a specific budget boundary.
+    pub budget_memory_mb: Option<u64>,
     /// The mode of the directory holding the API socket.
     pub socket_dir_mode: u32,
     /// The Bucket lease's TTL; unset keeps organismd's default.
@@ -53,6 +55,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             celld_version: CELLD_VERSION.to_string(),
+            budget_memory_mb: None,
             socket_dir_mode: 0o700,
             lease_ttl_seconds: None,
             endpoint: None,
@@ -207,7 +210,10 @@ impl Harness {
             "api": api,
             "ingress": { "listen": "127.0.0.1:0" },
             "celld": { "version": config.celld_version },
-            "budget": { "memoryMb": 2048, "placementWeight": 64 },
+            "budget": {
+                "memoryMb": config.budget_memory_mb.unwrap_or_else(Harness::memory_budget_mb),
+                "placementWeight": 64,
+            },
         });
         if config.secrets_identity.is_some() {
             let listen = config.secrets_listen.as_deref().unwrap_or("127.0.0.1:0");

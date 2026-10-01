@@ -238,7 +238,11 @@ fn an_app_scales_and_rolls_under_durable_object_traffic_without_a_failed_request
     let grown_pids = pids(&grown);
     assert_eq!(grown_pids.len(), 2, "{grown}");
     assert_ne!(grown_pids[0], first);
-    assert_eq!(grown["nodes"][0]["memoryMb"], 1024, "{grown}");
+    assert_eq!(
+        grown["nodes"][0]["memoryMb"],
+        Harness::memory_budget_mb() / 2,
+        "{grown}"
+    );
     assert_eq!(replacements(&daemon), 1);
 
     // A rolling change replaces both, one at a time.
@@ -286,10 +290,17 @@ fn an_app_scales_and_rolls_under_durable_object_traffic_without_a_failed_request
 
 #[test]
 fn apps_split_the_host_budget() {
-    // The harness's budget is 2048 MB and a placement weight of 64.
+    // Fix the smaller boundary so four pinned Nodes exceed the host budget,
+    // even when CI gives other tests room for its shared cgroup working set.
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            budget_memory_mb: Some(2048),
+            ..DaemonConfig::default()
+        },
+    );
     let pinned = create(
         &daemon,
         json!({ "name": "pinned", "hosts": ["pinned.test"], "memoryMb": 512, "placementWeight": 1 }),
