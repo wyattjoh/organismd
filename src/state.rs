@@ -53,8 +53,8 @@ use crate::supervisor::Error;
 
 const STATE: &str = "_organism/state";
 const LEASES: &str = "_organism/stack-leases";
-/// Reserved internal envelope key; existing raw JSON is otherwise read as-is.
-const ENVELOPE: &str = "_organismStateV1";
+/// Not valid JSON: no legacy JSON value can be mistaken for this format.
+const GENERATION_MAGIC: &[u8] = b"ORGANISM_STATE_V1\n";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,8 +62,7 @@ struct StateGeneration {
     nonce: String,
     #[serde(default)]
     deleted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<Value>,
+    value: Value,
 }
 
 /// The version of Alchemy's state store contract this service implements
@@ -625,11 +624,10 @@ impl Stacks {
         let generation = StateGeneration {
             nonce: new_token()?,
             deleted: value.is_none(),
-            value: value.cloned(),
+            value: value.cloned().unwrap_or(Value::Null),
         };
-        let mut envelope = serde_json::Map::new();
-        envelope.insert(ENVELOPE.to_string(), serde_json::to_value(generation)?);
-        let body = serde_json::to_vec(&envelope).context("encode the state generation")?;
+        let mut body = GENERATION_MAGIC.to_vec();
+        body.extend(serde_json::to_vec(&generation).context("encode the state generation")?);
         let store = self.bucket.store();
         let mode = match store.head(path).await {
             Ok(meta) => PutMode::Update(UpdateVersion {
@@ -668,24 +666,16 @@ impl Stacks {
         let Some(body) = self.bucket.get_path(path).await.map_err(Error::Internal)? else {
             return Ok(None);
         };
-        let value: Value = serde_json::from_slice(&body)
-            .with_context(|| format!("parse {path}"))
-            .map_err(Error::Internal)?;
-        let Some(generation) = value
-            .as_object()
-            .filter(|object| object.len() == 1)
-            .and_then(|object| object.get(ENVELOPE))
-        else {
+        let Some(encoded) = body.strip_prefix(GENERATION_MAGIC) else {
+            let value = serde_json::from_slice(&body)
+                .with_context(|| format!("parse legacy State at {path}"))
+                .map_err(Error::Internal)?;
             return Ok(Some(value));
         };
-        let generation: StateGeneration = serde_json::from_value(generation.clone())
+        let generation: StateGeneration = serde_json::from_slice(encoded)
             .with_context(|| format!("parse the state generation at {path}"))
             .map_err(Error::Internal)?;
-        Ok(if generation.deleted {
-            None
-        } else {
-            generation.value
-        })
+        Ok((!generation.deleted).then_some(generation.value))
     }
 
     /// The decoded names of the segments directly under `prefix`.

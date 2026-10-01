@@ -518,6 +518,101 @@ fn a_late_resource_delete_cannot_erase_a_successor_even_after_restart() {
     );
 }
 
+// Known P1: a conditional write can land after the lease is released but
+// before any successor changes its ETag. Keep the real-daemon reproduction
+// ready for the durable prepared-write/commit-pointer fix; it must be
+// unignored before claiming the State handoff is safe.
+#[test]
+#[ignore = "known P1: a refused write can land before the successor's first write"]
+fn held_delete_before_successor_write_never_becomes_visible() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let resource = format!("{STAGE}/resources/Worker");
+    let first = acquire(&daemon, "dev", "first", 60);
+    let original = json!({"status": "created"});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &first, Some(original.clone())).0,
+        200
+    );
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/state/shop/dev/resources/Worker.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let deleting = scope.spawn(|| with_lease(&daemon, "DELETE", &resource, &first, None));
+        wait_until("held state deletion", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &first, None).0,
+            204
+        );
+        assert_eq!(deleting.join().unwrap().0, 409);
+    });
+    daemon.stop();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let _successor = acquire(&daemon, "dev", "successor", 60);
+    proxy.forward_held();
+    wait_until("late deletion answered", Duration::from_secs(10), || {
+        (proxy.forwarded_answers() > 0).then_some(())
+    });
+    assert_eq!(daemon.request("GET", &resource, None), (200, original));
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!(["Worker"])
+    );
+}
+
+#[test]
+fn legacy_values_resembling_state_envelopes_round_trip() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    let path = format!("{STAGE}/resources/Worker");
+    let key = "_organism/state/shop/dev/resources/Worker.json";
+    let token = acquire(&daemon, "dev", "first", 60);
+    for value in [
+        json!({"_organismStateV1": {"nonce": "legacy", "value": {"real": true}, "deleted": true}}),
+        json!({"_organismStateV1": "not an internal record"}),
+    ] {
+        bucket.put(key, &value.to_string());
+        assert_eq!(daemon.request("GET", &path, None), (200, value.clone()));
+        assert_eq!(
+            with_lease(&daemon, "PUT", &path, &token, Some(value.clone())).0,
+            200
+        );
+        assert_eq!(daemon.request("GET", &path, None), (200, value.clone()));
+        daemon.stop();
+        daemon = harness.daemon(&bucket);
+        assert_eq!(daemon.request("GET", &path, None), (200, value));
+    }
+    assert_eq!(
+        with_lease(&daemon, "PUT", &path, &token, Some(Value::Null)).0,
+        200
+    );
+    daemon.stop();
+    let daemon = harness.daemon(&bucket);
+    assert_eq!(daemon.request("GET", &path, None), (200, Value::Null));
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!(["Worker"])
+    );
+}
+
 #[test]
 fn late_writes_cannot_resurrect_a_recreated_resource_or_replace_output() {
     let harness = Harness::start();

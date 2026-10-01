@@ -8,7 +8,7 @@ import {
   expectSuccess,
   ingress,
   keys,
-  object,
+  read,
   stack,
   stackSource,
   unique,
@@ -126,10 +126,10 @@ describe("a Worker with static assets", () => {
       const { status, body: state } = await api("GET", `/${resource}`);
       expect(status).toBe(200);
       expect(state?.attr?.hash?.assets).toMatch(/^[0-9a-f]{64}$/);
-      const stored = await object(
+      const stored = await read(
         `_organism/state/OrganismTest/${site.stage}/resources/${encodeURIComponent("Api")}.json`,
       );
-      expect(JSON.stringify(stored)).not.toContain("version two");
+      expect(stored).not.toContain("version two");
     },
     DEPLOY_TIMEOUT,
   );
