@@ -395,10 +395,15 @@ fn a_slow_write_neither_holds_up_a_rival_nor_outlives_its_lease() {
             ..DaemonConfig::default()
         },
     );
-    let token = acquire(&daemon, "dev", "laptop", SHORT_TTL.as_secs());
+    let ttl = Duration::from_secs(6);
+    let token = acquire(&daemon, "dev", "laptop", ttl.as_secs());
 
-    // The bucket stops answering, so the write hangs in storage.
-    proxy.stall();
+    // Hold the already-sent State request, but leave the durable lease-root
+    // fence available so expiry can be recorded before the 409 response.
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/state/shop/dev/resources/Worker.json",
+        bucket.name
+    ));
     let started = Instant::now();
     let write = thread::scope(|scope| {
         let write = scope.spawn(|| {
@@ -410,7 +415,9 @@ fn a_slow_write_neither_holds_up_a_rival_nor_outlives_its_lease() {
                 Some(json!({})),
             )
         });
-        thread::sleep(Duration::from_millis(300));
+        wait_until("held resource write", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
         // A rival is refused at once rather than waiting on that write.
         let asked = Instant::now();
         let (status, body) = daemon.request(
@@ -430,7 +437,7 @@ fn a_slow_write_neither_holds_up_a_rival_nor_outlives_its_lease() {
         );
         write.join().unwrap()
     });
-    proxy.resume();
+    proxy.release_held();
 
     // The write is abandoned once the lease runs out under it.
     let (status, body) = write;
@@ -443,7 +450,7 @@ fn a_slow_write_neither_holds_up_a_rival_nor_outlives_its_lease() {
         "{body}"
     );
     assert!(
-        started.elapsed() < SHORT_TTL + Duration::from_secs(2),
+        started.elapsed() < ttl + Duration::from_secs(2),
         "{:?}",
         started.elapsed()
     );
@@ -518,12 +525,9 @@ fn a_late_resource_delete_cannot_erase_a_successor_even_after_restart() {
     );
 }
 
-// Known P1: a conditional write can land after the lease is released but
-// before any successor changes its ETag. Keep the real-daemon reproduction
-// ready for the durable prepared-write/commit-pointer fix; it must be
-// unignored before claiming the State handoff is safe.
+// A conditional shadow write may land after refusal; only a committed root
+// in the durable Stack lease record can make it visible.
 #[test]
-#[ignore = "known P1: a refused write can land before the successor's first write"]
 fn held_delete_before_successor_write_never_becomes_visible() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -565,11 +569,15 @@ fn held_delete_before_successor_write_never_becomes_visible() {
             ..DaemonConfig::default()
         },
     );
-    let _successor = acquire(&daemon, "dev", "successor", 60);
     proxy.forward_held();
     wait_until("late deletion answered", Duration::from_secs(10), || {
         (proxy.forwarded_answers() > 0).then_some(())
     });
+    assert_eq!(
+        daemon.request("GET", &resource, None),
+        (200, original.clone())
+    );
+    let _successor = acquire(&daemon, "dev", "successor", 60);
     assert_eq!(daemon.request("GET", &resource, None), (200, original));
     assert_eq!(
         daemon.request("GET", &format!("{STAGE}/resources"), None).1,
@@ -578,18 +586,206 @@ fn held_delete_before_successor_write_never_becomes_visible() {
 }
 
 #[test]
+fn a_delayed_commit_cannot_change_accepted_state_after_release() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let resource = format!("{STAGE}/resources/Worker");
+    let original = json!({"status": "created"});
+    let first = acquire(&daemon, "dev", "first", 60);
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &first, Some(original.clone())).0,
+        200
+    );
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/stack-leases/shop/dev.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let stale = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "PUT",
+                &resource,
+                &first,
+                Some(json!({"stale": true})),
+            )
+        });
+        wait_until("held State commit", Duration::from_secs(10), || {
+            proxy.holding().then_some(())
+        });
+        // Neither renewal nor release may wait for a blocked State CAS.
+        let start = Instant::now();
+        assert_eq!(
+            with_lease(&daemon, "PUT", &format!("{STAGE}/lease"), &first, None).0,
+            200
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &first, None).0,
+            204
+        );
+        assert_eq!(stale.join().unwrap().0, 409);
+    });
+    daemon.stop();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let _next = acquire(&daemon, "dev", "successor", 60);
+    proxy.forward_held();
+    wait_until(
+        "abandoned State root CAS answered",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 0).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, original));
+}
+
+#[test]
+fn an_expired_leases_delayed_commit_cannot_become_visible() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let resource = format!("{STAGE}/resources/Worker");
+    let first = acquire(&daemon, "dev", "first", 7);
+    let original = json!({"version": 1});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &first, Some(original.clone())).0,
+        200
+    );
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/stack-leases/shop/dev.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let stale = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "PUT",
+                &resource,
+                &first,
+                Some(json!({"stale": true})),
+            )
+        });
+        wait_until(
+            "held expiring State commit",
+            Duration::from_secs(10),
+            || proxy.holding().then_some(()),
+        );
+        assert_eq!(stale.join().unwrap().0, 409);
+    });
+    assert_eq!(
+        daemon.request("GET", &resource, None),
+        (200, original.clone())
+    );
+    daemon.stop();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let _next = acquire(&daemon, "dev", "second", 60);
+    proxy.forward_held();
+    wait_until(
+        "expired State CAS answered",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 0).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, original));
+}
+
+#[test]
+fn a_failed_state_commit_does_not_expose_its_prepared_value() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let resource = format!("{STAGE}/resources/Worker");
+    let first = acquire(&daemon, "dev", "first", 60);
+    let original = json!({"version": 1});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &first, Some(original.clone())).0,
+        200
+    );
+    proxy.refuse_matching(Some(&format!(
+        "PUT /{}/_organism/stack-leases/shop/dev.json",
+        bucket.name
+    )));
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "PUT",
+            &resource,
+            &first,
+            Some(json!({"version": 2}))
+        )
+        .0,
+        500
+    );
+    assert_eq!(
+        daemon.request("GET", &resource, None),
+        (200, original.clone())
+    );
+    daemon.stop();
+    proxy.refuse_matching(None);
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, original));
+    let current = json!({"version": 3});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &first, Some(current.clone())).0,
+        200
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, current));
+}
+
+#[test]
 fn legacy_values_resembling_state_envelopes_round_trip() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut daemon = harness.daemon(&bucket);
-    let path = format!("{STAGE}/resources/Worker");
-    let key = "_organism/state/shop/dev/resources/Worker.json";
     let token = acquire(&daemon, "dev", "first", 60);
-    for value in [
+    for (index, value) in [
         json!({"_organismStateV1": {"nonce": "legacy", "value": {"real": true}, "deleted": true}}),
         json!({"_organismStateV1": "not an internal record"}),
-    ] {
-        bucket.put(key, &value.to_string());
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = format!("{STAGE}/resources/Worker{index}");
+        let key = format!("_organism/state/shop/dev/resources/Worker{index}.json");
+        bucket.put(&key, &value.to_string());
         assert_eq!(daemon.request("GET", &path, None), (200, value.clone()));
         assert_eq!(
             with_lease(&daemon, "PUT", &path, &token, Some(value.clone())).0,
@@ -600,6 +796,7 @@ fn legacy_values_resembling_state_envelopes_round_trip() {
         daemon = harness.daemon(&bucket);
         assert_eq!(daemon.request("GET", &path, None), (200, value));
     }
+    let path = format!("{STAGE}/resources/Worker1");
     assert_eq!(
         with_lease(&daemon, "PUT", &path, &token, Some(Value::Null)).0,
         200
@@ -608,8 +805,8 @@ fn legacy_values_resembling_state_envelopes_round_trip() {
     let daemon = harness.daemon(&bucket);
     assert_eq!(daemon.request("GET", &path, None), (200, Value::Null));
     assert_eq!(
-        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
-        json!(["Worker"])
+        sorted(daemon.request("GET", &format!("{STAGE}/resources"), None).1),
+        ["Worker0", "Worker1"]
     );
 }
 
@@ -704,7 +901,7 @@ fn late_writes_cannot_resurrect_a_recreated_resource_or_replace_output() {
     let original = json!({"old": true});
     let replacement = json!({"new": true});
     assert_eq!(
-        with_lease(&daemon, "PUT", &output, &second, Some(original)).0,
+        with_lease(&daemon, "PUT", &output, &second, Some(original.clone())).0,
         200
     );
     proxy.hold_first_matching(&format!(
@@ -731,15 +928,16 @@ fn late_writes_cannot_resurrect_a_recreated_resource_or_replace_output() {
         assert_eq!(stale.join().unwrap().0, 409);
     });
     let third = acquire(&daemon, "dev", "third", 60);
-    assert_eq!(
-        with_lease(&daemon, "PUT", &output, &third, Some(replacement.clone())).0,
-        200
-    );
     proxy.forward_held();
     wait_until(
         "late output write answered",
         Duration::from_secs(10),
         || (proxy.forwarded_answers() > 1).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &output, None), (200, original));
+    assert_eq!(
+        with_lease(&daemon, "PUT", &output, &third, Some(replacement.clone())).0,
+        200
     );
     assert_eq!(daemon.request("GET", &output, None), (200, replacement));
 }

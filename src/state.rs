@@ -4,15 +4,18 @@
 //!
 //! Every stack, stage and resource FQN is one percent-encoded path segment:
 //!
-//! - `_organism/state/{stack}/{stage}/resources/{fqn}.json`: a resource's state
-//! - `_organism/state/{stack}/{stage}/output.json`: the stack's output
-//! - `_organism/stack-leases/{stack}/{stage}.json`: the Stack lease
+//! - `_organism/state/{stack}/{stage}/...`: legacy State and shadow writes
+//! - `_organism/state-baselines/{stack}/{stage}/...`: immutable legacy values
+//! - `_organism/state-journal/{stack}/{stage}/{nonce}.json`: immutable changes
+//! - `_organism/stack-leases/{stack}/{stage}.json`: the Stack lease and the
+//!   accepted journal root, retained when the lease is released.
 //!
-//! Current State objects carry a fresh nonce on every conditional write,
-//! including logical deletion. Legacy raw JSON objects are read unchanged and
-//! converted lazily on their next mutation. Resource tombstones are not
-//! reclaimed by individual deletion: removing one would let an abandoned
-//! conditional create land after deletion. Bulk deletion is fenced separately.
+//! A resource write records its baseline before any shadow write, then
+//! creates an immutable journal entry and conditionally advances the Stack
+//! lease's accepted root. Reads resolve that root or the legacy baseline;
+//! an abandoned shadow or unreferenced journal entry is never visible.
+//! Stage tombstones use the same root, which ticket 02 must reuse when
+//! hardening bulk deletion rather than physically reclaiming its history.
 //!
 //! A Stack lease names a TTL and an expiry, and runs out on its own unless
 //! its holder renews it. While organismd holds the Bucket lease it is the
@@ -23,10 +26,9 @@
 //! the lease its caller presents, then watches that lease while it runs,
 //! following renewals, and is abandoned the moment the lease expires, is
 //! released, or changes hands. Only a whole-stack delete excludes the
-//! stack's stage writes and lease acquisitions. Lease records and resource state are written with
-//! conditional writes, so a write that races something else writing the
-//! same object fails instead of overwriting it. Fresh nonces prevent the
-//! same JSON value from restoring an earlier ETag.
+//! stack's stage writes and lease acquisitions. Lease record transitions and
+//! State-root commits use conditional writes and fresh nonces, so an old
+//! commit CAS cannot succeed again after lease handoff or identical payloads.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -53,6 +55,25 @@ use crate::supervisor::Error;
 
 const STATE: &str = "_organism/state";
 const LEASES: &str = "_organism/stack-leases";
+const BASELINES: &str = "_organism/state-baselines";
+const JOURNAL: &str = "_organism/state-journal";
+const STAGE_TOMBSTONE: &str = "*";
+
+/// Immutable entry: only a root committed in the Stack lease record makes it
+/// visible. Entries from interrupted requests may remain unreferenced.
+#[derive(Serialize, Deserialize)]
+struct StateCommit {
+    previous: Option<String>,
+    key: String,
+    deleted: bool,
+    value: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Baseline {
+    deleted: bool,
+    value: Value,
+}
 /// Not valid JSON: no legacy JSON value can be mistaken for this format.
 const GENERATION_MAGIC: &[u8] = b"ORGANISM_STATE_V1\n";
 
@@ -90,6 +111,13 @@ struct LeaseRecord {
     ttl_seconds: u64,
     /// Milliseconds since the Unix epoch.
     expires_at: u64,
+    /// Root of the accepted, immutable per-stage State journal. Preserved
+    /// across release and reacquisition, including daemon restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_root: Option<String>,
+    /// Forces every lease transition to a distinct ETag, even at the same ms.
+    #[serde(default)]
+    nonce: String,
 }
 
 impl LeaseRecord {
@@ -153,7 +181,10 @@ impl Stacks {
     }
 
     pub async fn stacks(&self) -> Result<Vec<String>, Error> {
-        let names = self.children(&Path::from(STATE)).await?;
+        let mut names = self.children(&Path::from(STATE)).await?;
+        names.extend(self.children(&Path::from(BASELINES)).await?);
+        names.sort();
+        names.dedup();
         let live: Vec<_> = futures::stream::iter(names)
             .map(|stack| async move {
                 Ok::<_, Error>((!self.stages(&stack).await?.is_empty()).then_some(stack))
@@ -166,7 +197,10 @@ impl Stacks {
 
     pub async fn stages(&self, stack: &str) -> Result<Vec<String>, Error> {
         valid("stack", stack)?;
-        let names = self.children(&Path::from(STATE).join(stack)).await?;
+        let mut names = self.children(&Path::from(STATE).join(stack)).await?;
+        names.extend(self.children(&Path::from(BASELINES).join(stack)).await?);
+        names.sort();
+        names.dedup();
         let live: Vec<_> = futures::stream::iter(names)
             .map(|stage| async move {
                 let has_output = self.output(stack, &stage).await?.is_some();
@@ -182,36 +216,50 @@ impl Stacks {
     /// The FQN of every resource in the stage.
     pub async fn list(&self, stack: &str, stage: &str) -> Result<Vec<String>, Error> {
         let prefix = resources(stack, stage)?;
-        let listed: Vec<_> = self
+        let mut listed: Vec<_> = self
             .bucket
             .store()
             .list(Some(&prefix))
+            .map_ok(|meta| meta.location)
             .try_collect()
             .await
             .context("list the stage's resources")
             .map_err(Error::Internal)?;
-        let live: Vec<_> = futures::stream::iter(listed)
-            .map(|meta| async move {
-                let name = meta
-                    .location
-                    .filename()
-                    .and_then(|name| name.strip_suffix(".json"));
-                let Some(name) = name else { return Ok(None) };
-                let value = self.read(&meta.location).await?;
-                Ok::<_, Error>(value.map(|_| name.to_string()))
+        listed.extend(
+            self.bucket
+                .store()
+                .list(Some(&baseline(&prefix)))
+                .map_ok(|meta| meta.location)
+                .try_collect::<Vec<_>>()
+                .await
+                .context("list the stage's prepared resources")
+                .map_err(Error::Internal)?,
+        );
+        let mut names: Vec<_> = listed
+            .into_iter()
+            .filter_map(|path| {
+                path.filename()
+                    .and_then(|name| name.strip_suffix(".json"))
+                    .map(str::to_string)
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        let live: Vec<_> = futures::stream::iter(names)
+            .map(|name| async move {
+                let fqn = decode(&name)?;
+                let value = self.get(stack, stage, &fqn).await?;
+                Ok::<_, Error>(value.map(|_| fqn))
             })
             .buffered(READ_CONCURRENCY)
             .try_collect()
             .await?;
-        live.into_iter()
-            .flatten()
-            .map(|name| decode(&name))
-            .collect()
+        Ok(live.into_iter().flatten().collect())
     }
 
     /// The resource's state, or `None` when there is none.
     pub async fn get(&self, stack: &str, stage: &str, fqn: &str) -> Result<Option<Value>, Error> {
-        self.read(&resource(stack, stage, fqn)?).await
+        self.read(stack, stage, &resource(stack, stage, fqn)?).await
     }
 
     /// Every resource of the stage still in replacement cleanup.
@@ -238,8 +286,13 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
-        self.write(stack, stage, token, self.put_state(&path, Some(value)))
-            .await
+        self.write(
+            stack,
+            stage,
+            token,
+            self.commit_state(stack, stage, &path, token, Some(value)),
+        )
+        .await
     }
 
     pub async fn delete(
@@ -250,13 +303,18 @@ impl Stacks {
         token: Option<&str>,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
-        self.write(stack, stage, token, self.put_state(&path, None))
-            .await
+        self.write(
+            stack,
+            stage,
+            token,
+            self.commit_state(stack, stage, &path, token, None),
+        )
+        .await
     }
 
     /// The stack's output at the stage, or `None` when it has none.
     pub async fn output(&self, stack: &str, stage: &str) -> Result<Option<Value>, Error> {
-        self.read(&output(stack, stage)?).await
+        self.read(stack, stage, &output(stack, stage)?).await
     }
 
     pub async fn set_output(
@@ -267,8 +325,13 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = output(stack, stage)?;
-        self.write(stack, stage, token, self.put_state(&path, Some(value)))
-            .await
+        self.write(
+            stack,
+            stage,
+            token,
+            self.commit_state(stack, stage, &path, token, Some(value)),
+        )
+        .await
     }
 
     /// Deletes a stage's state, which needs its Stack lease. Deleting a whole
@@ -284,10 +347,13 @@ impl Stacks {
     ) -> Result<(), Error> {
         if let Some(stage) = stage {
             let prefix = stage_path(stack, stage)?;
-            return self
-                .write(stack, stage, token, self.bucket.delete_under(&prefix))
-                .await
-                .map(|_| ());
+            let action = async {
+                self.publish(stack, stage, STAGE_TOMBSTONE.to_string(), token, None)
+                    .await?;
+                self.bucket.delete_under(&prefix).await?;
+                Ok(())
+            };
+            return self.write(stack, stage, token, action).await;
         }
         valid("stack", stack)?;
         let Some(token) = token else {
@@ -341,7 +407,17 @@ impl Stacks {
                     "the Stack lease presented for deleting stack {stack} ran out before the delete finished; renew it more often"
                 )));
             }
-            deleted = self.bucket.delete_under(&prefix) => deleted,
+            deleted = async {
+                let mut stages = self.children(&prefix).await
+                    .map_err(|_| anyhow::anyhow!("list the stack's stages"))?;
+                stages.extend(self.children(&Path::from(BASELINES).join(stack)).await
+                    .map_err(|_| anyhow::anyhow!("list the stack's prepared stages"))?);
+                stages.sort(); stages.dedup();
+                for stage in stages {
+                    self.publish(stack, &stage, STAGE_TOMBSTONE.to_string(), None, None).await?;
+                }
+                self.bucket.delete_under(&prefix).await
+            } => deleted,
         };
         deleted
             .with_context(|| format!("delete stack {stack}"))
@@ -387,7 +463,7 @@ impl Stacks {
             return Err(held_by(stack, stage, &record, remaining));
         }
         let mode = match known {
-            Known::Held(_, version) => PutMode::Update(version),
+            Known::Held(_, ref version) => PutMode::Update(version.clone()),
             _ => PutMode::Create,
         };
         let token = new_token().map_err(Error::Internal)?;
@@ -396,6 +472,11 @@ impl Stacks {
             holder,
             ttl_seconds,
             expires_at: now_ms() + ttl.as_millis() as u64,
+            state_root: match &known {
+                Known::Held(old, _) => old.state_root.clone(),
+                _ => None,
+            },
+            nonce: new_token().map_err(Error::Internal)?,
         };
         self.write_lease(&lease, stack, stage, &path, record.clone(), mode)
             .await?;
@@ -413,23 +494,35 @@ impl Stacks {
         let path = lease_path(stack, stage)?;
         let lease = self.stage_lease(stack, stage);
         let _transition = lease.transition.lock().await;
-        let known = self.load(&lease, &path).await?;
-        let (record, version, _) = held(stack, stage, &known, token)?;
-        let record = LeaseRecord {
-            expires_at: now_ms() + record.ttl_seconds * 1000,
-            ..record
-        };
-        self.write_lease(
-            &lease,
-            stack,
-            stage,
-            &path,
-            record.clone(),
-            PutMode::Update(version),
-        )
-        .await?;
-        let token = token.expect("a held lease was presented").to_string();
-        Ok(grant(token, record))
+        loop {
+            let known = self.load(&lease, &path).await?;
+            let (record, version, _) = held(stack, stage, &known, token)?;
+            let record = LeaseRecord {
+                expires_at: now_ms() + record.ttl_seconds * 1000,
+                nonce: new_token().map_err(Error::Internal)?,
+                ..record
+            };
+            match self
+                .write_lease(
+                    &lease,
+                    stack,
+                    stage,
+                    &path,
+                    record.clone(),
+                    PutMode::Update(version),
+                )
+                .await
+            {
+                Ok(()) => {
+                    return Ok(grant(
+                        token.expect("a held lease was presented").to_string(),
+                        record,
+                    ));
+                }
+                Err(Error::Conflict(_)) => continue, // A concurrent State commit changed the root.
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Hands the lease back, so the next deploy can take it at once. State
@@ -443,15 +536,34 @@ impl Stacks {
         let path = lease_path(stack, stage)?;
         let lease = self.stage_lease(stack, stage);
         let _transition = lease.transition.lock().await;
-        let known = self.load(&lease, &path).await?;
-        held(stack, stage, &known, token)?;
-        // Nothing else changes the lease while its transition is held.
-        let removed = self.remove(&path).await;
-        lease.known.send_replace(match removed {
-            Ok(()) => Known::Absent,
-            Err(_) => Known::Unloaded,
-        });
-        removed.map_err(Error::Internal)
+        loop {
+            let known = self.load(&lease, &path).await?;
+            held(stack, stage, &known, token)?;
+            // Retain the accepted root when handing the lease back.
+            let Known::Held(record, version) = known else {
+                unreachable!()
+            };
+            let released = LeaseRecord {
+                expires_at: 0,
+                nonce: new_token().map_err(Error::Internal)?,
+                ..record
+            };
+            match self
+                .write_lease(
+                    &lease,
+                    stack,
+                    stage,
+                    &path,
+                    released,
+                    PutMode::Update(version),
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(Error::Conflict(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Runs `work` only if `token` names the stage's live Stack lease, as
@@ -473,10 +585,67 @@ impl Stacks {
         let token = digest(token.expect("a held lease was presented"));
         tokio::select! {
             biased;
-            () = lost(lease.known.subscribe(), &token) => Err(Error::Conflict(format!(
-                "the Stack lease of stack {stack} stage {stage} ran out before {what}; renew it more often"
-            ))),
+            () = lost(lease.known.subscribe(), &token) => {
+                // Expiry, unlike explicit release/acquisition, needs a
+                // durable CAS fence before answering 409: an already-sent
+                // State-root CAS could otherwise land in the absence window.
+                self.fence_expired(&lease, stack, stage, &token).await?;
+                Err(Error::Conflict(format!(
+                    "the Stack lease of stack {stack} stage {stage} ran out before {what}; renew it more often"
+                )))
+            },
             done = work => done,
+        }
+    }
+
+    async fn fence_expired(
+        &self,
+        lease: &StageLease,
+        stack: &str,
+        stage: &str,
+        token: &str,
+    ) -> Result<(), Error> {
+        let _transition = lease.transition.lock().await;
+        let path = lease_path(stack, stage)?;
+        let known = lease.known.borrow().clone();
+        let Known::Held(accepted, _) = &known else {
+            return match known {
+                Known::Unloaded => Err(Error::Internal(anyhow::anyhow!(
+                    "cannot confirm the expired Stack lease's State fence"
+                ))),
+                Known::Absent => Ok(()),
+                Known::Held(_, _) => unreachable!(),
+            };
+        };
+        if !accepted.names(token) || accepted.remaining().is_some() {
+            return Ok(());
+        }
+        // Preserve only the last generation this daemon acknowledged. A
+        // competing, abandoned commit may have landed without returning to
+        // its caller; it must not become the accepted root on expiration.
+        let root = accepted.state_root.clone();
+        loop {
+            let fresh = self.read_lease(&path).await?;
+            let Known::Held(record, version) = fresh else {
+                return Ok(());
+            };
+            if !record.names(token) || record.remaining().is_some() {
+                return Ok(());
+            }
+            let fenced = LeaseRecord {
+                expires_at: 0,
+                state_root: root.clone(),
+                nonce: new_token().map_err(Error::Internal)?,
+                ..record
+            };
+            match self
+                .write_lease(lease, stack, stage, &path, fenced, PutMode::Update(version))
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(Error::Conflict(_)) => continue,
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -567,6 +736,8 @@ impl Stacks {
             holder: String::new(),
             ttl_seconds: 0,
             expires_at: 0,
+            state_root: None,
+            nonce: String::new(),
         });
         Ok(Known::Held(record, version))
     }
@@ -582,6 +753,10 @@ impl Stacks {
         mode: PutMode,
     ) -> Result<(), Error> {
         let body = serde_json::to_vec(&record).expect("a lease record serializes");
+        let expected = match &mode {
+            PutMode::Update(version) => Some(version.clone()),
+            _ => None,
+        };
         let options = PutOptions {
             mode,
             ..PutOptions::default()
@@ -601,12 +776,24 @@ impl Stacks {
                     e_tag: written.e_tag,
                     version: written.version,
                 };
-                lease.known.send_replace(Known::Held(record, version));
+                if let Some(expected) = &expected {
+                    replace_if_version(lease, expected, Known::Held(record, version));
+                } else {
+                    lease.known.send_replace(Known::Held(record, version));
+                }
                 Ok(())
             }
             Err(error) => {
-                // Whatever landed, the bucket is the only one who knows now.
-                lease.known.send_replace(Known::Unloaded);
+                // A State commit may have won the CAS concurrently. Never
+                // signal lease loss for an unconfirmed storage error: that
+                // would let a request answer 409 without a durable fence.
+                if let Ok(fresh) = self.read_lease(path).await {
+                    if let Some(expected) = &expected {
+                        replace_if_version(lease, expected, fresh);
+                    } else {
+                        lease.known.send_replace(fresh);
+                    }
+                }
                 Err(match conflict(&error) {
                     true => Error::Conflict(format!(
                         "another deploy took the Stack lease of stack {stack} stage {stage} first"
@@ -617,9 +804,158 @@ impl Stacks {
         }
     }
 
-    /// Writes a new durable generation only if the previous one is still
-    /// current, including when deleting a missing resource. Neither a
-    /// tombstone nor a live value is ever written twice with the same bytes.
+    /// Prepare an immutable baseline before any request can change a legacy
+    /// State object. Readers use it instead of an uncommitted/late shadow PUT.
+    async fn prepare(&self, path: &Path) -> anyhow::Result<()> {
+        let marker = baseline(path);
+        if self.bucket.store().head(&marker).await.is_ok() {
+            return Ok(());
+        }
+        let value = self.read_raw(path).await.map_err(|error| match error {
+            Error::Internal(error) => error,
+            _ => anyhow::anyhow!("read the State baseline"),
+        })?;
+        let body = serde_json::to_vec(&Baseline {
+            deleted: value.is_none(),
+            value: value.unwrap_or(Value::Null),
+        })?;
+        let result = lease::guard(self.bucket.fence(), async {
+            self.bucket
+                .store()
+                .put_opts(
+                    &marker,
+                    PutPayload::from(body),
+                    PutOptions {
+                        mode: PutMode::Create,
+                        ..PutOptions::default()
+                    },
+                )
+                .await?;
+            Ok(())
+        })
+        .await;
+        match result {
+            Err(error) if conflict(&error) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Write an immutable candidate, then atomically publish its id by CAS
+    /// of the Stack lease record. Renew/release never wait on a blocked
+    /// candidate or commit CAS; they race it and the loser retries or stops.
+    async fn commit_state(
+        &self,
+        stack: &str,
+        stage: &str,
+        path: &Path,
+        token: Option<&str>,
+        value: Option<&Value>,
+    ) -> anyhow::Result<()> {
+        self.prepare(path).await?;
+        // The legacy key remains as a shadow for bucket-visible inspection;
+        // State reads never trust it once its baseline exists.
+        self.put_state(path, value).await?;
+        self.publish(stack, stage, state_key(path), token, value)
+            .await
+    }
+
+    /// Commit a resource or stage tombstone by changing the same accepted
+    /// root as ordinary writes. Ticket 02's bulk deletion must use this
+    /// boundary, never physical removal as its logical commit.
+    async fn publish(
+        &self,
+        stack: &str,
+        stage: &str,
+        key: String,
+        token: Option<&str>,
+        value: Option<&Value>,
+    ) -> anyhow::Result<()> {
+        let lease = self.stage_lease(stack, stage);
+        let token = token.map(digest);
+        let lease_key = lease_path(stack, stage).map_err(|_| anyhow::anyhow!("invalid stage"))?;
+        loop {
+            let known = self
+                .read_lease(&lease_key)
+                .await
+                .map_err(|_| anyhow::anyhow!("read the Stack lease for State commit"))?;
+            let Known::Held(record, version) = known else {
+                anyhow::bail!("the Stack lease was released before the State commit");
+            };
+            if let Some(token) = &token
+                && (!record.names(token) || record.remaining().is_none())
+            {
+                anyhow::bail!("the Stack lease expired before the State commit");
+            }
+            let id = new_token()?;
+            let node = StateCommit {
+                previous: record.state_root.clone(),
+                key: key.clone(),
+                deleted: value.is_none(),
+                value: value.cloned().unwrap_or(Value::Null),
+            };
+            let bytes = serde_json::to_vec(&node)?;
+            lease::guard(self.bucket.fence(), async {
+                self.bucket
+                    .store()
+                    .put_opts(
+                        &journal_path(stack, stage, &id),
+                        PutPayload::from(bytes),
+                        PutOptions {
+                            mode: PutMode::Create,
+                            ..PutOptions::default()
+                        },
+                    )
+                    .await?;
+                Ok(())
+            })
+            .await?;
+            let next = LeaseRecord {
+                state_root: Some(id),
+                nonce: new_token()?,
+                ..record
+            };
+            let bytes = serde_json::to_vec(&next)?;
+            let expected = version.clone();
+            let result = lease::guard(self.bucket.fence(), async {
+                self.bucket
+                    .store()
+                    .put_opts(
+                        &lease_key,
+                        PutPayload::from(bytes),
+                        PutOptions {
+                            mode: PutMode::Update(version.clone()),
+                            ..PutOptions::default()
+                        },
+                    )
+                    .await
+                    .map_err(anyhow::Error::from)
+            })
+            .await;
+            match result {
+                Ok(written) => {
+                    let version = UpdateVersion {
+                        e_tag: written.e_tag,
+                        version: written.version,
+                    };
+                    replace_if_version(&lease, &expected, Known::Held(next, version));
+                    return Ok(());
+                }
+                Err(error) if conflict(&error) => {
+                    // A renewal, release or another State commit won the CAS.
+                    // Keep lease watchers live across an ordinary renewal or
+                    // competing commit rather than falsely reporting loss.
+                    let fresh = self.read_lease(&lease_key).await.map_err(|_| {
+                        anyhow::anyhow!("reload the Stack lease after a State conflict")
+                    })?;
+                    replace_if_version(&lease, &expected, fresh);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Write a shadow generation for backwards compatibility; the lease
+    /// record's accepted root, not this key, determines visibility.
     async fn put_state(&self, path: &Path, value: Option<&Value>) -> anyhow::Result<()> {
         let generation = StateGeneration {
             nonce: new_token()?,
@@ -650,19 +986,51 @@ impl Stacks {
         .await
     }
 
-    async fn remove(&self, path: &Path) -> anyhow::Result<()> {
-        lease::guard(self.bucket.fence(), async {
-            match self.bucket.store().delete(path).await {
-                Err(error) if !matches!(error, object_store::Error::NotFound { .. }) => {
-                    Err(error.into())
-                }
-                _ => Ok(()),
+    /// Resolve only generations reachable from the durable accepted root.
+    /// An abandoned write may still change the old State object, but it can
+    /// never change this root after a successor changes the lease record.
+    async fn read(&self, stack: &str, stage: &str, path: &Path) -> Result<Option<Value>, Error> {
+        let lease = self.stage_lease(stack, stage);
+        let mut root = match self.known(&lease, stack, stage).await? {
+            Known::Held(record, _) => record.state_root,
+            _ => None,
+        };
+        let key = state_key(path);
+        while let Some(id) = root {
+            let node = self
+                .bucket
+                .get_path(&journal_path(stack, stage, &id))
+                .await
+                .map_err(Error::Internal)?
+                .ok_or_else(|| {
+                    Error::Internal(anyhow::anyhow!("missing committed State generation {id}"))
+                })?;
+            let node: StateCommit = serde_json::from_slice(&node)
+                .context("parse the committed State generation")
+                .map_err(Error::Internal)?;
+            if node.key == key {
+                return Ok((!node.deleted).then_some(node.value));
             }
-        })
-        .await
+            if node.key == STAGE_TOMBSTONE {
+                return Ok(None);
+            }
+            root = node.previous;
+        }
+        if let Some(bytes) = self
+            .bucket
+            .get_path(&baseline(path))
+            .await
+            .map_err(Error::Internal)?
+        {
+            let baseline: Baseline = serde_json::from_slice(&bytes)
+                .context("parse the State baseline")
+                .map_err(Error::Internal)?;
+            return Ok((!baseline.deleted).then_some(baseline.value));
+        }
+        self.read_raw(path).await
     }
 
-    async fn read(&self, path: &Path) -> Result<Option<Value>, Error> {
+    async fn read_raw(&self, path: &Path) -> Result<Option<Value>, Error> {
         let Some(body) = self.bucket.get_path(path).await.map_err(Error::Internal)? else {
             return Ok(None);
         };
@@ -861,6 +1229,19 @@ fn conflict(error: &anyhow::Error) -> bool {
     )
 }
 
+fn replace_if_version(lease: &StageLease, expected: &UpdateVersion, next: Known) {
+    lease.known.send_if_modified(|known| {
+        let Known::Held(_, version) = known else {
+            return false;
+        };
+        if version.e_tag != expected.e_tag || version.version != expected.version {
+            return false;
+        }
+        *known = next;
+        true
+    });
+}
+
 fn valid<'a>(what: &str, name: &'a str) -> Result<&'a str, Error> {
     match name.is_empty() {
         true => Err(Error::Invalid(format!("the {what} name must not be empty"))),
@@ -881,6 +1262,28 @@ fn resources(stack: &str, stage: &str) -> Result<Path, Error> {
 fn resource(stack: &str, stage: &str, fqn: &str) -> Result<Path, Error> {
     valid("resource FQN", fqn)?;
     Ok(resources(stack, stage)?.join(format!("{fqn}.json")))
+}
+
+fn baseline(path: &Path) -> Path {
+    Path::from(format!(
+        "{BASELINES}{}",
+        path.as_ref().strip_prefix(STATE).expect("State key")
+    ))
+}
+
+fn state_key(path: &Path) -> String {
+    path.as_ref()
+        .splitn(5, '/')
+        .skip(4)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn journal_path(stack: &str, stage: &str, id: &str) -> Path {
+    Path::from(JOURNAL)
+        .join(stack)
+        .join(stage)
+        .join(format!("{id}.json"))
 }
 
 fn output(stack: &str, stage: &str) -> Result<Path, Error> {
