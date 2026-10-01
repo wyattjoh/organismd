@@ -16,7 +16,7 @@ fn state_read_latency() {
     println!(
         "profile_ms,accepted_writes,resources,operation,p50_ms,p50_requests,p50_responses,worst_of_5_ms,worst_of_5_requests,worst_of_5_responses"
     );
-    for (writes, resources) in [(16, 4), (48, 12), (128, 24)] {
+    for (writes, resources) in [(16, 4), (48, 12), (128, 24), (128, 48), (192, 96)] {
         let bucket = harness.bucket();
         let proxy = harness.proxy();
         let daemon = harness.daemon_with(

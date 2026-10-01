@@ -69,6 +69,14 @@ const STAGE_TOMBSTONE: &str = "*";
 struct StateSnapshot {
     values: BTreeMap<String, StateValue>,
     cleared: bool,
+    /// Untouched raw resource keys may still need enumeration. Older
+    /// snapshots without this field conservatively retain the fallback.
+    #[serde(default = "legacy_resources_possible")]
+    legacy_resources: bool,
+}
+
+fn legacy_resources_possible() -> bool {
+    true
 }
 
 /// JSON `null` is a stored value, distinct from a logical deletion.
@@ -106,7 +114,7 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 /// its stack and stage for long.
 pub const MAX_TTL: Duration = Duration::from_secs(3600);
 
-/// How many resources [`Stacks::replaced`] reads at once.
+/// How many stages a stack listing checks at once.
 const READ_CONCURRENCY: usize = 16;
 
 /// A Stack lease as it is stored.
@@ -224,46 +232,73 @@ impl Stacks {
 
     /// The FQN of every resource in the stage.
     pub async fn list(&self, stack: &str, stage: &str) -> Result<Vec<String>, Error> {
-        let prefix = resources(stack, stage)?;
-        let mut listed: Vec<_> = self
-            .bucket
-            .store()
-            .list(Some(&prefix))
-            .map_ok(|meta| meta.location)
-            .try_collect()
-            .await
-            .context("list the stage's resources")
-            .map_err(Error::Internal)?;
-        listed.extend(
-            self.bucket
-                .store()
-                .list(Some(&baseline(&prefix)))
-                .map_ok(|meta| meta.location)
-                .try_collect::<Vec<_>>()
-                .await
-                .context("list the stage's prepared resources")
-                .map_err(Error::Internal)?,
-        );
-        let mut names: Vec<_> = listed
+        Ok(self
+            .resources_view(stack, stage)
+            .await?
             .into_iter()
-            .filter_map(|path| {
-                path.filename()
-                    .and_then(|name| name.strip_suffix(".json"))
-                    .map(str::to_string)
-            })
+            .map(|(fqn, _)| fqn)
+            .collect())
+    }
+
+    /// Resolve one accepted root for the entire operation. Only stages with
+    /// untouched raw State need to consult the old shadow/baseline paths.
+    async fn resources_view(
+        &self,
+        stack: &str,
+        stage: &str,
+    ) -> Result<Vec<(String, Value)>, Error> {
+        let prefix = resources(stack, stage)?;
+        let lease = self.stage_lease(stack, stage);
+        let root = match self.known(&lease, stack, stage).await? {
+            Known::Held(record, _) => record.state_root,
+            _ => None,
+        };
+        let snapshot = self
+            .snapshot(stack, stage, root.as_deref())
+            .await
+            .map_err(Error::Internal)?;
+        let mut names: Vec<String> = snapshot
+            .values
+            .keys()
+            .filter_map(|key| key.strip_prefix("resources/")?.strip_suffix(".json"))
+            .map(str::to_string)
             .collect();
+        if !snapshot.cleared && (root.is_none() || snapshot.legacy_resources) {
+            for source in [&prefix, &baseline(&prefix)] {
+                let listed: Vec<_> = self
+                    .bucket
+                    .store()
+                    .list(Some(source))
+                    .map_ok(|meta| meta.location)
+                    .try_collect()
+                    .await
+                    .context("list the stage's resources")
+                    .map_err(Error::Internal)?;
+                names.extend(
+                    listed.into_iter().filter_map(|path| {
+                        path.filename()?.strip_suffix(".json").map(str::to_string)
+                    }),
+                );
+            }
+        }
         names.sort();
         names.dedup();
-        let live: Vec<_> = futures::stream::iter(names)
-            .map(|name| async move {
-                let fqn = decode(&name)?;
-                let value = self.get(stack, stage, &fqn).await?;
-                Ok::<_, Error>(value.map(|_| fqn))
-            })
-            .buffered(READ_CONCURRENCY)
-            .try_collect()
-            .await?;
-        Ok(live.into_iter().flatten().collect())
+        let mut live = Vec::new();
+        for name in names {
+            let fqn = decode(&name)?;
+            let path = resource(stack, stage, &fqn)?;
+            let value = if let Some(value) = snapshot.values.get(&state_key(&path)) {
+                (!value.deleted).then(|| value.value.clone())
+            } else if snapshot.cleared {
+                None
+            } else {
+                self.read_fallback(&path).await?
+            };
+            if let Some(value) = value {
+                live.push((fqn, value));
+            }
+        }
+        Ok(live)
     }
 
     /// The resource's state, or `None` when there is none.
@@ -273,15 +308,11 @@ impl Stacks {
 
     /// Every resource of the stage still in replacement cleanup.
     pub async fn replaced(&self, stack: &str, stage: &str) -> Result<Vec<Value>, Error> {
-        let fqns = self.list(stack, stage).await?;
-        let states: Vec<_> = futures::stream::iter(fqns)
-            .map(|fqn| async move { self.get(stack, stage, &fqn).await })
-            .buffered(READ_CONCURRENCY)
-            .try_collect()
-            .await?;
-        Ok(states
+        Ok(self
+            .resources_view(stack, stage)
+            .await?
             .into_iter()
-            .flatten()
+            .map(|(_, value)| value)
             .filter(|state| state.get("status").and_then(Value::as_str) == Some("replaced"))
             .collect())
     }
@@ -964,7 +995,23 @@ impl Stacks {
             if key == STAGE_TOMBSTONE {
                 snapshot.values.clear();
                 snapshot.cleared = true;
+                snapshot.legacy_resources = false;
             } else {
+                if record.state_root.is_none() {
+                    // After the first commit, freshly created stages need no
+                    // raw-key listing. A preexisting raw resource not touched
+                    // by this write still needs the legacy fallback.
+                    let prefix =
+                        resources(stack, stage).map_err(|_| anyhow::anyhow!("invalid stage"))?;
+                    let listed: Vec<_> = self
+                        .bucket
+                        .store()
+                        .list(Some(&prefix))
+                        .map_ok(|meta| meta.location)
+                        .try_collect()
+                        .await?;
+                    snapshot.legacy_resources = listed.iter().any(|path| state_key(path) != key);
+                }
                 // Retain explicit deletions: a missing entry could still
                 // refer to an untouched raw State key before the first clear.
                 snapshot.values.insert(
@@ -1106,6 +1153,10 @@ impl Stacks {
         if snapshot.cleared {
             return Ok(None);
         }
+        self.read_fallback(path).await
+    }
+
+    async fn read_fallback(&self, path: &Path) -> Result<Option<Value>, Error> {
         if let Some(bytes) = self
             .bucket
             .get_path(&baseline(path))

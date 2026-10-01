@@ -823,6 +823,105 @@ fn legacy_values_resembling_state_envelopes_round_trip() {
 }
 
 #[test]
+fn listing_keeps_untouched_raw_state_and_fences_deleted_generations() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    let token = acquire(&daemon, "dev", "first", 60);
+    let legacy = json!({"status": "replaced", "source": "raw"});
+    bucket.put(
+        "_organism/state/shop/dev/resources/Legacy.json",
+        &legacy.to_string(),
+    );
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!(["Legacy"])
+    );
+    let current = json!({"status": "replaced", "source": "snapshot"});
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "PUT",
+            &format!("{STAGE}/resources/New"),
+            &token,
+            Some(current.clone())
+        )
+        .0,
+        200
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+            json!(["Legacy", "New"])
+        );
+        assert_eq!(
+            daemon
+                .request("GET", &format!("{STAGE}/replaced-resources"), None)
+                .1,
+            json!([legacy, current])
+        );
+        daemon.stop();
+        daemon = harness.daemon(&bucket);
+    }
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "DELETE",
+            &format!("{STAGE}/resources/Legacy"),
+            &token,
+            None
+        )
+        .0,
+        204
+    );
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "DELETE",
+            "/state/stacks/shop?stage=dev",
+            &token,
+            None
+        )
+        .0,
+        204
+    );
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!([])
+    );
+    assert_eq!(
+        daemon
+            .request("GET", &format!("{STAGE}/replaced-resources"), None)
+            .1,
+        json!([])
+    );
+    let next = json!({"status": "replaced", "source": "recreated"});
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "PUT",
+            &format!("{STAGE}/resources/New"),
+            &token,
+            Some(next.clone())
+        )
+        .0,
+        200
+    );
+    daemon.stop();
+    let daemon = harness.daemon(&bucket);
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!(["New"])
+    );
+    assert_eq!(
+        daemon
+            .request("GET", &format!("{STAGE}/replaced-resources"), None)
+            .1,
+        json!([next])
+    );
+}
+
+#[test]
 fn late_writes_cannot_resurrect_a_recreated_resource_or_replace_output() {
     let harness = Harness::start();
     let bucket = harness.bucket();

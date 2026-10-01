@@ -10,7 +10,7 @@ devenv up -d
 timeout 1200 devenv shell -- cargo test --test state_read_bench -- --ignored --nocapture
 ```
 
-Cases have **16/48/128 accepted State writes**, not App Commits, and 4/12/24 resources. The oldest resource has status `replaced`; later resources are updated round-robin; every 16th State write updates the output (including the last). The five reads are an old and a recent resource lookup, output lookup, resource listing and replaced-resource query. Each operation/profile has one unmeasured warmup and five serial HTTP samples. The output pairs each sample's latency with the bucket request and response counts observed during that **same** sample, then prints the median pair and the slowest pair. `worst_of_5_ms` is a nearest-rank p95 **estimate**, exactly the worst of five, not a statistically stable population p95. No time-based assertion runs in CI.
+The approved-gate cases have **16/48/128 accepted State writes**, not App Commits, and 4/12/24 resources. Additional scaling cases use 128 writes / 48 resources and 192 writes / 96 resources (the 24-resource gate is unchanged). The oldest resource has status `replaced`; later resources are updated round-robin; every 16th State write updates the output (including the last). The five reads are an old and a recent resource lookup, output lookup, resource listing and replaced-resource query. Each operation/profile has one unmeasured warmup and five serial HTTP samples. The output pairs each sample's latency with the bucket request and response counts observed during that **same** sample, then prints the median pair and the slowest pair. `worst_of_5_ms` is a nearest-rank p95 **estimate**, exactly the worst of five, not a statistically stable population p95. No time-based assertion runs in CI.
 
 Profiles add either 0 or 10 ms *per MinIO HTTP response* at the harness proxy after setup; they include MinIO's own local latency. Counts are HTTP request/status lines, not packets. Concurrent Bucket-lease renewal can add a request/response. If counts do not approximately agree, do not interpret the injected-latency results as a valid per-response profile.
 
@@ -38,6 +38,20 @@ Environment for these local runs: Linux 7.2.6 x86_64, AMD Ryzen AI MAX+ 395 (32 
 ### Approved numerical regression gate
 
 The user approved this exact gate on 2026-10-01 for **128 accepted State writes / 24 resources with +10 ms per bucket response on local MinIO**: worst-of-five end-to-end latency at most **400 ms old resource lookup, 40 ms recent resource lookup, 25 ms output lookup, 450 ms resource listing, and 800 ms replaced-resource reads**. These are the previously proposed limits, unchanged. They ask history-sensitive reads to stay roughly within twice the short-history measurements, rather than accepting the observed 1.5–4 s at 128 writes; recent and output limits leave margin above the observed ~24 and ~12 ms. Five samples make this a repeatable local regression signal, not a reliable p95 SLO or a production S3 guarantee. The current pre-optimization baseline exceeds the approved old/list/replaced limits; the opt-in benchmark records rather than asserts them until the State read path is improved. Do not silently change the approved numbers when evaluating that work.
+
+### Ticket 06 listing/replacement measurements
+
+On the ticket 06 worktree (local MinIO on 127.0.0.1:29164), the opt-in HTTP benchmark passed with one bucket request and response per measured list and replaced read in every case. These are worst-of-five end-to-end milliseconds; the same single-response delay profile and five serial samples apply. Occasional ~40 ms host scheduling spikes occurred across *all* operations at the larger sizes, including resource/output GETs; this run was not isolated from other host activity.
+
+| Accepted writes / resources | Extra response delay | List worst-of-five ms | Replaced worst-of-five ms | Paired requests/responses each |
+| --- | --- | --- | --- | --- |
+| 16 / 4 | 0 / 10 ms | 0.99 / 11.99 | 0.86 / 11.94 | 1 / 1 |
+| 48 / 12 | 0 / 10 ms | 0.93 / 11.68 | 0.88 / 12.17 | 1 / 1 |
+| 128 / 24 | 0 / 10 ms | 1.06 / 12.30 | 0.90 / 12.24 | 1 / 1 |
+| 128 / 48 | 0 / 10 ms | 43.99 / 54.08 | 44.04 / 55.88 | 1 / 1 |
+| 192 / 96 | 0 / 10 ms | 1.29 / 54.85 | 1.35 / 13.86 | 1 / 1 |
+
+At the approved 128/24 +10 ms gate, worst-of-five old/recent/output/list/replaced were **12.45 / 12.36 / 12.36 / 12.30 / 12.24 ms**, all under the unchanged **400 / 40 / 25 / 450 / 800 ms** limits. For 48 and 96 resources, list and replaced still require one bucket read rather than growing with the number of resources; the recorded worst-of-five values remain below the approved 24-resource list/replaced limits even with host spikes. This demonstrates a request-count and local-latency improvement beyond 24 resources, not a production S3 SLO or a controlled before/after comparison at those larger sizes. Write amplification from materialized snapshots is outside this read benchmark.
 
 ### Existing State test verification
 
