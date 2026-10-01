@@ -620,11 +620,21 @@ impl Supervisor {
         // The daemon owns the operation once it starts. Dropping the HTTP
         // request must not abandon an Active App after its durable tombstone
         // was written (or leave an ambiguous tombstone write unrepaired).
+        // Bind the request to the App it addressed before it can be queued
+        // behind another task. A replacement may take this name before the
+        // spawned task is first polled or finishes its Stack lease check.
+        let created = self
+            .apps
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|entry| entry.created)
+            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
         let supervisor = self.clone();
         let name = name.to_string();
         tokio::spawn(async move {
             supervisor
-                .delete_incarnation(&name, claim, None, None)
+                .delete_incarnation(&name, claim, Some(created), None)
                 .await
         })
         .await

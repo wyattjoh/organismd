@@ -472,6 +472,51 @@ fn a_request_held_while_its_app_is_replaced_leaves_the_replacement_alone() {
 }
 
 #[test]
+fn a_queued_delete_cannot_remove_an_app_recreated_before_it_runs() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = proxied(&harness, &bucket, &proxy);
+    let dev = Lease::take(&daemon, "dev", 60);
+    let (status, body) = dev.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "{body}");
+    daemon.stop();
+
+    // The first leased DELETE waits for the restarted daemon to read its
+    // Stack lease. A second, operator DELETE completes and the name is
+    // reused before the queued request may proceed.
+    let daemon = proxied(&harness, &bucket, &proxy);
+    proxy.hold_matching("_organism/stack-leases/shop/dev.json");
+    let deleted = thread::scope(|scope| {
+        let queued = scope.spawn(|| dev.request(&daemon, "DELETE", "/apps/shop", None));
+        wait_held(&proxy);
+        let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+        assert_eq!(status, 204, "old App: {body}");
+        let (status, body) = daemon.request("POST", "/apps", Some(app()));
+        assert_eq!(status, 201, "new App: {body}");
+        bucket.put("shop/replacement", "must survive");
+        proxy.forward_held();
+        queued.join().unwrap()
+    });
+    assert_eq!(deleted.0, 409, "stale DELETE: {}", deleted.1);
+    assert!(
+        deleted.1["error"]
+            .as_str()
+            .unwrap()
+            .contains("deleted and created again"),
+        "{}",
+        deleted.1
+    );
+    assert_eq!(
+        bucket.get("shop/replacement").as_deref(),
+        Some("must survive")
+    );
+    let (status, replacement) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{replacement}");
+    assert_eq!(replacement["deleting"], false, "{replacement}");
+}
+
+#[test]
 fn lost_lease_cannot_repair_an_uncommitted_delete_into_a_tombstone() {
     let harness = Harness::start();
     let bucket = harness.bucket();
