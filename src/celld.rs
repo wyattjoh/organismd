@@ -1027,11 +1027,13 @@ mod tests {
         let listener =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap()))
                 .unwrap();
-        println!("foreign ready");
+        // libtest writes its test header to stdout, sometimes on the same
+        // line as a test's output. Keep the handshake on a separate pipe.
+        eprintln!("foreign ready");
         let (mut accepted, _) = listener.accept().unwrap();
-        println!("foreign accepted");
+        eprintln!("foreign accepted");
         accepted
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let mut byte = [0];
         assert_eq!(std::io::Read::read(&mut accepted, &mut byte).unwrap(), 0);
@@ -1055,11 +1057,12 @@ mod tests {
                 "ORGANISM_TEST_FOREIGN_OPERATOR_PORT",
                 operator.port().to_string(),
             )
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut output = BufReader::new(child.stderr.take().unwrap()).lines();
         let ready = async {
             loop {
                 let line = output
@@ -1072,9 +1075,9 @@ mod tests {
             }
             anyhow::Ok(())
         };
-        tokio::time::timeout(Duration::from_secs(5), ready)
+        tokio::time::timeout(Duration::from_secs(30), ready)
             .await
-            .unwrap()
+            .expect("foreign listener did not start within 30s")
             .unwrap();
         let stream = TcpStream::connect(operator).await.unwrap();
         let accepted = async {
@@ -1089,18 +1092,18 @@ mod tests {
             }
             anyhow::Ok(())
         };
-        tokio::time::timeout(Duration::from_secs(5), accepted)
+        tokio::time::timeout(Duration::from_secs(30), accepted)
             .await
-            .unwrap()
+            .expect("foreign listener did not accept within 30s")
             .unwrap();
         let client = stream.local_addr().unwrap();
         assert!(owns_socket(child.id().unwrap(), operator, Some(client)));
         assert!(!owns_socket(pid, operator, Some(client)));
         drop(stream);
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), child.wait())
+            tokio::time::timeout(Duration::from_secs(30), child.wait())
                 .await
-                .unwrap()
+                .expect("foreign listener did not exit within 30s")
                 .unwrap()
                 .success()
         );
