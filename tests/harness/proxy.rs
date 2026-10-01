@@ -20,6 +20,15 @@ pub struct Proxy {
     refused: Held,
     /// Holds a response after its matching request reached MinIO.
     response: Held,
+    /// Optional response delay and request count for storage-latency benchmarks.
+    metrics: Arc<Metrics>,
+}
+
+#[derive(Default)]
+struct Metrics {
+    delay_ms: AtomicUsize,
+    requests: AtomicUsize,
+    responses: AtomicUsize,
 }
 
 #[derive(Clone, Default)]
@@ -57,12 +66,14 @@ impl Harness {
         let held = Held::default();
         let refused = Held::default();
         let response = Held::default();
+        let metrics = Arc::new(Metrics::default());
         let (state, holding, refusing, answering) = (
             stalled.clone(),
             held.clone(),
             refused.clone(),
             response.clone(),
         );
+        let counters = metrics.clone();
         thread::spawn(move || {
             for client in listener.incoming().map_while(Result::ok) {
                 let upstream = upstream.clone();
@@ -70,7 +81,10 @@ impl Harness {
                 let held = holding.clone();
                 let refused = refusing.clone();
                 let response = answering.clone();
-                thread::spawn(move || relay(client, &upstream, stalled, held, refused, response));
+                let metrics = counters.clone();
+                thread::spawn(move || {
+                    relay(client, &upstream, stalled, held, refused, response, metrics)
+                });
             }
         });
         Proxy {
@@ -79,11 +93,31 @@ impl Harness {
             held,
             refused,
             response,
+            metrics,
         }
     }
 }
 
 impl Proxy {
+    /// Delay each upstream response's first bytes, including errors, without
+    /// delaying the request or every TCP chunk of a streaming response.
+    pub fn response_delay(&self, delay: Duration) {
+        self.metrics.delay_ms.store(
+            usize::try_from(delay.as_millis()).expect("delay fits usize"),
+            Ordering::SeqCst,
+        );
+    }
+
+    /// Cumulative upstream HTTP requests. Subtract snapshots around one API
+    /// call; background Bucket-lease traffic may add requests to that delta.
+    pub fn requests(&self) -> usize {
+        self.metrics.requests.load(Ordering::SeqCst)
+    }
+
+    pub fn responses(&self) -> usize {
+        self.metrics.responses.load(Ordering::SeqCst)
+    }
+
     /// Holds every request from now on. Nothing held ever reaches MinIO:
     /// once resumed, the connections that carried held requests are closed.
     pub fn stall(&self) {
@@ -190,6 +224,7 @@ fn relay(
     held: Held,
     refused: Held,
     response: Held,
+    metrics: Arc<Metrics>,
 ) {
     if stalled.load(Ordering::SeqCst) {
         wait_while_stalled(&stalled);
@@ -210,6 +245,7 @@ fn relay(
         let targeted = targeted.clone();
         let forwarded = forwarded.clone();
         let held = held.clone();
+        let metrics = metrics.clone();
         thread::spawn(move || {
             pump(
                 server_in,
@@ -218,7 +254,7 @@ fn relay(
                 None,
                 Some((&response, &targeted)),
                 &ends,
-                Some((&forwarded, &held)),
+                Some((&forwarded, &held, &metrics)),
             )
         })
     };
@@ -229,7 +265,7 @@ fn relay(
         Some((&held, &refused)),
         Some((&response, &targeted)),
         &ends,
-        Some((&forwarded, &held)),
+        Some((&forwarded, &held, &metrics)),
     );
     let _ = reverse.join();
 }
@@ -246,8 +282,11 @@ fn pump(
     requests: Option<(&Held, &Held)>,
     response: Option<(&Held, &AtomicBool)>,
     ends: &[TcpStream; 2],
-    forwarded_response: Option<(&AtomicBool, &Held)>,
+    forwarded_response: Option<(&AtomicBool, &Held, &Metrics)>,
 ) {
+    let metrics = forwarded_response
+        .expect("relay tracks forwarded responses")
+        .2;
     let mut buffer = [0; 64 * 1024];
     let mut forwarded = false;
     loop {
@@ -258,6 +297,22 @@ fn pump(
         if stalled.load(Ordering::SeqCst) {
             wait_while_stalled(stalled);
             break;
+        }
+        if requests.is_some()
+            && [b"GET ".as_slice(), b"HEAD ", b"PUT ", b"POST ", b"DELETE "]
+                .iter()
+                .any(|method| buffer[..read].starts_with(method))
+        {
+            metrics.requests.fetch_add(1, Ordering::SeqCst);
+        }
+        // Count/delay every HTTP response, not just the first response on a
+        // keep-alive TCP connection. MinIO and object_store use HTTP/1.1.
+        if requests.is_none() && buffer[..read].starts_with(b"HTTP/1.") {
+            metrics.responses.fetch_add(1, Ordering::SeqCst);
+            let delay = metrics.delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                thread::sleep(Duration::from_millis(delay as u64));
+            }
         }
         if let Some((response, targeted)) = response {
             if requests.is_some() && matches(response, &buffer[..read]) {
@@ -322,7 +377,7 @@ fn pump(
             }
             forwarded = true;
         }
-        if let Some((forwarded_request, held)) = forwarded_response {
+        if let Some((forwarded_request, held, _)) = forwarded_response {
             if requests.is_none() && forwarded_request.swap(false, Ordering::SeqCst) {
                 held.answered.fetch_add(1, Ordering::SeqCst);
             }
