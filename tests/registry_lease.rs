@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use age::secrecy::ExposeSecret as _;
 use harness::{Daemon, DaemonConfig, Harness, TestBucket, process_alive, wait_until};
@@ -422,35 +422,50 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
             .find(|item| item["name"] == "shop")
             .unwrap();
         assert_eq!(app["deleting"], true, "{app}");
-        assert_eq!(listed["cleanupError"], app["cleanupError"], "{status}");
-        assert_eq!(
-            listed["nextCleanupRetry"], app["nextCleanupRetry"],
-            "{status}"
-        );
-        assert!(
-            app["cleanupError"]
-                .as_str()
-                .unwrap()
-                .contains("delete Prefix shop"),
-            "{app}"
-        );
-        assert!(app["nextCleanupRetry"].as_u64().is_some(), "{app}");
+        // These are separate HTTP reads: a retry may start between them.
+        // Each response must be coherent, not necessarily identical.
+        for view in [&app, listed] {
+            assert!(
+                view["cleanupError"]
+                    .as_str()
+                    .unwrap()
+                    .contains("delete Prefix shop"),
+                "{view}"
+            );
+            let at = view["nextCleanupRetry"].as_u64();
+            let remaining = view["cleanupRetryRemainingMs"].as_u64();
+            assert_eq!(at.is_some(), remaining.is_some(), "{view}");
+            if let (Some(at), Some(remaining)) = (at, remaining) {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64;
+                assert!(remaining <= 60_000 && at.abs_diff(now) <= 60_000, "{view}");
+            }
+        }
         app
     };
-    let first = observe(&daemon);
-    let first_at = first["nextCleanupRetry"].as_u64().unwrap();
+    let first_at = wait_until("first scheduled retry", NODE_TIMEOUT, || {
+        observe(&daemon)["nextCleanupRetry"].as_u64()
+    });
     let second = wait_until(
         "updated cleanup retry after another failure",
         NODE_TIMEOUT,
         || {
             let app = observe(&daemon);
-            (app["nextCleanupRetry"].as_u64().unwrap() > first_at).then_some(app)
+            (app["nextCleanupRetry"]
+                .as_u64()
+                .is_some_and(|at| at > first_at))
+            .then_some(app)
         },
     );
     let second_at = second["nextCleanupRetry"].as_u64().unwrap();
     wait_until("third cleanup failure", NODE_TIMEOUT, || {
         let app = observe(&daemon);
-        (app["nextCleanupRetry"].as_u64().unwrap() > second_at).then_some(())
+        (app["nextCleanupRetry"]
+            .as_u64()
+            .is_some_and(|at| at > second_at))
+        .then_some(())
     });
     let reports = daemon
         .logs()
@@ -462,6 +477,21 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
         "duplicate failures are rate-limited: {}",
         daemon.logs()
     );
+    // Attempt 4 is a power of two, so test a changed reason on attempt 5
+    // instead: it must log even though that attempt is not a power of two.
+    assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
+    proxy.reply_after_matching("prefix=shop%2F", 0, "<invalid>");
+    assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
+    assert_eq!(
+        daemon
+            .logs()
+            .matches("could not finish deleting App shop")
+            .count(),
+        4,
+        "a changed reason must be logged: {}",
+        daemon.logs()
+    );
+    proxy.refuse_matching(Some("prefix=shop%2F"));
     let text = daemon.organismctl(&["status"]);
     assert!(text.status.success(), "{text:?}");
     let text = String::from_utf8(text.stdout).unwrap();
@@ -484,8 +514,9 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
 
     assert!(daemon.stop().success());
     let restarted = harness.daemon_with(&bucket, config());
-    let restored = observe(&restarted);
-    assert!(restored["nextCleanupRetry"].as_u64().unwrap() > 0);
+    wait_until("restored cleanup retry", NODE_TIMEOUT, || {
+        observe(&restarted)["nextCleanupRetry"].as_u64()
+    });
     proxy.refuse_matching(None);
     wait_until("restored cleanup completes", NODE_TIMEOUT, || {
         (restarted.request("GET", "/apps/shop", None).0 == 404).then_some(())
@@ -497,9 +528,11 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
     assert_eq!(new_app["deleting"], false);
     assert_eq!(new_app["cleanupError"], Value::Null);
     assert_eq!(new_app["nextCleanupRetry"], Value::Null);
+    assert_eq!(new_app["cleanupRetryRemainingMs"], Value::Null);
     let (_, status) = restarted.request("GET", "/status", None);
     assert_eq!(status["apps"][0]["cleanupError"], Value::Null);
     assert_eq!(status["apps"][0]["nextCleanupRetry"], Value::Null);
+    assert_eq!(status["apps"][0]["cleanupRetryRemainingMs"], Value::Null);
 }
 
 #[test]
@@ -612,7 +645,7 @@ fn a_manual_delete_cannot_overlap_a_held_automatic_retry_or_delete_its_replaceme
     );
     create_app(&daemon, "shop");
     bucket.put("shop/old", "old data");
-    proxy.refuse_first_matching("list-type=2");
+    proxy.refuse_first_matching("list-type=2&prefix=shop%2F");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
     wait_until("automatic retry listing the Prefix", NODE_TIMEOUT, || {
@@ -644,7 +677,7 @@ fn a_held_cleanup_retry_stops_with_organismd_and_restart_resumes_it() {
     let mut daemon = harness.daemon_with(&bucket, config());
     create_app(&daemon, "shop");
     bucket.put("shop/leftover", "intact");
-    proxy.refuse_first_matching("list-type=2");
+    proxy.refuse_first_matching("list-type=2&prefix=shop%2F");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
     wait_until("held cleanup retry before shutdown", NODE_TIMEOUT, || {
@@ -675,7 +708,7 @@ fn a_held_cleanup_retry_stops_on_bucket_lease_loss() {
     );
     create_app(&daemon, "shop");
     bucket.put("shop/leftover", "intact");
-    proxy.refuse_first_matching("list-type=2");
+    proxy.refuse_first_matching("list-type=2&prefix=shop%2F");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
     wait_until("held cleanup retry", NODE_TIMEOUT, || {

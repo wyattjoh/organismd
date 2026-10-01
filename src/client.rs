@@ -1,9 +1,7 @@
 //! organismctl's side of the Unix-socket API.
 
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use std::io::Write;
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -28,7 +26,7 @@ struct App {
     hosts: Vec<String>,
     deleting: bool,
     cleanup_error: Option<String>,
-    next_cleanup_retry: Option<u64>,
+    cleanup_retry_remaining_ms: Option<u64>,
     version: Option<String>,
     converged: bool,
     nodes: Vec<Node>,
@@ -254,17 +252,9 @@ fn render(status: &Status) -> String {
         .filter(|app| app.deleting)
         .filter_map(|app| {
             let error = app.cleanup_error.as_ref()?;
-            let next = app.next_cleanup_retry.map_or_else(
+            let next = app.cleanup_retry_remaining_ms.map_or_else(
                 || "no retry scheduled".to_string(),
-                |at| {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |duration| duration.as_millis() as u64);
-                    format!(
-                        "retry in {} (at {at} Unix ms)",
-                        duration(at.saturating_sub(now).div_ceil(1000))
-                    )
-                },
+                |remaining| format!("retry in {}", duration(remaining.div_ceil(1000))),
             );
             Some(format!("{}: cleanup failed: {error}; {next}\n", app.name))
         })

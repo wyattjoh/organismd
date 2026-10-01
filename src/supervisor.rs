@@ -47,6 +47,26 @@ fn next_cleanup_delay(delay: Duration) -> Duration {
     (delay * 2).min(CLEANUP_MAX_DELAY)
 }
 
+/// The outer storage error carries request timings; compare its root cause
+/// so equivalent failures do not become a new log event on every retry.
+fn cleanup_log_reason(error: &Error) -> String {
+    match error {
+        Error::Internal(error) => error.root_cause().to_string(),
+        _ => error.message(),
+    }
+}
+
+/// Keep the relative retry time on the monotonic clock; wall time only
+/// estimates an absolute timestamp for consumers of the existing field.
+fn cleanup_retry_times(deadline: Instant, now: Instant, wall: SystemTime) -> (Option<u64>, u64) {
+    let remaining = deadline.saturating_duration_since(now);
+    let at = wall
+        .checked_add(remaining)
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+    (at, u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX))
+}
+
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
@@ -113,6 +133,23 @@ mod cleanup_tests {
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
             "no tombstone request may reach storage"
         );
+    }
+
+    #[test]
+    fn retry_remaining_uses_monotonic_time_even_when_wall_clock_moves() {
+        let now = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(10_000);
+        let deadline = now + Duration::from_secs(10);
+        let (first_at, first_remaining) = cleanup_retry_times(deadline, now, wall);
+        let (second_at, second_remaining) = cleanup_retry_times(
+            deadline,
+            now + Duration::from_secs(2),
+            wall - Duration::from_secs(3600),
+        );
+        assert_eq!(first_remaining, 10_000);
+        assert_eq!(second_remaining, 8_000);
+        assert_eq!(first_at, Some(10_010_000));
+        assert_eq!(second_at, Some(6_408_000));
     }
 
     #[test]
@@ -210,7 +247,9 @@ struct Entry {
     cleanup_failures: u64,
     /// In-memory diagnostics only; the Registry tombstone grants delete authority.
     cleanup_error: Option<String>,
-    next_cleanup_retry: Option<SystemTime>,
+    /// Root cause of the previous failure, without volatile request timings.
+    cleanup_log_reason: Option<String>,
+    next_cleanup_retry: Option<Instant>,
     /// Invalidates a sleeping retry when a manual DELETE or later failure
     /// takes ownership of this App's cleanup.
     cleanup_generation: u64,
@@ -252,8 +291,10 @@ pub struct AppView {
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
-    /// Scheduled retry deadline in milliseconds since the Unix epoch.
+    /// Estimated retry deadline in Unix milliseconds, projected from a monotonic timer.
     pub next_cleanup_retry: Option<u64>,
+    /// Time left on that monotonic timer, in milliseconds.
+    pub cleanup_retry_remaining_ms: Option<u64>,
     /// The Version of the App's last Commit.
     pub version: Option<String>,
     pub nodes: Vec<NodeView>,
@@ -863,7 +904,7 @@ impl Supervisor {
     /// incarnation, and DELETE's Active transition arbitrates with manual
     /// retries. No timer is installed for an uncertain tombstone.
     fn schedule_cleanup(self: &Arc<Self>, name: &str, created: u64, error: &Error) {
-        let (delay, report, generation) = {
+        let (delay, report, generation, deadline) = {
             let mut apps = self.apps.lock().unwrap();
             let Some(entry) = apps.get_mut(name).filter(|entry| entry.created == created) else {
                 return;
@@ -871,15 +912,19 @@ impl Supervisor {
             entry.deletion = Deletion::Pending;
             entry.cleanup_generation = entry.cleanup_generation.wrapping_add(1);
             entry.cleanup_failures += 1;
-            let message = error.message();
-            entry.cleanup_error = Some(message);
+            entry.cleanup_error = Some(error.message());
+            let reason = cleanup_log_reason(error);
+            let changed = entry.cleanup_log_reason.as_deref() != Some(reason.as_str());
+            entry.cleanup_log_reason = Some(reason);
             let delay = entry.retry_delay;
             entry.retry_delay = next_cleanup_delay(delay);
-            entry.next_cleanup_retry = SystemTime::now().checked_add(delay);
+            let deadline = Instant::now() + delay;
+            entry.next_cleanup_retry = Some(deadline);
             (
                 delay,
-                entry.cleanup_failures.is_power_of_two(),
+                changed || entry.cleanup_failures.is_power_of_two(),
                 entry.cleanup_generation,
+                deadline,
             )
         };
         if report {
@@ -892,7 +937,7 @@ impl Supervisor {
         let name = name.to_string();
         tokio::spawn(async move {
             tokio::select! {
-                () = tokio::time::sleep(delay) => {}
+                () = tokio::time::sleep_until(deadline.into()) => {}
                 _ = supervisor.registry.fence().cancelled() => return,
                 _ = supervisor.cleanup_stop.cancelled() => return,
             }
@@ -1404,6 +1449,7 @@ impl Entry {
             retry_delay: CLEANUP_FIRST_DELAY,
             cleanup_failures: 0,
             cleanup_error: None,
+            cleanup_log_reason: None,
             next_cleanup_retry: None,
             cleanup_generation: 0,
         }
@@ -1424,6 +1470,14 @@ impl Entry {
     }
 
     fn view(&self) -> AppView {
+        let (next_cleanup_retry, cleanup_retry_remaining_ms) = self
+            .next_cleanup_retry
+            .map(|at| {
+                let (deadline, remaining) =
+                    cleanup_retry_times(at, Instant::now(), SystemTime::now());
+                (deadline, Some(remaining))
+            })
+            .unwrap_or((None, None));
         AppView {
             name: self.app.name.clone(),
             hosts: self.app.hosts.clone(),
@@ -1434,11 +1488,8 @@ impl Entry {
             env: self.app.env.clone(),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
-            next_cleanup_retry: self.next_cleanup_retry.and_then(|at| {
-                at.duration_since(UNIX_EPOCH)
-                    .ok()
-                    .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-            }),
+            next_cleanup_retry,
+            cleanup_retry_remaining_ms,
             version: self.version.clone(),
             nodes: self
                 .nodes
