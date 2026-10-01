@@ -2,11 +2,11 @@
 //!
 //! The Node lifecycle follows `celld dev`'s own supervisor
 //! (`crates/celld/dev.rs` `start_node` and `stop_child`): a private process
-//! group, a parent-death signal, the internal port parsed from the startup
-//! announcement, and a handoff-preserving shutdown before any signal.
+//! group, a parent-death signal, a daemon-selected loopback operator port,
+//! and a handoff-preserving shutdown before any signal.
 
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -282,6 +282,8 @@ pub struct NodeSpec {
     /// The fleet bucket spec, `<bucket>/<app>`.
     pub bucket: String,
     pub public: SocketAddr,
+    /// The daemon-selected loopback operator listener, not celld's stdout.
+    pub internal: SocketAddr,
     pub data_dir: PathBuf,
     /// The App's own environment for the Node, on top of what organism sets.
     pub env: Vec<(String, String)>,
@@ -394,6 +396,10 @@ impl Celld {
 
         let mut command = celld_command();
         let public = spec.public.to_string();
+        if spec.internal.ip() != Ipv4Addr::LOCALHOST || spec.internal.port() == 0 {
+            bail!("the Node operator listener must be a loopback address with a port");
+        }
+        let internal = spec.internal.to_string();
         command.args([
             "--no-control-plane",
             "--bucket",
@@ -403,7 +409,7 @@ impl Celld {
             "--listen",
             &public,
             "--internal-listen",
-            "127.0.0.1:0",
+            &internal,
         ]);
         if let Some(endpoint) = &self.endpoint {
             command.args(["--endpoint", endpoint]);
@@ -428,13 +434,17 @@ impl Celld {
         let prefix = format!("[{}/{}]", spec.app, spec.name);
         let (internal_tx, internal) = watch::channel(None);
         let (exit_tx, exit) = watch::channel(None);
+        let discovery = tokio::spawn(discover_operator(
+            pid,
+            spec.internal,
+            internal_tx.clone(),
+            exit.clone(),
+        ));
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
-        let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
-            if let Some(address) = internal_address(line) {
-                internal_tx.send_if_modified(|internal| internal.replace(address).is_none());
-            }
-        }));
+        // stdout includes arbitrary Worker console messages. It is only a
+        // log stream, never a source of control-plane addresses.
+        let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, |_| {}));
         // celld binds its public listener only once the App has a Deployment,
         // so a port that was free when organismd picked it can be taken by
         // then. Name that failure instead of leaving a bare exit code.
@@ -471,6 +481,7 @@ impl Celld {
                 Err(error) => log_line(true, &prefix, &format!("organism: lost the node: {error}")),
             }
             let _ = exit_tx.send(Some(status.ok()));
+            discovery.abort();
         });
 
         Ok(Node {
@@ -478,12 +489,14 @@ impl Celld {
             id: spec.id,
             pid,
             public: spec.public,
+            operator: spec.internal,
             env: spec.env,
             started: Instant::now(),
             restarts: 0,
             retired: AtomicBool::new(false),
             websockets: CancellationToken::new(),
             internal,
+            internal_tx,
             exit,
             failure,
             lost_public_port,
@@ -514,7 +527,10 @@ pub struct Node {
     /// to it: celld's drain waits for its sockets to close, and a preserving
     /// one never closes them itself.
     websockets: CancellationToken,
+    /// Fixed before spawn; published only after the Node serves /state or reload.
+    operator: SocketAddr,
     internal: watch::Receiver<Option<SocketAddr>>,
+    internal_tx: watch::Sender<Option<SocketAddr>>,
     /// `Some` once the process has exited; the inner value is `None` when its
     /// status couldn't be read.
     exit: watch::Receiver<Option<Option<ExitStatus>>>,
@@ -586,10 +602,11 @@ impl Node {
     /// Asks the Node to adopt the Fleet's current Deployment and returns the
     /// Version it serves afterwards.
     pub async fn reload(&self) -> anyhow::Result<String> {
-        let internal = self
-            .internal()
-            .context("its operator listener isn't up yet")?;
+        let internal = self.operator;
         let attempt = async {
+            if !owns_operator(self.pid, internal) {
+                bail!("the Node does not own its operator listener");
+            }
             let stream = TcpStream::connect(internal).await?;
             crate::http::request(stream, Method::POST, &internal.to_string(), "/reload", None).await
         };
@@ -608,8 +625,20 @@ impl Node {
                 String::from_utf8_lossy(&body)
             )
         })?;
+        if !owns_operator(self.pid, internal) {
+            bail!("the Node lost its operator listener during reload");
+        }
         match (status.is_success(), reloaded.version) {
-            (true, Some(version)) => Ok(version),
+            (true, Some(version)) => {
+                self.internal_tx.send_if_modified(|current| {
+                    if current.is_some() {
+                        return false;
+                    }
+                    *current = Some(internal);
+                    true
+                });
+                Ok(version)
+            }
             _ => bail!(
                 "POST /reload answered {status}: {}",
                 reloaded.error.unwrap_or_else(|| "no version".to_string())
@@ -623,6 +652,9 @@ impl Node {
             .internal()
             .context("its operator listener isn't up yet")?;
         let attempt = async {
+            if !owns_operator(self.pid, internal) {
+                bail!("the Node does not own its operator listener");
+            }
             let stream = TcpStream::connect(internal).await?;
             crate::http::request(stream, Method::GET, &internal.to_string(), "/state", None).await
         };
@@ -670,8 +702,14 @@ impl Node {
         *self.restart.lock().unwrap()
     }
 
-    /// The operator listener, known once celld announces it. celld binds it
-    /// only after the App's first Deployment exists.
+    /// The operator port reserved for this Node, including before celld
+    /// binds it. Other Nodes must not be assigned this port meanwhile.
+    pub fn operator_port(&self) -> u16 {
+        self.operator.port()
+    }
+
+    /// The daemon-selected operator listener, reported once celld serves
+    /// its first Deployment.
     pub fn internal(&self) -> Option<SocketAddr> {
         *self.internal.borrow()
     }
@@ -715,8 +753,10 @@ impl Node {
             return;
         }
         let requested = match self.internal() {
-            Some(internal) => request_shutdown(internal, mode).await,
-            None => false,
+            Some(internal) if owns_operator(self.pid, internal) => {
+                request_shutdown(internal, mode).await
+            }
+            _ => false,
         };
         if !requested {
             self.signal(libc::SIGTERM);
@@ -805,6 +845,94 @@ async fn request_shutdown(internal: SocketAddr, mode: Shutdown) -> bool {
     )
 }
 
+/// Waits for the selected listener to serve a real Deployment. Discovery
+/// never reads stdout: a Worker may print anything, including celld's own
+/// listener announcement. A failed bind exits through ordinary supervision.
+async fn discover_operator(
+    pid: u32,
+    operator: SocketAddr,
+    internal: watch::Sender<Option<SocketAddr>>,
+    mut exit: watch::Receiver<Option<Option<ExitStatus>>>,
+) {
+    loop {
+        if exit.borrow().is_some() {
+            return;
+        }
+        let attempt = async {
+            if !owns_operator(pid, operator) {
+                bail!("the Node does not own its operator listener");
+            }
+            let stream = TcpStream::connect(operator).await?;
+            let (status, body) =
+                crate::http::request(stream, Method::GET, &operator.to_string(), "/state", None)
+                    .await?;
+            let state: serde_json::Value = serde_json::from_slice(&body)?;
+            anyhow::Ok(
+                status.is_success()
+                    && state["deployment"]["version"].is_string()
+                    && owns_operator(pid, operator),
+            )
+        };
+        if matches!(
+            tokio::time::timeout(STATE_TIMEOUT, attempt).await,
+            Ok(Ok(true))
+        ) {
+            internal.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(operator);
+                true
+            });
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {},
+            _ = exit.changed() => return,
+        }
+    }
+}
+
+/// Confirms that the selected TCP listener belongs to this Node rather than
+/// another process that took the port between selection and celld's bind (or
+/// after its exit). Linux exposes the listening socket's inode in the Node's
+/// network namespace and the Node's open descriptors under /proc.
+fn owns_operator(pid: u32, operator: SocketAddr) -> bool {
+    let SocketAddr::V4(address) = operator else {
+        return false;
+    };
+    if *address.ip() != Ipv4Addr::LOCALHOST {
+        return false;
+    }
+    let Ok(sockets) = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")) else {
+        return false;
+    };
+    let local = format!("0100007F:{:04X}", operator.port());
+    let inodes: Vec<&str> = sockets
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            (fields.get(1) == Some(&local.as_str()) && fields.get(3) == Some(&"0A"))
+                .then(|| fields.get(9).copied())
+                .flatten()
+        })
+        .collect();
+    if inodes.is_empty() {
+        return false;
+    }
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .any(|link| {
+            inodes
+                .iter()
+                .any(|inode| link == std::path::Path::new(&format!("socket:[{inode}]")))
+        })
+}
+
 /// Copies a Node's output to organismd's, one prefixed line at a time,
 /// showing each line to `inspect` first.
 async fn pass_through(
@@ -827,15 +955,6 @@ pub fn log_line(stderr: bool, prefix: &str, line: &str) {
     } else {
         writeln!(std::io::stdout().lock(), "{prefix} {line}")
     };
-}
-
-/// Parses `celld internal listening on <addr> (advertise=…)`.
-fn internal_address(line: &str) -> Option<SocketAddr> {
-    line.strip_prefix("celld internal listening on ")?
-        .split_once(' ')?
-        .0
-        .parse()
-        .ok()
 }
 
 #[cfg(test)]
@@ -878,19 +997,5 @@ mod tests {
         }
         assert!(check_operator_args(&args(&["kv", "bulk", "get", "ns", "--prefix", "a"])).is_ok());
         assert!(check_operator_args(&args(&["kv", "put", "ns", "key", "value"])).is_ok());
-    }
-
-    #[test]
-    fn parses_the_internal_announcement() {
-        assert_eq!(
-            internal_address(
-                "celld internal listening on 127.0.0.1:38225 (advertise=127.0.0.1:38225)"
-            ),
-            Some("127.0.0.1:38225".parse().unwrap())
-        );
-        assert_eq!(
-            internal_address("celld listening on 127.0.0.1:18555 (ownership=s3)"),
-            None
-        );
     }
 }

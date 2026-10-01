@@ -906,7 +906,10 @@ impl Supervisor {
     ) -> anyhow::Result<Node> {
         let app = &apps[name].app;
         let node = index.to_string();
-        let public = free_loopback_port(&allocated_ports(apps))?;
+        let mut ports = allocated_ports(apps);
+        let public = free_loopback_port(&ports)?;
+        ports.insert(public.port());
+        let internal = free_loopback_port(&ports)?;
         let mut node = self.celld.spawn(NodeSpec {
             app: app.name.clone(),
             // Stable across restarts, so celld can reload cleanly, and unique
@@ -914,6 +917,7 @@ impl Supervisor {
             id: format!("{}.{node}", app.name),
             bucket: self.fleet_bucket(&app.name),
             public,
+            internal,
             data_dir: self.app_dir(&app.name).join("nodes").join(&node),
             env: self.node_env(apps, app)?,
             name: node,
@@ -1072,18 +1076,22 @@ fn node_setting(node: &Node, key: &str) -> Option<u64> {
 /// deleted, until its entry is gone.
 fn allocated_ports(apps: &BTreeMap<String, Entry>) -> HashSet<u16> {
     apps.values()
-        .flat_map(|entry| entry.nodes.iter().map(|node| node.public.port()))
+        .flat_map(|entry| {
+            entry
+                .nodes
+                .iter()
+                .flat_map(|node| [node.public.port(), node.operator_port()])
+        })
         .collect()
 }
 
 /// How many ports the kernel may offer that another Node already holds.
 const PORT_ATTEMPTS: usize = 64;
 
-/// A loopback port that is free now and not held by any Node. celld only
-/// binds its public listener after the first Deployment, so organismd picks
-/// the port itself and must not hand the same one out twice meanwhile. A
-/// process outside organismd can still take it first; `supervise` then
-/// moves the Node to a new one.
+/// A loopback port that is free now and not allocated to any Node listener.
+/// celld binds its listeners after the first Deployment, so organismd must
+/// not hand the same port out twice meanwhile. A process outside organismd
+/// can still take a port first; supervision handles the Node's bind failure.
 fn free_loopback_port(allocated: &HashSet<u16>) -> anyhow::Result<SocketAddr> {
     for _ in 0..PORT_ATTEMPTS {
         let listener =

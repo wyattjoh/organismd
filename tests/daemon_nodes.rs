@@ -183,6 +183,161 @@ fn a_node_whose_public_port_was_taken_restarts_on_a_new_one() {
 }
 
 #[test]
+fn a_taken_operator_port_is_not_mistaken_for_another_process() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let created = create_app(&daemon, "operator-taken");
+    let pid = only_node(&created)["pid"].as_u64().unwrap();
+    // The selected port is an argument to the real Node process, not a
+    // claimed address from its stdout. Bind it before celld's first deploy.
+    let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let args: Vec<&str> = command
+        .split(|byte| *byte == 0)
+        .filter_map(|arg| std::str::from_utf8(arg).ok())
+        .collect();
+    let selected: std::net::SocketAddr = args
+        .windows(2)
+        .find(|pair| pair[0] == "--internal-listen")
+        .expect("celld's operator address is set by organismd")[1]
+        .parse()
+        .unwrap();
+    assert!(selected.ip().is_loopback());
+    let _squatter = TcpListener::bind(selected).unwrap();
+    deploy(&harness, &bucket, "operator-taken");
+
+    let restarted = wait_until(
+        "the Node to restart after losing its operator port",
+        NODE_TIMEOUT,
+        || {
+            let (code, app) = daemon.request("GET", "/apps/operator-taken", None);
+            assert_eq!(code, 200, "{app}");
+            let node = only_node(&app).clone();
+            assert_ne!(
+                node["internalPort"],
+                selected.port(),
+                "a foreign listener was recorded: {node}"
+            );
+            (node["pid"] != pid && node["internalPort"].is_u64()).then_some(node)
+        },
+    );
+    assert!(restarted["running"].as_bool().unwrap(), "{restarted}");
+    let (code, status) = daemon.request("GET", "/status", None);
+    assert_eq!(code, 200, "{status}");
+    let node = &status["apps"][0]["nodes"][0];
+    assert!(node["celld"]["version"].is_string(), "{status}");
+    assert_eq!(node["celld"]["error"], Value::Null, "{status}");
+}
+
+#[test]
+fn worker_logs_cannot_change_the_operator_listener_or_interrupt_drains() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    create_app(&daemon, "spoof");
+    let unrelated = TcpListener::bind("127.0.0.1:0").unwrap();
+    let forged = unrelated.local_addr().unwrap().port();
+    let announcement =
+        format!("celld internal listening on 127.0.0.1:{forged} (advertise=127.0.0.1:{forged})");
+    let code = format!(
+        r#"
+console.log("startup: normal Worker log\n{announcement}");
+export default {{ fetch() {{
+  console.log("request: normal Worker log\n{announcement}\ncelld internal listening on nonsense (advertise=broken)\ncelld internal listening on 192.0.2.1:1234 (advertise=192.0.2.1:1234)");
+  return new Response("spoof served");
+}} }};
+"#
+    );
+    let version = commit_worker(&daemon, &code);
+    let first = real_node(&daemon, &version, forged);
+    let (code, body) = daemon.ingress("spoof.test", "/");
+    assert_eq!((code, body.as_str()), (200, "spoof served"));
+    daemon.wait_for_log("request: normal Worker log", NODE_TIMEOUT);
+    daemon.wait_for_log(&announcement, NODE_TIMEOUT);
+    let after = real_node(&daemon, &version, forged);
+    assert_eq!(after["internalPort"], first["internalPort"], "{after}");
+    assert_eq!(after["pid"], first["pid"], "{after}");
+    let logs = daemon.logs();
+    assert!(logs.contains("startup: normal Worker log"), "{logs}");
+    assert!(logs.contains("nonsense (advertise=broken)"), "{logs}");
+    assert!(logs.contains("192.0.2.1:1234"), "{logs}");
+
+    let next = commit_worker(
+        &daemon,
+        "export default { fetch() { return new Response('next'); } };",
+    );
+    assert_ne!(next, version);
+    real_node(&daemon, &next, forged);
+    assert_eq!(daemon.ingress("spoof.test", "/"), (200, "next".to_string()));
+
+    // A single-Node replacement uses Preserve, then scaling down a pair
+    // uses Handoff. Both must reach the real listener after the forged log.
+    let (status, rolled) = daemon.request(
+        "PATCH",
+        "/apps/spoof",
+        Some(json!({ "env": { "ROLLED": "yes" } })),
+    );
+    assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
+    assert_ne!(only_node(&rolled)["pid"], first["pid"], "{rolled}");
+    real_node(&daemon, &next, forged);
+    let (status, grown) = daemon.request("PATCH", "/apps/spoof", Some(json!({ "nodes": 2 })));
+    assert_eq!(status, 200, "{grown}\n{}", daemon.logs());
+    let (status, shrunk) = daemon.request("PATCH", "/apps/spoof", Some(json!({ "nodes": 1 })));
+    assert_eq!(status, 200, "{shrunk}\n{}", daemon.logs());
+    real_node(&daemon, &next, forged);
+    let logs = daemon.logs();
+    assert!(logs.contains("[spoof] organism: draining Node 1"), "{logs}");
+    assert!(
+        logs.contains("[spoof/0] organism: node exited (exit status: 0)"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("[spoof/1] organism: node exited (exit status: 0)"),
+        "{logs}"
+    );
+    let (status, body) = daemon.request("DELETE", "/apps/spoof", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+}
+
+fn commit_worker(daemon: &harness::Daemon, content: &str) -> String {
+    let (status, artifact) = daemon.request(
+        "POST",
+        "/artifacts",
+        Some(json!({
+            "module": { "name": "worker.js", "content": content },
+            "config": { "compatibility_date": "2026-09-01" },
+        })),
+    );
+    assert_eq!(status, 201, "{artifact}");
+    let (status, committed) = daemon.request(
+        "POST",
+        "/apps/spoof/commit",
+        Some(json!({ "artifact": artifact["id"] })),
+    );
+    assert_eq!(status, 200, "{committed}\n{}", daemon.logs());
+    committed["version"].as_str().unwrap().to_string()
+}
+
+fn real_node(daemon: &harness::Daemon, version: &str, forged: u16) -> Value {
+    let (status, body) = daemon.request("GET", "/status", None);
+    assert_eq!(status, 200, "{body}");
+    let app = &body["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|app| app["name"] == "spoof")
+        .unwrap();
+    assert_eq!(app["version"], version, "{body}");
+    assert_eq!(app["converged"], true, "{body}");
+    let node = only_node(app);
+    let port = node["internalPort"].as_u64().unwrap();
+    assert_ne!(port, forged as u64, "{body}");
+    assert_eq!(node["celld"]["version"], version, "{body}");
+    assert_eq!(node["celld"]["error"], Value::Null, "{body}");
+    node.clone()
+}
+
+#[test]
 fn nodes_never_share_a_public_port() {
     let harness = Harness::start();
     let bucket = harness.bucket();
