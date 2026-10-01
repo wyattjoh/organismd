@@ -14,7 +14,7 @@ The provider supports Workers, Durable Objects, KV, D1, R2, Queues, Cron Trigger
 
 ## Run an Organism
 
-Use the repository's [devenv](https://devenv.sh/) shell for the pinned Rust toolchain and celld binary. You need an existing S3 bucket and credentials with permission to read, write, list, and delete objects and to perform conditional writes. For an S3-compatible store, set `endpoint` and `region` as appropriate; without `endpoint`, organismd uses AWS S3.
+Use the repository's [devenv](https://devenv.sh/) shell for the pinned Rust toolchain and celld binary. You need an existing S3 bucket and credentials with permission to read, write, list, and delete objects and to perform conditional writes. Destructive App cleanup also requires strongly consistent, lexically ordered LIST results after writes and deletes: an empty LIST is how organismd confirms a Prefix is gone. AWS S3 general-purpose buckets and the local MinIO test service provide this; eventually consistent LIST backends cannot safely confirm cleanup. For an S3-compatible store, set `endpoint` and `region` as appropriate; without `endpoint`, organismd uses AWS S3.
 
 Create `organism.jsonc` (choose your own bucket and addresses):
 

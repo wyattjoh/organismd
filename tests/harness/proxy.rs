@@ -29,6 +29,8 @@ struct Held {
     first_only: Arc<AtomicBool>,
     /// Matching requests to let through before applying the rule.
     skip: Arc<AtomicUsize>,
+    /// A synthetic response to send instead of the default 403.
+    reply: Arc<Mutex<Option<String>>>,
     /// How many requests are being held right now.
     holding: Arc<AtomicUsize>,
     /// Counts releases; a held request waits for the next.
@@ -156,6 +158,7 @@ impl Proxy {
     pub fn refuse_matching(&self, needle: Option<&str>) {
         self.refused.first_only.store(false, Ordering::SeqCst);
         self.refused.skip.store(0, Ordering::SeqCst);
+        *self.refused.reply.lock().unwrap() = None;
         *self.refused.needle.lock().unwrap() = needle.map(|needle| needle.as_bytes().to_vec());
     }
 
@@ -163,7 +166,15 @@ impl Proxy {
     pub fn refuse_after_matching(&self, needle: &str, skip: usize) {
         self.refused.first_only.store(true, Ordering::SeqCst);
         self.refused.skip.store(skip, Ordering::SeqCst);
+        *self.refused.reply.lock().unwrap() = None;
         *self.refused.needle.lock().unwrap() = Some(needle.as_bytes().to_vec());
+    }
+
+    /// Replaces one LIST response after `skip` real requests, to simulate a
+    /// stale page or a store that incorrectly returns an empty listing.
+    pub fn reply_after_matching(&self, needle: &str, skip: usize, xml: &str) {
+        self.refuse_after_matching(needle, skip);
+        *self.refused.reply.lock().unwrap() = Some(xml.to_string());
     }
 
     /// Refuses one matching request and permits the following repair write.
@@ -277,13 +288,21 @@ fn pump(
             if refused.first_only.load(Ordering::SeqCst) {
                 *refused.needle.lock().unwrap() = None;
             }
-            let body = "<Error><Code>AccessDenied</Code><Message>refused by the test proxy</Message></Error>";
             let mut client = &ends[0];
-            let _ = write!(
-                client,
-                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            if let Some(xml) = refused.reply.lock().unwrap().as_ref() {
+                let _ = write!(
+                    client,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                    xml.len()
+                );
+            } else {
+                let body = "<Error><Code>AccessDenied</Code><Message>refused by the test proxy</Message></Error>";
+                let _ = write!(
+                    client,
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
             break;
         }
         if let Some((held, _)) = requests

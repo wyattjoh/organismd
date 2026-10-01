@@ -245,7 +245,8 @@ fn deleting_a_large_prefix_removes_only_that_apps_objects() {
     let daemon = harness.daemon(&bucket);
     create_app(&daemon, "shop");
     create_app(&daemon, "shop-2");
-    fill_prefix(&bucket, "shop", 1007);
+    // Three batches, not just one full page and a short tail.
+    fill_prefix(&bucket, "shop", 2007);
     bucket.put("shop-2/kept", "other App's data");
 
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
@@ -257,6 +258,52 @@ fn deleting_a_large_prefix_removes_only_that_apps_objects() {
         Some("other App's data")
     );
     assert_eq!(daemon.request("GET", "/apps/shop-2", None).0, 200);
+}
+
+#[test]
+fn stale_listing_after_a_delete_fails_instead_of_looping_or_finishing() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/data", "data");
+    let stale_page = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test</Name><Prefix>shop/</Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>shop/data</Key><LastModified>2026-01-01T00:00:00Z</LastModified>
+  <ETag>"abc"</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Contents>
+</ListBucketResult>"#;
+    // A lying store returns the key just deleted instead of the now-empty
+    // Prefix. The API must not claim completion or keep deleting forever.
+    proxy.reply_after_matching("list-type=2", 1, stale_page);
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{response}\n{}", daemon.logs());
+    assert!(
+        response.to_string().contains("did not advance"),
+        "{response}"
+    );
+    assert!(bucket.keys("shop").is_empty());
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleting"], true, "{record}");
+    assert_eq!(
+        daemon.request("GET", "/apps/shop", None).1["deleting"],
+        true
+    );
+
+    // The synthetic page applied once; a later DELETE can finish from the
+    // tombstone against MinIO's real strongly consistent listing.
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert_deleted(&bucket, "shop");
 }
 
 #[test]

@@ -6,3 +6,4 @@ Removing an `Organism.App` deletes its whole Prefix, matching Alchemy's rule tha
 
 - A Replacement resets the App's data. Renaming a logical ID must use `Alchemy.renamedFrom` so it doesn't trigger one.
 - A pinned `name` that collides with a live App is refused.
+- Prefix deletion requires a bucket with strongly consistent, lexically ordered LIST results after writes and deletes (AWS S3 general-purpose buckets and the local MinIO test service provide this). organismd deletes bounded batches and relists; a listing that moves backward after a batch fails the delete, leaving the Registry tombstone for retry. An empty LIST is the only evidence that cleanup is complete: on an eventually consistent backend an empty response may hide objects, and repeating LIST or probing already known keys cannot prove that no unseen keys remain. Such backends are not supported for destructive cleanup.

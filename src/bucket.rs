@@ -101,8 +101,12 @@ impl Bucket {
     }
 
     /// Deletes every object under `prefix`, as [`Bucket::delete_prefix`] does.
+    /// Completion requires a strongly consistent, lexically ordered LIST: an
+    /// empty listing on a weakly consistent store cannot prove the Prefix is
+    /// empty. See ADR 0007.
     pub async fn delete_under(&self, prefix: &Path) -> anyhow::Result<usize> {
         let mut deleted = 0;
+        let mut last_deleted: Option<Path> = None;
         loop {
             // Start a fresh listing after each batch: a continuation token
             // from a listing whose preceding keys were deleted need not be
@@ -118,6 +122,17 @@ impl Bucket {
             if locations.is_empty() {
                 return Ok(deleted);
             }
+            // A fresh S3 LIST of the remaining keys must advance past the
+            // prior batch. Reject a stale/unsorted page rather than deleting
+            // the same keys indefinitely (DeleteObjects accepts missing keys).
+            anyhow::ensure!(
+                locations.windows(2).all(|pair| pair[0] < pair[1])
+                    && last_deleted
+                        .as_ref()
+                        .is_none_or(|last| locations[0] > *last),
+                "listing Prefix {prefix} did not advance after deletion; retry cleanup"
+            );
+            let next_last = locations.last().cloned();
             let count = locations.len();
             let batch = futures::stream::iter(locations.into_iter().map(Ok)).boxed();
             lease::guard(&self.fence, async {
@@ -129,6 +144,7 @@ impl Bucket {
             })
             .await?;
             deleted += count;
+            last_deleted = next_last;
         }
     }
 }
