@@ -634,6 +634,16 @@ fn secret_token(daemon: &Daemon) -> String {
     body["token"].as_str().unwrap().to_string()
 }
 
+fn secret_put(bucket: &TestBucket) -> String {
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    let created = record["created"].as_u64().unwrap();
+    format!(
+        "PUT /{}/_organism/secrets/shop/{created}/secrets.age",
+        bucket.name
+    )
+}
+
 fn replace_secret(lease: &Lease, daemon: &Daemon, value: &str) -> (u16, Value) {
     lease.request(
         daemon,
@@ -739,7 +749,7 @@ fn an_abandoned_secret_put_cannot_overwrite_the_successor_or_a_recreated_app() {
     assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
     let token = secret_token(&daemon);
     assert_eq!(replace_secret(&dev, &daemon, "initial").0, 200);
-    proxy.hold_first_matching(&format!("PUT /{}/_organism/secrets/shop/", bucket.name));
+    proxy.hold_first_matching(&secret_put(&bucket));
     thread::scope(|scope| {
         let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
         wait_held(&proxy);
@@ -779,7 +789,7 @@ fn an_abandoned_secret_put_arriving_before_the_successor_cannot_change_secrets()
     assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
     let token = secret_token(&daemon);
     assert_eq!(replace_secret(&dev, &daemon, "initial").0, 200);
-    proxy.hold_first_matching(&format!("PUT /{}/_organism/secrets/shop/", bucket.name));
+    proxy.hold_first_matching(&secret_put(&bucket));
     let next = thread::scope(|scope| {
         let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
         wait_held(&proxy);
@@ -805,7 +815,7 @@ fn a_refused_first_secret_set_cannot_arrive_late_after_its_409() {
     let dev = Lease::take(&daemon, "dev", 60);
     assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
     let token = secret_token(&daemon);
-    proxy.hold_first_matching(&format!("PUT /{}/_organism/secrets/shop/", bucket.name));
+    proxy.hold_first_matching(&secret_put(&bucket));
     thread::scope(|scope| {
         let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
         wait_held(&proxy);
@@ -827,7 +837,7 @@ fn failed_secret_repair_blocks_fetch_until_storage_recovers() {
     assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
     let token = secret_token(&daemon);
     assert_eq!(replace_secret(&dev, &daemon, "initial").0, 200);
-    let key = format!("PUT /{}/_organism/secrets/shop/", bucket.name);
+    let key = secret_put(&bucket);
     proxy.hold_first_matching(&key);
     thread::scope(|scope| {
         let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
@@ -848,6 +858,71 @@ fn failed_secret_repair_blocks_fetch_until_storage_recovers() {
 }
 
 #[test]
+fn a_failed_repair_survives_restart_and_refuses_a_late_secret_put() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    let daemon_config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        secrets_identity: Some(identity.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, daemon_config());
+    let dev = Lease::take(&daemon, "dev", 60);
+    assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
+    let token = secret_token(&daemon);
+    assert_eq!(replace_secret(&dev, &daemon, "initial").0, 200);
+    let key = secret_put(&bucket);
+    proxy.hold_first_matching(&key);
+    thread::scope(|scope| {
+        let abandoned = scope.spawn(|| replace_secret(&dev, &daemon, "abandoned"));
+        wait_held(&proxy);
+        proxy.refuse_matching(Some(&key));
+        dev.release(&daemon);
+        assert_eq!(abandoned.join().unwrap().0, 500);
+    });
+    let keys = bucket.keys("_organism/secrets/shop");
+    let intent_key = keys
+        .iter()
+        .find(|key| key.ends_with("/intent.json"))
+        .expect("durable intent");
+    let stored_intent = bucket.get(intent_key).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored_intent).unwrap()["pending"],
+        true
+    );
+    assert!(!stored_intent.contains("API_KEY") && !stored_intent.contains("initial"));
+    let secret_key = keys
+        .iter()
+        .find(|key| key.ends_with("/secrets.age"))
+        .expect("encrypted secret set");
+    let previous_ciphertext = bucket.get(secret_key).unwrap();
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, daemon_config());
+    // The old daemon's request reaches storage after the new daemon starts.
+    // The pending intent must survive restart, not just its in-memory retry.
+    proxy.forward_held();
+    wait_until(
+        "the abandoned secret PUT to land after restart",
+        HOLD_TIMEOUT,
+        || (bucket.get(secret_key).as_ref() != Some(&previous_ciphertext)).then_some(()),
+    );
+    assert_eq!(
+        daemon.broker_request("/apps/shop/secrets", Some(&token)).0,
+        500
+    );
+    proxy.refuse_matching(None);
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "initial"}));
+    let next = Lease::take(&daemon, "dev", 60);
+    assert_eq!(replace_secret(&next, &daemon, "successor").0, 200);
+    assert_eq!(secret(&daemon, &token), json!({"API_KEY": "successor"}));
+}
+
+#[test]
 fn a_secret_put_arriving_after_delete_and_recreate_cannot_affect_the_new_app() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -855,7 +930,7 @@ fn a_secret_put_arriving_after_delete_and_recreate_cannot_affect_the_new_app() {
     let daemon = brokering(&harness, &bucket, &proxy);
     let dev = Lease::take(&daemon, "dev", 60);
     assert_eq!(dev.request(&daemon, "POST", "/apps", Some(app())).0, 201);
-    proxy.hold_first_matching(&format!("PUT /{}/_organism/secrets/shop/", bucket.name));
+    proxy.hold_first_matching(&secret_put(&bucket));
     thread::scope(|scope| {
         let old = scope.spawn(|| replace_secret(&dev, &daemon, "old-app"));
         wait_held(&proxy);

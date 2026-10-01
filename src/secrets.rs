@@ -46,10 +46,14 @@ const TOKEN_SECRET_BYTES: usize = 32;
 /// One App's broker lock, held; see [`Broker::lock`].
 pub type Held = OwnedMutexGuard<()>;
 
-#[derive(Clone)]
-struct PendingRepair {
-    created: u64,
-    previous: BTreeMap<String, String>,
+/// A durable intent, written before a secret PUT. The previous set is age-
+/// encrypted even in this metadata; `nonce` keeps conditional ETags fresh.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    pending: bool,
+    previous: String,
+    nonce: String,
 }
 
 /// The age identity the Brokered secrets are encrypted to, read from the
@@ -81,9 +85,6 @@ pub struct Broker {
     /// removed them, and a fetch reads its token check and secrets from one
     /// state. No App ever waits on another's.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// A failed restoration blocks reads and further sets for that App until
-    /// another repair succeeds. Only accessed under the corresponding lock.
-    unrepaired: Mutex<HashMap<String, PendingRepair>>,
 }
 
 /// An App token as issued, the only time its value is seen.
@@ -125,7 +126,6 @@ impl Broker {
             identity,
             origin,
             locks: Mutex::default(),
-            unrepaired: Mutex::default(),
         }
     }
 
@@ -210,49 +210,78 @@ impl Broker {
         app: &str,
         created: u64,
     ) -> anyhow::Result<BTreeMap<String, String>> {
-        self.finish_repair(app).await?;
+        self.finish_repair(app, created).await?;
         self.read_set(app, created).await
     }
 
-    /// Mark the snapshot before sending the write, so even cancellation of
-    /// the HTTP handler causes the next broker read to repair it first.
-    pub fn begin_set(
+    /// Write the age-encrypted snapshot to the bucket before sending a
+    /// mutation. A crashed daemon's successor can therefore restore it even
+    /// if the original conditional PUT is forwarded after restart.
+    pub async fn begin_set(
         &self,
         _held: &Held,
         app: &str,
         created: u64,
-        previous: BTreeMap<String, String>,
-    ) {
-        self.unrepaired
-            .lock()
-            .unwrap()
-            .insert(app.to_string(), PendingRepair { created, previous });
+        previous: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        let ciphertext = age::encrypt(
+            &self.identity()?.to_public(),
+            &serde_json::to_vec(previous)?,
+        )?;
+        let version = self.intent(app, created).await?.map(|(_, version)| version);
+        self.write_intent(
+            app,
+            created,
+            &Intent {
+                pending: true,
+                previous: BASE64URL.encode(ciphertext),
+                nonce: String::new(),
+            },
+            version,
+        )
+        .await
     }
 
-    /// The conditional write completed; the snapshot no longer needs repair.
-    pub fn accept_set(&self, _held: &Held, app: &str) {
-        self.unrepaired.lock().unwrap().remove(app);
+    /// Complete a confirmed write before reporting success. If this fails,
+    /// the durable pending intent makes a later read restore the old set;
+    /// no successful response has been sent yet.
+    pub async fn accept_set(&self, _held: &Held, app: &str, created: u64) -> anyhow::Result<()> {
+        let (mut intent, version) = self
+            .intent(app, created)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("App {app}'s secret write has no intent"))?;
+        if !intent.pending {
+            bail!("App {app}'s secret write lost its intent");
+        }
+        intent.pending = false;
+        self.write_intent(app, created, &intent, Some(version))
+            .await
     }
 
-    /// Restores a fresh, conditional encrypted version of `previous` after
-    /// an ambiguous write. A late write prepared with the old ETag can then
-    /// neither land before this repair without being overwritten, nor land
-    /// after it. Keep an unsuccessful repair fail-closed for this daemon.
-    pub async fn restore(&self, _held: &Held, app: &str) -> anyhow::Result<()> {
-        self.finish_repair(app).await
+    /// Restore before returning a refused write, or when a read finds an
+    /// intent left pending after a crash. Both the repair and the intent's
+    /// completion must land before the old value is served again.
+    pub async fn restore(&self, _held: &Held, app: &str, created: u64) -> anyhow::Result<()> {
+        self.finish_repair(app, created).await
     }
 
-    async fn finish_repair(&self, app: &str) -> anyhow::Result<()> {
-        let pending = self.unrepaired.lock().unwrap().get(app).cloned();
-        let Some(PendingRepair { created, previous }) = pending else {
+    async fn finish_repair(&self, app: &str, created: u64) -> anyhow::Result<()> {
+        let Some((mut intent, version)) = self.intent(app, created).await? else {
             return Ok(());
         };
+        if !intent.pending {
+            return Ok(());
+        }
+        let encrypted = BASE64URL
+            .decode(&intent.previous)
+            .context("decode the secret repair intent")?;
+        let plaintext = age::decrypt(self.identity()?, &encrypted)
+            .with_context(|| format!("decrypt App {app}'s secret repair intent"))?;
+        let previous: BTreeMap<String, String> = serde_json::from_slice(&plaintext)
+            .with_context(|| format!("read App {app}'s secret repair intent"))?;
         for attempt in 1..=REPAIR_ATTEMPTS {
             match self.put_set(app, created, &previous).await {
-                Ok(()) => {
-                    self.unrepaired.lock().unwrap().remove(app);
-                    return Ok(());
-                }
+                Ok(()) => break,
                 Err(error) if attempt == REPAIR_ATTEMPTS => {
                     return Err(error.context(format!(
                         "restore App {app}'s secrets after an abandoned write"
@@ -261,7 +290,61 @@ impl Broker {
                 Err(_) => {}
             }
         }
-        unreachable!()
+        intent.pending = false;
+        self.write_intent(app, created, &intent, Some(version))
+            .await
+            .with_context(|| format!("complete App {app}'s secret repair intent"))
+    }
+
+    async fn intent(
+        &self,
+        app: &str,
+        created: u64,
+    ) -> anyhow::Result<Option<(Intent, UpdateVersion)>> {
+        let path = Path::from(intent_key(app, created));
+        let result = match self.bucket.store().get(&path).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let version = UpdateVersion {
+            e_tag: result.meta.e_tag.clone(),
+            version: result.meta.version.clone(),
+        };
+        let intent = serde_json::from_slice(&result.bytes().await?)
+            .with_context(|| format!("read App {app}'s secret repair intent"))?;
+        Ok(Some((intent, version)))
+    }
+
+    async fn write_intent(
+        &self,
+        app: &str,
+        created: u64,
+        intent: &Intent,
+        version: Option<UpdateVersion>,
+    ) -> anyhow::Result<()> {
+        let path = Path::from(intent_key(app, created));
+        let mode = version.map_or(PutMode::Create, PutMode::Update);
+        let body = serde_json::to_vec(&Intent {
+            nonce: hex(&random::<16>()?),
+            ..intent.clone()
+        })?;
+        lease::guard(self.bucket.fence(), async {
+            self.bucket
+                .store()
+                .put_opts(
+                    &path,
+                    PutPayload::from(body),
+                    PutOptions {
+                        mode,
+                        ..PutOptions::default()
+                    },
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+        .with_context(|| format!("write App {app}'s secret repair intent"))
     }
 
     /// Issues a new App token for `app`; a `managed` one belongs to a
@@ -331,7 +414,6 @@ impl Broker {
             .delete_prefix(&app_prefix(app))
             .await
             .with_context(|| format!("delete App {app}'s secrets and tokens"))?;
-        self.unrepaired.lock().unwrap().remove(app);
         Ok(())
     }
 
@@ -358,7 +440,7 @@ impl Broker {
         if !valid {
             return Ok(None);
         }
-        self.finish_repair(app).await?;
+        self.finish_repair(app, created).await?;
         Ok(Some(self.read_set(app, created).await?))
     }
 
@@ -445,6 +527,10 @@ fn app_prefix(app: &str) -> String {
 
 fn secrets_key(app: &str) -> String {
     format!("{SECRETS}/{app}/secrets.age")
+}
+
+fn intent_key(app: &str, created: u64) -> String {
+    format!("{SECRETS}/{app}/{created}/intent.json")
 }
 
 fn scoped_secrets_key(app: &str, created: u64) -> String {
