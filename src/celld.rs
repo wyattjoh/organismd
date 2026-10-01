@@ -576,37 +576,6 @@ impl Node {
             tokio::time::timeout(HEALTH_TIMEOUT, attempt).await,
             Ok(Ok(true))
         );
-        // Temporary CI probe: sample the operator state while health is 503.
-        if !healthy
-            && std::env::var_os("ORGANISM_CI_PROBE").is_some()
-            && (check <= 3 || check % 10 == 0)
-        {
-            let state = if let Some(internal) = self.internal() {
-                let sample = async {
-                    let stream = TcpStream::connect(internal).await?;
-                    let (_, body) = crate::http::request(
-                        stream,
-                        Method::GET,
-                        &internal.to_string(),
-                        "/state",
-                        None,
-                    )
-                    .await?;
-                    let state: serde_json::Value = serde_json::from_slice(&body)?;
-                    anyhow::Ok(serde_json::json!({
-                        "ownership": state["ownership"],
-                        "shedding": state["shedding"],
-                        "rss_bytes": state["rss_bytes"],
-                        "cgroup_working_set_bytes": state["cgroup_working_set_bytes"],
-                        "node_load": state["node_load"],
-                    }))
-                };
-                format!("{:?}", tokio::time::timeout(STATE_TIMEOUT, sample).await)
-            } else {
-                "no operator listener".to_string()
-            };
-            eprintln!("[CI probe] health {public} check={check} state={state}");
-        }
         let mut health = self.health.lock().unwrap();
         if check > health.0 {
             *health = (check, healthy);

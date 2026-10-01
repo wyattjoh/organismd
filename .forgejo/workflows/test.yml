@@ -65,31 +65,15 @@ jobs:
       # Starts MinIO, runs the fmt check, clippy, the Alchemy package's checks
       # and every test, then stops MinIO. Container tests skip themselves when
       # no engine is reachable, as none is inside the job's container.
-      - name: devenv test (temporary focused probe)
+      - name: devenv test
+        # celld samples the shared job cgroup. A replacement temporarily
+        # splits this budget across two Apps; each Node needs headroom above
+        # the runner's ~4 GiB working set to become healthy.
         env:
-          ORGANISM_TEST_MEMORY_MB: "8192"
+          ORGANISM_TEST_MEMORY_MB: "16384"
+          # Avoid competing daemons; fast runs independently.
           RUST_TEST_THREADS: "1"
-          # Temporary probe; restore the full stack suite after diagnosis.
-          ORGANISM_STACK_TESTS: "test/stack/replacement.test.ts"
-          ORGANISM_CI_PROBE: "1"
         run: devenv test
-
-      # Temporary probe: capture the runner's memory at test completion.
-      - name: Runner memory snapshot
-        if: always()
-        run: |
-          for counter in memory.current memory.max memory.stat; do
-            path="/sys/fs/cgroup/$counter"
-            if [ -r "$path" ]; then
-              echo "$counter:"
-              if [ "$counter" = memory.stat ]; then
-                grep -E '^(anon|file|inactive_file|active_file) ' "$path"
-              else
-                head -c 80 "$path"
-                echo
-              fi
-            fi
-          done
 
   # One stable check only passes when both the quick checks and full tests pass.
   ci-complete:
