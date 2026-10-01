@@ -2,18 +2,46 @@
 # A real celld serving attempt checks fencing, not merely Docker socket access.
 set -euo pipefail
 
+# Cargo exits successfully for a filter that matched zero tests. Require both
+# the selected test's result and the one-test summary before claiming coverage.
+rust_serving_ran() {
+  local output=$1
+  [[ "$output" == *"test apps_serve_their_own_containers_and_a_delete_reaps_only_its_own ... "* ]] &&
+    [[ "$output" == *"test result: ok. 1 passed; 0 failed;"* ]]
+}
+
+run_rust_serving_test() {
+  local budget=$1 output status=0
+  if output=$(timeout "$budget" cargo test --test containers apps_serve_their_own_containers_and_a_delete_reaps_only_its_own -- --exact --nocapture 2>&1); then
+    :
+  else
+    status=$?
+  fi
+  printf '%s\n' "$output"
+  if (( status != 0 )); then
+    return "$status"
+  fi
+  if ! rust_serving_ran "$output"; then
+    echo 'Rust container serving test did not run exactly once; refusing to claim coverage.' >&2
+    return 1
+  fi
+}
+
 classify_container_probe() {
   local engine_status=$1 smoke_status=$2 smoke_output=$3
   if (( engine_status != 0 )); then
     printf '%s\n' engine-unreachable
-  elif [[ "$smoke_output" == *"the container bridges are not fenced; no container starts on this node"* ]] &&
-    { { (( smoke_status == 0 )) && [[ "$smoke_output" == *"SKIPPED apps_serve_their_own_containers_and_a_delete_reaps_only_its_own:"* ]]; } ||
-      { (( smoke_status != 0 )) && [[ "$smoke_output" == *"couldn't fence its container bridges"* ]]; }; }; then
+  elif (( smoke_status == 0 )) && rust_serving_ran "$smoke_output" &&
+    [[ "$smoke_output" == *"SKIPPED apps_serve_their_own_containers_and_a_delete_reaps_only_its_own: the host's engine is reachable, but celld can't fence its container bridges here"* ]] &&
+    [[ "$smoke_output" == *"the fence container exited with 139: Segmentation fault"* ]]; then
     printf '%s\n' bridge-unfenceable
-  else
-    # An unexpected smoke failure is a regression, not a reason to skip the
-    # serving lane. Let that lane run and fail with its own test diagnostics.
+  elif (( smoke_status == 0 )) && rust_serving_ran "$smoke_output" &&
+    [[ "$smoke_output" != *"SKIPPED apps_serve_their_own_containers_and_a_delete_reaps_only_its_own:"* ]]; then
     printf '%s\n' capable
+  else
+    # Unexpected failures (including other fence exits and zero matched tests)
+    # must run and fail in the serving lane, not turn into an attributed skip.
+    printf '%s\n' serving-error
   fi
 }
 
@@ -30,7 +58,7 @@ main() {
     trap 'timeout 2m devenv down || echo "MinIO cleanup failed" >&2' EXIT
     if smoke_output=$(timeout 2m devenv up -d 2>&1); then
       printf '%s\n' "$smoke_output"
-      if smoke_output=$(timeout 15m devenv shell -- bash -c 'cargo test --test containers apps_serve_their_own_containers_and_a_delete_reaps_only_its_own -- --exact --nocapture' 2>&1); then
+      if smoke_output=$(timeout 18m devenv shell -- bash -c 'source .forgejo/scripts/container-probe.sh; run_rust_serving_test 15m' 2>&1); then
         :
       else
         smoke_status=$?
@@ -50,12 +78,12 @@ main() {
       echo 'Container serving unavailable: celld could not fence its container bridges; see the smoke test log above.'
       printf 'ready=false\nreason=bridge-unfenceable\n' >> "$GITHUB_OUTPUT"
       ;;
+    serving-error)
+      echo 'Container probe did not prove serving (unexpected test failure or test not run); running the serving job to surface the failure.'
+      printf 'ready=true\nreason=serving-error\n' >> "$GITHUB_OUTPUT"
+      ;;
     capable)
-      if (( smoke_status != 0 )); then
-        echo 'Container probe failed for a reason other than the known fencing failure; running the serving job to surface the failure.'
-      else
-        echo 'Container serving available: engine reachable and celld served from a fenced bridge.'
-      fi
+      echo 'Container serving available: engine reachable and celld served from a fenced bridge.'
       printf 'ready=true\nreason=capable\n' >> "$GITHUB_OUTPUT"
       ;;
   esac
