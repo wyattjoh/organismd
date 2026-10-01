@@ -14,8 +14,9 @@
 //! creates an immutable journal entry and conditionally advances the Stack
 //! lease's accepted root. Reads resolve that root or the legacy baseline;
 //! an abandoned shadow or unreferenced journal entry is never visible.
-//! Stage tombstones use the same root, which ticket 02 must reuse when
-//! hardening bulk deletion rather than physically reclaiming its history.
+//! Stage tombstones use the same root. Bulk deletion never physically removes
+//! the legacy shadows, baselines, journal or retained lease roots: a late
+//! storage request must not regain authority through an absent-key window.
 //!
 //! A Stack lease names a TTL and an expiry, and runs out on its own unless
 //! its holder renews it. While organismd holds the Bucket lease it is the
@@ -346,14 +347,15 @@ impl Stacks {
         token: Option<&str>,
     ) -> Result<(), Error> {
         if let Some(stage) = stage {
-            let prefix = stage_path(stack, stage)?;
-            let action = async {
-                self.publish(stack, stage, STAGE_TOMBSTONE.to_string(), token, None)
-                    .await?;
-                self.bucket.delete_under(&prefix).await?;
-                Ok(())
-            };
-            return self.write(stack, stage, token, action).await;
+            stage_path(stack, stage)?;
+            return self
+                .write(
+                    stack,
+                    stage,
+                    token,
+                    self.publish(stack, stage, STAGE_TOMBSTONE.to_string(), token, None),
+                )
+                .await;
         }
         valid("stack", stack)?;
         let Some(token) = token else {
@@ -361,7 +363,7 @@ impl Stacks {
                 "deleting stack {stack} needs the Stack lease of one of its stages; no Stack lease token was presented"
             )));
         };
-        let token = digest(token);
+        let token_digest = digest(token);
         let gate = self.gate(stack);
         let _exclusive = gate.write().await;
         let records: Vec<_> = self
@@ -389,40 +391,72 @@ impl Stacks {
             let Some(remaining) = record.remaining() else {
                 continue;
             };
-            if !record.names(&token) {
+            if !record.names(&token_digest) {
                 return Err(held_by(stack, &stage, &record, remaining));
             }
-            mine = Some(lease);
+            mine = Some((stage, lease));
         }
-        let Some(mine) = mine else {
+        let Some((mine_stage, mine)) = mine else {
             return Err(Error::Conflict(format!(
                 "deleting stack {stack} needs the Stack lease of one of its stages, and the presented token names none that is live"
             )));
         };
-        let prefix = Path::from(STATE).join(stack);
-        let deleted = tokio::select! {
+        tokio::select! {
             biased;
-            () = lost(mine.known.subscribe(), &token) => {
-                return Err(Error::Conflict(format!(
+            () = lost(mine.known.subscribe(), &token_digest) => {
+                // Expiry must invalidate an in-flight CAS before returning 409,
+                // just as it does for a single-stage write.
+                self.fence_expired(&mine, stack, &mine_stage, &token_digest).await?;
+                Err(Error::Conflict(format!(
                     "the Stack lease presented for deleting stack {stack} ran out before the delete finished; renew it more often"
-                )));
+                )))
             }
             deleted = async {
-                let mut stages = self.children(&prefix).await
-                    .map_err(|_| anyhow::anyhow!("list the stack's stages"))?;
-                stages.extend(self.children(&Path::from(BASELINES).join(stack)).await
-                    .map_err(|_| anyhow::anyhow!("list the stack's prepared stages"))?);
-                stages.sort(); stages.dedup();
+                let mut stages = self.children(&Path::from(STATE).join(stack)).await?;
+                stages.extend(self.children(&Path::from(BASELINES).join(stack)).await?);
+                stages.sort();
+                stages.dedup();
                 for stage in stages {
-                    self.publish(stack, &stage, STAGE_TOMBSTONE.to_string(), None, None).await?;
+                    // A legacy stage may have State but no Stack lease yet.
+                    // Install an inactive, retained root before tombstoning it.
+                    self.ensure_stage_root(stack, &stage).await?;
+                    self.publish(
+                        stack, &stage, STAGE_TOMBSTONE.to_string(),
+                        (stage == mine_stage).then_some(token), None,
+                    ).await.map_err(Error::Internal)?;
                 }
-                self.bucket.delete_under(&prefix).await
+                Ok(())
             } => deleted,
-        };
-        deleted
-            .with_context(|| format!("delete stack {stack}"))
-            .map_err(Error::Internal)?;
-        Ok(())
+        }
+    }
+
+    /// Give a legacy stage an inactive root without ever creating an absent
+    /// window on a stage which already has one. Called under the stack gate.
+    async fn ensure_stage_root(&self, stack: &str, stage: &str) -> Result<(), Error> {
+        let lease = self.stage_lease(stack, stage);
+        let _transition = lease.transition.lock().await;
+        let path = lease_path(stack, stage)?;
+        loop {
+            if !matches!(self.load(&lease, &path).await?, Known::Absent) {
+                return Ok(());
+            }
+            let record = LeaseRecord {
+                token: String::new(),
+                holder: String::new(),
+                ttl_seconds: 0,
+                expires_at: 0,
+                state_root: None,
+                nonce: new_token().map_err(Error::Internal)?,
+            };
+            match self
+                .write_lease(&lease, stack, stage, &path, record, PutMode::Create)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(Error::Conflict(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Takes the Stack lease, or refuses at once while another deploy holds
@@ -860,8 +894,7 @@ impl Stacks {
     }
 
     /// Commit a resource or stage tombstone by changing the same accepted
-    /// root as ordinary writes. Ticket 02's bulk deletion must use this
-    /// boundary, never physical removal as its logical commit.
+    /// root as ordinary writes. Physical removal is not a logical commit.
     async fn publish(
         &self,
         stack: &str,

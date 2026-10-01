@@ -54,7 +54,16 @@ test(
 
       expectSuccess("alchemy destroy", await laptop.destroy());
       expect(await appFor(host)).toBeUndefined();
-      expect(await keys(stateOf(laptop.stage))).toBeEmpty();
+      // Physical shadows stay in the bucket to fence delayed writes; the
+      // State-store contract reports the destroyed stage as absent.
+      expect((await api("GET", "/state/stacks")).body).toEqual([]);
+      expect((await api("GET", "/state/stacks/OrganismTest/stages")).body).toEqual([]);
+      expect(
+        (await api("GET", `/state/stacks/OrganismTest/stages/${laptop.stage}/resources`)).body,
+      ).toEqual([]);
+      expect(
+        (await api("GET", `/state/stacks/OrganismTest/stages/${laptop.stage}/output`)).body,
+      ).toBeNull();
     } finally {
       await laptop.dispose();
       await ci.dispose();

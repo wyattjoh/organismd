@@ -176,7 +176,19 @@ fn every_state_operation_round_trips_through_the_bucket() {
     assert_eq!(status, 204, "{body}");
     let (_, body) = daemon.request("GET", "/state/stacks", None);
     assert_eq!(body, json!([]));
-    assert!(bucket.keys("_organism/state").is_empty());
+    // Retained shadows and roots fence delayed requests; only logical State
+    // disappears from the HTTP contract.
+    assert!(!bucket.keys("_organism/state").is_empty());
+    assert_eq!(
+        daemon
+            .request("GET", &format!("{STAGE}/resources/app%2FWorker"), None)
+            .1,
+        Value::Null
+    );
+    assert_eq!(
+        daemon.request("GET", "/state/stacks/shop/stages", None).1,
+        json!([])
+    );
 }
 
 #[test]
@@ -1057,6 +1069,337 @@ fn deletion_of_an_absent_resource_fences_an_abandoned_create() {
         || (proxy.forwarded_answers() > 0).then_some(()),
     );
     assert_eq!(daemon.request("GET", &resource, None), (200, current));
+}
+
+#[test]
+fn a_late_stage_delete_cannot_erase_a_successor_after_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let first = acquire(&daemon, "dev", "first", 60);
+    let resource = format!("{STAGE}/resources/Worker");
+    let output = format!("{STAGE}/output");
+    let old = json!({"status": "replaced", "version": 1});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &first, Some(old)).0,
+        200
+    );
+    assert_eq!(
+        with_lease(&daemon, "PUT", &output, &first, Some(json!({"old": true}))).0,
+        200
+    );
+
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/stack-leases/shop/dev.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let deleting = scope.spawn(|| {
+            with_lease(
+                &daemon,
+                "DELETE",
+                "/state/stacks/shop?stage=dev",
+                &first,
+                None,
+            )
+        });
+        wait_until(
+            "held stage tombstone commit",
+            Duration::from_secs(10),
+            || proxy.holding().then_some(()),
+        );
+        let start = Instant::now();
+        assert_eq!(
+            with_lease(&daemon, "PUT", &format!("{STAGE}/lease"), &first, None).0,
+            200
+        );
+        assert_eq!(
+            with_lease(&daemon, "DELETE", &format!("{STAGE}/lease"), &first, None).0,
+            204
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let (status, body) = deleting.join().unwrap();
+        assert_eq!(status, 409, "{body}");
+    });
+    let next = acquire(&daemon, "dev", "successor", 60);
+    let current = json!({"status": "created", "version": 2});
+    let result = json!({"current": true});
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &next, Some(current.clone())).0,
+        200
+    );
+    assert_eq!(
+        with_lease(&daemon, "PUT", &output, &next, Some(result.clone())).0,
+        200
+    );
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config);
+    proxy.forward_held();
+    wait_until(
+        "late stage tombstone answered",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 0).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, current));
+    assert_eq!(daemon.request("GET", &output, None), (200, result));
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources"), None).1,
+        json!(["Worker"])
+    );
+    assert_eq!(
+        daemon
+            .request("GET", &format!("{STAGE}/replaced-resources"), None)
+            .1,
+        json!([])
+    );
+    assert_eq!(
+        daemon.request("GET", "/state/stacks/shop/stages", None).1,
+        json!(["dev"])
+    );
+}
+
+#[test]
+fn a_late_whole_stack_batch_cannot_erase_recreated_state() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    let first = acquire(&daemon, "zzz", "first", 60);
+    let old = json!({"status": "replaced"});
+    // Legacy State can belong to a stage which never acquired a Stack lease.
+    bucket.put(
+        "_organism/state/shop/aaa/resources/Legacy.json",
+        &old.to_string(),
+    );
+    bucket.put(
+        "_organism/state/shop/zzz/resources/Worker.json",
+        &old.to_string(),
+    );
+    bucket.put(
+        "_organism/state/shop/zzz/output.json",
+        "{\"previous\":true}",
+    );
+    assert_eq!(
+        daemon.request("GET", "/state/stacks/shop/stages", None).1,
+        json!(["aaa", "zzz"])
+    );
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/stack-leases/shop/zzz.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let deleting =
+            scope.spawn(|| with_lease(&daemon, "DELETE", "/state/stacks/shop", &first, None));
+        wait_until(
+            "held later batch tombstone",
+            Duration::from_secs(10),
+            || proxy.holding().then_some(()),
+        );
+        // The earlier stage was committed, but a rival cannot acquire a
+        // stage or write it while the stack-wide delete owns the gate.
+        assert_eq!(
+            daemon
+                .request(
+                    "GET",
+                    "/state/stacks/shop/stages/aaa/resources/Legacy",
+                    None
+                )
+                .1,
+            Value::Null
+        );
+        let (acquired, pending) = std::sync::mpsc::channel();
+        let daemon_ref = &daemon;
+        let rival = scope.spawn(move || {
+            let response = daemon_ref.request(
+                "POST",
+                "/state/stacks/shop/stages/aaa/lease",
+                Some(json!({"holder": "waiting"})),
+            );
+            acquired.send(response).unwrap();
+        });
+        let (written, blocked) = std::sync::mpsc::channel();
+        let daemon_ref = &daemon;
+        let first_ref = &first;
+        let write = scope.spawn(move || {
+            written
+                .send(with_lease(
+                    daemon_ref,
+                    "PUT",
+                    "/state/stacks/shop/stages/zzz/resources/Blocked",
+                    first_ref,
+                    Some(json!({"blocked": true})),
+                ))
+                .unwrap();
+        });
+        assert!(
+            pending.recv_timeout(Duration::from_millis(300)).is_err(),
+            "acquire passed the stack gate"
+        );
+        assert!(
+            blocked.recv_timeout(Duration::from_millis(300)).is_err(),
+            "stage write passed the stack gate"
+        );
+        let start = Instant::now();
+        assert_eq!(
+            with_lease(
+                &daemon,
+                "PUT",
+                "/state/stacks/shop/stages/zzz/lease",
+                &first,
+                None
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            with_lease(
+                &daemon,
+                "DELETE",
+                "/state/stacks/shop/stages/zzz/lease",
+                &first,
+                None
+            )
+            .0,
+            204
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let (status, body) = deleting.join().unwrap();
+        assert_eq!(status, 409, "{body}");
+        let (status, body) = pending.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap().0,
+            409
+        );
+        assert_eq!(
+            with_lease(
+                &daemon,
+                "DELETE",
+                "/state/stacks/shop/stages/aaa/lease",
+                body["token"].as_str().unwrap(),
+                None
+            )
+            .0,
+            204
+        );
+        rival.join().unwrap();
+        write.join().unwrap();
+    });
+    let next = acquire(&daemon, "zzz", "successor", 60);
+    let resource = "/state/stacks/shop/stages/zzz/resources/Worker";
+    let output = "/state/stacks/shop/stages/zzz/output";
+    let current = json!({"status": "created", "generation": 2});
+    assert_eq!(
+        with_lease(&daemon, "PUT", resource, &next, Some(current.clone())).0,
+        200
+    );
+    assert_eq!(
+        with_lease(&daemon, "PUT", output, &next, Some(json!({"new": true}))).0,
+        200
+    );
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config);
+    proxy.forward_held();
+    wait_until(
+        "late batch tombstone answered",
+        Duration::from_secs(10),
+        || (proxy.forwarded_answers() > 0).then_some(()),
+    );
+    assert_eq!(daemon.request("GET", resource, None), (200, current));
+    assert_eq!(
+        daemon.request("GET", output, None),
+        (200, json!({"new": true}))
+    );
+    assert_eq!(
+        daemon
+            .request(
+                "GET",
+                "/state/stacks/shop/stages/aaa/resources/Legacy",
+                None
+            )
+            .1,
+        Value::Null
+    );
+    assert_eq!(
+        daemon
+            .request("GET", "/state/stacks/shop/stages/aaa/resources", None)
+            .1,
+        json!([])
+    );
+    assert_eq!(
+        daemon
+            .request(
+                "GET",
+                "/state/stacks/shop/stages/aaa/replaced-resources",
+                None
+            )
+            .1,
+        json!([])
+    );
+    assert_eq!(
+        daemon.request("GET", "/state/stacks/shop/stages", None).1,
+        json!(["zzz"])
+    );
+    // Deletion/recreation of the same logical stack and stage is safe too.
+    assert_eq!(
+        with_lease(&daemon, "DELETE", "/state/stacks/shop", &next, None).0,
+        204
+    );
+    assert_eq!(daemon.request("GET", "/state/stacks", None).1, json!([]));
+    assert_eq!(daemon.request("GET", output, None).1, Value::Null);
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "DELETE",
+            "/state/stacks/shop/stages/zzz/lease",
+            &next,
+            None
+        )
+        .0,
+        204
+    );
+    let third = acquire(&daemon, "zzz", "recreated", 60);
+    assert_eq!(
+        with_lease(
+            &daemon,
+            "PUT",
+            resource,
+            &third,
+            Some(json!({"again": true}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        daemon.request("GET", resource, None).1,
+        json!({"again": true})
+    );
+    assert_eq!(daemon.request("GET", output, None).1, Value::Null);
+    assert_eq!(
+        daemon.request("GET", "/state/stacks/shop/stages", None).1,
+        json!(["zzz"])
+    );
 }
 
 #[test]
