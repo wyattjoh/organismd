@@ -14,9 +14,9 @@ const SAMPLES: usize = 5;
 fn state_read_latency() {
     let harness = Harness::start();
     println!(
-        "profile_ms,commits,resources,operation,p50_ms,p95_ms,bucket_requests_min,bucket_requests_max,bucket_responses_min,bucket_responses_max"
+        "profile_ms,accepted_writes,resources,operation,p50_ms,p50_requests,p50_responses,worst_of_5_ms,worst_of_5_requests,worst_of_5_responses"
     );
-    for (commits, resources) in [(16, 4), (48, 12), (128, 24)] {
+    for (writes, resources) in [(16, 4), (48, 12), (128, 24)] {
         let bucket = harness.bucket();
         let proxy = harness.proxy();
         let daemon = harness.daemon_with(
@@ -35,9 +35,9 @@ fn state_read_latency() {
         assert_eq!(status, 201, "{grant}");
         let token = grant["token"].as_str().unwrap();
         let mut newest = String::new();
-        for i in 0..commits {
+        for i in 0..writes {
             let (path, value) = if i % 16 == 15 {
-                (format!("{stage}/output"), json!({ "commit": i }))
+                (format!("{stage}/output"), json!({ "write": i }))
             } else {
                 let index = if i == 0 {
                     0
@@ -47,7 +47,7 @@ fn state_read_latency() {
                 newest = format!("R{index:03}");
                 (
                     format!("{stage}/resources/{newest}"),
-                    json!({ "status": if index == 0 { "replaced" } else { "created" }, "commit": i }),
+                    json!({ "status": if index == 0 { "replaced" } else { "created" }, "write": i }),
                 )
             };
             let (status, body) = daemon.request_with(
@@ -56,11 +56,11 @@ fn state_read_latency() {
                 &[("Organism-Stack-Lease", token)],
                 Some(value),
             );
-            assert_eq!(status, 200, "commit {i}: {body}");
+            assert_eq!(status, 200, "State write {i}: {body}");
         }
-        // The final commit is always an output write: output is at the root,
+        // The final write is always an output write: output is at the root,
         // while R000 must follow the entire accepted history.
-        let latest_output = json!({ "commit": commits - 1 });
+        let latest_output = json!({ "write": writes - 1 });
         for delay_ms in [0, 10] {
             proxy.response_delay(Duration::from_millis(delay_ms));
             for (operation, path, expected) in [
@@ -74,9 +74,9 @@ fn state_read_latency() {
                 ("list", format!("{stage}/resources"), None),
                 ("replaced", format!("{stage}/replaced-resources"), None),
             ] {
-                let mut times = Vec::with_capacity(SAMPLES);
-                let mut counts = Vec::with_capacity(SAMPLES);
-                let mut responses = Vec::with_capacity(SAMPLES);
+                // Preserve the count paired with each latency: sorting times
+                // separately from request counts misattributes a slow sample.
+                let mut samples = Vec::with_capacity(SAMPLES);
                 // Warmup is separate; all measured requests still go over the
                 // Unix HTTP API and the proxy, not through State internals.
                 for sample in 0..=SAMPLES {
@@ -87,31 +87,30 @@ fn state_read_latency() {
                     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                     assert_eq!(status, 200, "{operation}: {body}");
                     match operation {
-                        "old_resource" => assert_eq!(body["commit"], 0),
-                        "new_resource" => assert!(body["commit"].as_u64().is_some()),
+                        "old_resource" => assert_eq!(body["write"], 0),
+                        "new_resource" => assert!(body["write"].as_u64().is_some()),
                         "output" => assert_eq!(Some(body), expected),
                         "list" => assert_eq!(body.as_array().unwrap().len(), resources),
                         "replaced" => {
                             assert_eq!(body.as_array().unwrap().len(), 1);
-                            assert_eq!(body[0]["commit"], 0);
+                            assert_eq!(body[0]["write"], 0);
                         }
                         _ => unreachable!(),
                     }
                     if sample > 0 {
-                        times.push(elapsed);
-                        counts.push(proxy.requests() - before);
-                        responses.push(proxy.responses() - answered);
+                        samples.push((
+                            elapsed,
+                            proxy.requests() - before,
+                            proxy.responses() - answered,
+                        ));
                     }
                 }
-                times.sort_by(f64::total_cmp);
+                samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let median = samples[SAMPLES / 2];
+                let worst = samples[SAMPLES - 1];
                 println!(
-                    "{delay_ms},{commits},{resources},{operation},{:.2},{:.2},{},{},{},{}",
-                    times[SAMPLES / 2],
-                    times[SAMPLES - 1],
-                    counts.iter().min().unwrap(),
-                    counts.iter().max().unwrap(),
-                    responses.iter().min().unwrap(),
-                    responses.iter().max().unwrap(),
+                    "{delay_ms},{writes},{resources},{operation},{:.2},{},{},{:.2},{},{}",
+                    median.0, median.1, median.2, worst.0, worst.1, worst.2,
                 );
             }
         }

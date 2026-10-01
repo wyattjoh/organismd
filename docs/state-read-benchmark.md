@@ -1,14 +1,46 @@
 # State read benchmark
 
-Run the opt-in `tests/state_read_bench.rs` integration test against devenv's local MinIO. It starts organismd via the shared harness, writes State **through the HTTP API** under a Stack lease, measures GET requests over the Unix HTTP API, stops organismd and removes each unique test bucket. It never targets a live Organism. No new endpoint or State storage path is involved.
+## Rerun
+
+The opt-in `tests/state_read_bench.rs` integration test starts organismd with the shared harness, writes State **through the HTTP API** under a Stack lease, and reads over the Unix HTTP API. Every case gets a separate disposable bucket; organismd stops before its bucket is removed. It never targets a live Organism or changes the State layout.
 
 ```sh
-# In one terminal, start the checkout's pinned MinIO (stop with devenv down).
+# Start this checkout's pinned MinIO; stop afterward with `devenv down`.
 devenv up -d
-# In another, with an explicit time bound:
 timeout 1200 devenv shell -- cargo test --test state_read_bench -- --ignored --nocapture
 ```
 
-Each case has 16/48/128 accepted Commits and 4/12/24 resources; the oldest resource has status `replaced`, later resources are round-robin updates, and every 16th Commit updates the output. The last Commit updates the output. The benchmark measures an old resource lookup, a recent resource lookup, an output lookup, listing names and reading replaced resources. A warmup followed by five serial samples per operation and profile prints median and worst-of-five (labeled `p95_ms`, nearest-rank p95) of **end-to-end** HTTP latency. Runs with 0 and 10 ms of additional latency *per MinIO HTTP response* through the harness proxy, with that delay switched on only after setup; MinIO's own local latency remains. `bucket_requests_min/max` and `bucket_responses_min/max` count upstream HTTP request lines and response status lines observed by the proxy during each API call (including GETs/listing and any concurrent Bucket-lease renewal), not TCP packets. Responses are delayed at the status line, including on reused keep-alive connections; verify response counts are close to request counts before treating the latency profile as valid. Compare the two profiles and these counts to distinguish latency from round trips and local/JSON/API overhead; `latency - requests * 10 ms` is only a rough upper bound on non-storage cost because listing fans out concurrently and MinIO has its own latency.
+Cases have **16/48/128 accepted State writes**, not App Commits, and 4/12/24 resources. The oldest resource has status `replaced`; later resources are updated round-robin; every 16th State write updates the output (including the last). The five reads are an old and a recent resource lookup, output lookup, resource listing and replaced-resource query. Each operation/profile has one unmeasured warmup and five serial HTTP samples. The output pairs each sample's latency with the bucket request and response counts observed during that **same** sample, then prints the median pair and the slowest pair. `worst_of_5_ms` is a nearest-rank p95 **estimate**, exactly the worst of five, not a statistically stable population p95. No time-based assertion runs in CI.
 
-Record CPU/OS, available memory, storage and MinIO port, tool versions, cold/warm cache conditions and competing load with the results. Run the same cases again before choosing a numeric regression gate and before accepting a State-layout change. This is a **local MinIO regression signal**, not a production S3 latency guarantee; a production target needs measurements from a qualified bucket and its actual RTT profile. Do not turn this test into a default time-based CI assertion until a maintainer approves the target.
+Profiles add either 0 or 10 ms *per MinIO HTTP response* at the harness proxy after setup; they include MinIO's own local latency. Counts are HTTP request/status lines, not packets. Concurrent Bucket-lease renewal can add a request/response. If counts do not approximately agree, do not interpret the injected-latency results as a valid per-response profile.
+
+## Recorded baseline (unapproved)
+
+Runs A and B were separate complete invocations at `27e6502`; C is a complete invocation after the sample-pairing and vocabulary corrections. All passed. A/B printed nearest-rank p95 (worst of five) and request/response *ranges*, not counts paired to a particular latency. C prints the paired counts below. These were not isolated from unrelated host activity; the MinIO service stayed up between invocations. A/B/C are repeat-run evidence, not three independent production environments.
+
+| Accepted writes / resources | Extra response delay | A worst-of-five ms: old / recent / output / list / replaced | B worst-of-five ms | C worst-of-five ms |
+| --- | --- | --- | --- | --- |
+| 16 / 4 | 0 ms | 12 / 1 / 1 / 12 / 24 | 16 / 3 / 2 / 18 / 28 | 8 / 1 / 1 / 11 / 20 |
+| 16 / 4 | 10 ms | 183 / 23 / 12 / 210 / 395 | 185 / 24 / 12 / 214 / 385 | 204 / 25 / 12 / 219 / 418 |
+| 48 / 12 | 0 ms | 37 / 2 / 1 / 42 / 80 | 39 / 2 / 1 / 42 / 72 | 33 / 2 / 1 / 51 / 99 |
+| 48 / 12 | 10 ms | 570 / 25 / 12 / 614 / 1,146 | 538 / 23 / 12 / 558 / 1,113 | 567 / 24 / 12 / 600 / 1,164 |
+| 128 / 24 | 0 ms | 85 / 7 / 4 / 290 / 409 | 70 / 1 / 1 / 216 / 331 | 94 / 2 / 3 / 257 / 396 |
+| 128 / 24 | 10 ms | 1,617 / 24 / 12 / 2,065 / 3,983 | 1,556 / 23 / 12 / 2,059 / 4,025 | 1,528 / 24 / 12 / 2,067 / 4,044 |
+
+An earlier exploratory invocation *before* the proxy was fixed delayed only the first response on each keep-alive connection; those invalid numbers are excluded from this baseline.
+
+For C's **128-write, 10 ms** case, paired *median* latency/requests/responses were: old 1,496 ms / 129 / 129; recent 23 ms / 2 / 2; output 12 ms / 1 / 1; list 2,046 ms / 452 / 452; replaced 4,009 ms / 903 / 903. Paired *worst-of-five* were old 1,528 ms / 128 / 128; recent 24 ms / 2 / 2; output 12 ms / 1 / 1; list 2,067 ms / 452 / 452; replaced 4,044 ms / 902 / 902. C's 0 ms median for old/list/replaced was 90/251/389 ms, with 128/452/902 requests respectively. The occasional extra request is consistent with Bucket-lease traffic, not a different State result.
+
+The old lookup walks **128 serial** accepted journal entries; recent resource and output take 2 and 1 serial entries respectively. The 452 total bucket requests for list and 902 for replaced are **aggregate traffic**, not serial critical-path lengths: listing fans resource lookups out with concurrency 16, and replacement reads list then fetch resource states again. Its slow path can revisit the old history twice, but concurrency, listing calls, scheduling, MinIO work and background lease traffic all affect wall time. Do **not** compute `latency - total_requests * 10 ms` as local overhead (or as an upper bound): it double-counts parallel response delays. To estimate non-storage cost, measure the actual dependency critical path and bucket service times, or compare paired end-to-end samples with and without injected delay under controlled conditions; neither is measured precisely here.
+
+Environment for these local runs: Linux 7.2.6 x86_64, AMD Ryzen AI MAX+ 395 (32 logical CPUs), 125 GiB RAM (~85–86 GiB available at inspection), local NVMe filesystem (~99–131 GiB free at inspections), Rust 1.98.0, pinned devenv MinIO `RELEASE.2025-10-15T17-29-55Z` on 127.0.0.1:32686. The first benchmark invocation followed a cold Rust build; the recorded valid runs used a built test binary and a running MinIO process, with each operation warmed once. Host activity and filesystem/cache state were not controlled, explaining variation in 0 ms results. **MinIO is not a celld-qualified backend, and these are not production S3 latency guarantees.** A production S3 target needs measurements on its actual bucket and latency profile.
+
+### Proposed numerical gate — awaiting maintainer approval
+
+**Do not enforce or revise this proposal without approval.** For the documented 128-write/24-resource workload at +10 ms per response, require worst-of-five end-to-end latency of at most **400 ms old lookup, 40 ms recent lookup, 25 ms output, 450 ms listing, 800 ms replaced**. These are the numbers proposed with `27e6502`, not new limits. They ask history-sensitive reads to stay roughly within twice the short-history measurements, rather than accepting the observed 1.5–4 s at 128 writes; recent and output limits leave margin above the observed ~24 and ~12 ms. Five samples make this only a repeatable local regression signal, not a reliable p95 SLO. Do not mark ticket 04 complete or begin a State layout change until the maintainer agrees on a numerical gate.
+
+### Existing State test verification
+
+Before this follow-up, head `27e6502` ran `cargo test --test state_service` with 19/21 passing: `a_late_stage_delete_cannot_erase_a_successor_after_restart` failed at `tests/state_service.rs:1131` and `a_late_whole_stack_batch_cannot_erase_recreated_state` failed at `:1286`, both at `assert!(start.elapsed() < Duration::from_secs(2))`. With `RUST_TEST_THREADS=1`, 20/21 passed; the whole-stack test failed at `:1286` again. That same test also failed in an isolated invocation (0/1). Its spawned threads subsequently reported `SendError` because the assertion aborted their receiver. These results are not proof that the proxy caused the failure.
+
+For a comparable check, a disposable **archive of base `360338c`** (original proxy) and head `27e6502` (instrumented proxy) were run sequentially against **the same pinned MinIO process/port**, with no simultaneous tests. The isolated whole-stack test passed on base and head (1/1 each, ~1.88 s test runtime). The complete suite passed base and head both with `RUST_TEST_THREADS=1` (21/21 each, ~95 s) and with default parallelism (21/21 each, ~31 s). No regression reproduced under those comparable conditions. Load during the earlier failures was not recorded, so this bounded check cannot establish that either version always meets the 2 s timing assertion under contention. No State-test timing threshold or shared-proxy hold/refuse behavior was changed for this ticket.
