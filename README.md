@@ -100,11 +100,14 @@ Point `hello.example` at Ingress (or send its Host header as above). Destroy the
 
 ```sh
 devenv shell
+bun install --cwd packages/alchemy --frozen-lockfile
+lefthook install           # enable repository-owned pre-commit checks
 cargo build
 cargo test                 # integration tests need devenv's MinIO service
+bun run --cwd packages/alchemy format:check
 bun run --cwd packages/alchemy lint
 bun run --cwd packages/alchemy typecheck
 bun run --cwd packages/alchemy test
 ```
 
-Run `devenv test` to start MinIO and run formatting checks, Clippy, package checks, and all tests, including real Alchemy stack tests. Alternatively, run `devenv up` in one terminal and `cargo test` inside `devenv shell` in another. MinIO is for local testing and is not a celld-qualified storage backend. Read [AGENTS.md](AGENTS.md) and the relevant [path-scoped rules](.claude/rules/) before changing code.
+Run `devenv test` to start MinIO and run Rust formatting, Clippy, Oxfmt, Oxlint, type checking, and all tests, including real Alchemy stack tests. Lefthook checks staged Rust and Alchemy files before commits; Clippy runs on Linux only because the daemon currently uses Linux-only process APIs and cannot compile on macOS. `git commit --no-verify` bypasses hooks in an emergency, and `lefthook uninstall` removes the installed shims without removing the configuration. Alternatively, run `devenv up` in one terminal and `cargo test` inside `devenv shell` in another. MinIO is for local testing and is not a celld-qualified storage backend. Read [AGENTS.md](AGENTS.md) and the relevant [path-scoped rules](.claude/rules/) before changing code.

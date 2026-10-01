@@ -79,7 +79,7 @@ in
     pkgs.sccache
     (pkgs.callPackage ./nix/celld.nix { })
     pkgs.bun
-    pkgs.biome
+    pkgs.lefthook
     # celld deploy pulls and saves container images with the docker CLI. The
     # engine itself is the host's.
     pkgs.docker-client
@@ -130,6 +130,7 @@ in
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     bun install --cwd packages/alchemy --frozen-lockfile
+    bun run --cwd packages/alchemy format:check
     bun run --cwd packages/alchemy lint
     bun run --cwd packages/alchemy typecheck
     bun run --cwd packages/alchemy test

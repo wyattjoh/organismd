@@ -1,0 +1,17 @@
+pre-commit:
+  parallel: true
+  commands:
+    rust-fmt:
+      glob: "*.rs"
+      run: cargo fmt --all -- --check
+    rust-clippy:
+      glob: "*.rs"
+      run: if [ "$(uname -s)" = Linux ]; then cargo clippy --all-targets --no-deps -- -D warnings; else echo "Clippy requires Linux-only daemon APIs; Linux CI checks it"; fi
+    oxfmt:
+      root: packages/alchemy
+      glob: "packages/alchemy/*.{js,jsx,ts,tsx,mjs,mts,cjs,cts,json,jsonc,yaml,yml,md,mdx,css,scss,html,vue,svelte,astro}"
+      run: bun run format:check {staged_files}
+    oxlint:
+      root: packages/alchemy
+      glob: "packages/alchemy/*.{js,jsx,ts,tsx,mjs,mts,cjs,cts,vue,astro,svelte}"
+      run: bun run lint {staged_files}

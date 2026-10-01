@@ -10,7 +10,8 @@ Preserve the provider swap and the plan-time/reconcile-time checks described bel
 
 ```sh
 bun install --cwd packages/alchemy --frozen-lockfile
-bun run --cwd packages/alchemy lint        # biome check
+bun run --cwd packages/alchemy format:check # oxfmt --check
+bun run --cwd packages/alchemy lint         # oxlint --deny-warnings
 bun run --cwd packages/alchemy typecheck   # tsc
 bun run --cwd packages/alchemy test        # unit tests, no daemon needed
 ```

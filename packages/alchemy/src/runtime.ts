@@ -225,7 +225,7 @@ export const wrapWorker = (handler: any): any => {
     return class extends handler {
       constructor(ctx: unknown, env: Env) {
         super(ctx, envView(env));
-        // biome-ignore lint/correctness/noConstructorReturn: the instance is proxied so each method first awaits the secrets.
+        // Proxy the instance so each method waits for secrets first.
         return awaitingSecrets(this, env);
       }
     };
@@ -283,7 +283,7 @@ export const wrapDurableObject = (Base: any, className: string): any => {
       const guard: Guard = { constructing: className };
       super(stateAwaitingSecrets(state, env), envView(env, guard));
       guard.constructing = undefined;
-      // biome-ignore lint/correctness/noConstructorReturn: the instance is proxied so each method first awaits the secrets.
+      // Proxy the instance so each method waits for secrets first.
       return awaitingSecrets(this, env);
     }
   };
