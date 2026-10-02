@@ -645,7 +645,8 @@ fn a_manual_delete_cannot_overlap_a_held_automatic_retry_or_delete_its_replaceme
     );
     create_app(&daemon, "shop");
     bucket.put("shop/old", "old data");
-    proxy.refuse_first_matching("list-type=2&prefix=shop%2F");
+    // Exclude concurrent Node listings of shop/cells/ and other subprefixes.
+    proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
     wait_until("automatic retry listing the Prefix", NODE_TIMEOUT, || {
@@ -677,7 +678,8 @@ fn a_held_cleanup_retry_stops_with_organismd_and_restart_resumes_it() {
     let mut daemon = harness.daemon_with(&bucket, config());
     create_app(&daemon, "shop");
     bucket.put("shop/leftover", "intact");
-    proxy.refuse_first_matching("list-type=2&prefix=shop%2F");
+    // Fault only the App Prefix listing; the Node may list its subprefixes.
+    proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
     wait_until("held cleanup retry before shutdown", NODE_TIMEOUT, || {
@@ -708,7 +710,8 @@ fn a_held_cleanup_retry_stops_on_bucket_lease_loss() {
     );
     create_app(&daemon, "shop");
     bucket.put("shop/leftover", "intact");
-    proxy.refuse_first_matching("list-type=2&prefix=shop%2F");
+    // Fault only the App Prefix listing; the Node may list its subprefixes.
+    proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
     wait_until("held cleanup retry", NODE_TIMEOUT, || {
