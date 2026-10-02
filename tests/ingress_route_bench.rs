@@ -5,12 +5,15 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use harness::{Daemon, DaemonConfig, Harness};
+use harness::{Daemon, DaemonConfig, Harness, bucket_exists};
 use serde_json::json;
 
-const COUNTS: [usize; 4] = [10, 25, 50, 100];
+const COUNTS: [usize; 6] = [10, 25, 50, 55, 60, 100];
 const HOSTS_PER_APP: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(90);
+const CASE_TIMEOUT: Duration = Duration::from_secs(60);
+const STRESS_TIMEOUT: Duration = Duration::from_secs(180);
 
 // TCP connect and response parsing are deliberately identical for Ingress and
 // direct Node traffic. Each request uses a new connection, with no client pool.
@@ -83,6 +86,18 @@ fn node(daemon: &Daemon, app: &str, index: usize) -> (String, u32) {
     )
 }
 
+fn assert_pair_turns(ingress: &str) {
+    let responses: Vec<_> = (0..6).map(|_| get(ingress, "pair.test")).collect();
+    assert!(
+        responses.iter().all(|(status, _)| *status == 200),
+        "{responses:?}"
+    );
+    for turn in 0..4 {
+        assert_ne!(responses[turn].1, responses[turn + 1].1, "{responses:?}");
+        assert_eq!(responses[turn].1, responses[turn + 2].1, "{responses:?}");
+    }
+}
+
 fn all_node_pids(daemon: &Daemon, count: usize) -> Vec<Vec<u32>> {
     (0..count)
         .map(|index| {
@@ -124,8 +139,9 @@ fn measure(
         "sample count must be even for round-robin"
     );
     let (address, host) = target;
-    // Both the listener and Worker are warm before timing. For the pair,
-    // the body order also checks round-robin on *every* measured request.
+    let deadline = Instant::now() + CASE_TIMEOUT;
+    // Warm the listener and Worker before timing. Routing turns are checked
+    // separately; celld may reset a Worker's process-local UUID mid-window.
     for _ in 0..20 {
         assert_eq!(get(address, host).0, expected_status, "{label}");
     }
@@ -134,6 +150,10 @@ fn measure(
     let wall_start = Instant::now();
     let mut times = Vec::with_capacity(samples);
     for i in 0..samples {
+        assert!(
+            Instant::now() < deadline,
+            "{label}: request window exceeded {CASE_TIMEOUT:?}"
+        );
         let start = Instant::now();
         let (status, body) = get(address, host);
         times.push(start.elapsed().as_secs_f64() * 1_000.0);
@@ -142,8 +162,10 @@ fn measure(
             assert_eq!(
                 body,
                 expected_bodies[i % expected_bodies.len()],
-                "{label}: Node identity changed during measurement; discard this scale"
+                "{label}: unexpected response"
             );
+        } else if expected_status == 200 {
+            assert!(!body.is_empty(), "{label}: empty Worker response");
         }
     }
     let wall = wall_start.elapsed();
@@ -186,18 +208,26 @@ fn ingress_host_routing() {
         .unwrap_or(50);
     assert!(
         COUNTS.contains(&max_apps),
-        "max App count must be 10, 25, 50 or 100"
+        "max App count must be 10, 25, 50, 55, 60 or 100"
     );
     let samples = std::env::var("ORGANISM_INGRESS_BENCH_SAMPLES")
         .map(|value| value.parse::<usize>().expect("integer sample count"))
         .unwrap_or(2000);
+    let cpu_samples = std::env::var("ORGANISM_INGRESS_BENCH_CPU_SAMPLES")
+        .map(|value| value.parse::<usize>().expect("integer CPU sample count"))
+        .unwrap_or(10_000);
     let harness = Harness::start();
     let bucket = harness.bucket();
+    eprintln!(
+        "benchmark_bucket={} endpoint={}",
+        bucket.name, harness.minio.endpoint
+    );
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
             budget_memory_mb: Some(16384),
             budget_placement_weight: Some(128),
+            request_timeout: Some(Duration::from_secs(10)),
             ..DaemonConfig::default()
         },
     );
@@ -205,20 +235,34 @@ fn ingress_host_routing() {
     println!(
         "case,samples,p50_ms,p95_ms,p99_ms,wall_s,daemon_cpu_us_per_request,idle_daemon_cpu_us_per_request,adjusted_daemon_cpu_us_per_request,node_cpu_us_per_request"
     );
+    // No Apps means no Nodes and no Worker. This is only the HTTP + unknown
+    // route CPU control; configured Apps necessarily spawn Nodes.
+    measure(
+        &daemon,
+        "0_unknown_control",
+        (&ingress, "unknown.test"),
+        404,
+        &[],
+        &[],
+        cpu_samples,
+    );
     let mut start = 0;
     for count in COUNTS.into_iter().take_while(|count| *count <= max_apps) {
+        let setup_deadline = Instant::now() + SETUP_TIMEOUT;
+        let stress_deadline = Instant::now() + STRESS_TIMEOUT;
         for index in start..count {
-            let setup = Instant::now();
+            assert!(
+                Instant::now() < setup_deadline,
+                "{count} Apps: setup exceeded {SETUP_TIMEOUT:?}"
+            );
+            eprintln!("setup: creating App {}/{}", index + 1, count);
             create(&daemon, index);
-            if (index + 1) % 10 == 0 {
-                eprintln!(
-                    "setup: {}/{} Apps; last create {:.2}s",
-                    index + 1,
-                    count,
-                    setup.elapsed().as_secs_f64()
-                );
-            }
+            assert!(
+                Instant::now() < setup_deadline,
+                "{count} Apps: setup exceeded {SETUP_TIMEOUT:?}"
+            );
         }
+        eprintln!("setup: {count} Apps ready");
         // An older healthy App remains live after the newer App claims its Host.
         if count == COUNTS[0] {
             hosts(
@@ -271,11 +315,15 @@ fn ingress_host_routing() {
             [a.as_str(), b.as_str()].contains(&body.as_str()),
             "newest App must win: {body}"
         );
-        // Reset the parity by reading a complete pair before measuring.
-        let first = get(&ingress, "pair.test").1;
-        let second = get(&ingress, "pair.test").1;
-        assert_ne!(first, second);
+        // Worker isolates may reset a module-global UUID without a Node
+        // restart. Check routing turns around each timed window rather than
+        // mistaking that reset for a change to the selected Node.
+        assert_pair_turns(&ingress);
         let tag = |case: &str| format!("{count}_{case}");
+        assert!(
+            count <= 50 || Instant::now() < stress_deadline,
+            "{count} Apps: stress stage exceeded {STRESS_TIMEOUT:?}"
+        );
         measure(
             &daemon,
             &tag("unknown"),
@@ -283,7 +331,7 @@ fn ingress_host_routing() {
             404,
             &[],
             &[],
-            samples,
+            cpu_samples,
         );
         measure(
             &daemon,
@@ -318,16 +366,17 @@ fn ingress_host_routing() {
             &tag("pair_direct"),
             (&pair_a, "pair.test"),
             200,
-            &[&a],
+            &[],
             &[pid_a],
             samples,
         );
+        assert_pair_turns(&ingress);
         measure(
             &daemon,
             &tag("contested"),
             (&ingress, "contested.test"),
             200,
-            &[&first, &second],
+            &[],
             &[pid_a, pid_b],
             samples,
         );
@@ -336,10 +385,18 @@ fn ingress_host_routing() {
             &tag("pair"),
             (&ingress, "pair.test"),
             200,
-            &[&first, &second],
+            &[],
             &[pid_a, pid_b],
             samples,
         );
+        assert!(
+            count <= 50 || Instant::now() < stress_deadline,
+            "{count} Apps: stress stage exceeded {STRESS_TIMEOUT:?}"
+        );
+        assert_pair_turns(&ingress);
+        let (status, winner) = get(&ingress, "contested.test");
+        assert_eq!(status, 200);
+        assert_ne!(winner, "old", "newest live claimant lost the Host");
         assert_eq!(
             all_node_pids(&daemon, count),
             starting_pids,
@@ -348,5 +405,11 @@ fn ingress_host_routing() {
         start = count;
     }
     drop(daemon);
+    let name = bucket.name.clone();
     drop(bucket);
+    assert!(
+        !bucket_exists(&name),
+        "benchmark bucket {name} remains after cleanup"
+    );
+    eprintln!("benchmark_bucket_removed={name}");
 }

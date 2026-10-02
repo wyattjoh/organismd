@@ -29,6 +29,8 @@ pub struct DaemonConfig {
     pub budget_memory_mb: Option<u64>,
     /// Override the host placement budget for many-App benchmarks.
     pub budget_placement_weight: Option<u64>,
+    /// API read timeout; benchmarks can fail promptly on stuck setup requests.
+    pub request_timeout: Option<Duration>,
     /// The mode of the directory holding the API socket.
     pub socket_dir_mode: u32,
     /// The Bucket lease's TTL; unset keeps organismd's default.
@@ -59,6 +61,7 @@ impl Default for DaemonConfig {
             celld_version: CELLD_VERSION.to_string(),
             budget_memory_mb: None,
             budget_placement_weight: None,
+            request_timeout: None,
             socket_dir_mode: 0o700,
             lease_ttl_seconds: None,
             endpoint: None,
@@ -86,6 +89,7 @@ pub struct Daemon {
     /// [`DaemonConfig::secrets_identity`] asked for one.
     pub broker: Option<SocketAddr>,
     logs: Arc<Mutex<String>>,
+    request_timeout: Duration,
     exit: Option<ExitStatus>,
     _dir: TempDir,
 }
@@ -122,6 +126,7 @@ impl Harness {
             remote: None,
             broker: None,
             logs,
+            request_timeout: config.request_timeout.unwrap_or(REQUEST_TIMEOUT),
             exit: None,
             _dir: dir,
         };
@@ -259,7 +264,7 @@ impl Daemon {
     /// (`Null` when the body is empty).
     pub fn request(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         let stream = UnixStream::connect(&self.socket).expect("connect to organismd");
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        stream.set_read_timeout(Some(self.request_timeout)).unwrap();
         exchange(stream, method, path, "", body)
     }
 
