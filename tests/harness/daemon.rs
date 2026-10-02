@@ -27,6 +27,8 @@ pub struct DaemonConfig {
     pub celld_version: String,
     /// Override the host budget for tests of a specific budget boundary.
     pub budget_memory_mb: Option<u64>,
+    /// Override the host placement budget for many-App benchmarks.
+    pub budget_placement_weight: Option<u64>,
     /// The mode of the directory holding the API socket.
     pub socket_dir_mode: u32,
     /// The Bucket lease's TTL; unset keeps organismd's default.
@@ -56,6 +58,7 @@ impl Default for DaemonConfig {
         Self {
             celld_version: CELLD_VERSION.to_string(),
             budget_memory_mb: None,
+            budget_placement_weight: None,
             socket_dir_mode: 0o700,
             lease_ttl_seconds: None,
             endpoint: None,
@@ -212,7 +215,7 @@ impl Harness {
             "celld": { "version": config.celld_version },
             "budget": {
                 "memoryMb": config.budget_memory_mb.unwrap_or_else(Harness::memory_budget_mb),
-                "placementWeight": 64,
+                "placementWeight": config.budget_placement_weight.unwrap_or(64),
             },
         });
         if config.secrets_identity.is_some() {
