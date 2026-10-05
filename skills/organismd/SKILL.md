@@ -1,0 +1,111 @@
+---
+name: organismd
+description: Explains how to deploy applications to organismd through Alchemy. Use when deploying a Worker to an Organism or adapting an existing Alchemy stack to organismd.
+---
+
+# Deploy an App to organismd
+
+## Goal
+
+Deploy the application's Primary Worker through Alchemy to the intended Organism and stage, preserving its existing Prefix on updates. Verify the application through Ingress, not merely the deployment command's exit code.
+
+## Completion criteria
+
+- The user has confirmed the target Organism, stack, stage, Hosts, and any data-destructive changes.
+- The stack uses `Organism.providers()`, `Organism.state()`, and an `Organism.App` referencing its Worker; the plan has no unexplained deletions or Replacements.
+- Deployment succeeds, the App reports a non-null Version and the expected healthy Nodes, and a request through Ingress returns the application's expected response.
+- Report the physical App name, stage, Version, tested URL/Host, and any remaining failures. If only guidance was requested, provide the concrete plan and commands without deploying.
+
+## Boundaries
+
+- Explore the application's existing stack, dependencies, entry point, bindings, and deployment configuration before proposing changes. Present the recommended integration and obtain confirmation before writing or deploying.
+- Alchemy is the supported deployment path. `organismctl` provides status and celld operator commands, not a deploy command; leave Artifact staging and Commit to the provider.
+- Keep credentials in the user's environment or secret manager. Check their presence without printing values; never embed them in config or source.
+- Preserve stack name, explicit stage, resource logical IDs, and state backend for updates. An App Replacement gets a fresh, empty Prefix; destroying an App deletes its Prefix and data. Obtain specific approval before either operation. Never destroy as a recovery shortcut.
+- `Organism.state()` owns deployment state and the Stack lease. Preserve both; do not bypass a lease conflict by switching to local state or deleting state.
+
+## Establish the target
+
+Read [prerequisites](references/prerequisites.md) when locating the private provider package, preparing an application repository, or starting organismd. Reuse a running daemon unless host setup is requested.
+
+Identify:
+
+- **API URL**: `ORGANISM_URL`, pointing to organismd's authenticated TCP API, with `ORGANISM_API_TOKEN` supplied separately. Read `GET /status` before planning to confirm the Organism's id and existing Apps.
+- **Ingress address and Hosts**: where application HTTP traffic goes. The API address is not an application URL. Inspect existing Host claims: the newest claim wins, so a new App can cut traffic away from another App. Confirm any intentional Host takeover.
+- **Stack and stage**: use an explicit `--stage` on every command; a changed stage creates separate state and Apps.
+- **Worker and resources**: one App serves one Primary Worker. KV, D1, R2, Queues, Durable Objects, crons, and static assets are supported within celld's limits. Service bindings and Co-hosted Workers are unsupported. A stack cannot mix real Cloudflare providers with Organism providers for the same resource types.
+
+For secret values, assets, containers, or unsupported Cloudflare features, read [feature constraints](references/features.md) before adapting the stack.
+
+## Define the stack
+
+Reuse stock `Cloudflare.Worker` resources and binding layers. Swap the providers, use bucket-backed state, and pair each Primary Worker with an App. In an application repository with the local package installed:
+
+```ts
+// alchemy.run.ts
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from "@wyattjoh/organism-alchemy";
+
+export default Alchemy.Stack(
+  "Hello",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const worker = yield* Cloudflare.Worker("Api", {
+      main: "./worker.ts",
+      compatibility: { date: "2026-09-01" },
+    });
+    const app = yield* Organism.App("Hello", {
+      worker,
+      hosts: ["hello.example"],
+    });
+    return { name: app.name, url: app.url, version: app.version };
+  }),
+);
+```
+
+```ts
+// worker.ts
+export default {
+  fetch() {
+    return new Response("Hello from organismd");
+  },
+};
+```
+
+Adapt the example's IDs, compatibility date, and Host to the application. `App.nodes` defaults to one; `memoryMb` and `placementWeight` are per-Node overrides within the daemon's budget. Leave `App.name` unset unless a pinned Prefix is intentional; the default physical name includes Alchemy's instance ID. `App.env` is Node process configuration, not Worker bindings. Read real application URLs from the App, not the Worker's synthetic Cloudflare attributes; App URLs are plain `http://HOST` and do not configure DNS, ports, or TLS.
+
+## Plan, approve, deploy, verify
+
+Run from the application directory containing `alchemy.run.ts`, with the API URL and token already supplied. Use the project's existing Alchemy command when present; the pinned package's direct entry point is:
+
+```sh
+bun node_modules/alchemy/bin/cli.js plan --stage dev
+# After the user approves the plan:
+bun node_modules/alchemy/bin/cli.js deploy --stage dev --yes
+```
+
+Replace `dev` with the confirmed stage. `plan` needs access to organismd and takes a Stack lease; it builds/checks the Worker but does not deploy the App. Resolve provider refusals before applying; some output-dependent constraints can only be checked during deployment. `--yes` enables a non-interactive apply, not permission to skip user approval.
+
+Inspect the remote target and test its Ingress, substituting the confirmed Host, Ingress address, and application health path:
+
+```sh
+curl --fail-with-body --max-time 15 \
+  -H "Authorization: Bearer $ORGANISM_API_TOKEN" "$ORGANISM_URL/status"
+curl --fail-with-body --max-time 15 \
+  -H 'Host: hello.example' http://127.0.0.1:8080/
+```
+
+Match the App by its returned physical name and Hosts; confirm its Version, Node count, and each Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json` and `organismctl celld APP_NAME -- diagnose` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
+
+Give deploy/diagnostic commands an explicit execution timeout and bound any readiness wait. If a timeout expires, inspect status and report what is live before retrying: a lost response does not prove that Commit failed.
+
+## Recovery and updates
+
+- **Missing configuration, unreachable API, or 401:** check `api.listen`, API URL, connectivity, and matching token. A working Unix socket does not prove the TCP API is configured.
+- **Stack lease conflict:** identify the reported holder and let it finish; after a crashed deployment, wait for its lease to expire (default 60 seconds, configurable in `Organism.state()`). After lease loss, restore connectivity and inspect the live App before retrying.
+- **Interrupted deploy:** retry the same stack and stage after inspection. The provider recovers an App only when its owner matches that resource instance. For a pinned-name conflict with a different owner, choose another name or leave it unset; do not delete the other App.
+- **API looks healthy but HTTP fails:** verify Host/DNS and the Ingress address, then Node health and celld diagnostics. Starting a second daemon against the same bucket is refused by the Bucket lease.
+- **Ordinary code/config update:** repeat plan, approval, deploy, and verification with the same identities. Use `Alchemy.renamedFrom` for an intentional logical-ID rename that must preserve the App; review the resulting plan.
+- **Approved destruction:** use the same stack and stage's Alchemy `destroy --stage STAGE --yes`. A failed DELETE may already be irreversible: inspect `deleting`, `cleanupError`, and cleanup retry diagnostics. organismd retries durable tombstones automatically. Report completion only after the App is absent, not after a cleanup error.

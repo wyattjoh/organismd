@@ -25,7 +25,7 @@ Create `organism.jsonc` (choose your own bucket and addresses):
   "ingress": { "listen": "127.0.0.1:8080" },
   "api": { "listen": "127.0.0.1:8081" },
   "celld": { "version": "0.6.0" },
-  "budget": { "memoryMb": 4096, "placementWeight": 8 }
+  "budget": { "memoryMb": 4096, "placementWeight": 8 },
 }
 ```
 
@@ -95,6 +95,10 @@ curl -H 'Host: hello.example' http://127.0.0.1:8080/
 ```
 
 Point `hello.example` at Ingress (or send its Host header as above). Destroy the stack with `bun node_modules/alchemy/bin/cli.js destroy --stage dev --yes`; destroying an App removes its Prefix and its data. The provider is not a Cloudflare API emulator: unsupported celld bindings and features are refused, often at plan time. See [the provider package](packages/alchemy) and [ADR 0003](docs/adr/0003-alchemy-provider-swap.md) for the integration boundary.
+
+## Agent skill
+
+[`skills/organismd`](skills/organismd/SKILL.md) guides agents through deploying an App, including local provider integration, plan approval, Ingress verification, and safe recovery. Its bundled references cover daemon prerequisites and optional features. Install or load that directory using your agent harness's skill support.
 
 ## Develop
 

@@ -1,0 +1,66 @@
+# Deployment prerequisites
+
+## Consume the private provider
+
+Locate an organismd checkout and call its absolute path `ORGANISM_REPO`. When this skill is used in its source checkout, the repository root is `$SKILL_DIR/../..`; otherwise ask for the checkout location. The package `@wyattjoh/organism-alchemy` lives in `packages/alchemy`, is private, and is not published to npm.
+
+Read that checkout's `packages/alchemy/package.json` and the application's manifest/lockfile before integrating it. Use a local `file:` dependency or the application's existing workspace link. Match the provider's pinned Alchemy and Effect versions, including overrides for `@effect/*`; upgrade them together rather than accepting a different prerelease. At the time this skill was written, the direct dependencies are Alchemy `2.0.0-beta.79` and Effect `4.0.0-rc.117`; the manifest remains authoritative.
+
+For a new Bun application repository, after confirming integration and checking those versions:
+
+```sh
+# ORGANISM_REPO is the absolute path to the organismd checkout.
+bun add "file:$ORGANISM_REPO/packages/alchemy" alchemy@2.0.0-beta.79 effect@4.0.0-rc.117
+```
+
+Adapt the existing package manager and lockfile rather than adding a second one. Preserve the provider manifest's overrides where the application's resolver would otherwise select mismatched Effect packages. Confirm the application can import `alchemy`, `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.
+
+For a throwaway example inside the organismd checkout, install with `bun install --cwd packages/alchemy --frozen-lockfile`, put the stack and Worker in `packages/alchemy`, and replace the package import with `./src/index.ts`. Run Alchemy from that directory. Keep such examples out of repository commits unless requested.
+
+## Connect to an existing Organism
+
+The application deployment process needs only `ORGANISM_URL` and `ORGANISM_API_TOKEN`, not the daemon's bucket credentials. Supply these through the user's environment or secret manager. `ORGANISM_URL` is the API base URL, without `/status` or another route suffix. Ingress has a separate address.
+
+A live Organism deployment does not need Cloudflare credentials. `alchemy dev` is different: it runs Alchemy's stock local workerd provider, not organismd, and still needs placeholder `CLOUDFLARE_ACCOUNT_ID` (32 hex digits) and `CLOUDFLARE_API_TOKEN`, or a Cloudflare profile. Local-dev success is not deployment verification.
+
+## Start organismd only when needed
+
+The daemon uses Linux-only process APIs; use a Linux host for it. A deployment client can run elsewhere. In the organismd checkout, the `devenv shell` supplies the pinned Rust tools and unmodified celld binary. Check the checkout's README and `nix/celld.nix` for the current celld version; the config's `celld.version` must match the executable.
+
+Provision an existing bucket with read, write, list, delete, and conditional-write permissions. Safe destructive cleanup requires strongly consistent, lexically ordered LIST results after writes and deletes. AWS S3 general-purpose buckets satisfy this; the local MinIO service is for tests and is not a celld-qualified production backend. An arbitrary S3-compatible endpoint is not automatically suitable.
+
+A minimal `organism.jsonc` for the currently pinned celld:
+
+```jsonc
+{
+  "bucket": "my-organism-bucket",
+  "region": "us-east-1",
+  "ingress": { "listen": "127.0.0.1:8080" },
+  "api": { "listen": "127.0.0.1:8081" },
+  "celld": { "version": "0.6.0" },
+  "budget": { "memoryMb": 4096, "placementWeight": 8 },
+}
+```
+
+Choose the bucket, addresses, budget, and celld version for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and `ORGANISM_API_TOKEN` in the daemon's environment, never in this file.
+
+Start from the checkout inside `devenv shell`:
+
+```sh
+cargo run -- daemon --config organism.jsonc
+```
+
+This is a long-running process: use a managed/background session, and bound the readiness check. Check `GET /status` on the authenticated TCP listener before continuing. A Unix socket is enabled independently for local `organismctl` commands; `api.listen` is what makes remote Alchemy deployments possible.
+
+Ingress and the TCP API serve plain HTTP. Keep the API on a trusted network or protect it with an appropriate TLS front end; bearer authentication is not transport encryption. Point each application's DNS at Ingress or a front end that preserves its Host. Public HTTPS needs a separate TLS termination layer; declaring a Host in `Organism.App` creates neither DNS nor a certificate.
+
+## Source pointers
+
+When working in the organismd checkout, consult:
+
+- `README.md`: operator setup and canonical deployment example.
+- `CONTEXT.md`: App, Prefix, Artifact, Commit, and lease vocabulary.
+- `packages/alchemy/src/app.ts`, `providers.ts`, and `state.ts`: App settings, provider mode, and Stack lease behavior.
+- `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0003-alchemy-provider-swap.md`, and `0007-destroy-deletes-prefix.md`: isolation, deployment boundary, and data lifecycle.
+
+One App owns one Fleet and Prefix. A resource with the same name bound by two Apps holds independent datasets; all Apps still share the bucket's credentials, so this is not an IAM security boundary.

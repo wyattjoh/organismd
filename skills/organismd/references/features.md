@@ -1,0 +1,52 @@
+# Feature constraints
+
+## Worker configuration and secrets
+
+Put Worker bindings and values in `Cloudflare.Worker`'s `env` or stock Alchemy binding layers, not `Organism.App.env`. The latter passes environment variables to celld's Node process, which the Worker cannot read as its own environment.
+
+- Strings become plain vars; structured values are delivered through the Entry wrapper as parsed JSON.
+- `effect/Redacted` values become Brokered secrets. Acquire the value from the application's existing secret provider or a redacted Effect config value, never a source-code literal.
+- Names starting with `__ORGANISM_` are reserved.
+
+For an environment-backed secret in the stack's existing `Effect.gen`:
+
+```ts
+// Additional import at the top of alchemy.run.ts:
+import * as Config from "effect/Config";
+
+// Inside Effect.gen, before defining the Worker:
+const apiKey = yield * Config.Redacted("API_KEY");
+// Include in that Worker's props:
+// env: { API_KEY: apiKey }
+```
+
+The daemon needs `secrets.listen` on a fixed loopback address, for example `127.0.0.1:8082`, and a persistent age X25519 identity in `ORGANISM_SECRETS_IDENTITY`. Add the broker config only after confirming the daemon change. Keep and back up the identity securely; replacement hosts need it to decrypt the bucket's secrets. Preserve the listener address because its URL is embedded in Deployments.
+
+The Entry wrapper fetches Brokered secrets before handlers and Durable Object methods run. Read them there, not at module scope or in a synchronous Durable Object constructor. Rotation changes the Worker's input and requires another deployment; verify behavior without returning or logging the secret. Superseded token cleanup can be retried by the next deployment if `revokePending` is reported.
+
+## Data bindings, crons, and assets
+
+Use stock Alchemy Workers bindings for KV, D1, R2, Queue producers/consumers, and Durable Objects. The provider translates them into celld configuration; it does not provision real Cloudflare resources. Data lives under each App's Prefix even when two Apps reference the same resource declaration.
+
+- Queue consumers must target a Primary Worker served by an App. Multiple consumers of the same queue are refused.
+- Durable Object classes must be hosted by that Worker. Cross-Worker classes, class renames/deletes/transfers, and service bindings are refused.
+- Cron triggers belong to the Primary Worker; keep the application's scheduled handler and stock cron declarations.
+- Static assets use the Worker's `assets` configuration. Supply an existing, built asset directory; prefer `assets.runWorkerFirst` over unsupported `serveDirectly`. The provider stages asset bodies and celld builds the asset index.
+
+Run the Alchemy plan after adapting bindings. Do not reinterpret unsupported Cloudflare options as supported just because TypeScript accepts them. If exact binding syntax is uncertain, inspect the pinned dependency and the checkout's `packages/alchemy/test/stack/{bindings,queues,assets}.test.ts` examples.
+
+## Build and unsupported features
+
+The provider always builds the Worker into exactly one JavaScript module plus optional wasm, including dynamic imports. Split JavaScript chunks and `bundle: false` are refused. Fix the source/build configuration rather than uploading chunks manually.
+
+Worker routes, domains, Access rules, tail consumers, Workflows, Python Workers, and Vite/source-mode Worker props are not supported. Route traffic with `Organism.App.hosts`. An existing framework application needs an actual compatible Worker entry and prebuilt assets; the provider is not a Cloudflare API emulator or a generic Node.js application host.
+
+For an exact refusal, inspect `packages/alchemy/src/checks.ts`, `bindings.ts`, and the failing plan's message in the organismd checkout. Keep valid options narrow rather than removing capability checks or assuming the full Cloudflare feature set.
+
+## Containers (experimental)
+
+Containers still deploy through a Worker/App, with a stock `Cloudflare.Container` bound to a Durable Object class hosted by that Worker. They are not an alternate path for deploying an arbitrary Compose application.
+
+The organismd host needs a reachable rootful Docker or Podman engine and registry credentials for private images. Supply an already-built image reference the host can pull; local Dockerfiles, local images/file paths, Effect-program image builds, and Cloudflare's container registry are refused. Prefer an immutable digest. Confirm publishing an image separately if required; deployment instructions do not grant registry-write permission.
+
+Engine settings live in the daemon's global `containers` config, not `App.env`. Size the Node's memory for its containers and celld headroom, and allow time for image pull/save/upload within `celld.deployTimeoutSeconds`. Inspect the checkout's `packages/alchemy/src/containers.ts`, `.claude/rules/containers.md`, and `packages/alchemy/test/stack/containers.test.ts` before proposing container-specific settings.
