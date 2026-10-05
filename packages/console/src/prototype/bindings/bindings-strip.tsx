@@ -169,6 +169,10 @@ const Wires = ({
   );
 };
 
+// Every card's frame: a hairline border with a fainter ring just outside it.
+const CARD =
+  "rounded-[10px] border border-white/8 bg-card shadow-card outline outline-offset-2 outline-white/6";
+
 const Panel = ({
   wire,
   header,
@@ -186,9 +190,7 @@ const Panel = ({
   className?: string | undefined;
   children: ReactNode;
 }) => (
-  <div
-    className={cn("flex flex-col overflow-hidden rounded-[12px] bg-card shadow-card", className)}
-  >
+  <div className={cn(CARD, "flex flex-col overflow-hidden", className)}>
     <button
       type="button"
       data-wire={wire}
@@ -258,7 +260,7 @@ const WorkerCard = ({ app }: { app: AppStatus }) => {
   const healthy = app.nodes.filter((node) => node.healthy).length;
   const worker = KINDS.worker;
   return (
-    <div className="flex w-[300px] shrink-0 flex-col overflow-hidden rounded-[12px] bg-card shadow-card">
+    <div className={cn(CARD, "flex w-[300px] shrink-0 flex-col overflow-hidden")}>
       <div data-wire="worker" className="flex h-12 shrink-0 items-center gap-2 px-4">
         <worker.Icon className="size-4" style={{ color: worker.accent }} />
         <span className="truncate text-[14px] font-[550] text-white/90">{app.name}</span>
@@ -337,8 +339,8 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
   return (
     <div
       style={{
-        backgroundImage: "radial-gradient(circle, #1b1b20 1.15px, transparent 1.15px)",
-        backgroundSize: "10.86px 10.86px",
+        backgroundImage: "radial-gradient(circle, #1b1b20 1.1px, transparent 1.1px)",
+        backgroundSize: "19px 19px",
       }}
       className="overflow-x-auto rounded-[12px] bg-canvas p-6 shadow-frame"
     >
