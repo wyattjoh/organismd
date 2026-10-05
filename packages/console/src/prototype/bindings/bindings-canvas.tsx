@@ -1,6 +1,5 @@
 // PROTOTYPE: the App detail's Bindings tab: workflow-editor's cards on a
-// read-only canvas, laid out by whichever algorithm the floating switcher
-// picks (`layouts.ts`).
+// read-only canvas, laid out in hand-placed rows (`layouts.ts`).
 import "@xyflow/react/dist/base.css";
 import {
   Background,
@@ -41,7 +40,7 @@ import { useAppConfig } from "../../data.ts";
 import type { AppStatus } from "../../status.ts";
 import { Button, Tag } from "../../ui/ui.tsx";
 import { buildGraph, type Graph, type GraphNode, type Kind, type Role } from "./graph.ts";
-import { CARD, layoutGraph, type Algorithm } from "./layouts.ts";
+import { CARD, layoutGraph } from "./layouts.ts";
 
 // workflow-editor's accent/body pairs, one per kind.
 const KINDS: Record<Kind, { label: string; accent: string; body: string; Icon: typeof Cpu }> = {
@@ -302,18 +301,10 @@ const Inspector = ({
   );
 };
 
-const Canvas = ({
-  app,
-  config,
-  algorithm,
-}: {
-  app: AppStatus;
-  config: AppConfig;
-  algorithm: Algorithm;
-}) => {
+const Canvas = ({ app, config }: { app: AppStatus; config: AppConfig }) => {
   const [selected, setSelected] = useState<string | undefined>();
   const graph = useMemo(() => buildGraph(app, config, false), [app, config]);
-  const positions = useMemo(() => layoutGraph(graph, algorithm), [graph, algorithm]);
+  const positions = useMemo(() => layoutGraph(graph), [graph]);
 
   const { nodes, edges } = useMemo(() => {
     const kinds = new Map(graph.nodes.map((n) => [n.id, n.kind]));
@@ -342,7 +333,7 @@ const Canvas = ({
   const node = graph.nodes.find((n) => n.id === selected);
   return (
     <ReactFlow
-      key={`${app.name}:${algorithm}`}
+      key={app.name}
       nodes={nodes}
       edges={edges}
       nodeTypes={nodeTypes}
@@ -370,7 +361,7 @@ const Canvas = ({
 /**
  * The Bindings tab: the App's committed config as a read-only graph.
  */
-export const BindingsCanvas = ({ app, algorithm }: { app: AppStatus; algorithm: Algorithm }) => {
+export const BindingsCanvas = ({ app }: { app: AppStatus }) => {
   const config = useAppConfig(app.name, app.version);
   return (
     <div className="relative h-[calc(100dvh-176px)] min-h-[480px] overflow-hidden rounded-[12px] shadow-card">
@@ -387,7 +378,7 @@ export const BindingsCanvas = ({ app, algorithm }: { app: AppStatus; algorithm: 
           No Version committed, so there is no config to show.
         </p>
       )}
-      {config.data && <Canvas app={app} config={config.data} algorithm={algorithm} />}
+      {config.data && <Canvas app={app} config={config.data} />}
     </div>
   );
 };

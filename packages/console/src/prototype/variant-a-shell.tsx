@@ -1,7 +1,7 @@
 // PROTOTYPE variant A: workflow-editor's own shell. Icon rail, rounded main
 // panel with breadcrumb topbar, stat cards, an Apps table, and an App detail
-// with segmented tabs, now with a Bindings tab laid out by one of several
-// graph layout algorithms.
+// with segmented tabs, now with a Bindings tab drawing the App's config as a
+// graph.
 import { Boxes, Cpu, Globe, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
@@ -19,7 +19,6 @@ import {
   Tag,
 } from "../ui/ui.tsx";
 import { BindingsCanvas } from "./bindings/bindings-canvas.tsx";
-import type { Algorithm } from "./bindings/layouts.ts";
 import type { VariantProps } from "./console-prototype.tsx";
 
 type Section = "overview" | "apps" | "hosts";
@@ -33,13 +32,7 @@ const RAIL: { section: Section; label: string; Icon: typeof Boxes }[] = [
 /**
  * Variant A: the editor shell.
  */
-export const VariantA = ({
-  status,
-  selected,
-  onSelect,
-  updatedAt,
-  algorithm,
-}: VariantProps & { algorithm: Algorithm }) => {
+export const VariantA = ({ status, selected, onSelect, updatedAt }: VariantProps) => {
   const [section, setSection] = useState<Section>("overview");
   const app = status.apps.find((candidate) => candidate.name === selected);
 
@@ -117,7 +110,7 @@ export const VariantA = ({
           <Divider />
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
             {app ? (
-              <AppDetail app={app} status={status} algorithm={algorithm} />
+              <AppDetail app={app} status={status} />
             ) : (
               <Overview status={status} section={section} onSelect={onSelect} />
             )}
@@ -320,16 +313,8 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const AppDetail = ({
-  app,
-  status,
-  algorithm,
-}: {
-  app: AppStatus;
-  status: Status;
-  algorithm: Algorithm;
-}) => {
-  // PROTOTYPE: opens on Bindings so flipping layouts keeps the graph in view.
+const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
+  // PROTOTYPE: opens on Bindings, the tab this prototype is about.
   const [tab, setTab] = useState<DetailTab>("bindings");
   return (
     <div className="flex animate-fade-in flex-col gap-5">
@@ -344,7 +329,7 @@ const AppDetail = ({
           { value: "hosts", label: "Hosts" },
         ]}
       />
-      {tab === "bindings" && <BindingsCanvas app={app} algorithm={algorithm} />}
+      {tab === "bindings" && <BindingsCanvas app={app} />}
       {tab === "overview" && (
         <div className="flex max-w-3xl flex-col gap-5">
           {app.cleanupError && (

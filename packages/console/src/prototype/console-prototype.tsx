@@ -1,9 +1,8 @@
-// PROTOTYPE: variant A's shell with an App's bindings graph in four layouts
-// on `/`, switchable with `?variant=A1…A4` or the floating bar: hand-placed
-// rows, plain dagre, and dagre capped at four and three cards a row.
-// Variants B and C lost to A in the first round, the Hub and Lanes layouts
-// to Flow in the second, and ELK's layered, radial and stress to rows and
-// dagre in the third; none of them is mounted.
+// PROTOTYPE: variant A's shell with an App's bindings graph in hand-placed
+// rows on `/`, the one variant left (`?variant=A1`). Variants B and C lost to
+// A in the first round; the Hub and Lanes layouts, ELK's layered, radial and
+// stress, and dagre with and without row wrapping lost to the rows in later
+// rounds. They live in this branch's history.
 // Throwaway: fold the winner into a real route and drop this directory.
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -23,16 +22,7 @@ export type VariantProps = {
 };
 
 const VARIANTS = {
-  A1: { name: "Rows", Component: (props) => <VariantA {...props} algorithm="rows" /> },
-  A2: { name: "Dagre", Component: (props) => <VariantA {...props} algorithm="dagre" /> },
-  A3: {
-    name: "Dagre, 4 a row",
-    Component: (props) => <VariantA {...props} algorithm="dagre-wrap-4" />,
-  },
-  A4: {
-    name: "Dagre, 3 a row",
-    Component: (props) => <VariantA {...props} algorithm="dagre-wrap-3" />,
-  },
+  A1: { name: "Rows", Component: VariantA },
 } satisfies Record<string, { name: string; Component: ComponentType<VariantProps> }>;
 
 /**
