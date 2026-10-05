@@ -1,30 +1,25 @@
-// PROTOTYPE: the Worker's `/api/*` bodies, shared by the Worker and `vite dev`.
+// The Worker's `/api/*` bodies, shared by the Worker and `vite dev`: organismd's
+// own responses, cut down to what anonymous viewers may see.
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { AppConfig, publicConfig } from "./config.ts";
-import { fixtureConfigs, fixtureStatus } from "./fixture.ts";
+import { AppConfig, publicConfig, type CommittedConfig } from "./config.ts";
 import { Status } from "./status.ts";
 
 /**
- * The fixture as anonymous viewers may see it: decoding through the public
- * schema drops every private field.
+ * A `GET /status` body as anonymous viewers may see it: decoding through
+ * the public schema drops every private field.
  */
-export const publicStatus = Schema.decodeUnknownEffect(Status)(fixtureStatus).pipe(
-  Effect.flatMap(Schema.encodeEffect(Status)),
-);
+export const publicStatus = (raw: unknown) =>
+  Schema.decodeUnknownEffect(Status)(raw).pipe(Effect.flatMap(Schema.encodeEffect(Status)));
 
 /**
  * An App's committed config as anonymous viewers may see it, or `null` when
- * the App has no Version.
+ * organismd recorded none.
  */
-export const publicAppConfig = (name: string) =>
-  Effect.gen(function* () {
-    const app = fixtureStatus.apps.find((candidate) => candidate.name === name);
-    const raw = fixtureConfigs[name];
-    if (!app?.version || !raw) return null;
-    const view = publicConfig(name, app.version, raw.artifact, raw.config, raw.assetFiles);
-    return yield* Schema.encodeEffect(AppConfig)(view);
-  });
+export const publicAppConfig = ({ app, version, artifact, config }: CommittedConfig) =>
+  version === null || artifact === null || config === null
+    ? Effect.succeed(null)
+    : Schema.encodeEffect(AppConfig)(publicConfig(app, version, artifact, config));
 
 /**
  * The `/api/apps/{name}/config` path's App name, if `pathname` is one.

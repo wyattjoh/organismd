@@ -1,8 +1,7 @@
-// PROTOTYPE: the public shape of a proposed `GET /apps/{name}/config`, the
-// committed Artifact's celld config for an App's current Version. The daemon
-// would need to record the Artifact id beside the Version in the Registry
-// record to answer it. Var and secret values never leave the Worker: the
-// public view carries their names only.
+// The public shape of an App's committed config: what organismd's
+// `GET /apps/{name}/config` returns from the App's last Commit's Artifact,
+// projected so var and secret values never leave the Worker. The public view
+// carries their names only.
 import * as Schema from "effect/Schema";
 
 /**
@@ -57,7 +56,7 @@ export const AppConfig = Schema.Struct({
   containers: Schema.Array(ContainerEntry),
   migrations: Schema.Array(Schema.String),
   crons: Schema.Array(Schema.String),
-  assets: Schema.NullOr(Schema.Struct({ binding: Schema.String, files: Schema.Number })),
+  assets: Schema.NullOr(Schema.Struct({ binding: Schema.String })),
   vars: Schema.Array(Schema.String),
   json: Schema.Array(Schema.String),
   secrets: Schema.Array(Schema.String),
@@ -67,6 +66,23 @@ export const AppConfig = Schema.Struct({
  * Decoded type of {@link AppConfig}.
  */
 export type AppConfig = typeof AppConfig.Type;
+
+/**
+ * organismd's `GET /apps/{name}/config` body. `artifact` and `config` are
+ * `null` before the App's first Commit, or once it adopted a Version celld
+ * served without one.
+ */
+export const CommittedConfig = Schema.Struct({
+  app: Schema.String,
+  version: Schema.NullOr(Schema.String),
+  artifact: Schema.NullOr(Schema.String),
+  config: Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown)),
+});
+
+/**
+ * Decoded type of {@link CommittedConfig}.
+ */
+export type CommittedConfig = typeof CommittedConfig.Type;
 
 const RESERVED_PREFIX = "__ORGANISM_";
 const JSON_VAR_PREFIX = `${RESERVED_PREFIX}JSON_`;
@@ -83,7 +99,6 @@ export const publicConfig = (
   version: string,
   artifact: string,
   config: Raw,
-  assetFiles: number,
 ): AppConfig => {
   const vars: Record<string, string> = config.vars ?? {};
   const names = Object.keys(vars);
@@ -109,9 +124,7 @@ export const publicConfig = (
     containers: config.containers ?? [],
     migrations: (config.migrations ?? []).map((m: Raw) => m.tag),
     crons: config.triggers?.crons ?? [],
-    assets: config.assets
-      ? { binding: config.assets.binding ?? "ASSETS", files: assetFiles }
-      : null,
+    assets: config.assets ? { binding: config.assets.binding ?? "ASSETS" } : null,
     vars: names.filter((name) => !name.startsWith(RESERVED_PREFIX)),
     json: names
       .filter((name) => name.startsWith(JSON_VAR_PREFIX))

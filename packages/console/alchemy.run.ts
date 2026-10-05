@@ -1,6 +1,8 @@
-// PROTOTYPE: deploys the console as an App on an Organism. Build the SPA
-// first (`bun run deploy` does both), with ORGANISM_URL and
-// ORGANISM_API_TOKEN set and CONSOLE_HOST naming the Host to claim.
+// Deploys the console as an App on an Organism. Build the SPA first (`bun run
+// deploy` does both), with ORGANISM_URL and ORGANISM_API_TOKEN set and
+// CONSOLE_HOST naming the Host to claim. The Worker reads both at runtime
+// too, so ORGANISM_URL must reach organismd's TCP API from the Organism's
+// Nodes; the token travels as a Brokered secret.
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import * as Organism from "@wyattjoh/organism-alchemy";

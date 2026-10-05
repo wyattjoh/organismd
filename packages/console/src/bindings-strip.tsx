@@ -78,9 +78,7 @@ const sectionsOf = (config: AppConfig): Section[] =>
     {
       kind: "assets" as const,
       label: "Assets",
-      rows: config.assets
-        ? [{ name: config.assets.binding, target: `${config.assets.files} files` }]
-        : [],
+      rows: config.assets ? [{ name: config.assets.binding, target: "static assets" }] : [],
     },
     {
       kind: "env" as const,

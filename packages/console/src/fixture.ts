@@ -1,6 +1,7 @@
-// PROTOTYPE: a hand-written `GET /status` response covering the states the
+// A hand-written `GET /status` response covering the states the
 // console must render. It keeps the private fields (`env`, `owner`,
 // `managedBy`) the real daemon returns, so the Worker's redaction is exercised.
+import type { CommittedConfig } from "./config.ts";
 
 const MB = 1024 * 1024;
 
@@ -55,7 +56,7 @@ const app = (name: string, overrides: Record<string, unknown>) => ({
 });
 
 /**
- * The fixture `GET /status` response the prototype Worker serves.
+ * The fixture `GET /status` response `vite dev` serves.
  */
 export const fixtureStatus = {
   id: "org-7c1e94b2",
@@ -160,13 +161,9 @@ const SECRETS = "__ORGANISM_SECRET_NAMES";
  * shapes, as `_organism/artifacts/<sha>.json` holds it. Var values are
  * deliberately sensitive-looking so the Worker's redaction shows.
  */
-export const fixtureConfigs: Record<
-  string,
-  { artifact: string; assetFiles: number; config: Record<string, unknown> }
-> = {
+const fixtureConfigs: Record<string, { artifact: string; config: Record<string, unknown> }> = {
   "console-a41f": {
     artifact: "3f9c2a71d0e4b8c6",
-    assetFiles: 14,
     config: {
       assets: { binding: "ASSETS", directory: "./dist" },
       vars: { ORGANISM_URL: "http://10.0.0.4:7777" },
@@ -174,7 +171,6 @@ export const fixtureConfigs: Record<
   },
   "blog-91be": {
     artifact: "a1b2c3d4e5f60718",
-    assetFiles: 312,
     config: {
       assets: { binding: "ASSETS" },
       d1_databases: [{ binding: "DB", database_name: "blog-posts" }],
@@ -190,7 +186,6 @@ export const fixtureConfigs: Record<
   },
   "shop-1c2d": {
     artifact: "77e01f2a9bc34d55",
-    assetFiles: 88,
     config: {
       assets: { binding: "ASSETS" },
       d1_databases: [{ binding: "DB", database_name: "shop" }],
@@ -202,7 +197,6 @@ export const fixtureConfigs: Record<
   },
   "shop-8f3a": {
     artifact: "c0ffee12ab34cd56",
-    assetFiles: 91,
     config: {
       assets: { binding: "ASSETS" },
       d1_databases: [{ binding: "DB", database_name: "shop" }],
@@ -237,7 +231,6 @@ export const fixtureConfigs: Record<
   },
   "chat-07aa": {
     artifact: "5e5e5e0a0b0c0d0e",
-    assetFiles: 41,
     config: {
       assets: { binding: "ASSETS" },
       durable_objects: {
@@ -265,7 +258,6 @@ export const fixtureConfigs: Record<
   },
   "metrics-55d0": {
     artifact: "0d0d0d0d1e1e1e1e",
-    assetFiles: 0,
     config: {
       d1_databases: [
         { binding: "DB", database_name: "metrics" },
@@ -281,10 +273,25 @@ export const fixtureConfigs: Record<
   },
   "legacy-3310": {
     artifact: "11aa22bb33cc44dd",
-    assetFiles: 7,
     config: {
       assets: { binding: "ASSETS" },
       kv_namespaces: [{ binding: "PAGES", id: "legacy-pages" }],
     },
   },
+};
+
+/**
+ * The fixture's `GET /apps/{name}/config` body for `name`, or `undefined`
+ * when no such App exists.
+ */
+export const fixtureCommittedConfig = (name: string): CommittedConfig | undefined => {
+  const app = fixtureStatus.apps.find((candidate) => candidate.name === name);
+  if (!app) return undefined;
+  const committed = app.version ? fixtureConfigs[name] : undefined;
+  return {
+    app: name,
+    version: app.version,
+    artifact: committed?.artifact ?? null,
+    config: committed?.config ?? null,
+  };
 };

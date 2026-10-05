@@ -1,4 +1,4 @@
-// PROTOTYPE: the public, redacted shape of organismd's `GET /status`
+// The public, redacted shape of organismd's `GET /status`
 // (src/supervisor/status.rs). Decoding drops every field not declared here,
 // so an App's `env`, `owner` and `managedBy` never leave the Worker.
 import * as Schema from "effect/Schema";
