@@ -1,6 +1,7 @@
-// PROTOTYPE: variant A's shell with three layouts of an App's bindings graph
-// on `/`, switchable with `?variant=A1|A2|A3` or the floating bar. Variants
-// B and C lost to A in the first round and are no longer mounted.
+// PROTOTYPE: variant A's shell with an App's bindings graph laid out by five
+// algorithms on `/`, switchable with `?variant=A1…A5` or the floating bar.
+// Variants B and C lost to A in the first round, and the Hub and Lanes
+// graph layouts to Flow in the second; none of them is mounted.
 // Throwaway: fold the winner into a real route and drop this directory.
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -20,9 +21,20 @@ export type VariantProps = {
 };
 
 const VARIANTS = {
-  A1: { name: "Bindings · Flow", Component: (props) => <VariantA {...props} graph="flow" /> },
-  A2: { name: "Bindings · Hub", Component: (props) => <VariantA {...props} graph="hub" /> },
-  A3: { name: "Bindings · Lanes", Component: (props) => <VariantA {...props} graph="lanes" /> },
+  A1: { name: "Rows", Component: (props) => <VariantA {...props} algorithm="rows" /> },
+  A2: { name: "Dagre", Component: (props) => <VariantA {...props} algorithm="dagre" /> },
+  A3: {
+    name: "ELK layered",
+    Component: (props) => <VariantA {...props} algorithm="elk-layered" />,
+  },
+  A4: {
+    name: "ELK radial",
+    Component: (props) => <VariantA {...props} algorithm="elk-radial" />,
+  },
+  A5: {
+    name: "ELK stress",
+    Component: (props) => <VariantA {...props} algorithm="elk-stress" />,
+  },
 } satisfies Record<string, { name: string; Component: ComponentType<VariantProps> }>;
 
 /**

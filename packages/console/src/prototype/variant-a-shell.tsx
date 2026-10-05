@@ -1,7 +1,7 @@
 // PROTOTYPE variant A: workflow-editor's own shell. Icon rail, rounded main
 // panel with breadcrumb topbar, stat cards, an Apps table, and an App detail
-// with segmented tabs, now with a Bindings tab drawn in one of three graph
-// layouts.
+// with segmented tabs, now with a Bindings tab laid out by one of several
+// graph layout algorithms.
 import { Boxes, Cpu, Globe, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
@@ -18,7 +18,8 @@ import {
   StatusDot,
   Tag,
 } from "../ui/ui.tsx";
-import { BindingsCanvas, type GraphLayout } from "./bindings/bindings-canvas.tsx";
+import { BindingsCanvas } from "./bindings/bindings-canvas.tsx";
+import type { Algorithm } from "./bindings/layouts.ts";
 import type { VariantProps } from "./console-prototype.tsx";
 
 type Section = "overview" | "apps" | "hosts";
@@ -37,8 +38,8 @@ export const VariantA = ({
   selected,
   onSelect,
   updatedAt,
-  graph,
-}: VariantProps & { graph: GraphLayout }) => {
+  algorithm,
+}: VariantProps & { algorithm: Algorithm }) => {
   const [section, setSection] = useState<Section>("overview");
   const app = status.apps.find((candidate) => candidate.name === selected);
 
@@ -116,7 +117,7 @@ export const VariantA = ({
           <Divider />
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
             {app ? (
-              <AppDetail app={app} status={status} graph={graph} />
+              <AppDetail app={app} status={status} algorithm={algorithm} />
             ) : (
               <Overview status={status} section={section} onSelect={onSelect} />
             )}
@@ -322,11 +323,11 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
 const AppDetail = ({
   app,
   status,
-  graph,
+  algorithm,
 }: {
   app: AppStatus;
   status: Status;
-  graph: GraphLayout;
+  algorithm: Algorithm;
 }) => {
   // PROTOTYPE: opens on Bindings so flipping layouts keeps the graph in view.
   const [tab, setTab] = useState<DetailTab>("bindings");
@@ -343,7 +344,7 @@ const AppDetail = ({
           { value: "hosts", label: "Hosts" },
         ]}
       />
-      {tab === "bindings" && <BindingsCanvas app={app} layout={graph} />}
+      {tab === "bindings" && <BindingsCanvas app={app} algorithm={algorithm} />}
       {tab === "overview" && (
         <div className="flex max-w-3xl flex-col gap-5">
           {app.cleanupError && (
