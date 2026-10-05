@@ -2,13 +2,11 @@
 // read-only canvas, laid out by whichever algorithm the floating switcher
 // picks (`layouts.ts`).
 import "@xyflow/react/dist/base.css";
-import { useQuery } from "@tanstack/react-query";
 import {
   Background,
   BackgroundVariant,
   EdgeLabelRenderer,
   getSmoothStepPath,
-  getStraightPath,
   Handle,
   Panel,
   Position,
@@ -43,7 +41,7 @@ import { useAppConfig } from "../../data.ts";
 import type { AppStatus } from "../../status.ts";
 import { Button, Tag } from "../../ui/ui.tsx";
 import { buildGraph, type Graph, type GraphNode, type Kind, type Role } from "./graph.ts";
-import { CARD, layoutGraph, type Algorithm, type EdgeStyle, type Point } from "./layouts.ts";
+import { CARD, layoutGraph, type Algorithm } from "./layouts.ts";
 
 // workflow-editor's accent/body pairs, one per kind.
 const KINDS: Record<Kind, { label: string; accent: string; body: string; Icon: typeof Cpu }> = {
@@ -73,15 +71,12 @@ const alpha = (hex: string, opacity: number) =>
     .toString(16)
     .padStart(2, "0")}`;
 
-/** `centred` hides the handles at the card's centre, for straight edges. */
-type NodeData = { node: GraphNode; active: boolean; centred: boolean };
+type NodeData = { node: GraphNode; active: boolean };
 type EdgeData = {
   from: string;
   to: string;
   label: string | undefined;
   dashed: boolean;
-  style: EdgeStyle;
-  route: Point[] | undefined;
 };
 
 const handleStyle = (accent: string): CSSProperties => ({
@@ -95,22 +90,12 @@ const handleStyle = (accent: string): CSSProperties => ({
   boxShadow: `0 0 0 2px ${alpha(accent, 0.3)}, inset 0 1px 0 rgb(255 255 255 / 0.3)`,
 });
 
-// Straight edges meet at the card's centre, under the card, so they read as
-// joining the cards rather than their top and bottom.
-const centredHandle: CSSProperties = {
-  top: "50%",
-  left: "50%",
-  transform: "translate(-50%,-50%)",
-  opacity: 0,
-  border: 0,
-};
-
 // workflow-editor's node card, header over a tinted body, at the fixed size
 // every layout places.
 const CardNode = ({ data }: NodeProps<Node<NodeData>>) => {
-  const { node, active, centred } = data;
+  const { node, active } = data;
   const kind = KINDS[node.kind];
-  const handle = centred ? centredHandle : handleStyle(kind.accent);
+  const handle = handleStyle(kind.accent);
   return (
     <div
       style={{
@@ -145,26 +130,6 @@ const CardNode = ({ data }: NodeProps<Node<NodeData>>) => {
   );
 };
 
-// A polyline with its corners rounded, as workflow-editor's `roundedPath`
-// draws its elbows; the label sits on its longest segment.
-const roundedPath = (points: readonly Point[], radius = 8): [string, number, number] => {
-  let d = `M ${points[0]!.x} ${points[0]!.y}`;
-  for (let i = 1; i < points.length - 1; i++) {
-    const [prev, at, next] = [points[i - 1]!, points[i]!, points[i + 1]!];
-    const into = Math.hypot(at.x - prev.x, at.y - prev.y);
-    const out = Math.hypot(next.x - at.x, next.y - at.y);
-    const r = Math.min(radius, into / 2, out / 2);
-    const a = { x: at.x - ((at.x - prev.x) / into) * r, y: at.y - ((at.y - prev.y) / into) * r };
-    const b = { x: at.x + ((next.x - at.x) / out) * r, y: at.y + ((next.y - at.y) / out) * r };
-    d += ` L ${a.x} ${a.y} Q ${at.x} ${at.y} ${b.x} ${b.y}`;
-  }
-  const last = points.at(-1)!;
-  d += ` L ${last.x} ${last.y}`;
-  const lengths = points.slice(1).map((p, i) => Math.hypot(p.x - points[i]!.x, p.y - points[i]!.y));
-  const s = lengths.indexOf(Math.max(...lengths));
-  return [d, (points[s]!.x + points[s + 1]!.x) / 2, (points[s]!.y + points[s + 1]!.y) / 2];
-};
-
 const GradientEdge = ({
   id,
   sourceX,
@@ -175,19 +140,15 @@ const GradientEdge = ({
   targetPosition,
   data,
 }: EdgeProps<Edge<EdgeData>>) => {
-  const [path, labelX, labelY] = data!.route
-    ? roundedPath(data!.route)
-    : data!.style === "straight"
-      ? getStraightPath({ sourceX, sourceY, targetX, targetY })
-      : getSmoothStepPath({
-          sourceX,
-          sourceY,
-          targetX,
-          targetY,
-          sourcePosition,
-          targetPosition,
-          borderRadius: 8,
-        });
+  const [path, labelX, labelY] = getSmoothStepPath({
+    sourceX,
+    sourceY,
+    targetX,
+    targetY,
+    sourcePosition,
+    targetPosition,
+    borderRadius: 8,
+  });
   const gradient = `g-${id.replace(/[^a-zA-Z0-9]/g, "-")}`;
   return (
     <>
@@ -352,28 +313,16 @@ const Canvas = ({
 }) => {
   const [selected, setSelected] = useState<string | undefined>();
   const graph = useMemo(() => buildGraph(app, config, false), [app, config]);
-  // ELK lays out asynchronously; every algorithm goes through the query so
-  // the variants are handled alike.
-  const placement = useQuery({
-    queryKey: ["layout", algorithm, app.name, config.version, app.hosts],
-    queryFn: () => layoutGraph(graph, algorithm),
-    staleTime: Infinity,
-  });
+  const positions = useMemo(() => layoutGraph(graph, algorithm), [graph, algorithm]);
 
   const { nodes, edges } = useMemo(() => {
-    if (!placement.data) return { nodes: [], edges: [] };
-    const { positions, routes, edgeStyle } = placement.data;
     const kinds = new Map(graph.nodes.map((n) => [n.id, n.kind]));
     return {
       nodes: graph.nodes.map((node): Node => ({
         id: node.id,
         type: "card",
         position: positions.get(node.id) ?? { x: 0, y: 0 },
-        data: {
-          node,
-          active: node.id === selected,
-          centred: edgeStyle === "straight",
-        } satisfies NodeData,
+        data: { node, active: node.id === selected } satisfies NodeData,
       })),
       edges: graph.edges.map((edge): Edge => ({
         id: edge.id,
@@ -385,21 +334,11 @@ const Canvas = ({
           to: KINDS[kinds.get(edge.target)!].accent,
           label: edge.label,
           dashed: edge.dashed ?? false,
-          style: edgeStyle,
-          route: routes.get(edge.id),
         } satisfies EdgeData,
       })),
     };
-  }, [graph, placement.data, selected]);
+  }, [graph, positions, selected]);
 
-  if (placement.isError) {
-    return (
-      <p className="grid h-full place-items-center text-[14px] text-err">
-        Layout failed: {String(placement.error)}
-      </p>
-    );
-  }
-  if (!placement.data) return null;
   const node = graph.nodes.find((n) => n.id === selected);
   return (
     <ReactFlow
