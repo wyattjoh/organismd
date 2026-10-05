@@ -113,7 +113,7 @@ const CardNode = ({ data }: NodeProps<Node<NodeData>>) => {
         )}
       </div>
       <div
-        className="flex flex-col gap-0.5 rounded-[10px] px-3 py-3"
+        className="flex flex-col gap-0.5 rounded-[10px] px-3 py-3 font-mono"
         style={{ background: kind.body }}
       >
         <span className="truncate text-[14px] font-semibold text-white">{node.title}</span>
