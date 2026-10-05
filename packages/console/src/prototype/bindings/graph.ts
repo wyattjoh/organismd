@@ -35,6 +35,7 @@ export type GraphNode = {
   kind: Kind;
   role: Role;
   title: string;
+  /** What the card adds beyond the kind its header names; may be empty. */
   subtitle: string;
   details: readonly (readonly [string, string])[];
 };
@@ -74,7 +75,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
     kind: "worker",
     role: "worker",
     title: app.name,
-    subtitle: `Primary Worker · ${config.version}`,
+    subtitle: `Primary · ${config.version}`,
     details: [
       ["Version", config.version],
       ["Artifact", config.artifact],
@@ -90,7 +91,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
         kind: "host",
         role: "trigger",
         title: host,
-        subtitle: "Host · Ingress",
+        subtitle: "",
         details: [["Routes", "fetch"]],
       }),
       worker,
@@ -104,7 +105,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
         kind: "cron",
         role: "trigger",
         title: cron,
-        subtitle: "Cron trigger",
+        subtitle: "",
         details: [["Schedule", cron]],
       }),
       worker,
@@ -129,7 +130,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
           kind,
           role: "binding",
           title: binding,
-          subtitle: `${resourceLabel} · ${resource}`,
+          subtitle: kind === "do" ? `class ${resource}` : resource,
           details: [["Binding", binding], [resourceLabel, resource], ...details],
         }),
       );
@@ -152,7 +153,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
       kind,
       role: "resource",
       title: resource,
-      subtitle: resourceLabel,
+      subtitle: "",
       details: [[resourceLabel, resource], ...details],
     });
     link(bindingId, target);
@@ -186,7 +187,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
         kind: "container",
         role: "runtime",
         title: container.image.split("/").at(-1) ?? container.image,
-        subtitle: `Container · ${container.instance_type}`,
+        subtitle: container.instance_type,
         details: [
           ["Class", class_name],
           ["Image", container.image],
@@ -216,7 +217,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
         kind: "queue",
         role: "trigger",
         title: consumer.queue,
-        subtitle: "Queue",
+        subtitle: "consumed",
         details: [["Queue", consumer.queue], ["Consumed", "yes"], ...settings],
       });
     }
@@ -229,7 +230,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
         kind: "queue",
         role: "runtime",
         title: consumer.dead_letter_queue,
-        subtitle: "Dead-letter queue",
+        subtitle: `dead letters of ${consumer.queue}`,
         details: [
           ["Queue", consumer.dead_letter_queue],
           ["Receives", `${consumer.queue} failures`],
@@ -248,7 +249,7 @@ export const buildGraph = (app: AppStatus, config: AppConfig, split: boolean): G
         kind: "assets",
         role: "binding",
         title: config.assets.binding,
-        subtitle: `Static assets · ${config.assets.files} files`,
+        subtitle: `${config.assets.files} files`,
         details: [
           ["Binding", config.assets.binding],
           ["Files", String(config.assets.files)],

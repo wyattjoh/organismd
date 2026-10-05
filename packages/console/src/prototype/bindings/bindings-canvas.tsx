@@ -108,14 +108,18 @@ const CardNode = ({ data }: NodeProps<Node<NodeData>>) => {
         <span className="text-[14px] font-medium" style={{ color: kind.accent }}>
           {kind.label}
         </span>
-        <span className="ml-auto text-[12px] text-white/30">{ROLE_LABEL[node.role]}</span>
+        {node.role !== "worker" && (
+          <span className="ml-auto text-[12px] text-white/30">{ROLE_LABEL[node.role]}</span>
+        )}
       </div>
       <div
         className="flex flex-col gap-0.5 rounded-[10px] px-3 py-3"
         style={{ background: kind.body }}
       >
         <span className="truncate text-[14px] font-semibold text-white">{node.title}</span>
-        <span className="truncate text-[13px] text-white/40">{node.subtitle}</span>
+        {node.subtitle && (
+          <span className="truncate text-[13px] text-white/40">{node.subtitle}</span>
+        )}
       </div>
       <Handle type="source" position={Position.Bottom} style={handleStyle(kind.accent)} />
     </div>
@@ -164,7 +168,9 @@ const PillNode = ({ data }: NodeProps<Node<NodeData>>) => {
         >
           {node.title}
         </span>
-        <span className="truncate text-[11px] text-white/40">{node.subtitle}</span>
+        {node.subtitle && (
+          <span className="truncate text-[11px] text-white/40">{node.subtitle}</span>
+        )}
       </span>
       <Handle type="source" position={Position.Bottom} style={centred} />
     </div>
@@ -195,7 +201,9 @@ const RowNode = ({ data }: NodeProps<Node<NodeData>>) => {
       <kind.Icon className="size-4 shrink-0" style={{ color: kind.accent }} />
       <span className="flex min-w-0 flex-col">
         <span className="truncate font-mono text-[13px] text-white">{node.title}</span>
-        <span className="truncate text-[11px] text-white/40">{node.subtitle}</span>
+        {node.subtitle && (
+          <span className="truncate text-[11px] text-white/40">{node.subtitle}</span>
+        )}
       </span>
       <Handle type="source" position={Position.Right} style={handleStyle(kind.accent)} />
     </div>
@@ -443,9 +451,11 @@ const Inspector = ({
         <span className="text-[14px] font-medium" style={{ color: kind.accent }}>
           {kind.label}
         </span>
-        <Tag tone="neutral" className="ml-1">
-          {ROLE_LABEL[node.role]}
-        </Tag>
+        {node.role !== "worker" && (
+          <Tag tone="neutral" className="ml-1">
+            {ROLE_LABEL[node.role]}
+          </Tag>
+        )}
         <Button
           variant="ghost"
           size="icon"
@@ -461,7 +471,7 @@ const Inspector = ({
           <span className="font-mono text-[14px] font-semibold break-all text-white">
             {node.title}
           </span>
-          <span className="text-[13px] text-white/40">{node.subtitle}</span>
+          {node.subtitle && <span className="text-[13px] text-white/40">{node.subtitle}</span>}
         </div>
         <dl className="divide-y divide-black/40">
           {node.details.map(([label, value]) => (
