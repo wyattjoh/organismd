@@ -335,7 +335,13 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
         : undefined;
 
   return (
-    <div className="overflow-x-auto rounded-[12px] bg-canvas p-6 shadow-frame">
+    <div
+      style={{
+        backgroundImage: "radial-gradient(circle, #1b1b20 1.15px, transparent 1.15px)",
+        backgroundSize: "10.86px 10.86px",
+      }}
+      className="overflow-x-auto rounded-[12px] bg-canvas p-6 shadow-frame"
+    >
       <div ref={root} className="relative mx-auto flex w-max items-start gap-[72px]">
         <Wires root={root} edges={edges} />
         <div className="flex w-[260px] shrink-0 flex-col gap-3">
