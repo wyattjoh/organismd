@@ -1,11 +1,10 @@
 // PROTOTYPE: variant A's shell on `/`, its App Overview opening on a
-// Cloudflare-style wired strip of the App's bindings, the one variant left
-// (`?variant=A2`), now comparing how it draws the App's Nodes: rows in one
-// Worker card (A2a), a card per Node in a Worker frame (A2b), or each Node
-// wired on its own (A2c). Variants B and C lost to A in the first round; a Bindings
-// tab drawing them as a React Flow graph (in every layout tried), a panel per
-// kind, and folding the Overview's facts into the Worker card lost to the
-// strip in later rounds. They live in this branch's history.
+// Cloudflare-style wired strip of the App's bindings, its Worker card listing
+// the App's Nodes as rows; the one variant left (`?variant=A2a`). Variants B
+// and C lost to A in the first round; a Bindings tab drawing them as a React
+// Flow graph (in every layout tried), a panel per kind, folding the Overview's
+// facts into the Worker card, and a card per Node (framed or each wired) lost
+// in later rounds. They live in this branch's history.
 // Throwaway: fold the winner into a real route and drop this directory.
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -25,12 +24,7 @@ export type VariantProps = {
 };
 
 const VARIANTS = {
-  A2a: { name: "Nodes as rows", Component: (props) => <VariantA {...props} nodes="rows" /> },
-  A2b: {
-    name: "Node cards in a frame",
-    Component: (props) => <VariantA {...props} nodes="group" />,
-  },
-  A2c: { name: "Wired Node cards", Component: (props) => <VariantA {...props} nodes="wired" /> },
+  A2a: { name: "Strip", Component: VariantA },
 } satisfies Record<string, { name: string; Component: ComponentType<VariantProps> }>;
 
 /**

@@ -18,7 +18,7 @@ import {
   StatusDot,
   Tag,
 } from "../ui/ui.tsx";
-import { BindingsStrip, type NodesLayout } from "./bindings/bindings-strip.tsx";
+import { BindingsStrip } from "./bindings/bindings-strip.tsx";
 import type { VariantProps } from "./console-prototype.tsx";
 
 type Section = "overview" | "apps" | "hosts";
@@ -32,13 +32,7 @@ const RAIL: { section: Section; label: string; Icon: typeof Boxes }[] = [
 /**
  * Variant A: the editor shell.
  */
-export const VariantA = ({
-  status,
-  selected,
-  onSelect,
-  updatedAt,
-  nodes,
-}: VariantProps & { nodes: NodesLayout }) => {
+export const VariantA = ({ status, selected, onSelect, updatedAt }: VariantProps) => {
   const [section, setSection] = useState<Section>("overview");
   const app = status.apps.find((candidate) => candidate.name === selected);
 
@@ -116,7 +110,7 @@ export const VariantA = ({
           <Divider />
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
             {app ? (
-              <AppDetail app={app} status={status} nodes={nodes} />
+              <AppDetail app={app} status={status} />
             ) : (
               <Overview status={status} section={section} onSelect={onSelect} />
             )}
@@ -319,15 +313,7 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const AppDetail = ({
-  app,
-  status,
-  nodes,
-}: {
-  app: AppStatus;
-  status: Status;
-  nodes: NodesLayout;
-}) => {
+const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
   const [tab, setTab] = useState<DetailTab>("overview");
   return (
     <div className="flex animate-fade-in flex-col gap-5">
@@ -354,7 +340,7 @@ const AppDetail = ({
               </pre>
             </div>
           )}
-          <BindingsStrip app={app} nodes={nodes} />
+          <BindingsStrip app={app} />
           <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
             <Row label="Version">
               <span className="font-mono text-[13px]">{version(app.version)}</span>
