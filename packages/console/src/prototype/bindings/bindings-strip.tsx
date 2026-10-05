@@ -19,9 +19,9 @@ import {
 import { useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { AppConfig } from "../../config.ts";
 import { useAppConfig } from "../../data.ts";
-import { version } from "../../format.ts";
-import { appHealth, type AppStatus } from "../../status.ts";
-import { cn, HEALTH, StatusDot, Tag } from "../../ui/ui.tsx";
+import { bytes, duration, version } from "../../format.ts";
+import { appHealth, nodeHealth, type AppStatus, type NodeView } from "../../status.ts";
+import { cn, HEALTH, NODE_HEALTH, StatusDot, Tag } from "../../ui/ui.tsx";
 
 // workflow-editor's accents, one per kind of binding.
 const KINDS = {
@@ -255,41 +255,157 @@ const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const WorkerCard = ({ app }: { app: AppStatus }) => {
+/**
+ * How the strip draws the App's Nodes: `rows` lists them inside one Worker
+ * card, `group` stacks a card per Node inside a Worker frame, and `wired`
+ * draws each Node as its own card, wired to every trigger and to the bindings.
+ */
+export type NodesLayout = "rows" | "group" | "wired";
+
+const WorkerTitle = ({ app }: { app: AppStatus }) => {
   const health = HEALTH[appHealth(app)];
-  const healthy = app.nodes.filter((node) => node.healthy).length;
   const worker = KINDS.worker;
+  return (
+    <>
+      <worker.Icon className="size-4" style={{ color: worker.accent }} />
+      <span className="text-[14px] font-[550] text-white/90">Worker</span>
+      <Tag tone="neutral">
+        {app.nodes.length} {app.nodes.length === 1 ? "Node" : "Nodes"}
+      </Tag>
+      <span className="ml-auto">
+        <StatusDot tone={health.tone} live={health.tone !== "neutral"} />
+      </span>
+    </>
+  );
+};
+
+const Deployment = ({ app }: { app: AppStatus }) => (
+  <div className="flex flex-col gap-2.5 px-4 py-3">
+    <span className="text-[13px] text-white/40">Deployment</span>
+    <Fact label="Version">
+      <span className="font-mono text-[12px] text-white/90">{version(app.version)}</span>
+    </Fact>
+    <Fact label="Converged">
+      <Tag tone={app.converged ? "green" : "violet"}>{app.converged ? "Yes" : "No"}</Tag>
+    </Fact>
+  </div>
+);
+
+// One Worker card listing its Nodes as rows.
+const FleetCard = ({ app }: { app: AppStatus }) => {
+  const healthy = app.nodes.filter((node) => node.healthy).length;
   return (
     <div className={cn(CARD, "flex w-[300px] shrink-0 flex-col overflow-hidden")}>
       <div data-wire="worker" className="flex h-12 shrink-0 items-center gap-2 px-4">
-        <worker.Icon className="size-4" style={{ color: worker.accent }} />
-        <span className="truncate text-[14px] font-[550] text-white/90">{app.name}</span>
-        <span className="ml-auto">
-          <StatusDot tone={health.tone} live={health.tone !== "neutral"} />
-        </span>
+        <WorkerTitle app={app} />
       </div>
-      <div className="flex flex-col gap-2.5 border-t border-black/40 px-4 py-3">
-        <span className="text-[13px] text-white/40">Deployment</span>
-        <Fact label="Version">
-          <span className="font-mono text-[12px] text-white/90">{version(app.version)}</span>
+      <div className="flex flex-col divide-y divide-black/40 border-t border-black/40">
+        <Deployment app={app} />
+        <div className="flex flex-col gap-2 px-4 py-3">
+          <span className="text-[13px] text-white/40">
+            Nodes · {healthy}/{app.nodes.length} healthy
+          </span>
+          {app.nodes.length === 0 && <span className="text-[13px] text-white/40">None</span>}
+          {app.nodes.map((node) => {
+            const health = NODE_HEALTH[nodeHealth(node)];
+            return (
+              <div key={node.id} className="flex items-center gap-2.5 font-mono text-[12px]">
+                <StatusDot tone={health.tone} live={health.tone === "green"} />
+                <span className="truncate text-white/90">{node.name}</span>
+                <span className="ml-auto shrink-0 text-white/40">
+                  {node.healthy
+                    ? `${duration(node.uptimeSeconds)} · ${bytes(node.celld?.rssBytes)}`
+                    : health.label}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// One Node as its own card.
+const NodeCard = ({ app, node, wire }: { app: AppStatus; node: NodeView; wire?: string }) => {
+  const health = NODE_HEALTH[nodeHealth(node)];
+  const serves = node.celld?.version;
+  return (
+    <div className={cn(CARD, "flex w-[300px] shrink-0 flex-col overflow-hidden")}>
+      <div data-wire={wire} className="flex h-11 shrink-0 items-center gap-2.5 px-4">
+        <StatusDot tone={health.tone} live={health.tone === "green"} />
+        <span className="truncate font-mono text-[13px] text-white/90">{node.name}</span>
+        <Tag tone={health.tone} className="ml-auto">
+          {health.label}
+        </Tag>
+      </div>
+      <div className="flex flex-col gap-2 border-t border-black/40 px-4 py-3">
+        <Fact label="Serves">
+          <span
+            className={cn(
+              "font-mono text-[12px]",
+              serves && serves !== app.version ? "text-warn" : "text-white/90",
+            )}
+          >
+            {version(serves)}
+          </span>
         </Fact>
-        <Fact label="Nodes">
-          <Tag tone={healthy === app.nodes.length && healthy > 0 ? "green" : "amber"}>
-            {healthy}/{app.nodes.length} healthy
-          </Tag>
+        <Fact label="Uptime">
+          <span className="font-mono text-[12px] text-white/90">
+            {duration(node.uptimeSeconds)}
+          </span>
         </Fact>
-        <Fact label="Converged">
-          <Tag tone={app.converged ? "green" : "violet"}>{app.converged ? "Yes" : "No"}</Tag>
+        <Fact label="RSS · Cells">
+          <span className="font-mono text-[12px] text-white/90">
+            {bytes(node.celld?.rssBytes)} · {node.celld?.ownedCells ?? "—"}
+          </span>
         </Fact>
       </div>
     </div>
   );
 };
 
+// A frame titled with the Worker, holding a card per Node.
+const FleetGroup = ({ app }: { app: AppStatus }) => (
+  <div className="flex w-[324px] shrink-0 flex-col gap-3 rounded-[14px] border border-dashed border-white/12 bg-white/1 p-3">
+    <div data-wire="worker" className="-mx-3 flex h-9 shrink-0 items-center gap-2 px-4">
+      <WorkerTitle app={app} />
+    </div>
+    <div className="flex items-center justify-between px-1 text-[12px]">
+      <span className="text-white/40">Version</span>
+      <span className="font-mono text-white/90">{version(app.version)}</span>
+    </div>
+    {app.nodes.length === 0 && <Empty>No Nodes</Empty>}
+    {app.nodes.map((node) => (
+      <NodeCard key={node.id} app={app} node={node} />
+    ))}
+  </div>
+);
+
+// Each Node on its own, under a shared Worker label.
+const FleetWired = ({ app }: { app: AppStatus }) => (
+  <div className="flex w-[300px] shrink-0 flex-col gap-3">
+    <div className="flex h-6 items-center gap-2 px-1 text-[12px] text-white/40">
+      <span>Worker · {version(app.version)}</span>
+      <Tag tone={app.converged ? "green" : "violet"} className="ml-auto">
+        {app.converged ? "Converged" : "Not converged"}
+      </Tag>
+    </div>
+    {app.nodes.length === 0 && (
+      <div data-wire="worker" className={CARD}>
+        <Empty>No Nodes</Empty>
+      </div>
+    )}
+    {app.nodes.map((node) => (
+      <NodeCard key={node.id} app={app} node={node} wire={`node:${node.id}`} />
+    ))}
+  </div>
+);
+
 /**
  * The App's triggers, Worker and bindings as one wired strip.
  */
-export const BindingsStrip = ({ app }: { app: AppStatus }) => {
+export const BindingsStrip = ({ app, nodes }: { app: AppStatus; nodes: NodesLayout }) => {
   const query = useAppConfig(app.name, app.version);
   const config = query.data;
   const root = useRef<HTMLDivElement>(null);
@@ -323,9 +439,13 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
       )),
     },
   ];
+  const workers =
+    nodes === "wired" && app.nodes.length > 0
+      ? app.nodes.map((node) => `node:${node.id}`)
+      : ["worker"];
   const edges = [
-    ...triggers.map(({ key }) => [key, "worker"] as const),
-    ["worker", "bindings"] as const,
+    ...triggers.flatMap(({ key }) => workers.map((worker) => [key, worker] as const)),
+    ...workers.map((worker) => [worker, "bindings"] as const),
   ];
 
   const status = query.isPending
@@ -360,7 +480,9 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
             </Panel>
           ))}
         </div>
-        <WorkerCard app={app} />
+        {nodes === "rows" && <FleetCard app={app} />}
+        {nodes === "group" && <FleetGroup app={app} />}
+        {nodes === "wired" && <FleetWired app={app} />}
         <div className="flex w-[340px] shrink-0 flex-col gap-3">
           {status && (
             <Panel wire="bindings" header="Bindings" count={0} open onToggle={() => {}}>
