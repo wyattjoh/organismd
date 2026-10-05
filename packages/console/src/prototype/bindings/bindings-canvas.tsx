@@ -70,14 +70,12 @@ const alpha = (hex: string, opacity: number) =>
     .toString(16)
     .padStart(2, "0")}`;
 
-type NodeData = { node: GraphNode; active: boolean; dim: boolean };
+type NodeData = { node: GraphNode; active: boolean };
 type EdgeData = {
   from: string;
   to: string;
   label: string | undefined;
   dashed: boolean;
-  active: boolean;
-  dim: boolean;
   straight: boolean;
 };
 
@@ -94,19 +92,15 @@ const handleStyle = (accent: string): CSSProperties => ({
 
 // Flow: workflow-editor's node card, header over a tinted body.
 const CardNode = ({ data }: NodeProps<Node<NodeData>>) => {
-  const { node, active, dim } = data;
+  const { node, active } = data;
   const kind = KINDS[node.kind];
   return (
     <div
       style={{
-        borderColor: alpha(kind.accent, active ? 0.7 : 0.2),
+        borderColor: alpha(kind.accent, active ? 0.45 : 0.2),
         background: alpha(kind.accent, 0.1),
-        boxShadow: active ? `0 0 0 4px ${alpha(kind.accent, 0.16)}` : undefined,
       }}
-      className={cn(
-        "flex w-[280px] cursor-pointer flex-col gap-[3px] rounded-[12px] border px-[5px] pt-[5px] pb-[7px] backdrop-blur-[16px] transition-[opacity,border-color,box-shadow] duration-200",
-        dim && "opacity-35",
-      )}
+      className="flex w-[280px] cursor-pointer flex-col gap-[3px] rounded-[12px] border px-[5px] pt-[5px] pb-[7px] backdrop-blur-[16px] transition-[border-color] duration-150 ease-power3-in-out"
     >
       <Handle type="target" position={Position.Top} style={handleStyle(kind.accent)} />
       <div className="flex h-9 items-center gap-2 px-2">
@@ -138,7 +132,7 @@ const centred: CSSProperties = {
 
 // Hub: a compact chip; the Worker gets a larger, glowing one.
 const PillNode = ({ data }: NodeProps<Node<NodeData>>) => {
-  const { node, active, dim } = data;
+  const { node, active } = data;
   const kind = KINDS[node.kind];
   const hub = node.role === "worker";
   return (
@@ -155,7 +149,6 @@ const PillNode = ({ data }: NodeProps<Node<NodeData>>) => {
       className={cn(
         "relative flex cursor-pointer items-center gap-3 rounded-[14px] border backdrop-blur-[16px] transition-[opacity,border-color] duration-200",
         hub ? "h-[72px] w-[260px] px-3.5" : "h-[52px] w-[220px] px-2.5",
-        dim && "opacity-35",
       )}
     >
       <Handle type="target" position={Position.Top} style={centred} />
@@ -180,7 +173,7 @@ const PillNode = ({ data }: NodeProps<Node<NodeData>>) => {
 
 // Lanes: a row card with an accent edge, read left to right.
 const RowNode = ({ data }: NodeProps<Node<NodeData>>) => {
-  const { node, active, dim } = data;
+  const { node, active } = data;
   const kind = KINDS[node.kind];
   return (
     <div
@@ -191,7 +184,6 @@ const RowNode = ({ data }: NodeProps<Node<NodeData>>) => {
       }}
       className={cn(
         "relative flex h-[56px] w-[230px] cursor-pointer items-center gap-3 overflow-hidden rounded-[10px] bg-card px-3 shadow-card transition-[opacity] duration-200",
-        dim && "opacity-35",
       )}
     >
       <span
@@ -260,11 +252,8 @@ const GradientEdge = ({
         strokeWidth={2}
         strokeLinecap="round"
         strokeDasharray={data!.dashed ? "4 8" : undefined}
-        className={cn(
-          "transition-opacity duration-200",
-          data!.dashed && data!.active && "animate-dash-flow",
-        )}
-        opacity={data!.active ? 1 : data!.dim ? 0.12 : 0.4}
+        className={cn("transition-opacity duration-200")}
+        opacity={0.4}
       />
       {data!.label && (
         <EdgeLabelRenderer>
@@ -272,7 +261,6 @@ const GradientEdge = ({
             style={{ transform: `translate(-50%,-50%) translate(${labelX}px,${labelY}px)` }}
             className={cn(
               "pointer-events-none absolute rounded-[6px] bg-raise px-1.5 text-[11px] leading-5 text-white/50 shadow-tag transition-opacity",
-              data!.dim && "opacity-30",
             )}
           >
             {data!.label}
@@ -525,13 +513,6 @@ const Canvas = ({
   const graph = useMemo(() => buildGraph(app, config, layout === "lanes"), [app, config, layout]);
 
   const { nodes, edges } = useMemo(() => {
-    const neighbours = new Set(
-      selected === undefined
-        ? []
-        : graph.edges.flatMap((e) =>
-            e.source === selected || e.target === selected ? [e.source, e.target] : [],
-          ),
-    );
     const placed =
       layout === "flow"
         ? { positions: flowLayout(graph), headers: [] }
@@ -549,7 +530,6 @@ const Canvas = ({
           data: {
             node,
             active: node.id === selected,
-            dim: selected !== undefined && !neighbours.has(node.id),
           } satisfies NodeData,
         })),
         ...placed.headers.map((header): Node => ({
@@ -570,8 +550,6 @@ const Canvas = ({
           to: KINDS[kinds.get(edge.target)!].accent,
           label: edge.label,
           dashed: edge.dashed ?? false,
-          active: edge.source === selected || edge.target === selected,
-          dim: selected !== undefined && edge.source !== selected && edge.target !== selected,
           straight: layout === "hub",
         } satisfies EdgeData,
       })),
