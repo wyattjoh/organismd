@@ -1,10 +1,9 @@
-// PROTOTYPE: variant A's shell on `/`, comparing where an App's bindings go:
-// A1 a Bindings tab with the graph in hand-placed rows; A2-A4 a Cloudflare-style
-// wired strip over the App's Overview tab (one Bindings panel, a panel per
-// kind, and the Overview's facts folded into the Worker card). Variants B and C lost to
-// A in the first round; the Hub and Lanes layouts, ELK's layered, radial and
-// stress, and dagre with and without row wrapping lost to the rows in later
-// rounds. They live in this branch's history.
+// PROTOTYPE: variant A's shell on `/`, its App Overview opening on a
+// Cloudflare-style wired strip of the App's bindings, the one variant left
+// (`?variant=A2`). Variants B and C lost to A in the first round; a Bindings
+// tab drawing them as a React Flow graph (in every layout tried), a panel per
+// kind, and folding the Overview's facts into the Worker card lost to the
+// strip in later rounds. They live in this branch's history.
 // Throwaway: fold the winner into a real route and drop this directory.
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -24,16 +23,7 @@ export type VariantProps = {
 };
 
 const VARIANTS = {
-  A1: { name: "Graph tab", Component: (props) => <VariantA {...props} detail="canvas" /> },
-  A2: { name: "Strip", Component: (props) => <VariantA {...props} detail="strip" /> },
-  A3: {
-    name: "Strip, panel per kind",
-    Component: (props) => <VariantA {...props} detail="split" />,
-  },
-  A4: {
-    name: "Strip, merged facts",
-    Component: (props) => <VariantA {...props} detail="merged" />,
-  },
+  A2: { name: "Strip", Component: VariantA },
 } satisfies Record<string, { name: string; Component: ComponentType<VariantProps> }>;
 
 /**

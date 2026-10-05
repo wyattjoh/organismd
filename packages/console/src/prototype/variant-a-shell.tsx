@@ -1,7 +1,7 @@
 // PROTOTYPE variant A: workflow-editor's own shell. Icon rail, rounded main
 // panel with breadcrumb topbar, stat cards, an Apps table, and an App detail
-// with segmented tabs. `detail` picks where the App's config shows: a
-// Bindings tab drawing it as a graph, or a wired strip over the Overview tab.
+// with segmented tabs, its Overview tab opening on a wired strip of the App's
+// committed bindings.
 import { Boxes, Cpu, Globe, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
@@ -18,8 +18,7 @@ import {
   StatusDot,
   Tag,
 } from "../ui/ui.tsx";
-import { BindingsCanvas } from "./bindings/bindings-canvas.tsx";
-import { BindingsStrip, type StripLayout } from "./bindings/bindings-strip.tsx";
+import { BindingsStrip } from "./bindings/bindings-strip.tsx";
 import type { VariantProps } from "./console-prototype.tsx";
 
 type Section = "overview" | "apps" | "hosts";
@@ -31,20 +30,9 @@ const RAIL: { section: Section; label: string; Icon: typeof Boxes }[] = [
 ];
 
 /**
- * Where the App detail shows the App's config.
- */
-export type Detail = "canvas" | StripLayout;
-
-/**
  * Variant A: the editor shell.
  */
-export const VariantA = ({
-  status,
-  selected,
-  onSelect,
-  updatedAt,
-  detail,
-}: VariantProps & { detail: Detail }) => {
+export const VariantA = ({ status, selected, onSelect, updatedAt }: VariantProps) => {
   const [section, setSection] = useState<Section>("overview");
   const app = status.apps.find((candidate) => candidate.name === selected);
 
@@ -122,7 +110,7 @@ export const VariantA = ({
           <Divider />
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
             {app ? (
-              <AppDetail key={detail} app={app} status={status} detail={detail} />
+              <AppDetail app={app} status={status} />
             ) : (
               <Overview status={status} section={section} onSelect={onSelect} />
             )}
@@ -316,7 +304,7 @@ const HostsTable = ({ status }: { status: Status }) => {
   );
 };
 
-type DetailTab = "bindings" | "overview" | "nodes" | "hosts";
+type DetailTab = "overview" | "nodes" | "hosts";
 
 const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   <div className="flex items-center justify-between gap-6 px-5 py-3.5 text-[14px]">
@@ -325,9 +313,8 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const AppDetail = ({ app, status, detail }: { app: AppStatus; status: Status; detail: Detail }) => {
-  // PROTOTYPE: opens on whichever tab shows the bindings.
-  const [tab, setTab] = useState<DetailTab>(detail === "canvas" ? "bindings" : "overview");
+const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
+  const [tab, setTab] = useState<DetailTab>("overview");
   return (
     <div className="flex animate-fade-in flex-col gap-5">
       <SegmentedTabs
@@ -335,15 +322,13 @@ const AppDetail = ({ app, status, detail }: { app: AppStatus; status: Status; de
         value={tab}
         onChange={setTab}
         items={[
-          ...(detail === "canvas" ? [{ value: "bindings" as const, label: "Bindings" }] : []),
           { value: "overview", label: "Overview" },
           { value: "nodes", label: `Nodes (${app.nodes.length})` },
           { value: "hosts", label: "Hosts" },
         ]}
       />
-      {tab === "bindings" && <BindingsCanvas app={app} />}
       {tab === "overview" && (
-        <div className={cn("flex flex-col gap-5", detail === "canvas" && "max-w-3xl")}>
+        <div className="flex flex-col gap-5">
           {app.cleanupError && (
             <div className="rounded-[12px] bg-err/5 px-5 py-4 shadow-frame">
               <div className="flex items-center gap-2 text-[14px] text-err">
@@ -355,22 +340,20 @@ const AppDetail = ({ app, status, detail }: { app: AppStatus; status: Status; de
               </pre>
             </div>
           )}
-          {detail !== "canvas" && <BindingsStrip app={app} layout={detail} />}
-          {detail !== "merged" && (
-            <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
-              <Row label="Version">
-                <span className="font-mono text-[13px]">{version(app.version)}</span>
-              </Row>
-              <Row label="Converged">
-                <Tag tone={app.converged ? "green" : "violet"}>{app.converged ? "Yes" : "No"}</Tag>
-              </Row>
-              <Row label="Memory per Node">
-                {app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}
-              </Row>
-              <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
-              <Row label="Hosts">{app.hosts.length}</Row>
-            </div>
-          )}
+          <BindingsStrip app={app} />
+          <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
+            <Row label="Version">
+              <span className="font-mono text-[13px]">{version(app.version)}</span>
+            </Row>
+            <Row label="Converged">
+              <Tag tone={app.converged ? "green" : "violet"}>{app.converged ? "Yes" : "No"}</Tag>
+            </Row>
+            <Row label="Memory per Node">
+              {app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}
+            </Row>
+            <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
+            <Row label="Hosts">{app.hosts.length}</Row>
+          </div>
         </div>
       )}
       {tab === "nodes" && (

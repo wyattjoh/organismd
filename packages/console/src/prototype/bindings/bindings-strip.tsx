@@ -1,22 +1,41 @@
 // PROTOTYPE: the App's committed config as a Cloudflare-style strip over the
 // App detail's Overview: what invokes the Worker on the left, the Worker in
 // the middle, its bindings on the right, wired with measured SVG elbows.
-import { ArrowRight, ChevronDown, Clock, Globe, Inbox, type LucideIcon } from "lucide-react";
+import {
+  Archive,
+  ArrowRight,
+  ChevronDown,
+  Clock,
+  Cpu,
+  Cuboid,
+  Database,
+  FileStack,
+  Globe,
+  Inbox,
+  KeyRound,
+  Variable,
+  type LucideIcon,
+} from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { AppConfig } from "../../config.ts";
 import { useAppConfig } from "../../data.ts";
 import { version } from "../../format.ts";
 import { appHealth, type AppStatus } from "../../status.ts";
 import { cn, HEALTH, StatusDot, Tag } from "../../ui/ui.tsx";
-import { KINDS } from "./bindings-canvas.tsx";
-import type { Kind } from "./graph.ts";
 
-/**
- * How the strip draws the right column and the Worker card: `strip` has one
- * Bindings panel, `split` one panel per kind, and `merged` folds the
- * Overview's facts into the Worker card.
- */
-export type StripLayout = "strip" | "split" | "merged";
+// workflow-editor's accents, one per kind of binding.
+const KINDS = {
+  worker: { accent: "#9875ff", Icon: Cpu },
+  d1: { accent: "#75caff", Icon: Database },
+  r2: { accent: "#ffb575", Icon: Archive },
+  kv: { accent: "#75ff77", Icon: KeyRound },
+  queue: { accent: "#ff75e3", Icon: Inbox },
+  do: { accent: "#75ffd3", Icon: Cuboid },
+  assets: { accent: "#c9c9d6", Icon: FileStack },
+  env: { accent: "#a99fc8", Icon: Variable },
+} satisfies Record<string, { accent: string; Icon: LucideIcon }>;
+
+type Kind = Exclude<keyof typeof KINDS, "worker">;
 
 type Row = { name: string; target: string; note?: string | undefined };
 type Section = { kind: Kind; label: string; rows: Row[] };
@@ -204,11 +223,11 @@ const TriggerRow = ({ Icon, name, note }: { Icon: LucideIcon; name: string; note
   </div>
 );
 
-const BindingRows = ({ section, titled }: { section: Section; titled: boolean }) => {
+const BindingRows = ({ section }: { section: Section }) => {
   const kind = KINDS[section.kind];
   return (
     <div className="flex flex-col gap-2 px-4 py-3">
-      {titled && <span className="text-[13px] text-white/40">{section.label}</span>}
+      <span className="text-[13px] text-white/40">{section.label}</span>
       {section.rows.map((row) => (
         <div key={row.name} className="flex flex-col gap-0.5 font-mono text-[12px]">
           <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3">
@@ -234,15 +253,7 @@ const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const WorkerCard = ({
-  app,
-  config,
-  layout,
-}: {
-  app: AppStatus;
-  config: AppConfig | null | undefined;
-  layout: StripLayout;
-}) => {
+const WorkerCard = ({ app }: { app: AppStatus }) => {
   const health = HEALTH[appHealth(app)];
   const healthy = app.nodes.filter((node) => node.healthy).length;
   const worker = KINDS.worker;
@@ -260,13 +271,6 @@ const WorkerCard = ({
         <Fact label="Version">
           <span className="font-mono text-[12px] text-white/90">{version(app.version)}</span>
         </Fact>
-        {layout === "merged" && config && (
-          <Fact label="Artifact">
-            <span className="max-w-[110px] truncate font-mono text-[12px] text-white/90">
-              {config.artifact}
-            </span>
-          </Fact>
-        )}
         <Fact label="Nodes">
           <Tag tone={healthy === app.nodes.length && healthy > 0 ? "green" : "amber"}>
             {healthy}/{app.nodes.length} healthy
@@ -276,26 +280,6 @@ const WorkerCard = ({
           <Tag tone={app.converged ? "green" : "violet"}>{app.converged ? "Yes" : "No"}</Tag>
         </Fact>
       </div>
-      {layout === "merged" && (
-        <div className="flex flex-col gap-2.5 border-t border-black/40 px-4 py-3">
-          <span className="text-[13px] text-white/40">Resources</span>
-          <Fact label="Memory per Node">
-            <span className="text-[12px] text-white/90">
-              {app.memoryMb ? `${app.memoryMb} MB` : "Automatic"}
-            </span>
-          </Fact>
-          <Fact label="Placement weight">
-            <span className="text-[12px] text-white/90">{app.placementWeight ?? "Default"}</span>
-          </Fact>
-          {config && config.migrations.length > 0 && (
-            <Fact label="Migrations">
-              <span className="max-w-[120px] truncate font-mono text-[12px] text-white/90">
-                {config.migrations.join(", ")}
-              </span>
-            </Fact>
-          )}
-        </div>
-      )}
     </div>
   );
 };
@@ -303,16 +287,15 @@ const WorkerCard = ({
 /**
  * The App's triggers, Worker and bindings as one wired strip.
  */
-export const BindingsStrip = ({ app, layout }: { app: AppStatus; layout: StripLayout }) => {
+export const BindingsStrip = ({ app }: { app: AppStatus }) => {
   const query = useAppConfig(app.name, app.version);
   const config = query.data;
   const root = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  const isOpen = (key: string, fallback: boolean) => open[key] ?? fallback;
-  const toggle = (key: string, fallback: boolean) =>
-    setOpen((prev) => ({ ...prev, [key]: !(prev[key] ?? fallback) }));
+  // Triggers start collapsed, Bindings open.
+  const isOpen = (key: string) => open[key] ?? key === "bindings";
+  const toggle = (key: string) => setOpen((prev) => ({ ...prev, [key]: !isOpen(key) }));
 
-  const triggersOpen = layout === "split";
   const sections = config ? sectionsOf(config) : [];
   const triggers = [
     {
@@ -340,9 +323,7 @@ export const BindingsStrip = ({ app, layout }: { app: AppStatus; layout: StripLa
   ];
   const edges = [
     ...triggers.map(({ key }) => [key, "worker"] as const),
-    ...(layout === "split"
-      ? sections.map(({ kind }) => ["worker", kind] as const)
-      : [["worker", "bindings"] as const]),
+    ["worker", "bindings"] as const,
   ];
 
   const status = query.isPending
@@ -364,57 +345,35 @@ export const BindingsStrip = ({ app, layout }: { app: AppStatus; layout: StripLa
               wire={key}
               header={label}
               count={rows.length}
-              open={isOpen(key, triggersOpen)}
-              onToggle={() => toggle(key, triggersOpen)}
+              open={isOpen(key)}
+              onToggle={() => toggle(key)}
             >
               {rows.length > 0 ? rows : <Empty>None</Empty>}
             </Panel>
           ))}
         </div>
-        <WorkerCard app={app} config={config} layout={layout} />
+        <WorkerCard app={app} />
         <div className="flex w-[340px] shrink-0 flex-col gap-3">
           {status && (
             <Panel wire="bindings" header="Bindings" count={0} open onToggle={() => {}}>
               <Empty>{status}</Empty>
             </Panel>
           )}
-          {!status && layout !== "split" && (
+          {!status && (
             <Panel
               wire="bindings"
               header="Bindings"
               count={sections.reduce((n, s) => n + s.rows.length, 0)}
-              open={isOpen("bindings", true)}
-              onToggle={() => toggle("bindings", true)}
+              open={isOpen("bindings")}
+              onToggle={() => toggle("bindings")}
             >
               <div className="flex flex-col divide-y divide-black/40">
                 {sections.map((section) => (
-                  <BindingRows key={section.kind} section={section} titled />
+                  <BindingRows key={section.kind} section={section} />
                 ))}
               </div>
             </Panel>
           )}
-          {!status &&
-            layout === "split" &&
-            sections.map((section) => {
-              const kind = KINDS[section.kind];
-              return (
-                <Panel
-                  key={section.kind}
-                  wire={section.kind}
-                  header={
-                    <>
-                      <kind.Icon className="size-4" style={{ color: kind.accent }} />
-                      {section.label}
-                    </>
-                  }
-                  count={section.rows.length}
-                  open={isOpen(section.kind, true)}
-                  onToggle={() => toggle(section.kind, true)}
-                >
-                  <BindingRows section={section} titled={false} />
-                </Panel>
-              );
-            })}
         </div>
       </div>
     </div>
