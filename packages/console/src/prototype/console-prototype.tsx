@@ -1,5 +1,7 @@
-// PROTOTYPE: variant A's shell with an App's bindings graph in hand-placed
-// rows on `/`, the one variant left (`?variant=A1`). Variants B and C lost to
+// PROTOTYPE: variant A's shell on `/`, comparing where an App's bindings go:
+// A1 a Bindings tab with the graph in hand-placed rows; A2-A4 a Cloudflare-style
+// wired strip over the App's Overview tab (one Bindings panel, a panel per
+// kind, and the Overview's facts folded into the Worker card). Variants B and C lost to
 // A in the first round; the Hub and Lanes layouts, ELK's layered, radial and
 // stress, and dagre with and without row wrapping lost to the rows in later
 // rounds. They live in this branch's history.
@@ -22,7 +24,16 @@ export type VariantProps = {
 };
 
 const VARIANTS = {
-  A1: { name: "Rows", Component: VariantA },
+  A1: { name: "Graph tab", Component: (props) => <VariantA {...props} detail="canvas" /> },
+  A2: { name: "Strip", Component: (props) => <VariantA {...props} detail="strip" /> },
+  A3: {
+    name: "Strip, panel per kind",
+    Component: (props) => <VariantA {...props} detail="split" />,
+  },
+  A4: {
+    name: "Strip, merged facts",
+    Component: (props) => <VariantA {...props} detail="merged" />,
+  },
 } satisfies Record<string, { name: string; Component: ComponentType<VariantProps> }>;
 
 /**

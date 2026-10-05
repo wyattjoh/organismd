@@ -42,8 +42,13 @@ import { Button, Tag } from "../../ui/ui.tsx";
 import { buildGraph, type Graph, type GraphNode, type Kind, type Role } from "./graph.ts";
 import { CARD, layoutGraph } from "./layouts.ts";
 
-// workflow-editor's accent/body pairs, one per kind.
-const KINDS: Record<Kind, { label: string; accent: string; body: string; Icon: typeof Cpu }> = {
+/**
+ * workflow-editor's accent/body pairs, one per kind.
+ */
+export const KINDS: Record<
+  Kind,
+  { label: string; accent: string; body: string; Icon: typeof Cpu }
+> = {
   worker: { label: "Worker", accent: "#9875ff", body: "#272438", Icon: Cpu },
   host: { label: "Host", accent: "#75aaff", body: "#242c38", Icon: Globe },
   cron: { label: "Cron", accent: "#ff7575", body: "#382424", Icon: Clock },
