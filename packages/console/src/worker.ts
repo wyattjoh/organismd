@@ -42,8 +42,14 @@ export default Cloudflare.Worker(
         if (config === null) return notFound;
         return yield* HttpServerResponse.json(config, { headers });
       }).pipe(
+        // The cause can name organismd's address or echo its errors, so it
+        // goes to the log, never to anonymous viewers.
         Effect.catchCause((cause) =>
-          Effect.succeed(HttpServerResponse.jsonUnsafe({ error: String(cause) }, { status: 500 })),
+          Effect.logError("Console API request failed", cause).pipe(
+            Effect.as(
+              HttpServerResponse.jsonUnsafe({ error: "Couldn't reach Organism" }, { status: 502 }),
+            ),
+          ),
         ),
       ),
     };
