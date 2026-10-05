@@ -1,6 +1,7 @@
 // PROTOTYPE variant A: workflow-editor's own shell. Icon rail, rounded main
 // panel with breadcrumb topbar, stat cards, an Apps table, and an App detail
-// with segmented tabs.
+// with segmented tabs, now with a Bindings tab drawn in one of three graph
+// layouts.
 import { Boxes, Cpu, Globe, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
@@ -17,6 +18,7 @@ import {
   StatusDot,
   Tag,
 } from "../ui/ui.tsx";
+import { BindingsCanvas, type GraphLayout } from "./bindings/bindings-canvas.tsx";
 import type { VariantProps } from "./console-prototype.tsx";
 
 type Section = "overview" | "apps" | "hosts";
@@ -30,7 +32,13 @@ const RAIL: { section: Section; label: string; Icon: typeof Boxes }[] = [
 /**
  * Variant A: the editor shell.
  */
-export const VariantA = ({ status, selected, onSelect, updatedAt }: VariantProps) => {
+export const VariantA = ({
+  status,
+  selected,
+  onSelect,
+  updatedAt,
+  graph,
+}: VariantProps & { graph: GraphLayout }) => {
   const [section, setSection] = useState<Section>("overview");
   const app = status.apps.find((candidate) => candidate.name === selected);
 
@@ -108,7 +116,7 @@ export const VariantA = ({ status, selected, onSelect, updatedAt }: VariantProps
           <Divider />
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
             {app ? (
-              <AppDetail app={app} status={status} />
+              <AppDetail app={app} status={status} graph={graph} />
             ) : (
               <Overview status={status} section={section} onSelect={onSelect} />
             )}
@@ -302,7 +310,7 @@ const HostsTable = ({ status }: { status: Status }) => {
   );
 };
 
-type DetailTab = "overview" | "nodes" | "hosts";
+type DetailTab = "bindings" | "overview" | "nodes" | "hosts";
 
 const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   <div className="flex items-center justify-between gap-6 px-5 py-3.5 text-[14px]">
@@ -311,8 +319,17 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
-  const [tab, setTab] = useState<DetailTab>("overview");
+const AppDetail = ({
+  app,
+  status,
+  graph,
+}: {
+  app: AppStatus;
+  status: Status;
+  graph: GraphLayout;
+}) => {
+  // PROTOTYPE: opens on Bindings so flipping layouts keeps the graph in view.
+  const [tab, setTab] = useState<DetailTab>("bindings");
   return (
     <div className="flex animate-fade-in flex-col gap-5">
       <SegmentedTabs
@@ -320,11 +337,13 @@ const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
         value={tab}
         onChange={setTab}
         items={[
+          { value: "bindings", label: "Bindings" },
           { value: "overview", label: "Overview" },
           { value: "nodes", label: `Nodes (${app.nodes.length})` },
           { value: "hosts", label: "Hosts" },
         ]}
       />
+      {tab === "bindings" && <BindingsCanvas app={app} layout={graph} />}
       {tab === "overview" && (
         <div className="flex max-w-3xl flex-col gap-5">
           {app.cleanupError && (

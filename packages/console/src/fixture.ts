@@ -152,3 +152,139 @@ export const fixtureStatus = {
     },
   ],
 };
+
+const SECRETS = "__ORGANISM_SECRET_NAMES";
+
+/**
+ * Each committed App's raw Artifact `config`, in celld's `wrangler.json`
+ * shapes, as `_organism/artifacts/<sha>.json` holds it. Var values are
+ * deliberately sensitive-looking so the Worker's redaction shows.
+ */
+export const fixtureConfigs: Record<
+  string,
+  { artifact: string; assetFiles: number; config: Record<string, unknown> }
+> = {
+  "console-a41f": {
+    artifact: "3f9c2a71d0e4b8c6",
+    assetFiles: 14,
+    config: {
+      assets: { binding: "ASSETS", directory: "./dist" },
+      vars: { ORGANISM_URL: "http://10.0.0.4:7777" },
+    },
+  },
+  "blog-91be": {
+    artifact: "a1b2c3d4e5f60718",
+    assetFiles: 312,
+    config: {
+      assets: { binding: "ASSETS" },
+      d1_databases: [{ binding: "DB", database_name: "blog-posts" }],
+      r2_buckets: [{ binding: "MEDIA", bucket_name: "blog-media" }],
+      kv_namespaces: [{ binding: "CACHE", id: "blog-render-cache" }],
+      triggers: { crons: ["*/15 * * * *"] },
+      vars: {
+        SITE_URL: "https://www.wyattjoh.ca",
+        __ORGANISM_JSON_FEATURES: '{"comments":false}',
+        [SECRETS]: '["WEBMENTION_TOKEN"]',
+      },
+    },
+  },
+  "shop-1c2d": {
+    artifact: "77e01f2a9bc34d55",
+    assetFiles: 88,
+    config: {
+      assets: { binding: "ASSETS" },
+      d1_databases: [{ binding: "DB", database_name: "shop" }],
+      kv_namespaces: [{ binding: "SESSIONS", id: "shop-sessions" }],
+      durable_objects: { bindings: [{ name: "CART", class_name: "Cart" }] },
+      migrations: [{ tag: "class:Cart", new_sqlite_classes: ["Cart"] }],
+      vars: { [SECRETS]: '["STRIPE_SECRET_KEY"]' },
+    },
+  },
+  "shop-8f3a": {
+    artifact: "c0ffee12ab34cd56",
+    assetFiles: 91,
+    config: {
+      assets: { binding: "ASSETS" },
+      d1_databases: [{ binding: "DB", database_name: "shop" }],
+      kv_namespaces: [{ binding: "SESSIONS", id: "shop-sessions" }],
+      r2_buckets: [{ binding: "RECEIPTS", bucket_name: "shop-receipts" }],
+      durable_objects: {
+        bindings: [
+          { name: "CART", class_name: "Cart" },
+          { name: "INVENTORY", class_name: "InventoryLock" },
+        ],
+      },
+      migrations: [
+        { tag: "class:Cart", new_sqlite_classes: ["Cart"] },
+        { tag: "class:InventoryLock", new_sqlite_classes: ["InventoryLock"] },
+      ],
+      queues: {
+        producers: [{ binding: "ORDERS", queue: "shop-orders" }],
+        consumers: [
+          {
+            queue: "shop-orders",
+            max_batch_size: 10,
+            max_retries: 3,
+            dead_letter_queue: "shop-orders-dlq",
+          },
+        ],
+      },
+      vars: {
+        CURRENCY: "CAD",
+        [SECRETS]: '["STRIPE_SECRET_KEY","STRIPE_WEBHOOK_SECRET"]',
+      },
+    },
+  },
+  "chat-07aa": {
+    artifact: "5e5e5e0a0b0c0d0e",
+    assetFiles: 41,
+    config: {
+      assets: { binding: "ASSETS" },
+      durable_objects: {
+        bindings: [
+          { name: "ROOMS", class_name: "Room" },
+          { name: "SANDBOX", class_name: "CodeSandbox" },
+        ],
+      },
+      containers: [
+        {
+          class_name: "CodeSandbox",
+          image: "registry.trex-neon.ts.net/chat/sandbox:2026.10.1",
+          instance_type: "standard-1",
+          max_instances: 4,
+        },
+      ],
+      migrations: [
+        { tag: "class:Room", new_sqlite_classes: ["Room"] },
+        { tag: "class:CodeSandbox", new_sqlite_classes: ["CodeSandbox"] },
+      ],
+      r2_buckets: [{ binding: "UPLOADS", bucket_name: "chat-uploads" }],
+      queues: { producers: [{ binding: "MODERATION", queue: "chat-moderation" }] },
+      vars: { [SECRETS]: '["OPENAI_API_KEY"]' },
+    },
+  },
+  "metrics-55d0": {
+    artifact: "0d0d0d0d1e1e1e1e",
+    assetFiles: 0,
+    config: {
+      d1_databases: [
+        { binding: "DB", database_name: "metrics" },
+        { binding: "ROLLUPS", database_name: "metrics-rollups" },
+      ],
+      queues: {
+        producers: [{ binding: "INGEST", queue: "metrics-ingest" }],
+        consumers: [{ queue: "metrics-ingest", max_batch_size: 100, max_retries: 5 }],
+      },
+      triggers: { crons: ["0 * * * *", "0 3 * * *"] },
+      vars: { RETENTION_DAYS: "30", __ORGANISM_JSON_BUCKETS: "[60,3600,86400]" },
+    },
+  },
+  "legacy-3310": {
+    artifact: "11aa22bb33cc44dd",
+    assetFiles: 7,
+    config: {
+      assets: { binding: "ASSETS" },
+      kv_namespaces: [{ binding: "PAGES", id: "legacy-pages" }],
+    },
+  },
+};

@@ -1,5 +1,6 @@
-// PROTOTYPE: three structurally different consoles for the same `/status`
-// data on `/`, switchable with `?variant=A|B|C` or the floating bar.
+// PROTOTYPE: variant A's shell with three layouts of an App's bindings graph
+// on `/`, switchable with `?variant=A1|A2|A3` or the floating bar. Variants
+// B and C lost to A in the first round and are no longer mounted.
 // Throwaway: fold the winner into a real route and drop this directory.
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -7,8 +8,6 @@ import { useEffect, type ComponentType } from "react";
 import { useStatus } from "../data.ts";
 import type { Status } from "../status.ts";
 import { VariantA } from "./variant-a-shell.tsx";
-import { VariantB } from "./variant-b-wall.tsx";
-import { VariantC } from "./variant-c-topology.tsx";
 
 /**
  * What every variant receives.
@@ -21,9 +20,9 @@ export type VariantProps = {
 };
 
 const VARIANTS = {
-  A: { name: "Editor shell", Component: VariantA },
-  B: { name: "Node wall", Component: VariantB },
-  C: { name: "Topology", Component: VariantC },
+  A1: { name: "Bindings · Flow", Component: (props) => <VariantA {...props} graph="flow" /> },
+  A2: { name: "Bindings · Hub", Component: (props) => <VariantA {...props} graph="hub" /> },
+  A3: { name: "Bindings · Lanes", Component: (props) => <VariantA {...props} graph="lanes" /> },
 } satisfies Record<string, { name: string; Component: ComponentType<VariantProps> }>;
 
 /**

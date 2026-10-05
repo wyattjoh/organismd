@@ -1,11 +1,11 @@
-// PROTOTYPE: the console's Primary Worker. It answers `/api/status` with the
-// fixture, decoded through the public schema so private fields are dropped;
+// PROTOTYPE: the console's Primary Worker. It answers `/api/status` and
+// `/api/apps/{name}/config` with the fixtures, decoded through the public schema so private fields are dropped;
 // celld serves every other path from the built SPA in `dist/`.
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/unstable/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
-import { publicStatus } from "./api.ts";
+import { configPath, publicAppConfig, publicStatus } from "./api.ts";
 
 export default Cloudflare.Worker(
   "Console",
@@ -22,12 +22,16 @@ export default Cloudflare.Worker(
     fetch: Effect.gen(function* () {
       const request = yield* HttpServerRequest;
       const { pathname } = new URL(request.url, "http://localhost");
-      if (pathname !== "/api/status") {
+      const headers = { "cache-control": "no-store" };
+      if (pathname === "/api/status") {
+        return yield* HttpServerResponse.json(yield* publicStatus, { headers });
+      }
+      const app = configPath(pathname);
+      const config = app === undefined ? null : yield* publicAppConfig(decodeURIComponent(app));
+      if (config === null) {
         return HttpServerResponse.jsonUnsafe({ error: "not found" }, { status: 404 });
       }
-      return yield* HttpServerResponse.json(yield* publicStatus, {
-        headers: { "cache-control": "no-store" },
-      });
+      return yield* HttpServerResponse.json(config, { headers });
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.succeed(HttpServerResponse.jsonUnsafe({ error: String(cause) }, { status: 500 })),

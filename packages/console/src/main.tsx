@@ -32,7 +32,7 @@ export const consoleRoute = createRoute({
   validateSearch: (search: Record<string, unknown>): ConsoleSearch => ({
     variant: VARIANT_KEYS.includes(search.variant as VariantKey)
       ? (search.variant as VariantKey)
-      : "A",
+      : VARIANT_KEYS[0]!,
     app: typeof search.app === "string" ? search.app : undefined,
   }),
   component: ConsolePrototype,
