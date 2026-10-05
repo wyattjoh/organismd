@@ -1,12 +1,13 @@
-// PROTOTYPE variant A: workflow-editor's own shell. Icon rail, rounded main
-// panel with breadcrumb topbar, stat cards, an Apps table, and an App detail
-// with segmented tabs, its Overview tab opening on a wired strip of the App's
+// The console: workflow-editor's own shell. Icon rail, rounded main panel
+// with breadcrumb topbar, stat cards, an Apps table, and an App detail with
+// segmented tabs, its Overview tab opening on a wired strip of the App's
 // committed bindings.
 import { Boxes, Cpu, Globe, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
-import { bytes, duration, version } from "../format.ts";
-import { appHealth, nodeHealth, type AppStatus, type Status } from "../status.ts";
+import { bytes, duration, version } from "./format.ts";
+import { appHealth, nodeHealth, type AppStatus, type Status } from "./status.ts";
 import {
   Button,
   cn,
@@ -17,9 +18,9 @@ import {
   StatCard,
   StatusDot,
   Tag,
-} from "../ui/ui.tsx";
-import { BindingsStrip } from "./bindings/bindings-strip.tsx";
-import type { VariantProps } from "./console-prototype.tsx";
+} from "./ui/ui.tsx";
+import { BindingsStrip } from "./bindings-strip.tsx";
+import { useStatus } from "./data.ts";
 
 type Section = "overview" | "apps" | "hosts";
 
@@ -30,9 +31,44 @@ const RAIL: { section: Section; label: string; Icon: typeof Boxes }[] = [
 ];
 
 /**
- * Variant A: the editor shell.
+ * The `/` route: fetches status and draws the shell around it.
  */
-export const VariantA = ({ status, selected, onSelect, updatedAt }: VariantProps) => {
+export const Console = () => {
+  const search = useSearch({ from: "/" });
+  const navigate = useNavigate({ from: "/" });
+  const status = useStatus();
+
+  if (status.isPending) {
+    return <div className="grid h-dvh place-items-center text-white/40">Loading Organism…</div>;
+  }
+  if (status.isError) {
+    return (
+      <div className="grid h-dvh place-items-center text-err">
+        Couldn't read status: {String(status.error)}
+      </div>
+    );
+  }
+  return (
+    <Shell
+      status={status.data}
+      selected={search.app}
+      updatedAt={status.dataUpdatedAt}
+      onSelect={(app) => navigate({ search: { app }, replace: true })}
+    />
+  );
+};
+
+const Shell = ({
+  status,
+  selected,
+  onSelect,
+  updatedAt,
+}: {
+  status: Status;
+  selected: string | undefined;
+  onSelect: (app: string | undefined) => void;
+  updatedAt: number;
+}) => {
   const [section, setSection] = useState<Section>("overview");
   const app = status.apps.find((candidate) => candidate.name === selected);
 

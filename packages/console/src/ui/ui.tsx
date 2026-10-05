@@ -1,5 +1,5 @@
 // Primitives ported from workflow-editor's components/_ui, re-pointed at the
-// tokens in styles.css. Shared by every prototype variant.
+// tokens in styles.css. Shared by the console's views.
 import { cva, type VariantProps } from "class-variance-authority";
 import { clsx, type ClassValue } from "clsx";
 import { useRef, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";

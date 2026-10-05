@@ -1,5 +1,5 @@
-// PROTOTYPE: the App's committed config as a Cloudflare-style strip over the
-// App detail's Overview: what invokes the Worker on the left, the Worker in
+// The App's committed config as a Cloudflare-style strip over the App
+// detail's Overview: what invokes the Worker on the left, the Worker in
 // the middle, its bindings on the right, wired with measured SVG elbows.
 import {
   Archive,
@@ -17,11 +17,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
-import type { AppConfig } from "../../config.ts";
-import { useAppConfig } from "../../data.ts";
-import { bytes, duration, version } from "../../format.ts";
-import { appHealth, nodeHealth, type AppStatus } from "../../status.ts";
-import { cn, HEALTH, NODE_HEALTH, StatusDot, Tag } from "../../ui/ui.tsx";
+import type { AppConfig } from "./config.ts";
+import { useAppConfig } from "./data.ts";
+import { bytes, duration, version } from "./format.ts";
+import { appHealth, nodeHealth, type AppStatus } from "./status.ts";
+import { cn, HEALTH, NODE_HEALTH, StatusDot, Tag } from "./ui/ui.tsx";
 
 // workflow-editor's accents, one per kind of binding.
 const KINDS = {

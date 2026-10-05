@@ -10,16 +10,14 @@ import {
 import { Tooltip } from "radix-ui";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { ConsolePrototype, VARIANT_KEYS, type VariantKey } from "./prototype/console-prototype.tsx";
+import { Console } from "./console.tsx";
 
 const rootRoute = createRootRoute({ component: Outlet });
 
 /**
- * The search params the console route keeps: the prototype variant and the
- * selected App.
+ * The search params the console route keeps: the selected App.
  */
 export type ConsoleSearch = {
-  variant: VariantKey;
   app: string | undefined;
 };
 
@@ -30,12 +28,9 @@ export const consoleRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/",
   validateSearch: (search: Record<string, unknown>): ConsoleSearch => ({
-    variant: VARIANT_KEYS.includes(search.variant as VariantKey)
-      ? (search.variant as VariantKey)
-      : VARIANT_KEYS[0]!,
     app: typeof search.app === "string" ? search.app : undefined,
   }),
-  component: ConsolePrototype,
+  component: Console,
 });
 
 const router = createRouter({ routeTree: rootRoute.addChildren([consoleRoute]) });
