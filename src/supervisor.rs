@@ -230,6 +230,8 @@ struct Entry {
     created: u64,
     /// The Version of the App's last Commit.
     version: Option<String>,
+    /// The Artifact that Commit deployed, when known.
+    artifact: Option<String>,
     /// The version of the App's Registry record as organismd last wrote it,
     /// which its next write must still find; `None` when unknown, such as
     /// after a restore or a failed write.
@@ -297,6 +299,9 @@ pub struct AppView {
     pub cleanup_retry_remaining_ms: Option<u64>,
     /// The Version of the App's last Commit.
     pub version: Option<String>,
+    /// The Artifact that Commit deployed; `null` when the Version was
+    /// adopted from celld, so organismd can't say.
+    pub artifact: Option<String>,
     pub nodes: Vec<NodeView>,
 }
 
@@ -395,6 +400,7 @@ impl Supervisor {
             app,
             managed_by: claim.as_ref().map(|claim| claim.managed_by.clone()),
             version: None,
+            artifact: None,
             created: self.next_created(),
             deleting: false,
             deleted: false,
@@ -1442,6 +1448,7 @@ impl Entry {
             },
             created: record.created,
             version: record.version,
+            artifact: record.artifact,
             stored: record.stored,
             next_node: AtomicUsize::new(0),
             commit: Arc::default(),
@@ -1461,6 +1468,7 @@ impl Entry {
             app: self.app.clone(),
             managed_by: self.managed_by.clone(),
             version: self.version.clone(),
+            artifact: self.artifact.clone(),
             created: self.created,
             deleting: self.deletion != Deletion::Live,
             deleted: false,
@@ -1491,6 +1499,7 @@ impl Entry {
             next_cleanup_retry,
             cleanup_retry_remaining_ms,
             version: self.version.clone(),
+            artifact: self.artifact.clone(),
             nodes: self
                 .nodes
                 .iter()

@@ -47,6 +47,10 @@ export type AppView = {
    */
   owner?: string | undefined;
   version: string | null;
+  /**
+   * The Artifact the last Commit deployed, when organismd knows it.
+   */
+  artifact?: string | null | undefined;
   nodes: unknown[];
   memoryMb?: number | null | undefined;
   placementWeight?: number | null | undefined;

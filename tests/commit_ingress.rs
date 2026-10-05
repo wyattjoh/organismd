@@ -174,6 +174,57 @@ fn the_newest_claim_on_a_host_survives_a_restart() {
 }
 
 #[test]
+fn an_apps_config_is_its_committed_artifacts() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = harness.daemon(&bucket);
+    create_app(&first, "shop", &["shop.test"]);
+
+    let (status, body) = first.request("GET", "/apps/missing/config", None);
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = first.request("GET", "/apps/shop/config", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({ "app": "shop", "version": null, "artifact": null, "config": null })
+    );
+    let (_, app) = first.request("GET", "/apps/shop", None);
+    assert_eq!(app["artifact"], Value::Null, "{app}");
+
+    let old = stage(&first, greeter("hello v1"));
+    commit(&first, "shop", &old);
+    // The vars a Commit adds are its Deployment's, never the Artifact's.
+    let new = stage(&first, greeter("hello v2"));
+    let (status, body) = first.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({ "artifact": new, "vars": { "ADDED": "by the Commit" } })),
+    );
+    assert_eq!(status, 200, "commit: {body}\n{}", first.logs());
+    let version = body["version"].as_str().expect("the version is a string");
+
+    let (status, body) = first.request("GET", "/apps/shop/config", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["app"], "shop");
+    assert_eq!(body["version"], version);
+    assert_eq!(body["artifact"], new.as_str());
+    assert_eq!(
+        body["config"],
+        json!({ "compatibility_date": "2026-09-01", "vars": { "GREETING": "hello v2" } })
+    );
+    let (_, app) = first.request("GET", "/apps/shop", None);
+    assert_eq!(app["artifact"], new.as_str(), "{app}");
+    first.stop();
+
+    // The Registry record keeps it.
+    let second = harness.daemon(&bucket);
+    let (_, body) = second.request("GET", "/apps/shop/config", None);
+    assert_eq!(body["version"], version, "{body}");
+    assert_eq!(body["artifact"], new.as_str(), "{body}");
+    assert_eq!(body["config"]["vars"]["GREETING"], "hello v2");
+}
+
+#[test]
 fn refuses_invalid_artifacts_and_commits() {
     let harness = Harness::start();
     let bucket = harness.bucket();

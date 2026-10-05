@@ -35,6 +35,15 @@ pub struct Committed {
     pub revoke_pending: bool,
 }
 
+/// The config of the Artifact an App's last Commit deployed.
+pub struct CommittedConfig {
+    pub version: Option<String>,
+    /// `None` before any Commit, and when the Version was adopted from celld.
+    pub artifact: Option<String>,
+    /// The Artifact's own celld config, without the vars its Commit added.
+    pub config: Option<serde_json::Map<String, Value>>,
+}
+
 /// The Deployment celld serves for an App.
 struct Served {
     version: String,
@@ -185,6 +194,7 @@ impl Supervisor {
         // adopts the Version celld serves.
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
+            entry.artifact = Some(id.to_string());
             entry.record()
         })?;
         let recorded = self.write_record(&record, None, record.clone()).await;
@@ -319,6 +329,7 @@ impl Supervisor {
             record.version.as_deref().unwrap_or("-"),
         );
         record.version = served;
+        record.artifact = None;
         match self.registry.put(record, record.stored.clone()).await {
             Ok(stored) => record.stored = Some(stored),
             Err(error) => {
@@ -368,6 +379,40 @@ impl Supervisor {
             );
         }
         deployed
+    }
+
+    /// The config of the Artifact the App's last Commit deployed, read from
+    /// the staged Artifact, so the vars that Commit added (an App token among
+    /// them) are never part of it.
+    pub async fn committed_config(&self, name: &str) -> Result<CommittedConfig, Error> {
+        let (version, artifact) = self
+            .apps
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|entry| (entry.version.clone(), entry.artifact.clone()))
+            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+        let Some(id) = artifact else {
+            return Ok(CommittedConfig {
+                version,
+                artifact: None,
+                config: None,
+            });
+        };
+        let config = match self.load_artifact(&id).await {
+            Ok(staged) => staged.config,
+            Err(Error::NotFound(why)) => {
+                return Err(Error::Internal(anyhow!(
+                    "App {name} recorded Artifact {id}, but {why}"
+                )));
+            }
+            Err(failure) => return Err(failure),
+        };
+        Ok(CommittedConfig {
+            version,
+            artifact: Some(id),
+            config: Some(config),
+        })
     }
 
     async fn load_artifact(&self, id: &str) -> Result<Artifact, Error> {

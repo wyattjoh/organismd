@@ -30,6 +30,10 @@ pub struct Record {
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The Artifact the App's last Commit deployed as that Version; `None`
+    /// when the Version was adopted from what celld serves instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
     /// Orders Apps by creation across restarts, so the App created last
     /// keeps winning a Host that several claim.
     #[serde(default)]

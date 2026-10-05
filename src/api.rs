@@ -53,6 +53,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
             get(get_app).patch(update_app).delete(delete_app),
         )
         .route("/apps/{name}/commit", post(commit))
+        .route("/apps/{name}/config", get(app_config))
         .route("/apps/{name}/celld", post(run_celld))
         .route(
             "/artifacts",
@@ -263,6 +264,22 @@ async fn get_app(State(supervisor): State<Arc<Supervisor>>, Path(name): Path<Str
     match supervisor.get(&name) {
         Some(view) => Json(view).into_response(),
         None => error(StatusCode::NOT_FOUND, format!("App {name} does not exist")),
+    }
+}
+
+async fn app_config(
+    State(supervisor): State<Arc<Supervisor>>,
+    Path(name): Path<String>,
+) -> Response {
+    match supervisor.committed_config(&name).await {
+        Ok(committed) => Json(json!({
+            "app": name,
+            "version": committed.version,
+            "artifact": committed.artifact,
+            "config": committed.config,
+        }))
+        .into_response(),
+        Err(failure) => failure.into_response(),
     }
 }
 
