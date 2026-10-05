@@ -1,0 +1,111 @@
+/* The workflow-editor palette, lifted out of its hardcoded hex values into
+   tokens. Dark only, as the source is. */
+@import "tailwindcss";
+@import "@fontsource-variable/inter/opsz.css";
+
+@theme {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+
+  --color-canvas: #0c0c0f;
+  --color-panel: #111114;
+  --color-card: #141417;
+  --color-header: #16161a;
+  --color-raise: #17171c;
+  --color-well: #121215;
+  --color-field: #1b1b20;
+  --color-field-hover: #222228;
+  --color-field-active: #18181c;
+  --color-field-top: #27272e;
+  --color-ink: #fcfdff;
+
+  --color-accent: #5016ff;
+  --color-accent-hover: #5b25ff;
+  --color-violet: #7f59f0;
+  --color-lilac: #9875ff;
+  --color-ok: #59f089;
+  --color-err: #f05959;
+  --color-warn: #ffb575;
+  --color-info: #59ebf0;
+  --color-mint: #75ffd3;
+  --color-sky: #75caff;
+
+  --shadow-surface:
+    0 2px 4px -1px rgb(0 0 0 / 0.08), 0 1px 1px -1px rgb(0 0 0 / 0.12), 0 0 0 1px rgb(0 0 0 / 0.12),
+    inset 0 1px 0 rgb(255 255 255 / 0.04), inset 0 0 0 1px rgb(253 253 255 / 0.04);
+  --shadow-raised:
+    0 4px 8px rgb(0 0 0 / 0.08), 0 2px 4px rgb(0 0 0 / 0.12), 0 1px 2px rgb(0 0 0 / 0.16),
+    inset 0 1px 0 rgb(255 255 255 / 0.04), inset 0 0 0 1px rgb(253 253 255 / 0.04);
+  --shadow-card: 0 2px 4px rgb(0 0 0 / 0.16), 0 0 0 1px rgb(0 0 0 / 0.12);
+  --shadow-frame: 0 0 0 1px rgb(0 0 0 / 0.12);
+  --shadow-well:
+    0 0 0 1px rgb(0 0 0 / 0.24), 0 1px 1px rgb(0 0 0 / 0.05), inset 0 2px 4px rgb(0 0 0 / 0.2);
+  --shadow-tag:
+    0 1px 2px rgb(0 0 0 / 0.08), 0 1px 0 rgb(0 0 0 / 0.12), 0 0 0 1px rgb(0 0 0 / 0.16),
+    inset 0 0 0 1px rgb(253 253 255 / 0.04);
+  --shadow-accent:
+    0 2px 6.5px rgb(80 22 255 / 0.22), 0 4px 4px rgb(80 22 255 / 0.25), 0 0 0 1px rgb(0 0 0 / 0.12),
+    inset 0 1px 0 rgb(255 255 255 / 0.04);
+
+  --ease-power3-out: cubic-bezier(0.25, 1, 0.5, 1);
+  --ease-power3-in-out: cubic-bezier(0.76, 0, 0.24, 1);
+  --ease-smooth-in-out: cubic-bezier(0.7, 0, 0, 1);
+
+  --animate-run-ping: run-ping 1.2s var(--ease-power3-out) infinite;
+  --animate-fade-in: fade-in 400ms var(--ease-power3-out) both;
+  --animate-dash-flow: dash-flow 1s linear infinite;
+
+  @keyframes run-ping {
+    0% {
+      transform: scale(1);
+      opacity: 0.6;
+    }
+    100% {
+      transform: scale(2.6);
+      opacity: 0;
+    }
+  }
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+  @keyframes dash-flow {
+    to {
+      stroke-dashoffset: -12;
+    }
+  }
+}
+
+@utility font-display {
+  font-family: var(--font-display);
+  font-variation-settings: "opsz" 32;
+}
+
+@utility text-etched {
+  text-shadow: 0 -1px 0.25px rgb(0 0 0 / 0.32);
+}
+
+@utility groove {
+  background: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 0.32) 0,
+    rgb(0 0 0 / 0.32) 1.5px,
+    rgb(83 86 101 / 0.06) 1.5px
+  );
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+  body {
+    @apply bg-canvas font-sans font-medium text-white antialiased;
+    font-variation-settings: "opsz" 14;
+  }
+  :focus-visible {
+    @apply outline-none;
+  }
+}

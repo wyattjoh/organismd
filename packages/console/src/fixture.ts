@@ -1,0 +1,154 @@
+// PROTOTYPE: a hand-written `GET /status` response covering the states the
+// console must render. It keeps the private fields (`env`, `owner`,
+// `managedBy`) the real daemon returns, so the Worker's redaction is exercised.
+
+const MB = 1024 * 1024;
+
+const node = (
+  app: string,
+  index: number,
+  overrides: Record<string, unknown> = {},
+  celld: Record<string, unknown> | undefined = {},
+) => ({
+  name: `${app}-${index}`,
+  id: `${app}-${index}-${(index * 7919).toString(16).padStart(4, "0")}`,
+  pid: 41000 + index * 13 + app.length * 101,
+  publicPort: 18000 + index + app.length * 10,
+  internalPort: 19000 + index + app.length * 10,
+  running: true,
+  healthy: true,
+  exitCode: null,
+  error: null,
+  restarts: 0,
+  memoryMb: 512,
+  placementWeight: null,
+  uptimeSeconds: 86_400 * 3 + index * 3_600,
+  backoff: null,
+  ...(celld === undefined
+    ? {}
+    : {
+        celld: {
+          ownedCells: 120 + index * 37,
+          rssBytes: (180 + index * 41) * MB,
+          version: "v7f3a91c2",
+          error: null,
+          ...celld,
+        },
+      }),
+  ...overrides,
+});
+
+const app = (name: string, overrides: Record<string, unknown>) => ({
+  name,
+  hosts: [],
+  owner: `{"stack":"${name}","stage":"prod"}`,
+  managedBy: { stack: name, stage: "prod" },
+  env: { OTEL_SERVICE_NAME: name, DATABASE_URL: "postgres://not-for-the-public" },
+  deleting: false,
+  cleanupError: null,
+  nextCleanupRetry: null,
+  cleanupRetryRemainingMs: null,
+  version: "v7f3a91c2",
+  converged: true,
+  nodes: [],
+  ...overrides,
+});
+
+/**
+ * The fixture `GET /status` response the prototype Worker serves.
+ */
+export const fixtureStatus = {
+  id: "org-7c1e94b2",
+  apps: [
+    app("console-a41f", {
+      hosts: ["console.trex-neon.ts.net"],
+      version: "v0d1e2f3a",
+      nodes: [node("console-a41f", 0, {}, { version: "v0d1e2f3a", ownedCells: 0 })],
+    }),
+    app("blog-91be", {
+      hosts: ["blog.trex-neon.ts.net", "www.wyattjoh.ca"],
+      memoryMb: 1024,
+      version: "v5c88b014",
+      nodes: [0, 1, 2].map((i) => node("blog-91be", i, {}, { version: "v5c88b014" })),
+    }),
+    app("shop-1c2d", {
+      hosts: ["shop.trex-neon.ts.net"],
+      version: "v3e0b7d55",
+      nodes: [0, 1].map((i) => node("shop-1c2d", i, {}, { version: "v3e0b7d55" })),
+    }),
+    app("shop-8f3a", {
+      hosts: ["shop.trex-neon.ts.net"],
+      version: "v9a4c6e10",
+      converged: false,
+      nodes: [
+        node("shop-8f3a", 0, { uptimeSeconds: 42 }, { version: "v9a4c6e10", ownedCells: 3 }),
+        node(
+          "shop-8f3a",
+          1,
+          { healthy: false, uptimeSeconds: 6 },
+          { version: "v3e0b7d55", ownedCells: 0 },
+        ),
+      ],
+    }),
+    app("chat-07aa", {
+      hosts: ["chat.trex-neon.ts.net"],
+      placementWeight: 2,
+      converged: false,
+      nodes: [
+        node("chat-07aa", 0, { restarts: 1 }, { ownedCells: 902, rssBytes: 1_210 * MB }),
+        node(
+          "chat-07aa",
+          1,
+          {
+            running: false,
+            healthy: false,
+            exitCode: 134,
+            error: "celld exited with status 134 (SIGABRT)",
+            restarts: 4,
+            uptimeSeconds: null,
+            internalPort: null,
+            backoff: { delayMs: 16_000, remainingMs: 9_400 },
+          },
+          undefined,
+        ),
+      ],
+    }),
+    app("metrics-55d0", {
+      hosts: ["metrics.trex-neon.ts.net"],
+      nodes: [
+        node(
+          "metrics-55d0",
+          0,
+          { healthy: false },
+          {
+            ownedCells: null,
+            rssBytes: null,
+            version: null,
+            error: "GET /state: timed out after 2s",
+          },
+        ),
+      ],
+      converged: false,
+    }),
+    app("scratch-e2b9", {
+      version: null,
+      converged: false,
+      nodes: [node("scratch-e2b9", 0, { internalPort: null, healthy: false }, undefined)],
+    }),
+    app("legacy-3310", {
+      deleting: true,
+      version: "v11aa22bb",
+      converged: false,
+      cleanupError: "deleting Prefix legacy-3310/: S3 DeleteObjects: 503 SlowDown",
+      nextCleanupRetry: Date.now() + 47_000,
+      cleanupRetryRemainingMs: 47_000,
+    }),
+  ],
+  hostConflicts: [
+    {
+      host: "shop.trex-neon.ts.net",
+      apps: ["shop-1c2d", "shop-8f3a"],
+      winner: "shop-8f3a",
+    },
+  ],
+};
