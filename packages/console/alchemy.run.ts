@@ -12,7 +12,7 @@ export default Alchemy.Stack(
   "OrganismConsole",
   { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
-    const app = yield* Organism.App("Console", {
+    const app = yield* Organism.App("ConsoleApp", {
       worker: yield* Console,
       hosts: [process.env.CONSOLE_HOST ?? "console.localhost"],
     });
