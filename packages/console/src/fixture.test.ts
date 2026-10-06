@@ -1,0 +1,45 @@
+import { expect, test } from "bun:test";
+import * as Schema from "effect/Schema";
+import { createServer } from "vite";
+import { ServerMessage } from "./messages.ts";
+
+const receive = (socket: WebSocket) =>
+  new Promise<unknown>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error("fixture WebSocket timed out")), 5_000);
+    socket.onmessage = (event) => {
+      clearTimeout(timeout);
+      resolve(Schema.decodeUnknownSync(ServerMessage)(JSON.parse(event.data)));
+    };
+    socket.onerror = () => {
+      clearTimeout(timeout);
+      reject(new Error("fixture connection failed"));
+    };
+  });
+
+test("vite fixtures speak the production snapshot protocol over WebSockets", async () => {
+  const server = await createServer({
+    configFile: new URL("../vite.config.ts", import.meta.url).pathname,
+    root: new URL("..", import.meta.url).pathname,
+    server: { host: "127.0.0.1", port: 0 },
+  });
+  let socket: WebSocket | undefined;
+  try {
+    await server.listen();
+    const address = server.httpServer?.address();
+    if (address === undefined || address === null || typeof address === "string")
+      throw new Error("no dev server");
+    socket = new WebSocket(`ws://127.0.0.1:${address.port}/api/live`);
+    const message = await receive(socket);
+    expect(message).toMatchObject({
+      type: "snapshot",
+      status: { apps: expect.any(Array) },
+      configs: expect.any(Object),
+    });
+    const serialized = JSON.stringify(message);
+    expect(serialized).not.toContain('"managedBy"');
+    expect(serialized).not.toContain('"owner"');
+  } finally {
+    socket?.close();
+    await server.close();
+  }
+}, 15_000);

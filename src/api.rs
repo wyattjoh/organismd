@@ -47,6 +47,7 @@ const MAX_ASSET_BYTES: usize = crate::artifact::assets::MAX_FILE_BYTES as usize;
 pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
     Router::new()
         .route("/status", get(status))
+        .route("/events", get(events))
         .route("/apps", axum::routing::post(create_app))
         .route(
             "/apps/{name}",
@@ -239,6 +240,42 @@ fn kill_group(child: &Child) {
             libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
         }
     }
+}
+
+/// An authenticated, latest-value NDJSON feed. Each connection starts with
+/// a snapshot; reconnects need no cursor. Shutdown ends even idle streams.
+async fn events(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(Stopping(stopping)): Extension<Stopping>,
+) -> Response {
+    let receiver = supervisor.subscribe_events();
+    let body = futures::stream::unfold(receiver, move |mut receiver| {
+        let mut stopping = stopping.clone();
+        async move {
+            if *stopping.borrow() {
+                return None;
+            }
+            // Wait for a publication after subscribing, rather than
+            // returning the sampler's possibly stale idle snapshot.
+            tokio::select! {
+                changed = receiver.changed() => if changed.is_err() { return None; },
+                _ = stopping.wait_for(|stopping| *stopping) => return None,
+            }
+            let line = receiver.borrow_and_update().clone()?;
+            Some((
+                Ok::<_, Infallible>(Bytes::copy_from_slice(line.as_bytes())),
+                receiver,
+            ))
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(body),
+    )
+        .into_response()
 }
 
 async fn status(State(supervisor): State<Arc<Supervisor>>) -> Response {

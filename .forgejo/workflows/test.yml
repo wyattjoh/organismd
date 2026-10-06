@@ -27,7 +27,7 @@ jobs:
           restore-keys: bun-${{ runner.os }}-
 
       # No MinIO, celld or integration-test compilation in the feedback lane.
-      - name: Formatting and Alchemy checks
+      - name: Formatting and package checks
         run: |
           devenv shell -- bash -ec '
             cargo fmt --check
@@ -36,6 +36,11 @@ jobs:
             bun run --cwd packages/alchemy lint
             bun run --cwd packages/alchemy typecheck
             bun run --cwd packages/alchemy test
+            bun run --cwd packages/console format:check
+            bun run --cwd packages/console lint
+            bun run --cwd packages/console typecheck
+            bun run --cwd packages/console test
+            bun run --cwd packages/console build
           '
 
   test:

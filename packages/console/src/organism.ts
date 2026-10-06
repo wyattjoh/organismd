@@ -4,13 +4,14 @@
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
 import { CommittedConfig } from "./config.ts";
 
 /**
- * A client for organismd's `GET /status` and `GET /apps/{name}/config`.
+ * A client for organismd's `GET /events` and `GET /apps/{name}/config`.
  */
 export const Organism = Effect.sync(() => {
   // Resolve at request time from the Worker's explicit env bindings, not
@@ -25,12 +26,24 @@ export const Organism = Effect.sync(() => {
     );
   });
   return {
-    /** The raw `GET /status` body. */
-    status: client.pipe(
-      Effect.flatMap((client) => client.get("/status")),
-      Effect.flatMap(HttpClientResponse.filterStatusOk),
-      Effect.flatMap((response) => response.json),
-    ),
+    /**
+     * Consumes organismd's authenticated latest-value status feed. A silent
+     * or broken connection fails, allowing the Durable Object to reconnect.
+     */
+    watch: (onStatus: (raw: unknown) => Effect.Effect<void, unknown>) =>
+      Effect.gen(function* () {
+        const response = yield* (yield* client)
+          .get("/events")
+          .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.timeout("15 seconds"));
+        yield* response.stream.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.timeout("15 seconds"),
+          Stream.runForEach((line) =>
+            Effect.try(() => JSON.parse(line) as unknown).pipe(Effect.flatMap(onStatus)),
+          ),
+        );
+      }).pipe(Effect.scoped),
     /** An App's committed config, or `undefined` when no such App exists. */
     config: (name: string) =>
       Effect.gen(function* () {
@@ -38,6 +51,6 @@ export const Organism = Effect.sync(() => {
         if (response.status === 404) return undefined;
         const ok = yield* HttpClientResponse.filterStatusOk(response);
         return yield* Schema.decodeUnknownEffect(CommittedConfig)(yield* ok.json);
-      }),
+      }).pipe(Effect.timeout("10 seconds")),
   };
 });

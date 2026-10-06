@@ -134,6 +134,11 @@ in
     bun run --cwd packages/alchemy lint
     bun run --cwd packages/alchemy typecheck
     bun run --cwd packages/alchemy test
+    bun run --cwd packages/console format:check
+    bun run --cwd packages/console lint
+    bun run --cwd packages/console typecheck
+    bun run --cwd packages/console test
+    bun run --cwd packages/console build
     cargo test -- --skip alchemy_stacks_deploy_through_organismd
     # Show each stack test as it finishes instead of buffering the entire suite.
     cargo test --test alchemy_stacks -- --nocapture

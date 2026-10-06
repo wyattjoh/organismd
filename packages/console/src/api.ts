@@ -1,5 +1,4 @@
-// The Worker's `/api/*` bodies, shared by the Worker and `vite dev`: organismd's
-// own responses, cut down to what anonymous viewers may see.
+// Shared public projections for the live Durable Object and vite fixtures.
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AppConfig, publicConfig, type CommittedConfig } from "./config.ts";
@@ -20,9 +19,3 @@ export const publicAppConfig = ({ app, version, artifact, config }: CommittedCon
   version === null || artifact === null || config === null
     ? Effect.succeed(null)
     : Schema.encodeEffect(AppConfig)(publicConfig(app, version, artifact, config));
-
-/**
- * The `/api/apps/{name}/config` path's App name, if `pathname` is one.
- */
-export const configPath = (pathname: string) =>
-  /^\/api\/apps\/([^/]+)\/config$/.exec(pathname)?.[1];

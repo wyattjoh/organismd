@@ -12,6 +12,5 @@
     "types": ["bun", "vite/client"],
     "lib": ["esnext", "dom", "dom.iterable"]
   },
-  "include": ["src", "vite.config.ts"],
-  "exclude": ["src/worker.ts"]
+  "include": ["src", "vite.config.ts", "alchemy.run.ts"]
 }

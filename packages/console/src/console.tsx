@@ -53,6 +53,7 @@ export const Console = () => {
       status={status.data}
       selected={search.app}
       updatedAt={status.dataUpdatedAt}
+      connected={status.connected}
       onSelect={(app) => navigate({ search: { app }, replace: true })}
     />
   );
@@ -63,11 +64,13 @@ const Shell = ({
   selected,
   onSelect,
   updatedAt,
+  connected,
 }: {
   status: Status;
   selected: string | undefined;
   onSelect: (app: string | undefined) => void;
   updatedAt: number;
+  connected: boolean;
 }) => {
   const [section, setSection] = useState<Section>("overview");
   const app = status.apps.find((candidate) => candidate.name === selected);
@@ -138,8 +141,9 @@ const Shell = ({
               <span className="font-mono text-[13px] text-ink/90">{status.id}</span>
             )}
             <span className="ml-auto flex items-center gap-3 text-[12px] text-white/40">
-              <StatusDot tone="green" live />
-              Live · updated {new Date(updatedAt).toLocaleTimeString()}
+              <StatusDot tone={connected ? "green" : "amber"} live={connected} />
+              {connected ? "Live" : "Reconnecting"} · updated{" "}
+              {new Date(updatedAt).toLocaleTimeString()}
               <Tag tone="neutral">Read-only</Tag>
             </span>
           </header>

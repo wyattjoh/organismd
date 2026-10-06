@@ -5,6 +5,7 @@ mod backoff;
 mod change;
 mod commit;
 mod containers;
+mod events;
 pub use commit::CommitSecrets;
 mod resources;
 mod status;
@@ -193,6 +194,9 @@ pub struct Supervisor {
     /// Each App's Brokered secrets and App tokens.
     secrets: Arc<Broker>,
     apps: Mutex<BTreeMap<String, Entry>>,
+    events: watch::Sender<Option<Arc<str>>>,
+    events_started: AtomicBool,
+    changed: Arc<tokio::sync::Notify>,
     /// Held across a create's or an update's check and Registry write, so no
     /// two creates of one name both write their record, and no two changes
     /// both fit the host budget only on their own.
@@ -362,6 +366,9 @@ impl Supervisor {
             registry,
             secrets,
             apps: Mutex::new(BTreeMap::new()),
+            events: watch::channel(None).0,
+            events_started: AtomicBool::new(false),
+            changed: Arc::new(tokio::sync::Notify::new()),
             changing: tokio::sync::Mutex::new(()),
             unrepaired: Mutex::default(),
             closing: AtomicBool::new(false),
@@ -534,6 +541,7 @@ impl Supervisor {
             remove_dir(&self.app_dir(&name)).map_err(Error::Internal)?;
         }
         apps.insert(name.clone(), Entry::new(record, Vec::new()));
+        self.changed.notify_one();
         match self.start_nodes(&mut apps, &name) {
             Ok(()) => Ok(apps[&name].view()),
             Err(error) => {
@@ -813,6 +821,7 @@ impl Supervisor {
                 uncertain,
             )
         };
+        self.changed.notify_one();
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
         // Read after the Commit ends: no Node is replaced once deleting is set.
         let Some((record, nodes)) = self.apps.lock().unwrap().get(name).map(|entry| {
@@ -872,6 +881,7 @@ impl Supervisor {
                     entry.operators.send_replace(false);
                 }
             }
+            self.changed.notify_one();
             return Err(error);
         }
         // Every Node goes at once and the Prefix with them, so there is no
@@ -896,6 +906,7 @@ impl Supervisor {
             }
             apps.remove(name);
         }
+        self.changed.notify_one();
         // The App is gone either way; the answer says whether the deploy
         // that asked still held its lease.
         state::check(claim.as_ref()).await.map_err(|refused| match refused {
@@ -933,6 +944,7 @@ impl Supervisor {
                 deadline,
             )
         };
+        self.changed.notify_one();
         if report {
             eprintln!(
                 "organismd: could not finish deleting App {name}; retrying in {delay:?}: {}",
@@ -1254,6 +1266,9 @@ impl Supervisor {
                         node.set_failure(format!(
                             "{failure}; gave up after {PORT_COLLISION_RESTARTS} restarts on new ports"
                         ));
+                        if let Some(supervisor) = supervisor.upgrade() {
+                            supervisor.changed.notify_one();
+                        }
                         return;
                     }
                     std::time::Duration::ZERO
@@ -1266,6 +1281,9 @@ impl Supervisor {
                         &format!("organism: restarting in {}s", delay.as_secs_f32()),
                     );
                     node.set_restart(Some(delay));
+                    if let Some(supervisor) = supervisor.upgrade() {
+                        supervisor.changed.notify_one();
+                    }
                     delay
                 };
                 tokio::time::sleep(delay).await;
@@ -1300,10 +1318,12 @@ impl Supervisor {
                         apps.get_mut(&app).expect("checked above").nodes[index] =
                             replacement.clone();
                         node = replacement;
+                        supervisor.changed.notify_one();
                     }
                     Err(error) => {
                         node.set_restart(None);
                         node.set_failure(format!("restart failed: {error:#}"));
+                        supervisor.changed.notify_one();
                         return;
                     }
                 }

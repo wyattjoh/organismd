@@ -1,5 +1,4 @@
 import "./styles.css";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createRootRoute,
   createRoute,
@@ -41,14 +40,10 @@ declare module "@tanstack/react-router" {
   }
 }
 
-const queryClient = new QueryClient();
-
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <Tooltip.Provider delayDuration={200}>
-        <RouterProvider router={router} />
-      </Tooltip.Provider>
-    </QueryClientProvider>
+    <Tooltip.Provider delayDuration={200}>
+      <RouterProvider router={router} />
+    </Tooltip.Provider>
   </StrictMode>,
 );

@@ -6,7 +6,7 @@ Guidance for coding agents working in this repository. `CLAUDE.md` is a symlink 
 
 ```sh
 devenv shell          # enter the pinned Rust/tooling environment
-devenv test           # fmt check, clippy, the Alchemy package's checks, and every test
+devenv test           # fmt check, clippy, package checks, and every test
 cargo build
 cargo test
 
@@ -14,4 +14,4 @@ cargo test
 
 `organismctl` orchestrates [celld](https://github.com/denoland/celld) (self-hosted, distributed Durable Objects) to run more than one application at once. Use the vocabulary in `CONTEXT.md` (App, Node, Prefix, Artifact, Commit, …) in code, docs, and discussion. Read the relevant decisions in `docs/adr/` before changing how Apps are isolated, deployed, or configured.
 
-Detailed, file-scoped guidance lives in `.claude/rules/`: `tooling.md`, `integration-tests.md`, `celld-version.md`, `daemon.md`, `containers.md`, `alchemy.md`, `assets.md`, `state.md`, and `secrets.md`. Load the rules matching the paths you touch.
+Detailed, file-scoped guidance lives in `.claude/rules/`: `tooling.md`, `integration-tests.md`, `celld-version.md`, `daemon.md`, `containers.md`, `alchemy.md`, `console.md`, `assets.md`, `state.md`, and `secrets.md`. Load the rules matching the paths you touch.

@@ -1,0 +1,77 @@
+import { expect, test } from "bun:test";
+import type { ServerWebSocket } from "bun";
+import { createConnection } from "./connection.ts";
+
+const snapshot = JSON.stringify({
+  type: "snapshot",
+  status: { id: "test", apps: [], hostConflicts: [] },
+  configs: {},
+});
+
+const deadline = <T>(promise: Promise<T>) => {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("test timed out")), 3_000);
+    }),
+  ]).finally(() => clearTimeout(timer));
+};
+
+test("subscribers share one WebSocket, retain stale data, reconnect, and clean up", async () => {
+  let accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
+  let opened = 0;
+  const server = Bun.serve<undefined>({
+    port: 0,
+    fetch(request, server) {
+      if (server.upgrade(request)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      open(socket) {
+        opened++;
+        accepted.resolve(socket);
+      },
+      message() {},
+    },
+  });
+  const connection = createConnection(() => new WebSocket(`ws://127.0.0.1:${server.port}`));
+  let changed = Promise.withResolvers<void>();
+  const unsubscribe = connection.subscribe(() => changed.resolve());
+  const second = connection.subscribe(() => {});
+  try {
+    const socket = await deadline(accepted.promise);
+    socket.send(snapshot);
+    await deadline(changed.promise);
+    expect(opened).toBe(1);
+    expect(connection.getSnapshot().connected).toBe(true);
+    expect(connection.getSnapshot().snapshot?.status.id).toBe("test");
+    changed = Promise.withResolvers<void>();
+    socket.send(JSON.stringify({ type: "error", message: "Couldn't reach Organism" }));
+    await deadline(changed.promise);
+    expect(connection.getSnapshot().connected).toBe(false);
+    expect(connection.getSnapshot().snapshot?.status.id).toBe("test");
+    expect(connection.getSnapshot().error?.message).toBe("Couldn't reach Organism");
+    changed = Promise.withResolvers<void>();
+    accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
+    socket.close();
+    await deadline(changed.promise);
+    const replacement = await deadline(accepted.promise);
+    changed = Promise.withResolvers<void>();
+    replacement.send(snapshot);
+    await deadline(changed.promise);
+    expect(opened).toBe(2);
+    expect(connection.getSnapshot().connected).toBe(true);
+    expect(connection.getSnapshot().error).toBeUndefined();
+    changed = Promise.withResolvers<void>();
+    replacement.send("not json");
+    await deadline(changed.promise);
+    expect(connection.getSnapshot().connected).toBe(false);
+    expect(connection.getSnapshot().snapshot?.status.id).toBe("test");
+  } finally {
+    second();
+    unsubscribe();
+    await server.stop(true);
+  }
+  expect(connection.getSnapshot().connected).toBe(false);
+}, 8_000);

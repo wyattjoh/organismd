@@ -197,8 +197,10 @@ impl Supervisor {
             entry.artifact = Some(id.to_string());
             entry.record()
         })?;
+        self.changed.notify_one();
         let recorded = self.write_record(&record, None, record.clone()).await;
         self.converge(name, &version).await?;
+        self.changed.notify_one();
         recorded.map_err(|failure| match failure {
             Error::Internal(error) => Error::Internal(error.context(format!(
                 "record Version {version} of App {name} in the Registry"

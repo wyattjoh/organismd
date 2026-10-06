@@ -136,6 +136,14 @@ For the console, configure the profile from `packages/console`, then run `bun ru
 
 Point `hello.example` at Ingress (or send its Host header as above). Destroy the stack with `bun ../node_modules/alchemy/bin/cli.js destroy --stage dev --yes`; destroying an App removes its Prefix and its data. The provider is not a Cloudflare API emulator: unsupported celld bindings and features are refused, often at plan time. See [the provider package](packages/alchemy) and [ADR 0003](docs/adr/0003-alchemy-provider-swap.md) for the integration boundary.
 
+## Console
+
+`packages/console` is a public, read-only console. Its `ConsoleLive` Durable Object consumes organismd's authenticated `GET /events` NDJSON stream and broadcasts redacted status and committed App configs over `/api/live` WebSockets. All viewers share one upstream connection; configs are fetched only when an App's Version changes. Browser reconnects receive complete snapshots and retain the last data with a reconnecting indicator.
+
+App changes trigger snapshots immediately. Stock celld exposes diagnostics only through `/state`, so organismd samples those every five seconds while the feed has subscribers. No browser or Durable Object polls `/status`. The event endpoint is private, like the rest of the daemon API; only the console's existing public schemas cross into the browser.
+
+Upgrade organismd before deploying this console: it requires `/events`. Then, from `packages/console`, set `ORGANISM_URL`, `ORGANISM_API_TOKEN`, and `CONSOLE_HOST` and run `bun run deploy`. `ORGANISM_URL` must be reachable from the App's Nodes; the API token remains a Brokered secret. For fixture-only development, run `bun run dev`; Vite serves the same WebSocket protocol without a daemon. Run console checks with `bun run lint`, `bun run typecheck`, and `bun run test`.
+
 ## Agent skill
 
 [`skills/organismd`](skills/organismd/SKILL.md) guides agents through deploying an App, including local provider integration, plan approval, Ingress verification, and safe recovery. Its bundled references cover daemon prerequisites and optional features. Install or load that directory using your agent harness's skill support.

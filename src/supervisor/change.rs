@@ -114,6 +114,7 @@ impl Supervisor {
         };
         self.write_record(&record, claim.as_ref(), fallback).await?;
         self.live_entry(name, |entry| entry.app = record.app)?;
+        self.changed.notify_one();
         Ok(changed)
     }
 
@@ -151,6 +152,7 @@ impl Supervisor {
                 let entry = apps.get_mut(name).expect("checked above");
                 entry.nodes.push(node.clone());
                 self.supervise(name.to_string(), node);
+                self.changed.notify_one();
                 (index, deployed)
             };
             if deployed {
@@ -179,6 +181,7 @@ impl Supervisor {
             self.live_entry(name, |entry| {
                 entry.nodes.retain(|held| !Arc::ptr_eq(held, &node));
             })?;
+            self.changed.notify_one();
         }
 
         for index in 0.. {
@@ -230,6 +233,7 @@ impl Supervisor {
                     .ok_or_else(|| Error::Conflict(format!("App {name} changed meanwhile")))?;
                 nodes[place] = replacement.clone();
                 self.supervise(name.to_string(), replacement);
+                self.changed.notify_one();
             }
             if deployed {
                 self.wait_healthy(name, index).await?;
@@ -248,6 +252,7 @@ impl Supervisor {
             if let Some(node) = node
                 && node.check_health().await
             {
+                self.changed.notify_one();
                 return Ok(());
             }
             if Instant::now() >= deadline {
