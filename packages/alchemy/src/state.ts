@@ -48,8 +48,8 @@ const LEASE_REQUEST_MS = 30_000;
  * that can't renew its lease stops (every state and organismd request fails)
  * a sixth of `ttlSeconds` before the lease could expire and pass to another.
  *
- * Reads organismd's API URL from `ORGANISM_URL` and its bearer token from
- * `ORGANISM_API_TOKEN`.
+ * Uses the selected Alchemy profile's Organism connection, overridden by
+ * a complete `ORGANISM_URL` / `ORGANISM_API_TOKEN` pair.
  */
 export const state = (options: StateOptions = {}): Layer.Layer<State, never, any> =>
   Layer.effectContext(

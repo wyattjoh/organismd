@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { App, AppLive, AppLocal } from "./app.ts";
+import { OrganismAuth } from "./auth.ts";
 import {
   BucketLive,
   ConsumerLive,
@@ -63,8 +64,9 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
  * namespaces, D1 databases, Queues, Queue Consumers, R2 buckets, and
  * Containers its Workers use. Swap them in for `Cloudflare.providers()`.
  *
- * Live mode reads organismd's API URL from `ORGANISM_URL` and its bearer token
- * from `ORGANISM_API_TOKEN`. `alchemy dev` runs on Alchemy's stock local
+ * Live mode resolves the selected Alchemy profile's Organism credentials,
+ * overridden by a complete `ORGANISM_URL` / `ORGANISM_API_TOKEN` pair.
+ * `alchemy dev` runs on Alchemy's stock local
  * workerd provider instead, and still needs placeholder
  * `CLOUDFLARE_ACCOUNT_ID` (32 hex digits) and `CLOUDFLARE_API_TOKEN` values or
  * a Cloudflare profile.
@@ -123,6 +125,7 @@ export const providers = () =>
         }),
       ),
     ),
+    Layer.provide(OrganismAuth),
     // Provider methods run against the stack's context, not this layer's
     // build context, so the environment must be merged into the output.
     Layer.provideMerge(PlaceholderCloudflareEnvironment),

@@ -1,4 +1,5 @@
 export { App, type AppAttributes, AppConflictError, type AppProps } from "./app.ts";
+export { credentials, type OrganismCredentials } from "./auth.ts";
 export { WorkerBuildError } from "./build.ts";
 export { UnsupportedResourceError, UnsupportedWorkerError } from "./checks.ts";
 export { OrganismApiError, OrganismConfigError, TOKEN_ENV, URL_ENV } from "./client.ts";

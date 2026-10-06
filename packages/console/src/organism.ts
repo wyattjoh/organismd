@@ -12,24 +12,29 @@ import { CommittedConfig } from "./config.ts";
 /**
  * A client for organismd's `GET /status` and `GET /apps/{name}/config`.
  */
-export const Organism = Effect.gen(function* () {
-  const url = yield* Config.String("ORGANISM_URL");
-  const token = yield* Config.Redacted("ORGANISM_API_TOKEN");
-  const client = (yield* HttpClient.HttpClient).pipe(
-    HttpClient.mapRequest((request) =>
-      request.pipe(HttpClientRequest.prependUrl(url), HttpClientRequest.bearerToken(token)),
-    ),
-  );
+export const Organism = Effect.sync(() => {
+  // Resolve at request time from the Worker's explicit env bindings, not
+  // from the deploy machine's environment during Alchemy's Init phase.
+  const client = Effect.gen(function* () {
+    const url = yield* Config.String("ORGANISM_URL");
+    const token = yield* Config.Redacted("ORGANISM_API_TOKEN");
+    return (yield* HttpClient.HttpClient).pipe(
+      HttpClient.mapRequest((request) =>
+        request.pipe(HttpClientRequest.prependUrl(url), HttpClientRequest.bearerToken(token)),
+      ),
+    );
+  });
   return {
     /** The raw `GET /status` body. */
-    status: client.get("/status").pipe(
+    status: client.pipe(
+      Effect.flatMap((client) => client.get("/status")),
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap((response) => response.json),
     ),
     /** An App's committed config, or `undefined` when no such App exists. */
     config: (name: string) =>
       Effect.gen(function* () {
-        const response = yield* client.get(`/apps/${encodeURIComponent(name)}/config`);
+        const response = yield* (yield* client).get(`/apps/${encodeURIComponent(name)}/config`);
         if (response.status === 404) return undefined;
         const ok = yield* HttpClientResponse.filterStatusOk(response);
         return yield* Schema.decodeUnknownEffect(CommittedConfig)(yield* ok.json);

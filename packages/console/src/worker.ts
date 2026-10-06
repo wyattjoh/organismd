@@ -2,6 +2,7 @@
 // `/api/apps/{name}/config` from organismd's API, cut down to the public
 // schema so private fields are dropped; celld serves every other path from
 // the built SPA in `dist/`.
+import { credentials } from "@wyattjoh/organism-alchemy";
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/unstable/http/FetchHttpClient";
@@ -14,15 +15,19 @@ const notFound = HttpServerResponse.jsonUnsafe({ error: "not found" }, { status:
 
 export default Cloudflare.Worker(
   "Console",
-  {
-    main: import.meta.url,
-    compatibility: { date: "2026-09-01" },
-    assets: {
-      directory: "./dist",
-      notFoundHandling: "single-page-application",
-      runWorkerFirst: ["/api/*"],
-    },
-  },
+  Effect.gen(function* () {
+    const connection = yield* credentials().pipe(Effect.orDie);
+    return {
+      main: import.meta.url,
+      env: { ORGANISM_URL: connection.url, ORGANISM_API_TOKEN: connection.token },
+      compatibility: { date: "2026-09-01" },
+      assets: {
+        directory: "./dist",
+        notFoundHandling: "single-page-application" as const,
+        runWorkerFirst: ["/api/*"],
+      },
+    };
+  }),
   Effect.gen(function* () {
     const organism = yield* Organism;
     return {

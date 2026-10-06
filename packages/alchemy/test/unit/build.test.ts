@@ -73,6 +73,26 @@ describe("buildWorker", () => {
     BUILD_TIMEOUT,
   );
 
+  test(
+    "builds the profile-configured console without bundling deploy-time credentials",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "Console",
+            main: path.resolve(import.meta.dirname, "../../../console/src/worker.ts"),
+            external: false,
+            wrap: true,
+            compatibility: compatibility({ date: "2026-09-01" }, false),
+          }),
+        ),
+      );
+      expect(built.artifact.module.content).toContain("Console API request failed");
+      expect(built.artifact.module.content).not.toContain("Organism: credentials saved");
+    },
+    BUILD_TIMEOUT,
+  );
+
   for (const [kind, main, external] of [
     ["an ordinary", "plain-worker.ts", true],
     ["an Effect-native", "effect-worker.ts", false],

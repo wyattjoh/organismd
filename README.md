@@ -122,6 +122,18 @@ bun ../node_modules/alchemy/bin/cli.js deploy --stage dev --yes
 curl -H 'Host: hello.example' http://127.0.0.1:8080/
 ```
 
+Instead of exporting credentials for each deployment, configure an **Organism** provider in an Alchemy profile from a directory containing your `alchemy.run.ts`:
+
+```sh
+bun ../node_modules/alchemy/bin/cli.js profile create strix
+bun ../node_modules/alchemy/bin/cli.js profile edit --profile strix --add Organism
+bun ../node_modules/alchemy/bin/cli.js deploy --profile strix --stage dev --yes
+```
+
+The prompts collect `url` (the TCP API URL) and `apiToken` (masked). For non-interactive setup, add `--method stored --set url=https://organism.example --set apiToken=env:DEPLOY_TOKEN` to the edit command, with `DEPLOY_TOKEN` already in the environment; avoid putting tokens directly on the command line. Alchemy owns profile storage and permissions, and `profile show` masks the token. `ALCHEMY_PROFILE=strix` also selects the profile. A complete `ORGANISM_URL` / `ORGANISM_API_TOKEN` pair overrides it, including values from `--env-file`; a partial pair never mixes with stored credentials. In CI, set both environment variables: Alchemy does not use stored profiles there.
+
+For the console, configure the profile from `packages/console`, then run `bun run deploy --profile strix --stage dev --yes`. Its Worker receives the selected URL as a plain binding and the token as a Brokered secret, not in its Artifact. The URL must be reachable from **both** the deploy machine and the Organism's Nodes. Profiles do not open SSH tunnels or retrieve remote credential files; exposing the API safely (for example on a private network) remains the operator's responsibility. `CONSOLE_HOST` still overrides the default Host `console.localhost`.
+
 Point `hello.example` at Ingress (or send its Host header as above). Destroy the stack with `bun ../node_modules/alchemy/bin/cli.js destroy --stage dev --yes`; destroying an App removes its Prefix and its data. The provider is not a Cloudflare API emulator: unsupported celld bindings and features are refused, often at plan time. See [the provider package](packages/alchemy) and [ADR 0003](docs/adr/0003-alchemy-provider-swap.md) for the integration boundary.
 
 ## Agent skill

@@ -4,17 +4,10 @@ import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import { credentials } from "./auth.ts";
 
-/**
- * Environment variable holding organismd's TCP API URL, such as
- * `http://127.0.0.1:7070`.
- */
-export const URL_ENV = "ORGANISM_URL";
-
-/**
- * Environment variable holding the bearer token organismd's TCP API requires.
- */
-export const TOKEN_ENV = "ORGANISM_API_TOKEN";
+export { OrganismConfigError, TOKEN_ENV, URL_ENV } from "./auth.ts";
 
 /**
  * A request organismd refused or could not serve.
@@ -26,13 +19,6 @@ export class OrganismApiError extends Data.TaggedError("OrganismApiError")<{
    * The HTTP status, or `undefined` when organismd could not be reached.
    */
   readonly status: number | undefined;
-  readonly message: string;
-}> {}
-
-/**
- * The organismd environment is missing or malformed.
- */
-export class OrganismConfigError extends Data.TaggedError("OrganismConfigError")<{
   readonly message: string;
 }> {}
 
@@ -206,22 +192,11 @@ export type Artifact = {
 export type AssetEntry = { path: string; sha256: string; size: number };
 
 /**
- * Reads the organismd URL and token from the environment.
+ * Resolves profile/environment credentials, revealing the token for HTTP I/O.
  */
 export const settings = Effect.fn(function* () {
-  const url = process.env[URL_ENV];
-  const token = process.env[TOKEN_ENV];
-  if (!url || !token) {
-    return yield* new OrganismConfigError({
-      message: `Organism: set ${URL_ENV} to organismd's API URL and ${TOKEN_ENV} to its bearer token`,
-    });
-  }
-  if (!/^https?:\/\//.test(url)) {
-    return yield* new OrganismConfigError({
-      message: `Organism: ${URL_ENV} must be an http:// or https:// URL, got ${JSON.stringify(url)}`,
-    });
-  }
-  return { url: url.replace(/\/+$/, ""), token };
+  const { url, token } = yield* credentials();
+  return { url, token: Redacted.value(token) };
 });
 
 /**
@@ -268,7 +243,7 @@ export class StackLeaseFence extends Context.Service<StackLeaseFence, Fence>()(
 ) {}
 
 /**
- * A client for the organismd the environment names.
+ * A client for the organismd the selected profile or environment names.
  */
 export const fromEnv = Effect.fn(function* () {
   const { url, token } = yield* settings();
