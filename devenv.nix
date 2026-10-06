@@ -129,7 +129,7 @@ in
   enterTest = ''
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
-    bun install --cwd packages/alchemy --frozen-lockfile
+    bun install --cwd packages --frozen-lockfile
     bun run --cwd packages/alchemy format:check
     bun run --cwd packages/alchemy lint
     bun run --cwd packages/alchemy typecheck

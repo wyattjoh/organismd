@@ -23,7 +23,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('packages/alchemy/bun.lock') }}
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       # No MinIO, celld or integration-test compilation in the feedback lane.
@@ -31,7 +31,7 @@ jobs:
         run: |
           devenv shell -- bash -ec '
             cargo fmt --check
-            bun install --cwd packages/alchemy --frozen-lockfile
+            bun install --cwd packages --frozen-lockfile
             bun run --cwd packages/alchemy format:check
             bun run --cwd packages/alchemy lint
             bun run --cwd packages/alchemy typecheck
@@ -59,7 +59,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('packages/alchemy/bun.lock') }}
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
       # Starts MinIO, runs the fmt check, clippy, the Alchemy package's checks
@@ -121,7 +121,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('packages/alchemy/bun.lock') }}
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
       - name: Rust and Alchemy container serving
         env:

@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { describe, expect, test } from "bun:test";
 import * as Redacted from "effect/Redacted";
 import type { BindingRow } from "../../src/bindings.ts";
@@ -21,6 +22,14 @@ describe("workerEnv", () => {
       plain: { GREETING: "hi" },
       json: { FLAGS: { beta: true }, LIMIT: 3 },
       secrets: { API_KEY: "s3cret" },
+    });
+  });
+
+  test("reads Redacted values from a workspace consumer's Effect instance", async () => {
+    const consumer = createRequire(new URL("../../../console/package.json", import.meta.url));
+    const consumerRedacted = await import(consumer.resolve("effect/Redacted"));
+    expect(workerEnv({ TOKEN: consumerRedacted.make("shared-secret") }, []).secrets).toEqual({
+      TOKEN: "shared-secret",
     });
   });
 

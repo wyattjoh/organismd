@@ -10,7 +10,7 @@ import { S3Client } from "bun";
 
 const PACKAGE_DIR = path.resolve(import.meta.dirname, "../..");
 const STACKS_DIR = path.join(PACKAGE_DIR, ".stacks");
-const ALCHEMY_CLI = path.join(PACKAGE_DIR, "node_modules/alchemy/bin/cli.js");
+const ALCHEMY_CLI = path.join(PACKAGE_DIR, "../node_modules/alchemy/bin/cli.js");
 /**
  * The Organism package's entry, for stacks to import.
  */

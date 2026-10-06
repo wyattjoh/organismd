@@ -15,7 +15,7 @@ bun add "file:$ORGANISM_REPO/packages/alchemy" alchemy@2.0.0-beta.79 effect@4.0.
 
 Adapt the existing package manager and lockfile rather than adding a second one. Preserve the provider manifest's overrides where the application's resolver would otherwise select mismatched Effect packages. Confirm the application can import `alchemy`, `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.
 
-For a throwaway example inside the organismd checkout, install with `bun install --cwd packages/alchemy --frozen-lockfile`, put the stack and Worker in `packages/alchemy`, and replace the package import with `./src/index.ts`. Run Alchemy from that directory. Keep such examples out of repository commits unless requested.
+For a throwaway example inside the organismd checkout, install with `bun install --cwd packages --frozen-lockfile`, put the stack and Worker in `packages/alchemy`, and replace the package import with `./src/index.ts`. Run Alchemy from that directory. Keep such examples out of repository commits unless requested.
 
 ## Connect to an existing Organism
 

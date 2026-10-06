@@ -16,10 +16,11 @@ const TOKEN: &str = "stack-test-token";
 
 #[test]
 fn alchemy_stacks_deploy_through_organismd() {
-    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/alchemy");
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages");
+    let package = packages.join("alchemy");
     let install = Command::new("bun")
         .args(["install", "--frozen-lockfile"])
-        .current_dir(&package)
+        .current_dir(&packages)
         .output()
         .expect("run bun install; run the tests through `devenv test`");
     assert!(

@@ -87,14 +87,14 @@ export default {
 With organismd running and its TCP API reachable, install the local package's dependencies and deploy the stack:
 
 ```sh
-bun install --cwd packages/alchemy --frozen-lockfile
+bun install --cwd packages --frozen-lockfile
 cd packages/alchemy
 export ORGANISM_URL=http://127.0.0.1:8081 ORGANISM_API_TOKEN=...
-bun node_modules/alchemy/bin/cli.js deploy --stage dev --yes
+bun ../node_modules/alchemy/bin/cli.js deploy --stage dev --yes
 curl -H 'Host: hello.example' http://127.0.0.1:8080/
 ```
 
-Point `hello.example` at Ingress (or send its Host header as above). Destroy the stack with `bun node_modules/alchemy/bin/cli.js destroy --stage dev --yes`; destroying an App removes its Prefix and its data. The provider is not a Cloudflare API emulator: unsupported celld bindings and features are refused, often at plan time. See [the provider package](packages/alchemy) and [ADR 0003](docs/adr/0003-alchemy-provider-swap.md) for the integration boundary.
+Point `hello.example` at Ingress (or send its Host header as above). Destroy the stack with `bun ../node_modules/alchemy/bin/cli.js destroy --stage dev --yes`; destroying an App removes its Prefix and its data. The provider is not a Cloudflare API emulator: unsupported celld bindings and features are refused, often at plan time. See [the provider package](packages/alchemy) and [ADR 0003](docs/adr/0003-alchemy-provider-swap.md) for the integration boundary.
 
 ## Agent skill
 
@@ -104,7 +104,7 @@ Point `hello.example` at Ingress (or send its Host header as above). Destroy the
 
 ```sh
 devenv shell
-bun install --cwd packages/alchemy --frozen-lockfile
+bun install --cwd packages --frozen-lockfile
 lefthook install           # enable repository-owned pre-commit checks
 cargo build
 cargo test                 # integration tests need devenv's MinIO service
