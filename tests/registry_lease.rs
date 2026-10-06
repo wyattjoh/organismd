@@ -261,6 +261,92 @@ fn deleting_a_large_prefix_removes_only_that_apps_objects() {
 }
 
 #[test]
+fn deleting_a_prefix_accepts_directory_ordered_keys() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/deploy/current.json", "deployment");
+    bucket.put("shop/deploy-blobs/asset", "asset");
+    bucket.put("shop-2/kept", "other App's data");
+    // SeaweedFS walks directories: deploy/ precedes deploy-blobs/, unlike
+    // the lexical key order. This is a complete, current listing.
+    let directory_page = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test</Name><Prefix>shop/</Prefix><KeyCount>2</KeyCount><MaxKeys>1000</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>shop/deploy/current.json</Key><LastModified>2026-01-01T00:00:00Z</LastModified>
+  <ETag>"abc"</ETag><Size>10</Size><StorageClass>STANDARD</StorageClass></Contents>
+  <Contents><Key>shop/deploy-blobs/asset</Key><LastModified>2026-01-01T00:00:00Z</LastModified>
+  <ETag>"def"</ETag><Size>5</Size><StorageClass>STANDARD</StorageClass></Contents>
+</ListBucketResult>"#;
+    proxy.reply_after_matching("prefix=shop%2F", 0, directory_page);
+
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
+    assert_eq!(daemon.request("GET", "/apps/shop", None).0, 404);
+    assert_eq!(
+        bucket.get("shop-2/kept").as_deref(),
+        Some("other App's data")
+    );
+}
+
+#[test]
+fn deleting_a_prefix_accepts_batches_that_move_backwards_lexically() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    fill_prefix(&bucket, "shop/deploy", 1000);
+    bucket.put("shop/deploy-blobs/asset", "asset");
+    bucket.put("shop-2/kept", "other App's data");
+    // The first batch fills up inside deploy/. The fresh second listing
+    // returns deploy-blobs/, which is lexically before every deleted key.
+    let contents: String = (0..1000)
+        .map(|index| {
+            format!(
+                "<Contents><Key>shop/deploy/object-{index:04}</Key>\
+                 <LastModified>2026-01-01T00:00:00Z</LastModified>\
+                 <ETag>\"abc\"</ETag><Size>4</Size>\
+                 <StorageClass>STANDARD</StorageClass></Contents>"
+            )
+        })
+        .collect();
+    let first_page = format!(
+        "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <Name>test</Name><Prefix>shop/</Prefix><KeyCount>1000</KeyCount><MaxKeys>1000</MaxKeys>\
+         <IsTruncated>true</IsTruncated><NextContinuationToken>unused</NextContinuationToken>\
+         {contents}</ListBucketResult>"
+    );
+    proxy.reply_after_matching("prefix=shop%2F", 0, &first_page);
+
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert!(bucket.keys("shop").is_empty());
+    assert_deleted(&bucket, "shop");
+    assert_eq!(
+        bucket.get("shop-2/kept").as_deref(),
+        Some("other App's data")
+    );
+}
+
+#[test]
 fn stale_listing_after_a_delete_fails_instead_of_looping_or_finishing() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -303,6 +389,48 @@ fn stale_listing_after_a_delete_fails_instead_of_looping_or_finishing() {
     // tombstone against MinIO's real strongly consistent listing.
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert_deleted(&bucket, "shop");
+}
+
+#[test]
+fn an_acknowledged_delete_that_keeps_the_key_fails_without_finishing() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    create_app(&daemon, "shop");
+    bucket.put("shop/data", "data");
+    // The store claims a successful DeleteObjects without removing the key.
+    // Cleanup must prove progress, not accept an acknowledgement as evidence.
+    let false_success = r#"<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Deleted><Key>shop/data</Key></Deleted>
+</DeleteResult>"#;
+    proxy.reply_after_matching("?delete", 0, false_success);
+
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{response}\n{}", daemon.logs());
+    assert!(
+        response.to_string().contains("did not remove key"),
+        "{response}"
+    );
+    assert_eq!(bucket.get("shop/data").as_deref(), Some("data"));
+    assert_eq!(
+        daemon.request("GET", "/apps/shop", None).1["deleting"],
+        true
+    );
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(record["deleting"], true, "{record}");
+
+    let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{response}\n{}", daemon.logs());
+    assert!(bucket.keys("shop").is_empty());
     assert_deleted(&bucket, "shop");
 }
 

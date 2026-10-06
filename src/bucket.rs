@@ -101,12 +101,11 @@ impl Bucket {
     }
 
     /// Deletes every object under `prefix`, as [`Bucket::delete_prefix`] does.
-    /// Completion requires a strongly consistent, lexically ordered LIST: an
-    /// empty listing on a weakly consistent store cannot prove the Prefix is
-    /// empty. See ADR 0007.
+    /// Completion requires strongly consistent LIST and HEAD: an empty
+    /// listing on a weakly consistent store cannot prove the Prefix is empty.
+    /// Key ordering is immaterial. See ADR 0007.
     pub async fn delete_under(&self, prefix: &Path) -> anyhow::Result<usize> {
         let mut deleted = 0;
-        let mut last_deleted: Option<Path> = None;
         loop {
             // Start a fresh listing after each batch: a continuation token
             // from a listing whose preceding keys were deleted need not be
@@ -122,17 +121,16 @@ impl Bucket {
             if locations.is_empty() {
                 return Ok(deleted);
             }
-            // A fresh S3 LIST of the remaining keys must advance past the
-            // prior batch. Reject a stale/unsorted page rather than deleting
-            // the same keys indefinitely (DeleteObjects accepts missing keys).
+            // LIST need not be lexically ordered (SeaweedFS walks directories).
+            // Prove progress instead: at least one key in this batch must exist
+            // before deletion and be gone afterwards. A stale listing fails
+            // rather than repeatedly deleting missing keys indefinitely, and
+            // no history of the entire Prefix needs to be retained.
+            let progress = locations[0].clone();
             anyhow::ensure!(
-                locations.windows(2).all(|pair| pair[0] < pair[1])
-                    && last_deleted
-                        .as_ref()
-                        .is_none_or(|last| locations[0] > *last),
-                "listing Prefix {prefix} did not advance after deletion; retry cleanup"
+                self.size(progress.as_ref()).await?.is_some(),
+                "listing Prefix {prefix} did not advance after deletion: listed key {progress} is absent; retry cleanup"
             );
-            let next_last = locations.last().cloned();
             let count = locations.len();
             let batch = futures::stream::iter(locations.into_iter().map(Ok)).boxed();
             lease::guard(&self.fence, async {
@@ -140,11 +138,14 @@ impl Bucket {
                     .delete_stream(batch)
                     .try_collect::<Vec<_>>()
                     .await?;
+                anyhow::ensure!(
+                    self.size(progress.as_ref()).await?.is_none(),
+                    "deleting Prefix {prefix} did not remove key {progress}; retry cleanup"
+                );
                 Ok(())
             })
             .await?;
             deleted += count;
-            last_deleted = next_last;
         }
     }
 }
