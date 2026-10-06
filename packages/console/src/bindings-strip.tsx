@@ -16,7 +16,7 @@ import {
   Variable,
   type LucideIcon,
 } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { AppConfig } from "./config.ts";
 import { useAppConfig } from "./data.ts";
 import { bytes, duration, version } from "./format.ts";
@@ -102,17 +102,13 @@ const elbow = (x1: number, y1: number, x2: number, y2: number) => {
 
 // Draws each edge between the `data-wire` elements it names, re-measured on
 // every render and resize.
-const Wires = ({
-  root,
-  edges,
-}: {
-  root: RefObject<HTMLDivElement | null>;
-  edges: readonly (readonly [string, string])[];
-}) => {
+const Wires = ({ edges }: { edges: readonly (readonly [string, string])[] }) => {
+  const svg = useRef<SVGSVGElement>(null);
   const [paths, setPaths] = useState<string[]>([]);
   const marker = useId();
   useLayoutEffect(() => {
-    const el = root.current;
+    // Our SVG ref is attached before this effect; the parent's ref isn't yet.
+    const el = svg.current?.parentElement;
     if (!el) return;
     const measure = () => {
       const base = el.getBoundingClientRect();
@@ -139,7 +135,11 @@ const Wires = ({
     return () => observer.disconnect();
   });
   return (
-    <svg aria-hidden className="pointer-events-none absolute inset-0 size-full overflow-visible">
+    <svg
+      ref={svg}
+      aria-hidden
+      className="pointer-events-none absolute inset-0 size-full overflow-visible"
+    >
       <defs>
         <marker
           id={marker}
@@ -323,7 +323,6 @@ const FleetCard = ({ app }: { app: AppStatus }) => {
 export const BindingsStrip = ({ app }: { app: AppStatus }) => {
   const query = useAppConfig(app.name, app.version);
   const config = query.data;
-  const root = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   // Triggers start collapsed, Bindings open.
   const isOpen = (key: string) => open[key] ?? key === "bindings";
@@ -375,8 +374,8 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
       }}
       className="overflow-x-auto rounded-[12px] bg-canvas p-6 shadow-frame"
     >
-      <div ref={root} className="relative mx-auto flex w-max items-start gap-[72px]">
-        <Wires root={root} edges={edges} />
+      <div className="relative mx-auto flex w-max items-start gap-[72px]">
+        <Wires edges={edges} />
         <div className="flex w-[260px] shrink-0 flex-col gap-3">
           {triggers.map(({ key, label, rows }) => (
             <Panel
