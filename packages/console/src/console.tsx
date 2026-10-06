@@ -20,7 +20,7 @@ import {
   Tag,
 } from "./ui/ui.tsx";
 import { BindingsStrip } from "./bindings-strip.tsx";
-import { useStatus } from "./data.ts";
+import { useAppConfig, useStatus } from "./data.ts";
 
 type Section = "overview" | "apps" | "hosts";
 
@@ -340,7 +340,36 @@ const HostsTable = ({ status }: { status: Status }) => {
   );
 };
 
-type DetailTab = "overview" | "nodes" | "hosts";
+type DetailTab = "overview" | "nodes" | "hosts" | "json";
+
+const JsonPanel = ({ label, value }: { label: string; value: unknown }) => (
+  <div className="flex min-w-0 flex-col gap-2">
+    <h2 className="text-[14px] font-[550] text-white/70">{label}</h2>
+    <pre className="overflow-x-auto rounded-[12px] bg-card p-4 font-mono text-[12px] text-white/80 shadow-card">
+      <code>{JSON.stringify(value, null, 2)}</code>
+    </pre>
+  </div>
+);
+
+const AppJson = ({ app }: { app: AppStatus }) => {
+  const config = useAppConfig(app.name, app.version);
+  return (
+    <div className="flex min-w-0 flex-col gap-5">
+      <JsonPanel label="App status" value={app} />
+      {config.isPending ? (
+        <p className="text-[14px] text-white/40">Loading committed config…</p>
+      ) : config.isError ? (
+        <p className="text-[14px] text-err">
+          Couldn't read committed config: {String(config.error)}
+        </p>
+      ) : config.data === null ? (
+        <p className="text-[14px] text-white/40">No committed config for this App.</p>
+      ) : (
+        <JsonPanel label="Committed config" value={config.data} />
+      )}
+    </div>
+  );
+};
 
 const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   <div className="flex items-center justify-between gap-6 px-5 py-3.5 text-[14px]">
@@ -361,6 +390,7 @@ const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
           { value: "overview", label: "Overview" },
           { value: "nodes", label: `Nodes (${app.nodes.length})` },
           { value: "hosts", label: "Hosts" },
+          { value: "json", label: "JSON" },
         ]}
       />
       {tab === "overview" && (
@@ -440,6 +470,7 @@ const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
           })}
         </div>
       )}
+      {tab === "json" && <AppJson app={app} />}
       {tab === "hosts" && (
         <div className="flex flex-col gap-2">
           {app.hosts.length === 0 && (
