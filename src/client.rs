@@ -1,5 +1,8 @@
 //! organismctl's side of the Unix-socket API.
 
+pub mod apps;
+
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
@@ -24,12 +27,26 @@ struct Status {
 struct App {
     name: String,
     hosts: Vec<String>,
+    owner: Option<String>,
+    managed_by: Option<ManagedBy>,
+    memory_mb: Option<u64>,
+    placement_weight: Option<u64>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    artifact: Option<String>,
     deleting: bool,
     cleanup_error: Option<String>,
     cleanup_retry_remaining_ms: Option<u64>,
     version: Option<String>,
+    #[serde(default)]
     converged: bool,
     nodes: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+struct ManagedBy {
+    stack: String,
+    stage: String,
 }
 
 #[derive(Deserialize)]
@@ -199,13 +216,48 @@ fn render(status: &Status) -> String {
             hosts.join(","),
         ]);
     }
+    let nodes = node_table(&status.apps);
+    let conflicts: String = status
+        .host_conflicts
+        .iter()
+        .map(|conflict| {
+            format!(
+                "Host {} is claimed by {}; {} wins\n",
+                conflict.host,
+                conflict.apps.join(", "),
+                conflict.winner
+            )
+        })
+        .collect();
+    let errors = node_errors(&status.apps);
+    let cleanup: String = status
+        .apps
+        .iter()
+        .filter(|app| app.deleting)
+        .filter_map(|app| {
+            let error = app.cleanup_error.as_ref()?;
+            let next = app.cleanup_retry_remaining_ms.map_or_else(
+                || "no retry scheduled".to_string(),
+                |remaining| format!("retry in {}", duration(remaining.div_ceil(1000))),
+            );
+            Some(format!("{}: cleanup failed: {error}; {next}\n", app.name))
+        })
+        .collect();
+    [table(&apps), nodes, conflicts, errors, cleanup]
+        .into_iter()
+        .filter(|section| !section.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn node_table(apps: &[App]) -> String {
     let mut nodes = vec![
         [
             "NODE", "PID", "PUBLIC", "INTERNAL", "STATE", "UPTIME", "RESTARTS", "CELLS", "RSS",
         ]
         .map(String::from),
     ];
-    for app in &status.apps {
+    for app in apps {
         for node in &app.nodes {
             let celld = node.celld.as_ref();
             nodes.push([
@@ -224,46 +276,18 @@ fn render(status: &Status) -> String {
             ]);
         }
     }
-    let conflicts: String = status
-        .host_conflicts
-        .iter()
-        .map(|conflict| {
-            format!(
-                "Host {} is claimed by {}; {} wins\n",
-                conflict.host,
-                conflict.apps.join(", "),
-                conflict.winner
-            )
-        })
-        .collect();
-    let errors: String = status
-        .apps
-        .iter()
+    table(&nodes)
+}
+
+fn node_errors(apps: &[App]) -> String {
+    apps.iter()
         .flat_map(|app| {
             app.nodes.iter().filter_map(move |node| {
                 let error = node.error.as_ref()?;
                 Some(format!("{}/{}: {error}\n", app.name, node.name))
             })
         })
-        .collect();
-    let cleanup: String = status
-        .apps
-        .iter()
-        .filter(|app| app.deleting)
-        .filter_map(|app| {
-            let error = app.cleanup_error.as_ref()?;
-            let next = app.cleanup_retry_remaining_ms.map_or_else(
-                || "no retry scheduled".to_string(),
-                |remaining| format!("retry in {}", duration(remaining.div_ceil(1000))),
-            );
-            Some(format!("{}: cleanup failed: {error}; {next}\n", app.name))
-        })
-        .collect();
-    [table(&apps), table(&nodes), conflicts, errors, cleanup]
-        .into_iter()
-        .filter(|section| !section.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 /// What the Node is doing, as a word or a short phrase.

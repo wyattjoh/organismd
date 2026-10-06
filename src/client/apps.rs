@@ -1,0 +1,344 @@
+//! Operator management of existing Apps over organismd's Unix socket.
+
+use std::io::{IsTerminal as _, Write as _};
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use bytes::Bytes;
+use clap::{Args, Subcommand};
+use hyper::{Method, StatusCode};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::{Map, Value, json};
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Show an App's settings, Nodes, and deletion state.
+    Show {
+        name: String,
+        /// Print the API response as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the committed configuration, Version, and Artifact as JSON.
+    Config {
+        name: String,
+        /// Print compact JSON instead of pretty JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change an App's settings; supplied Hosts and environment replace the whole field.
+    Update {
+        name: String,
+        #[command(flatten)]
+        changes: Update,
+        /// Print the updated App as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently delete an App, its Prefix, and all its persistent data.
+    Delete {
+        name: String,
+        /// Confirm destructive deletion without an interactive prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Args)]
+#[group(id = "changes", required = true, multiple = true)]
+pub struct Update {
+    /// Number of Nodes to run.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    nodes: Option<u32>,
+    /// Replace all Hosts; repeat this option for each Host to keep.
+    #[arg(long = "host", value_name = "HOST")]
+    hosts: Vec<String>,
+    /// Per-Node memory limit in MB, or auto to restore automatic sharing.
+    #[arg(long, value_name = "MB|auto", value_parser = parse_limit)]
+    memory_mb: Option<Limit>,
+    /// Per-Node placement weight, or auto to restore automatic sharing.
+    #[arg(long, value_name = "WEIGHT|auto", value_parser = parse_limit)]
+    placement_weight: Option<Limit>,
+    /// Replace the whole Node environment; repeat for each variable to keep.
+    #[arg(long, value_name = "KEY=VALUE", value_parser = parse_env, conflicts_with = "clear_env")]
+    env: Vec<(String, String)>,
+    /// Remove every App-specific Node environment variable.
+    #[arg(long)]
+    clear_env: bool,
+}
+
+#[derive(Clone)]
+enum Limit {
+    Auto,
+    Explicit(u64),
+}
+
+fn parse_limit(value: &str) -> Result<Limit, String> {
+    if value == "auto" {
+        return Ok(Limit::Auto);
+    }
+    match value.parse::<u64>() {
+        Ok(limit) if limit > 0 => Ok(Limit::Explicit(limit)),
+        _ => Err("use a positive integer or auto".into()),
+    }
+}
+
+fn parse_env(value: &str) -> Result<(String, String), String> {
+    let Some((key, value)) = value.split_once('=') else {
+        return Err("use KEY=VALUE".into());
+    };
+    if key.is_empty() || key.contains('\0') || value.contains('\0') {
+        return Err("use a nonempty environment key and a value without NUL bytes".into());
+    }
+    Ok((key.to_string(), value.to_string()))
+}
+
+impl Update {
+    fn patch(self) -> anyhow::Result<Value> {
+        let mut patch = Map::new();
+        if let Some(nodes) = self.nodes {
+            patch.insert("nodes".into(), json!(nodes));
+        }
+        if !self.hosts.is_empty() {
+            patch.insert("hosts".into(), json!(self.hosts));
+        }
+        for (key, limit) in [
+            ("memoryMb", self.memory_mb),
+            ("placementWeight", self.placement_weight),
+        ] {
+            if let Some(limit) = limit {
+                let value = match limit {
+                    Limit::Auto => Value::Null,
+                    Limit::Explicit(value) => json!(value),
+                };
+                patch.insert(key.into(), value);
+            }
+        }
+        if self.clear_env || !self.env.is_empty() {
+            let mut env = Map::new();
+            for (key, value) in self.env {
+                if env.insert(key.clone(), json!(value)).is_some() {
+                    bail!("--env repeats key {key}; specify each key once");
+                }
+            }
+            patch.insert("env".into(), Value::Object(env));
+        }
+        Ok(Value::Object(patch))
+    }
+}
+
+pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::Result<()> {
+    match command {
+        Command::Show { name, json } => {
+            let path = app_path(&name);
+            let body = request(socket, timeout, Method::GET, &path, None).await?;
+            print_app(&body, json)
+        }
+        Command::Config { name, json } => {
+            let path = format!("{}/config", app_path(&name));
+            let body = request(socket, timeout, Method::GET, &path, None).await?;
+            print_json(&body, json)
+        }
+        Command::Update {
+            name,
+            changes,
+            json,
+        } => {
+            let path = app_path(&name);
+            let body = request(
+                socket,
+                timeout,
+                Method::PATCH,
+                &path,
+                Some(changes.patch()?),
+            )
+            .await?;
+            print_app(&body, json)
+        }
+        Command::Delete { name, yes } => delete(socket, timeout, &name, yes).await,
+    }
+}
+
+fn print_json(body: &[u8], compact: bool) -> anyhow::Result<()> {
+    let value: Value = serde_json::from_slice(body).context("decode the API response")?;
+    if compact {
+        println!("{value}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    }
+    Ok(())
+}
+
+fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
+    if json {
+        return print_json(body, true);
+    }
+    let app: super::App = serde_json::from_slice(body).context("decode the App")?;
+    let managed = app.managed_by.as_ref().map_or_else(
+        || "-".into(),
+        |managed| format!("{} / {}", managed.stack, managed.stage),
+    );
+    let mut fields = vec![
+        ["APP".into(), app.name.clone()],
+        [
+            "STATE".into(),
+            if app.deleting { "deleting" } else { "active" }.into(),
+        ],
+        ["HOSTS".into(), app.hosts.join(",")],
+        ["VERSION".into(), super::optional(app.version.as_deref())],
+        ["ARTIFACT".into(), super::optional(app.artifact.as_deref())],
+        ["OWNER".into(), super::optional(app.owner.as_deref())],
+        ["MANAGED BY".into(), managed],
+        [
+            "MEMORY MB / NODE".into(),
+            app.memory_mb
+                .map_or_else(|| "auto".into(), |value| value.to_string()),
+        ],
+        [
+            "PLACEMENT WEIGHT / NODE".into(),
+            app.placement_weight
+                .map_or_else(|| "auto".into(), |value| value.to_string()),
+        ],
+        [
+            "ENV KEYS".into(),
+            app.env.keys().cloned().collect::<Vec<_>>().join(","),
+        ],
+    ];
+    if app.deleting {
+        if let Some(error) = &app.cleanup_error {
+            fields.push(["CLEANUP ERROR".into(), error.clone()]);
+        }
+        let next = app.cleanup_retry_remaining_ms.map_or_else(
+            || "no retry scheduled".into(),
+            |remaining| format!("retry in {}", super::duration(remaining.div_ceil(1000))),
+        );
+        fields.push(["CLEANUP RETRY".into(), next]);
+    }
+    let apps = std::slice::from_ref(&app);
+    print!("{}\n{}", super::table(&fields), super::node_table(apps));
+    print!("{}", super::node_errors(apps));
+    Ok(())
+}
+
+async fn delete(socket: &Path, timeout: Duration, name: &str, yes: bool) -> anyhow::Result<()> {
+    if !yes && !std::io::stdin().is_terminal() {
+        bail!(
+            "deleting an App requires interactive confirmation; pass --yes to confirm noninteractively"
+        );
+    }
+    let path = app_path(name);
+    let body = request(socket, timeout, Method::GET, &path, None).await?;
+    let app: super::App = serde_json::from_slice(&body).context("decode the App")?;
+    eprintln!(
+        "Permanently delete App {name}, its entire Prefix, and all its persistent data. There is no keep-data mode."
+    );
+    if let Some(managed) = &app.managed_by {
+        eprintln!(
+            "Managed by Stack {} / stage {}; this does not update the Stack's state.",
+            managed.stack, managed.stage
+        );
+    }
+    if !yes {
+        eprint!("Type the App name {name:?} to confirm: ");
+        std::io::stderr().flush()?;
+        let mut confirmation = String::new();
+        std::io::stdin().read_line(&mut confirmation)?;
+        if confirmation.trim_end_matches(['\r', '\n']) != name {
+            bail!("confirmation did not match; no DELETE was sent");
+        }
+    }
+    let deleted = match raw_request(socket, timeout, Method::DELETE, &path, None).await {
+        Ok((StatusCode::NO_CONTENT, _)) => Ok(()),
+        Ok((status, body)) => Err(anyhow::anyhow!(
+            "organismd answered {status}: {}",
+            String::from_utf8_lossy(&body)
+        )),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = deleted {
+        // A timed-out or failed DELETE can still have become irreversible.
+        // Observe once; never send another destructive request automatically.
+        let state = deletion_state(socket, timeout.min(Duration::from_secs(5)), &path).await;
+        return Err(error.context(state));
+    }
+    println!("Deleted App {name} and its persistent data.");
+    Ok(())
+}
+
+async fn deletion_state(socket: &Path, timeout: Duration, path: &str) -> String {
+    let response = raw_request(socket, timeout, Method::GET, path, None).await;
+    let app = match response {
+        Ok((StatusCode::NOT_FOUND, _)) => {
+            return "App is no longer present, but DELETE did not return confirmed success".into();
+        }
+        Ok((StatusCode::OK, body)) => serde_json::from_slice::<super::App>(&body),
+        _ => {
+            return "could not determine whether deletion started; check app show or status".into();
+        }
+    };
+    let Ok(app) = app else {
+        return "could not decode deletion state; check app show or status".into();
+    };
+    if !app.deleting {
+        return "App is not marked deleting; inspect it before retrying".into();
+    }
+    let mut state = "App deletion is pending; cleanup may continue in organismd".to_string();
+    if let Some(error) = app.cleanup_error {
+        state.push_str(&format!("; cleanup failed: {error}"));
+    }
+    if let Some(remaining) = app.cleanup_retry_remaining_ms {
+        state.push_str(&format!(
+            "; retry in {}",
+            super::duration(remaining.div_ceil(1000))
+        ));
+    }
+    state
+}
+
+fn app_path(name: &str) -> String {
+    format!("/apps/{}", utf8_percent_encode(name, NON_ALPHANUMERIC))
+}
+
+async fn request(
+    socket: &Path,
+    timeout: Duration,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> anyhow::Result<Bytes> {
+    let (status, body) = raw_request(socket, timeout, method, path, body).await?;
+    if !status.is_success() {
+        bail!(
+            "organismd answered {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    Ok(body)
+}
+
+async fn raw_request(
+    socket: &Path,
+    timeout: Duration,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> anyhow::Result<(StatusCode, Bytes)> {
+    tokio::time::timeout(timeout, async {
+        crate::http::request(
+            super::connect(socket).await?,
+            method.clone(),
+            "organismd",
+            path,
+            body.map(|body| body.to_string().into()),
+        )
+        .await
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "{method} {path} timed out after {} seconds",
+            timeout.as_secs()
+        )
+    })?
+}

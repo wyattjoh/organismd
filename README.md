@@ -47,6 +47,34 @@ cargo run -- celld APP_NAME -- diagnose
 
 The daemon's configuration is global; Alchemy supplies each App's Hosts and Node count. `secrets.listen` and `ORGANISM_SECRETS_IDENTITY` are required only if you use Brokered secrets. Container Apps additionally need a reachable rootful Docker or Podman engine and registry-pullable images. See [AGENTS.md](AGENTS.md) for development-specific behavior and constraints.
 
+## Manage an existing App
+
+Use the App's name from `organismctl status`:
+
+```sh
+organismctl app show APP_NAME          # settings, Nodes, ownership, and cleanup state
+organismctl app show APP_NAME --json   # full API response, including Node environment values
+organismctl app config APP_NAME        # committed configuration, Version, and Artifact as JSON
+organismctl app update APP_NAME --nodes 2
+organismctl app update APP_NAME --memory-mb 512 --placement-weight 2
+```
+
+Updates leave unspecified fields unchanged. Limits apply per Node; `--memory-mb auto` and `--placement-weight auto` clear explicit limits and restore automatic budget sharing. Hosts and Node environment are whole-field replacements: repeat `--host` for every Host to keep and `--env KEY=VALUE` for every variable to keep. These are Node process variables, not Worker vars. `--clear-env` removes all App-specific Node environment variables. `show` and `update` print a summary by default (environment keys only), or the API response with `--json`. `config` prints pretty JSON by default, or compact JSON with `--json`.
+
+```sh
+organismctl app update APP_NAME --host shop.example --host www.shop.example
+organismctl app update APP_NAME --env RUST_LOG=warn
+organismctl app update APP_NAME --memory-mb auto --placement-weight auto --clear-env
+organismctl app delete APP_NAME        # type the exact App name to confirm
+organismctl app delete APP_NAME --yes  # explicit confirmation for automation
+```
+
+**Deleting an App permanently removes its entire Prefix and persistent data, not just its running Nodes. There is no keep-data mode.** Without `--yes`, deletion requires terminal input and an exact-name confirmation. The command displays the managing Stack/stage when known and reports success only after the API confirms cleanup is complete. A failed or timed-out DELETE can still have started irreversible deletion: organismctl checks the App once, reports pending cleanup and retry timing when available, and exits unsuccessfully without sending another DELETE. Check `app show` or `status` for subsequent progress.
+
+All App commands accept `--socket PATH` (or `ORGANISM_SOCKET`) and `--timeout-seconds N` before or after the App subcommand. Each API request has a 60-second deadline by default; confirmation time is excluded, and a deletion failure's follow-up state check is capped at five seconds. Increase the deadline for a slow Node roll or large Prefix cleanup.
+
+Operator updates and deletion do not edit Alchemy state. For an App managed by Alchemy, change or destroy its Stack for lasting desired-state changes.
+
 ## Deploy an App
 
 Stacks use stock `Cloudflare.Worker` resources with `Organism.providers()` and pair the Worker with an `Organism.App`. `Organism.state()` keeps the stack's state in the Organism's bucket. This example assumes `alchemy.run.ts` and `worker.ts` are in `packages/alchemy/`, where the local provider and Alchemy dependencies are available (change the import path if you integrate the package into another project):

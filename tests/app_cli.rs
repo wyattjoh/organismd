@@ -1,0 +1,649 @@
+//! organismctl's App commands through a Unix-socket HTTP API, without celld
+//! or a bucket. Real-daemon behavior is covered in app_management.rs.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write as _;
+use std::os::fd::FromRawFd as _;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::UnixListener;
+use tokio::process::Command;
+use tokio::task::JoinHandle;
+
+const ORGANISMCTL: &str = env!("CARGO_BIN_EXE_organismctl");
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Requests = Arc<Mutex<Vec<(String, String, Value)>>>;
+
+struct Reply {
+    status: StatusCode,
+    body: Value,
+    delay: Duration,
+}
+
+impl Reply {
+    fn new(status: u16, body: Value) -> Self {
+        Self {
+            status: StatusCode::from_u16(status).unwrap(),
+            body,
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Api {
+    replies: Arc<Mutex<VecDeque<Reply>>>,
+    requests: Requests,
+}
+
+async fn answer(State(api): State<Api>, request: Request) -> Response {
+    let method = request.method().to_string();
+    let path = request.uri().to_string();
+    let bytes = to_bytes(request.into_body(), 1024 * 1024).await.unwrap();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    api.requests.lock().unwrap().push((method, path, body));
+    let reply = api
+        .replies
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_else(|| Reply::new(500, json!({ "error": "unexpected request" })));
+    tokio::time::sleep(reply.delay).await;
+    if reply.status == StatusCode::NO_CONTENT {
+        return (reply.status, Body::empty()).into_response();
+    }
+    (reply.status, Json(reply.body)).into_response()
+}
+
+struct Server {
+    socket: PathBuf,
+    requests: Requests,
+    task: JoinHandle<()>,
+    _dir: TempDir,
+}
+
+impl Server {
+    fn new(replies: Vec<Reply>) -> Self {
+        // macOS's default temp path can exceed the Unix-socket path limit.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new().fallback(answer).with_state(Api {
+            replies: Arc::new(Mutex::new(replies.into())),
+            requests: requests.clone(),
+        });
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        Self {
+            socket,
+            requests,
+            task,
+            _dir: dir,
+        }
+    }
+
+    async fn run(&self, args: &[&str]) -> std::process::Output {
+        self.run_with_stdin(args, Stdio::null()).await
+    }
+
+    async fn run_with_stdin(&self, args: &[&str], stdin: Stdio) -> std::process::Output {
+        tokio::time::timeout(
+            TEST_TIMEOUT,
+            Command::new(ORGANISMCTL)
+                .args(args)
+                .env("ORGANISM_SOCKET", &self.socket)
+                .stdin(stdin)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("organismctl did not finish within 10 seconds")
+        .expect("run organismctl")
+    }
+
+    fn requests(&self) -> Vec<(String, String, Value)> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn terminal_input(input: &str) -> (File, Stdio) {
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: the output pointers are valid; null optional arguments select defaults.
+    let result = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(result, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: openpty succeeded and ownership of both distinct descriptors is ours.
+    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    master.write_all(input.as_bytes()).unwrap();
+    (master, Stdio::from(slave))
+}
+
+fn shop() -> Value {
+    json!({
+        "name": "shop",
+        "hosts": ["shop.test"],
+        "owner": "resource-id",
+        "managedBy": { "stack": "Store", "stage": "prod" },
+        "memoryMb": 256,
+        "placementWeight": 2,
+        "env": { "RUST_LOG": "info" },
+        "deleting": false,
+        "cleanupError": null,
+        "nextCleanupRetry": null,
+        "cleanupRetryRemainingMs": null,
+        "version": "version-123456789",
+        "artifact": "artifact-123456789",
+        "nodes": [{
+            "name": "0", "id": "shop-node", "pid": 123,
+            "publicPort": 4000, "internalPort": 4001,
+            "running": true, "healthy": true,
+            "exitCode": null, "error": null, "restarts": 0,
+            "memoryMb": 256, "placementWeight": 2
+        }]
+    })
+}
+
+#[tokio::test]
+async fn deletion_requires_explicit_confirmation_and_reports_completed_cleanup() {
+    let server = Server::new(vec![Reply::new(200, shop()), Reply::new(204, Value::Null)]);
+    let refused = server.run(&["app", "delete", "shop"]).await;
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--yes"),
+        "{refused:?}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "confirmation must precede any request"
+    );
+
+    let deleted = server.run(&["app", "delete", "shop", "--yes"]).await;
+    assert!(deleted.status.success(), "{deleted:?}");
+    assert!(
+        String::from_utf8_lossy(&deleted.stdout).contains("Deleted App shop"),
+        "{deleted:?}"
+    );
+    let warning = String::from_utf8_lossy(&deleted.stderr);
+    assert!(
+        warning.contains("Prefix") && warning.contains("persistent data"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("Store") && warning.contains("prod"),
+        "{warning}"
+    );
+    assert_eq!(
+        server.requests(),
+        [
+            ("GET".into(), "/apps/shop".into(), Value::Null),
+            ("DELETE".into(), "/apps/shop".into(), Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn incomplete_deletion_reports_pending_cleanup_without_repeating_delete() {
+    let mut pending = shop();
+    pending["deleting"] = json!(true);
+    pending["cleanupError"] = json!("bucket unavailable");
+    pending["cleanupRetryRemainingMs"] = json!(2500);
+    let server = Server::new(vec![
+        Reply::new(200, shop()),
+        Reply::new(500, json!({ "error": "cleanup failed" })),
+        Reply::new(200, pending),
+    ]);
+    let output = server.run(&["app", "delete", "shop", "--yes"]).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("deletion is pending") && error.contains("bucket unavailable"),
+        "{error}"
+    );
+    assert!(
+        error.contains("retry in 3s") && error.contains("cleanup failed"),
+        "{error}"
+    );
+    assert_eq!(
+        server.requests(),
+        [
+            ("GET".into(), "/apps/shop".into(), Value::Null),
+            ("DELETE".into(), "/apps/shop".into(), Value::Null),
+            ("GET".into(), "/apps/shop".into(), Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn config_reports_the_committed_artifact_and_version() {
+    let config = json!({
+        "app": "shop", "version": "v1", "artifact": "a1",
+        "config": { "compatibility_date": "2026-09-01", "vars": { "GREETING": "hello" } }
+    });
+    let server = Server::new(vec![Reply::new(200, config.clone())]);
+    let output = server.run(&["app", "config", "shop"]).await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        config
+    );
+    assert_eq!(
+        server.requests(),
+        [("GET".into(), "/apps/shop/config".into(), Value::Null)]
+    );
+}
+
+#[tokio::test]
+async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env() {
+    let server = Server::new(vec![
+        Reply::new(200, shop()),
+        Reply::new(200, shop()),
+        Reply::new(200, shop()),
+    ]);
+    let output = server
+        .run(&["app", "update", "shop", "--nodes", "3", "--json"])
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        shop()
+    );
+
+    let output = server
+        .run(&[
+            "app",
+            "update",
+            "shop",
+            "--host",
+            "www.shop.test",
+            "--host",
+            "shop.test",
+            "--memory-mb",
+            "512",
+            "--placement-weight",
+            "4",
+            "--env",
+            "RUST_LOG=debug",
+            "--env",
+            "OTEL_RESOURCE_ATTRIBUTES=a=b",
+            "--json",
+        ])
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    let output = server
+        .run(&[
+            "app",
+            "update",
+            "shop",
+            "--memory-mb",
+            "auto",
+            "--placement-weight",
+            "auto",
+            "--clear-env",
+            "--json",
+        ])
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        server.requests(),
+        [
+            ("PATCH".into(), "/apps/shop".into(), json!({ "nodes": 3 })),
+            (
+                "PATCH".into(),
+                "/apps/shop".into(),
+                json!({
+                    "hosts": ["www.shop.test", "shop.test"], "memoryMb": 512, "placementWeight": 4,
+                    "env": { "RUST_LOG": "debug", "OTEL_RESOURCE_ATTRIBUTES": "a=b" }
+                })
+            ),
+            (
+                "PATCH".into(),
+                "/apps/shop".into(),
+                json!({ "memoryMb": null, "placementWeight": null, "env": {} })
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn shows_readable_settings_nodes_and_pending_cleanup_without_env_values() {
+    let mut app = shop();
+    app["env"] = json!({ "RUST_LOG": "do-not-print-this-value" });
+    app["deleting"] = json!(true);
+    app["cleanupError"] = json!("bucket unavailable");
+    app["cleanupRetryRemainingMs"] = json!(2500);
+    let server = Server::new(vec![Reply::new(200, app)]);
+    let output = server.run(&["app", "show", "shop"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.starts_with("APP "), "{text}");
+    for value in [
+        "shop",
+        "shop.test",
+        "version-123456789",
+        "artifact-123456789",
+        "resource-id",
+        "Store / prod",
+        "256",
+        "RUST_LOG",
+        "deleting",
+        "bucket unavailable",
+        "retry in 3s",
+        "shop/0",
+        "healthy",
+    ] {
+        assert!(text.contains(value), "missing {value}: {text}");
+    }
+    assert!(!text.contains("do-not-print-this-value"), "{text}");
+}
+
+#[tokio::test]
+async fn interactive_deletion_requires_the_exact_app_name() {
+    let server = Server::new(vec![
+        Reply::new(200, shop()),
+        Reply::new(200, shop()),
+        Reply::new(204, Value::Null),
+    ]);
+    let (_terminal, stdin) = terminal_input(" shop\n");
+    let refused = server
+        .run_with_stdin(&["app", "delete", "shop"], stdin)
+        .await;
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("confirmation did not match"),
+        "{refused:?}"
+    );
+    assert_eq!(server.requests().len(), 1);
+    let (_terminal, stdin) = terminal_input("shop\n");
+    let confirmed = server
+        .run_with_stdin(&["app", "delete", "shop"], stdin)
+        .await;
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    assert_eq!(
+        server.requests(),
+        [
+            ("GET".into(), "/apps/shop".into(), Value::Null),
+            ("GET".into(), "/apps/shop".into(), Value::Null),
+            ("DELETE".into(), "/apps/shop".into(), Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn missing_apps_are_not_deleted() {
+    let server = Server::new(vec![Reply::new(
+        404,
+        json!({ "error": "App shop does not exist" }),
+    )]);
+    let output = server.run(&["app", "delete", "shop", "--yes"]).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("does not exist"),
+        "{output:?}"
+    );
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        server.requests(),
+        [("GET".into(), "/apps/shop".into(), Value::Null)]
+    );
+}
+
+#[tokio::test]
+async fn deletion_errors_distinguish_absent_active_and_unknown_apps() {
+    for (reply, expected) in [
+        (Reply::new(404, Value::Null), "App is no longer present"),
+        (Reply::new(200, shop()), "App is not marked deleting"),
+        (
+            Reply::new(503, Value::Null),
+            "could not determine whether deletion started",
+        ),
+        (
+            Reply::new(200, json!({})),
+            "could not decode deletion state",
+        ),
+    ] {
+        let server = Server::new(vec![
+            Reply::new(200, shop()),
+            Reply::new(500, json!({ "error": "cleanup failed" })),
+            reply,
+        ]);
+        let output = server.run(&["app", "delete", "shop", "--yes"]).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(expected) && error.contains("cleanup failed"),
+            "{error}"
+        );
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|request| request.0 == "DELETE")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn timed_out_deletion_observes_pending_cleanup_without_retrying_delete() {
+    let mut pending = shop();
+    pending["deleting"] = json!(true);
+    let mut delayed = Reply::new(204, Value::Null);
+    delayed.delay = Duration::from_secs(5);
+    let server = Server::new(vec![
+        Reply::new(200, shop()),
+        delayed,
+        Reply::new(200, pending),
+    ]);
+    let output = server
+        .run(&["app", "delete", "shop", "--yes", "--timeout-seconds", "1"])
+        .await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("timed out") && error.contains("deletion is pending"),
+        "{error}"
+    );
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.0 == "DELETE")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn invalid_updates_and_timeouts_are_rejected_before_any_request() {
+    let server = Server::new(vec![]);
+    for flags in [
+        vec![],
+        vec!["--json"],
+        vec!["--nodes", "0"],
+        vec!["--memory-mb", "0"],
+        vec!["--placement-weight", "invalid"],
+        vec!["--env", "invalid"],
+        vec!["--env", "=value"],
+        vec!["--env", "KEY=value", "--clear-env"],
+        vec!["--env", "KEY=a", "--env", "KEY=b"],
+        vec!["--nodes", "1", "--timeout-seconds", "0"],
+    ] {
+        let args = [&["app", "update", "shop"][..], &flags].concat();
+        let output = server.run(&args).await;
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn app_names_are_encoded_as_a_single_path_segment() {
+    let server = Server::new(vec![Reply::new(200, shop())]);
+    let output = server
+        .run(&["app", "show", "shop/other?x=1", "--json"])
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        server.requests(),
+        [(
+            "GET".into(),
+            "/apps/shop%2Fother%3Fx%3D1".into(),
+            Value::Null
+        )]
+    );
+}
+
+#[tokio::test]
+async fn socket_and_timeout_flags_work_before_and_after_the_app_subcommand() {
+    let server = Server::new(vec![Reply::new(200, shop()), Reply::new(200, shop())]);
+    let socket = server.socket.to_str().unwrap();
+    for args in [
+        vec![
+            "app",
+            "--socket",
+            socket,
+            "--timeout-seconds",
+            "2",
+            "show",
+            "shop",
+        ],
+        vec![
+            "app",
+            "show",
+            "shop",
+            "--socket",
+            socket,
+            "--timeout-seconds",
+            "2",
+        ],
+    ] {
+        let output = server.run(&args).await;
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    let missing = server.socket.with_extension("missing");
+    let output = server
+        .run(&["app", "show", "shop", "--socket", missing.to_str().unwrap()])
+        .await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("connect to organismd"),
+        "{output:?}"
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn config_reports_null_when_no_artifact_is_known() {
+    let config = json!({ "app": "shop", "version": null, "artifact": null, "config": null });
+    let server = Server::new(vec![Reply::new(200, config.clone())]);
+    let output = server.run(&["app", "config", "shop", "--json"]).await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        config
+    );
+    assert_eq!(
+        output.stdout.iter().filter(|&&byte| byte == b'\n').count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn api_failures_are_reported_without_success_output() {
+    let server = Server::new(vec![
+        Reply::new(404, json!({ "error": "missing App" })),
+        Reply::new(500, json!({ "error": "missing Artifact" })),
+        Reply::new(409, json!({ "error": "budget exceeded" })),
+    ]);
+    for (args, reason) in [
+        (vec!["app", "show", "shop"], "missing App"),
+        (vec!["app", "config", "shop"], "missing Artifact"),
+        (
+            vec!["app", "update", "shop", "--nodes", "2"],
+            "budget exceeded",
+        ),
+    ] {
+        let output = server.run(&args).await;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_keeps_its_existing_node_and_cleanup_output() {
+    let mut app = shop();
+    app["converged"] = json!(true);
+    app["deleting"] = json!(true);
+    app["cleanupError"] = json!("bucket unavailable");
+    app["cleanupRetryRemainingMs"] = json!(2500);
+    let server = Server::new(vec![Reply::new(
+        200,
+        json!({ "apps": [app], "hostConflicts": [] }),
+    )]);
+    let output = server.run(&["status"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "CONVERGED",
+        "shop (deleting)",
+        "shop/0",
+        "healthy",
+        "shop: cleanup failed: bucket unavailable; retry in 3s",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn shows_an_app_as_json() {
+    let server = Server::new(vec![Reply::new(200, shop())]);
+    let output = server.run(&["app", "show", "shop", "--json"]).await;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        shop()
+    );
+    assert_eq!(
+        server.requests(),
+        [("GET".into(), "/apps/shop".into(), Value::Null)]
+    );
+}

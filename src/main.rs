@@ -44,6 +44,17 @@ enum Command {
         #[arg(long, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
         socket: PathBuf,
     },
+    /// Inspect, update, or permanently delete an existing App.
+    App {
+        #[command(subcommand)]
+        command: client::apps::Command,
+        /// organismd's API socket.
+        #[arg(long, global = true, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
+        socket: PathBuf,
+        /// Maximum seconds for each API request (confirmation time excluded).
+        #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_seconds: u64,
+    },
     /// Run a celld operator command (cell, d1, diagnose, kv, queue, r2)
     /// against an App's Fleet, e.g. `organismctl celld shop -- kv list ns`.
     Celld {
@@ -64,6 +75,17 @@ async fn main() -> ExitCode {
         Command::Daemon { config } => daemon::run(&config).await.map(|()| 0),
         Command::Status { json, socket } => client::status(&socket, json).await.map(|()| 0),
         Command::Celld { app, args, socket } => client::celld(&socket, &app, args).await,
+        Command::App {
+            command,
+            socket,
+            timeout_seconds,
+        } => client::apps::run(
+            &socket,
+            std::time::Duration::from_secs(timeout_seconds),
+            command,
+        )
+        .await
+        .map(|()| 0),
     };
     match result {
         // Exit codes outside 0..=255 wrap the way a shell reports them.
