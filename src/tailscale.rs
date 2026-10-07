@@ -207,8 +207,11 @@ pub struct Tailscaled {
     local: LocalApi,
     api: Api,
     diagnostics: Mutex<Diagnostics>,
-    /// The names of the live Apps, each of which gets a service.
-    services: watch::Sender<BTreeSet<String>>,
+    /// The names of the live Apps, each of which gets a service; `None`
+    /// until the supervisor first sets them, once the Registry is restored,
+    /// so a starting daemon never mistakes "not restored yet" for "no Apps"
+    /// and tears down the services the node still serves.
+    services: watch::Sender<Option<BTreeSet<String>>>,
     /// Asks the supervision loop to stop `tailscaled` gracefully.
     stop: CancellationToken,
     /// Asks it to kill `tailscaled` at once.
@@ -240,7 +243,7 @@ impl Tailscaled {
             state_dir: data_dir.join("tailscale"),
             local: LocalApi { socket },
             diagnostics: Mutex::default(),
-            services: watch::channel(BTreeSet::new()).0,
+            services: watch::channel(None).0,
             stop: CancellationToken::new(),
             kill: CancellationToken::new(),
             task: Mutex::new(None),
@@ -259,8 +262,8 @@ impl Tailscaled {
     /// takes them up at once.
     pub fn set_services(&self, apps: BTreeSet<String>) {
         self.services.send_if_modified(|current| {
-            let changed = *current != apps;
-            *current = apps;
+            let changed = current.as_ref() != Some(&apps);
+            *current = Some(apps);
             changed
         });
     }
@@ -411,17 +414,23 @@ impl Tailscaled {
 
     /// Reconciles the services whenever the live Apps change, retrying a
     /// failed pass with backoff and checking a good one again now and then,
-    /// until the node needs a login.
+    /// until the node needs a login. Waits for the first set of live Apps
+    /// before touching anything.
     async fn keep_services(
         &self,
-        services: &mut watch::Receiver<BTreeSet<String>>,
+        services: &mut watch::Receiver<Option<BTreeSet<String>>>,
         ingress: SocketAddr,
     ) {
         let mut backoff = Backoff::default();
         // Per join, so a node that joined again defines every service anew.
         let mut defined = BTreeSet::new();
         loop {
-            let apps = services.borrow_and_update().clone();
+            let Some(apps) = services.borrow_and_update().clone() else {
+                if services.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            };
             let delay = match self.reconcile(&apps, &mut defined, ingress).await {
                 Ok(false) => return,
                 Ok(true) => {
@@ -1058,6 +1067,10 @@ impl Api {
             .bytes()
             .await
             .with_context(|| format!("{what}: read the Tailscale API's answer"))?;
+        // A revoked or otherwise refused token is fetched anew next time.
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            *self.token.lock().unwrap() = None;
+        }
         Ok((status, body))
     }
 }

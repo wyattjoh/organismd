@@ -577,6 +577,72 @@ fn wait_serving(data: &Path, services: &[&str]) -> Value {
 }
 
 #[test]
+fn a_restart_never_drops_a_restored_apps_service() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    // Both daemons reach the bucket through one proxy: the Organism's id,
+    // which the services' ownership marker names, derives from the endpoint.
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..tailnet(&fake, &api, runtime.path(), data.path())
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    create(&daemon, "shop", &["shop.example"]);
+    wait_serving(data.path(), &["svc:shop"]);
+    daemon.stop();
+
+    // The restarted node, with its persisted state, is on the tailnet at
+    // once; the Registry read stays held so restore can't publish shop yet.
+    proxy.hold_matching("_organism/apps/shop.json");
+    let spawns = fake.events_named("spawn").len();
+    let daemon = harness.daemon_with(&bucket, config());
+    wait_until("the Registry read to be held", JOIN_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    wait_until("tailscaled to start again", JOIN_TIMEOUT, || {
+        (fake.events_named("spawn").len() > spawns).then_some(())
+    });
+    // Long enough for a reconcile of the not yet restored Apps to land.
+    std::thread::sleep(Duration::from_secs(3));
+    proxy.forward_held();
+    daemon.wait_for_log("restored App shop", JOIN_TIMEOUT);
+    running(&daemon, None);
+    std::thread::sleep(Duration::from_secs(1));
+
+    let pid = fake.events_named("spawn").last().unwrap()["pid"].clone();
+    let since: Vec<Value> = fake
+        .events()
+        .into_iter()
+        .filter(|event| event["pid"] == pid)
+        .collect();
+    // Ingress listens on a new port, so the proxy target may be rewritten,
+    // but shop is never unserved or unadvertised on the way.
+    for event in &since {
+        match event["event"].as_str() {
+            Some("advertise") => assert_eq!(event["services"], json!(["svc:shop"]), "{event}"),
+            Some("serve-config") => {
+                let services: Vec<&String> = event["config"]["Services"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect();
+                assert_eq!(services, ["svc:shop"], "{event}");
+            }
+            _ => {}
+        }
+    }
+    let expected = serve_config(&["shop"], &daemon.ingress_address());
+    wait_until("shop to proxy to the new Ingress", JOIN_TIMEOUT, || {
+        (wait_serving(data.path(), &["svc:shop"]) == expected).then_some(())
+    });
+}
+
+#[test]
 fn every_start_serves_the_live_apps_and_nothing_else() {
     let harness = Harness::start();
     let bucket = harness.bucket();
