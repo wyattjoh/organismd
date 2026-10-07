@@ -239,6 +239,8 @@ struct Entry {
     created: u64,
     /// The generation of the App's Node; see [`Record::generation`].
     generation: u64,
+    /// The Node's public port as the App's Registry record last named it.
+    port: u16,
     /// The Version of the App's last Commit.
     version: Option<String>,
     /// The Artifact that Commit deployed, when known.
@@ -443,11 +445,16 @@ impl Supervisor {
         self.check_tailscale(&app)?;
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
-        {
+        // The Node's public port is picked before the record is written, so
+        // the record names it from the start.
+        let port = {
             let apps = self.apps.lock().unwrap();
             conflict(&apps, &app.name)?;
             self.check_budget(&apps, &app)?;
-        }
+            free_loopback_port(&allocated_ports(&apps))
+                .map_err(Error::Internal)?
+                .port()
+        };
         let name = app.name.clone();
         let record = Record {
             app,
@@ -456,6 +463,7 @@ impl Supervisor {
             artifact: None,
             created: self.next_created(),
             generation: 0,
+            port,
             deleting: false,
             deleted: false,
             nonce: String::new(),
@@ -608,13 +616,64 @@ impl Supervisor {
         apps: &mut BTreeMap<String, Entry>,
         name: &str,
     ) -> Result<(), Error> {
+        let port = apps[name].port;
         let node = Arc::new(
-            self.spawn_node(apps, name, 0, None)
+            self.spawn_node(apps, name, 0, Some(port))
                 .map_err(Error::Internal)?,
         );
+        if node.public.port() != port {
+            log_line(
+                false,
+                &format!("[{name}/{}]", node.name),
+                &format!(
+                    "organism: started on public port {}, since {port} was taken",
+                    node.public
+                ),
+            );
+        }
         apps.get_mut(name).expect("tracked").node = Some(node.clone());
+        if node.public.port() != port {
+            self.record_port(name);
+        }
         self.supervise(name.to_string(), node);
         Ok(())
+    }
+
+    /// Writes the public port of the App's Node into its Registry record
+    /// once it differs from the one recorded, so a restarted daemon starts
+    /// the Node on it again. Waits out any Commit, change or create first.
+    pub(crate) fn record_port(self: &Arc<Self>, name: &str) {
+        let supervisor = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let Ok((lock, created)) =
+                supervisor.live_entry(&name, |entry| (entry.commit.clone(), entry.created))
+            else {
+                return;
+            };
+            let _committing = lock.lock().await;
+            let _changing = supervisor.changing.lock().await;
+            if supervisor.refuse_while_closing().is_err() {
+                return;
+            }
+            let Ok(Some(record)) = supervisor.live_entry(&name, |entry| {
+                let record = entry.record();
+                (entry.created == created && record.port != entry.port).then_some(record)
+            }) else {
+                return;
+            };
+            if let Err(error) = supervisor.write_record(&record, None, record.clone()).await {
+                log_line(
+                    true,
+                    &format!("[{name}]"),
+                    &format!(
+                        "organism: could not record public port {} in the Registry: {}",
+                        record.port,
+                        error.message()
+                    ),
+                );
+            }
+        });
     }
 
     /// Writes the App's Registry record, under the request's Stack lease
@@ -701,6 +760,9 @@ impl Supervisor {
         };
         if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
             entry.stored = stored;
+            if written.is_ok() && entry.created == record.created {
+                entry.port = record.port;
+            }
         }
         if let Some(unrepaired) = unrepaired {
             self.unrepaired
@@ -1425,7 +1487,11 @@ impl Supervisor {
                         };
                         log_line(false, &prefix, &message);
                         let replacement = Arc::new(replacement);
+                        let moved = replacement.public != node.public;
                         apps.get_mut(&app).expect("checked above").node = Some(replacement.clone());
+                        if moved {
+                            supervisor.record_port(&app);
+                        }
                         node = replacement;
                         spawn_failed = false;
                         supervisor.changed.notify_one();
@@ -1592,6 +1658,7 @@ impl Entry {
             },
             created: record.created,
             generation: record.generation,
+            port: record.port,
             version: record.version,
             artifact: record.artifact,
             stored: record.stored,
@@ -1615,6 +1682,10 @@ impl Entry {
             artifact: self.artifact.clone(),
             created: self.created,
             generation: self.generation,
+            port: self
+                .node
+                .as_ref()
+                .map_or(self.port, |node| node.public.port()),
             deleting: self.deletion != Deletion::Live,
             deleted: false,
             nonce: String::new(),

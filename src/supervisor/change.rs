@@ -190,6 +190,17 @@ impl Supervisor {
                 return Err(Error::Conflict(format!("App {name} changed meanwhile")));
             }
             apps.get_mut(name).expect("checked above").node = Some(replacement.clone());
+            if replacement.public != node.public {
+                log_line(
+                    false,
+                    &format!("[{name}/{}]", replacement.name),
+                    &format!(
+                        "organism: replaced on public port {}, since {} was taken",
+                        replacement.public, node.public
+                    ),
+                );
+                self.record_port(name);
+            }
             self.supervise(name.to_string(), replacement);
             self.changed.notify_one();
         }

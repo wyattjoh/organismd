@@ -862,7 +862,7 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
     // Prefix.
     bucket.put(
         "_organism/apps/shop.json",
-        r#"{"app":{"name":"shop","hosts":["shop.test"]},"deleting":true}"#,
+        r#"{"app":{"name":"shop","hosts":["shop.test"]},"generation":0,"port":1,"deleting":true}"#,
     );
     bucket.put("shop/leftover", "data");
 

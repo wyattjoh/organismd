@@ -260,9 +260,75 @@ fn a_commit_keeps_the_nodes_port() {
         assert_eq!(node["publicPort"], first["publicPort"], "{node}");
         let port = first["publicPort"].as_u64().unwrap() as u16;
         wait_until("the Node to serve the Commit", NODE_TIMEOUT, || {
-            (get_body(port) == greeting).then_some(())
+            (try_get_body(port).as_deref() == Some(greeting)).then_some(())
         });
     }
+}
+
+/// The public port the App's Registry record names.
+fn recorded_port(bucket: &TestBucket, app: &str) -> Option<u64> {
+    let record: Value =
+        serde_json::from_str(&bucket.get(&format!("_organism/apps/{app}.json"))?).ok()?;
+    record["port"].as_u64()
+}
+
+#[test]
+fn a_restarted_daemon_starts_each_node_on_its_recorded_port() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let data = tempfile::TempDir::new().unwrap();
+    let config = || DaemonConfig {
+        data_dir: Some(data.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let mut first = harness.daemon_with(&bucket, config());
+    let kept = only_node(&create_app(&first, "kept"))["publicPort"]
+        .as_u64()
+        .unwrap();
+    let taken = only_node(&create_app(&first, "taken"))["publicPort"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(recorded_port(&bucket, "kept"), Some(kept));
+    assert_eq!(recorded_port(&bucket, "taken"), Some(taken));
+    deploy(&harness, &bucket, "kept");
+    wait_until("the Node to serve", NODE_TIMEOUT, || {
+        try_get_body(kept as u16).filter(|body| body.contains("hello from celld"))
+    });
+    first.stop();
+
+    // Something else holds one App's port while organismd is down.
+    let _squatter = TcpListener::bind(("127.0.0.1", taken as u16)).unwrap();
+    let second = harness.daemon_with(&bucket, config());
+    let node = wait_until("the restored Nodes", NODE_TIMEOUT, || {
+        let (_, kept_app) = second.request("GET", "/apps/kept", None);
+        let (_, taken_app) = second.request("GET", "/apps/taken", None);
+        let kept_node = kept_app["nodes"].get(0)?.clone();
+        let taken_node = taken_app["nodes"].get(0)?.clone();
+        (kept_node["running"] == true && taken_node["running"] == true)
+            .then_some((kept_node, taken_node))
+    });
+    let (kept_node, taken_node) = node;
+    assert_eq!(kept_node["publicPort"], kept, "{kept_node}");
+    assert_eq!(kept_node["generation"], 0, "{kept_node}");
+    wait_until("the restored Node to serve", NODE_TIMEOUT, || {
+        try_get_body(kept as u16).filter(|body| body.contains("hello from celld"))
+    });
+
+    // The App whose port was taken starts on a new one and records it.
+    let moved = taken_node["publicPort"].as_u64().unwrap();
+    assert_ne!(moved, taken, "{taken_node}");
+    assert_eq!(taken_node["error"], Value::Null, "{taken_node}");
+    wait_until("the new port in the Registry", NODE_TIMEOUT, || {
+        (recorded_port(&bucket, "taken") == Some(moved)).then_some(())
+    });
+    assert_eq!(recorded_port(&bucket, "kept"), Some(kept));
+    let logs = second.logs();
+    assert!(
+        logs.contains(&format!(
+            "[taken/0] organism: started on public port 127.0.0.1:{moved}, since {taken} was taken"
+        )),
+        "{logs}"
+    );
 }
 
 #[test]
@@ -597,6 +663,21 @@ fn deploy(harness: &Harness, bucket: &TestBucket, app: &str) {
         .output()
         .unwrap();
     assert!(deployed.status.success(), "celld deploy: {deployed:?}");
+}
+
+/// The body of a 200 answer to `GET /` on `port`, or `None` while the Node
+/// doesn't answer that way yet.
+fn try_get_body(port: u16) -> Option<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: hello.test\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    head.starts_with("HTTP/1.1 200").then(|| body.to_string())
 }
 
 fn get_body(port: u16) -> String {
