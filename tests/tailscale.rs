@@ -1512,7 +1512,11 @@ fn the_api_service_serves_the_api_behind_its_bearer_token() {
     );
 
     // No App may take its name; other Apps get services beside it.
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": API_SERVICE })));
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": API_SERVICE, "hosts": [] })),
+    );
     assert_eq!(status, 409, "{body}");
     assert!(
         body["error"].as_str().unwrap().contains("API Service"),
