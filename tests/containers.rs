@@ -303,7 +303,7 @@ fn a_commit_whose_containers_outgrow_the_nodes_is_refused() {
         &daemon,
         json!({ "name": "small", "hosts": ["small.test"], "memoryMb": 512 }),
     );
-    // basic is 1024 MB, more than the App's Nodes have.
+    // basic is 1024 MB, more than the App's Node has.
     let artifact = stage(
         &daemon,
         boxed(

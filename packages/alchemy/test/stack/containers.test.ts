@@ -246,7 +246,7 @@ describe("a Container an Organism can't run", () => {
       "an instance type larger than the App's memory",
       `{ image: "docker.io/library/busybox:1.37", instanceType: "basic" }`,
       { memoryMb: 1024 },
-      "its Nodes have 1024 MB of memory each, but Container Web's instance type basic needs 1280 MB",
+      "its Node has 1024 MB of memory, but Container Web's instance type basic needs 1280 MB",
     ],
   ];
   for (const [what, container, options, message] of cases) {
