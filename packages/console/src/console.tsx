@@ -149,11 +149,13 @@ const Shell = ({
           </header>
           <Divider />
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
-            {app ? (
-              <AppDetail app={app} status={status} />
-            ) : (
-              <Overview status={status} section={section} onSelect={onSelect} />
-            )}
+            <div className="mx-auto w-full max-w-[1200px]">
+              {app ? (
+                <AppDetail app={app} status={status} />
+              ) : (
+                <Overview status={status} section={section} onSelect={onSelect} />
+              )}
+            </div>
           </div>
         </div>
       </div>
