@@ -239,6 +239,9 @@ struct Entry {
     managed_by: Option<ManagedBy>,
     /// The App's one Node, once started.
     node: Option<Arc<Node>>,
+    /// Why a restored App's Node could not start; retried with the crash
+    /// backoff until it does.
+    start_error: Option<String>,
     deletion: Deletion,
     created: u64,
     /// The generation of the App's Node; see [`Record::generation`].
@@ -316,6 +319,9 @@ pub struct AppView {
     pub next_cleanup_retry: Option<u64>,
     /// Time left on that monotonic timer, in milliseconds.
     pub cleanup_retry_remaining_ms: Option<u64>,
+    /// Why a restored App's Node could not start, while it is retried.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_error: Option<String>,
     /// The Version of the App's last Commit.
     pub version: Option<String>,
     /// The Artifact that Commit deployed; `null` when the Version was
@@ -465,8 +471,8 @@ impl Supervisor {
             let apps = self.apps.lock().unwrap();
             conflict(&apps, &app.name)?;
             self.check_budget(&apps, &app)?;
-            (self.pick_public_port(&allocated_ports(&apps), None))
-                .map_err(|error| Error::Conflict(format!("App {}: {error:#}", app.name)))?
+            self.pick_public_port(&allocated_ports(&apps), None)
+                .map_err(|error| start_failed(&app.name, error))?
                 .port()
         };
         let name = app.name.clone();
@@ -588,11 +594,14 @@ impl Supervisor {
             match self.start_node(&mut apps, &name) {
                 Ok(()) => println!("organismd: restored App {name}"),
                 Err(error) => {
-                    apps.remove(&name);
-                    eprintln!(
-                        "organismd: could not restore App {name}: {}",
-                        error.message()
-                    );
+                    // Kept, with the error in status, and retried like a
+                    // Node that failed to restart.
+                    let message = error.message();
+                    eprintln!("organismd: could not restore App {name}: {message}");
+                    let entry = apps.get_mut(&name).expect("tracked");
+                    entry.start_error = Some(message);
+                    self.retry_start(name, entry.created);
+                    self.changed.notify_one();
                 }
             }
         }
@@ -633,7 +642,7 @@ impl Supervisor {
         let port = apps[name].port;
         let node = Arc::new(
             self.spawn_node(apps, name, 0, Some(port))
-                .map_err(Error::Internal)?,
+                .map_err(|error| start_failed(name, error))?,
         );
         if node.public.port() != port {
             log_line(
@@ -645,12 +654,60 @@ impl Supervisor {
                 ),
             );
         }
-        apps.get_mut(name).expect("tracked").node = Some(node.clone());
+        let entry = apps.get_mut(name).expect("tracked");
+        entry.node = Some(node.clone());
+        entry.start_error = None;
         if node.public.port() != port {
             self.record_port(name);
         }
         self.supervise(name.to_string(), node);
         Ok(())
+    }
+
+    /// Starts the Node of the restored App `name` (of incarnation `created`)
+    /// that failed to start, after the crash backoff, until it starts or the
+    /// App is gone, deleted, or has a Node by other means.
+    fn retry_start(self: &Arc<Self>, name: String, created: u64) {
+        let supervisor = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut backoff = Backoff::default();
+            loop {
+                tokio::time::sleep(backoff.delay(None, Duration::ZERO)).await;
+                let Some(supervisor) = supervisor.upgrade() else {
+                    return;
+                };
+                if supervisor.registry.fence().is_cancelled() {
+                    return;
+                }
+                let mut apps = supervisor.apps.lock().unwrap();
+                if supervisor.closing.load(Ordering::SeqCst) {
+                    return;
+                }
+                let waiting = apps.get(&name).is_some_and(|entry| {
+                    entry.created == created
+                        && entry.deletion == Deletion::Live
+                        && entry.node.is_none()
+                });
+                if !waiting {
+                    return;
+                }
+                match supervisor.start_node(&mut apps, &name) {
+                    Ok(()) => {
+                        println!("organismd: restored App {name}");
+                        drop(apps);
+                        supervisor.changed.notify_one();
+                        supervisor.publish_services();
+                        return;
+                    }
+                    Err(error) => {
+                        let message = error.message();
+                        eprintln!("organismd: could not restore App {name}: {message}");
+                        apps.get_mut(&name).expect("checked above").start_error = Some(message);
+                        supervisor.changed.notify_one();
+                    }
+                }
+            }
+        });
     }
 
     /// Points the App's service at its Node's new public port, then writes
@@ -1618,11 +1675,7 @@ impl Supervisor {
             .starting_at(start)
             .filter(|port| Some(*port) != keep)
             .find_map(|port| free_port(port, allocated))
-            .with_context(|| {
-                format!(
-                    "celld.portRange {range} has no free port: other Nodes hold or other processes bind every one"
-                )
-            })
+            .ok_or_else(|| PortsExhausted(range).into())
     }
 
     /// The environment a Node of `app` starts with: the App's own, its share
@@ -1715,6 +1768,7 @@ impl Entry {
             app: record.app,
             managed_by: record.managed_by,
             node: None,
+            start_error: None,
             deletion: if record.deleting {
                 Deletion::Pending
             } else {
@@ -1785,6 +1839,7 @@ impl Entry {
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,
             cleanup_retry_remaining_ms,
+            start_error: self.start_error.clone(),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             port: self.public_port(),
@@ -1825,17 +1880,46 @@ fn node_setting(node: &Node, key: &str) -> Option<u64> {
         .and_then(|(_, value)| value.parse().ok())
 }
 
-/// Every public port a Node holds, including the Nodes of an App being
-/// deleted, until its entry is gone.
+/// Every port a Node holds, including the Nodes of an App being deleted,
+/// until its entry is gone, and the public port each live App's Registry
+/// record names, so a Node not started yet, during a restore or while its
+/// start is retried, keeps its port.
 fn allocated_ports(apps: &BTreeMap<String, Entry>) -> HashSet<u16> {
     apps.values()
         .flat_map(|entry| {
+            let recorded = (entry.deletion == Deletion::Live).then_some(entry.port);
             entry
                 .node
                 .iter()
                 .flat_map(|node| [node.public.port(), node.operator_port()])
+                .chain(recorded)
         })
         .collect()
+}
+
+/// `celld.portRange` has no port left for a Node.
+#[derive(Debug)]
+struct PortsExhausted(PortRange);
+
+impl std::fmt::Display for PortsExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "celld.portRange {} has no free port: other Nodes hold or other processes bind every one",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PortsExhausted {}
+
+/// A Node of App `name` that could not start: a conflict when the port
+/// range is exhausted, which the operator resolves, else an internal error.
+fn start_failed(name: &str, error: anyhow::Error) -> Error {
+    match error.downcast_ref::<PortsExhausted>() {
+        Some(exhausted) => Error::Conflict(format!("App {name}: {exhausted}")),
+        None => Error::Internal(error),
+    }
 }
 
 /// How many ports the kernel may offer that another Node already holds.

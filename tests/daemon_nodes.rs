@@ -458,6 +458,63 @@ fn an_exhausted_port_range_fails_only_the_node_that_needs_a_port() {
 }
 
 #[test]
+fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let data = tempfile::TempDir::new().unwrap();
+    let (first, last) = free_pair();
+    let config = || DaemonConfig {
+        data_dir: Some(data.path().to_path_buf()),
+        port_range: Some((first, last)),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    // "alpha" restores first, so its fallback would reach "beta"'s port
+    // before beta's Node starts, were recorded ports not counted as taken.
+    let stuck = only_node(&create_app(&daemon, "alpha"))["publicPort"]
+        .as_u64()
+        .unwrap();
+    let kept = only_node(&create_app(&daemon, "beta"))["publicPort"]
+        .as_u64()
+        .unwrap();
+    daemon.stop();
+
+    // Something else holds alpha's port while organismd is down, and beta
+    // holds the range's only other one.
+    let squatter = TcpListener::bind(("127.0.0.1", stuck as u16)).unwrap();
+    let daemon = harness.daemon_with(&bucket, config());
+    let range = format!("celld.portRange {first}-{last} has no free port");
+    let app = wait_until("alpha to report its start error", NODE_TIMEOUT, || {
+        let (status, app) = daemon.request("GET", "/apps/alpha", None);
+        (status == 200 && (app["startError"].as_str()).is_some_and(|error| error.contains(&range)))
+            .then_some(app)
+    });
+    assert_eq!(app["nodes"], json!([]), "{app}");
+    assert_eq!(app["port"], stuck, "{app}");
+    let (_, status) = daemon.request("GET", "/status", None);
+    let listed = (status["apps"].as_array().unwrap().iter())
+        .find(|app| app["name"] == "alpha")
+        .unwrap_or_else(|| panic!("alpha is missing from status: {status}"));
+    assert!(listed["startError"].is_string(), "{listed}");
+    let (_, beta) = daemon.request("GET", "/apps/beta", None);
+    let node = only_node(&beta);
+    assert_eq!(node["publicPort"], kept, "{node}");
+    assert_eq!(node["running"], true, "{node}");
+    assert_eq!(beta.get("startError"), None, "{beta}");
+
+    // Once its port is free again, the retried start takes it.
+    drop(squatter);
+    let app = wait_until("alpha to start on its port", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/alpha", None);
+        (app["nodes"].get(0)?["running"] == true).then_some(app)
+    });
+    assert_eq!(only_node(&app)["publicPort"], stuck, "{app}");
+    assert_eq!(app.get("startError"), None, "{app}");
+    assert_eq!(recorded_port(&bucket, "alpha"), Some(stuck));
+    assert_eq!(recorded_port(&bucket, "beta"), Some(kept));
+}
+
+#[test]
 fn a_taken_operator_port_is_not_mistaken_for_another_process() {
     let harness = Harness::start();
     let bucket = harness.bucket();

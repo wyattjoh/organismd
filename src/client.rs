@@ -55,6 +55,7 @@ struct App {
     deleting: bool,
     cleanup_error: Option<String>,
     cleanup_retry_remaining_ms: Option<u64>,
+    start_error: Option<String>,
     version: Option<String>,
     #[serde(default)]
     converged: bool,
@@ -403,10 +404,14 @@ fn node_table(apps: &[App]) -> String {
 fn node_errors(apps: &[App]) -> String {
     apps.iter()
         .flat_map(|app| {
-            app.nodes.iter().filter_map(move |node| {
-                let error = node.error.as_ref()?;
-                Some(format!("{}/{}: {error}\n", app.name, node.name))
-            })
+            let start = (app.start_error.as_ref())
+                .map(|error| format!("{}: start failed: {error}\n", app.name));
+            start
+                .into_iter()
+                .chain(app.nodes.iter().filter_map(move |node| {
+                    let error = node.error.as_ref()?;
+                    Some(format!("{}/{}: {error}\n", app.name, node.name))
+                }))
         })
         .collect()
 }
