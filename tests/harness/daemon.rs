@@ -50,6 +50,9 @@ pub struct DaemonConfig {
     pub containers: Option<Value>,
     /// `celld.deployTimeoutSeconds`; unset keeps organismd's default.
     pub deploy_timeout_seconds: Option<u64>,
+    /// `celld.portRange` as its first and last port; unset keeps
+    /// organismd's default.
+    pub port_range: Option<(u16, u16)>,
     /// Also append organismd's log lines to this file, for a process other
     /// than the test, such as the Alchemy stack tests, to read.
     pub log_file: Option<PathBuf>,
@@ -76,6 +79,7 @@ impl Default for DaemonConfig {
             env: Vec::new(),
             containers: None,
             deploy_timeout_seconds: None,
+            port_range: None,
             log_file: None,
             tailscale: None,
             data_dir: None,
@@ -242,6 +246,9 @@ impl Harness {
         }
         if let Some(timeout) = config.deploy_timeout_seconds {
             body["celld"]["deployTimeoutSeconds"] = json!(timeout);
+        }
+        if let Some((first, last)) = config.port_range {
+            body["celld"]["portRange"] = json!({ "first": first, "last": last });
         }
         if let Some(ttl) = config.lease_ttl_seconds {
             body["lease"] = json!({ "ttlSeconds": ttl });

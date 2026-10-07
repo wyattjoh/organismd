@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, Shutdown, log_line};
-use crate::config::Budget;
+use crate::config::{Budget, PortRange};
 use crate::lease;
 use crate::registry::{self, Record, Registry};
 use crate::secrets::{self, Broker, Issued};
@@ -194,6 +194,8 @@ pub struct Supervisor {
     organism_id: String,
     data_dir: PathBuf,
     budget: Budget,
+    /// Where every Node's public port comes from.
+    port_range: PortRange,
     registry: Registry,
     /// Each App's Brokered secrets and App tokens.
     secrets: Arc<Broker>,
@@ -395,6 +397,7 @@ impl Supervisor {
             organism_id: String::new(),
             data_dir,
             budget,
+            port_range: PortRange::default(),
             registry,
             secrets,
             apps: Mutex::new(BTreeMap::new()),
@@ -408,6 +411,12 @@ impl Supervisor {
             created: AtomicU64::new(0),
             tailscale: None,
         }
+    }
+
+    /// Picks every Node's public port from `range`.
+    pub fn with_port_range(mut self, range: PortRange) -> Self {
+        self.port_range = range;
+        self
     }
 
     /// Reports `id` as the Organism's id.
@@ -456,8 +465,8 @@ impl Supervisor {
             let apps = self.apps.lock().unwrap();
             conflict(&apps, &app.name)?;
             self.check_budget(&apps, &app)?;
-            free_loopback_port(&allocated_ports(&apps))
-                .map_err(Error::Internal)?
+            (self.pick_public_port(&allocated_ports(&apps), None))
+                .map_err(|error| Error::Conflict(format!("App {}: {error:#}", app.name)))?
                 .port()
         };
         let name = app.name.clone();
@@ -1559,10 +1568,7 @@ impl Supervisor {
         if let Some(port) = keep {
             ports.remove(&port);
         }
-        let public = match keep.and_then(|port| free_port(port, &ports)) {
-            Some(public) => public,
-            None => free_loopback_port(&ports)?,
-        };
+        let public = self.pick_public_port(&ports, keep)?;
         ports.insert(public.port());
         let internal = free_loopback_port(&ports)?;
         let mut node = self.celld.spawn(NodeSpec {
@@ -1580,6 +1586,43 @@ impl Supervisor {
         })?;
         node.restarts = restarts;
         Ok(node)
+    }
+
+    /// A public port for a Node from `celld.portRange`: `keep` while it is
+    /// in the range, no other Node holds it and nothing else is bound to it,
+    /// else the next free port after it, or after a random one for a Node
+    /// with no port to keep, so daemons sharing a host rarely pick alike.
+    fn pick_public_port(
+        &self,
+        allocated: &HashSet<u16>,
+        keep: Option<u16>,
+    ) -> anyhow::Result<SocketAddr> {
+        let range = self.port_range;
+        if let Some(public) = keep
+            .filter(|port| range.contains(*port))
+            .and_then(|port| free_port(port, allocated))
+        {
+            return Ok(public);
+        }
+        let start = match keep {
+            Some(port) => port.wrapping_add(1),
+            None => {
+                let mut bytes = [0; 2];
+                getrandom::getrandom(&mut bytes).context("read random bytes")?;
+                let span = u32::from(range.last - range.first) + 1;
+                let offset = u32::from(u16::from_ne_bytes(bytes)) % span;
+                range.first + offset as u16
+            }
+        };
+        range
+            .starting_at(start)
+            .filter(|port| Some(*port) != keep)
+            .find_map(|port| free_port(port, allocated))
+            .with_context(|| {
+                format!(
+                    "celld.portRange {range} has no free port: other Nodes hold or other processes bind every one"
+                )
+            })
     }
 
     /// The environment a Node of `app` starts with: the App's own, its share
@@ -1798,10 +1841,13 @@ fn allocated_ports(apps: &BTreeMap<String, Entry>) -> HashSet<u16> {
 /// How many ports the kernel may offer that another Node already holds.
 const PORT_ATTEMPTS: usize = 64;
 
-/// A loopback port that is free now and not allocated to any Node listener.
-/// celld binds its listeners after the first Deployment, so organismd must
-/// not hand the same port out twice meanwhile. A process outside organismd
-/// can still take a port first; supervision handles the Node's bind failure.
+/// A loopback port from the kernel's ephemeral range, for a Node's operator
+/// listener, that is free now and not allocated to any Node listener. Only
+/// public ports come from `celld.portRange`: an operator port lasts only as
+/// long as its Node process. celld binds its listeners after the first
+/// Deployment, so organismd must not hand the same port out twice
+/// meanwhile. A process outside organismd can still take a port first;
+/// supervision handles the Node's bind failure.
 fn free_loopback_port(allocated: &HashSet<u16>) -> anyhow::Result<SocketAddr> {
     for _ in 0..PORT_ATTEMPTS {
         let listener =

@@ -368,6 +368,95 @@ fn a_restart_whose_port_was_taken_moves_to_a_new_one() {
     assert!(get_body(node["publicPort"].as_u64().unwrap() as u16).contains("hello from celld"));
 }
 
+/// Two adjacent loopback ports nothing is bound to, above organismd's
+/// default `celld.portRange` and below Linux's ephemeral range, so neither
+/// another test's Nodes nor a client socket takes them.
+fn free_pair() -> (u16, u16) {
+    let seed = u64::from(std::process::id())
+        ^ u64::from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
+        );
+    (0..2700)
+        .map(|step| 30000 + ((seed + step) % 2700) as u16)
+        .find(|first| {
+            TcpListener::bind(("127.0.0.1", *first)).is_ok()
+                && TcpListener::bind(("127.0.0.1", first + 1)).is_ok()
+        })
+        .map(|first| (first, first + 1))
+        .expect("two free adjacent ports in 30000-32700")
+}
+
+#[test]
+fn an_exhausted_port_range_fails_only_the_node_that_needs_a_port() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let (first, last) = free_pair();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            port_range: Some((first, last)),
+            ..DaemonConfig::default()
+        },
+    );
+    let kept = only_node(&create_app(&daemon, "kept")).clone();
+    let stuck = only_node(&create_app(&daemon, "stuck")).clone();
+    let mut ports = [&kept, &stuck].map(|node| node["publicPort"].as_u64().unwrap() as u16);
+    ports.sort();
+    assert_eq!(ports, [first, last]);
+
+    // A third App finds no port left, and isn't created.
+    let range = format!("celld.portRange {first}-{last} has no free port");
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "third", "hosts": ["third.test"] })),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains(&range), "{body}");
+    let (status, _) = daemon.request("GET", "/apps/third", None);
+    assert_eq!(status, 404);
+
+    // A Node whose port something else takes while it restarts has nowhere
+    // to go, and says so in status; the other App's Node runs on.
+    let stuck_port = stuck["publicPort"].as_u64().unwrap();
+    let squatter = TcpListener::bind(("127.0.0.1", stuck_port as u16)).unwrap();
+    kill(stuck["pid"].as_u64().unwrap());
+    let failed = wait_until("the restart to fail", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/stuck", None);
+        let node = only_node(&app).clone();
+        node["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(&range))
+            .then_some(node)
+    });
+    assert_eq!(failed["running"], false, "{failed}");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("restart failed: "),
+        "{failed}"
+    );
+    let (_, app) = daemon.request("GET", "/apps/kept", None);
+    let node = only_node(&app);
+    assert_eq!(node["pid"], kept["pid"], "{node}");
+    assert_eq!(node["running"], true, "{node}");
+    assert_eq!(node["error"], Value::Null, "{node}");
+
+    // Once the port is free again, the retried restart takes it back.
+    drop(squatter);
+    let node = wait_until("the Node to restart on its port", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/stuck", None);
+        let node = only_node(&app).clone();
+        (node["pid"] != stuck["pid"] && node["running"] == true).then_some(node)
+    });
+    assert_eq!(node["publicPort"], stuck_port, "{node}");
+    assert_eq!(node["error"], Value::Null, "{node}");
+}
+
 #[test]
 fn a_taken_operator_port_is_not_mistaken_for_another_process() {
     let harness = Harness::start();

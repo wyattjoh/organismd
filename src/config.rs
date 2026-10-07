@@ -122,6 +122,54 @@ pub struct CelldConfig {
     /// containers pulls, saves and uploads their images within it.
     #[serde(default = "default_deploy_timeout_seconds")]
     pub deploy_timeout_seconds: u64,
+    /// The loopback ports every Node's public port comes from. Keep it out
+    /// of the kernel's ephemeral range (`net.ipv4.ip_local_port_range`):
+    /// an outgoing connection's source port could otherwise take a Node's
+    /// port while it is down, and its Tailscale Service would then proxy to
+    /// whatever holds it.
+    #[serde(default)]
+    pub port_range: PortRange,
+}
+
+/// An inclusive range of ports.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+impl Default for PortRange {
+    /// Below Linux's default ephemeral range, 32768–60999.
+    fn default() -> Self {
+        Self {
+            first: 20000,
+            last: 29999,
+        }
+    }
+}
+
+impl PortRange {
+    pub fn contains(&self, port: u16) -> bool {
+        (self.first..=self.last).contains(&port)
+    }
+
+    /// Every port in the range once, starting at `start` (when the range
+    /// holds it) and wrapping around past `last` to `first`.
+    pub fn starting_at(&self, start: u16) -> impl Iterator<Item = u16> {
+        let start = if self.contains(start) {
+            start
+        } else {
+            self.first
+        };
+        (start..=self.last).chain(self.first..start)
+    }
+}
+
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.first, self.last)
+    }
 }
 
 /// The container engine settings. They belong to the daemon, never to an
@@ -324,6 +372,25 @@ impl Config {
         }
         if self.celld.deploy_timeout_seconds == 0 {
             bail!("celld.deployTimeoutSeconds: must be greater than 0");
+        }
+        let ports = self.celld.port_range;
+        if ports.first == 0 || ports.first > ports.last {
+            bail!(
+                "celld.portRange: must name ports first through last, with 0 < first <= last; got {ports}"
+            );
+        }
+        let listeners = [
+            ("api.listen", self.api.listen),
+            ("secrets.listen", self.secrets.as_ref().map(|s| s.listen)),
+        ];
+        for (field, listen) in listeners {
+            if let Some(listen) = listen
+                && ports.contains(listen.port())
+            {
+                bail!(
+                    "celld.portRange: {ports} overlaps {field} ({listen}); Node ports must not collide with organismd's own listeners"
+                );
+            }
         }
         self.containers.validate()?;
         if let Some(tailscale) = &self.tailscale {
@@ -614,5 +681,66 @@ mod tests {
         assert_eq!(config.secrets.unwrap().listen.port(), 7443);
         let error = Config::parse(&with("0.0.0.0:7443")).unwrap_err();
         assert!(error.to_string().starts_with("secrets.listen: "), "{error}");
+    }
+
+    #[test]
+    fn checks_the_node_port_range() {
+        let config = Config::parse(VALID).unwrap();
+        assert_eq!(config.celld.port_range, PortRange::default());
+        let with = |range: &str, extra: &str| {
+            VALID
+                .replace(
+                    r#""version": "0.6.0""#,
+                    &format!(r#""version": "0.6.0", "portRange": {range}"#),
+                )
+                .replace("\"budget\"", &format!("{extra}\"budget\""))
+        };
+        let config = Config::parse(&with(r#"{ "first": 40000, "last": 40000 }"#, "")).unwrap();
+        assert_eq!(
+            config.celld.port_range,
+            PortRange {
+                first: 40000,
+                last: 40000
+            }
+        );
+        for (range, extra, message) in [
+            (r#"{ "first": 0, "last": 10 }"#, "", "0 < first <= last"),
+            (r#"{ "first": 30, "last": 20 }"#, "", "0 < first <= last"),
+            (
+                r#"{ "first": 7000, "last": 7999 }"#,
+                r#""api": { "listen": "127.0.0.1:7000" }, "#,
+                "overlaps api.listen",
+            ),
+            (
+                r#"{ "first": 7000, "last": 7999 }"#,
+                r#""secrets": { "listen": "127.0.0.1:7999" }, "#,
+                "overlaps secrets.listen",
+            ),
+        ] {
+            let error = Config::parse(&with(range, extra)).unwrap_err().to_string();
+            assert!(
+                error.starts_with("celld.portRange: ") && error.contains(message),
+                "{error}"
+            );
+        }
+        // Next to, not in, the range.
+        Config::parse(&with(
+            r#"{ "first": 7001, "last": 7999 }"#,
+            r#""api": { "listen": "127.0.0.1:7000" }, "#,
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn walks_a_port_range_from_any_port() {
+        let range = PortRange {
+            first: 10,
+            last: 13,
+        };
+        let walk = |start| range.starting_at(start).collect::<Vec<_>>();
+        assert_eq!(walk(12), [12, 13, 10, 11]);
+        assert_eq!(walk(10), [10, 11, 12, 13]);
+        assert_eq!(walk(13), [13, 10, 11, 12]);
+        assert_eq!(walk(99), [10, 11, 12, 13]);
     }
 }

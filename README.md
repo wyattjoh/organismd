@@ -31,6 +31,8 @@ Create `organism.jsonc` (choose your own bucket and addresses):
 
 `ingress.listen` serves plain HTTP. `api.listen` enables the TCP API that Alchemy uses; every TCP request needs the bearer token from `ORGANISM_API_TOKEN`. The local `organismctl` client uses the API's Unix socket instead (by default under `$XDG_RUNTIME_DIR/organism/`, or under the user's state directory). Keep the token and bucket credentials in the environment, not the config file.
 
+Each App's Node serves it on a loopback port from `celld.portRange`, by default `{ "first": 20000, "last": 29999 }`, and keeps that port across restarts, since the App's Tailscale Service proxies to it. Keep the range below the kernel's ephemeral range (`sysctl net.ipv4.ip_local_port_range`, by default 32768-60999 on Linux): otherwise an outgoing connection can take a Node's port as its source port while the Node is down, and the Service would then reach whatever holds it. The range may not include `api.listen` or `secrets.listen`, and must hold a port for every App; when it runs out, creating an App is refused and a Node that has to move reports the error in `organismctl status` until a port frees up.
+
 ```sh
 devenv shell
 export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... ORGANISM_API_TOKEN=...

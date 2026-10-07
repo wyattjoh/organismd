@@ -139,6 +139,7 @@ async fn serve(
             secrets,
         )
         .with_organism_id(config.organism_id())
+        .with_port_range(config.celld.port_range)
         .with_tailscale(tailscaled.clone()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.
