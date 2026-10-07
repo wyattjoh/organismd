@@ -100,11 +100,11 @@ organismd edits neither the tailnet policy nor its devices; the operator sets bo
 | `conflict` | a service of that name exists that organismd didn't define (its comment isn't organismd's marker), so organismd leaves it alone | delete that service in the admin console, or pin the App's `name` to another |
 | `error` | the definition or `tailscaled` failed; the error says why, and organismd retries | fix the cause, often a tag the client can't apply (step 1) |
 
-None of these fails a deploy: `alchemy deploy` succeeds and prints a warning naming the App, the service and its state when it is `awaitingApproval`, `conflict` or `error`. Apps behind a service receive Serve's `Tailscale-User-Login`, `Tailscale-User-Name` and `Tailscale-User-Profile-Pic` headers along with `X-Forwarded-For`, `-Host` and `-Proto`.
+None of these fails a deploy: `alchemy deploy` waits up to 30 seconds for a new service to be approved, then succeeds and prints a warning naming the App, the service and its state when it is still `awaitingApproval`, or is `conflict` or `error`. Apps behind a service receive Serve's `Tailscale-User-Login`, `Tailscale-User-Name` and `Tailscale-User-Profile-Pic` headers along with `X-Forwarded-For`, `-Host` and `-Proto`.
 
 **An App that declares no Hosts is reachable only through its service.** If Tailscale is later removed from the config, organismd still restores the App, but nothing routes to it until it gets a Host (`organismctl app update APP_NAME --host ...`, or `hosts` in its stack, which `alchemy plan` then requires).
 
-**Losing the node's state (the data directory, or `<dataDir>/tailscale`) makes the next start join as a new device.** The old device is tagged and not ephemeral, so it stays in the tailnet, offline, and the new one's hostname gains a `-N` suffix. organismd can't delete it (the client has no `devices:core` scope); remove the stale device in the Tailscale admin console's Machines page, then rename the new one if you want the plain hostname back. The services keep their definitions and addresses, and the new node hosts them once approved.
+**Losing the node's state (the data directory, or `<dataDir>/tailscale`) makes the next start join as a new device.** The old device is tagged and not ephemeral, so it stays in the tailnet, offline, and the new one's hostname gains a `-N` suffix. organismd can't delete it (the client has no `devices:core` scope); remove the stale device in the Tailscale admin console, then rename the new one if you want the plain hostname back. The services keep their definitions and addresses, and the new node hosts them once approved.
 
 ## Manage an existing App
 

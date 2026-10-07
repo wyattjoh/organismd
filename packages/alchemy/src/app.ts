@@ -224,10 +224,15 @@ export const serviceNotice = (id: string, service: AppService | undefined) => {
 
 /**
  * How long a deploy waits for organismd to settle the App's service: to know
- * its URL and finish its first definition.
+ * its URL and see it defined and approved.
  */
 const SERVICE_SETTLE_MS = 30_000;
 const SERVICE_POLL_MS = 500;
+/**
+ * States a deploy waits out, since a tailnet with an approval rule usually
+ * approves a new service within seconds.
+ */
+const UNSETTLED = new Set(["defining", "awaitingApproval"]);
 
 const configOf = (props: Resolved) => ({
   hosts: props.hosts ?? [],
@@ -336,8 +341,9 @@ export const AppLive = () =>
       });
 
       /**
-       * The App's service once organismd knows its URL and has tried to
-       * define it, or as it stands after {@link SERVICE_SETTLE_MS}. A
+       * The App's service once organismd knows its URL and it is neither
+       * `defining` nor `awaitingApproval`, or as it stands after
+       * {@link SERVICE_SETTLE_MS}. A
        * service that never serves doesn't fail the deploy.
        */
       const settledService = Effect.fn(function* (name: string) {
@@ -345,7 +351,7 @@ export const AppLive = () =>
         for (
           let waited = 0;
           service !== undefined &&
-          (service.url === undefined || service.state === "defining") &&
+          (service.url === undefined || UNSETTLED.has(service.state)) &&
           waited < SERVICE_SETTLE_MS;
           waited += SERVICE_POLL_MS
         ) {

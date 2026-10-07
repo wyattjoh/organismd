@@ -44,7 +44,7 @@ organismd automates none of these; confirm them with the user before relying on 
 - `conflict`: someone else's service holds the name; organismd leaves it alone. Delete it or pin another `name`.
 - `error`: the latest error says why (often a tag the client can't apply); organismd retries.
 
-None of these fails a deploy. `alchemy deploy` succeeds and warns, naming the state, when the service is `awaitingApproval`, `conflict` or `error`; report that warning to the user rather than treating the deploy as fully verified.
+None of these fails a deploy. `alchemy deploy` waits up to 30 seconds for approval, then succeeds and warns, naming the state, when the service is still `awaitingApproval`, or is `conflict` or `error`; report that warning to the user rather than treating the deploy as fully verified.
 
 ## Hazards
 
