@@ -35,9 +35,19 @@ const env = {
   region: required("ORGANISM_TEST_S3_REGION"),
   accessKeyId: required("ORGANISM_TEST_S3_ACCESS_KEY_ID"),
   secretAccessKey: required("ORGANISM_TEST_S3_SECRET_ACCESS_KEY"),
+};
+
+/**
+ * Whether the Organism under test runs a (fake) tailnet node. The runner
+ * runs some files a second time against an Organism without Tailscale, with
+ * `ORGANISM_TEST_TAILSCALE=off` and no fake Tailscale API.
+ */
+export const tailscaleEnabled = process.env.ORGANISM_TEST_TAILSCALE !== "off";
+
+const tailscaleEnv = () => ({
   tailscaleApi: required("ORGANISM_TEST_TAILSCALE_API"),
   tailscaleToken: required("ORGANISM_TEST_TAILSCALE_TOKEN"),
-};
+});
 
 /**
  * A name no other test shares.
@@ -72,8 +82,9 @@ export const api = async (
  * defined, or `undefined` when it isn't.
  */
 export const tailscaleService = async (name: string): Promise<any> => {
-  const response = await fetch(`${env.tailscaleApi}/api/v2/tailnet/-/services/${name}`, {
-    headers: { authorization: `Bearer ${env.tailscaleToken}` },
+  const tailnet = tailscaleEnv();
+  const response = await fetch(`${tailnet.tailscaleApi}/api/v2/tailnet/-/services/${name}`, {
+    headers: { authorization: `Bearer ${tailnet.tailscaleToken}` },
   });
   return response.status === 404 ? undefined : response.json();
 };
@@ -83,9 +94,10 @@ export const tailscaleService = async (name: string): Promise<any> => {
  * the fake Tailscale API, as someone other than organismd would.
  */
 export const putTailscaleService = async (name: string, definition?: Record<string, unknown>) => {
-  await fetch(`${env.tailscaleApi}/api/v2/tailnet/-/services/${name}`, {
+  const tailnet = tailscaleEnv();
+  await fetch(`${tailnet.tailscaleApi}/api/v2/tailnet/-/services/${name}`, {
     method: definition === undefined ? "DELETE" : "PUT",
-    headers: { authorization: `Bearer ${env.tailscaleToken}` },
+    headers: { authorization: `Bearer ${tailnet.tailscaleToken}` },
     body: definition === undefined ? undefined : JSON.stringify({ name, ...definition }),
   });
 };
