@@ -11,7 +11,7 @@ One organismd together with the bucket it owns and every App it runs.
 _Avoid_: cluster, instance, installation
 
 **organismd**:
-The long-running daemon that supervises Nodes, routes traffic, and serves the API for organismctl and Alchemy.
+The long-running daemon that supervises Nodes and serves the API for organismctl and Alchemy. App requests never pass through it.
 _Avoid_: server, agent, controller
 
 **organismctl**:
@@ -25,11 +25,11 @@ _Avoid_: bucket lock
 ### Apps and their parts
 
 **App**:
-A named, isolated application that an Organism runs, owning exactly one Fleet, one Prefix, and a set of Hosts.
+A named, isolated application that an Organism runs, owning exactly one Fleet, one Prefix, and one Node.
 _Avoid_: project, service, tenant, site
 
 **Fleet**:
-celld's term for every Node sharing one Prefix; in an Organism each App has exactly one.
+celld's term for every Node sharing one Prefix; in an Organism each App has exactly one, holding a single Node except briefly during a Roll.
 _Avoid_: cluster, pool
 
 **Node**:
@@ -44,13 +44,9 @@ _Avoid_: namespace, folder, path
 The Organism's authoritative record of which Apps exist and how they are configured.
 _Avoid_: config, catalog, inventory
 
-**Host**:
-A hostname an App claims so that Ingress routes its requests to that App.
-_Avoid_: domain, route, vhost
-
-**Ingress**:
-The Organism's single front door that routes each request to an App by its Host.
-_Avoid_: proxy, gateway, load balancer, router
+**Roll**:
+Replacing an App's Node with a new one because the App's configuration changed, keeping the old Node serving until the new one is healthy. A Commit changes what a Node serves without a Roll.
+_Avoid_: restart, redeploy, rollout
 
 ### Code and deployments
 
@@ -119,9 +115,13 @@ A single-use, pre-authorized key carrying the node's tags, minted from the Clien
 _Avoid_: join token, login key
 
 **Service**:
-An App's Tailscale Service, `svc:<app name>`, which organismd defines, serves from the Tailnet node by proxying to Ingress, and advertises, in that order; its comment is organismd's ownership marker naming the Organism and App. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes the Service with it; a clean stop only drains it.
+An App's Tailscale Service, `svc:<app name>`, which organismd defines, serves from the Tailnet node by proxying directly to the App's Node, and advertises, in that order; its comment is organismd's ownership marker naming the Organism and App. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes the Service with it; a clean stop only drains it.
 _Avoid_: VIP service, tailnet App, endpoint
 
 **Service name**:
-`<app name>.<MagicDNS suffix>`, the Host that Serve sends for an App's Service and that Ingress always routes to that App, alongside its declared Hosts.
-_Avoid_: tailnet Host, MagicDNS name
+`<app name>.<MagicDNS suffix>`, the HTTPS address clients use to reach an App through its Service. A Replacement gets a new one.
+_Avoid_: tailnet Host, MagicDNS name, Host
+
+**API Service**:
+The optional Tailscale Service, named in organismd's configuration, that exposes the Organism API over HTTPS. It carries only the API, never App requests.
+_Avoid_: control Service, API endpoint

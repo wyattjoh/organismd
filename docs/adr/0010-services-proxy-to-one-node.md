@@ -1,0 +1,25 @@
+---
+status: accepted
+---
+
+# Services proxy straight to an App's single Node; Ingress and Hosts are removed
+
+Ingress kept organismd in every App request to do Host routing and round-robin across an App's Nodes. Tailscale Serve proxies each Service port to exactly one backend and does no health checking, so a Service can't replace that round-robin. We removed Ingress and Hosts, and an App now runs exactly one Node. Its Service, `svc:<app>`, proxies HTTPS 443 straight to that Node's loopback public port. organismd stays out of the request path. An Organism without Tailscale exposes the Node's loopback port for an external ingress, which the operator runs.
+
+## Considered Options
+
+- **One active target among several Nodes.** celld forwards each call to the Node that owns the cell, so pointing a Service at one Node is correct. But extra Nodes on one host add no protection against losing that host, and organismd would have to move the target. Not worth the moving parts for a single device.
+- **A per-App round-robin proxy in organismd.** Keeps celld's recommended load balancing, but it is Ingress without Host routing and keeps organismd in the request path.
+- **Keeping Ingress for Organisms without Tailscale.** Keeps Host routing alive for one mode; an external ingress pointed at the Node's port covers it.
+- **A stable alias Service name that a Replacement takes over.** Would bring back claim and conflict rules. The Service name stays tied to the App name instead.
+
+## Consequences
+
+- Every write waits for the bucket: a lone celld Node has no peer to hold a copy. In celld's own measurement that is about 600 ms per write, versus about 25 ms with a second Node. Nothing takes over the App's cells while a crashed Node restarts.
+- A Replacement gets a new Service URL. The newest-claim Host cutover in ADR 0007 no longer exists.
+- A configuration change Rolls the App: a new Node (`<app>.<generation>`, its own data directory and port) starts while the old one serves, briefly exceeding the memory budget. Once the new Node is healthy, organismd swaps the Serve target in place and retires the old Node with a handoff. A request arriving at the instant of the swap can get a 503. A Node that is not healthy within `celld.rollTimeoutSeconds` is stopped and the old Node keeps serving.
+- A Node's public port lasts for the life of that Node: crash restarts and Commits keep it, and a Roll changes it. An external ingress must follow the new port after each Roll.
+- A Service stays advertised while its Node is unhealthy, so clients get Serve's 502. A clean stop or App deletion unadvertises, stops the Node so celld finishes the requests it accepted, and only then clears the Serve config.
+- An optional API Service, named in `tailscale.apiService`, exposes `api.listen` over HTTPS 443. The bearer token still applies.
+- The tailscaled minimum rises to 1.98.9 for the Serve and Services fixes in TS-2026-005, TS-2026-007 and TS-2026-008.
+- Tailscale Services are limited to 10 per user unless sales raises it. Each App and the API Service use one.

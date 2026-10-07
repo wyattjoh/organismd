@@ -15,7 +15,7 @@ An Organism that should be reachable on a tailnet needs a Tailscale node that ca
 
 ## Consequences
 
-- `tailscaled` is a runtime dependency only for an Organism with a `tailscale` config. The devenv pins it, and organismd refuses one older than 1.94 at start, the way it refuses a mismatched celld. LocalAPI is not a stability-guaranteed interface; the version floor and pin bound that risk.
+- `tailscaled` is a runtime dependency only for an Organism with a `tailscale` config. The devenv pins it, and organismd refuses one older than 1.94 at start ([ADR 0010](0010-services-proxy-to-one-node.md) raises this to 1.98.9), the way it refuses a mismatched celld. LocalAPI is not a stability-guaranteed interface; the version floor and pin bound that risk.
 - `tailscaled` runs only while organismd holds the Bucket lease: it starts after the lease is taken, is killed with every Node when the fence fires, and stops after the Nodes drain on a clean stop. A `tailscaled` that exits on its own starts again with the Nodes' restart backoff.
 - The node's identity is in the data directory, not the bucket, so a replacement host joins as a new device. Losing the state directory does too: the old device, tagged and not ephemeral, stays in the tailnet and the new one gets a `-N` hostname suffix. The OAuth client has no `devices:core` scope (least privilege), so the operator removes the stale device in the admin console.
 - The socket lives outside the data directory because a deep data directory overflows `sun_path` (104 bytes on macOS, 108 on Linux) and `tailscaled` fails with `bind: invalid argument`. organismd refuses a socket path that would still overflow, and one another user owns, since the runtime directory may be shared.
