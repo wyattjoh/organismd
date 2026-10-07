@@ -266,6 +266,14 @@ async fn serve(
     .await;
 
     if !fence.is_cancelled() {
+        // The tailnet sends no new requests, while Serve keeps proxying
+        // those on their way until the Nodes have finished them.
+        if let Some(tailscaled) = &tailscaled {
+            tokio::select! {
+                () = tailscaled.unadvertise() => {}
+                _ = fence.cancelled() => {}
+            }
+        }
         println!("organismd: stopping every Node");
         // A drain that outlasts the lease becomes a kill.
         tokio::select! {

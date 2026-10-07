@@ -839,17 +839,21 @@ impl Supervisor {
 
     /// Tells the tailnet node which Apps are live, so each, and only those,
     /// has a service, which tags each App's service carries, and the port of
-    /// the App's Node it proxies to. Called without the `apps` lock held.
+    /// the App's Node it proxies to, and which Apps' deletes are running, so
+    /// their services drain. Called without the `apps` lock held.
     pub(crate) fn publish_services(&self) {
         let Some(tailscale) = &self.tailscale else {
             return;
         };
+        // An App whose delete is running drains: its Node may still be
+        // finishing requests Serve proxied to it.
         let apps = (self.apps.lock().unwrap().values())
-            .filter(|entry| entry.deletion == Deletion::Live)
+            .filter(|entry| matches!(entry.deletion, Deletion::Live | Deletion::Active))
             .map(|entry| {
                 let service = AppService {
                     tags: (entry.app.tailscale.as_ref()).map(|tailscale| tailscale.tags.clone()),
                     port: entry.public_port(),
+                    draining: entry.deletion == Deletion::Active,
                 };
                 (entry.app.name.clone(), service)
             })
@@ -1040,15 +1044,22 @@ impl Supervisor {
             return Err(error);
         }
         // The Node goes and the Prefix with it, so there is no one to hand
-        // ownership to.
+        // ownership to. Unadvertised first, its service keeps proxying to
+        // the Node while it finishes the requests it accepted, and is
+        // cleared only once it has stopped, by `finish_delete`.
         if let Some(node) = &node {
+            if let Some(tailscale) = &self.tailscale {
+                tailscale.unadvertise_service(name).await;
+            }
             node.stop(Shutdown::Preserve).await;
         }
         // A tombstone can commit just before the lease is lost, including
         // during the Node drain. Keep it delete-only for another authorized
         // DELETE rather than removing the Prefix under a stale lease.
+        // Once pending, the stopped Node's service no longer drains.
         if let Err(error) = state::check_for(claim.as_ref(), name, managed_by.as_ref()).await {
             self.schedule_cleanup(name, created, &error);
+            self.publish_services();
             return Err(error);
         }
 
@@ -1059,6 +1070,7 @@ impl Supervisor {
                 // The Nodes are stopped; a retried delete finishes the job.
                 drop(apps);
                 self.schedule_cleanup(name, created, &error);
+                self.publish_services();
                 return Err(error);
             }
             apps.remove(name);

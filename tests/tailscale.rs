@@ -7,7 +7,8 @@ mod harness;
 
 use std::io::{Read as _, Write as _};
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness::{
     CLIENT_SECRET, Daemon, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness, TestBucket,
@@ -816,7 +817,12 @@ export default {{
 
 fn deploy(daemon: &Daemon, name: &str, hosts: &[&str]) {
     create(daemon, name, hosts);
-    let (status, body) = daemon.request("POST", "/artifacts", Some(worker(name)));
+    commit(daemon, name, worker(name));
+}
+
+/// Stages `artifact` and Commits it to the App `name`.
+fn commit(daemon: &Daemon, name: &str, artifact: Value) {
+    let (status, body) = daemon.request("POST", "/artifacts", Some(artifact));
     assert_eq!(status, 201, "stage: {body}");
     let (status, body) = daemon.request(
         "POST",
@@ -1240,6 +1246,153 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
     assert_eq!(served, serve_config(&daemon, &["cart", "shop"]));
     assert_eq!(addrs("svc:shop"), shop);
     assert_eq!(addrs("svc:cart"), cart);
+}
+
+/// A Worker that logs when a request arrives and answers it 3 s later.
+fn slow_worker() -> Value {
+    let module = r#"
+export default {
+  async fetch() {
+    console.log("slow request accepted");
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    return new Response("finished");
+  },
+};
+"#;
+    json!({
+        "module": { "name": "worker.js", "content": module },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+/// Sends a request straight to the App `name`'s Node, as Serve proxies one,
+/// once the Node has accepted it, and answers its status, its body, and
+/// when the answer ended, in Unix milliseconds like the fake's `at`.
+fn request_in_flight(daemon: &Daemon, name: &str) -> thread::JoinHandle<(u16, String, f64)> {
+    let address = format!("127.0.0.1:{}", port(daemon, name));
+    let host = format!("{name}.{SUFFIX}");
+    let request = thread::spawn(move || {
+        let mut stream = std::net::TcpStream::connect(address).expect("connect to the Node");
+        stream.set_read_timeout(Some(JOIN_TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        let answered = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+            * 1000.0;
+        let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        (status, body.to_string(), answered)
+    });
+    daemon.wait_for_log("slow request accepted", JOIN_TIMEOUT);
+    request
+}
+
+/// When the fake first had `name` events that no longer `hold`, after the
+/// last that did.
+fn ended_at(fake: &FakeTailscaled, name: &str, holds: impl Fn(&Value) -> bool) -> f64 {
+    let events = fake.events_named(name);
+    let last = events
+        .iter()
+        .rposition(holds)
+        .unwrap_or_else(|| panic!("no {name} event ever held"));
+    events
+        .get(last + 1)
+        .and_then(|event| event["at"].as_f64())
+        .unwrap_or_else(|| panic!("the last {name} event still holds: {events:?}"))
+}
+
+/// Whether a `serve-config` or `advertise` event names `service`.
+fn names(event: &Value, service: &str) -> bool {
+    event["config"]["Services"].get(service).is_some()
+        || (event["services"].as_array()).is_some_and(|services| services.contains(&json!(service)))
+}
+
+#[test]
+fn a_clean_stop_finishes_requests_in_flight_before_clearing_the_serve_config() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut daemon =
+        harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    create(&daemon, "shop", &[]);
+    commit(&daemon, "shop", slow_worker());
+    wait_advertised(&fake, &["svc:shop"]);
+    wait_serving(data.path(), &["svc:shop"]);
+
+    // The stop unadvertises shop at once, but Serve keeps proxying to its
+    // Node until the request it accepted is answered and it has stopped.
+    let request = request_in_flight(&daemon, "shop");
+    daemon.stop();
+    let (status, body, answered) = request.join().unwrap();
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert!(body.contains("finished"), "{body}");
+    let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
+    let cleared = ended_at(&fake, "serve-config", |event| names(event, "svc:shop"));
+    assert!(
+        unadvertised < answered && answered < cleared,
+        "unadvertised at {unadvertised}, answered at {answered}, cleared at {cleared}"
+    );
+    let serving: Value =
+        serde_json::from_str(&std::fs::read_to_string(serving_file(data.path())).unwrap()).unwrap();
+    assert_eq!(serving, json!({ "config": {}, "advertise": [] }));
+    assert!(api.deletes().is_empty());
+}
+
+#[test]
+fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    create(&daemon, "shop", &[]);
+    commit(&daemon, "shop", slow_worker());
+    create(&daemon, "cart", &[]);
+    wait_advertised(&fake, &["svc:cart", "svc:shop"]);
+    wait_serving(data.path(), &["svc:cart", "svc:shop"]);
+
+    // The delete unadvertises shop at once, but Serve keeps proxying to its
+    // Node until the request it accepted is answered and it has stopped;
+    // only then is the service cleared and its definition deleted.
+    let request = request_in_flight(&daemon, "shop");
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    let (status, body, answered) = request.join().unwrap();
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert!(body.contains("finished"), "{body}");
+    let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
+    let cleared = ended_at(&fake, "serve-config", |event| names(event, "svc:shop"));
+    assert!(
+        unadvertised < answered && answered < cleared,
+        "unadvertised at {unadvertised}, answered at {answered}, cleared at {cleared}"
+    );
+    assert_eq!(api.deletes(), ["svc:shop"]);
+    assert!(api.service("svc:shop").is_none());
+
+    // cart is untouched throughout.
+    assert_eq!(advertised(&fake), ["svc:cart"]);
+    assert_eq!(
+        fake.events_named("serve-config").last().unwrap()["config"],
+        serve_config(&daemon, &["cart"])
+    );
 }
 
 /// Makes the fake node's policy approve only `services` from its next
