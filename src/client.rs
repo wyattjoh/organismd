@@ -20,6 +20,21 @@ use tokio::net::UnixStream;
 struct Status {
     apps: Vec<App>,
     host_conflicts: Vec<HostConflict>,
+    #[serde(default)]
+    tailscale: Option<Tailscale>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Tailscale {
+    enabled: bool,
+    state: Option<String>,
+    dns_name: Option<String>,
+    magic_dns_suffix: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    restarts: u32,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -181,8 +196,18 @@ async fn get(socket: &Path, path: &str) -> anyhow::Result<bytes::Bytes> {
 const SHORT_VERSION: usize = 12;
 
 fn render(status: &Status) -> String {
+    let tailscale = status
+        .tailscale
+        .as_ref()
+        .filter(|tailscale| tailscale.enabled)
+        .map(render_tailscale)
+        .unwrap_or_default();
     if status.apps.is_empty() {
-        return "No Apps.\n".to_string();
+        return ["No Apps.\n".to_string(), tailscale]
+            .into_iter()
+            .filter(|section| !section.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     let mut apps = vec![["APP", "VERSION", "CONVERGED", "HOSTS"].map(String::from)];
     for app in &status.apps {
@@ -243,11 +268,37 @@ fn render(status: &Status) -> String {
             Some(format!("{}: cleanup failed: {error}; {next}\n", app.name))
         })
         .collect();
-    [table(&apps), nodes, conflicts, errors, cleanup]
+    [table(&apps), nodes, conflicts, errors, cleanup, tailscale]
         .into_iter()
         .filter(|section| !section.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// organismd's tailnet node: its state, name, tags and tailnet, then its
+/// latest error.
+fn render_tailscale(tailscale: &Tailscale) -> String {
+    let mut line = format!(
+        "Tailscale: {}",
+        tailscale.state.as_deref().unwrap_or("unreachable")
+    );
+    if let Some(name) = &tailscale.dns_name {
+        line.push_str(&format!(" as {name}"));
+    }
+    if !tailscale.tags.is_empty() {
+        line.push_str(&format!(" ({})", tailscale.tags.join(", ")));
+    }
+    if let Some(suffix) = &tailscale.magic_dns_suffix {
+        line.push_str(&format!(" on {suffix}"));
+    }
+    if tailscale.restarts > 0 {
+        line.push_str(&format!(", {} restarts", tailscale.restarts));
+    }
+    line.push('\n');
+    if let Some(error) = &tailscale.error {
+        line.push_str(&format!("Tailscale error: {error}\n"));
+    }
+    line
 }
 
 fn node_table(apps: &[App]) -> String {

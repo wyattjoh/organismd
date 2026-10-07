@@ -83,6 +83,9 @@ in
     # celld deploy pulls and saves container images with the docker CLI. The
     # engine itself is the host's.
     pkgs.docker-client
+    # organismd runs its own tailscaled (1.94 or newer) when its config has a
+    # `tailscale` section. Tests use a fake one instead.
+    pkgs.tailscale
   ];
 
   # Local bucket for the integration harness. MinIO is not a celld-qualified

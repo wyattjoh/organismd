@@ -99,7 +99,7 @@ const KV_VALUE_FLAGS: &[&str] = &[
 /// trust TLS certificates. The rest, such as the API token, the secrets
 /// identity, or any other credential in the daemon's environment, must never
 /// reach it.
-const INHERITED_ENV: &[&str] = &[
+pub(crate) const INHERITED_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "TMPDIR",

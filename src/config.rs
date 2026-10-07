@@ -36,6 +36,10 @@ pub struct Config {
     /// The host's container engine, which every App's containers share.
     #[serde(default)]
     pub containers: ContainersConfig,
+    /// organismd's own tailnet node; unset means organismd runs no
+    /// `tailscaled` and joins no tailnet.
+    #[serde(default)]
+    pub tailscale: Option<TailscaleConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -150,6 +154,63 @@ pub struct ContainersConfig {
     pub dns: Option<Vec<String>>,
 }
 
+/// The tailnet node organismd runs. Its OAuth client secret never lives
+/// here: it comes from [`crate::tailscale::SECRET_ENV`] in the daemon's
+/// environment.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TailscaleConfig {
+    /// The node's hostname when it joins. A node that lost its state joins
+    /// as a new device, and the tailnet adds a `-N` suffix while the old one
+    /// remains.
+    #[serde(default = "default_tailscale_hostname")]
+    pub hostname: String,
+    /// The node's tags, which its auth key carries; the OAuth client must
+    /// hold them.
+    #[serde(default = "default_tailscale_tags")]
+    pub tags: Vec<String>,
+    /// The Tailscale API's base URL. Change it only to test against a fake.
+    #[serde(default = "default_tailscale_api_url")]
+    pub api_url: String,
+}
+
+impl TailscaleConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        let label = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        if self.hostname.is_empty()
+            || self.hostname.len() > 63
+            || !self.hostname.chars().all(label)
+            || self.hostname.starts_with('-')
+            || self.hostname.ends_with('-')
+        {
+            bail!(
+                "tailscale.hostname: must be a DNS label of letters, digits and inner hyphens, at most 63 characters"
+            );
+        }
+        if self.tags.is_empty() {
+            bail!(
+                "tailscale.tags: must name at least one tag; a node hosting services must be tagged"
+            );
+        }
+        if let Some(tag) = self.tags.iter().find(|tag| !valid_tag(tag)) {
+            bail!("tailscale.tags: {tag:?} is not a tag; use the form tag:name");
+        }
+        if !(self.api_url.starts_with("https://") || self.api_url.starts_with("http://")) {
+            bail!("tailscale.apiUrl: must be an http:// or https:// URL");
+        }
+        Ok(())
+    }
+}
+
+/// Whether `tag` has Tailscale's `tag:name` form: a letter, then letters,
+/// digits and hyphens.
+fn valid_tag(tag: &str) -> bool {
+    tag.strip_prefix("tag:").is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
 /// The share of the host every Node together may use.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -223,6 +284,9 @@ impl Config {
             bail!("celld.deployTimeoutSeconds: must be greater than 0");
         }
         self.containers.validate()?;
+        if let Some(tailscale) = &self.tailscale {
+            tailscale.validate()?;
+        }
         if self.budget.memory_mb == 0 {
             bail!("budget.memoryMb: must be greater than 0");
         }
@@ -309,6 +373,18 @@ fn default_deploy_timeout_seconds() -> u64 {
 
 fn default_lease_ttl_seconds() -> u64 {
     30
+}
+
+fn default_tailscale_hostname() -> String {
+    "organism".to_string()
+}
+
+fn default_tailscale_tags() -> Vec<String> {
+    vec!["tag:organism".to_string()]
+}
+
+fn default_tailscale_api_url() -> String {
+    "https://api.tailscale.com".to_string()
 }
 
 fn default_region() -> String {
@@ -409,6 +485,38 @@ mod tests {
     fn rejects_a_bucket_with_a_prefix() {
         let error = Config::parse(&VALID.replace("\"organism\"", "\"organism/x\"")).unwrap_err();
         assert!(error.to_string().starts_with("bucket: "), "{error}");
+    }
+
+    #[test]
+    fn checks_the_tailscale_settings() {
+        let with = |tailscale: &str| {
+            VALID.replace(
+                "\"budget\"",
+                &format!("\"tailscale\": {tailscale}, \"budget\""),
+            )
+        };
+        assert!(Config::parse(VALID).unwrap().tailscale.is_none());
+        let config = Config::parse(&with("{}")).unwrap();
+        let tailscale = config.tailscale.unwrap();
+        assert_eq!(tailscale.hostname, "organism");
+        assert_eq!(tailscale.tags, ["tag:organism"]);
+        assert_eq!(tailscale.api_url, "https://api.tailscale.com");
+        for (tailscale, field) in [
+            (r#"{ "hostname": "my_host" }"#, "hostname"),
+            (r#"{ "hostname": "-host" }"#, "hostname"),
+            (r#"{ "tags": [] }"#, "tags"),
+            (r#"{ "tags": ["organism"] }"#, "tags"),
+            (r#"{ "tags": ["tag:9lives"] }"#, "tags"),
+            (r#"{ "apiUrl": "api.tailscale.com" }"#, "apiUrl"),
+        ] {
+            let error = Config::parse(&with(tailscale)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("tailscale.{field}: ")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -103,3 +103,17 @@ _Avoid_: shim, polyfill, middleware, loader
 **Stack lease**:
 The claim that lets exactly one Alchemy deploy of a given stack and stage change its state at a time.
 _Avoid_: state lock, deploy lock
+
+### Tailnet
+
+**Tailnet node**:
+The tagged Tailscale device an Organism appears as, run by organismd's own `tailscaled` only while it holds the Bucket lease; its identity lives in the data directory, not the bucket.
+_Avoid_: sidecar, Tailscale instance, machine
+
+**Client secret**:
+The Tailscale OAuth client secret organismd reads from its environment and uses only to mint Auth keys, never handing it to `tailscaled`.
+_Avoid_: API key, Tailscale token
+
+**Auth key**:
+A single-use, pre-authorized key carrying the node's tags, minted from the Client secret when the Tailnet node has no state, and consumed by that one join.
+_Avoid_: join token, login key

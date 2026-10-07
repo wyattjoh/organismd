@@ -1,6 +1,6 @@
 //! The Organism at a glance: every App with the Version its Nodes serve,
 //! what celld reports about each Node, and which App wins each Host that
-//! more than one App claims.
+//! more than one App claims, and organismd's own tailnet node.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::{AppView, Supervisor, claimants};
 use crate::celld::Node;
+use crate::tailscale::TailscaleView;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +18,8 @@ pub struct Status {
     pub id: String,
     pub apps: Vec<AppStatus>,
     pub host_conflicts: Vec<HostConflict>,
+    /// organismd's tailnet node, read from `tailscaled` at request time.
+    pub tailscale: TailscaleView,
 }
 
 #[derive(Serialize)]
@@ -80,12 +83,19 @@ impl Supervisor {
                 .collect();
             (views, nodes, host_conflicts)
         };
-        let reports = futures::future::join_all(
-            nodes
-                .iter()
-                .map(|nodes| futures::future::join_all(nodes.iter().map(|node| report(node)))),
-        )
-        .await;
+        let (reports, tailscale) = tokio::join!(
+            futures::future::join_all(
+                nodes
+                    .iter()
+                    .map(|nodes| futures::future::join_all(nodes.iter().map(|node| report(node)))),
+            ),
+            async {
+                match &self.tailscale {
+                    Some(tailscale) => tailscale.view().await,
+                    None => TailscaleView::disabled(),
+                }
+            },
+        );
         let apps = views
             .into_iter()
             .zip(reports)
@@ -107,6 +117,7 @@ impl Supervisor {
             id: self.organism_id.clone(),
             apps,
             host_conflicts,
+            tailscale,
         }
     }
 }

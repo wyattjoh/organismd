@@ -47,6 +47,27 @@ cargo run -- celld APP_NAME -- diagnose
 
 The daemon's configuration is global; Alchemy supplies each App's Hosts and Node count. `secrets.listen` and `ORGANISM_SECRETS_IDENTITY` are required only if you use Brokered secrets. Container Apps additionally need a reachable rootful Docker or Podman engine and registry-pullable images. See [AGENTS.md](AGENTS.md) for development-specific behavior and constraints.
 
+## Join a tailnet
+
+An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged node. organismd runs its own `tailscaled` (1.94 or newer, pinned in the devenv) in userspace networking, so it needs no `tailscaled` installed or configured on the host and leaves any host node alone. Add a `tailscale` section to the config:
+
+```jsonc
+"tailscale": {
+  "hostname": "organism",       // the node's hostname; default "organism"
+  "tags": ["tag:organism"],     // the node's tags; default ["tag:organism"]
+}
+```
+
+Put an OAuth client secret with the `auth_keys` and `services` scopes, whose client holds the node's tags, in `ORGANISM_TAILSCALE_CLIENT_SECRET` (never the config file). organismd refuses to start without it. When the node has no state, organismd exchanges the secret for a token, mints a single-use, pre-authorized auth key carrying the tags, and joins with it; `tailscaled` never sees the secret. The node's state lives in `<dataDir>/tailscale`, so a restart rejoins as the same device without minting a key. `tailscaled` runs with `--no-logs-no-support` and its LocalAPI socket is `$XDG_RUNTIME_DIR/organism-<hash>.sock` (else `/tmp/organism-<hash>.sock`); if that path is too long for a Unix socket, organismd refuses to start and names it. `tailscaled` runs only while organismd holds the Bucket lease, and is restarted with backoff if it exits. `organismctl status` shows the node's state, name, tags and MagicDNS suffix. The hostname and tags apply when the node joins; change them for an existing node by removing its state.
+
+The tailnet policy must let the client mint the node's tag, which a tag it holds must own:
+
+```jsonc
+"tagOwners": { "tag:organism": ["tag:organism"] }
+```
+
+**Losing the node's state (the data directory, or `<dataDir>/tailscale`) makes the next start join as a new device.** The old device is tagged and not ephemeral, so it stays in the tailnet, offline, and the new one's hostname gains a `-N` suffix. organismd can't delete it (the client has no `devices:core` scope); remove the stale device in the Tailscale admin console's Machines page, then rename the new one if you want the plain hostname back.
+
 ## Manage an existing App
 
 Use the App's name from `organismctl status`:

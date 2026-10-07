@@ -1,0 +1,184 @@
+//! Tailscale fakes: an HTTP server standing in for the Tailscale API, and a
+//! `tailscaled` on PATH that serves a fake LocalAPI
+//! (`tests/fixtures/fake-tailscaled.ts`, run with Bun). Neither reaches a
+//! tailnet.
+
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+/// The OAuth client secret the fake API accepts.
+pub const CLIENT_SECRET: &str = "tskey-client-kFake1CNTRL-fakeclientsecretvalue";
+const ACCESS_TOKEN: &str = "fake-access-token";
+
+#[derive(Default)]
+struct Recorded {
+    /// The body of every token request.
+    token_requests: Vec<String>,
+    /// The body of every key request that minted a key.
+    keys: Vec<Value>,
+    /// How many key requests still fail with a 500.
+    failing_keys: usize,
+}
+
+/// A fake Tailscale API on a loopback port, serving `POST
+/// /api/v2/oauth/token` and `POST /api/v2/tailnet/-/keys`.
+pub struct FakeTailscaleApi {
+    pub url: String,
+    recorded: Arc<Mutex<Recorded>>,
+}
+
+impl FakeTailscaleApi {
+    pub fn start() -> Self {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind the fake Tailscale API");
+        listener.set_nonblocking(true).unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/api/v2/oauth/token", post(token))
+            .route("/api/v2/tailnet/-/keys", post(keys))
+            .with_state(recorded.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                axum::serve(listener, router).await.unwrap();
+            });
+        });
+        Self {
+            url: format!("http://{address}"),
+            recorded,
+        }
+    }
+
+    /// Fails the next `count` key requests with a 500.
+    pub fn fail_keys(&self, count: usize) {
+        self.recorded.lock().unwrap().failing_keys = count;
+    }
+
+    pub fn token_requests(&self) -> Vec<String> {
+        self.recorded.lock().unwrap().token_requests.clone()
+    }
+
+    /// The request body of every key minted so far.
+    pub fn keys(&self) -> Vec<Value> {
+        self.recorded.lock().unwrap().keys.clone()
+    }
+}
+
+async fn token(State(recorded): State<Arc<Mutex<Recorded>>>, body: String) -> Response {
+    recorded.lock().unwrap().token_requests.push(body.clone());
+    let expected = format!(
+        "client_secret={}",
+        CLIENT_SECRET.replace('-', "%2D").replace('_', "%5F")
+    );
+    if body != expected {
+        return (StatusCode::UNAUTHORIZED, r#"{"error":"invalid_client"}"#).into_response();
+    }
+    axum::Json(json!({
+        "access_token": ACCESS_TOKEN,
+        "token_type": "Bearer",
+        "expires_in": 3600,
+    }))
+    .into_response()
+}
+
+async fn keys(
+    State(recorded): State<Arc<Mutex<Recorded>>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let authorized = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        == Some(&format!("Bearer {ACCESS_TOKEN}"));
+    if !authorized {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let mut recorded = recorded.lock().unwrap();
+    if recorded.failing_keys > 0 {
+        recorded.failing_keys -= 1;
+        return (StatusCode::INTERNAL_SERVER_ERROR, "fake outage").into_response();
+    }
+    let request: Value = serde_json::from_str(&body).expect("a JSON key request");
+    recorded.keys.push(request);
+    let n = recorded.keys.len();
+    axum::Json(json!({ "id": format!("k{n}"), "key": format!("tskey-auth-fake{n}-secret") }))
+        .into_response()
+}
+
+/// A directory holding a fake `tailscaled` to put first on organismd's
+/// PATH, and the log of everything it was asked.
+pub struct FakeTailscaled {
+    dir: TempDir,
+}
+
+impl FakeTailscaled {
+    /// A fake `tailscaled` reporting `version`.
+    pub fn new(version: &str) -> Self {
+        let dir = TempDir::new().expect("create the fake tailscaled's dir");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-tailscaled.ts");
+        let bun = which("bun");
+        let log = dir.path().join("log.jsonl");
+        let script = format!(
+            "#!/bin/sh\nFAKE_TAILSCALED_VERSION='{version}' FAKE_TAILSCALED_LOG='{}' exec '{}' '{}' \"$@\"\n",
+            log.display(),
+            bun.display(),
+            fixture.display()
+        );
+        let path = dir.path().join("tailscaled");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self { dir }
+    }
+
+    /// `PATH` with the fake first.
+    pub fn path(&self) -> String {
+        format!(
+            "{}:{}",
+            self.dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        )
+    }
+
+    /// Every spawn and LocalAPI call so far, oldest first.
+    pub fn events(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.path().join("log.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON log line"))
+            .collect()
+    }
+
+    /// The events named `name`.
+    pub fn events_named(&self, name: &str) -> Vec<Value> {
+        self.events()
+            .into_iter()
+            .filter(|event| event["event"] == name)
+            .collect()
+    }
+}
+
+/// The absolute path of `program` on PATH.
+pub fn which(program: &str) -> PathBuf {
+    std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|dir| Path::new(dir).join(program))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| panic!("{program} is not on PATH"))
+}

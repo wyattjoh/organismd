@@ -11,12 +11,15 @@
 
 mod daemon;
 mod proxy;
+mod tailscale;
 
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
 pub use daemon::{Daemon, DaemonConfig};
 #[allow(unused_imports)]
 pub use proxy::Proxy;
+#[allow(unused_imports)]
+pub use tailscale::{CLIENT_SECRET, FakeTailscaleApi, FakeTailscaled, which};
 
 use std::env;
 use std::io::Write as _;

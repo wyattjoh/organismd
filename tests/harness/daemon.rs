@@ -53,6 +53,11 @@ pub struct DaemonConfig {
     /// Also append organismd's log lines to this file, for a process other
     /// than the test, such as the Alchemy stack tests, to read.
     pub log_file: Option<PathBuf>,
+    /// The config's `tailscale` section; unset leaves it out.
+    pub tailscale: Option<Value>,
+    /// The data directory; unset gives each daemon a fresh one. Pin it
+    /// across a restart to keep Node and tailnet state.
+    pub data_dir: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -72,6 +77,8 @@ impl Default for DaemonConfig {
             containers: None,
             deploy_timeout_seconds: None,
             log_file: None,
+            tailscale: None,
+            data_dir: None,
         }
     }
 }
@@ -122,7 +129,10 @@ impl Harness {
         let mut daemon = Daemon {
             child,
             socket: socket_path(dir.path()),
-            data_dir: dir.path().join("data"),
+            data_dir: config
+                .data_dir
+                .clone()
+                .unwrap_or_else(|| dir.path().join("data")),
             remote: None,
             broker: None,
             logs,
@@ -214,7 +224,7 @@ impl Harness {
             "bucket": bucket.name,
             "endpoint": config.endpoint.as_ref().unwrap_or(&self.minio.endpoint),
             "region": self.minio.region,
-            "dataDir": dir.join("data"),
+            "dataDir": config.data_dir.clone().unwrap_or_else(|| dir.join("data")),
             "api": api,
             "ingress": { "listen": "127.0.0.1:0" },
             "celld": { "version": config.celld_version },
@@ -236,6 +246,9 @@ impl Harness {
         if let Some(ttl) = config.lease_ttl_seconds {
             body["lease"] = json!({ "ttlSeconds": ttl });
         }
+        if let Some(tailscale) = &config.tailscale {
+            body["tailscale"] = tailscale.clone();
+        }
         let text = format!("// Written by the integration harness.\n{body:#}\n");
         std::fs::write(&path, text).expect("write the daemon config");
 
@@ -247,6 +260,7 @@ impl Harness {
             .env("AWS_SECRET_ACCESS_KEY", &self.minio.secret_key)
             .env_remove("ORGANISM_API_TOKEN")
             .env_remove("ORGANISM_SECRETS_IDENTITY")
+            .env_remove("ORGANISM_TAILSCALE_CLIENT_SECRET")
             .stdin(Stdio::null());
         if let Some(token) = &config.api_token {
             command.env("ORGANISM_API_TOKEN", token);

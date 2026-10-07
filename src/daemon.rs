@@ -1,6 +1,7 @@
-//! organismd: loads the config, checks celld, takes the Bucket lease,
-//! restores the Registry, serves the API and Ingress, and drains every Node
-//! when it stops, or kills them all when it loses the lease.
+//! organismd: loads the config, checks celld (and `tailscaled`, when it
+//! joins a tailnet), takes the Bucket lease, restores the Registry, serves
+//! the API and Ingress, and drains every Node when it stops, or kills them
+//! all when it loses the lease.
 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
@@ -21,6 +22,7 @@ use crate::registry::Registry;
 use crate::secrets::{self, Broker};
 use crate::state::Stacks;
 use crate::supervisor::Supervisor;
+use crate::tailscale::{self, Tailscaled};
 use crate::{api, ingress};
 
 /// How long in-flight Ingress requests may take to finish once organismd
@@ -36,6 +38,20 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let config = Config::load(config_path)?;
     celld::check_version(&config.celld.version)?;
     let credentials = Credentials::from_env()?;
+    let tailscaled = match &config.tailscale {
+        Some(settings) => {
+            let secret = tailscale::secret_from_env()?;
+            tailscale::check_version()?;
+            let socket = tailscale::socket_path(&config.data_dir)?;
+            Some(Arc::new(Tailscaled::new(
+                settings.clone(),
+                &config.data_dir,
+                socket,
+                secret,
+            )?))
+        }
+        None => None,
+    };
     let bucket = Bucket::new(&config, &credentials).context("configure the bucket client")?;
     let lease = Lease::acquire(
         bucket.clone(),
@@ -50,6 +66,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         credentials,
         bucket.fenced(lease.fence()),
         lease.clone(),
+        tailscaled,
     )
     .await;
     renewal.abort();
@@ -60,13 +77,15 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
 }
 
 /// Runs the Organism while organismd holds the Bucket lease. The moment the
-/// lease's fence fires, in any phase, every Node of every App is killed at
-/// once, with no handoff, and no Node starts again.
+/// lease's fence fires, in any phase, every Node of every App and
+/// `tailscaled` are killed at once, with no handoff, and no Node starts
+/// again.
 async fn serve(
     config: &Config,
     credentials: Credentials,
     bucket: Bucket,
     lease: Arc<Lease>,
+    tailscaled: Option<Arc<Tailscaled>>,
 ) -> anyhow::Result<()> {
     let fence = lease.fence();
     let celld = Celld::new(config, credentials)?;
@@ -113,18 +132,28 @@ async fn serve(
             registry.clone(),
             secrets,
         )
-        .with_organism_id(config.organism_id()),
+        .with_organism_id(config.organism_id())
+        .with_tailscale(tailscaled.clone()),
     );
+    // Only the lease holder is ever on the tailnet as the Organism's node.
+    if let Some(tailscaled) = &tailscaled {
+        tailscaled.start();
+    }
     let killer = tokio::spawn({
         let fence = fence.clone();
         let lease = lease.clone();
         let supervisor = supervisor.clone();
+        let tailscaled = tailscaled.clone();
         async move {
             fence.cancelled().await;
             if let Err(error) = lease.check() {
                 eprintln!("organismd: {error:#}; killing every Node");
             }
-            supervisor.kill().await;
+            tokio::join!(supervisor.kill(), async {
+                if let Some(tailscaled) = &tailscaled {
+                    tailscaled.kill().await;
+                }
+            });
         }
     });
 
@@ -239,6 +268,13 @@ async fn serve(
     }
     if fence.is_cancelled() {
         supervisor.kill().await;
+    }
+    if let Some(tailscaled) = &tailscaled {
+        if fence.is_cancelled() {
+            tailscaled.kill().await;
+        } else {
+            tailscaled.stop().await;
+        }
     }
     killer.abort();
     if let Some(broker) = broker {

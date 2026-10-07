@@ -1,7 +1,7 @@
 //! Keeps each App's Nodes running and tears them down with the App.
 
 mod assets;
-mod backoff;
+pub(crate) mod backoff;
 mod change;
 mod commit;
 mod containers;
@@ -31,6 +31,7 @@ use crate::config::Budget;
 use crate::registry::{self, Record, Registry};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
+use crate::tailscale::Tailscaled;
 use backoff::Backoff;
 
 /// How long a Worker's secrets fetch may take, waiting for its App's broker
@@ -213,6 +214,8 @@ pub struct Supervisor {
     /// Numbers Apps in the order they were created, so the newest claim on a
     /// Host wins.
     created: AtomicU64,
+    /// organismd's tailnet node, when it runs one.
+    tailscale: Option<Arc<Tailscaled>>,
 }
 
 /// A tombstone remains delete-only after cleanup fails. If its write or
@@ -374,12 +377,19 @@ impl Supervisor {
             closing: AtomicBool::new(false),
             cleanup_stop: CancellationToken::new(),
             created: AtomicU64::new(0),
+            tailscale: None,
         }
     }
 
     /// Reports `id` as the Organism's id.
     pub fn with_organism_id(mut self, id: String) -> Self {
         self.organism_id = id;
+        self
+    }
+
+    /// Reports the tailnet node in status.
+    pub fn with_tailscale(mut self, tailscale: Option<Arc<Tailscaled>>) -> Self {
+        self.tailscale = tailscale;
         self
     }
 
