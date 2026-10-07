@@ -142,9 +142,9 @@ async fn serve(
         .with_tailscale(tailscaled.clone()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.
-    // Its Apps' services proxy to Ingress.
+    // Its Apps' services proxy straight to their Nodes.
     if let Some(tailscaled) = &tailscaled {
-        tailscaled.start(ingress_address);
+        tailscaled.start();
     }
     let killer = tokio::spawn({
         let fence = fence.clone();

@@ -32,7 +32,7 @@ use crate::lease;
 use crate::registry::{self, Record, Registry};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
-use crate::tailscale::{ServiceView, Tailscaled};
+use crate::tailscale::{AppService, ServiceView, Tailscaled};
 use backoff::Backoff;
 
 /// How long a Worker's secrets fetch may take, waiting for its App's broker
@@ -319,6 +319,9 @@ pub struct AppView {
     /// The Artifact that Commit deployed; `null` when the Version was
     /// adopted from celld, so organismd can't say.
     pub artifact: Option<String>,
+    /// The public port of the App's Node, which its Tailscale Service
+    /// proxies to on loopback and an external ingress follows.
+    pub port: u16,
     pub nodes: Vec<NodeView>,
 }
 
@@ -641,13 +644,16 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Writes the public port of the App's Node into its Registry record
-    /// once it differs from the one recorded, so a restarted daemon starts
-    /// the Node on it again. Waits out any Commit, change or create first.
+    /// Points the App's service at its Node's new public port, then writes
+    /// the port into its Registry record once it differs from the one
+    /// recorded, so a restarted daemon starts the Node on it again. Waits
+    /// out any Commit, change or create before the write. Callable with the
+    /// `apps` lock held.
     pub(crate) fn record_port(self: &Arc<Self>, name: &str) {
         let supervisor = self.clone();
         let name = name.to_string();
         tokio::spawn(async move {
+            supervisor.publish_services();
             let Ok((lock, created)) =
                 supervisor.live_entry(&name, |entry| (entry.commit.clone(), entry.created))
             else {
@@ -832,19 +838,20 @@ impl Supervisor {
     }
 
     /// Tells the tailnet node which Apps are live, so each, and only those,
-    /// has a service, and which tags each App's service carries. Called
-    /// without the `apps` lock held.
+    /// has a service, which tags each App's service carries, and the port of
+    /// the App's Node it proxies to. Called without the `apps` lock held.
     pub(crate) fn publish_services(&self) {
         let Some(tailscale) = &self.tailscale else {
             return;
         };
-        let apps = live(&self.apps.lock().unwrap())
-            .map(|app| {
-                let tags = app
-                    .tailscale
-                    .as_ref()
-                    .map(|tailscale| tailscale.tags.clone());
-                (app.name.clone(), tags)
+        let apps = (self.apps.lock().unwrap().values())
+            .filter(|entry| entry.deletion == Deletion::Live)
+            .map(|entry| {
+                let service = AppService {
+                    tags: (entry.app.tailscale.as_ref()).map(|tailscale| tailscale.tags.clone()),
+                    port: entry.public_port(),
+                };
+                (entry.app.name.clone(), service)
             })
             .collect();
         tailscale.set_services(apps);
@@ -1675,6 +1682,12 @@ impl Entry {
         }
     }
 
+    /// The public port of the App's Node: the running Node's, or else the
+    /// one its Registry record names.
+    fn public_port(&self) -> u16 {
+        (self.node.as_ref()).map_or(self.port, |node| node.public.port())
+    }
+
     /// The App's Registry record.
     fn record(&self) -> Record {
         Record {
@@ -1684,10 +1697,7 @@ impl Entry {
             artifact: self.artifact.clone(),
             created: self.created,
             generation: self.generation,
-            port: self
-                .node
-                .as_ref()
-                .map_or(self.port, |node| node.public.port()),
+            port: self.public_port(),
             deleting: self.deletion != Deletion::Live,
             deleted: false,
             nonce: String::new(),
@@ -1722,6 +1732,7 @@ impl Entry {
             cleanup_retry_remaining_ms,
             version: self.version.clone(),
             artifact: self.artifact.clone(),
+            port: self.public_port(),
             nodes: self
                 .node
                 .iter()

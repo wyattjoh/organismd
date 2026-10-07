@@ -137,6 +137,8 @@ describe("an App's service URL and state", () => {
       expect(attrs.hosts).toEqual([]);
       expect(attrs.url).toBe(serviceUrl);
       expect(attrs.urls).toEqual([serviceUrl]);
+      // The port the service proxies to, for an external ingress too.
+      expect(attrs.port).toBe((await api("GET", `/apps/${name}`)).body.port);
       expect(attrs.tailscale).toEqual({
         service: `svc:${name}`,
         url: serviceUrl,

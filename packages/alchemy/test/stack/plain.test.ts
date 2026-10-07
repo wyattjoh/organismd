@@ -26,15 +26,22 @@ describe.skipIf(tailscaleEnabled)("an App on an Organism without Tailscale", () 
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   test(
-    "keeps its Hosts' URLs and has no service",
+    "is reached on its Node's port and has no service",
     async () => {
       expect((await api("GET", "/status")).body.tailscale.enabled).toBe(false);
       expectSuccess("alchemy deploy", await shop.deploy());
       const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.url).toBe(`http://${host}`);
+      const view = (await api("GET", `/apps/${attrs.name}`)).body;
+      expect(attrs.port).toBe(view.port);
+      expect(attrs.url).toBe(`http://127.0.0.1:${view.port}`);
       expect(attrs.urls).toEqual([`http://${host}`]);
       expect(attrs.tailscale).toBeUndefined();
-      expect((await api("GET", `/apps/${attrs.name}`)).body.tailscale).toBeUndefined();
+      expect(view.tailscale).toBeUndefined();
+      const response = await fetch(attrs.url);
+      expect({ status: response.status, body: await response.text() }).toEqual({
+        status: 200,
+        body: "hello",
+      });
       expect(await ingress(host)).toEqual({ status: 200, body: "hello" });
     },
     DEPLOY_TIMEOUT,

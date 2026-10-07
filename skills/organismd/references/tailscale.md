@@ -6,12 +6,12 @@ Read this when the target Organism has Tailscale enabled (`GET /status` reports 
 
 On a Tailscale-enabled Organism every App gets a Tailscale Service, `svc:<app name>`, at `https://<app name>.<tailnet>.ts.net`. In the stack:
 
-- `app.url` is that service URL, and `app.urls` lists it ahead of each declared Host's `http://` URL.
+- `app.url` is that service URL, which proxies straight to the App's Node on loopback; `app.port` is that Node's public port, and `app.urls` lists the service URL ahead of each declared Host's `http://` URL.
 - The App's `tailscale` attribute holds the service's `service`, `url`, `state` and `error` as organismd reported them at the end of the deploy.
 - `hosts` may be omitted; `alchemy plan` still requires at least one Host on an Organism without Tailscale.
 - `tailscale: { tags: ["tag:shop"] }` replaces the daemon's default service tags for that App.
 
-Pin the App's `name` to choose its service name. On an Organism without Tailscale, `url`, `urls` and the attributes are as before, and setting `tailscale.tags` is refused.
+Pin the App's `name` to choose its service name. On an Organism without Tailscale, `url` is `http://127.0.0.1:<port>` for an external ingress to front, `urls` lists the Hosts' URLs, there is no `tailscale` attribute, and setting `tailscale.tags` is refused.
 
 ## Operator prerequisites
 

@@ -11,8 +11,11 @@
 //!
 //! Once the node is on the tailnet, every live App gets a Tailscale Service,
 //! `svc:<app>`: organismd defines it through the Tailscale API, serves it by
-//! proxying to Ingress, and only then advertises it, since advertising an
-//! undefined service never creates it. The same reconcile runs whenever the
+//! proxying straight to the App's Node on its loopback public port (ADR
+//! 0010), and only then advertises it, since advertising an undefined
+//! service never creates it. When the Node's port changes, only the serve
+//! config follows it; the definition and advertisement stay as they are. A
+//! Node's health never unadvertises its service: Serve answers 502 for it. The same reconcile runs whenever the
 //! live Apps change, after every join, and periodically, and leaves nothing
 //! else in `tailscaled`'s serve config or advertised services. Each App's
 //! service state (`defining`, `awaitingApproval`, `serving`, `conflict` or
@@ -296,9 +299,18 @@ enum Pass {
     },
 }
 
-/// The live Apps by name, each with the tags its service carries when the
-/// App sets its own.
-pub type Apps = BTreeMap<String, Option<Vec<String>>>;
+/// The live Apps by name, each with what its service needs.
+pub type Apps = BTreeMap<String, AppService>;
+
+/// A live App's service as the supervisor hands it over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppService {
+    /// The tags its service carries when the App sets its own.
+    pub tags: Option<Vec<String>>,
+    /// The public port of the App's Node, which Serve proxies to on
+    /// loopback.
+    pub port: u16,
+}
 
 /// A service a pass keeps in place: an App's, or the API Service.
 struct Target {
@@ -381,10 +393,9 @@ impl Tailscaled {
     }
 
     /// Starts supervising `tailscaled`: it is spawned, joined, and started
-    /// again with backoff whenever it exits on its own. Its services proxy
-    /// to Ingress at `ingress`.
-    pub fn start(self: &Arc<Self>, ingress: SocketAddr) {
-        let task = tokio::spawn(self.clone().supervise(ingress));
+    /// again with backoff whenever it exits on its own.
+    pub fn start(self: &Arc<Self>) {
+        let task = tokio::spawn(self.clone().supervise());
         *self.task.lock().unwrap() = Some(task);
     }
 
@@ -400,8 +411,8 @@ impl Tailscaled {
     }
 
     /// Sets the live Apps, each of which gets a service carrying the App's
-    /// own tags, or else the configured `serviceTags`; the reconcile takes
-    /// them up at once.
+    /// own tags, or else the configured `serviceTags`, and proxying to its
+    /// Node's port; the reconcile takes them up at once.
     pub fn set_services(&self, apps: Apps) {
         self.services.send_if_modified(|current| {
             let changed = current.as_ref() != Some(&apps);
@@ -669,12 +680,12 @@ impl Tailscaled {
         delay
     }
 
-    async fn supervise(self: Arc<Self>, ingress: SocketAddr) {
+    async fn supervise(self: Arc<Self>) {
         let mut backoff = Backoff::default();
         loop {
             let started = Instant::now();
             let exit = match self.spawn() {
-                Ok(child) => match self.run(child, ingress).await {
+                Ok(child) => match self.run(child).await {
                     Some(status) => format!("tailscaled exited ({status})"),
                     None => return,
                 },
@@ -702,10 +713,10 @@ impl Tailscaled {
     /// Runs one `tailscaled` until it exits on its own, returning its exit
     /// status, or until it is stopped or killed, returning `None`. While it
     /// runs, the node is kept on the tailnet serving the live Apps.
-    async fn run(&self, mut child: Child, ingress: SocketAddr) -> Option<ExitStatus> {
+    async fn run(&self, mut child: Child) -> Option<ExitStatus> {
         let pid = child.id();
         self.diagnostics.lock().unwrap().pid = pid;
-        let maintaining = self.maintain(ingress);
+        let maintaining = self.maintain();
         tokio::pin!(maintaining);
         loop {
             tokio::select! {
@@ -733,11 +744,11 @@ impl Tailscaled {
 
     /// Joins the tailnet, then keeps the live Apps' services in place, and
     /// joins again should the node ever need a login once more.
-    async fn maintain(&self, ingress: SocketAddr) {
+    async fn maintain(&self) {
         let mut services = self.services.subscribe();
         loop {
             self.join_tailnet().await;
-            self.keep_services(&mut services, ingress).await;
+            self.keep_services(&mut services).await;
             eprintln!("organismd: the node left the tailnet; joining it again");
         }
     }
@@ -746,11 +757,7 @@ impl Tailscaled {
     /// failed pass with backoff and checking a good one again now and then,
     /// until the node needs a login. Waits for the first set of live Apps
     /// before touching anything.
-    async fn keep_services(
-        &self,
-        services: &mut watch::Receiver<Option<Apps>>,
-        ingress: SocketAddr,
-    ) {
+    async fn keep_services(&self, services: &mut watch::Receiver<Option<Apps>>) {
         let mut backoff = Backoff::default();
         let mut repeats = Repeats::default();
         let mut approval = APPROVAL_INTERVAL;
@@ -770,7 +777,7 @@ impl Tailscaled {
                 }
                 continue;
             };
-            let reconciled = self.reconcile(&apps, &mut defined, ingress).await;
+            let reconciled = self.reconcile(&apps, &mut defined).await;
             drop(writing);
             let delay = match reconciled {
                 Ok(Pass::Rejoin) => return,
@@ -838,7 +845,6 @@ impl Tailscaled {
         &self,
         apps: &Apps,
         defined: &mut BTreeMap<String, Vec<String>>,
-        ingress: SocketAddr,
     ) -> anyhow::Result<Pass> {
         let status = self.local.status().await?;
         match status.backend_state.as_str() {
@@ -859,14 +865,13 @@ impl Tailscaled {
 
         let mut targets: BTreeMap<String, Target> = apps
             .iter()
-            .map(|(app, tags)| {
+            .map(|(app, service)| {
                 let target = Target {
                     api: false,
-                    tags: tags
-                        .clone()
+                    tags: (service.tags.clone())
                         .unwrap_or_else(|| self.config.service_tags.clone()),
                     marker: ownership_marker(&self.organism_id, app),
-                    proxy: ingress,
+                    proxy: SocketAddr::from((Ipv4Addr::LOCALHOST, service.port)),
                 };
                 (app.clone(), target)
             })

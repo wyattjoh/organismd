@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { serviceNotice, serviceOf, urlsOf } from "../../src/app.ts";
+import { serviceNotice, serviceOf, urlOf, urlsOf } from "../../src/app.ts";
 
 const view = (tailscale?: Record<string, unknown>) => ({
   name: "shop",
   hosts: ["shop.example"],
   version: null,
+  port: 41000,
   nodes: [],
   ...(tailscale === undefined ? {} : { tailscale }),
 });
@@ -33,6 +34,19 @@ describe("an App's service", () => {
     expect(
       serviceOf(view({ service: "svc:shop", url: serving.url, state: "serving", error: null })),
     ).toEqual(serving);
+  });
+});
+
+describe("an App's URL", () => {
+  test("is its Node's port on loopback on an Organism without Tailscale", () => {
+    expect(urlOf(undefined, 41000)).toBe("http://127.0.0.1:41000");
+    expect(urlOf(undefined, undefined)).toBeUndefined();
+  });
+
+  test("is its service's on an Organism with Tailscale", () => {
+    expect(urlOf(serving, 41000)).toBe("https://shop.tailnet.ts.net");
+    // Not the port, while the service's URL isn't known yet.
+    expect(urlOf({ ...serving, url: undefined }, 41000)).toBeUndefined();
   });
 });
 

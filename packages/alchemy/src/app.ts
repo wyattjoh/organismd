@@ -104,8 +104,13 @@ export type AppAttributes = {
    */
   tailscale: AppService | undefined;
   /**
-   * `urls[0]`: the service's `https://` URL on an Organism with Tailscale,
-   * else the first Host's.
+   * The public port of the App's Node on loopback, for an external ingress
+   * to follow; a Roll moves it.
+   */
+  port: number | undefined;
+  /**
+   * The service's `https://` URL on an Organism with Tailscale, else
+   * `http://127.0.0.1:<port>`.
    */
   url: string | undefined;
   /**
@@ -185,6 +190,17 @@ export const serviceOf = (view: Client.AppView | undefined): AppService | undefi
     state: tailscale.state,
     error: tailscale.error ?? undefined,
   };
+};
+
+/**
+ * The App's URL: its service's on an Organism with Tailscale, else its
+ * Node's public port on loopback, which an external ingress fronts.
+ */
+export const urlOf = (service: AppService | undefined, port: number | undefined) => {
+  if (service !== undefined) {
+    return service.url;
+  }
+  return port === undefined ? undefined : `http://127.0.0.1:${port}`;
 };
 
 /**
@@ -298,7 +314,6 @@ const configOfView = (view: Client.AppView): Config => ({
 const attributesOfView = (view: Client.AppView): AppAttributes => {
   const config = configOfView(view);
   const tailscale = serviceOf(view);
-  const urls = urlsOf(config.hosts, tailscale);
   return {
     name: view.name,
     ...config,
@@ -308,8 +323,9 @@ const attributesOfView = (view: Client.AppView): AppAttributes => {
     // Unknown too, so the next reconcile stores the secrets again.
     secrets: undefined,
     revokePending: false,
-    url: urls[0],
-    urls,
+    port: view.port,
+    url: urlOf(tailscale, view.port),
+    urls: urlsOf(config.hosts, tailscale),
   };
 };
 
@@ -334,11 +350,12 @@ export const AppLive = () =>
       /**
        * The App's service once organismd knows its URL and it is neither
        * `defining` nor `awaitingApproval`, or as it stands after
-       * {@link SERVICE_SETTLE_MS}. A
+       * {@link SERVICE_SETTLE_MS}, with its Node's port as of then. A
        * service that never serves doesn't fail the deploy.
        */
       const settledService = Effect.fn(function* (name: string) {
-        let service = serviceOf(yield* client.getApp(name));
+        let view = yield* client.getApp(name);
+        let service = serviceOf(view);
         for (
           let waited = 0;
           service !== undefined &&
@@ -347,9 +364,10 @@ export const AppLive = () =>
           waited += SERVICE_POLL_MS
         ) {
           yield* Effect.sleep(SERVICE_POLL_MS);
-          service = serviceOf(yield* client.getApp(name));
+          view = yield* client.getApp(name);
+          service = serviceOf(view);
         }
-        return service;
+        return { service, port: view?.port };
       });
 
       return {
@@ -472,19 +490,19 @@ export const AppLive = () =>
             created ? client.deleteApp(name).pipe(Effect.ignore) : Effect.void,
           );
 
-          const tailscale = yield* settledService(name);
+          const { service: tailscale, port } = yield* settledService(name);
           const notice = serviceNotice(id, tailscale);
           if (notice !== undefined) {
             yield* Effect.logWarning(notice);
           }
-          const urls = urlsOf(config.hosts, tailscale);
           const attributes: AppAttributes = {
             name,
             ...config,
             ...committed,
             tailscale,
-            url: urls[0],
-            urls,
+            port,
+            url: urlOf(tailscale, port),
+            urls: urlsOf(config.hosts, tailscale),
           };
           return attributes;
         }),
@@ -512,6 +530,7 @@ export const AppLocal = () =>
         secrets: undefined,
         revokePending: false,
         tailscale: undefined,
+        port: undefined,
         url: props.worker.url,
         urls: props.worker.urls,
       };

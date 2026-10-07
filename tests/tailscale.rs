@@ -1,7 +1,7 @@
 //! organismd joins a tailnet through a `tailscaled` it runs itself, here a
 //! fake one serving a fake LocalAPI, with auth keys minted from a fake
 //! Tailscale API, and gives each live App a Tailscale Service there that
-//! Ingress routes to the App. No test reaches a real tailnet.
+//! proxies straight to the App's Node. No test reaches a real tailnet.
 
 mod harness;
 
@@ -442,17 +442,26 @@ fn wait_advertised(fake: &FakeTailscaled, services: &[&str]) {
     );
 }
 
-/// The serve config that serves `apps` through the Ingress at `ingress`.
-fn serve_config(apps: &[&str], ingress: &str) -> Value {
+/// The public port `daemon` reports for the App `name`'s Node.
+fn port(daemon: &Daemon, name: &str) -> u64 {
+    let (status, body) = daemon.request("GET", &format!("/apps/{name}"), None);
+    assert_eq!(status, 200, "{body}");
+    body["port"].as_u64().expect("the App's port")
+}
+
+/// The serve config that serves `apps`, each proxying to its Node's public
+/// port on loopback as `daemon` reports it.
+fn serve_config(daemon: &Daemon, apps: &[&str]) -> Value {
     let services: serde_json::Map<String, Value> = apps
         .iter()
         .map(|app| {
+            let target = format!("http://127.0.0.1:{}", port(daemon, app));
             (
                 format!("svc:{app}"),
                 json!({
                     "TCP": { "443": { "HTTPS": true } },
                     "Web": { format!("{app}.{SUFFIX}:443"): {
-                        "Handlers": { "/": { "Proxy": format!("http://{ingress}") } }
+                        "Handlers": { "/": { "Proxy": target } }
                     } },
                 }),
             )
@@ -506,7 +515,6 @@ fn defines_serves_then_advertises_each_apps_service() {
         .as_str()
         .unwrap()
         .to_string();
-    let ingress = daemon.ingress_address();
 
     create(&daemon, "shop", &["shop.example"]);
     wait_advertised(&fake, &["svc:shop"]);
@@ -525,7 +533,7 @@ fn defines_serves_then_advertises_each_apps_service() {
     let configs = fake.events_named("serve-config");
     assert_eq!(
         configs.last().unwrap()["config"],
-        serve_config(&["shop"], &ingress)
+        serve_config(&daemon, &["shop"])
     );
     let defined = defined_at(&api, "svc:shop");
     let (served, advertised_at) = served_and_advertised_at(&fake, "svc:shop");
@@ -548,7 +556,7 @@ fn defines_serves_then_advertises_each_apps_service() {
     );
     assert_eq!(
         fake.events_named("serve-config").last().unwrap()["config"],
-        serve_config(&["cart", "shop"], &ingress)
+        serve_config(&daemon, &["cart", "shop"])
     );
 
     // A service of the App's name that organismd didn't define is left
@@ -641,8 +649,7 @@ fn a_restart_never_drops_a_restored_apps_service() {
         .into_iter()
         .filter(|event| event["pid"] == pid)
         .collect();
-    // Ingress listens on a new port, so the proxy target may be rewritten,
-    // but shop is never unserved or unadvertised on the way.
+    // shop is never unserved or unadvertised on the way.
     for event in &since {
         match event["event"].as_str() {
             Some("advertise") => assert_eq!(event["services"], json!(["svc:shop"]), "{event}"),
@@ -657,8 +664,9 @@ fn a_restart_never_drops_a_restored_apps_service() {
             _ => {}
         }
     }
-    let expected = serve_config(&["shop"], &daemon.ingress_address());
-    wait_until("shop to proxy to the new Ingress", JOIN_TIMEOUT, || {
+    // Its Node kept its port, which the service still proxies to.
+    let expected = serve_config(&daemon, &["shop"]);
+    wait_until("shop to proxy to its Node", JOIN_TIMEOUT, || {
         (wait_serving(data.path(), &["svc:shop"]) == expected).then_some(())
     });
 }
@@ -702,7 +710,7 @@ fn every_start_serves_the_live_apps_and_nothing_else() {
     let mut daemon =
         harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
     let config = wait_serving(data.path(), &["svc:shop"]);
-    assert_eq!(config, serve_config(&["shop"], &daemon.ingress_address()));
+    assert_eq!(config, serve_config(&daemon, &["shop"]));
     assert_eq!(api.keys().len(), 1);
     daemon.stop();
 
@@ -711,8 +719,64 @@ fn every_start_serves_the_live_apps_and_nothing_else() {
     let other = TempDir::new().unwrap();
     let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), other.path()));
     let config = wait_serving(other.path(), &["svc:shop"]);
-    assert_eq!(config, serve_config(&["shop"], &daemon.ingress_address()));
+    assert_eq!(config, serve_config(&daemon, &["shop"]));
     assert_eq!(api.keys().len(), 2);
+}
+
+#[test]
+fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    create(&daemon, "shop", &["shop.example"]);
+    wait_advertised(&fake, &["svc:shop"]);
+    wait_service(&daemon, "shop", "serving");
+
+    // Without a Deployment the Node isn't healthy, yet its service stays
+    // served and advertised: status reports approval and health apart.
+    let (_, status) = daemon.request("GET", "/status", None);
+    let shop = &status["apps"][0];
+    assert_eq!(shop["tailscale"]["state"], "serving", "{shop}");
+    assert_eq!(shop["nodes"][0]["healthy"], false, "{shop}");
+    assert_eq!(shop["port"], shop["nodes"][0]["publicPort"], "{shop}");
+    assert_eq!(
+        fake.events_named("serve-config").last().unwrap()["config"],
+        serve_config(&daemon, &["shop"])
+    );
+
+    // The Node restarting on a new port moves the Serve target in place,
+    // without redefining or unadvertising the service.
+    let defines = api.defines().len();
+    let advertises = fake.events_named("advertise").len();
+    let first = shop["nodes"][0].clone();
+    let taken = first["publicPort"].as_u64().unwrap();
+    // celld binds its public port only once a Deployment exists, so another
+    // process can hold it while the Node restarts.
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", taken as u16)).unwrap();
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe {
+        libc::kill(first["pid"].as_u64().unwrap() as libc::pid_t, libc::SIGKILL);
+    }
+    let moved = wait_until("the Node to restart on a new port", RESTART_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        let node = &app["nodes"][0];
+        (node["pid"] != first["pid"] && node["running"] == true).then(|| port(&daemon, "shop"))
+    });
+    assert_ne!(moved, taken);
+    let expected = serve_config(&daemon, &["shop"]);
+    wait_until("shop to proxy to its Node's new port", JOIN_TIMEOUT, || {
+        (fake.events_named("serve-config").last().unwrap()["config"] == expected).then_some(())
+    });
+    assert_eq!(api.defines().len(), defines);
+    for event in &fake.events_named("advertise")[advertises..] {
+        assert_eq!(event["services"], json!(["svc:shop"]), "{event}");
+    }
+    assert_eq!(advertised(&fake), ["svc:shop"]);
 }
 
 /// A Worker answering with `name` and the Host it saw, and echoing on a
@@ -902,7 +966,7 @@ fn an_apps_own_tags_define_its_service() {
     assert_eq!(advertised(&fake), ["svc:cart", "svc:shop"]);
     assert_eq!(
         fake.events_named("serve-config").last().unwrap()["config"],
-        serve_config(&["cart", "shop"], &daemon.ingress_address())
+        serve_config(&daemon, &["cart", "shop"])
     );
 
     // A malformed tag is refused, naming it, and changes nothing.
@@ -1001,7 +1065,6 @@ fn deleting_an_app_deletes_its_service() {
     let data = TempDir::new().unwrap();
     let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
     running(&daemon, None);
-    let ingress = daemon.ingress_address();
 
     // A Replacement: the new App, created after the old one, claims its
     // Host before Alchemy deletes the old one.
@@ -1019,7 +1082,7 @@ fn deleting_an_app_deletes_its_service() {
     assert_eq!(advertised(&fake), ["svc:shop-new"]);
     assert_eq!(
         fake.events_named("serve-config").last().unwrap()["config"],
-        serve_config(&["shop-new"], &ingress)
+        serve_config(&daemon, &["shop-new"])
     );
     // The new App's service is untouched.
     assert_eq!(api.service("svc:shop-new").unwrap(), replacement);
@@ -1163,10 +1226,7 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
     // The next start serves them again at the same addresses.
     let daemon = harness.daemon_with(&bucket, config());
     let served = wait_serving(data.path(), &["svc:cart", "svc:shop"]);
-    assert_eq!(
-        served,
-        serve_config(&["cart", "shop"], &daemon.ingress_address())
-    );
+    assert_eq!(served, serve_config(&daemon, &["cart", "shop"]));
     assert_eq!(addrs("svc:shop"), shop);
     assert_eq!(addrs("svc:cart"), cart);
 }
