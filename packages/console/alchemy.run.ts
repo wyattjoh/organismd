@@ -1,8 +1,8 @@
 // Deploys the console as an App on an Organism. Build the SPA first (`bun run
 // deploy` does both), selecting an Organism Alchemy profile with --profile
 // (or setting ORGANISM_URL and ORGANISM_API_TOKEN). CONSOLE_HOST names the
-// Host to claim. The profile's URL must reach organismd's TCP API from both
-// the deploy machine and the Organism's Nodes; the token is a Brokered secret.
+// Host to claim. ORGANISM_RUNTIME_URL overrides the profile URL for the
+// Organism's Nodes only; the token is a Brokered secret.
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import * as Organism from "@wyattjoh/organism-alchemy";

@@ -234,8 +234,10 @@ describe("Organism profiles", () => {
       port: 0,
       fetch: (request) => {
         expect(request.headers.get("authorization")).toBe(`Bearer ${token}`);
-        return new URL(request.url).pathname === "/status"
-          ? Response.json({ id: "console-organism" })
+        return new URL(request.url).pathname === "/events"
+          ? new Response(`${JSON.stringify({ id: "console-organism" })}\n`, {
+              headers: { "content-type": "application/x-ndjson" },
+            })
           : new Response(null, { status: 404 });
       },
     });
@@ -253,7 +255,9 @@ describe("Organism profiles", () => {
         ),
       );
     try {
-      expect(await runtime(organism.status)).toEqual({ id: "console-organism" });
+      const snapshots: unknown[] = [];
+      await runtime(organism.watch((snapshot) => Effect.sync(() => snapshots.push(snapshot))));
+      expect(snapshots).toEqual([{ id: "console-organism" }]);
       expect(await runtime(organism.config("missing"))).toBeUndefined();
     } finally {
       server.stop(true);
@@ -263,7 +267,7 @@ describe("Organism profiles", () => {
   test("CLI discovers Organism from the console stack without credentials or API access", async () => {
     const cwd = path.resolve(import.meta.dirname, "../../../console");
     const cli = path.resolve(cwd, "../node_modules/alchemy/bin/cli.js");
-    const invoke = async (...args: string[]) => {
+    const invokeWith = async (env: Record<string, string>, ...args: string[]) => {
       const proc = Bun.spawn([process.execPath, cli, ...args, "--no-input"], {
         cwd,
         env: {
@@ -274,6 +278,7 @@ describe("Organism profiles", () => {
           ORGANISM_API_TOKEN: "",
           ALCHEMY_PROFILE: "default",
           PROFILE_TEST_TOKEN: token,
+          ...env,
         },
         stdout: "pipe",
         stderr: "pipe",
@@ -292,6 +297,7 @@ describe("Organism profiles", () => {
         clearTimeout(timer);
       }
     };
+    const invoke = (...args: string[]) => invokeWith({}, ...args);
     await invoke("profile", "create", "strix");
     await invoke(
       "profile",
@@ -359,6 +365,30 @@ describe("Organism profiles", () => {
       );
       const fixture = path.join(import.meta.dirname, "fixtures/profile-stack.ts");
       await invoke("plan", "--config", fixture, "--profile", "strix", "--stage", "profile-test");
+      const consoleConfig = path.resolve(cwd, "alchemy.run.ts");
+      const fallback = await invoke(
+        "plan",
+        "--config",
+        consoleConfig,
+        "--profile",
+        "strix",
+        "--stage",
+        "profile-test",
+        "--detailed",
+      );
+      expect(fallback).toContain(server.url.href.replace(/\/$/, ""));
+      const overridden = await invokeWith(
+        { ORGANISM_RUNTIME_URL: "http://127.0.0.1:3004" },
+        "plan",
+        "--config",
+        consoleConfig,
+        "--profile",
+        "strix",
+        "--stage",
+        "profile-test",
+        "--detailed",
+      );
+      expect(overridden).toContain("http://127.0.0.1:3004");
       expect(requests).toContainEqual({
         method: "POST",
         path: "/state/stacks/ProfileTest/stages/profile-test/lease",

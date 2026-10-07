@@ -20,4 +20,8 @@ test("the live Worker and Durable Object bundle into one celld-compatible module
   expect(built.artifact.module.content).toContain("ConsoleLive");
   expect(built.artifact.module.content).toContain("/api/live");
   expect(built.artifact.module.content).toContain("before this isolate fetched its secrets");
+  // celld rejects this Node API during module initialization. Deploy-time
+  // credential/profile resolution must not pull build tooling into the Worker.
+  expect(built.artifact.module.content).not.toContain("createRequire");
+  expect(built.artifact.module.content).not.toContain("Organism: set ORGANISM_URL");
 }, 60_000);

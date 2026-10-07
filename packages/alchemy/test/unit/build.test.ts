@@ -87,8 +87,9 @@ describe("buildWorker", () => {
           }),
         ),
       );
-      expect(built.artifact.module.content).toContain("Console API request failed");
-      expect(built.artifact.module.content).not.toContain("Organism: credentials saved");
+      expect(built.artifact.module.content).toContain("Console live connection failed");
+      expect(built.artifact.module.content).not.toContain("createRequire");
+      expect(built.artifact.module.content).not.toContain("Organism: set ORGANISM_URL");
     },
     BUILD_TIMEOUT,
   );
