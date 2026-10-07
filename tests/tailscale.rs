@@ -731,7 +731,8 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     let fake = FakeTailscaled::new("1.102.4");
     let runtime = TempDir::new().unwrap();
     let data = TempDir::new().unwrap();
-    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    let config = || tailnet(&fake, &api, runtime.path(), data.path());
+    let mut daemon = harness.daemon_with(&bucket, config());
     running(&daemon, None);
     create(&daemon, "shop", &["shop.example"]);
     wait_advertised(&fake, &["svc:shop"]);
@@ -745,44 +746,48 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     assert_eq!(shop["nodes"][0]["healthy"], false, "{shop}");
     assert_eq!(shop["port"], shop["nodes"][0]["publicPort"], "{shop}");
     assert_eq!(
-        fake.events_named("serve-config").last().unwrap()["config"],
+        wait_serving(data.path(), &["svc:shop"]),
         serve_config(&daemon, &["shop"])
     );
+    let taken = port(&daemon, "shop");
+    let serving = std::fs::read_to_string(serving_file(data.path())).unwrap();
+    daemon.stop();
+    // A clean stop drains the services; a node that went down any other
+    // way still serves shop on its old port when organismd starts again.
+    std::fs::write(serving_file(data.path()), serving).unwrap();
 
-    // The Node restarting on a new port moves the Serve target in place,
-    // without redefining or unadvertising the service.
-    let defines = api.defines().len();
+    // Something else holds the Node's port while organismd is down, so the
+    // restored Node starts on a new one, and the service follows it without
+    // ever being unserved or unadvertised.
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", taken as u16)).unwrap();
     let advertises = fake.events_named("advertise").len();
-    let first = shop["nodes"][0].clone();
-    let taken = first["publicPort"].as_u64().unwrap();
-    // celld binds its public port only once a Deployment exists, so another
-    // process can hold it while the Node restarts. The port comes from the
-    // ephemeral range, so a loopback client socket may already hold it as
-    // its source port, which takes it from the Node just the same.
-    let _squatter = match std::net::TcpListener::bind(("127.0.0.1", taken as u16)) {
-        Ok(listener) => Some(listener),
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
-        Err(error) => panic!("hold port {taken}: {error}"),
-    };
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(first["pid"].as_u64().unwrap() as libc::pid_t, libc::SIGKILL);
-    }
-    let moved = wait_until("the Node to restart on a new port", RESTART_TIMEOUT, || {
-        let (_, app) = daemon.request("GET", "/apps/shop", None);
-        let node = &app["nodes"][0];
-        (node["pid"] != first["pid"] && node["running"] == true).then(|| port(&daemon, "shop"))
-    });
+    let configs = fake.events_named("serve-config").len();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.wait_for_log("restored App shop", JOIN_TIMEOUT);
+    let moved = port(&daemon, "shop");
     assert_ne!(moved, taken);
+    let logs = daemon.logs();
+    assert!(
+        logs.contains(&format!(
+            "[shop/0] organism: started on public port 127.0.0.1:{moved}, since {taken} was taken"
+        )),
+        "{logs}"
+    );
     let expected = serve_config(&daemon, &["shop"]);
     wait_until("shop to proxy to its Node's new port", JOIN_TIMEOUT, || {
-        (fake.events_named("serve-config").last().unwrap()["config"] == expected).then_some(())
+        (wait_serving(data.path(), &["svc:shop"]) == expected).then_some(())
     });
-    assert_eq!(api.defines().len(), defines);
     for event in &fake.events_named("advertise")[advertises..] {
         assert_eq!(event["services"], json!(["svc:shop"]), "{event}");
     }
-    assert_eq!(advertised(&fake), ["svc:shop"]);
+    for event in &fake.events_named("serve-config")[configs..] {
+        let services: Vec<&String> = event["config"]["Services"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(services, ["svc:shop"], "{event}");
+    }
 }
 
 /// A Worker answering with `name` and the Host it saw, and echoing on a
