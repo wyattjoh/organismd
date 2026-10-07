@@ -83,7 +83,8 @@ in
     # celld deploy pulls and saves container images with the docker CLI. The
     # engine itself is the host's.
     pkgs.docker-client
-    # organismd runs its own tailscaled (1.94 or newer) when its config has a
+    # organismd runs its own tailscaled (1.98.9 or newer, for the Serve and
+    # Services fixes in TS-2026-005, -007 and -008) when its config has a
     # `tailscale` section. Tests use a fake one instead.
     pkgs.tailscale
   ];

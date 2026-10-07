@@ -334,14 +334,15 @@ fn refuses_to_start_without_what_the_node_needs() {
         "{output}"
     );
 
-    let old = FakeTailscaled::new("1.92.0");
+    let old = FakeTailscaled::new("1.98.8");
     let output = refusal(
         &harness,
         &bucket,
         tailnet(&old, &api, runtime.path(), data.path()),
     );
     assert!(
-        output.contains("tailscaled on PATH is version 1.92.0"),
+        output
+            .contains("tailscaled on PATH is version 1.98.8, but organismd needs 1.98.9 or newer"),
         "{output}"
     );
 

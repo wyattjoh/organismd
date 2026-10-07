@@ -49,7 +49,7 @@ The daemon's configuration is global; Alchemy supplies each App's Hosts and Node
 
 ## Join a tailnet
 
-An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged node. organismd runs its own `tailscaled` (1.94 or newer, pinned in the devenv) in userspace networking, so it needs no `tailscaled` installed or configured on the host and leaves any host node alone. Add a `tailscale` section to the config:
+An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged node. organismd runs its own `tailscaled` (1.98.9 or newer, the first release with the Serve and Services fixes for TS-2026-005, TS-2026-007 and TS-2026-008; pinned in the devenv) in userspace networking, so it needs no `tailscaled` installed or configured on the host and leaves any host node alone. Add a `tailscale` section to the config:
 
 ```jsonc
 "tailscale": {

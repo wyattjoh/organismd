@@ -58,8 +58,9 @@ use crate::supervisor::backoff::Backoff;
 pub const SECRET_ENV: &str = "ORGANISM_TAILSCALE_CLIENT_SECRET";
 
 /// The oldest `tailscaled` with the LocalAPI and Services support organismd
-/// drives.
-const MIN_VERSION: (u64, u64) = (1, 94);
+/// drives, and the fixes in Serve and Services for TS-2026-005, TS-2026-007
+/// and TS-2026-008.
+const MIN_VERSION: (u64, u64, u64) = (1, 98, 9);
 
 /// The Host every LocalAPI request names; `tailscaled` refuses others.
 const LOCALAPI_HOST: &str = "local-tailscaled.sock";
@@ -125,22 +126,24 @@ pub fn check_version() -> anyhow::Result<()> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let found = stdout.split_whitespace().next().unwrap_or("");
-    let (major, minor) = MIN_VERSION;
+    let (major, minor, patch) = MIN_VERSION;
     match parse_version(found) {
         Some(version) if version >= MIN_VERSION => Ok(()),
         Some(_) => bail!(
-            "tailscaled on PATH is version {found}, but organismd needs {major}.{minor} or newer; install a newer tailscaled"
+            "tailscaled on PATH is version {found}, but organismd needs {major}.{minor}.{patch} or newer; install a newer tailscaled"
         ),
         None => bail!("`tailscaled --version` printed no version organismd understands: {found:?}"),
     }
 }
 
-/// The major and minor of a version such as `1.102.4` or `1.94.0-t1234`.
-fn parse_version(version: &str) -> Option<(u64, u64)> {
+/// The major, minor and patch of a version such as `1.102.4` or
+/// `1.98.9-t1234`.
+fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.split(['.', '-']);
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
-    Some((major, minor))
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
 }
 
 /// The LocalAPI socket for the Organism whose data directory is `data_dir`:
@@ -1543,11 +1546,13 @@ mod tests {
 
     #[test]
     fn parses_release_and_unstable_versions() {
-        assert_eq!(parse_version("1.102.4"), Some((1, 102)));
-        assert_eq!(parse_version("1.94.0-t1234abcd"), Some((1, 94)));
-        assert_eq!(parse_version("1"), None);
-        assert_eq!(parse_version("v1.94"), None);
-        assert!(parse_version("1.93.9").unwrap() < MIN_VERSION);
+        assert_eq!(parse_version("1.102.4"), Some((1, 102, 4)));
+        assert_eq!(parse_version("1.98.9-t1234abcd"), Some((1, 98, 9)));
+        assert_eq!(parse_version("1.98"), None);
+        assert_eq!(parse_version("v1.98.9"), None);
+        assert!(parse_version("1.98.8").unwrap() < MIN_VERSION);
+        assert!(parse_version("1.98.9").unwrap() >= MIN_VERSION);
+        assert!(parse_version("1.102.0").unwrap() > MIN_VERSION);
     }
 
     #[test]
