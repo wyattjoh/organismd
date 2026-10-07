@@ -133,6 +133,7 @@ fn a_healthy_app_reports_its_version_and_converged_nodes() {
     assert_eq!(node["running"], true, "{node}");
     assert_eq!(node["healthy"], true, "{node}");
     assert!(node["pid"].as_u64().unwrap() > 0, "{node}");
+    assert_eq!(node["generation"], 0, "{node}");
     assert!(node["publicPort"].as_u64().unwrap() > 0, "{node}");
     assert!(node["internalPort"].as_u64().unwrap() > 0, "{node}");
     assert!(node["uptimeSeconds"].is_u64(), "{node}");

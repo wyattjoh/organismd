@@ -166,7 +166,9 @@ impl Supervisor {
                     .as_ref()
                     .is_some_and(|held| Arc::ptr_eq(held, &node))
             };
-            let replacement = match self.spawn_node(&apps, name, 0) {
+            // The replacement starts again as the drained Node, at its
+            // generation and on its public port.
+            let replacement = match self.spawn_node(&apps, name, 0, Some(node.public.port())) {
                 Ok(replacement) => Arc::new(replacement),
                 Err(error) => {
                     // The drained Node stays the App's, failed, and is

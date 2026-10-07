@@ -38,6 +38,11 @@ pub struct Record {
     /// keeps winning a Host that several claim.
     #[serde(default)]
     pub created: u64,
+    /// The generation of the App's Node, which names it
+    /// (`<app>.<generation>`) and its data directory. A crash restart and a
+    /// Commit keep it; only a Roll moves it on.
+    #[serde(default)]
+    pub generation: u64,
     /// A tombstone: the App's delete began, so a restarted daemon finishes
     /// it instead of starting the App's Nodes against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

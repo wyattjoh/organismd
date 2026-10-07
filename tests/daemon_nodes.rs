@@ -182,6 +182,126 @@ fn a_node_whose_public_port_was_taken_restarts_on_a_new_one() {
     );
 }
 
+fn kill(pid: u64) {
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+/// Waits until the App's Node is a running process other than `pid` that
+/// serves its Deployment, and returns it.
+fn restarted(daemon: &harness::Daemon, app: &str, pid: &Value) -> Value {
+    wait_until("the Node to restart", NODE_TIMEOUT, || {
+        let (_, body) = daemon.request("GET", &format!("/apps/{app}"), None);
+        let node = only_node(&body).clone();
+        (node["pid"] != *pid && node["running"] == true && node["internalPort"].is_u64())
+            .then_some(node)
+    })
+}
+
+#[test]
+fn a_crashed_node_restarts_as_itself_on_its_port() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    create_app(&daemon, "steady");
+    deploy(&harness, &bucket, "steady");
+    let first = wait_until("the Node to serve", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/steady", None);
+        let node = only_node(&app).clone();
+        node["internalPort"].is_u64().then_some(node)
+    });
+    let port = first["publicPort"].as_u64().unwrap();
+    assert!(get_body(port as u16).contains("hello from celld"));
+
+    kill(first["pid"].as_u64().unwrap());
+    let node = restarted(&daemon, "steady", &first["pid"]);
+    assert_eq!(node["restarts"], 1, "{node}");
+    assert_eq!(node["generation"], 0, "{node}");
+    assert_eq!(node["id"], "steady.0", "{node}");
+    assert_eq!(node["publicPort"], port, "{node}");
+    assert_eq!(node["error"], Value::Null, "{node}");
+    assert!(daemon.data_dir.join("apps/steady/nodes/0/watch").is_dir());
+    assert!(get_body(port as u16).contains("hello from celld"));
+}
+
+#[test]
+fn a_commit_keeps_the_nodes_port() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let created = create_app(&daemon, "kept");
+    let first = only_node(&created).clone();
+
+    for greeting in ["first", "second"] {
+        let (status, artifact) = daemon.request(
+            "POST",
+            "/artifacts",
+            Some(json!({
+                "module": {
+                    "name": "worker.js",
+                    "content": format!("export default {{ fetch() {{ return new Response('{greeting}'); }} }};"),
+                },
+                "config": { "compatibility_date": "2026-09-01" },
+            })),
+        );
+        assert_eq!(status, 201, "{artifact}");
+        let (status, committed) = daemon.request(
+            "POST",
+            "/apps/kept/commit",
+            Some(json!({ "artifact": artifact["id"] })),
+        );
+        assert_eq!(status, 200, "{committed}\n{}", daemon.logs());
+        let (_, app) = daemon.request("GET", "/apps/kept", None);
+        let node = only_node(&app);
+        assert_eq!(node["pid"], first["pid"], "{node}");
+        assert_eq!(node["generation"], 0, "{node}");
+        assert_eq!(node["publicPort"], first["publicPort"], "{node}");
+        let port = first["publicPort"].as_u64().unwrap() as u16;
+        wait_until("the Node to serve the Commit", NODE_TIMEOUT, || {
+            (get_body(port) == greeting).then_some(())
+        });
+    }
+}
+
+#[test]
+fn a_restart_whose_port_was_taken_moves_to_a_new_one() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let created = create_app(&daemon, "moved");
+    let first = only_node(&created).clone();
+    let taken_port = first["publicPort"].as_u64().unwrap();
+
+    // celld binds its public port only once a Deployment exists, so another
+    // process can hold it while the Node restarts.
+    let _squatter = TcpListener::bind(("127.0.0.1", taken_port as u16)).unwrap();
+    kill(first["pid"].as_u64().unwrap());
+    let node = wait_until("the Node to restart", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/moved", None);
+        let node = only_node(&app).clone();
+        (node["pid"] != first["pid"] && node["running"] == true).then_some(node)
+    });
+    assert_ne!(node["publicPort"], taken_port, "{node}");
+    assert_eq!(node["generation"], 0, "{node}");
+    assert_eq!(node["restarts"], 1, "{node}");
+    assert_eq!(node["error"], Value::Null, "{node}");
+    let logs = daemon.logs();
+    assert!(
+        logs.contains(&format!(
+            "[moved/0] organism: restarted (1) on public port 127.0.0.1:{}, since 127.0.0.1:{taken_port} was taken",
+            node["publicPort"]
+        )),
+        "{logs}"
+    );
+
+    deploy(&harness, &bucket, "moved");
+    let served = restarted(&daemon, "moved", &first["pid"]);
+    assert_eq!(served["pid"], node["pid"], "{served}");
+    assert!(get_body(node["publicPort"].as_u64().unwrap() as u16).contains("hello from celld"));
+}
+
 #[test]
 fn a_taken_operator_port_is_not_mistaken_for_another_process() {
     let harness = Harness::start();

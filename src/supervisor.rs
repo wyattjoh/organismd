@@ -237,6 +237,8 @@ struct Entry {
     node: Option<Arc<Node>>,
     deletion: Deletion,
     created: u64,
+    /// The generation of the App's Node; see [`Record::generation`].
+    generation: u64,
     /// The Version of the App's last Commit.
     version: Option<String>,
     /// The Artifact that Commit deployed, when known.
@@ -335,6 +337,8 @@ pub struct AppServiceView {
 pub struct NodeView {
     pub name: String,
     pub id: String,
+    /// The Node's generation, which names it and its data directory.
+    pub generation: u64,
     pub pid: u32,
     pub public_port: u16,
     /// Unknown until celld announces it, which it does once the App has a
@@ -451,6 +455,7 @@ impl Supervisor {
             version: None,
             artifact: None,
             created: self.next_created(),
+            generation: 0,
             deleting: false,
             deleted: false,
             nonce: String::new(),
@@ -603,7 +608,10 @@ impl Supervisor {
         apps: &mut BTreeMap<String, Entry>,
         name: &str,
     ) -> Result<(), Error> {
-        let node = Arc::new(self.spawn_node(apps, name, 0).map_err(Error::Internal)?);
+        let node = Arc::new(
+            self.spawn_node(apps, name, 0, None)
+                .map_err(Error::Internal)?,
+        );
         apps.get_mut(name).expect("tracked").node = Some(node.clone());
         self.supervise(name.to_string(), node);
         Ok(())
@@ -1397,10 +1405,19 @@ impl Supervisor {
                 if !held {
                     return;
                 }
-                match supervisor.spawn_node(&apps, &app, node.restarts + 1) {
+                // The Node starts again as itself, on its own port unless
+                // celld lost it or something else holds it now.
+                let keep = (!node.lost_public_port()).then(|| node.public.port());
+                match supervisor.spawn_node(&apps, &app, node.restarts + 1, keep) {
                     Ok(replacement) => {
                         let message = match port_restarts {
-                            0 => format!("organism: restarted ({})", replacement.restarts),
+                            0 if replacement.public == node.public => {
+                                format!("organism: restarted ({})", replacement.restarts)
+                            }
+                            0 => format!(
+                                "organism: restarted ({}) on public port {}, since {} was taken",
+                                replacement.restarts, replacement.public, node.public
+                            ),
                             restart => format!(
                                 "organism: restarted on public port {} ({restart}/{PORT_COLLISION_RESTARTS})",
                                 replacement.public
@@ -1436,18 +1453,29 @@ impl Supervisor {
         self.data_dir.join("apps").join(app)
     }
 
-    /// Starts the Node of the tracked App `name` with the App's current
-    /// config and share of the host.
+    /// Starts the Node of the tracked App `name` at the App's generation,
+    /// with its current config and share of the host. A Node that starts
+    /// again as itself passes the public port it held in `keep`, and keeps
+    /// it unless something else took it meanwhile.
     fn spawn_node(
         &self,
         apps: &BTreeMap<String, Entry>,
         name: &str,
         restarts: u32,
+        keep: Option<u16>,
     ) -> anyhow::Result<Node> {
-        let app = &apps[name].app;
-        let node = NODE.to_string();
+        let entry = &apps[name];
+        let app = &entry.app;
+        let generation = entry.generation;
+        let node = generation.to_string();
         let mut ports = allocated_ports(apps);
-        let public = free_loopback_port(&ports)?;
+        if let Some(port) = keep {
+            ports.remove(&port);
+        }
+        let public = match keep.and_then(|port| free_port(port, &ports)) {
+            Some(public) => public,
+            None => free_loopback_port(&ports)?,
+        };
         ports.insert(public.port());
         let internal = free_loopback_port(&ports)?;
         let mut node = self.celld.spawn(NodeSpec {
@@ -1455,6 +1483,7 @@ impl Supervisor {
             // Stable across restarts, so celld can reload cleanly, and unique
             // across Apps sharing the host.
             id: format!("{}.{node}", app.name),
+            generation,
             bucket: self.fleet_bucket(&app.name),
             public,
             internal,
@@ -1562,6 +1591,7 @@ impl Entry {
                 Deletion::Live
             },
             created: record.created,
+            generation: record.generation,
             version: record.version,
             artifact: record.artifact,
             stored: record.stored,
@@ -1584,6 +1614,7 @@ impl Entry {
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             created: self.created,
+            generation: self.generation,
             deleting: self.deletion != Deletion::Live,
             deleted: false,
             nonce: String::new(),
@@ -1624,6 +1655,7 @@ impl Entry {
                 .map(|node| NodeView {
                     name: node.name.clone(),
                     id: node.id.clone(),
+                    generation: node.generation,
                     pid: node.pid,
                     public_port: node.public.port(),
                     internal_port: node.internal().map(|address| address.port()),
@@ -1667,9 +1699,6 @@ fn allocated_ports(apps: &BTreeMap<String, Entry>) -> HashSet<u16> {
         .collect()
 }
 
-/// The name of an App's Node, which also names its data directory.
-const NODE: &str = "0";
-
 /// How many ports the kernel may offer that another Node already holds.
 const PORT_ATTEMPTS: usize = 64;
 
@@ -1687,6 +1716,16 @@ fn free_loopback_port(allocated: &HashSet<u16>) -> anyhow::Result<SocketAddr> {
         }
     }
     anyhow::bail!("found no free loopback port after {PORT_ATTEMPTS} attempts")
+}
+
+/// The loopback `port` if no Node holds it and nothing else is bound to it
+/// now.
+fn free_port(port: u16, allocated: &HashSet<u16>) -> Option<SocketAddr> {
+    if allocated.contains(&port) {
+        return None;
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
+    listener.local_addr().ok()
 }
 
 fn remove_dir(dir: &std::path::Path) -> anyhow::Result<()> {

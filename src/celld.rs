@@ -282,6 +282,7 @@ pub struct NodeSpec {
     pub app: String,
     pub name: String,
     pub id: String,
+    pub generation: u64,
     /// The fleet bucket spec, `<bucket>/<app>`.
     pub bucket: String,
     pub public: SocketAddr,
@@ -491,6 +492,7 @@ impl Celld {
         Ok(Node {
             name: spec.name,
             id: spec.id,
+            generation: spec.generation,
             pid,
             public: spec.public,
             operator: spec.internal,
@@ -516,6 +518,8 @@ impl Celld {
 pub struct Node {
     pub name: String,
     pub id: String,
+    /// Which of its App's Nodes this is; a Roll starts the next one.
+    pub generation: u64,
     pub pid: u32,
     pub public: SocketAddr,
     /// The App's own environment the Node started with.
