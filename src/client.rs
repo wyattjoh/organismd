@@ -35,6 +35,8 @@ struct Tailscale {
     tags: Vec<String>,
     restarts: u32,
     error: Option<String>,
+    #[serde(default)]
+    api_service: Option<Service>,
 }
 
 #[derive(Deserialize)]
@@ -326,6 +328,16 @@ fn render_tailscale(tailscale: &Tailscale) -> String {
     line.push('\n');
     if let Some(error) = &tailscale.error {
         line.push_str(&format!("Tailscale error: {error}\n"));
+    }
+    if let Some(api) = &tailscale.api_service {
+        line.push_str(&format!("API Service: {} {}", api.service, api.state));
+        if let Some(url) = &api.url {
+            line.push_str(&format!(" at {url}"));
+        }
+        line.push('\n');
+        if let Some(error) = &api.error {
+            line.push_str(&format!("API Service error: {error}\n"));
+        }
     }
     line
 }

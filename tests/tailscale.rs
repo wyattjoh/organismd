@@ -1396,3 +1396,178 @@ fn conflicts_and_failures_never_fail_an_apps_changes() {
     wait_service(&daemon, "cart", "serving");
     wait_service(&daemon, "pay", "serving");
 }
+
+const API_SERVICE: &str = "organism-api";
+const API_TOKEN: &str = "fake-api-token";
+
+/// `tailnet`, with the API Service set and, when `listen`, the TCP API.
+fn api_tailnet(
+    fake: &FakeTailscaled,
+    api: &FakeTailscaleApi,
+    runtime: &Path,
+    data_dir: &Path,
+    listen: bool,
+) -> DaemonConfig {
+    let mut config = tailnet(fake, api, runtime, data_dir);
+    config.tailscale.as_mut().unwrap()["apiService"] = json!(API_SERVICE);
+    config.api_token = listen.then(|| API_TOKEN.to_string());
+    config
+}
+
+/// Waits until the API Service is in `state`, returning it.
+fn wait_api_service(daemon: &Daemon, state: &str) -> Value {
+    wait_until(
+        &format!("the API Service to be {state}"),
+        JOIN_TIMEOUT,
+        || {
+            let service = tailscale_status(daemon)["apiService"].clone();
+            (service["state"] == state).then_some(service)
+        },
+    )
+}
+
+#[test]
+fn the_api_service_serves_the_api_behind_its_bearer_token() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+
+    // It proxies to api.listen, so it needs one.
+    let output = refusal(
+        &harness,
+        &bucket,
+        api_tailnet(&fake, &api, runtime.path(), data.path(), false),
+    );
+    assert!(
+        output.contains("tailscale.apiService: ") && output.contains("api.listen"),
+        "{output}"
+    );
+    assert!(fake.events().is_empty());
+
+    let daemon = harness.daemon_with(
+        &bucket,
+        api_tailnet(&fake, &api, runtime.path(), data.path(), true),
+    );
+    running(&daemon, None);
+    let organism = organism_id(&daemon);
+    let name = format!("svc:{API_SERVICE}");
+    wait_advertised(&fake, &[name.as_str()]);
+
+    // Defined with port 443 and its own ownership marker, before it is
+    // served and advertised.
+    let mut defined = api.service(&name).unwrap();
+    defined.as_object_mut().unwrap().remove("addrs");
+    assert_eq!(
+        defined,
+        json!({
+            "name": name,
+            "comment": format!("organismd: Organism {organism}, API"),
+            "ports": ["tcp:443"],
+            "tags": ["tag:organism-svc"],
+        })
+    );
+    let defined = defined_at(&api, &name);
+    let (served, advertised_at) = served_and_advertised_at(&fake, &name);
+    assert!(
+        defined < served && served < advertised_at,
+        "defined {defined}, served {served}, advertised {advertised_at}"
+    );
+
+    // Its Serve config proxies HTTPS 443 to the TCP API.
+    let remote = daemon.remote.unwrap();
+    let config = fake.events_named("serve-config").last().unwrap()["config"].clone();
+    assert_eq!(
+        config["Services"][&name],
+        json!({
+            "TCP": { "443": { "HTTPS": true } },
+            "Web": { format!("{API_SERVICE}.{SUFFIX}:443"): {
+                "Handlers": { "/": { "Proxy": format!("http://{remote}") } }
+            } },
+        })
+    );
+
+    // What Serve forwards there still needs the bearer token.
+    let (status, _) = daemon.remote_request("GET", "/status", None, None);
+    assert_eq!(status, 401);
+    let (status, _) = daemon.remote_request("GET", "/status", Some("wrong"), None);
+    assert_eq!(status, 401);
+    let (status, body) = daemon.remote_request("GET", "/status", Some(API_TOKEN), None);
+    assert_eq!(status, 200, "{body}");
+
+    // Status reports it.
+    let service = wait_api_service(&daemon, "serving");
+    assert_eq!(service["service"], name);
+    assert_eq!(
+        service["url"],
+        format!("https://{API_SERVICE}.{SUFFIX}").as_str()
+    );
+    let output = daemon.organismctl(&["status"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        printed.contains(&format!("API Service: {name} serving")),
+        "{printed}"
+    );
+
+    // No App may take its name; other Apps get services beside it.
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": API_SERVICE })));
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("API Service"),
+        "{body}"
+    );
+    create(&daemon, "shop", &[]);
+    wait_advertised(&fake, &[name.as_str(), "svc:shop"]);
+    assert_eq!(wait_api_service(&daemon, "serving")["service"], name);
+}
+
+#[test]
+fn a_foreign_api_service_is_a_conflict_left_alone() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let name = format!("svc:{API_SERVICE}");
+    let theirs = json!({
+        "name": name,
+        "comment": "someone else's",
+        "ports": ["tcp:443"],
+        "tags": ["tag:other"],
+    });
+    api.put_service(theirs.clone());
+
+    let daemon = harness.daemon_with(
+        &bucket,
+        api_tailnet(&fake, &api, runtime.path(), data.path(), true),
+    );
+    running(&daemon, None);
+    let service = wait_api_service(&daemon, "conflict");
+    assert!(
+        service["error"]
+            .as_str()
+            .unwrap()
+            .contains("exists and organismd didn't define it"),
+        "{service}"
+    );
+
+    // An App still gets its service; the foreign one is never touched.
+    create(&daemon, "shop", &[]);
+    wait_advertised(&fake, &["svc:shop"]);
+    assert_eq!(api.service(&name).unwrap(), theirs);
+    assert!(
+        api.defines()
+            .iter()
+            .all(|(definition, _)| definition["name"] != name.as_str())
+    );
+    assert_eq!(advertisements(&fake, &name), 0);
+    assert!(
+        fake.events_named("serve-config")
+            .iter()
+            .all(|event| event["config"]["Services"].get(&name).is_none())
+    );
+    assert_eq!(tailscale_status(&daemon)["apiService"]["state"], "conflict");
+}

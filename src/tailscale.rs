@@ -21,6 +21,10 @@
 //! is advertised again on every pass, since the node never re-checks a
 //! definition on its own.
 //!
+//! With `apiService` set, the API Service, `svc:<apiService>`, is kept the
+//! same way, proxying to the TCP API at `api.listen`, whose bearer token
+//! still guards every request, and marked as the Organism's API Service.
+//!
 //! A deleted App's cleanup stops serving and advertising its service and
 //! deletes the definition ([`Tailscaled::remove_service`]). A clean stop
 //! drains every service but keeps the definitions, so each service keeps its
@@ -193,6 +197,8 @@ pub struct TailscaleView {
     pub restarts: u32,
     /// The latest join failure, exit, or read error.
     pub error: Option<String>,
+    /// The API Service, when `apiService` is set.
+    pub api_service: Option<ServiceView>,
 }
 
 impl TailscaleView {
@@ -206,6 +212,7 @@ impl TailscaleView {
             pid: None,
             restarts: 0,
             error: None,
+            api_service: None,
         }
     }
 }
@@ -251,6 +258,8 @@ struct Diagnostics {
     magic_dns_suffix: Option<String>,
     /// Each live App's service state and its latest error, by App name.
     services: BTreeMap<String, (ServiceState, Option<String>)>,
+    /// The API Service's state and its latest error, once a pass reached it.
+    api_service: Option<(ServiceState, Option<String>)>,
 }
 
 /// Decides which failures are worth a log line: a changed cause at once,
@@ -291,6 +300,17 @@ enum Pass {
 /// App sets its own.
 pub type Apps = BTreeMap<String, Option<Vec<String>>>;
 
+/// A service a pass keeps in place: an App's, or the API Service.
+struct Target {
+    /// Whether it is the API Service rather than an App's.
+    api: bool,
+    tags: Vec<String>,
+    /// Its ownership marker, the `comment` organismd defines it with.
+    marker: String,
+    /// Where Serve proxies its requests.
+    proxy: SocketAddr,
+}
+
 /// organismd's supervised `tailscaled`.
 pub struct Tailscaled {
     config: TailscaleConfig,
@@ -316,6 +336,8 @@ pub struct Tailscaled {
     /// Woken whenever a service's state changes, so status subscribers see
     /// it without waiting for a sample.
     changed: OnceLock<Arc<Notify>>,
+    /// The TCP API's bound address, which the API Service proxies to.
+    api_listen: OnceLock<SocketAddr>,
     /// Asks the supervision loop to stop `tailscaled` gracefully.
     stop: CancellationToken,
     /// Asks it to kill `tailscaled` at once.
@@ -351,6 +373,7 @@ impl Tailscaled {
             writes: tokio::sync::Mutex::new(()),
             draining: AtomicBool::new(false),
             changed: OnceLock::new(),
+            api_listen: OnceLock::new(),
             stop: CancellationToken::new(),
             kill: CancellationToken::new(),
             task: Mutex::new(None),
@@ -363,6 +386,17 @@ impl Tailscaled {
     pub fn start(self: &Arc<Self>, ingress: SocketAddr) {
         let task = tokio::spawn(self.clone().supervise(ingress));
         *self.task.lock().unwrap() = Some(task);
+    }
+
+    /// Has the API Service, when `apiService` is set, proxy to the TCP API
+    /// bound at `address`. Call it before [`Self::start`].
+    pub fn serve_api(&self, address: SocketAddr) {
+        let _ = self.api_listen.set(address);
+    }
+
+    /// The name no App may take, since the API Service has it.
+    pub fn api_service(&self) -> Option<&str> {
+        self.config.api_service.as_deref()
     }
 
     /// Sets the live Apps, each of which gets a service carrying the App's
@@ -386,29 +420,43 @@ impl Tailscaled {
     /// nothing is reconciled, and the view says so.
     pub fn service(&self, app: &str) -> ServiceView {
         let diagnostics = self.diagnostics.lock().unwrap();
-        let (state, error) = diagnostics.services.get(app).cloned().unwrap_or_else(|| {
+        let recorded = diagnostics.services.get(app).cloned();
+        self.service_view(&diagnostics, app, recorded)
+    }
+
+    /// The service `label` as status reports it, from its `recorded` state.
+    fn service_view(
+        &self,
+        diagnostics: &Diagnostics,
+        label: &str,
+        recorded: Option<(ServiceState, Option<String>)>,
+    ) -> ServiceView {
+        let (state, error) = recorded.unwrap_or_else(|| {
             let waiting = self.services.borrow().is_none().then(|| {
                 "waiting for organismd to restore the Apps before defining services".to_string()
             });
             (ServiceState::Defining, waiting)
         });
         ServiceView {
-            service: service_name(app),
+            service: service_name(label),
             url: (diagnostics.magic_dns_suffix.as_ref())
-                .map(|suffix| format!("https://{app}.{suffix}")),
+                .map(|suffix| format!("https://{label}.{suffix}")),
             state,
             error,
         }
     }
 
-    /// Records the state of `app`'s service, logging when it starts to wait
-    /// on approval, serves, or meets a conflict.
-    fn record_service(&self, app: &str, state: ServiceState, error: Option<String>) {
+    /// Records the state of the service `label`, the API Service when `api`
+    /// and else the App `label`'s, logging when it starts to wait on
+    /// approval, serves, or meets a conflict.
+    fn record_service(&self, label: &str, api: bool, state: ServiceState, error: Option<String>) {
         let previous = {
             let mut diagnostics = self.diagnostics.lock().unwrap();
-            diagnostics
-                .services
-                .insert(app.to_string(), (state, error.clone()))
+            let entry = (state, error.clone());
+            match api {
+                true => diagnostics.api_service.replace(entry),
+                false => diagnostics.services.insert(label.to_string(), entry),
+            }
         };
         if previous.as_ref() == Some(&(state, error.clone())) {
             return;
@@ -419,7 +467,7 @@ impl Tailscaled {
         if previous.map(|(previous, _)| previous) == Some(state) {
             return;
         }
-        let name = service_name(app);
+        let name = service_name(label);
         match state {
             ServiceState::AwaitingApproval => {
                 println!("organismd: Tailscale Service {name} awaits approval");
@@ -432,20 +480,22 @@ impl Tailscaled {
         }
     }
 
-    /// Marks every one of `apps`' services, but those in conflict, as
-    /// failed with `error`.
+    /// Marks every one of `apps`' services and the API Service, but those
+    /// in conflict, as failed with `error`.
     fn fail_services(&self, apps: &Apps, error: &str) {
+        let conflict = |recorded: Option<&(ServiceState, Option<String>)>| {
+            recorded.map(|(state, _)| *state) == Some(ServiceState::Conflict)
+        };
         for app in apps.keys() {
-            let conflict = self
-                .diagnostics
-                .lock()
-                .unwrap()
-                .services
-                .get(app)
-                .map(|(state, _)| *state)
-                == Some(ServiceState::Conflict);
-            if !conflict {
-                self.record_service(app, ServiceState::Error, Some(error.to_string()));
+            let skip = conflict(self.diagnostics.lock().unwrap().services.get(app));
+            if !skip {
+                self.record_service(app, false, ServiceState::Error, Some(error.to_string()));
+            }
+        }
+        if let Some(name) = self.api_service() {
+            let skip = conflict(self.diagnostics.lock().unwrap().api_service.as_ref());
+            if !skip {
+                self.record_service(name, true, ServiceState::Error, Some(error.to_string()));
             }
         }
     }
@@ -565,6 +615,7 @@ impl Tailscaled {
             pid: diagnostics.pid,
             restarts: diagnostics.restarts,
             error: diagnostics.error.clone(),
+            api_service: None,
         };
         match read {
             Ok(status) => {
@@ -585,6 +636,10 @@ impl Tailscaled {
             }
         }
         view.magic_dns_suffix = diagnostics.magic_dns_suffix.clone();
+        view.api_service = self.api_service().map(|name| {
+            let recorded = diagnostics.api_service.clone();
+            self.service_view(&diagnostics, name, recorded)
+        });
         view
     }
 
@@ -777,7 +832,8 @@ impl Tailscaled {
     /// App whose definition fails is neither served nor advertised (one
     /// already defined with other tags stays as it was), and is retried;
     /// one in conflict is left alone. Records each App's service state; a
-    /// failure of the node itself fails the whole pass.
+    /// failure of the node itself fails the whole pass. The API Service is
+    /// kept the same way, unless an App holds its name.
     async fn reconcile(
         &self,
         apps: &Apps,
@@ -801,51 +857,99 @@ impl Tailscaled {
             diagnostics.services.retain(|app, _| apps.contains_key(app));
         }
 
-        defined.retain(|app, _| apps.contains_key(app));
+        let mut targets: BTreeMap<String, Target> = apps
+            .iter()
+            .map(|(app, tags)| {
+                let target = Target {
+                    api: false,
+                    tags: tags
+                        .clone()
+                        .unwrap_or_else(|| self.config.service_tags.clone()),
+                    marker: ownership_marker(&self.organism_id, app),
+                    proxy: ingress,
+                };
+                (app.clone(), target)
+            })
+            .collect();
+        if let Some(name) = self.api_service()
+            && let Some(&listen) = self.api_listen.get()
+        {
+            match targets.contains_key(name) {
+                // Only an App restored from before apiService was set.
+                true => self.record_service(
+                    name,
+                    true,
+                    ServiceState::Conflict,
+                    Some(format!(
+                        "App {name} holds the API Service's name, {}; rename one of them",
+                        service_name(name)
+                    )),
+                ),
+                false => {
+                    let target = Target {
+                        api: true,
+                        tags: self.config.service_tags.clone(),
+                        marker: api_ownership_marker(&self.organism_id),
+                        proxy: listen,
+                    };
+                    targets.insert(name.to_string(), target);
+                }
+            }
+        }
+
+        defined.retain(|label, _| targets.contains_key(label));
         let mut failed = Vec::new();
         let mut errored = BTreeSet::new();
         let mut fresh = false;
-        for (app, tags) in apps {
-            let tags = tags.as_ref().unwrap_or(&self.config.service_tags);
-            let current = defined.get(app) == Some(tags);
-            if current && approved.contains(&service_name(app)) {
+        for (label, target) in &targets {
+            let current = defined.get(label) == Some(&target.tags);
+            if current && approved.contains(&service_name(label)) {
                 continue;
             }
             match (self.api)
-                .ensure(app, &self.organism_id, tags, !current)
+                .ensure(label, &target.marker, &target.tags, !current)
                 .await
             {
                 Ok(Definition::Defined) => {
                     println!(
                         "organismd: defined Tailscale Service {} with {}",
-                        service_name(app),
-                        tags.join(", ")
+                        service_name(label),
+                        target.tags.join(", ")
                     );
-                    defined.insert(app.clone(), tags.clone());
+                    defined.insert(label.clone(), target.tags.clone());
                     fresh = true;
                 }
                 Ok(Definition::Present) => {}
                 Ok(Definition::Conflict(why)) => {
-                    defined.remove(app);
-                    self.record_service(app, ServiceState::Conflict, Some(why));
+                    defined.remove(label);
+                    self.record_service(label, target.api, ServiceState::Conflict, Some(why));
                 }
                 Err(error) => {
                     let error = format!("{error:#}");
-                    self.record_service(app, ServiceState::Error, Some(error.clone()));
-                    errored.insert(app.clone());
+                    self.record_service(
+                        label,
+                        target.api,
+                        ServiceState::Error,
+                        Some(error.clone()),
+                    );
+                    errored.insert(label.clone());
                     failed.push(error);
                 }
             }
         }
 
-        let wanted: BTreeSet<String> = defined.keys().map(|app| service_name(app)).collect();
+        let wanted: BTreeSet<String> = defined.keys().map(|label| service_name(label)).collect();
         let advertised = self.local.advertised().await?;
         let kept: BTreeSet<String> = advertised.intersection(&wanted).cloned().collect();
         if kept != advertised {
             self.local.advertise(&kept).await?;
         }
         let (etag, current) = self.local.serve_config().await?;
-        let config = serve_config(defined, &suffix, ingress);
+        let proxies: BTreeMap<String, SocketAddr> = defined
+            .keys()
+            .map(|label| (label.clone(), targets[label].proxy))
+            .collect();
+        let config = serve_config(&proxies, &suffix);
         if current != config {
             self.local
                 .set_serve_config(&config, etag.as_deref())
@@ -861,12 +965,12 @@ impl Tailscaled {
                 wanted.iter().cloned().collect::<Vec<_>>().join(", ")
             );
         }
-        for app in defined.keys().filter(|app| !errored.contains(*app)) {
-            let state = match approved.contains(&service_name(app)) {
+        for label in defined.keys().filter(|label| !errored.contains(*label)) {
+            let state = match approved.contains(&service_name(label)) {
                 true => ServiceState::Serving,
                 false => ServiceState::AwaitingApproval,
             };
-            self.record_service(app, state, None);
+            self.record_service(label, targets[label].api, state, None);
         }
         Ok(Pass::Applied {
             awaiting,
@@ -1016,9 +1120,9 @@ impl Tailscaled {
     }
 }
 
-/// The service name of the App `app`.
-fn service_name(app: &str) -> String {
-    format!("svc:{app}")
+/// The service name of the App `label`, or of the API Service `label`.
+fn service_name(label: &str) -> String {
+    format!("svc:{label}")
 }
 
 /// What a service's `comment` says when organismd defined it for `app` of
@@ -1027,19 +1131,25 @@ fn ownership_marker(organism_id: &str, app: &str) -> String {
     format!("organismd: Organism {organism_id}, App {app}")
 }
 
-/// The serve config that serves each App's service over HTTPS on 443,
-/// proxying to Ingress, and nothing else.
-fn serve_config<T>(apps: &BTreeMap<String, T>, suffix: &str, ingress: SocketAddr) -> Value {
-    if apps.is_empty() {
+/// What a service's `comment` says when organismd defined it as the API
+/// Service of the Organism `organism_id`.
+fn api_ownership_marker(organism_id: &str) -> String {
+    format!("organismd: Organism {organism_id}, API")
+}
+
+/// The serve config that serves each service over HTTPS on 443, proxying to
+/// its address in `proxies`, and nothing else.
+fn serve_config(proxies: &BTreeMap<String, SocketAddr>, suffix: &str) -> Value {
+    if proxies.is_empty() {
         return json!({});
     }
-    let proxy = format!("http://{}", reachable(ingress));
-    let services: serde_json::Map<String, Value> = apps
-        .keys()
-        .map(|app| {
-            let web = json!({ format!("{app}.{suffix}:443"): { "Handlers": { "/": { "Proxy": proxy } } } });
+    let services: serde_json::Map<String, Value> = proxies
+        .iter()
+        .map(|(label, proxy)| {
+            let proxy = format!("http://{}", reachable(*proxy));
+            let web = json!({ format!("{label}.{suffix}:443"): { "Handlers": { "/": { "Proxy": proxy } } } });
             (
-                service_name(app),
+                service_name(label),
                 json!({ "TCP": { "443": { "HTTPS": true } }, "Web": web }),
             )
         })
@@ -1390,24 +1500,23 @@ impl Api {
         Ok(Secret(key.key))
     }
 
-    /// Makes sure the service of the App `app` is defined with `tags` and
-    /// organismd's ownership marker: defines it when it is missing, or when
+    /// Makes sure the service `label` is defined with `tags` and the
+    /// ownership marker `marker`: defines it when it is missing, or when
     /// `redefine`, and otherwise only checks it is there. A service of that
     /// name that organismd didn't define is left alone, as a conflict.
     async fn ensure(
         &self,
-        app: &str,
-        organism_id: &str,
+        label: &str,
+        marker: &str,
         tags: &[String],
         redefine: bool,
     ) -> anyhow::Result<Definition> {
-        let name = service_name(app);
-        let marker = ownership_marker(organism_id, app);
+        let name = service_name(label);
         let token = self.token().await?;
         let url = format!("{}/api/v2/tailnet/-/services/{name}", self.base);
         let existing = self.service(&name, &url, &token).await?;
         if let Some(existing) = &existing {
-            if existing.comment != marker {
+            if existing.comment != *marker {
                 // Also what a changed bucket address looks like, since the
                 // Organism's id derives from it.
                 return Ok(Definition::Conflict(format!(

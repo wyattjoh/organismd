@@ -32,7 +32,7 @@ organismd automates none of these; confirm them with the user before relying on 
 
 2. **OAuth client** with only the `auth_keys` and `services` scopes, holding only `tag:organism`. It needs no `devices:core` scope. Its secret goes in the daemon's `ORGANISM_TAILSCALE_CLIENT_SECRET`, never the config file or a stack.
 
-3. **Config.** The daemon config's `tailscale` section (`hostname`, `tags`, `serviceTags`) matches the policy.
+3. **Config.** The daemon config's `tailscale` section (`hostname`, `tags`, `serviceTags`) matches the policy. The optional `apiService` serves the Organism API as `svc:<apiService>` over HTTPS 443, proxying to `api.listen` (required with it); it carries the `serviceTags`, so the same approval and grant cover it, and requests still need `ORGANISM_API_TOKEN`. No App may take its name.
 
 ## Reading a service's state
 

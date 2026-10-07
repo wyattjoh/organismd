@@ -96,6 +96,11 @@ async fn serve(
             let listener = TcpListener::bind(address)
                 .await
                 .with_context(|| format!("listen on {address}"))?;
+            // The API Service proxies to the bound address, bearer token
+            // and all.
+            if let Some(tailscaled) = &tailscaled {
+                tailscaled.serve_api(listener.local_addr()?);
+            }
             Some((listener, token))
         }
         None => None,

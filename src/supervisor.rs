@@ -800,11 +800,18 @@ impl Supervisor {
     }
 
     /// Refuses an App that sets Tailscale settings when the Organism has no
-    /// Tailscale.
+    /// Tailscale, or that takes the API Service's name.
     pub(crate) fn check_tailscale(&self, app: &App) -> Result<(), Error> {
         if app.tailscale.is_some() && self.tailscale.is_none() {
             return Err(Error::Invalid(format!(
                 "tailscale.tags: Tailscale is not enabled on this Organism, so App {} can't set service tags",
+                app.name
+            )));
+        }
+        let api_service = (self.tailscale.as_ref()).and_then(|tailscale| tailscale.api_service());
+        if api_service == Some(app.name.as_str()) {
+            return Err(Error::Conflict(format!(
+                "App {0} would take the Tailscale Service svc:{0}, which is this Organism's API Service; choose another name",
                 app.name
             )));
         }
