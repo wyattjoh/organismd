@@ -28,6 +28,7 @@ use crate::app::{App, AppTailscale, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, Shutdown, log_line};
 use crate::config::Budget;
+use crate::lease;
 use crate::registry::{self, Record, Registry};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
@@ -1043,8 +1044,8 @@ impl Supervisor {
         });
     }
 
-    /// Deletes a stopped App's data directories, Prefix, secrets and App
-    /// tokens, and, last, marks its record deleted, so an interrupted delete
+    /// Deletes a stopped App's data directories, Prefix, secrets, App
+    /// tokens and Tailscale Service, and, last, marks its record deleted, so an interrupted delete
     /// leaves an App to delete again rather than an orphaned Prefix or
     /// secret. The record itself stays (see [`Record::deleted`]).
     async fn finish_delete(&self, tombstone: &Record) -> Result<(), Error> {
@@ -1058,7 +1059,13 @@ impl Supervisor {
             // Under the broker's lock: a change that saw the App live has
             // landed by now, and every later one sees it deleting.
             let held = self.secrets.lock(name).await;
-            self.secrets.delete(&held, name).await
+            self.secrets.delete(&held, name).await?;
+            // The App is no longer live, so the tailnet node has stopped
+            // taking its service up; only the lease holder changes it.
+            if let Some(tailscale) = &self.tailscale {
+                lease::guard(self.registry.fence(), tailscale.remove_service(name)).await?;
+            }
+            anyhow::Ok(())
         };
         cleared.await.map_err(Error::Internal)?;
         let deleted = Record {

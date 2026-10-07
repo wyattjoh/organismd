@@ -15,6 +15,11 @@
 //! undefined service never creates it. The same reconcile runs whenever the
 //! live Apps change, after every join, and periodically, and leaves nothing
 //! else in `tailscaled`'s serve config or advertised services.
+//!
+//! A deleted App's cleanup stops serving and advertising its service and
+//! deletes the definition ([`Tailscaled::remove_service`]). A clean stop
+//! drains every service but keeps the definitions, so each service keeps its
+//! address when organismd starts again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -22,6 +27,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,6 +75,8 @@ const KEY_EXPIRY_SECONDS: u64 = 300;
 const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// How long before an access token's expiry organismd stops using it.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
+/// How long a clean stop may spend draining the services.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The OAuth client secret, kept out of `Debug` output.
 #[derive(Clone)]
@@ -217,6 +225,13 @@ pub struct Tailscaled {
     /// restored yet" for "no Apps" and tears down the services the node
     /// still serves.
     services: watch::Sender<Option<Apps>>,
+    /// Held by whatever changes the serve config or advertised services: a
+    /// reconcile pass, a removal, or the drain. A pass reads the live Apps
+    /// under it, so once a deleting App is unpublished no pass serves it
+    /// again after its removal.
+    writes: tokio::sync::Mutex<()>,
+    /// Set once a clean stop drains the services; no pass runs after it.
+    draining: AtomicBool,
     /// Asks the supervision loop to stop `tailscaled` gracefully.
     stop: CancellationToken,
     /// Asks it to kill `tailscaled` at once.
@@ -249,6 +264,8 @@ impl Tailscaled {
             local: LocalApi { socket },
             diagnostics: Mutex::default(),
             services: watch::channel(None).0,
+            writes: tokio::sync::Mutex::new(()),
+            draining: AtomicBool::new(false),
             stop: CancellationToken::new(),
             kill: CancellationToken::new(),
             task: Mutex::new(None),
@@ -283,11 +300,82 @@ impl Tailscaled {
         (!app.is_empty() && !app.contains('.')).then_some(app)
     }
 
-    /// Stops `tailscaled` gracefully and waits for it to exit.
+    /// Stops serving and advertising the service of `app`, which is no
+    /// longer live, and deletes its definition: what a deleted App's cleanup
+    /// does. A service organismd didn't define is left alone, and one that
+    /// is already gone counts as deleted.
+    pub async fn remove_service(&self, app: &str) -> anyhow::Result<()> {
+        let name = service_name(app);
+        {
+            let _writing = self.writes.lock().await;
+            // tailscaled may be starting along with organismd.
+            self.settled_status().await?;
+            let mut advertised = self.local.advertised().await?;
+            if advertised.remove(&name) {
+                self.local.advertise(&advertised).await?;
+            }
+            let (etag, mut config) = self.local.serve_config().await?;
+            let services = config.get_mut("Services").and_then(Value::as_object_mut);
+            if let Some(services) = services
+                && services.remove(&name).is_some()
+            {
+                if services.is_empty() {
+                    config = json!({});
+                }
+                self.local
+                    .set_serve_config(&config, etag.as_deref())
+                    .await?;
+            }
+        }
+        match self.api.delete(app, &self.organism_id).await? {
+            Removal::Deleted => println!("organismd: deleted Tailscale Service {name}"),
+            Removal::Absent => {}
+            Removal::NotOurs => println!(
+                "organismd: Tailscale Service {name} isn't organismd's; leaving it in place"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Drains every service, keeping their definitions, then stops
+    /// `tailscaled` gracefully and waits for it to exit. A fence during the
+    /// drain kills `tailscaled` at once instead.
     pub async fn stop(&self) {
         println!("organismd: stopping tailscaled");
+        tokio::select! {
+            () = self.drain() => {}
+            () = self.kill.cancelled() => {}
+        }
         self.stop.cancel();
         self.join().await;
+    }
+
+    /// Stops serving and advertising every service, so a stopped node
+    /// leaves no service behind it, and keeps every definition, so each
+    /// service keeps its address when organismd starts again.
+    async fn drain(&self) {
+        // First, so no pass that starts after a running one serves again.
+        self.draining.store(true, Ordering::SeqCst);
+        let drained = tokio::time::timeout(DRAIN_TIMEOUT, async {
+            let _writing = self.writes.lock().await;
+            let advertised = self.local.advertised().await?;
+            if !advertised.is_empty() {
+                self.local.advertise(&BTreeSet::new()).await?;
+            }
+            let (etag, config) = self.local.serve_config().await?;
+            if config != json!({}) {
+                self.local
+                    .set_serve_config(&json!({}), etag.as_deref())
+                    .await?;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {DRAIN_TIMEOUT:?}")));
+        match drained {
+            Ok(()) => println!("organismd: drained the Tailscale Services"),
+            Err(error) => eprintln!("organismd: drain the Tailscale Services: {error:#}"),
+        }
     }
 
     /// Kills `tailscaled` at once, for when organismd loses the bucket.
@@ -431,13 +519,22 @@ impl Tailscaled {
         // Per join, so a node that joined again defines every service anew.
         let mut defined = BTreeMap::new();
         loop {
+            let writing = self.writes.lock().await;
+            if self.draining.load(Ordering::SeqCst) {
+                // The stop that drained the services ends tailscaled.
+                drop(writing);
+                return std::future::pending().await;
+            }
             let Some(apps) = services.borrow_and_update().clone() else {
+                drop(writing);
                 if services.changed().await.is_err() {
                     return;
                 }
                 continue;
             };
-            let delay = match self.reconcile(&apps, &mut defined, ingress).await {
+            let reconciled = self.reconcile(&apps, &mut defined, ingress).await;
+            drop(writing);
+            let delay = match reconciled {
                 Ok(false) => return,
                 Ok(true) => {
                     backoff = Backoff::default();
@@ -932,6 +1029,17 @@ struct Token {
 struct Service {
     #[serde(default)]
     comment: String,
+    /// The service's VIPs, kept by every redefinition.
+    #[serde(default)]
+    addrs: Option<Value>,
+}
+
+/// What deleting a service's definition found.
+enum Removal {
+    Deleted,
+    Absent,
+    /// A service of the name that organismd didn't define, left alone.
+    NotOurs,
 }
 
 #[derive(Deserialize)]
@@ -1010,30 +1118,25 @@ impl Api {
         let marker = ownership_marker(organism_id, app);
         let token = self.token().await?;
         let url = format!("{}/api/v2/tailnet/-/services/{name}", self.base);
-        let what = format!("read Tailscale Service {name}");
-        let (status, body) = self
-            .exchange(&what, self.http.get(&url).bearer_auth(&token.0))
-            .await?;
-        if status.is_success() {
-            let existing: Service = serde_json::from_slice(&body)
-                .with_context(|| format!("{what}: decode the Tailscale API's answer"))?;
-            if existing.comment != marker {
-                bail!(
-                    "Tailscale Service {name} exists and organismd didn't define it; leaving it alone"
-                );
-            }
-        } else if status != reqwest::StatusCode::NOT_FOUND {
+        let existing = self.service(&name, &url, &token).await?;
+        if existing
+            .as_ref()
+            .is_some_and(|existing| existing.comment != marker)
+        {
             bail!(
-                "{what}: the Tailscale API answered {status}: {}",
-                excerpt(&body)
+                "Tailscale Service {name} exists and organismd didn't define it; leaving it alone"
             );
         }
-        let definition = json!({
+        let mut definition = json!({
             "name": name,
             "comment": marker,
             "ports": ["tcp:443"],
             "tags": tags,
         });
+        // A redefinition keeps the service's address.
+        if let Some(addrs) = existing.and_then(|existing| existing.addrs) {
+            definition["addrs"] = addrs;
+        }
         let _: Value = self
             .send(
                 &format!("define Tailscale Service {name}"),
@@ -1045,6 +1148,57 @@ impl Api {
             )
             .await?;
         Ok(())
+    }
+
+    /// Deletes the definition of the App `app`'s service, unless organismd
+    /// didn't define it.
+    async fn delete(&self, app: &str, organism_id: &str) -> anyhow::Result<Removal> {
+        let name = service_name(app);
+        let token = self.token().await?;
+        let url = format!("{}/api/v2/tailnet/-/services/{name}", self.base);
+        let Some(existing) = self.service(&name, &url, &token).await? else {
+            return Ok(Removal::Absent);
+        };
+        if existing.comment != ownership_marker(organism_id, app) {
+            return Ok(Removal::NotOurs);
+        }
+        let what = format!("delete Tailscale Service {name}");
+        let (status, body) = self
+            .exchange(&what, self.http.delete(&url).bearer_auth(&token.0))
+            .await?;
+        match status {
+            status if status.is_success() => Ok(Removal::Deleted),
+            reqwest::StatusCode::NOT_FOUND => Ok(Removal::Absent),
+            status => bail!(
+                "{what}: the Tailscale API answered {status}: {}",
+                excerpt(&body)
+            ),
+        }
+    }
+
+    /// The service `name` at `url`, or `None` when there is none.
+    async fn service(
+        &self,
+        name: &str,
+        url: &str,
+        token: &Secret,
+    ) -> anyhow::Result<Option<Service>> {
+        let what = format!("read Tailscale Service {name}");
+        let (status, body) = self
+            .exchange(&what, self.http.get(url).bearer_auth(&token.0))
+            .await?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            bail!(
+                "{what}: the Tailscale API answered {status}: {}",
+                excerpt(&body)
+            );
+        }
+        serde_json::from_slice(&body)
+            .map(Some)
+            .with_context(|| format!("{what}: decode the Tailscale API's answer"))
     }
 
     async fn send<T: for<'de> Deserialize<'de>>(

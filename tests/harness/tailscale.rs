@@ -36,11 +36,19 @@ struct Recorded {
     defines: Vec<(Value, f64)>,
     /// How many definitions still fail with a 500.
     failing_defines: usize,
+    /// The name of every service deleted.
+    deletes: Vec<String>,
+    /// How many deletions still fail with a 500.
+    failing_deletes: usize,
+    /// How many services were given addresses, to number the next.
+    addressed: usize,
 }
 
 /// A fake Tailscale API on a loopback port, serving `POST
 /// /api/v2/oauth/token`, `POST /api/v2/tailnet/-/keys`, and `GET`/`PUT
-/// /api/v2/tailnet/-/services/{name}`.
+/// /api/v2/tailnet/-/services/{name}`, and `DELETE` of the latter. A
+/// definition without `addrs` gets new ones, as a service created anew
+/// would.
 pub struct FakeTailscaleApi {
     pub url: String,
     recorded: Arc<Mutex<Recorded>>,
@@ -58,7 +66,7 @@ impl FakeTailscaleApi {
             .route("/api/v2/tailnet/-/keys", post(keys))
             .route(
                 "/api/v2/tailnet/-/services/{name}",
-                get(read_service).put(define_service),
+                get(read_service).put(define_service).delete(delete_service),
             )
             .with_state(recorded.clone());
         std::thread::spawn(move || {
@@ -96,6 +104,16 @@ impl FakeTailscaleApi {
         self.recorded.lock().unwrap().failing_defines = count;
     }
 
+    /// Fails the next `count` service deletions with a 500.
+    pub fn fail_deletes(&self, count: usize) {
+        self.recorded.lock().unwrap().failing_deletes = count;
+    }
+
+    /// The name of every service deleted so far, oldest first.
+    pub fn deletes(&self) -> Vec<String> {
+        self.recorded.lock().unwrap().deletes.clone()
+    }
+
     /// Defines a service as someone other than organismd would.
     pub fn put_service(&self, definition: Value) {
         let name = definition["name"].as_str().unwrap().to_string();
@@ -104,6 +122,11 @@ impl FakeTailscaleApi {
             .unwrap()
             .services
             .insert(name, definition);
+    }
+
+    /// Deletes a service as someone other than organismd would.
+    pub fn remove_service(&self, name: &str) {
+        self.recorded.lock().unwrap().services.remove(name);
     }
 
     /// The service named `name`, as last defined.
@@ -190,8 +213,13 @@ async fn define_service(
         recorded.failing_defines -= 1;
         return (StatusCode::INTERNAL_SERVER_ERROR, "fake services outage").into_response();
     }
-    let definition: Value = serde_json::from_str(&body).expect("a JSON service definition");
+    let mut definition: Value = serde_json::from_str(&body).expect("a JSON service definition");
     assert_eq!(definition["name"], name.as_str(), "{definition}");
+    if definition.get("addrs").is_none() {
+        recorded.addressed += 1;
+        let n = recorded.addressed;
+        definition["addrs"] = json!([format!("100.100.0.{n}"), format!("fd7a:115c:a1e0::{n}")]);
+    }
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -200,6 +228,26 @@ async fn define_service(
     recorded.defines.push((definition.clone(), at));
     recorded.services.insert(name, definition.clone());
     axum::Json(definition).into_response()
+}
+
+async fn delete_service(
+    State(recorded): State<Arc<Mutex<Recorded>>>,
+    UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let mut recorded = recorded.lock().unwrap();
+    if recorded.failing_deletes > 0 {
+        recorded.failing_deletes -= 1;
+        return (StatusCode::INTERNAL_SERVER_ERROR, "fake deletion outage").into_response();
+    }
+    if recorded.services.remove(&name).is_none() {
+        return (StatusCode::NOT_FOUND, r#"{"message":"not found"}"#).into_response();
+    }
+    recorded.deletes.push(name);
+    StatusCode::OK.into_response()
 }
 
 /// A directory holding a fake `tailscaled` to put first on organismd's

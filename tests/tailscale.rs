@@ -496,8 +496,11 @@ fn defines_serves_then_advertises_each_apps_service() {
 
     create(&daemon, "shop", &["shop.example"]);
     wait_advertised(&fake, &["svc:shop"]);
+    let mut shop = api.service("svc:shop").unwrap();
+    assert!(shop["addrs"].is_array(), "{shop}");
+    shop.as_object_mut().unwrap().remove("addrs");
     assert_eq!(
-        api.service("svc:shop").unwrap(),
+        shop,
         json!({
             "name": "svc:shop",
             "comment": format!("organismd: Organism {organism}, App shop"),
@@ -594,7 +597,11 @@ fn a_restart_never_drops_a_restored_apps_service() {
     let mut daemon = harness.daemon_with(&bucket, config());
     create(&daemon, "shop", &["shop.example"]);
     wait_serving(data.path(), &["svc:shop"]);
+    let serving = std::fs::read_to_string(serving_file(data.path())).unwrap();
     daemon.stop();
+    // A clean stop drains the services; a node that went down any other
+    // way still serves them when it starts again.
+    std::fs::write(serving_file(data.path()), serving).unwrap();
 
     // The restarted node, with its persisted state, is on the tailnet at
     // once; the Registry read stays held so restore can't publish shop yet.
@@ -956,4 +963,199 @@ fn service_tags_need_tailscale() {
         body.to_string().contains("Tailscale is not enabled"),
         "{body}"
     );
+}
+
+/// The Organism's id, which each service's ownership marker names.
+fn organism_id(daemon: &Daemon) -> String {
+    daemon.request("GET", "/status", None).1["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Waits until the App `name` is gone.
+fn wait_deleted(daemon: &Daemon, name: &str) {
+    wait_until(&format!("App {name} to be deleted"), JOIN_TIMEOUT, || {
+        (daemon.request("GET", &format!("/apps/{name}"), None).0 == 404).then_some(())
+    });
+}
+
+#[test]
+fn deleting_an_app_deletes_its_service() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    let ingress = daemon.ingress_address();
+
+    // A Replacement: the new App, created after the old one, claims its
+    // Host before Alchemy deletes the old one.
+    create(&daemon, "shop-old", &["shop.example"]);
+    create(&daemon, "shop-new", &["shop.example"]);
+    wait_advertised(&fake, &["svc:shop-new", "svc:shop-old"]);
+    let replacement = api.service("svc:shop-new").unwrap();
+
+    let (status, body) = daemon.request("DELETE", "/apps/shop-old", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    // Unadvertised and unserved before its definition went, all before
+    // the DELETE answered.
+    assert_eq!(api.deletes(), ["svc:shop-old"]);
+    assert!(api.service("svc:shop-old").is_none());
+    assert_eq!(advertised(&fake), ["svc:shop-new"]);
+    assert_eq!(
+        fake.events_named("serve-config").last().unwrap()["config"],
+        serve_config(&["shop-new"], &ingress)
+    );
+    // The new App's service is untouched.
+    assert_eq!(api.service("svc:shop-new").unwrap(), replacement);
+
+    // A service of the App's name that organismd didn't define is left in
+    // place, and the App is still deleted.
+    let theirs = json!({
+        "name": "svc:taken",
+        "comment": "someone else's",
+        "ports": ["tcp:443"],
+        "tags": ["tag:other"],
+    });
+    api.put_service(theirs.clone());
+    create(&daemon, "taken", &["taken.example"]);
+    daemon.wait_for_log(
+        "svc:taken exists and organismd didn't define it",
+        JOIN_TIMEOUT,
+    );
+    let (status, body) = daemon.request("DELETE", "/apps/taken", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert_eq!(api.service("svc:taken").unwrap(), theirs);
+
+    // One already gone counts as deleted.
+    create(&daemon, "gone", &["gone.example"]);
+    wait_advertised(&fake, &["svc:gone", "svc:shop-new"]);
+    let organism = organism_id(&daemon);
+    assert_eq!(
+        api.service("svc:gone").unwrap()["comment"],
+        format!("organismd: Organism {organism}, App gone")
+    );
+    api.remove_service("svc:gone");
+    let (status, body) = daemon.request("DELETE", "/apps/gone", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert_eq!(api.deletes(), ["svc:shop-old"]);
+    assert_eq!(advertised(&fake), ["svc:shop-new"]);
+}
+
+#[test]
+fn a_failed_service_deletion_is_retried_with_the_apps_cleanup() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    // Both daemons reach the bucket through one proxy: the Organism's id,
+    // which the services' ownership marker names, derives from the endpoint.
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..tailnet(&fake, &api, runtime.path(), data.path())
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    let service = format!("shop.{SUFFIX}");
+    deploy(&daemon, "shop", &["shop.example"]);
+    wait_advertised(&fake, &["svc:shop"]);
+    wait_until("shop's service name to answer", JOIN_TIMEOUT, || {
+        (daemon.ingress(&service, "/").0 == 200).then_some(())
+    });
+
+    // The first deletion fails: the App stays deleting, with the cause as
+    // its cleanup error, its service name routes nowhere, and the retry
+    // deletes the service and finishes the delete.
+    api.fail_deletes(1);
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}");
+    assert!(body.to_string().contains("fake deletion outage"), "{body}");
+    let (status, app) = daemon.request("GET", "/apps/shop", None);
+    if status == 200 {
+        assert_eq!(app["deleting"], true, "{app}");
+    }
+    assert_eq!(daemon.ingress(&service, "/").0, 404);
+    assert_eq!(advertised(&fake), Vec::<String>::new());
+    wait_deleted(&daemon, "shop");
+    assert_eq!(api.deletes(), ["svc:shop"]);
+    assert!(api.service("svc:shop").is_none());
+
+    // A deletion still failing when organismd stops is retried after it
+    // starts again.
+    create(&daemon, "cart", &["cart.example"]);
+    wait_advertised(&fake, &["svc:cart"]);
+    api.fail_deletes(usize::MAX);
+    let (status, body) = daemon.request("DELETE", "/apps/cart", None);
+    assert_eq!(status, 500, "{body}");
+    let (status, app) = daemon.request("GET", "/apps/cart", None);
+    assert_eq!(status, 200, "{app}");
+    assert_eq!(app["deleting"], true, "{app}");
+    assert!(
+        app["cleanupError"]
+            .as_str()
+            .is_some_and(|error| error.contains("delete Tailscale Service svc:cart")
+                && error.contains("fake deletion outage")),
+        "{app}"
+    );
+    daemon.stop();
+    assert!(api.service("svc:cart").is_some());
+
+    api.fail_deletes(0);
+    let daemon = harness.daemon_with(&bucket, config());
+    wait_deleted(&daemon, "cart");
+    assert_eq!(api.deletes(), ["svc:shop", "svc:cart"]);
+    assert!(api.service("svc:cart").is_none());
+}
+
+#[test]
+fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..tailnet(&fake, &api, runtime.path(), data.path())
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    create(&daemon, "shop", &["shop.example"]);
+    create(&daemon, "cart", &["cart.example"]);
+    wait_serving(data.path(), &["svc:cart", "svc:shop"]);
+    let addrs = |service: &str| api.service(service).unwrap()["addrs"].clone();
+    let (shop, cart) = (addrs("svc:shop"), addrs("svc:cart"));
+    daemon.stop();
+
+    // Nothing served or advertised, every definition kept.
+    let serving: Value =
+        serde_json::from_str(&std::fs::read_to_string(serving_file(data.path())).unwrap()).unwrap();
+    assert_eq!(serving, json!({ "config": {}, "advertise": [] }));
+    assert!(api.deletes().is_empty());
+    let pid = fake.events_named("spawn").last().unwrap()["pid"].clone();
+    let drained = fake
+        .events()
+        .into_iter()
+        .rev()
+        .find(|event| event["pid"] == pid && event["event"] == "advertise")
+        .unwrap();
+    assert_eq!(drained["services"], json!([]));
+
+    // The next start serves them again at the same addresses.
+    let daemon = harness.daemon_with(&bucket, config());
+    let served = wait_serving(data.path(), &["svc:cart", "svc:shop"]);
+    assert_eq!(
+        served,
+        serve_config(&["cart", "shop"], &daemon.ingress_address())
+    );
+    assert_eq!(addrs("svc:shop"), shop);
+    assert_eq!(addrs("svc:cart"), cart);
 }
