@@ -205,8 +205,20 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             app.env.keys().cloned().collect::<Vec<_>>().join(","),
         ],
     ];
-    if let Some(tailscale) = &app.tailscale {
-        fields.push(["SERVICE TAGS".into(), tailscale.tags.join(",")]);
+    let tailscale = app.tailscale.as_ref();
+    if let Some(tags) = tailscale.and_then(|tailscale| tailscale.tags.as_ref()) {
+        fields.push(["SERVICE TAGS".into(), tags.join(",")]);
+    }
+    if let Some(service) = tailscale.and_then(|tailscale| tailscale.service.as_ref()) {
+        fields.push(["TAILSCALE SERVICE".into(), service.service.clone()]);
+        fields.push(["SERVICE STATE".into(), service.state.clone()]);
+        fields.push([
+            "SERVICE URL".into(),
+            super::optional(service.url.as_deref()),
+        ]);
+        if let Some(error) = &service.error {
+            fields.push(["SERVICE ERROR".into(), error.clone()]);
+        }
     }
     if app.deleting {
         if let Some(error) = &app.cleanup_error {

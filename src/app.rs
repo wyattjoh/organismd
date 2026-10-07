@@ -119,7 +119,9 @@ fn default_nodes() -> usize {
 
 impl App {
     /// Validates the App and normalizes its Hosts to lowercase, deduplicated.
-    pub fn validated(mut self) -> Result<Self, String> {
+    /// Without `hosts_required`, as on an Organism whose tailnet node routes
+    /// each App's service name to it, an App may declare no Host.
+    pub fn validated(mut self, hosts_required: bool) -> Result<Self, String> {
         validate_name(&self.name)?;
         if !(1..=MAX_NODES).contains(&self.nodes) {
             return Err(format!("nodes: must be between 1 and {MAX_NODES}"));
@@ -150,7 +152,7 @@ impl App {
             }
             tailscale.tags = tags;
         }
-        if self.hosts.is_empty() {
+        if hosts_required && self.hosts.is_empty() {
             return Err("hosts: an App must declare at least one Host".to_string());
         }
         let mut hosts = Vec::with_capacity(self.hosts.len());
@@ -286,7 +288,7 @@ mod tests {
             ],
             ..app("shop")
         }
-        .validated()
+        .validated(true)
         .unwrap();
         assert_eq!(app.hosts, ["shop.example", "localhost:8080"]);
     }
@@ -299,7 +301,7 @@ mod tests {
                 hosts: vec![host.to_string()],
                 ..app("shop")
             };
-            assert!(app.validated().is_err(), "{host}");
+            assert!(app.validated(true).is_err(), "{host}");
         }
     }
 
@@ -309,10 +311,10 @@ mod tests {
             nodes,
             ..app("shop")
         };
-        assert!(app(1).validated().is_ok());
-        assert!(app(MAX_NODES).validated().is_ok());
-        assert!(app(0).validated().is_err());
-        assert!(app(MAX_NODES + 1).validated().is_err());
+        assert!(app(1).validated(true).is_ok());
+        assert!(app(MAX_NODES).validated(true).is_ok());
+        assert!(app(0).validated(true).is_err());
+        assert!(app(MAX_NODES + 1).validated(true).is_err());
     }
 
     #[test]
@@ -335,7 +337,7 @@ mod tests {
                 env: BTreeMap::from([(key.to_string(), "1".to_string())]),
                 ..app("shop")
             };
-            assert!(app.validated().is_err(), "{key}");
+            assert!(app.validated(true).is_err(), "{key}");
         }
         let app = App {
             env: BTreeMap::from([
@@ -345,7 +347,17 @@ mod tests {
             ]),
             ..app("shop")
         };
-        assert!(app.validated().is_ok());
+        assert!(app.validated(true).is_ok());
+    }
+
+    #[test]
+    fn needs_a_host_only_when_told_to() {
+        let hostless = || App {
+            hosts: Vec::new(),
+            ..app("shop")
+        };
+        assert!(hostless().validated(true).is_err());
+        assert!(hostless().validated(false).unwrap().hosts.is_empty());
     }
 
     #[test]
@@ -376,7 +388,7 @@ mod tests {
             ..app("shop")
         };
         let app = tagged(&["tag:shop", "tag:web-1", "tag:shop"])
-            .validated()
+            .validated(true)
             .unwrap();
         assert_eq!(app.tailscale.unwrap().tags, ["tag:shop", "tag:web-1"]);
         for (tags, named) in [
@@ -386,7 +398,7 @@ mod tests {
             (&["tag:a_b"], "\"tag:a_b\""),
             (&[], "at least one"),
         ] {
-            let error = tagged(tags).validated().unwrap_err();
+            let error = tagged(tags).validated(true).unwrap_err();
             assert!(error.contains(named), "{tags:?}: {error}");
         }
     }

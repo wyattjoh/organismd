@@ -59,7 +59,7 @@ describe("an App's service tags", () => {
       name = app!.name;
       version = app!.version;
       pids = (await api("GET", `/apps/${name}`)).body.nodes.map((node: any) => node.pid);
-      expect((await api("GET", `/apps/${name}`)).body.tailscale).toEqual({ tags: ["tag:shop"] });
+      expect((await api("GET", `/apps/${name}`)).body.tailscale.tags).toEqual(["tag:shop"]);
       expect(await serviceTags(name, ["tag:shop"])).toEqual(["tag:shop"]);
     },
     DEPLOY_TIMEOUT,
@@ -75,7 +75,7 @@ describe("an App's service tags", () => {
       expect(app.name).toBe(name);
       expect(app.version).toBe(version);
       expect(app.nodes.map((node: any) => node.pid)).toEqual(pids);
-      expect(app.tailscale).toEqual({ tags: ["tag:shop", "tag:web"] });
+      expect(app.tailscale.tags).toEqual(["tag:shop", "tag:web"]);
       expect(await serviceTags(name, ["tag:shop", "tag:web"])).toEqual(["tag:shop", "tag:web"]);
     },
     DEPLOY_TIMEOUT,
@@ -90,7 +90,7 @@ describe("an App's service tags", () => {
       const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
       expect(app.nodes.map((node: any) => node.pid)).toEqual(pids);
-      expect(app.tailscale).toBeUndefined();
+      expect(app.tailscale.tags).toBeUndefined();
       expect(await serviceTags(name, DEFAULT_TAGS)).toEqual(DEFAULT_TAGS);
     },
     DEPLOY_TIMEOUT,
@@ -103,7 +103,7 @@ describe("an App's service tags", () => {
       const run = await shop.plan();
       expect(run.exitCode).not.toBe(0);
       expect(run.output).toContain('`tailscale.tags`: "shop" is not a tag');
-      expect((await api("GET", `/apps/${name}`)).body.tailscale).toBeUndefined();
+      expect((await api("GET", `/apps/${name}`)).body.tailscale.tags).toBeUndefined();
     },
     DEPLOY_TIMEOUT,
   );

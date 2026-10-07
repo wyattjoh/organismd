@@ -634,6 +634,70 @@ async fn status_keeps_its_existing_node_and_cleanup_output() {
 }
 
 #[tokio::test]
+async fn status_and_show_report_each_apps_tailscale_service() {
+    let mut served = shop();
+    served["tailscale"] = json!({
+        "service": "svc:shop",
+        "url": "https://shop.example.ts.net",
+        "state": "awaitingApproval",
+        "error": null,
+    });
+    let mut cart = shop();
+    cart["name"] = json!("cart");
+    cart["tailscale"] = json!({
+        "service": "svc:cart",
+        "url": null,
+        "state": "conflict",
+        "error": "Tailscale Service svc:cart exists and organismd didn't define it",
+    });
+    let server = Server::new(vec![
+        Reply::new(
+            200,
+            json!({ "apps": [served.clone(), cart], "hostConflicts": [] }),
+        ),
+        Reply::new(200, served),
+    ]);
+    let output = server.run(&["status"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "SERVICE",
+        "svc:shop",
+        "awaitingApproval",
+        "https://shop.example.ts.net",
+        "conflict",
+        "cart: svc:cart: Tailscale Service svc:cart exists and organismd didn't define it",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    let output = server.run(&["app", "show", "shop"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "TAILSCALE SERVICE",
+        "svc:shop",
+        "SERVICE STATE",
+        "awaitingApproval",
+        "SERVICE URL",
+        "https://shop.example.ts.net",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    assert!(!text.contains("SERVICE ERROR"), "{text}");
+}
+
+#[tokio::test]
+async fn status_omits_services_when_no_app_has_one() {
+    let server = Server::new(vec![Reply::new(
+        200,
+        json!({ "apps": [shop()], "hostConflicts": [] }),
+    )]);
+    let output = server.run(&["status"]).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains("SERVICE"), "{text}");
+}
+
+#[tokio::test]
 async fn shows_an_app_as_json() {
     let server = Server::new(vec![Reply::new(200, shop())]);
     let output = server.run(&["app", "show", "shop", "--json"]).await;

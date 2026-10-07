@@ -163,7 +163,9 @@ impl Registry {
             let parsed = serde_json::from_slice::<Record>(&body)
                 .map_err(|error| error.to_string())
                 .and_then(|parsed| {
-                    let app = parsed.app.validated()?;
+                    // Its Hosts were checked when it was written, against the
+                    // Organism's config then.
+                    let app = parsed.app.validated(false)?;
                     match record_path(&app.name) == record.location {
                         true => Ok(Record {
                             app,

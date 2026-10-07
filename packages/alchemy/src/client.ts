@@ -42,9 +42,19 @@ export type AppView = {
   placementWeight?: number | null | undefined;
   env?: Record<string, string> | undefined;
   /**
-   * The App's own Tailscale Service settings, when it sets any.
+   * The App's Tailscale Service: the tags the App sets for it, if any, and,
+   * while the App is live on a tailnet node, the service's name, URL, state
+   * and latest error.
    */
-  tailscale?: { tags: string[] } | undefined;
+  tailscale?:
+    | {
+        tags?: string[] | undefined;
+        service?: string | undefined;
+        url?: string | null | undefined;
+        state?: string | undefined;
+        error?: string | null | undefined;
+      }
+    | undefined;
 };
 
 /**

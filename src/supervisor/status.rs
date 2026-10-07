@@ -98,6 +98,7 @@ impl Supervisor {
         );
         let apps = views
             .into_iter()
+            .map(|view| self.with_service(view))
             .zip(reports)
             .map(|(mut app, reports)| {
                 for (node, report) in app.nodes.iter_mut().zip(reports) {

@@ -391,6 +391,19 @@ fn an_organism_without_tailscale_needs_no_tailscaled() {
     let output = daemon.organismctl(&["status"]);
     let printed = String::from_utf8_lossy(&output.stdout);
     assert!(!printed.contains("Tailscale"), "{printed}");
+
+    // Without a service name to route on, an App still needs a Host, and
+    // its view has no service.
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "shop", "hosts": [] })),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("at least one Host"), "{body}");
+    create(&daemon, "shop", &["shop.example"]);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert!(app.get("tailscale").is_none(), "{app}");
 }
 
 /// The fake's MagicDNS suffix.
@@ -846,10 +859,7 @@ fn an_apps_own_tags_define_its_service() {
         })),
     );
     assert_eq!(status, 201, "{body}\n{}", daemon.logs());
-    assert_eq!(
-        body["tailscale"],
-        json!({ "tags": ["tag:shop", "tag:web"] })
-    );
+    assert_eq!(body["tailscale"]["tags"], json!(["tag:shop", "tag:web"]));
     create(&daemon, "cart", &["cart.example"]);
     wait_advertised(&fake, &["svc:cart", "svc:shop"]);
     assert_eq!(
@@ -858,7 +868,7 @@ fn an_apps_own_tags_define_its_service() {
     );
     assert_eq!(service_tags(&api, "svc:cart"), json!(["tag:organism-svc"]));
     let (_, cart) = daemon.request("GET", "/apps/cart", None);
-    assert!(cart.get("tailscale").is_none(), "{cart}");
+    assert!(cart["tailscale"].get("tags").is_none(), "{cart}");
 
     let output = daemon.organismctl(&["app", "show", "shop"]);
     let printed = String::from_utf8_lossy(&output.stdout);
@@ -927,12 +937,12 @@ fn an_apps_own_tags_define_its_service() {
     });
     assert_eq!(service_tags(&api, "svc:shop"), json!(["tag:shop-v2"]));
     let (_, shop) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(shop["tailscale"], json!({ "tags": ["tag:shop-v2"] }));
+    assert_eq!(shop["tailscale"]["tags"], json!(["tag:shop-v2"]));
 
     // Clearing them returns the service to the default tags.
     let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "tailscale": null })));
     assert_eq!(status, 200, "{body}");
-    assert!(body.get("tailscale").is_none(), "{body}");
+    assert!(body["tailscale"].get("tags").is_none(), "{body}");
     wait_service_tags(&api, "svc:shop", json!(["tag:organism-svc"]));
     daemon.stop();
 }
@@ -1158,4 +1168,230 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
     );
     assert_eq!(addrs("svc:shop"), shop);
     assert_eq!(addrs("svc:cart"), cart);
+}
+
+/// Makes the fake node's policy approve only `services` from its next
+/// advertise on.
+fn approve(data: &Path, services: &[&str]) {
+    let dir = data.join("tailscale");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("fake-policy.json"),
+        json!({ "approve": services }).to_string(),
+    )
+    .unwrap();
+}
+
+/// The Tailscale Service in the view of the App `name`.
+fn service(daemon: &Daemon, name: &str) -> Value {
+    let (status, body) = daemon.request("GET", &format!("/apps/{name}"), None);
+    assert_eq!(status, 200, "{body}");
+    body["tailscale"].clone()
+}
+
+/// Waits until the service of the App `name` is in `state`, returning it.
+fn wait_service(daemon: &Daemon, name: &str, state: &str) -> Value {
+    wait_until(
+        &format!("{name}'s service to be {state}"),
+        JOIN_TIMEOUT,
+        || {
+            let service = service(daemon, name);
+            (service["state"] == state).then_some(service)
+        },
+    )
+}
+
+/// How many times the fake was told to advertise `service`.
+fn advertisements(fake: &FakeTailscaled, service: &str) -> usize {
+    fake.events_named("advertise")
+        .iter()
+        .filter(|event| {
+            event["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == service)
+        })
+        .count()
+}
+
+#[test]
+fn a_service_awaits_approval_until_a_readvertise_finds_it_approved() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    approve(data.path(), &[]);
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+
+    // With Tailscale, the service name routes to the App, so it needs no
+    // Host; create answers at once, whatever the service's state.
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "shop", "hosts": [] })),
+    );
+    assert_eq!(status, 201, "{body}\n{}", daemon.logs());
+    assert_eq!(body["hosts"], json!([]));
+    assert_eq!(body["tailscale"]["service"], "svc:shop");
+
+    let shop = wait_service(&daemon, "shop", "awaitingApproval");
+    assert_eq!(
+        shop,
+        json!({
+            "service": "svc:shop",
+            "url": format!("https://shop.{SUFFIX}"),
+            "state": "awaitingApproval",
+            "error": null,
+        })
+    );
+    // Advertised again on each pass while it waits, since the node never
+    // checks a definition again on its own.
+    let before = advertisements(&fake, "svc:shop");
+    wait_until("svc:shop to be advertised again", JOIN_TIMEOUT, || {
+        (advertisements(&fake, "svc:shop") >= before + 2).then_some(())
+    });
+
+    // A definition deleted outside organismd while it waits is defined again.
+    api.remove_service("svc:shop");
+    wait_until("svc:shop to be defined again", JOIN_TIMEOUT, || {
+        api.service("svc:shop").map(|_| ())
+    });
+    let definitions = api
+        .defines()
+        .iter()
+        .filter(|(definition, _)| definition["name"] == "svc:shop")
+        .count();
+    assert_eq!(definitions, 2);
+
+    // Approval reaches the node only through a fresh advertise; the App
+    // never changes.
+    approve(data.path(), &["svc:shop"]);
+    let shop = wait_service(&daemon, "shop", "serving");
+    assert_eq!(shop["error"], Value::Null);
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(
+        status["apps"][0]["tailscale"]["state"], "serving",
+        "{status}"
+    );
+    daemon.wait_for_log("Tailscale Service svc:shop is serving", JOIN_TIMEOUT);
+
+    // Served, it is no longer advertised on every pass.
+    let settled = advertisements(&fake, "svc:shop");
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(advertisements(&fake, "svc:shop"), settled);
+
+    // organismctl shows the service.
+    let output = daemon.organismctl(&["status"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "SERVICE",
+        "svc:shop",
+        "serving",
+        &format!("https://shop.{SUFFIX}"),
+    ] {
+        assert!(printed.contains(expected), "missing {expected}: {printed}");
+    }
+    let output = daemon.organismctl(&["app", "show", "shop"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    for expected in ["TAILSCALE SERVICE", "svc:shop", "SERVICE STATE", "serving"] {
+        assert!(printed.contains(expected), "missing {expected}: {printed}");
+    }
+}
+
+#[test]
+fn conflicts_and_failures_never_fail_an_apps_changes() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+
+    // Someone else's service of the App's name is a conflict, left alone.
+    let theirs = json!({
+        "name": "svc:taken",
+        "comment": "someone else's",
+        "ports": ["tcp:443"],
+        "tags": ["tag:other"],
+    });
+    api.put_service(theirs.clone());
+    deploy(&daemon, "taken", &[]);
+    let taken = wait_service(&daemon, "taken", "conflict");
+    let error = taken["error"].as_str().unwrap();
+    assert!(
+        error.contains("svc:taken exists and organismd didn't define it")
+            && error.contains("someone else's"),
+        "{error}"
+    );
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/apps/taken",
+        Some(json!({ "hosts": ["taken.example"] })),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["tailscale"]["state"], "conflict");
+    assert_eq!(api.service("svc:taken").unwrap(), theirs);
+    assert!(
+        api.defines()
+            .iter()
+            .all(|(definition, _)| definition["name"] != "svc:taken")
+    );
+    assert_eq!(advertisements(&fake, "svc:taken"), 0);
+    assert!(
+        fake.events_named("serve-config")
+            .iter()
+            .all(|event| event["config"]["Services"].get("svc:taken").is_none())
+    );
+
+    // A Tailscale API outage is an error with its cause, retried with
+    // backoff, and logged only as the failures double.
+    api.fail_defines(usize::MAX);
+    deploy(&daemon, "cart", &[]);
+    let cart = wait_service(&daemon, "cart", "error");
+    assert!(
+        cart["error"]
+            .as_str()
+            .unwrap()
+            .contains("fake services outage"),
+        "{cart}"
+    );
+    wait_until("four failed definitions", Duration::from_secs(60), || {
+        (api.failed_defines() >= 4).then_some(())
+    });
+    let logged = daemon.logs().matches("fake services outage").count();
+    assert!(
+        logged < api.failed_defines(),
+        "{logged} log lines for {} failures",
+        api.failed_defines()
+    );
+    let output = daemon.organismctl(&["status"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(printed.contains("cart: svc:cart: "), "{printed}");
+    assert!(printed.contains("fake services outage"), "{printed}");
+    api.fail_defines(0);
+    wait_service(&daemon, "cart", "serving");
+    assert_eq!(service(&daemon, "taken")["state"], "conflict");
+
+    // So is a LocalAPI failure, for every service but the conflict.
+    let outage = data.path().join("tailscale").join("fake-prefs-outage");
+    std::fs::write(&outage, "").unwrap();
+    create(&daemon, "pay", &[]);
+    let cart = wait_service(&daemon, "cart", "error");
+    assert!(
+        cart["error"]
+            .as_str()
+            .unwrap()
+            .contains("fake prefs outage"),
+        "{cart}"
+    );
+    assert_eq!(service(&daemon, "taken")["state"], "conflict");
+    std::fs::remove_file(&outage).unwrap();
+    wait_service(&daemon, "cart", "serving");
+    wait_service(&daemon, "pay", "serving");
 }

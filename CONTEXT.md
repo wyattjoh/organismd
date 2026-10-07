@@ -119,7 +119,7 @@ A single-use, pre-authorized key carrying the node's tags, minted from the Clien
 _Avoid_: join token, login key
 
 **Service**:
-An App's Tailscale Service, `svc:<app name>`, which organismd defines, serves from the Tailnet node by proxying to Ingress, and advertises, in that order; its comment is organismd's ownership marker naming the Organism and App. Deleting the App deletes the Service with it; a clean stop only drains it.
+An App's Tailscale Service, `svc:<app name>`, which organismd defines, serves from the Tailnet node by proxying to Ingress, and advertises, in that order; its comment is organismd's ownership marker naming the Organism and App. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes the Service with it; a clean stop only drains it.
 _Avoid_: VIP service, tailnet App, endpoint
 
 **Service name**:

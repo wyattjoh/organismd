@@ -10,6 +10,11 @@
 // The serve config (guarded by its `Etag`) and the advertised services
 // persist in `--statedir` too; each write is logged with a wall-clock time
 // in milliseconds, `at`, to order it against the fake Tailscale API.
+// Approval works as the real node's does: only an `AdvertiseServices` PATCH
+// checks the policy, read then from `--statedir`'s `fake-policy.json`
+// (`{"approve": [...]}`; without it every service is approved), and the
+// approved services are listed in `Self.CapMap["service-host"]`. While
+// `--statedir` holds `fake-prefs-outage`, every prefs PATCH fails with 500.
 
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -69,6 +74,22 @@ let serving: Serving = existsSync(servingFile)
   ? (JSON.parse(readFileSync(servingFile, "utf8")) as Serving)
   : { config: {}, advertise: [] };
 const saveServing = (): void => writeFileSync(servingFile, JSON.stringify(serving));
+
+const policyFile = join(flag("statedir"), "fake-policy.json");
+let approved: string[] = [];
+/**
+ * Approves each advertised service the policy approves, as the real node
+ * re-checks only when its advertised services are set.
+ */
+const approve = (): void => {
+  const policy = existsSync(policyFile)
+    ? (JSON.parse(readFileSync(policyFile, "utf8")) as { approve: string[] })
+    : undefined;
+  approved = serving.advertise.filter(
+    (service) => policy === undefined || policy.approve.includes(service),
+  );
+};
+approve();
 const etag = (): string =>
   `"${new Bun.CryptoHasher("sha256").update(JSON.stringify(serving.config)).digest("hex")}"`;
 const now = (): number => performance.timeOrigin + performance.now();
@@ -81,7 +102,19 @@ const status = (): Record<string, unknown> => ({
   Self:
     node === undefined
       ? { DNSName: "", HostName: "" }
-      : { DNSName: `${node.hostname}.${SUFFIX}.`, HostName: node.hostname, Tags: node.tags },
+      : {
+          DNSName: `${node.hostname}.${SUFFIX}.`,
+          HostName: node.hostname,
+          Tags: node.tags,
+          CapMap:
+            approved.length === 0
+              ? {}
+              : {
+                  "service-host": [
+                    Object.fromEntries(approved.map((service) => [service, ["100.100.1.1"]])),
+                  ],
+                },
+        },
 });
 
 rmSync(socket, { force: true });
@@ -142,6 +175,9 @@ Bun.serve({
       return Response.json({ WantRunning: node !== undefined, AdvertiseServices: serving.advertise });
     }
     if (request.method === "PATCH" && path === "/localapi/v0/prefs") {
+      if (existsSync(join(flag("statedir"), "fake-prefs-outage"))) {
+        return new Response("fake prefs outage", { status: 500 });
+      }
       const body = (await request.json()) as {
         AdvertiseServices: string[] | null;
         AdvertiseServicesSet: boolean;
@@ -149,6 +185,7 @@ Bun.serve({
       if (body.AdvertiseServicesSet) {
         serving.advertise = body.AdvertiseServices ?? [];
         saveServing();
+        approve();
       }
       log({ event: "advertise", services: serving.advertise, at: now() });
       return Response.json({ AdvertiseServices: serving.advertise });

@@ -54,6 +54,7 @@ impl Supervisor {
                 .await?;
             supervisor.roll(&name, limits).await?;
             let view = supervisor.live_entry(&name, |entry| entry.view())?;
+            let view = supervisor.with_service(view);
             state::check(claim.as_ref()).await.map_err(|refused| match refused {
                 Error::Conflict(why) => Error::Conflict(format!(
                     "the change to App {name} is recorded and rolled out, but its Stack lease was lost before it finished: {why}"
@@ -99,7 +100,7 @@ impl Supervisor {
                 .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
             let app = patch
                 .apply(&entry.app)
-                .validated()
+                .validated(self.tailscale.is_none())
                 .map_err(Error::Invalid)?;
             self.check_tailscale(&app)?;
             self.check_budget(&apps, &app)?;

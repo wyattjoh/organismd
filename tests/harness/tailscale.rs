@@ -42,6 +42,8 @@ struct Recorded {
     failing_deletes: usize,
     /// How many services were given addresses, to number the next.
     addressed: usize,
+    /// How many definitions failed so.
+    failed_defines: usize,
 }
 
 /// A fake Tailscale API on a loopback port, serving `POST
@@ -112,6 +114,11 @@ impl FakeTailscaleApi {
     /// The name of every service deleted so far, oldest first.
     pub fn deletes(&self) -> Vec<String> {
         self.recorded.lock().unwrap().deletes.clone()
+    }
+
+    /// How many definitions failed with a 500 so far.
+    pub fn failed_defines(&self) -> usize {
+        self.recorded.lock().unwrap().failed_defines
     }
 
     /// Defines a service as someone other than organismd would.
@@ -211,6 +218,7 @@ async fn define_service(
     let mut recorded = recorded.lock().unwrap();
     if recorded.failing_defines > 0 {
         recorded.failing_defines -= 1;
+        recorded.failed_defines += 1;
         return (StatusCode::INTERNAL_SERVER_ERROR, "fake services outage").into_response();
     }
     let mut definition: Value = serde_json::from_str(&body).expect("a JSON service definition");

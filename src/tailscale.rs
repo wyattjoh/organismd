@@ -14,7 +14,12 @@
 //! proxying to Ingress, and only then advertises it, since advertising an
 //! undefined service never creates it. The same reconcile runs whenever the
 //! live Apps change, after every join, and periodically, and leaves nothing
-//! else in `tailscaled`'s serve config or advertised services.
+//! else in `tailscaled`'s serve config or advertised services. Each App's
+//! service state (`defining`, `awaitingApproval`, `serving`, `conflict` or
+//! `error`) is kept in memory for status; approval is read from the node's
+//! `Self.CapMap["service-host"]`, and an advertised service not yet approved
+//! is advertised again on every pass, since the node never re-checks a
+//! definition on its own.
 //!
 //! A deleted App's cleanup stops serving and advertising its service and
 //! deletes the definition ([`Tailscaled::remove_service`]). A clean stop
@@ -28,7 +33,7 @@ use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -41,7 +46,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::celld::INHERITED_ENV;
@@ -73,6 +78,11 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const KEY_EXPIRY_SECONDS: u64 = 300;
 /// How often a node whose services are in place checks them again.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// How soon a node with a service awaiting approval first checks again; the
+/// wait doubles up to [`RECHECK_INTERVAL`] while nothing changes.
+const APPROVAL_INTERVAL: Duration = Duration::from_secs(2);
+/// The node capability listing each service the node is approved to host.
+const SERVICE_HOST_CAP: &str = "service-host";
 /// How long before an access token's expiry organismd stops using it.
 const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 /// How long a clean stop may spend draining the services.
@@ -197,6 +207,38 @@ impl TailscaleView {
     }
 }
 
+/// Where an App's Tailscale Service stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceState {
+    /// Not yet defined since the node joined.
+    Defining,
+    /// Defined, served and advertised, but the node isn't approved to host
+    /// it yet.
+    AwaitingApproval,
+    /// Approved: the node hosts it.
+    Serving,
+    /// A service of its name exists that organismd didn't define; it is
+    /// left alone, neither changed, served, advertised nor deleted.
+    Conflict,
+    /// The latest pass failed for it, and is retried.
+    Error,
+}
+
+/// An App's Tailscale Service as its view reports it. In-memory
+/// diagnostics only, never written to the Registry.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceView {
+    /// The service's name, `svc:<app>`.
+    pub service: String,
+    /// `https://<app>.<MagicDNS suffix>`, once the node knows its suffix.
+    pub url: Option<String>,
+    pub state: ServiceState,
+    /// Why the service is in conflict or failed, when it is.
+    pub error: Option<String>,
+}
+
 /// What organismd remembers between reads of the node.
 #[derive(Default)]
 struct Diagnostics {
@@ -204,6 +246,42 @@ struct Diagnostics {
     restarts: u32,
     error: Option<String>,
     magic_dns_suffix: Option<String>,
+    /// Each live App's service state and its latest error, by App name.
+    services: BTreeMap<String, (ServiceState, Option<String>)>,
+}
+
+/// Decides which failures are worth a log line: a changed cause at once,
+/// and a cause that keeps repeating only on power-of-two attempts.
+#[derive(Default)]
+struct Repeats {
+    cause: Option<String>,
+    count: u64,
+}
+
+impl Repeats {
+    /// Counts a failure from `cause`, returning whether to log it.
+    fn report(&mut self, cause: &str) -> bool {
+        if self.cause.as_deref() != Some(cause) {
+            self.cause = Some(cause.to_string());
+            self.count = 0;
+        }
+        self.count += 1;
+        self.count.is_power_of_two()
+    }
+}
+
+/// How one reconcile pass ended.
+enum Pass {
+    /// The node needs to join the tailnet again.
+    Rejoin,
+    /// The services are in place, but for the definitions that `failed`;
+    /// `awaiting` when one is still waiting on approval, and `defined` when
+    /// the pass defined one.
+    Applied {
+        awaiting: bool,
+        defined: bool,
+        failed: Vec<String>,
+    },
 }
 
 /// The live Apps by name, each with the tags its service carries when the
@@ -232,6 +310,9 @@ pub struct Tailscaled {
     writes: tokio::sync::Mutex<()>,
     /// Set once a clean stop drains the services; no pass runs after it.
     draining: AtomicBool,
+    /// Woken whenever a service's state changes, so status subscribers see
+    /// it without waiting for a sample.
+    changed: OnceLock<Arc<Notify>>,
     /// Asks the supervision loop to stop `tailscaled` gracefully.
     stop: CancellationToken,
     /// Asks it to kill `tailscaled` at once.
@@ -266,6 +347,7 @@ impl Tailscaled {
             services: watch::channel(None).0,
             writes: tokio::sync::Mutex::new(()),
             draining: AtomicBool::new(false),
+            changed: OnceLock::new(),
             stop: CancellationToken::new(),
             kill: CancellationToken::new(),
             task: Mutex::new(None),
@@ -289,6 +371,80 @@ impl Tailscaled {
             *current = Some(apps);
             changed
         });
+    }
+
+    /// Wakes `changed` whenever a service's state changes.
+    pub fn notify(&self, changed: Arc<Notify>) {
+        let _ = self.changed.set(changed);
+    }
+
+    /// The live App `app`'s service as its view reports it. Until the
+    /// supervisor first sets the live Apps, once the Registry is restored,
+    /// nothing is reconciled, and the view says so.
+    pub fn service(&self, app: &str) -> ServiceView {
+        let diagnostics = self.diagnostics.lock().unwrap();
+        let (state, error) = diagnostics.services.get(app).cloned().unwrap_or_else(|| {
+            let waiting = self.services.borrow().is_none().then(|| {
+                "waiting for organismd to restore the Apps before defining services".to_string()
+            });
+            (ServiceState::Defining, waiting)
+        });
+        ServiceView {
+            service: service_name(app),
+            url: (diagnostics.magic_dns_suffix.as_ref())
+                .map(|suffix| format!("https://{app}.{suffix}")),
+            state,
+            error,
+        }
+    }
+
+    /// Records the state of `app`'s service, logging when it starts to wait
+    /// on approval, serves, or meets a conflict.
+    fn record_service(&self, app: &str, state: ServiceState, error: Option<String>) {
+        let previous = {
+            let mut diagnostics = self.diagnostics.lock().unwrap();
+            diagnostics
+                .services
+                .insert(app.to_string(), (state, error.clone()))
+        };
+        if previous.as_ref() == Some(&(state, error.clone())) {
+            return;
+        }
+        if let Some(changed) = self.changed.get() {
+            changed.notify_one();
+        }
+        if previous.map(|(previous, _)| previous) == Some(state) {
+            return;
+        }
+        let name = service_name(app);
+        match state {
+            ServiceState::AwaitingApproval => {
+                println!("organismd: Tailscale Service {name} awaits approval");
+            }
+            ServiceState::Serving => println!("organismd: Tailscale Service {name} is serving"),
+            ServiceState::Conflict => {
+                eprintln!("organismd: {}", error.as_deref().unwrap_or_default());
+            }
+            ServiceState::Defining | ServiceState::Error => {}
+        }
+    }
+
+    /// Marks every one of `apps`' services, but those in conflict, as
+    /// failed with `error`.
+    fn fail_services(&self, apps: &Apps, error: &str) {
+        for app in apps.keys() {
+            let conflict = self
+                .diagnostics
+                .lock()
+                .unwrap()
+                .services
+                .get(app)
+                .map(|(state, _)| *state)
+                == Some(ServiceState::Conflict);
+            if !conflict {
+                self.record_service(app, ServiceState::Error, Some(error.to_string()));
+            }
+        }
     }
 
     /// The App whose service name `host` is, `<app>.<MagicDNS suffix>`,
@@ -433,6 +589,28 @@ impl Tailscaled {
         self.diagnostics.lock().unwrap().error = error;
     }
 
+    /// Records a failure to `what` from `cause` for status, logs it as
+    /// `repeats` decides, and returns how long to wait before retrying.
+    fn retry(
+        &self,
+        backoff: &mut Backoff,
+        repeats: &mut Repeats,
+        what: &str,
+        cause: &str,
+    ) -> Duration {
+        let delay = backoff.delay(None, Duration::ZERO);
+        let message = format!("{what}: {cause}");
+        if repeats.report(cause) {
+            eprintln!(
+                "organismd: {message}; retrying in {}s (failure {})",
+                delay.as_secs_f64(),
+                repeats.count
+            );
+        }
+        self.record_error(Some(message));
+        delay
+    }
+
     async fn supervise(self: Arc<Self>, ingress: SocketAddr) {
         let mut backoff = Backoff::default();
         loop {
@@ -516,6 +694,8 @@ impl Tailscaled {
         ingress: SocketAddr,
     ) {
         let mut backoff = Backoff::default();
+        let mut repeats = Repeats::default();
+        let mut approval = APPROVAL_INTERVAL;
         // Per join, so a node that joined again defines every service anew.
         let mut defined = BTreeMap::new();
         loop {
@@ -535,18 +715,42 @@ impl Tailscaled {
             let reconciled = self.reconcile(&apps, &mut defined, ingress).await;
             drop(writing);
             let delay = match reconciled {
-                Ok(false) => return,
-                Ok(true) => {
+                Ok(Pass::Rejoin) => return,
+                Ok(Pass::Applied {
+                    awaiting,
+                    defined: fresh,
+                    failed,
+                }) if failed.is_empty() => {
                     backoff = Backoff::default();
+                    repeats = Repeats::default();
                     self.record_error(None);
-                    RECHECK_INTERVAL
+                    // A fresh definition is when approval is likely to come.
+                    if fresh {
+                        approval = APPROVAL_INTERVAL;
+                    }
+                    if !awaiting {
+                        RECHECK_INTERVAL
+                    } else {
+                        let delay = approval;
+                        approval = (approval * 2).min(RECHECK_INTERVAL);
+                        delay
+                    }
                 }
+                Ok(Pass::Applied { failed, .. }) => self.retry(
+                    &mut backoff,
+                    &mut repeats,
+                    "serve the Apps on the tailnet",
+                    &failed.join("; "),
+                ),
                 Err(error) => {
-                    let delay = backoff.delay(None, Duration::ZERO);
-                    let message = format!("serve the Apps on the tailnet: {error:#}");
-                    eprintln!("organismd: {message}; retrying in {}s", delay.as_secs_f64());
-                    self.record_error(Some(message));
-                    delay
+                    let cause = format!("{error:#}");
+                    self.fail_services(&apps, &cause);
+                    self.retry(
+                        &mut backoff,
+                        &mut repeats,
+                        "serve the Apps on the tailnet",
+                        &cause,
+                    )
                 }
             };
             tokio::select! {
@@ -555,52 +759,79 @@ impl Tailscaled {
                     if changed.is_err() {
                         return;
                     }
+                    approval = APPROVAL_INTERVAL;
                 }
             }
         }
     }
 
-    /// One pass: defines each live App's service that isn't yet, or whose
-    /// tags changed since, stops advertising what is going away, serves
-    /// exactly the defined services, and then advertises them. An App whose
-    /// definition fails is neither served nor advertised (one already
-    /// defined with other tags stays as it was), and fails the pass so it is
-    /// retried. `false` when the node needs to join again.
+    /// One pass: makes sure each live App's service is defined with its
+    /// tags (once per join and whenever its tags change, and checked again
+    /// each pass until it is approved, should its definition have gone),
+    /// stops advertising what is going away, serves exactly the defined
+    /// services, and then advertises them, again whenever one is not yet
+    /// approved, since the node never re-checks a definition on its own. An
+    /// App whose definition fails is neither served nor advertised (one
+    /// already defined with other tags stays as it was), and is retried;
+    /// one in conflict is left alone. Records each App's service state; a
+    /// failure of the node itself fails the whole pass.
     async fn reconcile(
         &self,
         apps: &Apps,
         defined: &mut BTreeMap<String, Vec<String>>,
         ingress: SocketAddr,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Pass> {
         let status = self.local.status().await?;
         match status.backend_state.as_str() {
             "Running" => {}
-            "NeedsLogin" | "Stopped" => return Ok(false),
+            "NeedsLogin" | "Stopped" => return Ok(Pass::Rejoin),
             other => bail!("tailscaled is {other}"),
         }
+        let approved = status.approved_services();
         let suffix = status.magic_dns_suffix;
         if suffix.is_empty() {
             bail!("the node has no MagicDNS suffix yet");
         }
-        self.diagnostics.lock().unwrap().magic_dns_suffix = Some(suffix.clone());
+        {
+            let mut diagnostics = self.diagnostics.lock().unwrap();
+            diagnostics.magic_dns_suffix = Some(suffix.clone());
+            diagnostics.services.retain(|app, _| apps.contains_key(app));
+        }
 
         defined.retain(|app, _| apps.contains_key(app));
-        let mut failures = Vec::new();
+        let mut failed = Vec::new();
+        let mut errored = BTreeSet::new();
+        let mut fresh = false;
         for (app, tags) in apps {
             let tags = tags.as_ref().unwrap_or(&self.config.service_tags);
-            if defined.get(app) == Some(tags) {
+            let current = defined.get(app) == Some(tags);
+            if current && approved.contains(&service_name(app)) {
                 continue;
             }
-            match self.api.define(app, &self.organism_id, tags).await {
-                Ok(()) => {
+            match (self.api)
+                .ensure(app, &self.organism_id, tags, !current)
+                .await
+            {
+                Ok(Definition::Defined) => {
                     println!(
                         "organismd: defined Tailscale Service {} with {}",
                         service_name(app),
                         tags.join(", ")
                     );
                     defined.insert(app.clone(), tags.clone());
+                    fresh = true;
                 }
-                Err(error) => failures.push(format!("{error:#}")),
+                Ok(Definition::Present) => {}
+                Ok(Definition::Conflict(why)) => {
+                    defined.remove(app);
+                    self.record_service(app, ServiceState::Conflict, Some(why));
+                }
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    self.record_service(app, ServiceState::Error, Some(error.clone()));
+                    errored.insert(app.clone());
+                    failed.push(error);
+                }
             }
         }
 
@@ -617,17 +848,28 @@ impl Tailscaled {
                 .set_serve_config(&config, etag.as_deref())
                 .await?;
         }
-        if kept != wanted {
+        let awaiting = !wanted.is_subset(&approved);
+        if kept != wanted || awaiting {
             self.local.advertise(&wanted).await?;
+        }
+        if kept != wanted {
             println!(
                 "organismd: advertising {}",
                 wanted.iter().cloned().collect::<Vec<_>>().join(", ")
             );
         }
-        if !failures.is_empty() {
-            bail!("{}", failures.join("; "));
+        for app in defined.keys().filter(|app| !errored.contains(*app)) {
+            let state = match approved.contains(&service_name(app)) {
+                true => ServiceState::Serving,
+                false => ServiceState::AwaitingApproval,
+            };
+            self.record_service(app, state, None);
         }
-        Ok(true)
+        Ok(Pass::Applied {
+            awaiting,
+            defined: fresh,
+            failed,
+        })
     }
 
     fn spawn(&self) -> anyhow::Result<Child> {
@@ -669,6 +911,7 @@ impl Tailscaled {
     /// login gets a freshly minted one.
     async fn join_tailnet(&self) {
         let mut backoff = Backoff::default();
+        let mut repeats = Repeats::default();
         loop {
             match self.try_join().await {
                 Ok(()) => {
@@ -676,10 +919,13 @@ impl Tailscaled {
                     return;
                 }
                 Err(error) => {
-                    let delay = backoff.delay(None, Duration::ZERO);
-                    let message = format!("join the tailnet: {error:#}");
-                    eprintln!("organismd: {message}; retrying in {}s", delay.as_secs_f64());
-                    self.record_error(Some(message));
+                    let cause = format!("{error:#}");
+                    // The live Apps' services can't be served off the tailnet.
+                    let apps = self.services.borrow().clone();
+                    if let Some(apps) = apps {
+                        self.fail_services(&apps, &format!("join the tailnet: {cause}"));
+                    }
+                    let delay = self.retry(&mut backoff, &mut repeats, "join the tailnet", &cause);
                     tokio::time::sleep(delay).await;
                 }
             }
@@ -898,6 +1144,27 @@ struct SelfNode {
     dns_name: String,
     #[serde(default)]
     tags: Option<Vec<String>>,
+    /// The node's capabilities; `service-host` lists, in each of its
+    /// values, every service the node is approved to host with its VIPs.
+    #[serde(default)]
+    cap_map: Option<BTreeMap<String, Option<Vec<Value>>>>,
+}
+
+impl LocalStatus {
+    /// The services the node is approved to host, read from its
+    /// `Self.CapMap["service-host"]` (the Tailscale API can't say).
+    fn approved_services(&self) -> BTreeSet<String> {
+        let values = (self.self_node.as_ref())
+            .and_then(|node| node.cap_map.as_ref())
+            .and_then(|caps| caps.get(SERVICE_HOST_CAP))
+            .and_then(Option::as_ref);
+        values
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .flat_map(|services| services.keys().cloned())
+            .collect()
+    }
 }
 
 /// The parts of LocalAPI `GET /localapi/v0/prefs` organismd reads.
@@ -1042,6 +1309,16 @@ enum Removal {
     NotOurs,
 }
 
+/// What [`Api::ensure`] found of an App's service.
+enum Definition {
+    /// organismd just defined it.
+    Defined,
+    /// organismd's definition was already there.
+    Present,
+    /// Someone else's service holds the name; why, for status.
+    Conflict(String),
+}
+
 #[derive(Deserialize)]
 struct Key {
     key: String,
@@ -1110,22 +1387,34 @@ impl Api {
         Ok(Secret(key.key))
     }
 
-    /// Defines the service of the App `app` with `tags` and organismd's
-    /// ownership marker. A service of that name that organismd didn't
-    /// define is left alone.
-    async fn define(&self, app: &str, organism_id: &str, tags: &[String]) -> anyhow::Result<()> {
+    /// Makes sure the service of the App `app` is defined with `tags` and
+    /// organismd's ownership marker: defines it when it is missing, or when
+    /// `redefine`, and otherwise only checks it is there. A service of that
+    /// name that organismd didn't define is left alone, as a conflict.
+    async fn ensure(
+        &self,
+        app: &str,
+        organism_id: &str,
+        tags: &[String],
+        redefine: bool,
+    ) -> anyhow::Result<Definition> {
         let name = service_name(app);
         let marker = ownership_marker(organism_id, app);
         let token = self.token().await?;
         let url = format!("{}/api/v2/tailnet/-/services/{name}", self.base);
         let existing = self.service(&name, &url, &token).await?;
-        if existing
-            .as_ref()
-            .is_some_and(|existing| existing.comment != marker)
-        {
-            bail!(
-                "Tailscale Service {name} exists and organismd didn't define it; leaving it alone"
-            );
+        if let Some(existing) = &existing {
+            if existing.comment != marker {
+                // Also what a changed bucket address looks like, since the
+                // Organism's id derives from it.
+                return Ok(Definition::Conflict(format!(
+                    "Tailscale Service {name} exists and organismd didn't define it (its comment is {:?}, not {marker:?}); leaving it alone",
+                    existing.comment
+                )));
+            }
+            if !redefine {
+                return Ok(Definition::Present);
+            }
         }
         let mut definition = json!({
             "name": name,
@@ -1147,7 +1436,7 @@ impl Api {
                     .body(definition.to_string()),
             )
             .await?;
-        Ok(())
+        Ok(Definition::Defined)
     }
 
     /// Deletes the definition of the App `app`'s service, unless organismd
@@ -1259,6 +1548,39 @@ mod tests {
         assert_eq!(parse_version("1"), None);
         assert_eq!(parse_version("v1.94"), None);
         assert!(parse_version("1.93.9").unwrap() < MIN_VERSION);
+    }
+
+    #[test]
+    fn reads_approval_from_the_service_host_capability() {
+        let status: LocalStatus = serde_json::from_value(json!({
+            "BackendState": "Running",
+            "Self": { "CapMap": {
+                "service-host": [
+                    { "svc:shop": ["100.100.1.1", "fd7a::1"] },
+                    { "svc:cart": ["100.100.1.2"] },
+                ],
+                "other": null,
+            } },
+        }))
+        .unwrap();
+        assert_eq!(
+            status.approved_services(),
+            BTreeSet::from(["svc:cart".to_string(), "svc:shop".to_string()])
+        );
+        let unapproved: LocalStatus = serde_json::from_value(json!({
+            "BackendState": "Running",
+            "Self": { "CapMap": { "service-host": null } },
+        }))
+        .unwrap();
+        assert!(unapproved.approved_services().is_empty());
+    }
+
+    #[test]
+    fn logs_a_repeated_cause_only_as_its_failures_double() {
+        let mut repeats = Repeats::default();
+        let logged: Vec<bool> = (0..8).map(|_| repeats.report("outage")).collect();
+        assert_eq!(logged, [true, true, false, true, false, false, false, true]);
+        assert!(repeats.report("another outage"));
     }
 
     #[test]

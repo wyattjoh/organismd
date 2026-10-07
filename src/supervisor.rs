@@ -24,7 +24,7 @@ use tokio::process::Child;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{App, AppTailscale, ManagedBy};
+use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, Shutdown, log_line};
 use crate::config::Budget;
@@ -32,7 +32,7 @@ use crate::lease;
 use crate::registry::{self, Record, Registry};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
-use crate::tailscale::Tailscaled;
+use crate::tailscale::{ServiceView, Tailscaled};
 use backoff::Backoff;
 
 /// How long a Worker's secrets fetch may take, waiting for its App's broker
@@ -298,9 +298,10 @@ pub struct AppView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement_weight: Option<u64>,
     pub env: BTreeMap<String, String>,
-    /// The App's own Tailscale Service settings, when it sets any.
+    /// The App's Tailscale Service: the tags the App sets for it, and where
+    /// the service stands while the App is live on a tailnet node.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tailscale: Option<AppTailscale>,
+    pub tailscale: Option<AppServiceView>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
@@ -314,6 +315,20 @@ pub struct AppView {
     /// adopted from celld, so organismd can't say.
     pub artifact: Option<String>,
     pub nodes: Vec<NodeView>,
+}
+
+/// An App's Tailscale Service in its view.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppServiceView {
+    /// The tags the App sets for its service, in place of the daemon's
+    /// `serviceTags`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    /// The service's name, URL, state and latest error, when the App is
+    /// live and organismd runs a tailnet node. In-memory diagnostics only.
+    #[serde(flatten)]
+    pub service: Option<ServiceView>,
 }
 
 #[derive(Serialize)]
@@ -394,8 +409,20 @@ impl Supervisor {
     /// Reports the tailnet node in status, gives each live App a Tailscale
     /// Service on it, and routes each App's service name to it.
     pub fn with_tailscale(mut self, tailscale: Option<Arc<Tailscaled>>) -> Self {
+        if let Some(tailscale) = &tailscale {
+            tailscale.notify(self.changed.clone());
+        }
         self.tailscale = tailscale;
         self
+    }
+
+    /// `view` with its live App's Tailscale Service, when there is one.
+    /// Called without the `apps` lock held.
+    fn with_service(&self, mut view: AppView) -> AppView {
+        if let Some(tailscale) = self.tailscale.as_ref().filter(|_| !view.deleting) {
+            view.tailscale.get_or_insert_default().service = Some(tailscale.service(&view.name));
+        }
+        view
     }
 
     /// Records the App in the Registry and starts its Nodes. They wait for
@@ -409,7 +436,7 @@ impl Supervisor {
         app: App,
         claim: Option<Claim>,
     ) -> Result<AppView, Error> {
-        let app = app.validated().map_err(Error::Invalid)?;
+        let app = (app.validated(self.tailscale.is_none())).map_err(Error::Invalid)?;
         self.check_tailscale(&app)?;
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
@@ -448,7 +475,9 @@ impl Supervisor {
             Err(error) => return Err(Error::Internal(error)),
         };
         let stored = self.write_record(&record, claim.as_ref(), fallback).await?;
-        let started = self.start(record.clone(), true);
+        let started = self
+            .start(record.clone(), true)
+            .map(|view| self.with_service(view));
         match &started {
             Ok(_) => {
                 if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
@@ -724,7 +753,8 @@ impl Supervisor {
     }
 
     pub fn get(&self, name: &str) -> Option<AppView> {
-        self.apps.lock().unwrap().get(name).map(Entry::view)
+        let view = self.apps.lock().unwrap().get(name).map(Entry::view);
+        view.map(|view| self.with_service(view))
     }
 
     /// Picks the Node that serves the next request for `host`: an App's
@@ -1580,7 +1610,10 @@ impl Entry {
             memory_mb: self.app.memory_mb,
             placement_weight: self.app.placement_weight,
             env: self.app.env.clone(),
-            tailscale: self.app.tailscale.clone(),
+            tailscale: self.app.tailscale.as_ref().map(|tailscale| AppServiceView {
+                tags: Some(tailscale.tags.clone()),
+                service: None,
+            }),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,

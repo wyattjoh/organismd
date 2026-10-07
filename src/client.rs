@@ -59,9 +59,24 @@ struct App {
     nodes: Vec<Node>,
 }
 
+/// Where an App's Tailscale Service stands.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Service {
+    service: String,
+    url: Option<String>,
+    state: String,
+    error: Option<String>,
+}
+
+/// An App's Tailscale Service: the tags the App sets for it, and where it
+/// stands while the App is live on a tailnet node.
 #[derive(Deserialize)]
 struct AppTailscale {
-    tags: Vec<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(flatten)]
+    service: Option<Service>,
 }
 
 #[derive(Deserialize)]
@@ -274,11 +289,19 @@ fn render(status: &Status) -> String {
             Some(format!("{}: cleanup failed: {error}; {next}\n", app.name))
         })
         .collect();
-    [table(&apps), nodes, conflicts, errors, cleanup, tailscale]
-        .into_iter()
-        .filter(|section| !section.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    [
+        table(&apps),
+        nodes,
+        services(&status.apps),
+        conflicts,
+        errors,
+        cleanup,
+        tailscale,
+    ]
+    .into_iter()
+    .filter(|section| !section.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 /// organismd's tailnet node: its state, name, tags and tailnet, then its
@@ -305,6 +328,35 @@ fn render_tailscale(tailscale: &Tailscale) -> String {
         line.push_str(&format!("Tailscale error: {error}\n"));
     }
     line
+}
+
+/// Each App's Tailscale Service, then the latest error of each that has
+/// one; nothing when no App has a service.
+fn services(apps: &[App]) -> String {
+    let services: Vec<(&App, &Service)> = apps
+        .iter()
+        .filter_map(|app| Some((app, app.tailscale.as_ref()?.service.as_ref()?)))
+        .collect();
+    if services.is_empty() {
+        return String::new();
+    }
+    let mut rows = vec![["APP", "SERVICE", "STATE", "URL"].map(String::from)];
+    for (app, service) in &services {
+        rows.push([
+            app.name.clone(),
+            service.service.clone(),
+            service.state.clone(),
+            optional(service.url.as_deref()),
+        ]);
+    }
+    let errors: String = services
+        .iter()
+        .filter_map(|(app, service)| {
+            let error = service.error.as_ref()?;
+            Some(format!("{}: {}: {error}\n", app.name, service.service))
+        })
+        .collect();
+    format!("{}{errors}", table(&rows))
 }
 
 fn node_table(apps: &[App]) -> String {
