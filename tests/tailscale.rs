@@ -1248,13 +1248,16 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
     assert_eq!(addrs("svc:cart"), cart);
 }
 
-/// A Worker that logs when a request arrives and answers it 3 s later.
+/// A Worker that logs when a request arrives and answers it 1 s later:
+/// long enough to still be in flight once a stop or delete begins, and well
+/// inside the up to 2 s celld gives in-flight requests on a Preserve
+/// shutdown.
 fn slow_worker() -> Value {
     let module = r#"
 export default {
   async fetch() {
     console.log("slow request accepted");
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     return new Response("finished");
   },
 };
@@ -1265,8 +1268,10 @@ export default {
     })
 }
 
-/// Sends a request straight to the App `name`'s Node, as Serve proxies one,
-/// once the Node has accepted it, and answers its status, its body, and
+/// Sends a request straight to the App `name`'s Node on its public port,
+/// the address its Serve config proxies to (the fake `tailscaled` serves
+/// nothing itself), returns once the Node has accepted it, and the thread
+/// answers its status, its body, and
 /// when the answer ended, in Unix milliseconds like the fake's `at`.
 fn request_in_flight(daemon: &Daemon, name: &str) -> thread::JoinHandle<(u16, String, f64)> {
     let address = format!("127.0.0.1:{}", port(daemon, name));

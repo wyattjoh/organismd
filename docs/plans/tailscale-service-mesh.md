@@ -137,6 +137,9 @@ port; the operator's external ingress follows it after each Roll.
 - A single Node writes at bucket latency, and nothing takes over the App's
   cells while a crashed Node restarts.
 - Serve does not health-check the Node; an unhealthy Node returns 502.
+- In-flight requests get up to ~2 s to finish on a clean stop or delete: celld
+  0.6.0's Preserve shutdown bounds its connection grace at
+  `min(2 s, CELLD_SHUTDOWN_TOTAL_MS / 4)`, and cuts a longer request.
 - Tailscale Services are limited to 10 per user unless sales raises it
   ([GA announcement](https://tailscale.com/blog/services-ga)). Each App and the
   API Service use one.
