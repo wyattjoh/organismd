@@ -563,7 +563,7 @@ const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
       }
       const needed = neededMemoryMb(instanceType as string | undefined);
       if (needed !== undefined && memoryMb < needed) {
-        return `App ${app.FQN}: its Nodes have ${memoryMb} MB of memory each, but Container ${container.LogicalId}'s instance type ${String(instanceType ?? "lite")} needs ${needed} MB: the instance type's memory plus ${NODE_HEADROOM_MB} MB for celld itself; raise \`memoryMb\` or pick a smaller \`instanceType\``;
+        return `App ${app.FQN}: its Node has ${memoryMb} MB of memory, but Container ${container.LogicalId}'s instance type ${String(instanceType ?? "lite")} needs ${needed} MB: the instance type's memory plus ${NODE_HEADROOM_MB} MB for celld itself; raise \`memoryMb\` or pick a smaller \`instanceType\``;
       }
     }
   }

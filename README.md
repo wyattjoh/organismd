@@ -123,7 +123,7 @@ organismctl app config APP_NAME        # committed configuration, Version, and A
 organismctl app update APP_NAME --memory-mb 512 --placement-weight 2
 ```
 
-Updates leave unspecified fields unchanged. Limits apply per Node; `--memory-mb auto` and `--placement-weight auto` clear explicit limits and restore automatic budget sharing. Hosts and Node environment are whole-field replacements: repeat `--host` for every Host to keep and `--env KEY=VALUE` for every variable to keep. These are Node process variables, not Worker vars. `--clear-env` removes all App-specific Node environment variables. `show` and `update` print a summary by default (environment keys only), or the API response with `--json`. `config` prints pretty JSON by default, or compact JSON with `--json`.
+Updates leave unspecified fields unchanged. Limits apply to the App's Node; `--memory-mb auto` and `--placement-weight auto` clear explicit limits and restore automatic budget sharing. Hosts and Node environment are whole-field replacements: repeat `--host` for every Host to keep and `--env KEY=VALUE` for every variable to keep. These are Node process variables, not Worker vars. `--clear-env` removes all App-specific Node environment variables. `show` and `update` print a summary by default (environment keys only), or the API response with `--json`. `config` prints pretty JSON by default, or compact JSON with `--json`.
 
 ```sh
 organismctl app update APP_NAME --host shop.example --host www.shop.example

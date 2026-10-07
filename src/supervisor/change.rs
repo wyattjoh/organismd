@@ -160,18 +160,34 @@ impl Supervisor {
             let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;
             live_in(&apps, name)?;
-            let replacement = Arc::new(self.spawn_node(&apps, name, 0).map_err(Error::Internal)?);
-            let entry = apps.get_mut(name).expect("checked above");
-            if !entry
-                .node
-                .as_ref()
-                .is_some_and(|held| Arc::ptr_eq(held, &node))
-            {
+            let held = |apps: &std::collections::BTreeMap<String, super::Entry>| {
+                apps[name]
+                    .node
+                    .as_ref()
+                    .is_some_and(|held| Arc::ptr_eq(held, &node))
+            };
+            let replacement = match self.spawn_node(&apps, name, 0) {
+                Ok(replacement) => Arc::new(replacement),
+                Err(error) => {
+                    // The drained Node stays the App's, failed, and is
+                    // restarted with the App's backoff like a crashed one,
+                    // so a failed start never leaves the App without one.
+                    let error = error.context("start the Node with the changed config");
+                    if held(&apps) {
+                        node.set_failure(format!("{error:#}"));
+                        node.reinstate();
+                        self.supervise(name.to_string(), node.clone());
+                        self.changed.notify_one();
+                    }
+                    return Err(Error::Internal(error));
+                }
+            };
+            if !held(&apps) {
                 replacement.retire();
                 replacement.kill_now();
                 return Err(Error::Conflict(format!("App {name} changed meanwhile")));
             }
-            entry.node = Some(replacement.clone());
+            apps.get_mut(name).expect("checked above").node = Some(replacement.clone());
             self.supervise(name.to_string(), replacement);
             self.changed.notify_one();
         }

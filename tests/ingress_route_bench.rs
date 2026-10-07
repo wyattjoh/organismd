@@ -122,10 +122,7 @@ fn measure(
     node_pids: &[u32],
     samples: usize,
 ) {
-    assert!(
-        samples >= 100 && samples % 2 == 0,
-        "sample count must be even for round-robin"
-    );
+    assert!(samples >= 100, "sample count must be at least 100");
     let (address, host) = target;
     let deadline = Instant::now() + CASE_TIMEOUT;
     // Warm the listener and Worker before timing. Routing turns are checked

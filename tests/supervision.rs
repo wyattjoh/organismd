@@ -193,6 +193,50 @@ fn a_rolled_node_resumes_its_durable_objects() {
 }
 
 #[test]
+fn a_replacement_that_fails_to_start_is_retried_with_backoff() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let app = create(
+        &daemon,
+        json!({ "name": "stubborn", "hosts": ["stubborn.test"] }),
+    );
+    let first = pids(&app)[0];
+
+    // A file where the Node's watch directory goes makes every start fail.
+    let watch = daemon.data_dir.join("apps/stubborn/nodes/0/watch");
+    std::fs::remove_dir_all(&watch).unwrap();
+    std::fs::write(&watch, "not a directory").unwrap();
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/apps/stubborn",
+        Some(json!({ "env": { "ROLLED": "yes" } })),
+    );
+    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
+    assert!(!harness::process_alive(first as u32));
+
+    // The App keeps its one Node, reported as failed and waiting to restart.
+    wait_until("the failure in status", NODE_TIMEOUT, || {
+        let app = get(&daemon, "stubborn");
+        let nodes = app["nodes"].as_array().unwrap().clone();
+        (nodes.len() == 1
+            && nodes[0]["running"] == false
+            && nodes[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("watch")))
+        .then_some(())
+    });
+
+    // Once the cause is gone, the backoff brings a Node back with the change.
+    std::fs::remove_file(&watch).unwrap();
+    let pid = wait_until("the Node to restart", Duration::from_secs(90), || {
+        let node = get(&daemon, "stubborn")["nodes"][0].clone();
+        (node["running"] == true).then(|| node["pid"].as_u64().unwrap())
+    });
+    assert_eq!(process_env(pid, "ROLLED").as_deref(), Some("yes"));
+}
+
+#[test]
 fn apps_split_the_host_budget() {
     // Fix the smaller boundary so the explicit limits below exceed the host
     // budget, even when CI gives other tests room for its shared cgroup

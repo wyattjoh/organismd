@@ -309,10 +309,10 @@ describe("refuseUnsupported for Containers", () => {
     );
   });
 
-  test("refuses an instance type larger than the App's per-Node memory", async () => {
+  test("refuses an instance type larger than the App's Node memory", async () => {
     const box = container({ image, instanceType: "basic" });
     expect(await sweep([worker({}), box, app({ memoryMb: 1024 })], bound(box))).toContain(
-      "App Shop: its Nodes have 1024 MB of memory each, but Container Box's instance type basic needs 1280 MB",
+      "App Shop: its Node has 1024 MB of memory, but Container Box's instance type basic needs 1280 MB",
     );
     const lite = container({ image });
     expect(await sweep([worker({}), lite, app({ memoryMb: 511 })], bound(lite))).toContain(

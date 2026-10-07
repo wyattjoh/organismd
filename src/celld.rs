@@ -571,6 +571,12 @@ impl Node {
         self.retired.store(true, Ordering::SeqCst);
     }
 
+    /// Returns a retired Node to supervision, so a Node whose replacement
+    /// failed to start is restarted like one that crashed.
+    pub fn reinstate(&self) {
+        self.retired.store(false, Ordering::SeqCst);
+    }
+
     pub fn retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
     }

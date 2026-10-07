@@ -1338,13 +1338,16 @@ impl Supervisor {
             let mut node = node;
             let mut backoff = Backoff::default();
             let mut port_restarts = 0;
+            // Whether the last attempt to start a Node failed, leaving the
+            // exited one in place.
+            let mut spawn_failed = false;
             loop {
                 node.exited().await;
                 if node.retired() {
                     return;
                 }
                 let prefix = format!("[{app}/{}]", node.name);
-                let delay = if node.lost_public_port() {
+                let delay = if !spawn_failed && node.lost_public_port() {
                     port_restarts += 1;
                     if port_restarts > PORT_COLLISION_RESTARTS {
                         let failure = node.failure().unwrap_or_default();
@@ -1359,7 +1362,11 @@ impl Supervisor {
                     std::time::Duration::ZERO
                 } else {
                     port_restarts = 0;
-                    let delay = backoff.delay(node.exit_code(), node.started.elapsed());
+                    let delay = if spawn_failed {
+                        backoff.delay(None, Duration::ZERO)
+                    } else {
+                        backoff.delay(node.exit_code(), node.started.elapsed())
+                    };
                     log_line(
                         true,
                         &prefix,
@@ -1403,13 +1410,17 @@ impl Supervisor {
                         let replacement = Arc::new(replacement);
                         apps.get_mut(&app).expect("checked above").node = Some(replacement.clone());
                         node = replacement;
+                        spawn_failed = false;
                         supervisor.changed.notify_one();
                     }
                     Err(error) => {
+                        // Retried with the backoff, like a crash.
+                        let failure = format!("restart failed: {error:#}");
+                        log_line(true, &prefix, &format!("organism: {failure}"));
                         node.set_restart(None);
-                        node.set_failure(format!("restart failed: {error:#}"));
+                        node.set_failure(failure);
+                        spawn_failed = true;
                         supervisor.changed.notify_one();
-                        return;
                     }
                 }
             }

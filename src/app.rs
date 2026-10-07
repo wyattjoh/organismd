@@ -22,12 +22,12 @@ pub struct App {
     /// the App as its own. Set on create only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// Each Node's memory limit, which sets celld's `CELLD_MAX_RSS_MB`.
+    /// The App's Node's memory limit, which sets celld's `CELLD_MAX_RSS_MB`.
     /// Unset gives the App an even share of the host budget left over after
     /// explicit limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
-    /// Each Node's placement weight, which sets celld's
+    /// The App's Node's placement weight, which sets celld's
     /// `CELLD_PLACEMENT_WEIGHT`. Unset shares out the host budget like
     /// `memory_mb`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
