@@ -131,9 +131,19 @@ impl Supervisor {
         // The App may have gone, or been deleted and created again, while
         // this Commit waited. The App it checked keeps its managers, and no
         // delete finishes while this Commit holds its lock.
-        self.live_entry(name, |entry| entry.created == created)?
-            .then_some(())
-            .ok_or_else(|| replaced(name))?;
+        let (same, waiting) = self.live_entry(name, |entry| {
+            let waiting = entry.node.is_none().then(|| entry.start_error.clone());
+            (entry.created == created, waiting)
+        })?;
+        same.then_some(()).ok_or_else(|| replaced(name))?;
+        // A restored App whose Node couldn't start has nothing to serve a
+        // Deployment; refused before anything is issued or deployed.
+        if let Some(error) = waiting {
+            let why = error.unwrap_or_else(|| "it hasn't started yet".to_string());
+            return Err(Error::Conflict(format!(
+                "App {name} has no Node to serve a Commit: {why}"
+            )));
+        }
 
         let artifact = self.load_artifact(id).await?;
         self.check_container_memory(name, &artifact)?;

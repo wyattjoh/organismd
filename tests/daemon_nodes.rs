@@ -502,6 +502,34 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
     assert_eq!(node["running"], true, "{node}");
     assert_eq!(beta.get("startError"), None, "{beta}");
 
+    // With no Node to serve it, a Commit is refused, naming why, and
+    // deploys nothing.
+    let (status, artifact) = daemon.request(
+        "POST",
+        "/artifacts",
+        Some(json!({
+            "module": {
+                "name": "worker.js",
+                "content": "export default { fetch() { return new Response('alpha'); } };",
+            },
+            "config": { "compatibility_date": "2026-09-01" },
+        })),
+    );
+    assert_eq!(status, 201, "{artifact}");
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/alpha/commit",
+        Some(json!({ "artifact": artifact["id"] })),
+    );
+    assert_eq!(status, 409, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("App alpha has no Node to serve a Commit") && error.contains(&range),
+        "{body}"
+    );
+    let (_, app) = daemon.request("GET", "/apps/alpha", None);
+    assert_eq!(app["version"], Value::Null, "{app}");
+
     // Once its port is free again, the retried start takes it.
     drop(squatter);
     let app = wait_until("alpha to start on its port", NODE_TIMEOUT, || {
