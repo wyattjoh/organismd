@@ -1,0 +1,7 @@
+interface:
+  display_name: "Setup Organism"
+  short_description: "Configure an Alchemy project for Organism"
+  default_prompt: "Use $setup-organism to configure this Alchemy project for Organism without deploying it."
+
+policy:
+  allow_implicit_invocation: false

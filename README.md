@@ -92,13 +92,13 @@ organismd edits neither the tailnet policy nor its devices; the operator sets bo
 
 `organismctl status` lists each App's service, state and URL (with its error, if any), `organismctl app show APP_NAME` adds them to the App's settings, and `GET /apps/{name}` reports them under `tailscale`. In a stack, `app.url` is the service's `https://<app>.<tailnet>.ts.net` URL, `app.urls` lists it ahead of the declared Hosts' `http://` URLs, and the App's `tailscale` attribute holds the service's name, URL and state as organismd reported them at the end of the deploy (`hosts` may be omitted). An App on an Organism without Tailscale keeps `url` and `urls` from its Hosts and has no `tailscale` attribute.
 
-| State | Meaning | What to do |
-| --- | --- | --- |
-| `defining` | organismd hasn't defined the service yet | wait; it settles within a pass |
-| `awaitingApproval` | defined, served and advertised, but the tailnet hasn't approved the node as its host | check the `autoApprovers.services` rule for the service's tags, or approve it in the admin console |
-| `serving` | approved; reachable from devices the grants allow | nothing |
-| `conflict` | a service of that name exists that organismd didn't define (its comment isn't organismd's marker), so organismd leaves it alone | delete that service in the admin console, or pin the App's `name` to another |
-| `error` | the definition or `tailscaled` failed; the error says why, and organismd retries | fix the cause, often a tag the client can't apply (step 1) |
+| State              | Meaning                                                                                                                         | What to do                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `defining`         | organismd hasn't defined the service yet                                                                                        | wait; it settles within a pass                                                                     |
+| `awaitingApproval` | defined, served and advertised, but the tailnet hasn't approved the node as its host                                            | check the `autoApprovers.services` rule for the service's tags, or approve it in the admin console |
+| `serving`          | approved; reachable from devices the grants allow                                                                               | nothing                                                                                            |
+| `conflict`         | a service of that name exists that organismd didn't define (its comment isn't organismd's marker), so organismd leaves it alone | delete that service in the admin console, or pin the App's `name` to another                       |
+| `error`            | the definition or `tailscaled` failed; the error says why, and organismd retries                                                | fix the cause, often a tag the client can't apply (step 1)                                         |
 
 None of these fails a deploy: `alchemy deploy` waits up to 30 seconds for a new service to be approved, then succeeds and prints a warning naming the App, the service and its state when it is still `awaitingApproval`, or is `conflict` or `error`. Apps behind a service receive Serve's `Tailscale-User-Login`, `Tailscale-User-Name` and `Tailscale-User-Profile-Pic` headers along with `X-Forwarded-For`, `-Host` and `-Proto`.
 
@@ -203,9 +203,12 @@ App changes trigger snapshots immediately. Stock celld exposes diagnostics only 
 
 Upgrade organismd before deploying this console: it requires `/events`. Then, from `packages/console`, set `ORGANISM_URL`, `ORGANISM_API_TOKEN`, and `CONSOLE_HOST` and run `bun run deploy`. The profile or `ORGANISM_URL` selects the deploy-machine endpoint; `ORGANISM_RUNTIME_URL`, when set, selects the Node-reachable endpoint. The API token remains a Brokered secret. For fixture-only development, run `bun run dev`; Vite serves the same WebSocket protocol without a daemon. Run console checks with `bun run lint`, `bun run typecheck`, and `bun run test`.
 
-## Agent skill
+## Agent skills
 
-[`skills/organismd`](skills/organismd/SKILL.md) guides agents through deploying an App, including local provider integration, plan approval, Ingress verification, and safe recovery. Its bundled references cover daemon prerequisites and optional features. Install or load that directory using your agent harness's skill support.
+- [`skills/setup-organism`](skills/setup-organism/SKILL.md) provides `/setup-organism` (Codex: `$setup-organism`), an opt-in setup workflow that inventories an Alchemy project's Cloudflare dependencies, proposes compatible provider swaps, and configures the approved target without deploying or migrating data.
+- [`skills/organismd`](skills/organismd/SKILL.md) guides agents through deploying an App, including local provider integration, plan approval, Ingress verification, and safe recovery. Its bundled references cover daemon prerequisites and optional features.
+
+Install or load these directories using your agent harness's skill support; setup uses the companion `organismd` skill for provider constraints.
 
 ## Develop
 
