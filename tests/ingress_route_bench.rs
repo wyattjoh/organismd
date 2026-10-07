@@ -48,11 +48,11 @@ fn create(daemon: &Daemon, index: usize) {
     assert_eq!(status, 201, "{name}: {body}\n{}", daemon.logs());
 }
 
-fn hosts(daemon: &Daemon, app: &str, hosts: &[&str], nodes: usize) {
+fn hosts(daemon: &Daemon, app: &str, hosts: &[&str]) {
     let (status, body) = daemon.request(
         "PATCH",
         &format!("/apps/{app}"),
-        Some(json!({ "hosts": hosts, "nodes": nodes })),
+        Some(json!({ "hosts": hosts })),
     );
     assert_eq!(status, 200, "{app}: {body}\n{}", daemon.logs());
 }
@@ -75,27 +75,15 @@ fn commit(daemon: &Daemon, app: &str, source: &str) {
     assert_eq!(status, 200, "{app}: {body}\n{}", daemon.logs());
 }
 
-fn node(daemon: &Daemon, app: &str, index: usize) -> (String, u32) {
+fn node(daemon: &Daemon, app: &str) -> (String, u32) {
     let (status, body) = daemon.request("GET", &format!("/apps/{app}"), None);
     assert_eq!(status, 200, "{body}");
-    let node = &body["nodes"][index];
+    let node = &body["nodes"][0];
     assert_eq!(node["healthy"], true, "{app}: {body}");
     (
         format!("127.0.0.1:{}", node["publicPort"].as_u64().unwrap()),
         node["pid"].as_u64().unwrap() as u32,
     )
-}
-
-fn assert_pair_turns(ingress: &str) {
-    let responses: Vec<_> = (0..6).map(|_| get(ingress, "pair.test")).collect();
-    assert!(
-        responses.iter().all(|(status, _)| *status == 200),
-        "{responses:?}"
-    );
-    for turn in 0..4 {
-        assert_ne!(responses[turn].1, responses[turn + 1].1, "{responses:?}");
-        assert_eq!(responses[turn].1, responses[turn + 2].1, "{responses:?}");
-    }
 }
 
 fn all_node_pids(daemon: &Daemon, count: usize) -> Vec<Vec<u32>> {
@@ -269,7 +257,6 @@ fn ingress_host_routing() {
                 &daemon,
                 "app-000",
                 &["old.test", "contested.test", "app-000-2.test"],
-                1,
             );
             commit(
                 &daemon,
@@ -280,7 +267,6 @@ fn ingress_host_routing() {
                 &daemon,
                 "app-001",
                 &["single.test", "app-001-1.test", "app-001-2.test"],
-                1,
             );
             commit(
                 &daemon,
@@ -291,34 +277,24 @@ fn ingress_host_routing() {
             hosts(
                 &daemon,
                 "app-009",
-                &["contested.test", "pair.test", "app-009-2.test"],
-                2,
+                &["contested.test", "newer.test", "app-009-2.test"],
             );
             commit(
                 &daemon,
                 "app-009",
-                "let id; export default { fetch() { id ??= crypto.randomUUID(); return new Response(id); } };",
+                "export default { fetch() { return new Response('newer'); } };",
             );
         }
         let starting_pids = all_node_pids(&daemon, count);
-        let (single_addr, single_pid) = node(&daemon, "app-001", 0);
-        let (old_addr, _) = node(&daemon, "app-000", 0);
-        let (pair_a, pid_a) = node(&daemon, "app-009", 0);
-        let (pair_b, pid_b) = node(&daemon, "app-009", 1);
-        let a = get(&pair_a, "pair.test").1;
-        let b = get(&pair_b, "pair.test").1;
-        assert_ne!(a, b);
+        let (single_addr, single_pid) = node(&daemon, "app-001");
+        let (old_addr, _) = node(&daemon, "app-000");
+        let (newer_addr, newer_pid) = node(&daemon, "app-009");
         assert_eq!(get(&old_addr, "contested.test"), (200, "old".into()));
-        let (status, body) = get(&ingress, "contested.test");
-        assert_eq!(status, 200);
-        assert!(
-            [a.as_str(), b.as_str()].contains(&body.as_str()),
-            "newest App must win: {body}"
+        assert_eq!(
+            get(&ingress, "contested.test"),
+            (200, "newer".into()),
+            "newest App must win"
         );
-        // Worker isolates may reset a module-global UUID without a Node
-        // restart. Check routing turns around each timed window rather than
-        // mistaking that reset for a change to the selected Node.
-        assert_pair_turns(&ingress);
         let tag = |case: &str| format!("{count}_{case}");
         assert!(
             count <= 50 || Instant::now() < stress_deadline,
@@ -363,40 +339,31 @@ fn ingress_host_routing() {
         // Direct Node requests are a Worker + HTTP baseline with no Ingress.
         measure(
             &daemon,
-            &tag("pair_direct"),
-            (&pair_a, "pair.test"),
+            &tag("newer_direct"),
+            (&newer_addr, "newer.test"),
             200,
-            &[],
-            &[pid_a],
+            &["newer"],
+            &[newer_pid],
             samples,
         );
-        assert_pair_turns(&ingress);
         measure(
             &daemon,
             &tag("contested"),
             (&ingress, "contested.test"),
             200,
-            &[],
-            &[pid_a, pid_b],
-            samples,
-        );
-        measure(
-            &daemon,
-            &tag("pair"),
-            (&ingress, "pair.test"),
-            200,
-            &[],
-            &[pid_a, pid_b],
+            &["newer"],
+            &[newer_pid],
             samples,
         );
         assert!(
             count <= 50 || Instant::now() < stress_deadline,
             "{count} Apps: stress stage exceeded {STRESS_TIMEOUT:?}"
         );
-        assert_pair_turns(&ingress);
-        let (status, winner) = get(&ingress, "contested.test");
-        assert_eq!(status, 200);
-        assert_ne!(winner, "old", "newest live claimant lost the Host");
+        assert_eq!(
+            get(&ingress, "contested.test"),
+            (200, "newer".into()),
+            "newest live claimant lost the Host"
+        );
         assert_eq!(
             all_node_pids(&daemon, count),
             starting_pids,

@@ -61,8 +61,8 @@ impl Supervisor {
         let (views, nodes, host_conflicts) = {
             let apps = self.apps.lock().unwrap();
             let views: Vec<AppView> = apps.values().map(|entry| entry.view()).collect();
-            let nodes: Vec<Vec<Arc<Node>>> =
-                apps.values().map(|entry| entry.nodes.clone()).collect();
+            let nodes: Vec<Option<Arc<Node>>> =
+                apps.values().map(|entry| entry.node.clone()).collect();
             let hosts: BTreeSet<&str> = apps
                 .values()
                 .flat_map(|entry| entry.app.hosts.iter().map(String::as_str))

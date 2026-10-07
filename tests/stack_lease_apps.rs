@@ -165,26 +165,41 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
     let lease = Lease::take(&daemon, "dev", 60);
     let (status, body) = lease.request(&daemon, "POST", "/apps", Some(app()));
     assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
-    let (status, body) = lease.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 2 })));
+    let (status, body) = lease.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "placementWeight": 2 })),
+    );
     assert_eq!(
-        (status, &body["nodes"].as_array().unwrap().len()),
-        (200, &2),
+        (status, &body["placementWeight"]),
+        (200, &json!(2)),
         "{body}"
     );
 
     // The deploy lost its lease, so its PATCH and delete change nothing.
     lease.release(&daemon);
-    let (status, body) = lease.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+    let (status, body) = lease.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "placementWeight": 1 })),
+    );
     assert_eq!(status, 409, "{body}");
     let (status, body) = lease.request(&daemon, "DELETE", "/apps/shop", None);
     assert_eq!(status, 409, "{body}");
     let (_, app) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(app["nodes"].as_array().unwrap().len(), 2, "{app}");
+    assert_eq!(app["placementWeight"], 2, "{app}");
     assert_eq!(app["deleting"], false);
 
     // Another stage's live lease doesn't manage the App.
     let prod = Lease::take(&daemon, "prod", 60);
-    let (status, body) = prod.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+    let (status, body) = prod.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "placementWeight": 1 })),
+    );
     assert_eq!(status, 409, "{body}");
     assert!(
         body["error"]
@@ -209,8 +224,12 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
         ],
     ];
     for headers in malformed {
-        let (status, body) =
-            daemon.request_with("PATCH", "/apps/shop", headers, Some(json!({ "nodes": 1 })));
+        let (status, body) = daemon.request_with(
+            "PATCH",
+            "/apps/shop",
+            headers,
+            Some(json!({ "placementWeight": 1 })),
+        );
         assert_eq!(status, 400, "{headers:?}: {body}");
     }
 
@@ -223,11 +242,17 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
         json!({ "stack": "shop", "stage": "dev" }),
         "{app}"
     );
-    let (status, _) = prod.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+    let (status, _) = prod.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "placementWeight": 1 })),
+    );
     assert_eq!(status, 409);
 
     // An operator presents no lease, and changes and deletes the App as before.
-    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+    let (status, body) =
+        daemon.request("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 })));
     assert_eq!(status, 200, "{body}");
     let lease = Lease::take(&daemon, "dev", 60);
     let (status, body) = lease.request(
@@ -255,8 +280,14 @@ fn a_change_whose_lease_is_taken_over_while_it_writes_is_abandoned() {
     // the lease passes to the next deploy.
     proxy.hold_matching("_organism/apps/shop.json");
     let (status, body) = thread::scope(|scope| {
-        let patch = scope
-            .spawn(|| lease.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 2 }))));
+        let patch = scope.spawn(|| {
+            lease.request(
+                &daemon,
+                "PATCH",
+                "/apps/shop",
+                Some(json!({ "placementWeight": 2 })),
+            )
+        });
         wait_held(&proxy);
         lease.release(&daemon);
         Lease::take(&daemon, "dev", 60);
@@ -269,13 +300,13 @@ fn a_change_whose_lease_is_taken_over_while_it_writes_is_abandoned() {
         "{body}"
     );
     let (_, app) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(app["nodes"].as_array().unwrap().len(), 1, "{app}");
+    assert_eq!(app["placementWeight"], Value::Null, "{app}");
 
     // Nor did it land in the Registry.
     daemon.stop();
     let daemon = proxied(&harness, &bucket, &proxy);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(app["nodes"].as_array().unwrap().len(), 1, "{app}");
+    assert_eq!(app["placementWeight"], Value::Null, "{app}");
 }
 
 /// A Worker that sends to Queue `jobs`, and consumes it when `consume`.
@@ -386,8 +417,14 @@ fn a_refused_write_landing_late_never_survives(replacement_write: bool) {
 
     proxy.hold_first_matching("_organism/apps/shop.json");
     let (next, (status, body)) = thread::scope(|scope| {
-        let patch = scope
-            .spawn(|| lease.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 2 }))));
+        let patch = scope.spawn(|| {
+            lease.request(
+                &daemon,
+                "PATCH",
+                "/apps/shop",
+                Some(json!({ "placementWeight": 2 })),
+            )
+        });
         wait_held(&proxy);
         lease.release(&daemon);
         let next = Lease::take(&daemon, "dev", 60);
@@ -395,8 +432,12 @@ fn a_refused_write_landing_late_never_survives(replacement_write: bool) {
     });
     assert_eq!(status, 409, "{body}");
     if replacement_write {
-        let (status, body) =
-            next.request(&daemon, "PATCH", "/apps/shop", Some(json!({ "nodes": 1 })));
+        let (status, body) = next.request(
+            &daemon,
+            "PATCH",
+            "/apps/shop",
+            Some(json!({ "placementWeight": 1 })),
+        );
         assert_eq!(status, 200, "the next deploy's write: {body}");
     }
     proxy.forward_held();
@@ -405,7 +446,12 @@ fn a_refused_write_landing_late_never_survives(replacement_write: bool) {
     daemon.stop();
     let daemon = proxied(&harness, &bucket, &proxy);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(app["nodes"].as_array().unwrap().len(), 1, "{app}");
+    let expected = if replacement_write {
+        json!(1)
+    } else {
+        Value::Null
+    };
+    assert_eq!(app["placementWeight"], expected, "{app}");
 }
 
 #[test]

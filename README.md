@@ -6,7 +6,7 @@ This repository contains **organismd** (the daemon), **organismctl** (its comman
 
 ## How it works
 
-An **App** owns one celld **Fleet**, one **Prefix** in a shared bucket, and one or more **Nodes** (celld processes). The shared **Ingress** routes requests to an App by its **Host**. An App's KV, D1, Queue, R2, and Durable Object data stay under its Prefix; binding the same named resource from two Apps does not share their data. All Apps use the same bucket credentials, so this is not a per-App IAM boundary.
+An **App** owns one celld **Fleet**, one **Prefix** in a shared bucket, and exactly one **Node** (a celld process). The shared **Ingress** routes requests to an App by its **Host**. An App's KV, D1, Queue, R2, and Durable Object data stay under its Prefix; binding the same named resource from two Apps does not share their data. All Apps use the same bucket credentials, so this is not a per-App IAM boundary.
 
 Alchemy builds a Worker into an **Artifact** and stages it with organismd. An App **Commits** that Artifact by running the pinned, unmodified `celld deploy` against its Prefix. organismd keeps the App **Registry**, staged Artifacts, Alchemy state, and optional Brokered secrets in the same bucket under `_organism/`. A **Bucket lease** prevents two daemons from owning that bucket at once; a **Stack lease** prevents concurrent Alchemy deployments of one stack and stage from interleaving their state changes. A replacement host can restore the Organism from the bucket.
 
@@ -45,7 +45,7 @@ cargo run -- status --json
 cargo run -- celld APP_NAME -- diagnose
 ```
 
-The daemon's configuration is global; Alchemy supplies each App's Hosts and Node count. `secrets.listen` and `ORGANISM_SECRETS_IDENTITY` are required only if you use Brokered secrets. Container Apps additionally need a reachable rootful Docker or Podman engine and registry-pullable images. See [AGENTS.md](AGENTS.md) for development-specific behavior and constraints.
+The daemon's configuration is global; Alchemy supplies each App's Hosts and Node settings. `secrets.listen` and `ORGANISM_SECRETS_IDENTITY` are required only if you use Brokered secrets. Container Apps additionally need a reachable rootful Docker or Podman engine and registry-pullable images. See [AGENTS.md](AGENTS.md) for development-specific behavior and constraints.
 
 ## Join a tailnet
 
@@ -117,10 +117,9 @@ None of these fails a deploy: `alchemy deploy` waits up to 30 seconds for a new 
 Use the App's name from `organismctl status`:
 
 ```sh
-organismctl app show APP_NAME          # settings, Nodes, ownership, and cleanup state
+organismctl app show APP_NAME          # settings, Node, ownership, and cleanup state
 organismctl app show APP_NAME --json   # full API response, including Node environment values
 organismctl app config APP_NAME        # committed configuration, Version, and Artifact as JSON
-organismctl app update APP_NAME --nodes 2
 organismctl app update APP_NAME --memory-mb 512 --placement-weight 2
 ```
 

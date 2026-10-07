@@ -67,8 +67,6 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
             "app",
             "update",
             "shop",
-            "--nodes",
-            "2",
             "--host",
             "new.shop.test",
             "--env",
@@ -79,7 +77,7 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
         ],
     );
     assert_eq!(updated["hosts"], json!(["new.shop.test"]));
-    assert_eq!(updated["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(updated["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(updated["env"], json!({ "RUST_LOG": "warn" }));
     assert_eq!(updated["version"], committed["version"]);
     assert_eq!(daemon.ingress("shop.test", "/").0, 404);

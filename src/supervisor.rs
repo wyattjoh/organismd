@@ -13,7 +13,7 @@ mod status;
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -104,7 +104,7 @@ mod cleanup_tests {
                 "created": created
             }))
             .unwrap();
-            Entry::new(record, Vec::new())
+            Entry::new(record)
         };
         supervisor
             .apps
@@ -233,7 +233,8 @@ struct Entry {
     app: App,
     /// The stack and stage that manage the App, if a create named them.
     managed_by: Option<ManagedBy>,
-    nodes: Vec<Arc<Node>>,
+    /// The App's one Node, once started.
+    node: Option<Arc<Node>>,
     deletion: Deletion,
     created: u64,
     /// The Version of the App's last Commit.
@@ -244,8 +245,6 @@ struct Entry {
     /// which its next write must still find; `None` when unknown, such as
     /// after a restore or a failed write.
     stored: Option<UpdateVersion>,
-    /// Ingress's round-robin position among the App's healthy Nodes.
-    next_node: AtomicUsize,
     /// Held for the whole of a Commit or a change to the App's Nodes, so
     /// none of them overlap.
     commit: Arc<tokio::sync::Mutex<()>>,
@@ -524,7 +523,7 @@ impl Supervisor {
         {
             let mut apps = self.apps.lock().unwrap();
             for record in &records {
-                let entry = Entry::new(record.clone(), Vec::new());
+                let entry = Entry::new(record.clone());
                 apps.insert(record.app.name.clone(), entry);
             }
             // A budget lowered since they were created. Apps with limits
@@ -559,7 +558,7 @@ impl Supervisor {
             if self.closing.load(Ordering::SeqCst) {
                 return;
             }
-            match self.start_nodes(&mut apps, &name) {
+            match self.start_node(&mut apps, &name) {
                 Ok(()) => println!("organismd: restored App {name}"),
                 Err(error) => {
                     apps.remove(&name);
@@ -587,9 +586,9 @@ impl Supervisor {
         if fresh {
             remove_dir(&self.app_dir(&name)).map_err(Error::Internal)?;
         }
-        apps.insert(name.clone(), Entry::new(record, Vec::new()));
+        apps.insert(name.clone(), Entry::new(record));
         self.changed.notify_one();
-        match self.start_nodes(&mut apps, &name) {
+        match self.start_node(&mut apps, &name) {
             Ok(()) => Ok(apps[&name].view()),
             Err(error) => {
                 apps.remove(&name);
@@ -598,33 +597,15 @@ impl Supervisor {
         }
     }
 
-    /// Starts every Node of an App tracked without any.
-    fn start_nodes(
+    /// Starts the Node of an App tracked without one.
+    fn start_node(
         self: &Arc<Self>,
         apps: &mut BTreeMap<String, Entry>,
         name: &str,
     ) -> Result<(), Error> {
-        for index in 0..apps[name].app.nodes {
-            match self.spawn_node(apps, name, index, 0) {
-                Ok(node) => {
-                    let node = Arc::new(node);
-                    apps.get_mut(name)
-                        .expect("tracked")
-                        .nodes
-                        .push(node.clone());
-                    self.supervise(name.to_string(), node);
-                }
-                Err(error) => {
-                    // None of it served a Deployment yet, so it goes at once,
-                    // with no drain.
-                    for node in apps.get_mut(name).expect("tracked").nodes.drain(..) {
-                        node.retire();
-                        node.kill_now();
-                    }
-                    return Err(Error::Internal(error));
-                }
-            }
-        }
+        let node = Arc::new(self.spawn_node(apps, name, 0).map_err(Error::Internal)?);
+        apps.get_mut(name).expect("tracked").node = Some(node.clone());
+        self.supervise(name.to_string(), node);
         Ok(())
     }
 
@@ -772,12 +753,10 @@ impl Supervisor {
                 None => return Route::Unknown,
             },
         };
-        let healthy: Vec<_> = entry.nodes.iter().filter(|node| node.healthy()).collect();
-        if healthy.is_empty() {
-            return Route::Unavailable(entry.app.name.clone());
+        match entry.node.as_ref().filter(|node| node.healthy()) {
+            Some(node) => Route::Node(Arc::clone(node)),
+            None => Route::Unavailable(entry.app.name.clone()),
         }
-        let turn = entry.next_node.fetch_add(1, Ordering::Relaxed);
-        Route::Node(Arc::clone(healthy[turn % healthy.len()]))
     }
 
     /// Tells the tailnet node which Apps are live, so each, and only those,
@@ -824,7 +803,7 @@ impl Supervisor {
             .lock()
             .unwrap()
             .values()
-            .flat_map(|entry| entry.nodes.iter().filter(|node| node.running()).cloned())
+            .filter_map(|entry| entry.node.clone().filter(|node| node.running()))
             .collect()
     }
 
@@ -919,10 +898,10 @@ impl Supervisor {
         self.publish_services();
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
         // Read after the Commit ends: no Node is replaced once deleting is set.
-        let Some((record, nodes)) = self.apps.lock().unwrap().get(name).map(|entry| {
+        let Some((record, node)) = self.apps.lock().unwrap().get(name).map(|entry| {
             let mut record = entry.record();
             record.deleting = pending;
-            (record, entry.nodes.clone())
+            (record, entry.node.clone())
         }) else {
             return Err(Error::NotFound(format!("App {name} does not exist")));
         };
@@ -961,8 +940,9 @@ impl Supervisor {
                 // A tombstone may have landed. Stop the Nodes as well as
                 // blocking Ingress, and keep the delete active until they
                 // have stopped so a retry cannot overlap their drain.
-                futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve)))
-                    .await;
+                if let Some(node) = &node {
+                    node.stop(Shutdown::Preserve).await;
+                }
             }
             if pending {
                 self.schedule_cleanup(name, created, &error);
@@ -980,9 +960,11 @@ impl Supervisor {
             self.publish_services();
             return Err(error);
         }
-        // Every Node goes at once and the Prefix with them, so there is no
-        // one left to hand ownership to.
-        futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve))).await;
+        // The Node goes and the Prefix with it, so there is no one to hand
+        // ownership to.
+        if let Some(node) = &node {
+            node.stop(Shutdown::Preserve).await;
+        }
         // A tombstone can commit just before the lease is lost, including
         // during the Node drain. Keep it delete-only for another authorized
         // DELETE rather than removing the Prefix under a stale lease.
@@ -1321,7 +1303,7 @@ impl Supervisor {
         self.closing.store(true, Ordering::SeqCst);
         self.cleanup_stop.cancel();
         apps.values()
-            .flat_map(|entry| entry.nodes.clone())
+            .filter_map(|entry| entry.node.clone())
             .collect()
     }
 
@@ -1400,14 +1382,15 @@ impl Supervisor {
                 if supervisor.closing.load(Ordering::SeqCst) || node.retired() {
                     return;
                 }
-                let Some(index) = apps
+                let held = apps
                     .get(&app)
                     .filter(|entry| entry.deletion == Deletion::Live)
-                    .and_then(|entry| entry.nodes.iter().position(|held| Arc::ptr_eq(held, &node)))
-                else {
+                    .and_then(|entry| entry.node.as_ref())
+                    .is_some_and(|held| Arc::ptr_eq(held, &node));
+                if !held {
                     return;
-                };
-                match supervisor.spawn_node(&apps, &app, index, node.restarts + 1) {
+                }
+                match supervisor.spawn_node(&apps, &app, node.restarts + 1) {
                     Ok(replacement) => {
                         let message = match port_restarts {
                             0 => format!("organism: restarted ({})", replacement.restarts),
@@ -1418,8 +1401,7 @@ impl Supervisor {
                         };
                         log_line(false, &prefix, &message);
                         let replacement = Arc::new(replacement);
-                        apps.get_mut(&app).expect("checked above").nodes[index] =
-                            replacement.clone();
+                        apps.get_mut(&app).expect("checked above").node = Some(replacement.clone());
                         node = replacement;
                         supervisor.changed.notify_one();
                     }
@@ -1443,17 +1425,16 @@ impl Supervisor {
         self.data_dir.join("apps").join(app)
     }
 
-    /// Starts Node `index` of the tracked App `name` with the App's current
+    /// Starts the Node of the tracked App `name` with the App's current
     /// config and share of the host.
     fn spawn_node(
         &self,
         apps: &BTreeMap<String, Entry>,
         name: &str,
-        index: usize,
         restarts: u32,
     ) -> anyhow::Result<Node> {
         let app = &apps[name].app;
-        let node = index.to_string();
+        let node = NODE.to_string();
         let mut ports = allocated_ports(apps);
         let public = free_loopback_port(&ports)?;
         ports.insert(public.port());
@@ -1559,11 +1540,11 @@ fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
 }
 
 impl Entry {
-    fn new(record: Record, nodes: Vec<Arc<Node>>) -> Self {
+    fn new(record: Record) -> Self {
         Self {
             app: record.app,
             managed_by: record.managed_by,
-            nodes,
+            node: None,
             deletion: if record.deleting {
                 Deletion::Pending
             } else {
@@ -1573,7 +1554,6 @@ impl Entry {
             version: record.version,
             artifact: record.artifact,
             stored: record.stored,
-            next_node: AtomicUsize::new(0),
             commit: Arc::default(),
             operators: watch::Sender::new(false),
             retry_delay: CLEANUP_FIRST_DELAY,
@@ -1628,7 +1608,7 @@ impl Entry {
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             nodes: self
-                .nodes
+                .node
                 .iter()
                 .map(|node| NodeView {
                     name: node.name.clone(),
@@ -1669,12 +1649,15 @@ fn allocated_ports(apps: &BTreeMap<String, Entry>) -> HashSet<u16> {
     apps.values()
         .flat_map(|entry| {
             entry
-                .nodes
+                .node
                 .iter()
                 .flat_map(|node| [node.public.port(), node.operator_port()])
         })
         .collect()
 }
+
+/// The name of an App's Node, which also names its data directory.
+const NODE: &str = "0";
 
 /// How many ports the kernel may offer that another Node already holds.
 const PORT_ATTEMPTS: usize = 64;

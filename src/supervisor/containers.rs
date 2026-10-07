@@ -27,7 +27,7 @@ impl Supervisor {
             let share = resources::of(&self.budget, &live(&apps).collect::<Vec<_>>(), &entry.app)
                 .map_err(Error::Conflict)?;
             entry
-                .nodes
+                .node
                 .iter()
                 .filter_map(|node| node_setting(node, "CELLD_MAX_RSS_MB"))
                 .fold(share.memory_mb, u64::min)
@@ -36,7 +36,7 @@ impl Supervisor {
             return Ok(());
         }
         Err(Error::Conflict(format!(
-            "App {name}'s Nodes have {memory} MB of memory each, but its containers need {needed} MB: the largest instance type plus {NODE_HEADROOM_MB} MB for celld itself; set a larger memoryMb on the App or raise the host budget"
+            "App {name}'s Node has {memory} MB of memory, but its containers need {needed} MB: the largest instance type plus {NODE_HEADROOM_MB} MB for celld itself; set a larger memoryMb on the App or raise the host budget"
         )))
     }
 }

@@ -302,38 +302,25 @@ impl Drop for Resume {
 }
 
 #[test]
-fn ingress_takes_turns_across_healthy_nodes_only() {
+fn ingress_sends_nothing_to_an_unhealthy_node() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
     let (status, app) = daemon.request(
         "POST",
         "/apps",
-        Some(json!({ "name": "pair", "hosts": ["pair.test"], "nodes": 2 })),
+        Some(json!({ "name": "lone", "hosts": ["lone.test"] })),
     );
     assert_eq!(status, 201, "{app}");
     let nodes = app["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 2, "{app}");
-    assert_eq!(nodes[0]["id"], "pair.0");
-    assert_eq!(nodes[1]["id"], "pair.1");
-    assert_ne!(nodes[0]["publicPort"], nodes[1]["publicPort"]);
-    assert!(daemon.data_dir.join("apps/pair/nodes/0").is_dir());
-    assert!(daemon.data_dir.join("apps/pair/nodes/1").is_dir());
+    assert_eq!(nodes.len(), 1, "{app}");
+    assert_eq!(nodes[0]["id"], "lone.0");
+    assert!(daemon.data_dir.join("apps/lone/nodes/0").is_dir());
 
     let artifact = stage(&daemon, identifier());
-    commit(&daemon, "pair", &artifact);
-
-    let served: Vec<String> = (0..6)
-        .map(|_| {
-            let (status, body) = daemon.ingress("pair.test", "/");
-            assert_eq!(status, 200, "{body}");
-            body
-        })
-        .collect();
-    for turn in 0..4 {
-        assert_ne!(served[turn], served[turn + 1], "{served:?}");
-        assert_eq!(served[turn], served[turn + 2], "{served:?}");
-    }
+    commit(&daemon, "lone", &artifact);
+    let (status, served) = daemon.ingress("lone.test", "/");
+    assert_eq!(status, 200, "{served}");
 
     // A Node that stops answering celld's health endpoint gets no traffic.
     let frozen = app["nodes"][0]["pid"].as_u64().unwrap() as u32;
@@ -341,23 +328,20 @@ fn ingress_takes_turns_across_healthy_nodes_only() {
     unsafe {
         libc::kill(frozen as libc::pid_t, libc::SIGSTOP);
     }
-    let _resume = Resume(frozen);
-    wait_until("Node 0 to turn unhealthy", NODE_TIMEOUT, || {
-        let (_, app) = daemon.request("GET", "/apps/pair", None);
-        (app["nodes"][0]["healthy"] == false && app["nodes"][1]["healthy"] == true).then_some(())
+    let resume = Resume(frozen);
+    wait_until("the Node to turn unhealthy", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/lone", None);
+        (app["nodes"][0]["healthy"] == false).then_some(())
     });
-    let remaining: Vec<String> = (0..4)
-        .map(|_| {
-            let (status, body) = daemon.ingress("pair.test", "/");
-            assert_eq!(status, 200, "{body}");
-            body
-        })
-        .collect();
-    assert!(
-        remaining.iter().all(|id| id == &remaining[0]),
-        "{remaining:?}"
-    );
-    assert!(served.contains(&remaining[0]), "{remaining:?} {served:?}");
+    let (status, body) = daemon.ingress("lone.test", "/");
+    assert_eq!(status, 503, "{body}");
+
+    // Once it answers again, so does the App.
+    drop(resume);
+    wait_until("the Node to serve again", NODE_TIMEOUT, || {
+        let (status, body) = daemon.ingress("lone.test", "/");
+        (status == 200 && body == served).then_some(())
+    });
 }
 
 #[test]

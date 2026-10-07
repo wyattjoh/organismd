@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Show an App's settings, Nodes, and deletion state.
+    /// Show an App's settings, Node, and deletion state.
     Show {
         name: String,
         /// Print the API response as JSON.
@@ -48,16 +48,13 @@ pub enum Command {
 #[derive(Args)]
 #[group(id = "changes", required = true, multiple = true)]
 pub struct Update {
-    /// Number of Nodes to run.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    nodes: Option<u32>,
     /// Replace all Hosts; repeat this option for each Host to keep.
     #[arg(long = "host", value_name = "HOST")]
     hosts: Vec<String>,
-    /// Per-Node memory limit in MB, or auto to restore automatic sharing.
+    /// The Node's memory limit in MB, or auto to restore automatic sharing.
     #[arg(long, value_name = "MB|auto", value_parser = parse_limit)]
     memory_mb: Option<Limit>,
-    /// Per-Node placement weight, or auto to restore automatic sharing.
+    /// The Node's placement weight, or auto to restore automatic sharing.
     #[arg(long, value_name = "WEIGHT|auto", value_parser = parse_limit)]
     placement_weight: Option<Limit>,
     /// Replace the whole Node environment; repeat for each variable to keep.
@@ -97,9 +94,6 @@ fn parse_env(value: &str) -> Result<(String, String), String> {
 impl Update {
     fn patch(self) -> anyhow::Result<Value> {
         let mut patch = Map::new();
-        if let Some(nodes) = self.nodes {
-            patch.insert("nodes".into(), json!(nodes));
-        }
         if !self.hosts.is_empty() {
             patch.insert("hosts".into(), json!(self.hosts));
         }

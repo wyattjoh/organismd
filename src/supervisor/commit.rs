@@ -441,7 +441,7 @@ impl Supervisor {
         let deadline = Instant::now() + CONVERGE_TIMEOUT;
         let mut adopted = HashSet::new();
         loop {
-            let nodes = self.live_entry(name, |entry| entry.nodes.clone())?;
+            let nodes = self.live_entry(name, |entry| entry.node.clone())?;
             let checks = nodes.iter().map(|node| {
                 let adopted = adopted.contains(&node.pid);
                 async move {

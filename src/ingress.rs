@@ -1,7 +1,6 @@
 //! Ingress: the Organism's plain-HTTP front door. It routes each request by
-//! exact Host match to one of the claiming App's healthy Nodes, taking turns
-//! among them, and keeps every Node's health fresh from celld's own health
-//! endpoint.
+//! exact Host match to the claiming App's Node while it is healthy, and keeps
+//! every Node's health fresh from celld's own health endpoint.
 //!
 //! An HTTP/1.1 `GET` asking to upgrade to `websocket` keeps its upgrade
 //! headers on the way to the Node; when the Node answers 101, Ingress hands

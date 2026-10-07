@@ -1,11 +1,9 @@
 //! Changing a running App: recording the change in the Registry, then
-//! bringing its Nodes in line one at a time. A Node whose environment or
-//! share of the host changed is drained and replaced, and the next waits
-//! until the replacement is healthy. Scaling only adds or drains Nodes,
-//! except that an App without explicit limits shares its part of the host
-//! between its Nodes, so scaling it up also rolls out their smaller share;
-//! a share that grew waits for each Node's next start. A change never
-//! touches another App's Nodes: their share changes when they next start.
+//! bringing its Node in line. A Node whose environment or share of the host
+//! changed is drained and replaced, and the change waits until the
+//! replacement is healthy; a share that grew waits for the Node's next
+//! start. A change never touches another App's Node: its share changes when
+//! it next starts.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,13 +25,13 @@ const HEALTH_POLL: Duration = Duration::from_millis(250);
 
 impl Supervisor {
     /// Applies `patch` to the App: refused when it no longer fits the host
-    /// budget, written to the Registry, then rolled out to the App's Nodes.
+    /// budget, written to the Registry, then rolled out to the App's Node.
     /// Other Apps' Nodes keep their share until they next start. A change
     /// that presents a Stack lease is refused, before anything is written,
     /// unless the lease is live and its stack and stage manage the App, and
     /// its Registry write is abandoned the moment the lease stops being
-    /// live. Once that write lands the change is the App's, and its Nodes
-    /// follow it whatever becomes of the lease; the change then answers 409
+    /// live. Once that write lands the change is the App's, and its Node
+    /// follows it whatever becomes of the lease; the change then answers 409
     /// if the lease was lost before it finished.
     pub async fn update(
         self: &Arc<Self>,
@@ -121,137 +119,74 @@ impl Supervisor {
         Ok(changed)
     }
 
-    /// Brings the App's Nodes in line with its config, never below the
-    /// Nodes it keeps serving with: first starts the missing Nodes, then
-    /// drains the ones past its count, handing their ownership to the rest,
-    /// then replaces, one at a time, each Node whose environment is no longer
-    /// the one it would start with. Each new Node must be healthy before the
-    /// next step once the App has a Deployment. Runs with the App's lock
-    /// held. A share of the host that only grew because other Apps or the
-    /// App's own Nodes changed waits for each Node's next start; an explicit
-    /// limit, and any limit this change set in `limits`, rolls out whichever
-    /// way it moved.
+    /// Brings the App's Node in line with its config: replaces it when its
+    /// environment is no longer the one it would start with, and waits for
+    /// the replacement to be healthy once the App has a Deployment. Runs with
+    /// the App's lock held. A share of the host that only grew because other
+    /// Apps changed waits for the Node's next start; an explicit limit, and
+    /// any limit this change set in `limits`, rolls out whichever way it
+    /// moved.
     async fn roll(self: &Arc<Self>, name: &str, limits: Limits) -> Result<(), Error> {
-        let prefix = format!("[{name}]");
-        loop {
-            let (index, deployed) = {
-                let mut apps = self.apps.lock().unwrap();
-                self.refuse_while_closing()?;
-                let entry = live_in(&apps, name)?;
-                let index = entry.nodes.len();
-                if index >= entry.app.nodes {
-                    break;
-                }
-                let deployed = entry.version.is_some();
-                let node = Arc::new(
-                    self.spawn_node(&apps, name, index, 0)
-                        .map_err(Error::Internal)?,
-                );
-                log_line(
-                    false,
-                    &prefix,
-                    &format!("organism: adding Node {}", node.name),
-                );
-                let entry = apps.get_mut(name).expect("checked above");
-                entry.nodes.push(node.clone());
-                self.supervise(name.to_string(), node);
-                self.changed.notify_one();
-                (index, deployed)
+        let (node, deployed) = {
+            let apps = self.apps.lock().unwrap();
+            self.refuse_while_closing()?;
+            let entry = live_in(&apps, name)?;
+            let Some(node) = &entry.node else {
+                return Ok(());
             };
-            if deployed {
-                self.wait_healthy(name, index).await?;
+            let wanted = self.node_env(&apps, &entry.app).map_err(Error::Internal)?;
+            let exact = Limits {
+                memory: limits.memory || entry.app.memory_mb.is_some(),
+                weight: limits.weight || entry.app.placement_weight.is_some(),
+            };
+            if !outdated(node, &wanted, exact) {
+                return Ok(());
             }
-        }
-
-        loop {
-            let (surplus, deployed) = self.live_entry(name, |entry| {
-                let surplus = (entry.nodes.len() > entry.app.nodes).then(|| {
-                    let node = entry.nodes.last().expect("more than zero").clone();
-                    node.retire();
-                    node
-                });
-                (surplus, entry.version.is_some())
-            })?;
-            let Some(node) = surplus else {
-                break;
-            };
-            log_line(
-                false,
-                &prefix,
-                &format!("organism: draining Node {}", node.name),
-            );
-            drain(&node, deployed, Shutdown::Handoff).await;
-            self.live_entry(name, |entry| {
-                entry.nodes.retain(|held| !Arc::ptr_eq(held, &node));
-            })?;
+            node.retire();
+            (node.clone(), entry.version.is_some())
+        };
+        log_line(
+            false,
+            &format!("[{name}]"),
+            &format!(
+                "organism: replacing Node {} with a changed config",
+                node.name
+            ),
+        );
+        // A lone Node has no peer to take its cells, so it keeps them and
+        // resumes them as itself.
+        drain(&node, deployed, Shutdown::Preserve).await;
+        {
+            let mut apps = self.apps.lock().unwrap();
+            self.refuse_while_closing()?;
+            live_in(&apps, name)?;
+            let replacement = Arc::new(self.spawn_node(&apps, name, 0).map_err(Error::Internal)?);
+            let entry = apps.get_mut(name).expect("checked above");
+            if !entry
+                .node
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, &node))
+            {
+                replacement.retire();
+                replacement.kill_now();
+                return Err(Error::Conflict(format!("App {name} changed meanwhile")));
+            }
+            entry.node = Some(replacement.clone());
+            self.supervise(name.to_string(), replacement);
             self.changed.notify_one();
         }
-
-        for index in 0.. {
-            let (node, deployed, mode) = {
-                let apps = self.apps.lock().unwrap();
-                self.refuse_while_closing()?;
-                let entry = live_in(&apps, name)?;
-                let Some(node) = entry.nodes.get(index) else {
-                    break;
-                };
-                let wanted = self.node_env(&apps, &entry.app).map_err(Error::Internal)?;
-                let exact = Limits {
-                    memory: limits.memory || entry.app.memory_mb.is_some(),
-                    weight: limits.weight || entry.app.placement_weight.is_some(),
-                };
-                if !outdated(node, &wanted, exact) {
-                    continue;
-                }
-                node.retire();
-                // A lone Node has no peer to take its cells, so it keeps
-                // them and resumes them as itself.
-                let mode = match entry.nodes.len() {
-                    1 => Shutdown::Preserve,
-                    _ => Shutdown::Handoff,
-                };
-                (node.clone(), entry.version.is_some(), mode)
-            };
-            log_line(
-                false,
-                &prefix,
-                &format!(
-                    "organism: replacing Node {} with a changed config",
-                    node.name
-                ),
-            );
-            drain(&node, deployed, mode).await;
-            {
-                let mut apps = self.apps.lock().unwrap();
-                self.refuse_while_closing()?;
-                live_in(&apps, name)?;
-                let replacement = Arc::new(
-                    self.spawn_node(&apps, name, index, 0)
-                        .map_err(Error::Internal)?,
-                );
-                let nodes = &mut apps.get_mut(name).expect("checked above").nodes;
-                let place = nodes
-                    .iter()
-                    .position(|held| Arc::ptr_eq(held, &node))
-                    .ok_or_else(|| Error::Conflict(format!("App {name} changed meanwhile")))?;
-                nodes[place] = replacement.clone();
-                self.supervise(name.to_string(), replacement);
-                self.changed.notify_one();
-            }
-            if deployed {
-                self.wait_healthy(name, index).await?;
-            }
+        if deployed {
+            self.wait_healthy(name).await?;
         }
         Ok(())
     }
 
-    /// Waits until Node `index` of the App is healthy, whichever Node holds
-    /// that place by then.
-    async fn wait_healthy(&self, name: &str, index: usize) -> Result<(), Error> {
+    /// Waits until the App's Node is healthy, whichever Node it is by then.
+    async fn wait_healthy(&self, name: &str) -> Result<(), Error> {
         let deadline = Instant::now() + HEALTH_TIMEOUT;
         loop {
             self.refuse_while_closing()?;
-            let node = self.live_entry(name, |entry| entry.nodes.get(index).cloned())?;
+            let node = self.live_entry(name, |entry| entry.node.clone())?;
             if let Some(node) = node
                 && node.check_health().await
             {
@@ -260,7 +195,7 @@ impl Supervisor {
             }
             if Instant::now() >= deadline {
                 return Err(Error::Internal(anyhow!(
-                    "Node {index} of App {name} was not healthy after {}s",
+                    "the Node of App {name} was not healthy after {}s",
                     HEALTH_TIMEOUT.as_secs()
                 )));
             }

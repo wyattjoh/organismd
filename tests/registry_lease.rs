@@ -198,27 +198,18 @@ fn a_daemon_that_loses_its_lease_kills_every_node_and_stops() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    let (status, body) = first.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "shop", "hosts": ["shop.test"], "nodes": 2 })),
-    );
-    assert_eq!(status, 201, "{body}");
+    for name in ["shop", "blog"] {
+        create_app(&first, name);
+    }
     first.stop();
 
-    // Every Node of an App restored from the Registry, not only of one
-    // created through this daemon.
+    // Every App's Node restored from the Registry, not only one created
+    // through this daemon.
     let mut daemon = harness.daemon_with(&bucket, short_lease());
-    let pids: Vec<u32> = wait_until("shop's Nodes to run", NODE_TIMEOUT, || {
-        let (_, app) = daemon.request("GET", "/apps/shop", None);
-        let nodes = app["nodes"].as_array()?;
-        (nodes.len() == 2 && nodes.iter().all(|node| node["running"] == true)).then(|| {
-            nodes
-                .iter()
-                .map(|node| node["pid"].as_u64().unwrap() as u32)
-                .collect()
-        })
-    });
+    let pids: Vec<u32> = ["shop", "blog"]
+        .into_iter()
+        .map(|name| running_node(&daemon, name))
+        .collect();
 
     // Another daemon's write replaces the lease, so the next renewal fails
     // its condition.

@@ -210,7 +210,7 @@ test(
       "alchemy.run.ts": stackSource({
         stateOptions: "{ ttlSeconds: 3 }",
         appProps: `hosts: [${JSON.stringify(host)}],
-      nodes: worker.workerName.pipe(
+      placementWeight: worker.workerName.pipe(
         Output.map(() => {
           const until = performance.now() + 4000;
           while (performance.now() < until) {}

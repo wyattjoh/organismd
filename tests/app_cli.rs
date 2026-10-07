@@ -272,7 +272,7 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
         Reply::new(200, shop()),
     ]);
     let output = server
-        .run(&["app", "update", "shop", "--nodes", "3", "--json"])
+        .run(&["app", "update", "shop", "--memory-mb", "256", "--json"])
         .await;
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
@@ -318,7 +318,11 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
     assert_eq!(
         server.requests(),
         [
-            ("PATCH".into(), "/apps/shop".into(), json!({ "nodes": 3 })),
+            (
+                "PATCH".into(),
+                "/apps/shop".into(),
+                json!({ "memoryMb": 256 })
+            ),
             (
                 "PATCH".into(),
                 "/apps/shop".into(),
@@ -494,14 +498,14 @@ async fn invalid_updates_and_timeouts_are_rejected_before_any_request() {
     for flags in [
         vec![],
         vec!["--json"],
-        vec!["--nodes", "0"],
+        vec!["--nodes", "1"],
         vec!["--memory-mb", "0"],
         vec!["--placement-weight", "invalid"],
         vec!["--env", "invalid"],
         vec!["--env", "=value"],
         vec!["--env", "KEY=value", "--clear-env"],
         vec!["--env", "KEY=a", "--env", "KEY=b"],
-        vec!["--nodes", "1", "--timeout-seconds", "0"],
+        vec!["--memory-mb", "1", "--timeout-seconds", "0"],
     ] {
         let args = [&["app", "update", "shop"][..], &flags].concat();
         let output = server.run(&args).await;
@@ -594,7 +598,7 @@ async fn api_failures_are_reported_without_success_output() {
         (vec!["app", "show", "shop"], "missing App"),
         (vec!["app", "config", "shop"], "missing Artifact"),
         (
-            vec!["app", "update", "shop", "--nodes", "2"],
+            vec!["app", "update", "shop", "--memory-mb", "4096"],
             "budget exceeded",
         ),
     ] {

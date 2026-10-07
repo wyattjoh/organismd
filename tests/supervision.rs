@@ -1,11 +1,8 @@
 //! Supervision: crashed Nodes come back with backoff, changes to a running
-//! App roll out one Node at a time, and Apps share the host's budget.
+//! App replace its Node, and Apps share the host's budget.
 
 mod harness;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
@@ -148,62 +145,6 @@ fn deploy(daemon: &Daemon, name: &str, artifact: Value) {
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
 }
 
-/// What Durable Object traffic saw while an App changed.
-struct Traffic {
-    served: usize,
-    /// Writes celld answered with its fail-closed `DurabilityUnproven`: the
-    /// cell's owner changed while the write's durability was being proven,
-    /// so the client can't tell whether it landed.
-    unproven: usize,
-    failures: Vec<String>,
-}
-
-/// Sends requests through Ingress to several Durable Objects in turn until
-/// stopped. A count that doesn't follow the last one is a failure, except
-/// that after an unproven write the next may skip it.
-fn durable_traffic(
-    daemon: Arc<Daemon>,
-    host: &'static str,
-    stop: Arc<AtomicBool>,
-) -> thread::JoinHandle<Traffic> {
-    thread::spawn(move || {
-        let mut counts = [0u64; 8];
-        let mut ambiguous = [false; 8];
-        let mut traffic = Traffic {
-            served: 0,
-            unproven: 0,
-            failures: Vec::new(),
-        };
-        for turn in 0.. {
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            let object = turn % counts.len();
-            let (status, body) = daemon.ingress(host, &format!("/?name=counter-{object}"));
-            let expected = counts[object] + 1;
-            match body.trim().parse::<u64>() {
-                Ok(count)
-                    if status == 200
-                        && (count == expected || ambiguous[object] && count == expected + 1) =>
-                {
-                    counts[object] = count;
-                    ambiguous[object] = false;
-                    traffic.served += 1;
-                }
-                _ if status == 500 && body.contains("DurabilityUnproven") => {
-                    ambiguous[object] = true;
-                    traffic.unproven += 1;
-                }
-                _ => traffic.failures.push(format!(
-                    "counter-{object} after {}: {status} {body}",
-                    counts[object]
-                )),
-            }
-        }
-        traffic
-    })
-}
-
 fn replacements(daemon: &Daemon) -> usize {
     daemon
         .logs()
@@ -213,85 +154,49 @@ fn replacements(daemon: &Daemon) -> usize {
 }
 
 #[test]
-fn an_app_scales_and_rolls_under_durable_object_traffic_without_a_failed_request() {
+fn a_rolled_node_resumes_its_durable_objects() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = Arc::new(harness.daemon(&bucket));
+    let daemon = harness.daemon(&bucket);
     let app = create(
         &daemon,
         json!({ "name": "steady", "hosts": ["steady.test"] }),
     );
     deploy(&daemon, "steady", counter());
     let first = pids(&app)[0];
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let traffic = durable_traffic(daemon.clone(), "steady.test", stop.clone());
-    let check = |what: &str| {
-        thread::sleep(Duration::from_millis(500));
-        assert!(!traffic.is_finished(), "traffic stopped during {what}");
+    let count = || {
+        let (status, body) = daemon.ingress("steady.test", "/?name=counter-0");
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        body.trim().parse::<u64>().unwrap()
     };
+    for expected in 1..=3 {
+        assert_eq!(count(), expected);
+    }
 
-    // Scaling up starts the new Node first; the first then rolls to its
-    // smaller share, handing its Durable Objects off.
-    let grown = update(&daemon, "steady", json!({ "nodes": 2 }));
-    check("scaling up");
-    let grown_pids = pids(&grown);
-    assert_eq!(grown_pids.len(), 2, "{grown}");
-    assert_ne!(grown_pids[0], first);
+    // A changed config replaces the Node, which keeps its cells and resumes
+    // them as itself.
+    let rolled = update(&daemon, "steady", json!({ "env": { "ROLLED": "yes" } }));
+    let rolled_pids = pids(&rolled);
+    assert_eq!(rolled_pids.len(), 1, "{rolled}");
+    assert_ne!(rolled_pids[0], first, "the Node is replaced");
     assert_eq!(
-        grown["nodes"][0]["memoryMb"],
-        Harness::memory_budget_mb() / 2,
-        "{grown}"
+        process_env(rolled_pids[0], "ROLLED").as_deref(),
+        Some("yes")
     );
     assert_eq!(replacements(&daemon), 1);
-
-    // A rolling change replaces both, one at a time.
-    let rolled = update(&daemon, "steady", json!({ "env": { "ROLLED": "yes" } }));
-    check("the rolling change");
-    let rolled_pids = pids(&rolled);
-    for (old, new) in grown_pids.iter().zip(&rolled_pids) {
-        assert_ne!(old, new, "every Node is replaced");
-        assert_eq!(process_env(*new, "ROLLED").as_deref(), Some("yes"));
-    }
-    assert_eq!(replacements(&daemon), 3);
-
-    // Scaling down drains Node 1, handing its Durable Objects to Node 0,
-    // which keeps running on its old, smaller share.
-    let shrunk = update(&daemon, "steady", json!({ "nodes": 1 }));
-    check("scaling down");
-    assert_eq!(pids(&shrunk), rolled_pids[..1]);
-    assert_eq!(replacements(&daemon), 3);
-
-    stop.store(true, Ordering::SeqCst);
-    let traffic = traffic.join().unwrap();
-    assert!(
-        traffic.failures.is_empty(),
-        "{:#?}\n{}",
-        traffic.failures,
-        daemon.logs()
-    );
-    assert!(
-        traffic.served > 20,
-        "only {} requests went through",
-        traffic.served
-    );
-    // At most one write caught mid-proof by each of the four handoffs.
-    assert!(
-        traffic.unproven <= 4,
-        "{} unproven writes",
-        traffic.unproven
-    );
+    assert_eq!(count(), 4);
     let logs = daemon.logs();
     assert!(
-        logs.contains("[steady] organism: draining Node 1"),
+        logs.contains("[steady/0] organism: celld accepted Preserve shutdown"),
         "{logs}"
     );
 }
 
 #[test]
 fn apps_split_the_host_budget() {
-    // Fix the smaller boundary so four pinned Nodes exceed the host budget,
-    // even when CI gives other tests room for its shared cgroup working set.
+    // Fix the smaller boundary so the explicit limits below exceed the host
+    // budget, even when CI gives other tests room for its shared cgroup
+    // working set.
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon_with(
@@ -347,13 +252,9 @@ fn apps_split_the_host_budget() {
     );
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains("budget"), "{body}");
-    let (status, body) = daemon.request(
-        "PATCH",
-        "/apps/pinned",
-        Some(json!({ "nodes": 4, "placementWeight": 1 })),
-    );
+    let (status, body) = daemon.request("PATCH", "/apps/pinned", Some(json!({ "memoryMb": 2049 })));
     assert_eq!(status, 409, "{body}");
-    assert_eq!(get(&daemon, "pinned")["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(get(&daemon, "pinned")["memoryMb"], 512);
     assert!(bucket.keys("_organism/apps").len() == 3);
 }
 
@@ -392,49 +293,42 @@ fn refuses_env_keys_organism_controls() {
 }
 
 #[test]
-fn scaling_only_adds_or_drains_nodes_and_an_update_survives_a_restart() {
+fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    // With explicit limits, so a Node's share doesn't change with the count.
     let app = create(
         &first,
         json!({ "name": "grow", "hosts": ["grow.test"], "memoryMb": 256, "placementWeight": 1 }),
     );
     let original = pids(&app)[0];
 
-    let grown = update(
-        &first,
-        "grow",
-        json!({ "nodes": 3, "hosts": ["grown.test"] }),
-    );
-    let grown_pids = pids(&grown);
-    assert_eq!(grown_pids.len(), 3, "{grown}");
-    assert_eq!(grown_pids[0], original, "scaling up leaves Node 0 alone");
-    assert_eq!(grown["hosts"], json!(["grown.test"]));
-
-    let shrunk = update(&first, "grow", json!({ "nodes": 2 }));
-    assert_eq!(pids(&shrunk), grown_pids[..2], "scaling down only drains");
-    assert!(!harness::process_alive(grown_pids[2] as u32));
+    // A Host change leaves the Node alone.
+    let moved = update(&first, "grow", json!({ "hosts": ["grown.test"] }));
+    assert_eq!(pids(&moved), [original], "{moved}");
+    assert_eq!(moved["hosts"], json!(["grown.test"]));
 
     // Raising the App's own limits rolls them out, though the share grows.
     let raised = update(&first, "grow", json!({ "memoryMb": 512 }));
-    let raised_pids = pids(&raised);
-    for (old, new) in pids(&shrunk).iter().zip(&raised_pids) {
-        assert_ne!(old, new, "a raised memory limit replaces every Node");
-        assert_eq!(
-            process_env(*new, "CELLD_MAX_RSS_MB").as_deref(),
-            Some("512")
-        );
-    }
+    let raised_pid = pids(&raised)[0];
+    assert_ne!(
+        raised_pid, original,
+        "a raised memory limit replaces the Node"
+    );
+    assert_eq!(
+        process_env(raised_pid, "CELLD_MAX_RSS_MB").as_deref(),
+        Some("512")
+    );
     let weighted = update(&first, "grow", json!({ "placementWeight": 2 }));
-    for (old, new) in raised_pids.iter().zip(&pids(&weighted)) {
-        assert_ne!(old, new, "a raised placement weight replaces every Node");
-        assert_eq!(
-            process_env(*new, "CELLD_PLACEMENT_WEIGHT").as_deref(),
-            Some("2")
-        );
-    }
+    let weighted_pid = pids(&weighted)[0];
+    assert_ne!(
+        weighted_pid, raised_pid,
+        "a raised placement weight replaces the Node"
+    );
+    assert_eq!(
+        process_env(weighted_pid, "CELLD_PLACEMENT_WEIGHT").as_deref(),
+        Some("2")
+    );
 
     let changed = update(&first, "grow", json!({ "env": { "STAGE": "two" } }));
     first.stop();
@@ -445,14 +339,12 @@ fn scaling_only_adds_or_drains_nodes_and_an_update_survives_a_restart() {
     assert_eq!(restored["memoryMb"], 512, "{restored}");
     assert_eq!(restored["placementWeight"], 2, "{restored}");
     assert_eq!(restored["env"], json!({ "STAGE": "two" }), "{restored}");
-    let nodes = restored["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 2, "{restored}");
-    for node in nodes {
-        let pid = node["pid"].as_u64().unwrap();
-        assert_eq!(process_env(pid, "STAGE").as_deref(), Some("two"));
-        assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("512"));
-    }
-    assert_ne!(pids(&changed), pids(&restored));
+    let restored_pids = pids(&restored);
+    assert_eq!(restored_pids.len(), 1, "{restored}");
+    let pid = restored_pids[0];
+    assert_eq!(process_env(pid, "STAGE").as_deref(), Some("two"));
+    assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("512"));
+    assert_ne!(pids(&changed), restored_pids);
 }
 
 #[test]

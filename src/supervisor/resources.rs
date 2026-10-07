@@ -1,14 +1,13 @@
 //! Splitting the host's budget between Apps (ADR 0002), so no Node assumes
-//! it owns the whole machine. An explicit limit is per Node and comes off
-//! the budget first; each App without one gets an even share of what is
-//! left, divided between its Nodes.
+//! it owns the whole machine. An explicit limit comes off the budget first;
+//! each App without one gets an even share of what is left for its Node.
 
 use serde::Serialize;
 
 use crate::app::App;
 use crate::config::Budget;
 
-/// What each of one App's Nodes may use.
+/// What one App's Node may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resources {
@@ -37,7 +36,7 @@ fn dimensions(budget: &Budget) -> [Dimension; 2] {
     ]
 }
 
-/// The share of each of `app`'s Nodes, where `apps` is every App the host
+/// The share of `app`'s Node, where `apps` is every App the host
 /// runs, `app` among them. Fails when an App without a limit would be left
 /// nothing.
 pub fn of(budget: &Budget, apps: &[&App], app: &App) -> Result<Resources, String> {
@@ -65,10 +64,10 @@ pub fn check(budget: &Budget, apps: &[&App]) -> Result<(), String> {
 }
 
 impl Dimension {
-    /// The explicit limits of every Node together.
+    /// The explicit limits of every App together.
     fn explicit(&self, apps: &[&App]) -> u64 {
         apps.iter()
-            .filter_map(|app| (self.limit)(app).map(|limit| limit.saturating_mul(app.nodes as u64)))
+            .filter_map(|app| (self.limit)(app))
             .fold(0, u64::saturating_add)
     }
 
@@ -82,9 +81,9 @@ impl Dimension {
             .count()
             .max(1) as u64;
         let left = self.budget.saturating_sub(self.explicit(apps));
-        match left / unlimited / app.nodes.max(1) as u64 {
+        match left / unlimited {
             0 => Err(format!(
-                "the host budget leaves App {} no {} per Node; lower another App's limit, give this App its own, or raise the budget",
+                "the host budget leaves App {} no {}; lower another App's limit, give this App its own, or raise the budget",
                 app.name, self.what
             )),
             share => Ok(share),
@@ -96,11 +95,10 @@ impl Dimension {
 mod tests {
     use super::*;
 
-    fn app(name: &str, nodes: usize, memory_mb: Option<u64>, weight: Option<u64>) -> App {
+    fn app(name: &str, memory_mb: Option<u64>, weight: Option<u64>) -> App {
         App {
             name: name.to_string(),
             hosts: vec![format!("{name}.test")],
-            nodes,
             memory_mb,
             placement_weight: weight,
             env: Default::default(),
@@ -116,49 +114,44 @@ mod tests {
 
     #[test]
     fn explicit_limits_come_first_and_the_rest_is_shared_evenly() {
-        let pinned = app("pinned", 2, Some(512), Some(1));
-        let one = app("one", 1, None, None);
-        let two = app("two", 2, None, None);
+        let pinned = app("pinned", Some(1024), Some(2));
+        let one = app("one", None, None);
+        let two = app("two", None, None);
         let apps = [&pinned, &one, &two];
         assert!(check(&BUDGET, &apps).is_ok());
         let share = |app| of(&BUDGET, &apps, app).unwrap();
         assert_eq!(
             share(&pinned),
             Resources {
-                memory_mb: 512,
-                placement_weight: 1
+                memory_mb: 1024,
+                placement_weight: 2
             }
         );
-        // 4096 - 2 * 512 = 3072 over two Apps; 8 - 2 over two Apps.
-        assert_eq!(
-            share(&one),
-            Resources {
-                memory_mb: 1536,
-                placement_weight: 3
-            }
-        );
-        assert_eq!(
-            share(&two),
-            Resources {
-                memory_mb: 768,
-                placement_weight: 1
-            }
-        );
+        // 4096 - 1024 = 3072 over two Apps; 8 - 2 over two Apps.
+        for app in [&one, &two] {
+            assert_eq!(
+                share(app),
+                Resources {
+                    memory_mb: 1536,
+                    placement_weight: 3
+                }
+            );
+        }
     }
 
     #[test]
     fn refuses_explicit_limits_over_the_budget() {
-        let big = app("big", 2, Some(2049), None);
+        let big = app("big", Some(4097), None);
         let error = check(&BUDGET, &[&big]).unwrap_err();
         assert!(error.contains("memory"), "{error}");
-        let heavy = app("heavy", 1, None, Some(9));
+        let heavy = app("heavy", None, Some(9));
         assert!(check(&BUDGET, &[&heavy]).is_err());
     }
 
     #[test]
     fn refuses_to_leave_an_app_nothing() {
-        let all = app("all", 1, Some(4096), None);
-        let starved = app("starved", 1, None, None);
+        let all = app("all", Some(4096), None);
+        let starved = app("starved", None, None);
         assert!(check(&BUDGET, &[&all]).is_ok());
         let error = check(&BUDGET, &[&all, &starved]).unwrap_err();
         assert!(error.contains("App starved"), "{error}");

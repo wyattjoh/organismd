@@ -31,21 +31,16 @@ export type AppProps = {
    */
   hosts?: string[];
   /**
-   * How many Nodes the App's Fleet runs.
-   * @default 1
-   */
-  nodes?: number;
-  /**
-   * The memory limit of each Node, in MB. Unset leaves the limit to
+   * The memory limit of the App's Node, in MB. Unset leaves the limit to
    * organismd.
    */
   memoryMb?: number;
   /**
-   * The placement weight of each Node. Unset leaves it to organismd.
+   * The placement weight of the App's Node. Unset leaves it to organismd.
    */
   placementWeight?: number;
   /**
-   * Environment variables passed through to each Node's celld process.
+   * Environment variables passed through to the Node's celld process.
    */
   env?: Record<string, string>;
   /**
@@ -78,7 +73,6 @@ export type AppAttributes = {
    */
   name: string;
   hosts: string[];
-  nodes: number;
   memoryMb: number | undefined;
   placementWeight: number | undefined;
   env: Record<string, string>;
@@ -236,7 +230,6 @@ const UNSETTLED = new Set(["defining", "awaitingApproval"]);
 
 const configOf = (props: Resolved) => ({
   hosts: props.hosts ?? [],
-  nodes: props.nodes ?? 1,
   memoryMb: props.memoryMb,
   placementWeight: props.placementWeight,
   env: props.env ?? {},
@@ -249,7 +242,6 @@ const sameConfig = (a: Config, b: Config) => JSON.stringify(a) === JSON.stringif
 
 const configOfAttributes = (attributes: AppAttributes): Config => ({
   hosts: attributes.hosts,
-  nodes: attributes.nodes,
   memoryMb: attributes.memoryMb,
   placementWeight: attributes.placementWeight,
   env: attributes.env,
@@ -293,7 +285,6 @@ const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
  */
 const configOfView = (view: Client.AppView): Config => ({
   hosts: view.hosts,
-  nodes: view.nodes.length,
   memoryMb: view.memoryMb ?? undefined,
   placementWeight: view.placementWeight ?? undefined,
   env: view.env ?? {},
@@ -421,7 +412,6 @@ export const AppLive = () =>
                 name,
                 owner,
                 hosts: config.hosts,
-                nodes: config.nodes,
                 // organismd refuses fields it doesn't know, so unset
                 // settings are left out.
                 ...(config.memoryMb === undefined ? {} : { memoryMb: config.memoryMb }),
@@ -461,7 +451,6 @@ export const AppLive = () =>
           if (current !== undefined && !sameConfig(config, current)) {
             yield* client.updateApp(name, {
               hosts: config.hosts,
-              nodes: config.nodes,
               // null clears a limit an earlier deploy set.
               memoryMb: config.memoryMb ?? null,
               placementWeight: config.placementWeight ?? null,

@@ -285,8 +285,8 @@ export default {{ fetch() {{
     real_node(&daemon, &next, forged);
     assert_eq!(daemon.ingress("spoof.test", "/"), (200, "next".to_string()));
 
-    // A single-Node replacement uses Preserve, then scaling down a pair
-    // uses Handoff. Both must reach the real listener after the forged log.
+    // A replacement uses Preserve, which must reach the real listener after
+    // the forged log.
     let (status, rolled) = daemon.request(
         "PATCH",
         "/apps/spoof",
@@ -295,27 +295,13 @@ export default {{ fetch() {{
     assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
     assert_ne!(only_node(&rolled)["pid"], first["pid"], "{rolled}");
     real_node(&daemon, &next, forged);
-    let (status, grown) = daemon.request("PATCH", "/apps/spoof", Some(json!({ "nodes": 2 })));
-    assert_eq!(status, 200, "{grown}\n{}", daemon.logs());
-    let (status, shrunk) = daemon.request("PATCH", "/apps/spoof", Some(json!({ "nodes": 1 })));
-    assert_eq!(status, 200, "{shrunk}\n{}", daemon.logs());
-    real_node(&daemon, &next, forged);
     let logs = daemon.logs();
     assert!(
         logs.contains("[spoof/0] organism: celld accepted Preserve shutdown"),
         "the replacement may have fallen back to SIGTERM:\n{logs}"
     );
     assert!(
-        logs.contains("[spoof/1] organism: celld accepted Handoff shutdown"),
-        "the scale-down may have fallen back to SIGTERM:\n{logs}"
-    );
-    assert!(logs.contains("[spoof] organism: draining Node 1"), "{logs}");
-    assert!(
         logs.contains("[spoof/0] organism: node exited (exit status: 0)"),
-        "{logs}"
-    );
-    assert!(
-        logs.contains("[spoof/1] organism: node exited (exit status: 0)"),
         "{logs}"
     );
     let (status, body) = daemon.request("DELETE", "/apps/spoof", None);

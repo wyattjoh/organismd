@@ -13,7 +13,7 @@ Deploy the application's Primary Worker through Alchemy to the intended Organism
 
 - The user has confirmed the target Organism, stack, stage, Hosts, and any data-destructive changes.
 - The stack uses `Organism.providers()`, `Organism.state()`, and an `Organism.App` referencing its Worker; the plan has no unexplained deletions or Replacements.
-- Deployment succeeds, the App reports a non-null Version and the expected healthy Nodes, and a request through Ingress returns the application's expected response.
+- Deployment succeeds, the App reports a non-null Version and a healthy Node, and a request through Ingress returns the application's expected response.
 - Report the physical App name, stage, Version, tested URL/Host, and any remaining failures. If only guidance was requested, provide the concrete plan and commands without deploying.
 
 ## Boundaries
@@ -74,7 +74,7 @@ export default {
 };
 ```
 
-Adapt the example's IDs, compatibility date, and Host to the application. `App.nodes` defaults to one; `memoryMb` and `placementWeight` are per-Node overrides within the daemon's budget. Leave `App.name` unset unless a pinned Prefix is intentional; the default physical name includes Alchemy's instance ID. `App.env` is Node process configuration, not Worker bindings. Read real application URLs from the App, not the Worker's synthetic Cloudflare attributes; App URLs are plain `http://HOST` and do not configure DNS, ports, or TLS, except on a Tailscale-enabled Organism, where `app.url` is the App's `https://` Tailscale Service URL and `hosts` may be omitted.
+Adapt the example's IDs, compatibility date, and Host to the application. Every App runs exactly one Node; `memoryMb` and `placementWeight` override its share of the daemon's budget. Leave `App.name` unset unless a pinned Prefix is intentional; the default physical name includes Alchemy's instance ID. `App.env` is Node process configuration, not Worker bindings. Read real application URLs from the App, not the Worker's synthetic Cloudflare attributes; App URLs are plain `http://HOST` and do not configure DNS, ports, or TLS, except on a Tailscale-enabled Organism, where `app.url` is the App's `https://` Tailscale Service URL and `hosts` may be omitted.
 
 ## Plan, approve, deploy, verify
 
@@ -97,7 +97,7 @@ curl --fail-with-body --max-time 15 \
   -H 'Host: hello.example' http://127.0.0.1:8080/
 ```
 
-Match the App by its returned physical name and Hosts; confirm its Version, Node count, and each Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json` and `organismctl celld APP_NAME -- diagnose` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
+Match the App by its returned physical name and Hosts; confirm its Version and its Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json` and `organismctl celld APP_NAME -- diagnose` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
 
 Give deploy/diagnostic commands an explicit execution timeout and bound any readiness wait. If a timeout expires, inspect status and report what is live before retrying: a lost response does not prove that Commit failed.
 

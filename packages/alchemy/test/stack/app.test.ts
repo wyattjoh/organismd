@@ -81,7 +81,7 @@ test(
       const before = await appFor(first);
       shop.write(
         "alchemy.run.ts",
-        stackSource({ appProps: `hosts: [${JSON.stringify(second)}], nodes: 2` }),
+        stackSource({ appProps: `hosts: [${JSON.stringify(second)}], placementWeight: 2` }),
       );
       expectSuccess("alchemy deploy", await shop.deploy());
       const after = await appFor(second);
