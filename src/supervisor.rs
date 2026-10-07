@@ -24,7 +24,7 @@ use tokio::process::Child;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{App, ManagedBy};
+use crate::app::{App, AppTailscale, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{Celld, Node, NodeSpec, Shutdown, log_line};
 use crate::config::Budget;
@@ -297,6 +297,9 @@ pub struct AppView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement_weight: Option<u64>,
     pub env: BTreeMap<String, String>,
+    /// The App's own Tailscale Service settings, when it sets any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<AppTailscale>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
@@ -406,6 +409,7 @@ impl Supervisor {
         claim: Option<Claim>,
     ) -> Result<AppView, Error> {
         let app = app.validated().map_err(Error::Invalid)?;
+        self.check_tailscale(&app)?;
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
         {
@@ -746,15 +750,34 @@ impl Supervisor {
     }
 
     /// Tells the tailnet node which Apps are live, so each, and only those,
-    /// has a service. Called without the `apps` lock held.
-    fn publish_services(&self) {
+    /// has a service, and which tags each App's service carries. Called
+    /// without the `apps` lock held.
+    pub(crate) fn publish_services(&self) {
         let Some(tailscale) = &self.tailscale else {
             return;
         };
         let apps = live(&self.apps.lock().unwrap())
-            .map(|app| app.name.clone())
+            .map(|app| {
+                let tags = app
+                    .tailscale
+                    .as_ref()
+                    .map(|tailscale| tailscale.tags.clone());
+                (app.name.clone(), tags)
+            })
             .collect();
         tailscale.set_services(apps);
+    }
+
+    /// Refuses an App that sets Tailscale settings when the Organism has no
+    /// Tailscale.
+    pub(crate) fn check_tailscale(&self, app: &App) -> Result<(), Error> {
+        if app.tailscale.is_some() && self.tailscale.is_none() {
+            return Err(Error::Invalid(format!(
+                "tailscale.tags: Tailscale is not enabled on this Organism, so App {} can't set service tags",
+                app.name
+            )));
+        }
+        Ok(())
     }
 
     /// Every running Node of every App.
@@ -1550,6 +1573,7 @@ impl Entry {
             memory_mb: self.app.memory_mb,
             placement_weight: self.app.placement_weight,
             env: self.app.env.clone(),
+            tailscale: self.app.tailscale.clone(),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,

@@ -205,6 +205,9 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             app.env.keys().cloned().collect::<Vec<_>>().join(","),
         ],
     ];
+    if let Some(tailscale) = &app.tailscale {
+        fields.push(["SERVICE TAGS".into(), tailscale.tags.join(",")]);
+    }
     if app.deleting {
         if let Some(error) = &app.cleanup_error {
             fields.push(["CLEANUP ERROR".into(), error.clone()]);

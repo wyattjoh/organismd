@@ -19,7 +19,7 @@ pub use daemon::{Daemon, DaemonConfig};
 #[allow(unused_imports)]
 pub use proxy::Proxy;
 #[allow(unused_imports)]
-pub use tailscale::{CLIENT_SECRET, FakeTailscaleApi, FakeTailscaled, which};
+pub use tailscale::{ACCESS_TOKEN, CLIENT_SECRET, FakeTailscaleApi, FakeTailscaled, which};
 
 use std::env;
 use std::io::Write as _;

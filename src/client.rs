@@ -48,6 +48,7 @@ struct App {
     placement_weight: Option<u64>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    tailscale: Option<AppTailscale>,
     artifact: Option<String>,
     deleting: bool,
     cleanup_error: Option<String>,
@@ -56,6 +57,11 @@ struct App {
     #[serde(default)]
     converged: bool,
     nodes: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+struct AppTailscale {
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]

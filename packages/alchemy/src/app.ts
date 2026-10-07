@@ -47,6 +47,18 @@ export type AppProps = {
    */
   env?: Record<string, string>;
   /**
+   * The App's Tailscale Service, on an Organism with Tailscale enabled.
+   * Setting it on an Organism without Tailscale is refused.
+   */
+  tailscale?: {
+    /**
+     * The tags the App's service carries, each `tag:name`, in place of the
+     * daemon's default `serviceTags`. Each must be owned by the node's tag in
+     * the tailnet policy, with approval and grant rules of its own.
+     */
+    tags?: string[];
+  };
+  /**
    * Pins the App's name, which is also its Prefix. By default the name is
    * Alchemy's full physical name including the instance ID, so a Replacement
    * gets a fresh Prefix. A pinned name that a live App already has is
@@ -68,6 +80,11 @@ export type AppAttributes = {
   memoryMb: number | undefined;
   placementWeight: number | undefined;
   env: Record<string, string>;
+  /**
+   * The tags the App's service carries in place of the daemon's default, if
+   * the App sets any.
+   */
+  tailscaleTags: string[] | undefined;
   /**
    * The Artifact the App last Committed.
    */
@@ -136,6 +153,7 @@ const configOf = (props: Resolved) => ({
   memoryMb: props.memoryMb,
   placementWeight: props.placementWeight,
   env: props.env ?? {},
+  tailscaleTags: props.tailscale?.tags,
 });
 
 type Config = ReturnType<typeof configOf>;
@@ -148,6 +166,7 @@ const configOfAttributes = (attributes: AppAttributes): Config => ({
   memoryMb: attributes.memoryMb,
   placementWeight: attributes.placementWeight,
   env: attributes.env,
+  tailscaleTags: attributes.tailscaleTags,
 });
 
 const artifactOf = (props: Resolved) => props.worker.hash?.bundle;
@@ -191,6 +210,7 @@ const configOfView = (view: Client.AppView): Config => ({
   memoryMb: view.memoryMb ?? undefined,
   placementWeight: view.placementWeight ?? undefined,
   env: view.env ?? {},
+  tailscaleTags: view.tailscale?.tags,
 });
 
 /**
@@ -299,6 +319,9 @@ export const AppLive = () =>
                   ? {}
                   : { placementWeight: config.placementWeight }),
                 ...(Object.keys(config.env).length === 0 ? {} : { env: config.env }),
+                ...(config.tailscaleTags === undefined
+                  ? {}
+                  : { tailscale: { tags: config.tailscaleTags } }),
               })
               .pipe(
                 Effect.map(() => true),
@@ -333,6 +356,8 @@ export const AppLive = () =>
               memoryMb: config.memoryMb ?? null,
               placementWeight: config.placementWeight ?? null,
               env: config.env,
+              // null returns the service to the daemon's default tags.
+              tailscale: config.tailscaleTags === undefined ? null : { tags: config.tailscaleTags },
             });
           }
 

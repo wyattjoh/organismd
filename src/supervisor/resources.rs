@@ -104,6 +104,7 @@ mod tests {
             memory_mb,
             placement_weight: weight,
             env: Default::default(),
+            tailscale: None,
             owner: None,
         }
     }

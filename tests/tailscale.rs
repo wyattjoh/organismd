@@ -789,3 +789,171 @@ fn each_service_name_reaches_only_its_own_app() {
     };
     assert_eq!(answer, "shop: hi");
 }
+
+/// The tags `service` was last defined with.
+fn service_tags(api: &FakeTailscaleApi, service: &str) -> Value {
+    api.service(service)
+        .unwrap_or_else(|| panic!("{service} was never defined"))["tags"]
+        .clone()
+}
+
+fn wait_service_tags(api: &FakeTailscaleApi, service: &str, tags: Value) {
+    wait_until(
+        &format!("{service} to be defined with {tags}"),
+        JOIN_TIMEOUT,
+        || {
+            (api.service(service).map(|service| service["tags"].clone()) == Some(tags.clone()))
+                .then_some(())
+        },
+    );
+}
+
+#[test]
+fn an_apps_own_tags_define_its_service() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..tailnet(&fake, &api, runtime.path(), data.path())
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+
+    // An App naming its own tags gets exactly those; one naming none gets
+    // the default service tags.
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({
+            "name": "shop",
+            "hosts": ["shop.example"],
+            // Explicit limits, so cart's create leaves shop's share alone
+            // and only a tag change could replace its Node.
+            "memoryMb": 512,
+            "placementWeight": 16,
+            "tailscale": { "tags": ["tag:shop", "tag:web"] },
+        })),
+    );
+    assert_eq!(status, 201, "{body}\n{}", daemon.logs());
+    assert_eq!(
+        body["tailscale"],
+        json!({ "tags": ["tag:shop", "tag:web"] })
+    );
+    create(&daemon, "cart", &["cart.example"]);
+    wait_advertised(&fake, &["svc:cart", "svc:shop"]);
+    assert_eq!(
+        service_tags(&api, "svc:shop"),
+        json!(["tag:shop", "tag:web"])
+    );
+    assert_eq!(service_tags(&api, "svc:cart"), json!(["tag:organism-svc"]));
+    let (_, cart) = daemon.request("GET", "/apps/cart", None);
+    assert!(cart.get("tailscale").is_none(), "{cart}");
+
+    let output = daemon.organismctl(&["app", "show", "shop"]);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    assert!(
+        printed
+            .lines()
+            .any(|line| line.starts_with("SERVICE TAGS") && line.ends_with("tag:shop,tag:web")),
+        "{printed}"
+    );
+
+    // Changing the tags redefines the service in place: its Nodes keep
+    // running, and it stays served and advertised.
+    let nodes = |daemon: &Daemon| daemon.request("GET", "/apps/shop", None).1["nodes"].clone();
+    let before = nodes(&daemon);
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "tailscale": { "tags": ["tag:shop-v2"] } })),
+    );
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    wait_service_tags(&api, "svc:shop", json!(["tag:shop-v2"]));
+    let after = nodes(&daemon);
+    assert_eq!(
+        after[0]["pid"],
+        before[0]["pid"],
+        "{before}\n{after}\n{}",
+        daemon.logs()
+    );
+    assert_eq!(advertised(&fake), ["svc:cart", "svc:shop"]);
+    assert_eq!(
+        fake.events_named("serve-config").last().unwrap()["config"],
+        serve_config(&["cart", "shop"], &daemon.ingress_address())
+    );
+
+    // A malformed tag is refused, naming it, and changes nothing.
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "tailscale": { "tags": ["shop"] } })),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("\\\"shop\\\""), "{body}");
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "bad", "hosts": ["bad.example"], "tailscale": { "tags": ["tag:"] } })),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("\\\"tag:\\\""), "{body}");
+
+    // The tags persist in the Registry, so a restart defines the service
+    // with them again.
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    assert_eq!(
+        record["app"]["tailscale"],
+        json!({ "tags": ["tag:shop-v2"] })
+    );
+    daemon.stop();
+    let defines = api.defines().len();
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.wait_for_log("restored App shop", JOIN_TIMEOUT);
+    wait_until("both services to be defined again", JOIN_TIMEOUT, || {
+        (api.defines().len() >= defines + 2).then_some(())
+    });
+    assert_eq!(service_tags(&api, "svc:shop"), json!(["tag:shop-v2"]));
+    let (_, shop) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(shop["tailscale"], json!({ "tags": ["tag:shop-v2"] }));
+
+    // Clearing them returns the service to the default tags.
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "tailscale": null })));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.get("tailscale").is_none(), "{body}");
+    wait_service_tags(&api, "svc:shop", json!(["tag:organism-svc"]));
+    daemon.stop();
+}
+
+#[test]
+fn service_tags_need_tailscale() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "shop", "hosts": ["shop.example"], "tailscale": { "tags": ["tag:shop"] } })),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("Tailscale is not enabled"),
+        "{body}"
+    );
+    create(&daemon, "shop", &["shop.example"]);
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "tailscale": { "tags": ["tag:shop"] } })),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("Tailscale is not enabled"),
+        "{body}"
+    );
+}

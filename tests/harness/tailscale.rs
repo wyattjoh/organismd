@@ -19,7 +19,8 @@ use tempfile::TempDir;
 
 /// The OAuth client secret the fake API accepts.
 pub const CLIENT_SECRET: &str = "tskey-client-kFake1CNTRL-fakeclientsecretvalue";
-const ACCESS_TOKEN: &str = "fake-access-token";
+/// The access token the fake Tailscale API hands out and accepts.
+pub const ACCESS_TOKEN: &str = "fake-access-token";
 
 #[derive(Default)]
 struct Recorded {

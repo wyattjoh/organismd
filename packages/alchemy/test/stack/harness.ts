@@ -35,6 +35,8 @@ const env = {
   region: required("ORGANISM_TEST_S3_REGION"),
   accessKeyId: required("ORGANISM_TEST_S3_ACCESS_KEY_ID"),
   secretAccessKey: required("ORGANISM_TEST_S3_SECRET_ACCESS_KEY"),
+  tailscaleApi: required("ORGANISM_TEST_TAILSCALE_API"),
+  tailscaleToken: required("ORGANISM_TEST_TAILSCALE_TOKEN"),
 };
 
 /**
@@ -63,6 +65,17 @@ export const api = async (
   });
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null };
+};
+
+/**
+ * The Tailscale Service named `name` as the fake Tailscale API last had it
+ * defined, or `undefined` when it isn't.
+ */
+export const tailscaleService = async (name: string): Promise<any> => {
+  const response = await fetch(`${env.tailscaleApi}/api/v2/tailnet/-/services/${name}`, {
+    headers: { authorization: `Bearer ${env.tailscaleToken}` },
+  });
+  return response.status === 404 ? undefined : response.json();
 };
 
 /**

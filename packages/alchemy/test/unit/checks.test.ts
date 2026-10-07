@@ -396,3 +396,40 @@ describe("refuseUnsupported for a Container image naming a Worker's file", () =>
     ).toContain('image "worker.js" is a Dockerfile or a file path');
   });
 });
+
+describe("refuseUnsupported for an App's service tags", () => {
+  const shop = (Props: Record<string, unknown>): Declared => ({
+    Type: "Organism.App",
+    id: "Shop",
+    Props: { worker: pending, hosts: ["shop.example"], ...Props },
+  });
+
+  test("allows tags and no tags", async () => {
+    expect(await sweep([shop({})])).toBeUndefined();
+    expect(await sweep([shop({ tailscale: {} })])).toBeUndefined();
+    expect(await sweep([shop({ tailscale: { tags: ["tag:shop", "tag:web-1"] } })])).toBeUndefined();
+  });
+
+  test("refuses a value that isn't a tag, naming it", async () => {
+    for (const tag of ["shop", "tag:", "tag:1shop", "tag:a_b", "TAG:shop"]) {
+      expect(await sweep([shop({ tailscale: { tags: ["tag:ok", tag] } })])).toContain(
+        `App Shop: \`tailscale.tags\`: ${JSON.stringify(tag)} is not a tag`,
+      );
+    }
+    expect(await sweep([shop({ tailscale: { tags: [] } })])).toContain(
+      "`tailscale.tags` must name at least one tag",
+    );
+  });
+
+  test("checks an App whose other props wait on another resource", async () => {
+    expect(
+      await sweep([shop({ hosts: [pending], tailscale: { tags: [pending, "shop"] } })]),
+    ).toContain('"shop" is not a tag');
+    expect(await sweep([shop({ tailscale: { tags: pending } })])).toBeUndefined();
+    expect(
+      await sweep([
+        shop({ tailscale: { tags: [Output.literal("tag:a").pipe(Output.map(() => "bad"))] } }),
+      ]),
+    ).toContain('"bad" is not a tag');
+  });
+});

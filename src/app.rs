@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::celld;
+use crate::{celld, config};
 
 /// celld's script-name limit; the App name doubles as its Prefix and its
 /// Primary Worker's script name.
@@ -41,6 +41,20 @@ pub struct App {
     /// `RUST_LOG`. Keys organism controls are refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// The App's Tailscale Service settings. Unset gives its service the
+    /// daemon's default service tags; refused when the Organism has no
+    /// Tailscale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<AppTailscale>,
+}
+
+/// An App's own Tailscale Service settings.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppTailscale {
+    /// The tags the App's service carries in place of the daemon's
+    /// `serviceTags`.
+    pub tags: Vec<String>,
 }
 
 /// The Alchemy stack and stage whose deploys manage an App, recorded when a
@@ -69,6 +83,9 @@ pub struct Patch {
     pub placement_weight: Option<Option<u64>>,
     #[serde(default)]
     pub env: Option<BTreeMap<String, String>>,
+    /// `null` returns the App's service to the daemon's default tags.
+    #[serde(default, deserialize_with = "present")]
+    pub tailscale: Option<Option<AppTailscale>>,
 }
 
 /// Tells a field set to `null` (`Some(None)`) from an absent one (`None`).
@@ -90,6 +107,7 @@ impl Patch {
             memory_mb: self.memory_mb.unwrap_or(app.memory_mb),
             placement_weight: self.placement_weight.unwrap_or(app.placement_weight),
             env: self.env.unwrap_or_else(|| app.env.clone()),
+            tailscale: self.tailscale.unwrap_or_else(|| app.tailscale.clone()),
             owner: app.owner.clone(),
         }
     }
@@ -121,6 +139,16 @@ impl App {
         }
         for (key, value) in &self.env {
             validate_env(key, value)?;
+        }
+        if let Some(tailscale) = &mut self.tailscale {
+            validate_tags(&tailscale.tags)?;
+            let mut tags = Vec::with_capacity(tailscale.tags.len());
+            for tag in tailscale.tags.drain(..) {
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+            tailscale.tags = tags;
         }
         if self.hosts.is_empty() {
             return Err("hosts: an App must declare at least one Host".to_string());
@@ -171,6 +199,19 @@ fn validate_env(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Service tags as Tailscale names them, `tag:name`, at least one.
+fn validate_tags(tags: &[String]) -> Result<(), String> {
+    if tags.is_empty() {
+        return Err("tailscale.tags: must name at least one tag".to_string());
+    }
+    if let Some(tag) = tags.iter().find(|tag| !config::valid_tag(tag)) {
+        return Err(format!(
+            "tailscale.tags: {tag:?} is not a tag; use the form tag:name"
+        ));
+    }
+    Ok(())
+}
+
 /// A hostname, optionally with a port, as it appears in a Host header.
 fn validate_host(host: &str) -> Result<(), String> {
     let invalid = || format!("hosts: {host:?} is not a valid Host");
@@ -208,6 +249,7 @@ mod tests {
             memory_mb: None,
             placement_weight: None,
             env: BTreeMap::new(),
+            tailscale: None,
             owner: None,
         }
     }
@@ -323,5 +365,44 @@ mod tests {
         assert_eq!(changed.env, base.env);
         assert_eq!(changed.hosts, base.hosts);
         assert!(serde_json::from_str::<Patch>(r#"{ "name": "other" }"#).is_err());
+    }
+
+    #[test]
+    fn checks_service_tags() {
+        let tagged = |tags: &[&str]| App {
+            tailscale: Some(AppTailscale {
+                tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            }),
+            ..app("shop")
+        };
+        let app = tagged(&["tag:shop", "tag:web-1", "tag:shop"])
+            .validated()
+            .unwrap();
+        assert_eq!(app.tailscale.unwrap().tags, ["tag:shop", "tag:web-1"]);
+        for (tags, named) in [
+            (&["shop"][..], "\"shop\""),
+            (&["tag:shop", "tag:"], "\"tag:\""),
+            (&["tag:1shop"], "\"tag:1shop\""),
+            (&["tag:a_b"], "\"tag:a_b\""),
+            (&[], "at least one"),
+        ] {
+            let error = tagged(tags).validated().unwrap_err();
+            assert!(error.contains(named), "{tags:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_patch_sets_and_clears_service_tags() {
+        let base = app("shop");
+        let patch: Patch =
+            serde_json::from_str(r#"{ "tailscale": { "tags": ["tag:shop"] } }"#).unwrap();
+        let tagged = patch.apply(&base);
+        assert_eq!(tagged.tailscale.as_ref().unwrap().tags, ["tag:shop"]);
+        let kept = serde_json::from_str::<Patch>("{}").unwrap().apply(&tagged);
+        assert_eq!(kept.tailscale, tagged.tailscale);
+        let cleared = serde_json::from_str::<Patch>(r#"{ "tailscale": null }"#)
+            .unwrap()
+            .apply(&tagged);
+        assert_eq!(cleared.tailscale, None);
     }
 }

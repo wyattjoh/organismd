@@ -214,7 +214,7 @@ impl TailscaleConfig {
 
 /// Whether `tag` has Tailscale's `tag:name` form: a letter, then letters,
 /// digits and hyphens.
-fn valid_tag(tag: &str) -> bool {
+pub fn valid_tag(tag: &str) -> bool {
     tag.strip_prefix("tag:").is_some_and(|name| {
         name.starts_with(|c: char| c.is_ascii_alphabetic())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')

@@ -41,6 +41,10 @@ export type AppView = {
   memoryMb?: number | null | undefined;
   placementWeight?: number | null | undefined;
   env?: Record<string, string> | undefined;
+  /**
+   * The App's own Tailscale Service settings, when it sets any.
+   */
+  tailscale?: { tags: string[] } | undefined;
 };
 
 /**

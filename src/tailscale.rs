@@ -16,7 +16,7 @@
 //! live Apps change, after every join, and periodically, and leaves nothing
 //! else in `tailscaled`'s serve config or advertised services.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
@@ -198,6 +198,10 @@ struct Diagnostics {
     magic_dns_suffix: Option<String>,
 }
 
+/// The live Apps by name, each with the tags its service carries when the
+/// App sets its own.
+pub type Apps = BTreeMap<String, Option<Vec<String>>>;
+
 /// organismd's supervised `tailscaled`.
 pub struct Tailscaled {
     config: TailscaleConfig,
@@ -207,11 +211,12 @@ pub struct Tailscaled {
     local: LocalApi,
     api: Api,
     diagnostics: Mutex<Diagnostics>,
-    /// The names of the live Apps, each of which gets a service; `None`
-    /// until the supervisor first sets them, once the Registry is restored,
-    /// so a starting daemon never mistakes "not restored yet" for "no Apps"
-    /// and tears down the services the node still serves.
-    services: watch::Sender<Option<BTreeSet<String>>>,
+    /// The live Apps, each of which gets a service, with the tags each App
+    /// sets for it; `None` until the supervisor first sets them, once the
+    /// Registry is restored, so a starting daemon never mistakes "not
+    /// restored yet" for "no Apps" and tears down the services the node
+    /// still serves.
+    services: watch::Sender<Option<Apps>>,
     /// Asks the supervision loop to stop `tailscaled` gracefully.
     stop: CancellationToken,
     /// Asks it to kill `tailscaled` at once.
@@ -258,9 +263,10 @@ impl Tailscaled {
         *self.task.lock().unwrap() = Some(task);
     }
 
-    /// Sets the live Apps, each of which gets a service; the reconcile
-    /// takes them up at once.
-    pub fn set_services(&self, apps: BTreeSet<String>) {
+    /// Sets the live Apps, each of which gets a service carrying the App's
+    /// own tags, or else the configured `serviceTags`; the reconcile takes
+    /// them up at once.
+    pub fn set_services(&self, apps: Apps) {
         self.services.send_if_modified(|current| {
             let changed = current.as_ref() != Some(&apps);
             *current = Some(apps);
@@ -418,12 +424,12 @@ impl Tailscaled {
     /// before touching anything.
     async fn keep_services(
         &self,
-        services: &mut watch::Receiver<Option<BTreeSet<String>>>,
+        services: &mut watch::Receiver<Option<Apps>>,
         ingress: SocketAddr,
     ) {
         let mut backoff = Backoff::default();
         // Per join, so a node that joined again defines every service anew.
-        let mut defined = BTreeSet::new();
+        let mut defined = BTreeMap::new();
         loop {
             let Some(apps) = services.borrow_and_update().clone() else {
                 if services.changed().await.is_err() {
@@ -457,15 +463,16 @@ impl Tailscaled {
         }
     }
 
-    /// One pass: defines each live App's service that isn't yet, stops
-    /// advertising what is going away, serves exactly the defined services,
-    /// and then advertises them. An App whose definition fails is neither
-    /// served nor advertised, and fails the pass so it is retried. `false`
-    /// when the node needs to join again.
+    /// One pass: defines each live App's service that isn't yet, or whose
+    /// tags changed since, stops advertising what is going away, serves
+    /// exactly the defined services, and then advertises them. An App whose
+    /// definition fails is neither served nor advertised (one already
+    /// defined with other tags stays as it was), and fails the pass so it is
+    /// retried. `false` when the node needs to join again.
     async fn reconcile(
         &self,
-        apps: &BTreeSet<String>,
-        defined: &mut BTreeSet<String>,
+        apps: &Apps,
+        defined: &mut BTreeMap<String, Vec<String>>,
         ingress: SocketAddr,
     ) -> anyhow::Result<bool> {
         let status = self.local.status().await?;
@@ -480,24 +487,27 @@ impl Tailscaled {
         }
         self.diagnostics.lock().unwrap().magic_dns_suffix = Some(suffix.clone());
 
-        defined.retain(|app| apps.contains(app));
-        let undefined: Vec<&String> = apps.iter().filter(|app| !defined.contains(*app)).collect();
+        defined.retain(|app, _| apps.contains_key(app));
         let mut failures = Vec::new();
-        for app in undefined {
-            match self
-                .api
-                .define(app, &self.organism_id, &self.config.service_tags)
-                .await
-            {
+        for (app, tags) in apps {
+            let tags = tags.as_ref().unwrap_or(&self.config.service_tags);
+            if defined.get(app) == Some(tags) {
+                continue;
+            }
+            match self.api.define(app, &self.organism_id, tags).await {
                 Ok(()) => {
-                    println!("organismd: defined Tailscale Service {}", service_name(app));
-                    defined.insert(app.clone());
+                    println!(
+                        "organismd: defined Tailscale Service {} with {}",
+                        service_name(app),
+                        tags.join(", ")
+                    );
+                    defined.insert(app.clone(), tags.clone());
                 }
                 Err(error) => failures.push(format!("{error:#}")),
             }
         }
 
-        let wanted: BTreeSet<String> = defined.iter().map(|app| service_name(app)).collect();
+        let wanted: BTreeSet<String> = defined.keys().map(|app| service_name(app)).collect();
         let advertised = self.local.advertised().await?;
         let kept: BTreeSet<String> = advertised.intersection(&wanted).cloned().collect();
         if kept != advertised {
@@ -673,13 +683,13 @@ fn ownership_marker(organism_id: &str, app: &str) -> String {
 
 /// The serve config that serves each App's service over HTTPS on 443,
 /// proxying to Ingress, and nothing else.
-fn serve_config(apps: &BTreeSet<String>, suffix: &str, ingress: SocketAddr) -> Value {
+fn serve_config<T>(apps: &BTreeMap<String, T>, suffix: &str, ingress: SocketAddr) -> Value {
     if apps.is_empty() {
         return json!({});
     }
     let proxy = format!("http://{}", reachable(ingress));
     let services: serde_json::Map<String, Value> = apps
-        .iter()
+        .keys()
         .map(|app| {
             let web = json!({ format!("{app}.{suffix}:443"): { "Handlers": { "/": { "Proxy": proxy } } } });
             (

@@ -570,10 +570,42 @@ const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
 });
 
 /**
+ * Tailscale's tag form, as organismd checks it: `tag:`, a letter, then
+ * letters, digits and hyphens.
+ */
+const TAG = /^tag:[A-Za-z][A-Za-z0-9-]*$/;
+
+/**
+ * Why organismd would refuse an App's props, or `undefined` when it
+ * wouldn't: each of its service's `tailscale.tags` must be a `tag:name`, and
+ * a list must name at least one.
+ */
+export const appPropsRefusal = (props: Record<string, unknown>): string | undefined => {
+  const tailscale = props.tailscale;
+  const tags =
+    typeof tailscale === "object" && tailscale !== null
+      ? (tailscale as { tags?: unknown }).tags
+      : undefined;
+  if (tags === undefined || tags === UNRESOLVED) {
+    return undefined;
+  }
+  if (!Array.isArray(tags)) {
+    return "`tailscale.tags` must be a list of tags";
+  }
+  if (tags.length === 0) {
+    return "`tailscale.tags` must name at least one tag";
+  }
+  const bad = tags.find((tag) => tag !== UNRESOLVED && (typeof tag !== "string" || !TAG.test(tag)));
+  return bad === undefined
+    ? undefined
+    : `\`tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
+};
+
+/**
  * Fails on the first Organism resource in the stack that an Organism can't
  * deploy: a Worker's props or binding data, a Queue Consumer, a Container's
- * props or an App too small for its containers, or a data resource's props
- * or pinned name. Values waiting
+ * props or an App too small for its containers, an App's service tags, or a
+ * data resource's props or pinned name. Values waiting
  * on another resource's output are skipped; the resource's own checks see
  * them once they are resolved.
  */
@@ -589,6 +621,15 @@ export const refuseUnsupported = Effect.fn(function* () {
   }
   for (const resource of Object.values(stack.resources)) {
     const props = (yield* resolveKnown(resource.Props ?? {})) as Record<string, unknown>;
+    if (resource.Type === "Organism.App") {
+      const refusal = appPropsRefusal(props);
+      if (refusal !== undefined) {
+        return yield* new UnsupportedResourceError({
+          message: `Organism: App ${resource.FQN}: ${refusal}`,
+        });
+      }
+      continue;
+    }
     if (resource.Type === CONTAINER_TYPE) {
       const refusal = containerRefusal(props as ContainerProps);
       if (refusal !== undefined) {

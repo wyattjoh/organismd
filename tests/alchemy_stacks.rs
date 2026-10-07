@@ -2,7 +2,8 @@
 //! organismd. This starts the daemon with its TCP API and runs
 //! `packages/alchemy`'s `bun test test/stack`, which deploys, asserts and
 //! destroys real stacks on isolated stages. The daemon brokers secrets, so
-//! Workers with `Redacted` env values deploy.
+//! Workers with `Redacted` env values deploy, and joins a fake tailnet, so
+//! Apps get Tailscale Services the tests can read from the fake Tailscale API.
 
 mod harness;
 
@@ -10,7 +11,10 @@ use std::path::Path;
 use std::process::Command;
 
 use age::secrecy::ExposeSecret as _;
-use harness::{DaemonConfig, Harness};
+use harness::{
+    ACCESS_TOKEN, CLIENT_SECRET, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness,
+};
+use serde_json::json;
 
 const TOKEN: &str = "stack-test-token";
 
@@ -34,6 +38,9 @@ fn alchemy_stacks_deploy_through_organismd() {
     // The container stack tests read organismd's log to tell the host's
     // known fence failure from a real one.
     let logs = tempfile::NamedTempFile::new().expect("create the daemon's log file");
+    let tailscaled = FakeTailscaled::new("1.102.4");
+    let tailscale_api = FakeTailscaleApi::start();
+    let runtime = tempfile::TempDir::new().expect("create tailscaled's runtime directory");
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
@@ -46,6 +53,18 @@ fn alchemy_stacks_deploy_through_organismd() {
                     .to_string(),
             ),
             log_file: Some(logs.path().to_path_buf()),
+            tailscale: Some(json!({ "apiUrl": tailscale_api.url })),
+            env: vec![
+                ("PATH".to_string(), tailscaled.path()),
+                (
+                    "XDG_RUNTIME_DIR".to_string(),
+                    runtime.path().display().to_string(),
+                ),
+                (
+                    "ORGANISM_TAILSCALE_CLIENT_SECRET".to_string(),
+                    CLIENT_SECRET.to_string(),
+                ),
+            ],
             ..DaemonConfig::default()
         },
     );
@@ -63,6 +82,8 @@ fn alchemy_stacks_deploy_through_organismd() {
         .env("ORGANISM_TEST_INGRESS", daemon.ingress_address())
         .env("ORGANISM_TEST_BUCKET", &bucket.name)
         .env("ORGANISM_TEST_DAEMON_LOG", logs.path())
+        .env("ORGANISM_TEST_TAILSCALE_API", &tailscale_api.url)
+        .env("ORGANISM_TEST_TAILSCALE_TOKEN", ACCESS_TOKEN)
         .env("ORGANISM_TEST_S3_ENDPOINT", &harness.minio.endpoint)
         .env("ORGANISM_TEST_S3_REGION", &harness.minio.region)
         .env("ORGANISM_TEST_S3_ACCESS_KEY_ID", &harness.minio.access_key)

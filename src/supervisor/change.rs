@@ -101,6 +101,7 @@ impl Supervisor {
                 .apply(&entry.app)
                 .validated()
                 .map_err(Error::Invalid)?;
+            self.check_tailscale(&app)?;
             self.check_budget(&apps, &app)?;
             let changed = Limits {
                 memory: app.memory_mb != entry.app.memory_mb,
@@ -115,6 +116,7 @@ impl Supervisor {
         self.write_record(&record, claim.as_ref(), fallback).await?;
         self.live_entry(name, |entry| entry.app = record.app)?;
         self.changed.notify_one();
+        self.publish_services();
         Ok(changed)
     }
 
