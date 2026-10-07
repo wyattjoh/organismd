@@ -35,7 +35,7 @@ Identify:
 - **Stack and stage**: use an explicit `--stage` on every command; a changed stage creates separate state and Apps.
 - **Worker and resources**: one App serves one Primary Worker. KV, D1, R2, Queues, Durable Objects, crons, and static assets are supported within celld's limits. Service bindings and Co-hosted Workers are unsupported. A stack cannot mix real Cloudflare providers with Organism providers for the same resource types.
 
-For secret values, assets, containers, or unsupported Cloudflare features, read [feature constraints](references/features.md) before adapting the stack.
+For secret values, assets, containers, or unsupported Cloudflare features, read [feature constraints](references/features.md) before adapting the stack. When `GET /status` reports `tailscale.enabled`, or the user wants the App on a tailnet, read [Tailscale Services](references/tailscale.md) for the service URL, its states, and the operator's policy and OAuth client prerequisites.
 
 ## Define the stack
 
@@ -74,7 +74,7 @@ export default {
 };
 ```
 
-Adapt the example's IDs, compatibility date, and Host to the application. `App.nodes` defaults to one; `memoryMb` and `placementWeight` are per-Node overrides within the daemon's budget. Leave `App.name` unset unless a pinned Prefix is intentional; the default physical name includes Alchemy's instance ID. `App.env` is Node process configuration, not Worker bindings. Read real application URLs from the App, not the Worker's synthetic Cloudflare attributes; App URLs are plain `http://HOST` and do not configure DNS, ports, or TLS.
+Adapt the example's IDs, compatibility date, and Host to the application. `App.nodes` defaults to one; `memoryMb` and `placementWeight` are per-Node overrides within the daemon's budget. Leave `App.name` unset unless a pinned Prefix is intentional; the default physical name includes Alchemy's instance ID. `App.env` is Node process configuration, not Worker bindings. Read real application URLs from the App, not the Worker's synthetic Cloudflare attributes; App URLs are plain `http://HOST` and do not configure DNS, ports, or TLS, except on a Tailscale-enabled Organism, where `app.url` is the App's `https://` Tailscale Service URL and `hosts` may be omitted.
 
 ## Plan, approve, deploy, verify
 

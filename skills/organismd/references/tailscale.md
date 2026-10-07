@@ -1,0 +1,52 @@
+# Tailscale Services
+
+Read this when the target Organism has Tailscale enabled (`GET /status` reports `"tailscale": {"enabled": true, …}`) or the user wants its Apps on a tailnet. The organismd checkout's README section "Join a tailnet" is authoritative; this is the operator checklist.
+
+## What a stack gets
+
+On a Tailscale-enabled Organism every App gets a Tailscale Service, `svc:<app name>`, at `https://<app name>.<tailnet>.ts.net`. In the stack:
+
+- `app.url` is that service URL, and `app.urls` lists it ahead of each declared Host's `http://` URL.
+- The App's `tailscale` attribute holds the service's `service`, `url`, `state` and `error` as organismd reported them at the end of the deploy.
+- `hosts` may be omitted; `alchemy plan` still requires at least one Host on an Organism without Tailscale.
+- `tailscale: { tags: ["tag:shop"] }` replaces the daemon's default service tags for that App.
+
+Pin the App's `name` to choose its service name. On an Organism without Tailscale, `url`, `urls` and the attributes are as before, and setting `tailscale.tags` is refused.
+
+## Operator prerequisites
+
+organismd automates none of these; confirm them with the user before relying on a service URL.
+
+1. **Policy file.** `tag:organism` (the node's tag) owns itself and every service tag, approval and access key on the service tag, so they cover every current and future App:
+
+   ```jsonc
+   "tagOwners": {
+     "tag:organism": ["tag:organism"],
+     "tag:organism-svc": ["tag:organism"]
+   },
+   "autoApprovers": { "services": { "tag:organism-svc": ["tag:organism"] } },
+   "grants": [{ "src": ["autogroup:member"], "dst": ["tag:organism-svc"], "ip": ["443"] }]
+   ```
+
+   Each tag an App sets for itself needs the same three rules.
+
+2. **OAuth client** with only the `auth_keys` and `services` scopes, holding only `tag:organism`. It needs no `devices:core` scope. Its secret goes in the daemon's `ORGANISM_TAILSCALE_CLIENT_SECRET`, never the config file or a stack.
+
+3. **Config.** The daemon config's `tailscale` section (`hostname`, `tags`, `serviceTags`) matches the policy.
+
+## Reading a service's state
+
+`organismctl status`, `organismctl app show APP_NAME`, `GET /apps/{name}` and the App's `tailscale` attribute report one of:
+
+- `defining`: not defined yet; settles within a pass.
+- `awaitingApproval`: served and advertised, but the tailnet hasn't approved the node as its host. Check `autoApprovers.services` for the service's tags.
+- `serving`: reachable from devices the grants allow. The first request can take about 20 seconds while the certificate is issued.
+- `conflict`: someone else's service holds the name; organismd leaves it alone. Delete it or pin another `name`.
+- `error`: the latest error says why (often a tag the client can't apply); organismd retries.
+
+None of these fails a deploy. `alchemy deploy` succeeds and warns, naming the state, when the service is `awaitingApproval`, `conflict` or `error`; report that warning to the user rather than treating the deploy as fully verified.
+
+## Hazards
+
+- **An App with no Hosts is reachable only through its service.** If Tailscale is later removed from the config, the App still runs but nothing routes to it until it gets a Host. Prefer declaring a Host when the App must survive that.
+- **Lost node state leaves a stale device.** Losing `<dataDir>/tailscale` makes the next start join as a new device whose hostname gains a `-N` suffix; the old, offline device stays in the tailnet until the operator removes it in the admin console, since the client has no `devices:core` scope.

@@ -65,18 +65,46 @@ Each live App gets a [Tailscale Service](https://tailscale.com/docs/features/tai
 
 An App can choose its service's tags in place of the `serviceTags`: `Organism.App`'s `tailscale: { tags: ["tag:shop"] }` in a stack (`"tailscale": {"tags": [...]}` in `POST /apps`, or in `PATCH /apps/{name}`, where `null` returns to the default). The tags are kept in the App's Registry record, and `GET /apps/{name}` and `organismctl app show` report them. Changing them redefines the service in place, without replacing the App or restarting its Nodes. Each must be a `tag:name`, which `alchemy plan` and organismd both check; an Organism without Tailscale refuses them. Every tag an App uses must be owned by the node's tag in the policy, with approval and grant rules of its own like `tag:organism-svc`'s below; a tag the client can't apply fails the service's definition, not the deploy.
 
-The tailnet policy must let the client mint the node's tag and apply the service tags, which a tag it holds must own, approve the node as the services' host, and let members reach them:
+### Prepare the tailnet
 
-```jsonc
-"tagOwners": {
-  "tag:organism": ["tag:organism"],
-  "tag:organism-svc": ["tag:organism"]
-},
-"autoApprovers": { "services": { "tag:organism-svc": ["tag:organism"] } },
-"grants": [{ "src": ["autogroup:member"], "dst": ["tag:organism-svc"], "ip": ["443"] }]
-```
+organismd edits neither the tailnet policy nor its devices; the operator sets both up once:
 
-**Losing the node's state (the data directory, or `<dataDir>/tailscale`) makes the next start join as a new device.** The old device is tagged and not ephemeral, so it stays in the tailnet, offline, and the new one's hostname gains a `-N` suffix. organismd can't delete it (the client has no `devices:core` scope); remove the stale device in the Tailscale admin console's Machines page, then rename the new one if you want the plain hostname back.
+1. **Policy.** An OAuth client can only mint a key with a tag that a tag it holds owns, so `tag:organism` owns itself and every service tag. The approval and grant rules key on the service tag, so they cover every current and future App's service with no per-App edit (Tailscale documents tag-based approval and grants for Services in its [Kubernetes operator RBAC reference](https://tailscale.com/docs/kubernetes-operator/reference/rbac)):
+
+   ```jsonc
+   "tagOwners": {
+     "tag:organism": ["tag:organism"],      // the node's tag, owned by itself
+     "tag:organism-svc": ["tag:organism"]   // each service tag, owned by the node's tag
+   },
+   // approve a tag:organism node as the host of any tag:organism-svc service
+   "autoApprovers": { "services": { "tag:organism-svc": ["tag:organism"] } },
+   // let members reach every tag:organism-svc service over HTTPS
+   "grants": [{ "src": ["autogroup:member"], "dst": ["tag:organism-svc"], "ip": ["443"] }]
+   ```
+
+   An App whose stack sets its own `tailscale.tags` needs each of them in `tagOwners` owned by `tag:organism`, plus an `autoApprovers.services` entry and a grant like `tag:organism-svc`'s. Without an approval rule, approve the node as the service's host in the admin console's Services page.
+
+2. **OAuth client.** In the admin console, create an OAuth client with only the `auth_keys` and `services` write scopes, holding only `tag:organism` (the node's `tags`). It needs no `devices:core` scope: organismd never reads or deletes devices. Put its secret in `ORGANISM_TAILSCALE_CLIENT_SECRET`; the client ID isn't needed.
+
+3. **Config.** Add the `tailscale` section above, with `tags` and `serviceTags` matching the policy, and start organismd. `organismctl status` should show the node `Running` with its MagicDNS suffix.
+
+### Read a service's state
+
+`organismctl status` lists each App's service, state and URL (with its error, if any), `organismctl app show APP_NAME` adds them to the App's settings, and `GET /apps/{name}` reports them under `tailscale`. In a stack, `app.url` is the service's `https://<app>.<tailnet>.ts.net` URL, `app.urls` lists it ahead of the declared Hosts' `http://` URLs, and the App's `tailscale` attribute holds the service's name, URL and state as organismd reported them at the end of the deploy (`hosts` may be omitted). An App on an Organism without Tailscale keeps `url` and `urls` from its Hosts and has no `tailscale` attribute.
+
+| State | Meaning | What to do |
+| --- | --- | --- |
+| `defining` | organismd hasn't defined the service yet | wait; it settles within a pass |
+| `awaitingApproval` | defined, served and advertised, but the tailnet hasn't approved the node as its host | check the `autoApprovers.services` rule for the service's tags, or approve it in the admin console |
+| `serving` | approved; reachable from devices the grants allow | nothing |
+| `conflict` | a service of that name exists that organismd didn't define (its comment isn't organismd's marker), so organismd leaves it alone | delete that service in the admin console, or pin the App's `name` to another |
+| `error` | the definition or `tailscaled` failed; the error says why, and organismd retries | fix the cause, often a tag the client can't apply (step 1) |
+
+None of these fails a deploy: `alchemy deploy` succeeds and prints a warning naming the App, the service and its state when it is `awaitingApproval`, `conflict` or `error`. Apps behind a service receive Serve's `Tailscale-User-Login`, `Tailscale-User-Name` and `Tailscale-User-Profile-Pic` headers along with `X-Forwarded-For`, `-Host` and `-Proto`.
+
+**An App that declares no Hosts is reachable only through its service.** If Tailscale is later removed from the config, organismd still restores the App, but nothing routes to it until it gets a Host (`organismctl app update APP_NAME --host ...`, or `hosts` in its stack, which `alchemy plan` then requires).
+
+**Losing the node's state (the data directory, or `<dataDir>/tailscale`) makes the next start join as a new device.** The old device is tagged and not ephemeral, so it stays in the tailnet, offline, and the new one's hostname gains a `-N` suffix. organismd can't delete it (the client has no `devices:core` scope); remove the stale device in the Tailscale admin console's Machines page, then rename the new one if you want the plain hostname back. The services keep their definitions and addresses, and the new node hosts them once approved.
 
 ## Manage an existing App
 

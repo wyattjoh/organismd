@@ -64,3 +64,5 @@ When working in the organismd checkout, consult:
 - `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0003-alchemy-provider-swap.md`, and `0007-destroy-deletes-prefix.md`: isolation, deployment boundary, and data lifecycle.
 
 One App owns one Fleet and Prefix. A resource with the same name bound by two Apps holds independent datasets; all Apps still share the bucket's credentials, so this is not an IAM security boundary.
+
+For a Tailscale-enabled Organism, the tailnet policy, OAuth client and `tailscale` config section are prerequisites too; see [Tailscale Services](tailscale.md).
