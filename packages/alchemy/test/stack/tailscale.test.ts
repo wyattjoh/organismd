@@ -2,7 +2,10 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   api,
   appFor,
+  attributes,
   expectSuccess,
+  ingress,
+  putTailscaleService,
   stack,
   stackSource,
   tailscaleService,
@@ -14,6 +17,8 @@ import {
 const DEPLOY_TIMEOUT = 240_000;
 // The daemon's default service tags.
 const DEFAULT_TAGS = ["tag:organism-svc"];
+// The fake tailscaled's MagicDNS suffix.
+const SUFFIX = "fake-tailnet.ts.net";
 
 /**
  * Waits until the App's service is defined with `tags`, returning them.
@@ -104,6 +109,86 @@ describe("an App's service tags", () => {
       expect(run.exitCode).not.toBe(0);
       expect(run.output).toContain('`tailscale.tags`: "shop" is not a tag');
       expect((await api("GET", `/apps/${name}`)).body.tailscale.tags).toBeUndefined();
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("an App's service URL and state", () => {
+  const name = unique("svc");
+  const host = `${name}.test`;
+  const serviceUrl = `https://${name}.${SUFFIX}`;
+  const source = (hosts: string) =>
+    stackSource({ appProps: `name: ${JSON.stringify(name)}, ${hosts}` });
+  const shop = stack({ "alchemy.run.ts": source(""), "worker.ts": workerSource("hello") });
+  afterAll(async () => {
+    await putTailscaleService(`svc:${name}`);
+    await shop.dispose();
+  }, DEPLOY_TIMEOUT);
+
+  test(
+    "give an App without Hosts its service's URL",
+    async () => {
+      const run = await shop.deploy();
+      expectSuccess("alchemy deploy", run);
+      const output = await api("GET", `/state/stacks/OrganismTest/stages/${shop.stage}/output`);
+      expect(JSON.stringify(output.body)).toContain(serviceUrl);
+      const attrs = await attributes(shop.stage, "Shop");
+      expect(attrs.hosts).toEqual([]);
+      expect(attrs.url).toBe(serviceUrl);
+      expect(attrs.urls).toEqual([serviceUrl]);
+      expect(attrs.tailscale).toEqual({
+        service: `svc:${name}`,
+        url: serviceUrl,
+        state: "serving",
+      });
+      expect(await ingress(`${name}.${SUFFIX}`)).toEqual({ status: 200, body: "hello" });
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "list the service's URL ahead of the Hosts'",
+    async () => {
+      shop.write("alchemy.run.ts", source(`hosts: [${JSON.stringify(host)}]`));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const attrs = await attributes(shop.stage, "Shop");
+      expect(attrs.url).toBe(serviceUrl);
+      expect(attrs.urls).toEqual([serviceUrl, `http://${host}`]);
+      expect(attrs.tailscale.state).toBe("serving");
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("an App whose service someone else owns", () => {
+  const name = unique("taken");
+  const shop = stack({
+    "alchemy.run.ts": stackSource({ appProps: `name: ${JSON.stringify(name)}` }),
+    "worker.ts": workerSource("hello"),
+  });
+  afterAll(async () => {
+    await shop.dispose();
+    await putTailscaleService(`svc:${name}`);
+  }, DEPLOY_TIMEOUT);
+
+  test(
+    "deploys, saying the service is in conflict",
+    async () => {
+      // Someone else has the name; organismd leaves their service alone.
+      await putTailscaleService(`svc:${name}`, {
+        comment: "someone else's",
+        ports: ["tcp:443"],
+        tags: ["tag:other"],
+      });
+      const run = await shop.deploy();
+      expectSuccess("alchemy deploy", run);
+      expect(run.output).toContain(`Tailscale Service svc:${name} is in conflict`);
+      const attrs = await attributes(shop.stage, "Shop");
+      expect(attrs.tailscale.state).toBe("conflict");
+      expect(attrs.tailscale.error).toBeString();
+      expect(attrs.url).toBe(`https://${name}.${SUFFIX}`);
+      expect((await tailscaleService(`svc:${name}`)).comment).toBe("someone else's");
     },
     DEPLOY_TIMEOUT,
   );

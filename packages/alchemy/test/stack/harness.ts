@@ -79,6 +79,29 @@ export const tailscaleService = async (name: string): Promise<any> => {
 };
 
 /**
+ * Defines, or with no `definition` deletes, the Tailscale Service `name` in
+ * the fake Tailscale API, as someone other than organismd would.
+ */
+export const putTailscaleService = async (name: string, definition?: Record<string, unknown>) => {
+  await fetch(`${env.tailscaleApi}/api/v2/tailnet/-/services/${name}`, {
+    method: definition === undefined ? "DELETE" : "PUT",
+    headers: { authorization: `Bearer ${env.tailscaleToken}` },
+    body: definition === undefined ? undefined : JSON.stringify({ name, ...definition }),
+  });
+};
+
+/**
+ * The attributes Alchemy recorded for `fqn` in `stage` of the test stack.
+ */
+export const attributes = async (stage: string, fqn: string): Promise<any> =>
+  (
+    await api(
+      "GET",
+      `/state/stacks/OrganismTest/stages/${stage}/resources/${encodeURIComponent(fqn)}`,
+    )
+  ).body?.attr;
+
+/**
  * The App that claims `host`, if any.
  */
 export const appFor = async (host: string) => {

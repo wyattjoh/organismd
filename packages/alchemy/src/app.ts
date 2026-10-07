@@ -25,9 +25,11 @@ export type AppProps = {
    */
   worker: Cloudflare.Worker;
   /**
-   * The hostnames Ingress routes to this App. At least one is required.
+   * The hostnames Ingress routes to this App. At least one is required on an
+   * Organism without Tailscale; with it, the App's service name always
+   * routes to the App, so `hosts` may be omitted.
    */
-  hosts: string[];
+  hosts?: string[];
   /**
    * How many Nodes the App's Fleet runs.
    * @default 1
@@ -103,13 +105,42 @@ export type AppAttributes = {
    */
   revokePending: boolean;
   /**
-   * `urls[0]`.
+   * The App's Tailscale Service as organismd last reported it, on an
+   * Organism with Tailscale.
+   */
+  tailscale: AppService | undefined;
+  /**
+   * `urls[0]`: the service's `https://` URL on an Organism with Tailscale,
+   * else the first Host's.
    */
   url: string | undefined;
   /**
-   * One URL per Host.
+   * The service's URL, if any, then one URL per Host.
    */
   urls: string[];
+};
+
+/**
+ * An App's Tailscale Service, as organismd reports it.
+ */
+export type AppService = {
+  /**
+   * `svc:<app name>`.
+   */
+  service: string;
+  /**
+   * `https://<app name>.<tailnet>.ts.net`, once organismd knows the
+   * tailnet's MagicDNS suffix.
+   */
+  url: string | undefined;
+  /**
+   * `defining`, `awaitingApproval`, `serving`, `conflict` or `error`.
+   */
+  state: string;
+  /**
+   * Why the service is in conflict or failed, when it is.
+   */
+  error: string | undefined;
 };
 
 /**
@@ -145,10 +176,61 @@ type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
  */
 type Resolved = Omit<AppProps, "worker"> & { worker: WorkerAttributes };
 
-const urlsOf = (hosts: string[]) => hosts.map((host) => `http://${host}`);
+/**
+ * The App's service from organismd's view of it, or `undefined` on an
+ * Organism without Tailscale.
+ */
+export const serviceOf = (view: Client.AppView | undefined): AppService | undefined => {
+  const tailscale = view?.tailscale;
+  if (tailscale?.service === undefined || tailscale.state === undefined) {
+    return undefined;
+  }
+  return {
+    service: tailscale.service,
+    url: tailscale.url ?? undefined,
+    state: tailscale.state,
+    error: tailscale.error ?? undefined,
+  };
+};
+
+/**
+ * The App's URLs: its service's first, when it has one, then each Host's.
+ */
+export const urlsOf = (hosts: string[], service: AppService | undefined) => [
+  ...(service?.url === undefined ? [] : [service.url]),
+  ...hosts.map((host) => `http://${host}`),
+];
+
+/**
+ * Why a deploy should mention the App's service, or `undefined` while it
+ * serves or is still being defined.
+ */
+export const serviceNotice = (id: string, service: AppService | undefined) => {
+  if (service === undefined) {
+    return undefined;
+  }
+  const why = service.error === undefined ? "" : `: ${service.error}`;
+  switch (service.state) {
+    case "awaitingApproval":
+      return `Organism: App ${id}'s Tailscale Service ${service.service} is awaitingApproval; the App is deployed, but the tailnet hasn't approved this node to host the service. Check the policy's \`autoApprovers.services\` for its tags, or approve it in the admin console`;
+    case "conflict":
+      return `Organism: App ${id}'s Tailscale Service ${service.service} is in conflict${why}; the App is deployed, but organismd leaves a service it doesn't own alone. Delete that service or pin another \`name\``;
+    case "error":
+      return `Organism: App ${id}'s Tailscale Service ${service.service} is in error${why}; the App is deployed, and organismd keeps retrying the service`;
+    default:
+      return undefined;
+  }
+};
+
+/**
+ * How long a deploy waits for organismd to settle the App's service: to know
+ * its URL and finish its first definition.
+ */
+const SERVICE_SETTLE_MS = 30_000;
+const SERVICE_POLL_MS = 500;
 
 const configOf = (props: Resolved) => ({
-  hosts: props.hosts,
+  hosts: props.hosts ?? [],
   nodes: props.nodes ?? 1,
   memoryMb: props.memoryMb,
   placementWeight: props.placementWeight,
@@ -219,10 +301,12 @@ const configOfView = (view: Client.AppView): Config => ({
  */
 const attributesOfView = (view: Client.AppView): AppAttributes => {
   const config = configOfView(view);
-  const urls = urlsOf(config.hosts);
+  const tailscale = serviceOf(view);
+  const urls = urlsOf(config.hosts, tailscale);
   return {
     name: view.name,
     ...config,
+    tailscale,
     artifact: undefined,
     version: view.version ?? undefined,
     // Unknown too, so the next reconcile stores the secrets again.
@@ -251,6 +335,26 @@ export const AppLive = () =>
         return view?.owner === owner ? view : undefined;
       });
 
+      /**
+       * The App's service once organismd knows its URL and has tried to
+       * define it, or as it stands after {@link SERVICE_SETTLE_MS}. A
+       * service that never serves doesn't fail the deploy.
+       */
+      const settledService = Effect.fn(function* (name: string) {
+        let service = serviceOf(yield* client.getApp(name));
+        for (
+          let waited = 0;
+          service !== undefined &&
+          (service.url === undefined || service.state === "defining") &&
+          waited < SERVICE_SETTLE_MS;
+          waited += SERVICE_POLL_MS
+        ) {
+          yield* Effect.sleep(SERVICE_POLL_MS);
+          service = serviceOf(yield* client.getApp(name));
+        }
+        return service;
+      });
+
       return {
         stables: ["name"],
         // Recovers a create that was interrupted after organismd made the
@@ -260,7 +364,7 @@ export const AppLive = () =>
         // deletes it.
         read: Effect.fn(function* ({ id, fqn, instanceId, olds, output }) {
           if ((yield* Stack).resources[fqn] !== undefined) {
-            yield* refuseUnsupported();
+            yield* refuseUnsupported(client);
           }
           const props = olds as { name?: unknown };
           if (output === undefined && props.name !== undefined && typeof props.name !== "string") {
@@ -295,7 +399,7 @@ export const AppLive = () =>
               !output.revokePending
               ? ({ action: "noop" } as const)
               : ({ action: "update" } as const);
-          }).pipe(Effect.tap(() => refuseUnsupported())),
+          }).pipe(Effect.tap(() => refuseUnsupported(client))),
         reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, output }) {
           const props = news as unknown as Resolved;
           const name = output?.name ?? (yield* nameOf(id, instanceId, props));
@@ -373,11 +477,17 @@ export const AppLive = () =>
             created ? client.deleteApp(name).pipe(Effect.ignore) : Effect.void,
           );
 
-          const urls = urlsOf(config.hosts);
+          const tailscale = yield* settledService(name);
+          const notice = serviceNotice(id, tailscale);
+          if (notice !== undefined) {
+            yield* Effect.logWarning(notice);
+          }
+          const urls = urlsOf(config.hosts, tailscale);
           const attributes: AppAttributes = {
             name,
             ...config,
             ...committed,
+            tailscale,
             url: urls[0],
             urls,
           };
@@ -406,6 +516,7 @@ export const AppLocal = () =>
         version: undefined,
         secrets: undefined,
         revokePending: false,
+        tailscale: undefined,
         url: props.worker.url,
         urls: props.worker.urls,
       };
