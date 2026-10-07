@@ -756,8 +756,14 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     let first = shop["nodes"][0].clone();
     let taken = first["publicPort"].as_u64().unwrap();
     // celld binds its public port only once a Deployment exists, so another
-    // process can hold it while the Node restarts.
-    let _squatter = std::net::TcpListener::bind(("127.0.0.1", taken as u16)).unwrap();
+    // process can hold it while the Node restarts. The port comes from the
+    // ephemeral range, so a loopback client socket may already hold it as
+    // its source port, which takes it from the Node just the same.
+    let _squatter = match std::net::TcpListener::bind(("127.0.0.1", taken as u16)) {
+        Ok(listener) => Some(listener),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+        Err(error) => panic!("hold port {taken}: {error}"),
+    };
     // SAFETY: kill has no memory-safety preconditions.
     unsafe {
         libc::kill(first["pid"].as_u64().unwrap() as libc::pid_t, libc::SIGKILL);

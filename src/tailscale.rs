@@ -15,9 +15,10 @@
 //! 0010), and only then advertises it, since advertising an undefined
 //! service never creates it. When the Node's port changes, only the serve
 //! config follows it; the definition and advertisement stay as they are. A
-//! Node's health never unadvertises its service: Serve answers 502 for it. The same reconcile runs whenever the
-//! live Apps change, after every join, and periodically, and leaves nothing
-//! else in `tailscaled`'s serve config or advertised services. Each App's
+//! Node's health never unadvertises its service: Serve answers 502 for it.
+//! The same reconcile runs whenever the live Apps change, after every join,
+//! and periodically, and leaves nothing else in `tailscaled`'s serve config
+//! or advertised services. Each App's
 //! service state (`defining`, `awaitingApproval`, `serving`, `conflict` or
 //! `error`) is kept in memory for status; approval is read from the node's
 //! `Self.CapMap["service-host"]`, and an advertised service not yet approved
