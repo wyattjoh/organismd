@@ -101,7 +101,9 @@ mod cleanup_tests {
         let entry = |created| {
             let record: Record = serde_json::from_value(serde_json::json!({
                 "app": { "name": "shop", "hosts": [] },
-                "created": created
+                "created": created,
+                "generation": 0,
+                "port": 1
             }))
             .unwrap();
             Entry::new(record)
