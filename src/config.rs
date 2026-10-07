@@ -169,6 +169,10 @@ pub struct TailscaleConfig {
     /// hold them.
     #[serde(default = "default_tailscale_tags")]
     pub tags: Vec<String>,
+    /// The tags of each App's Tailscale Service; a tag the node holds must
+    /// own them.
+    #[serde(default = "default_tailscale_service_tags")]
+    pub service_tags: Vec<String>,
     /// The Tailscale API's base URL. Change it only to test against a fake.
     #[serde(default = "default_tailscale_api_url")]
     pub api_url: String,
@@ -194,6 +198,12 @@ impl TailscaleConfig {
         }
         if let Some(tag) = self.tags.iter().find(|tag| !valid_tag(tag)) {
             bail!("tailscale.tags: {tag:?} is not a tag; use the form tag:name");
+        }
+        if self.service_tags.is_empty() {
+            bail!("tailscale.serviceTags: must name at least one tag");
+        }
+        if let Some(tag) = self.service_tags.iter().find(|tag| !valid_tag(tag)) {
+            bail!("tailscale.serviceTags: {tag:?} is not a tag; use the form tag:name");
         }
         if !(self.api_url.starts_with("https://") || self.api_url.starts_with("http://")) {
             bail!("tailscale.apiUrl: must be an http:// or https:// URL");
@@ -383,6 +393,10 @@ fn default_tailscale_tags() -> Vec<String> {
     vec!["tag:organism".to_string()]
 }
 
+fn default_tailscale_service_tags() -> Vec<String> {
+    vec!["tag:organism-svc".to_string()]
+}
+
 fn default_tailscale_api_url() -> String {
     "https://api.tailscale.com".to_string()
 }
@@ -500,6 +514,7 @@ mod tests {
         let tailscale = config.tailscale.unwrap();
         assert_eq!(tailscale.hostname, "organism");
         assert_eq!(tailscale.tags, ["tag:organism"]);
+        assert_eq!(tailscale.service_tags, ["tag:organism-svc"]);
         assert_eq!(tailscale.api_url, "https://api.tailscale.com");
         for (tailscale, field) in [
             (r#"{ "hostname": "my_host" }"#, "hostname"),
@@ -507,6 +522,8 @@ mod tests {
             (r#"{ "tags": [] }"#, "tags"),
             (r#"{ "tags": ["organism"] }"#, "tags"),
             (r#"{ "tags": ["tag:9lives"] }"#, "tags"),
+            (r#"{ "serviceTags": [] }"#, "serviceTags"),
+            (r#"{ "serviceTags": ["svc"] }"#, "serviceTags"),
             (r#"{ "apiUrl": "api.tailscale.com" }"#, "apiUrl"),
         ] {
             let error = Config::parse(&with(tailscale)).unwrap_err();

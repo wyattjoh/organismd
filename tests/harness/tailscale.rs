@@ -3,16 +3,17 @@
 //! (`tests/fixtures/fake-tailscaled.ts`, run with Bun). Neither reaches a
 //! tailnet.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -28,10 +29,17 @@ struct Recorded {
     keys: Vec<Value>,
     /// How many key requests still fail with a 500.
     failing_keys: usize,
+    /// Every service definition by name.
+    services: BTreeMap<String, Value>,
+    /// Every definition written, with its wall-clock time in milliseconds.
+    defines: Vec<(Value, f64)>,
+    /// How many definitions still fail with a 500.
+    failing_defines: usize,
 }
 
 /// A fake Tailscale API on a loopback port, serving `POST
-/// /api/v2/oauth/token` and `POST /api/v2/tailnet/-/keys`.
+/// /api/v2/oauth/token`, `POST /api/v2/tailnet/-/keys`, and `GET`/`PUT
+/// /api/v2/tailnet/-/services/{name}`.
 pub struct FakeTailscaleApi {
     pub url: String,
     recorded: Arc<Mutex<Recorded>>,
@@ -47,6 +55,10 @@ impl FakeTailscaleApi {
         let router = Router::new()
             .route("/api/v2/oauth/token", post(token))
             .route("/api/v2/tailnet/-/keys", post(keys))
+            .route(
+                "/api/v2/tailnet/-/services/{name}",
+                get(read_service).put(define_service),
+            )
             .with_state(recorded.clone());
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -77,6 +89,32 @@ impl FakeTailscaleApi {
     pub fn keys(&self) -> Vec<Value> {
         self.recorded.lock().unwrap().keys.clone()
     }
+
+    /// Fails the next `count` service definitions with a 500.
+    pub fn fail_defines(&self, count: usize) {
+        self.recorded.lock().unwrap().failing_defines = count;
+    }
+
+    /// Defines a service as someone other than organismd would.
+    pub fn put_service(&self, definition: Value) {
+        let name = definition["name"].as_str().unwrap().to_string();
+        self.recorded
+            .lock()
+            .unwrap()
+            .services
+            .insert(name, definition);
+    }
+
+    /// The service named `name`, as last defined.
+    pub fn service(&self, name: &str) -> Option<Value> {
+        self.recorded.lock().unwrap().services.get(name).cloned()
+    }
+
+    /// Every definition organismd wrote, with its wall-clock time in
+    /// milliseconds, oldest first.
+    pub fn defines(&self) -> Vec<(Value, f64)> {
+        self.recorded.lock().unwrap().defines.clone()
+    }
 }
 
 async fn token(State(recorded): State<Arc<Mutex<Recorded>>>, body: String) -> Response {
@@ -101,11 +139,7 @@ async fn keys(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    let authorized = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        == Some(&format!("Bearer {ACCESS_TOKEN}"));
-    if !authorized {
+    if !authorized(&headers) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     let mut recorded = recorded.lock().unwrap();
@@ -118,6 +152,53 @@ async fn keys(
     let n = recorded.keys.len();
     axum::Json(json!({ "id": format!("k{n}"), "key": format!("tskey-auth-fake{n}-secret") }))
         .into_response()
+}
+
+fn authorized(headers: &HeaderMap) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        == Some(&format!("Bearer {ACCESS_TOKEN}"))
+}
+
+async fn read_service(
+    State(recorded): State<Arc<Mutex<Recorded>>>,
+    UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    match recorded.lock().unwrap().services.get(&name) {
+        Some(service) => axum::Json(service.clone()).into_response(),
+        None => (StatusCode::NOT_FOUND, r#"{"message":"not found"}"#).into_response(),
+    }
+}
+
+async fn define_service(
+    State(recorded): State<Arc<Mutex<Recorded>>>,
+    UrlPath(name): UrlPath<String>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !authorized(&headers) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let mut recorded = recorded.lock().unwrap();
+    if recorded.failing_defines > 0 {
+        recorded.failing_defines -= 1;
+        return (StatusCode::INTERNAL_SERVER_ERROR, "fake services outage").into_response();
+    }
+    let definition: Value = serde_json::from_str(&body).expect("a JSON service definition");
+    assert_eq!(definition["name"], name.as_str(), "{definition}");
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        * 1000.0;
+    recorded.defines.push((definition.clone(), at));
+    recorded.services.insert(name, definition.clone());
+    axum::Json(definition).into_response()
 }
 
 /// A directory holding a fake `tailscaled` to put first on organismd's

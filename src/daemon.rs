@@ -48,6 +48,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
                 &config.data_dir,
                 socket,
                 secret,
+                config.organism_id(),
             )?))
         }
         None => None,
@@ -136,8 +137,9 @@ async fn serve(
         .with_tailscale(tailscaled.clone()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.
+    // Its Apps' services proxy to Ingress.
     if let Some(tailscaled) = &tailscaled {
-        tailscaled.start();
+        tailscaled.start(ingress_address);
     }
     let killer = tokio::spawn({
         let fence = fence.clone();

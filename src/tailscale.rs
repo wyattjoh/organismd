@@ -8,7 +8,16 @@
 //! `tailscaled` runs only while organismd holds the Bucket lease: the daemon
 //! starts it after taking the lease, kills it with every Node when the fence
 //! fires, and stops it after the Nodes drain on a clean stop.
+//!
+//! Once the node is on the tailnet, every live App gets a Tailscale Service,
+//! `svc:<app>`: organismd defines it through the Tailscale API, serves it by
+//! proxying to Ingress, and only then advertises it, since advertising an
+//! undefined service never creates it. The same reconcile runs whenever the
+//! live Apps change, after every join, and periodically, and leaves nothing
+//! else in `tailscaled`'s serve config or advertised services.
 
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
@@ -19,12 +28,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use hyper::Method;
+use hyper::header::{HeaderMap, HeaderName};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::celld::INHERITED_ENV;
@@ -54,6 +65,10 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a minted auth key stays valid; it is used at once.
 const KEY_EXPIRY_SECONDS: u64 = 300;
+/// How often a node whose services are in place checks them again.
+const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// How long before an access token's expiry organismd stops using it.
+const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 
 /// The OAuth client secret, kept out of `Debug` output.
 #[derive(Clone)]
@@ -186,10 +201,14 @@ struct Diagnostics {
 /// organismd's supervised `tailscaled`.
 pub struct Tailscaled {
     config: TailscaleConfig,
+    /// The Organism's id, which each service's ownership marker names.
+    organism_id: String,
     state_dir: PathBuf,
     local: LocalApi,
     api: Api,
     diagnostics: Mutex<Diagnostics>,
+    /// The names of the live Apps, each of which gets a service.
+    services: watch::Sender<BTreeSet<String>>,
     /// Asks the supervision loop to stop `tailscaled` gracefully.
     stop: CancellationToken,
     /// Asks it to kill `tailscaled` at once.
@@ -203,6 +222,7 @@ impl Tailscaled {
         data_dir: &Path,
         socket: PathBuf,
         secret: Secret,
+        organism_id: String,
     ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -213,11 +233,14 @@ impl Tailscaled {
                 http,
                 base: config.api_url.trim_end_matches('/').to_string(),
                 secret,
+                token: Mutex::new(None),
             },
             config,
+            organism_id,
             state_dir: data_dir.join("tailscale"),
             local: LocalApi { socket },
             diagnostics: Mutex::default(),
+            services: watch::channel(BTreeSet::new()).0,
             stop: CancellationToken::new(),
             kill: CancellationToken::new(),
             task: Mutex::new(None),
@@ -225,10 +248,30 @@ impl Tailscaled {
     }
 
     /// Starts supervising `tailscaled`: it is spawned, joined, and started
-    /// again with backoff whenever it exits on its own.
-    pub fn start(self: &Arc<Self>) {
-        let task = tokio::spawn(self.clone().supervise());
+    /// again with backoff whenever it exits on its own. Its services proxy
+    /// to Ingress at `ingress`.
+    pub fn start(self: &Arc<Self>, ingress: SocketAddr) {
+        let task = tokio::spawn(self.clone().supervise(ingress));
         *self.task.lock().unwrap() = Some(task);
+    }
+
+    /// Sets the live Apps, each of which gets a service; the reconcile
+    /// takes them up at once.
+    pub fn set_services(&self, apps: BTreeSet<String>) {
+        self.services.send_if_modified(|current| {
+            let changed = *current != apps;
+            *current = apps;
+            changed
+        });
+    }
+
+    /// The App whose service name `host` is, `<app>.<MagicDNS suffix>`,
+    /// once the node knows its suffix.
+    pub fn service_app<'a>(&self, host: &'a str) -> Option<&'a str> {
+        let diagnostics = self.diagnostics.lock().unwrap();
+        let suffix = diagnostics.magic_dns_suffix.as_deref()?;
+        let app = host.strip_suffix(suffix)?.strip_suffix('.')?;
+        (!app.is_empty() && !app.contains('.')).then_some(app)
     }
 
     /// Stops `tailscaled` gracefully and waits for it to exit.
@@ -293,12 +336,12 @@ impl Tailscaled {
         self.diagnostics.lock().unwrap().error = error;
     }
 
-    async fn supervise(self: Arc<Self>) {
+    async fn supervise(self: Arc<Self>, ingress: SocketAddr) {
         let mut backoff = Backoff::default();
         loop {
             let started = Instant::now();
             let exit = match self.spawn() {
-                Ok(child) => match self.run(child).await {
+                Ok(child) => match self.run(child, ingress).await {
                     Some(status) => format!("tailscaled exited ({status})"),
                     None => return,
                 },
@@ -324,13 +367,13 @@ impl Tailscaled {
     }
 
     /// Runs one `tailscaled` until it exits on its own, returning its exit
-    /// status, or until it is stopped or killed, returning `None`.
-    async fn run(&self, mut child: Child) -> Option<ExitStatus> {
+    /// status, or until it is stopped or killed, returning `None`. While it
+    /// runs, the node is kept on the tailnet serving the live Apps.
+    async fn run(&self, mut child: Child, ingress: SocketAddr) -> Option<ExitStatus> {
         let pid = child.id();
         self.diagnostics.lock().unwrap().pid = pid;
-        let joining = self.join_tailnet();
-        tokio::pin!(joining);
-        let mut joined = false;
+        let maintaining = self.maintain(ingress);
+        tokio::pin!(maintaining);
         loop {
             tokio::select! {
                 status = child.wait() => {
@@ -339,20 +382,136 @@ impl Tailscaled {
                         ExitStatus::default()
                     }));
                 }
-                () = &mut joining, if !joined => joined = true,
+                () = &mut maintaining => {}
                 () = self.kill.cancelled() => {
                     let _ = child.kill().await;
                     self.diagnostics.lock().unwrap().pid = None;
                     return None;
                 }
                 () = self.stop.cancelled() => {
-                    terminate(&mut child).await;
+                    terminate(&mut child, &self.kill).await;
                     self.diagnostics.lock().unwrap().pid = None;
                     println!("organismd: tailscaled stopped");
                     return None;
                 }
             }
         }
+    }
+
+    /// Joins the tailnet, then keeps the live Apps' services in place, and
+    /// joins again should the node ever need a login once more.
+    async fn maintain(&self, ingress: SocketAddr) {
+        let mut services = self.services.subscribe();
+        loop {
+            self.join_tailnet().await;
+            self.keep_services(&mut services, ingress).await;
+            eprintln!("organismd: the node left the tailnet; joining it again");
+        }
+    }
+
+    /// Reconciles the services whenever the live Apps change, retrying a
+    /// failed pass with backoff and checking a good one again now and then,
+    /// until the node needs a login.
+    async fn keep_services(
+        &self,
+        services: &mut watch::Receiver<BTreeSet<String>>,
+        ingress: SocketAddr,
+    ) {
+        let mut backoff = Backoff::default();
+        // Per join, so a node that joined again defines every service anew.
+        let mut defined = BTreeSet::new();
+        loop {
+            let apps = services.borrow_and_update().clone();
+            let delay = match self.reconcile(&apps, &mut defined, ingress).await {
+                Ok(false) => return,
+                Ok(true) => {
+                    backoff = Backoff::default();
+                    self.record_error(None);
+                    RECHECK_INTERVAL
+                }
+                Err(error) => {
+                    let delay = backoff.delay(None, Duration::ZERO);
+                    let message = format!("serve the Apps on the tailnet: {error:#}");
+                    eprintln!("organismd: {message}; retrying in {}s", delay.as_secs_f64());
+                    self.record_error(Some(message));
+                    delay
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                changed = services.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One pass: defines each live App's service that isn't yet, stops
+    /// advertising what is going away, serves exactly the defined services,
+    /// and then advertises them. An App whose definition fails is neither
+    /// served nor advertised, and fails the pass so it is retried. `false`
+    /// when the node needs to join again.
+    async fn reconcile(
+        &self,
+        apps: &BTreeSet<String>,
+        defined: &mut BTreeSet<String>,
+        ingress: SocketAddr,
+    ) -> anyhow::Result<bool> {
+        let status = self.local.status().await?;
+        match status.backend_state.as_str() {
+            "Running" => {}
+            "NeedsLogin" | "Stopped" => return Ok(false),
+            other => bail!("tailscaled is {other}"),
+        }
+        let suffix = status.magic_dns_suffix;
+        if suffix.is_empty() {
+            bail!("the node has no MagicDNS suffix yet");
+        }
+        self.diagnostics.lock().unwrap().magic_dns_suffix = Some(suffix.clone());
+
+        defined.retain(|app| apps.contains(app));
+        let undefined: Vec<&String> = apps.iter().filter(|app| !defined.contains(*app)).collect();
+        let mut failures = Vec::new();
+        for app in undefined {
+            match self
+                .api
+                .define(app, &self.organism_id, &self.config.service_tags)
+                .await
+            {
+                Ok(()) => {
+                    println!("organismd: defined Tailscale Service {}", service_name(app));
+                    defined.insert(app.clone());
+                }
+                Err(error) => failures.push(format!("{error:#}")),
+            }
+        }
+
+        let wanted: BTreeSet<String> = defined.iter().map(|app| service_name(app)).collect();
+        let advertised = self.local.advertised().await?;
+        let kept: BTreeSet<String> = advertised.intersection(&wanted).cloned().collect();
+        if kept != advertised {
+            self.local.advertise(&kept).await?;
+        }
+        let (etag, current) = self.local.serve_config().await?;
+        let config = serve_config(defined, &suffix, ingress);
+        if current != config {
+            self.local
+                .set_serve_config(&config, etag.as_deref())
+                .await?;
+        }
+        if kept != wanted {
+            self.local.advertise(&wanted).await?;
+            println!(
+                "organismd: advertising {}",
+                wanted.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        if !failures.is_empty() {
+            bail!("{}", failures.join("; "));
+        }
+        Ok(true)
     }
 
     fn spawn(&self) -> anyhow::Result<Child> {
@@ -492,8 +651,51 @@ impl Tailscaled {
     }
 }
 
-/// SIGTERM, then SIGKILL if `tailscaled` outlives [`STOP_GRACE`].
-async fn terminate(child: &mut Child) {
+/// The service name of the App `app`.
+fn service_name(app: &str) -> String {
+    format!("svc:{app}")
+}
+
+/// What a service's `comment` says when organismd defined it for `app` of
+/// the Organism `organism_id`.
+fn ownership_marker(organism_id: &str, app: &str) -> String {
+    format!("organismd: Organism {organism_id}, App {app}")
+}
+
+/// The serve config that serves each App's service over HTTPS on 443,
+/// proxying to Ingress, and nothing else.
+fn serve_config(apps: &BTreeSet<String>, suffix: &str, ingress: SocketAddr) -> Value {
+    if apps.is_empty() {
+        return json!({});
+    }
+    let proxy = format!("http://{}", reachable(ingress));
+    let services: serde_json::Map<String, Value> = apps
+        .iter()
+        .map(|app| {
+            let web = json!({ format!("{app}.{suffix}:443"): { "Handlers": { "/": { "Proxy": proxy } } } });
+            (
+                service_name(app),
+                json!({ "TCP": { "443": { "HTTPS": true } }, "Web": web }),
+            )
+        })
+        .collect();
+    json!({ "Services": services })
+}
+
+/// `address` with an unspecified IP replaced by loopback, so `tailscaled`
+/// can connect to it.
+fn reachable(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, address.port())
+}
+
+/// SIGTERM, then SIGKILL if `tailscaled` outlives [`STOP_GRACE`] or `kill`
+/// fires first, as it does when the lease is lost mid-stop.
+async fn terminate(child: &mut Child, kill: &CancellationToken) {
     if let Some(pid) = child.id() {
         // SAFETY: kill has no memory-safety preconditions, and the child
         // isn't reaped yet, so its pid is still its own.
@@ -501,11 +703,15 @@ async fn terminate(child: &mut Child) {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
     }
-    if tokio::time::timeout(STOP_GRACE, child.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.kill().await;
+    tokio::select! {
+        exited = tokio::time::timeout(STOP_GRACE, child.wait()) => {
+            if exited.is_err() {
+                let _ = child.kill().await;
+            }
+        }
+        () = kill.cancelled() => {
+            let _ = child.kill().await;
+        }
     }
 }
 
@@ -578,32 +784,101 @@ struct SelfNode {
     tags: Option<Vec<String>>,
 }
 
+/// The parts of LocalAPI `GET /localapi/v0/prefs` organismd reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct LocalPrefs {
+    #[serde(default)]
+    advertise_services: Option<Vec<String>>,
+}
+
 impl LocalApi {
     async fn status(&self) -> anyhow::Result<LocalStatus> {
-        let body = self
-            .request(Method::GET, "/localapi/v0/status", None)
+        let (_, body) = self
+            .request(Method::GET, "/localapi/v0/status", &[], None)
             .await?;
         serde_json::from_slice(&body).context("decode tailscaled's status")
     }
 
-    async fn post(&self, path: &str, body: serde_json::Value) -> anyhow::Result<Bytes> {
-        self.request(Method::POST, path, Some(body.to_string().into()))
-            .await
+    async fn post(&self, path: &str, body: Value) -> anyhow::Result<Bytes> {
+        let (_, body) = self
+            .request(Method::POST, path, &[], Some(body.to_string().into()))
+            .await?;
+        Ok(body)
+    }
+
+    /// The services the node advertises.
+    async fn advertised(&self) -> anyhow::Result<BTreeSet<String>> {
+        let (_, body) = self
+            .request(Method::GET, "/localapi/v0/prefs", &[], None)
+            .await?;
+        let prefs: LocalPrefs =
+            serde_json::from_slice(&body).context("decode tailscaled's prefs")?;
+        Ok(prefs
+            .advertise_services
+            .unwrap_or_default()
+            .into_iter()
+            .collect())
+    }
+
+    /// Advertises exactly `services`.
+    async fn advertise(&self, services: &BTreeSet<String>) -> anyhow::Result<()> {
+        let body = json!({ "AdvertiseServices": services, "AdvertiseServicesSet": true });
+        self.request(
+            Method::PATCH,
+            "/localapi/v0/prefs",
+            &[],
+            Some(body.to_string().into()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The serve config and its `Etag`.
+    async fn serve_config(&self) -> anyhow::Result<(Option<String>, Value)> {
+        let (headers, body) = self
+            .request(Method::GET, "/localapi/v0/serve-config", &[], None)
+            .await?;
+        let etag = headers
+            .get(hyper::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let config: Value =
+            serde_json::from_slice(&body).context("decode tailscaled's serve config")?;
+        // An empty config may read as null.
+        Ok((etag, if config.is_null() { json!({}) } else { config }))
+    }
+
+    /// Replaces the serve config, unless it changed since it read as `etag`.
+    async fn set_serve_config(&self, config: &Value, etag: Option<&str>) -> anyhow::Result<()> {
+        let headers: Vec<(HeaderName, String)> = etag
+            .map(|etag| (hyper::header::IF_MATCH, etag.to_string()))
+            .into_iter()
+            .collect();
+        self.request(
+            Method::POST,
+            "/localapi/v0/serve-config",
+            &headers,
+            Some(config.to_string().into()),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn request(
         &self,
         method: Method,
         path: &str,
+        headers: &[(HeaderName, String)],
         body: Option<Bytes>,
-    ) -> anyhow::Result<Bytes> {
+    ) -> anyhow::Result<(HeaderMap, Bytes)> {
         check_socket_owner(&self.socket, true)?;
         let stream = UnixStream::connect(&self.socket)
             .await
             .with_context(|| format!("connect to tailscaled at {}", self.socket.display()))?;
-        let (status, body) = tokio::time::timeout(
+        let (status, headers, body) = tokio::time::timeout(
             LOCALAPI_TIMEOUT,
-            crate::http::request(stream, method, LOCALAPI_HOST, path, body),
+            crate::http::request_with(stream, method, LOCALAPI_HOST, path, headers, body),
         )
         .await
         .with_context(|| format!("tailscaled didn't answer {path} in time"))??;
@@ -613,7 +888,7 @@ impl LocalApi {
                 String::from_utf8_lossy(&body).trim()
             );
         }
-        Ok(body)
+        Ok((headers, body))
     }
 }
 
@@ -622,11 +897,22 @@ struct Api {
     http: reqwest::Client,
     base: String,
     secret: Secret,
+    /// The latest access token and when organismd stops using it.
+    token: Mutex<Option<(Secret, Instant)>>,
 }
 
 #[derive(Deserialize)]
 struct Token {
     access_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+/// The parts of a Tailscale Service definition organismd reads.
+#[derive(Deserialize)]
+struct Service {
+    #[serde(default)]
+    comment: String,
 }
 
 #[derive(Deserialize)]
@@ -635,8 +921,14 @@ struct Key {
 }
 
 impl Api {
-    /// A single-use, pre-authorized auth key carrying the node's tags.
-    async fn mint_key(&self, config: &TailscaleConfig) -> anyhow::Result<Secret> {
+    /// An access token for the OAuth client, reused until shortly before it
+    /// expires.
+    async fn token(&self) -> anyhow::Result<Secret> {
+        if let Some((token, until)) = &*self.token.lock().unwrap() {
+            if Instant::now() < *until {
+                return Ok(token.clone());
+            }
+        }
         // The client secret alone identifies the client; no client id.
         let form = format!(
             "client_secret={}",
@@ -654,6 +946,16 @@ impl Api {
                     .body(form),
             )
             .await?;
+        let lifetime = Duration::from_secs(token.expires_in.unwrap_or(3600));
+        let until = Instant::now() + lifetime.saturating_sub(TOKEN_MARGIN);
+        let token = Secret(token.access_token);
+        *self.token.lock().unwrap() = Some((token.clone(), until));
+        Ok(token)
+    }
+
+    /// A single-use, pre-authorized auth key carrying the node's tags.
+    async fn mint_key(&self, config: &TailscaleConfig) -> anyhow::Result<Secret> {
+        let token = self.token().await?;
         let body = json!({
             "capabilities": {
                 "devices": {
@@ -673,7 +975,7 @@ impl Api {
                 "mint an auth key",
                 self.http
                     .post(format!("{}/api/v2/tailnet/-/keys", self.base))
-                    .bearer_auth(token.access_token)
+                    .bearer_auth(&token.0)
                     .header("Content-Type", "application/json")
                     .body(body.to_string()),
             )
@@ -681,11 +983,72 @@ impl Api {
         Ok(Secret(key.key))
     }
 
+    /// Defines the service of the App `app` with `tags` and organismd's
+    /// ownership marker. A service of that name that organismd didn't
+    /// define is left alone.
+    async fn define(&self, app: &str, organism_id: &str, tags: &[String]) -> anyhow::Result<()> {
+        let name = service_name(app);
+        let marker = ownership_marker(organism_id, app);
+        let token = self.token().await?;
+        let url = format!("{}/api/v2/tailnet/-/services/{name}", self.base);
+        let what = format!("read Tailscale Service {name}");
+        let (status, body) = self
+            .exchange(&what, self.http.get(&url).bearer_auth(&token.0))
+            .await?;
+        if status.is_success() {
+            let existing: Service = serde_json::from_slice(&body)
+                .with_context(|| format!("{what}: decode the Tailscale API's answer"))?;
+            if existing.comment != marker {
+                bail!(
+                    "Tailscale Service {name} exists and organismd didn't define it; leaving it alone"
+                );
+            }
+        } else if status != reqwest::StatusCode::NOT_FOUND {
+            bail!(
+                "{what}: the Tailscale API answered {status}: {}",
+                excerpt(&body)
+            );
+        }
+        let definition = json!({
+            "name": name,
+            "comment": marker,
+            "ports": ["tcp:443"],
+            "tags": tags,
+        });
+        let _: Value = self
+            .send(
+                &format!("define Tailscale Service {name}"),
+                self.http
+                    .put(&url)
+                    .bearer_auth(&token.0)
+                    .header("Content-Type", "application/json")
+                    .body(definition.to_string()),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn send<T: for<'de> Deserialize<'de>>(
         &self,
         what: &str,
         request: reqwest::RequestBuilder,
     ) -> anyhow::Result<T> {
+        let (status, body) = self.exchange(what, request).await?;
+        if !status.is_success() {
+            bail!(
+                "{what}: the Tailscale API answered {status}: {}",
+                excerpt(&body)
+            );
+        }
+        serde_json::from_slice(&body)
+            .with_context(|| format!("{what}: decode the Tailscale API's answer"))
+    }
+
+    async fn exchange(
+        &self,
+        what: &str,
+        request: reqwest::RequestBuilder,
+    ) -> anyhow::Result<(reqwest::StatusCode, Bytes)> {
         let response = request
             .send()
             .await
@@ -695,14 +1058,17 @@ impl Api {
             .bytes()
             .await
             .with_context(|| format!("{what}: read the Tailscale API's answer"))?;
-        if !status.is_success() {
-            let text = String::from_utf8_lossy(&body);
-            let text: String = text.trim().chars().take(500).collect();
-            bail!("{what}: the Tailscale API answered {status}: {text}");
-        }
-        serde_json::from_slice(&body)
-            .with_context(|| format!("{what}: decode the Tailscale API's answer"))
+        Ok((status, body))
     }
+}
+
+/// The start of an answer's body, for an error message.
+fn excerpt(body: &[u8]) -> String {
+    String::from_utf8_lossy(body)
+        .trim()
+        .chars()
+        .take(500)
+        .collect()
 }
 
 #[cfg(test)]

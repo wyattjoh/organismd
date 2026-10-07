@@ -387,7 +387,8 @@ impl Supervisor {
         self
     }
 
-    /// Reports the tailnet node in status.
+    /// Reports the tailnet node in status, gives each live App a Tailscale
+    /// Service on it, and routes each App's service name to it.
     pub fn with_tailscale(mut self, tailscale: Option<Arc<Tailscaled>>) -> Self {
         self.tailscale = tailscale;
         self
@@ -448,6 +449,7 @@ impl Supervisor {
                 if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
                     entry.stored = Some(stored);
                 }
+                self.publish_services();
             }
             Err(_) => {
                 let deleted = Record {
@@ -534,6 +536,7 @@ impl Supervisor {
                 }
             }
         }
+        self.publish_services();
     }
 
     /// Starts the Nodes of the App its record names and tracks them. A
@@ -719,12 +722,20 @@ impl Supervisor {
         self.apps.lock().unwrap().get(name).map(Entry::view)
     }
 
-    /// Picks the Node that serves the next request for `host`: the newest
-    /// App claiming it wins, and its healthy Nodes take turns.
+    /// Picks the Node that serves the next request for `host`: an App's
+    /// service name always goes to that App, whatever Hosts others claim;
+    /// otherwise the newest App claiming it wins. The App's healthy Nodes
+    /// take turns.
     pub fn route(&self, host: &str) -> Route {
+        let service = (self.tailscale.as_ref()).and_then(|tailscale| tailscale.service_app(host));
         let apps = self.apps.lock().unwrap();
-        let Some(&entry) = claimants(&apps, host).last() else {
-            return Route::Unknown;
+        let entry = match service.and_then(|app| apps.get(app)) {
+            Some(entry) if entry.deletion == Deletion::Live => entry,
+            Some(_) => return Route::Unknown,
+            None => match claimants(&apps, host).last() {
+                Some(&entry) => entry,
+                None => return Route::Unknown,
+            },
         };
         let healthy: Vec<_> = entry.nodes.iter().filter(|node| node.healthy()).collect();
         if healthy.is_empty() {
@@ -732,6 +743,18 @@ impl Supervisor {
         }
         let turn = entry.next_node.fetch_add(1, Ordering::Relaxed);
         Route::Node(Arc::clone(healthy[turn % healthy.len()]))
+    }
+
+    /// Tells the tailnet node which Apps are live, so each, and only those,
+    /// has a service. Called without the `apps` lock held.
+    fn publish_services(&self) {
+        let Some(tailscale) = &self.tailscale else {
+            return;
+        };
+        let apps = live(&self.apps.lock().unwrap())
+            .map(|app| app.name.clone())
+            .collect();
+        tailscale.set_services(apps);
     }
 
     /// Every running Node of every App.
@@ -832,6 +855,7 @@ impl Supervisor {
             )
         };
         self.changed.notify_one();
+        self.publish_services();
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
         // Read after the Commit ends: no Node is replaced once deleting is set.
         let Some((record, nodes)) = self.apps.lock().unwrap().get(name).map(|entry| {
@@ -892,6 +916,7 @@ impl Supervisor {
                 }
             }
             self.changed.notify_one();
+            self.publish_services();
             return Err(error);
         }
         // Every Node goes at once and the Prefix with them, so there is no
@@ -917,6 +942,7 @@ impl Supervisor {
             apps.remove(name);
         }
         self.changed.notify_one();
+        self.publish_services();
         // The App is gone either way; the answer says whether the deploy
         // that asked still held its lease.
         state::check(claim.as_ref()).await.map_err(|refused| match refused {

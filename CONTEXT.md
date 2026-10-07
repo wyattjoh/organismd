@@ -117,3 +117,11 @@ _Avoid_: API key, Tailscale token
 **Auth key**:
 A single-use, pre-authorized key carrying the node's tags, minted from the Client secret when the Tailnet node has no state, and consumed by that one join.
 _Avoid_: join token, login key
+
+**Service**:
+An App's Tailscale Service, `svc:<app name>`, which organismd defines, serves from the Tailnet node by proxying to Ingress, and advertises, in that order; its comment is organismd's ownership marker naming the Organism and App.
+_Avoid_: VIP service, tailnet App, endpoint
+
+**Service name**:
+`<app name>.<MagicDNS suffix>`, the Host that Serve sends for an App's Service and that Ingress always routes to that App, alongside its declared Hosts.
+_Avoid_: tailnet Host, MagicDNS name

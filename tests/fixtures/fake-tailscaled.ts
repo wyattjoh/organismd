@@ -7,6 +7,9 @@
 // state is NeedsLogin until `start` gives it a `tskey-auth-` key and
 // `login-interactive` logs in with it, as the real daemon does; a raw
 // `tskey-client-` secret is refused the way the real daemon refuses it.
+// The serve config (guarded by its `Etag`) and the advertised services
+// persist in `--statedir` too; each write is logged with a wall-clock time
+// in milliseconds, `at`, to order it against the fake Tailscale API.
 
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -51,6 +54,24 @@ let node: Node | undefined = existsSync(stateFile)
   ? (JSON.parse(readFileSync(stateFile, "utf8")) as Node)
   : undefined;
 let pending: { authKey: string; hostname: string; tags: string[] } | undefined;
+
+/**
+ * What the fake persists of the node's serving: its serve config and the
+ * services it advertises.
+ */
+type Serving = {
+  config: Record<string, unknown>;
+  advertise: string[];
+};
+
+const servingFile = join(flag("statedir"), "fake-serving.json");
+let serving: Serving = existsSync(servingFile)
+  ? (JSON.parse(readFileSync(servingFile, "utf8")) as Serving)
+  : { config: {}, advertise: [] };
+const saveServing = (): void => writeFileSync(servingFile, JSON.stringify(serving));
+const etag = (): string =>
+  `"${new Bun.CryptoHasher("sha256").update(JSON.stringify(serving.config)).digest("hex")}"`;
+const now = (): number => performance.timeOrigin + performance.now();
 
 log({ event: "spawn", args, home: process.env.HOME, env: Object.keys(process.env) });
 
@@ -98,6 +119,39 @@ Bun.serve({
         writeFileSync(stateFile, JSON.stringify(node));
       }
       return new Response(null, { status: 204 });
+    }
+    if (request.method === "POST" && path === "/localapi/v0/logout") {
+      log({ event: "logout" });
+      node = undefined;
+      rmSync(stateFile, { force: true });
+      return new Response(null, { status: 204 });
+    }
+    if (request.method === "GET" && path === "/localapi/v0/serve-config") {
+      return Response.json(serving.config, { headers: { Etag: etag() } });
+    }
+    if (request.method === "POST" && path === "/localapi/v0/serve-config") {
+      if (request.headers.get("if-match") !== etag()) {
+        return new Response("etag mismatch", { status: 412 });
+      }
+      serving.config = (await request.json()) as Record<string, unknown>;
+      saveServing();
+      log({ event: "serve-config", config: serving.config, at: now() });
+      return new Response(null, { status: 200 });
+    }
+    if (request.method === "GET" && path === "/localapi/v0/prefs") {
+      return Response.json({ WantRunning: node !== undefined, AdvertiseServices: serving.advertise });
+    }
+    if (request.method === "PATCH" && path === "/localapi/v0/prefs") {
+      const body = (await request.json()) as {
+        AdvertiseServices: string[] | null;
+        AdvertiseServicesSet: boolean;
+      };
+      if (body.AdvertiseServicesSet) {
+        serving.advertise = body.AdvertiseServices ?? [];
+        saveServing();
+      }
+      log({ event: "advertise", services: serving.advertise, at: now() });
+      return Response.json({ AdvertiseServices: serving.advertise });
     }
     return new Response("not found", { status: 404 });
   },

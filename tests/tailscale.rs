@@ -1,9 +1,11 @@
 //! organismd joins a tailnet through a `tailscaled` it runs itself, here a
 //! fake one serving a fake LocalAPI, with auth keys minted from a fake
-//! Tailscale API. No test reaches a real tailnet.
+//! Tailscale API, and gives each live App a Tailscale Service there that
+//! Ingress routes to the App. No test reaches a real tailnet.
 
 mod harness;
 
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -244,6 +246,43 @@ fn a_failed_key_mint_is_retried_and_reported() {
 }
 
 #[test]
+fn a_node_logged_out_under_a_running_tailscaled_joins_again() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    let tailscale = running(&daemon, None);
+
+    let socket = fake.events_named("spawn")[0]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|arg| arg.as_str().unwrap().strip_prefix("--socket="))
+        .unwrap()
+        .to_string();
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    write!(
+        stream,
+        "POST /localapi/v0/logout HTTP/1.1\r\nHost: local-tailscaled.sock\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+
+    // The next reconcile, here one an App's create prompts, finds the node
+    // needing a login and joins it again with a fresh key.
+    create(&daemon, "shop", &["shop.example"]);
+    wait_serving(data.path(), &["svc:shop"]);
+    assert_eq!(api.keys().len(), 2);
+    assert!(daemon.logs().contains("the node left the tailnet"));
+    assert_eq!(pid(&running(&daemon, None)), pid(&tailscale));
+}
+
+#[test]
 fn losing_the_lease_kills_tailscaled() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -352,4 +391,335 @@ fn an_organism_without_tailscale_needs_no_tailscaled() {
     let output = daemon.organismctl(&["status"]);
     let printed = String::from_utf8_lossy(&output.stdout);
     assert!(!printed.contains("Tailscale"), "{printed}");
+}
+
+/// The fake's MagicDNS suffix.
+const SUFFIX: &str = "fake-tailnet.ts.net";
+
+fn create(daemon: &Daemon, name: &str, hosts: &[&str]) {
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": name, "hosts": hosts })),
+    );
+    assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
+}
+
+/// The services the fake advertises after its latest change.
+fn advertised(fake: &FakeTailscaled) -> Vec<String> {
+    fake.events_named("advertise")
+        .last()
+        .map(|event| {
+            event["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|service| service.as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn wait_advertised(fake: &FakeTailscaled, services: &[&str]) {
+    wait_until(
+        &format!("tailscaled to advertise {services:?}"),
+        JOIN_TIMEOUT,
+        || (advertised(fake) == services).then_some(()),
+    );
+}
+
+/// The serve config that serves `apps` through the Ingress at `ingress`.
+fn serve_config(apps: &[&str], ingress: &str) -> Value {
+    let services: serde_json::Map<String, Value> = apps
+        .iter()
+        .map(|app| {
+            (
+                format!("svc:{app}"),
+                json!({
+                    "TCP": { "443": { "HTTPS": true } },
+                    "Web": { format!("{app}.{SUFFIX}:443"): {
+                        "Handlers": { "/": { "Proxy": format!("http://{ingress}") } }
+                    } },
+                }),
+            )
+        })
+        .collect();
+    json!({ "Services": services })
+}
+
+/// When the fake Tailscale API first defined `service`.
+fn defined_at(api: &FakeTailscaleApi, service: &str) -> f64 {
+    api.defines()
+        .iter()
+        .find(|(definition, _)| definition["name"] == service)
+        .map(|(_, at)| *at)
+        .unwrap_or_else(|| panic!("{service} was never defined"))
+}
+
+/// When the fake first served, then first advertised, `service`.
+fn served_and_advertised_at(fake: &FakeTailscaled, service: &str) -> (f64, f64) {
+    let first = |name: &str, holds: &dyn Fn(&Value) -> bool| {
+        fake.events_named(name)
+            .iter()
+            .find(|event| holds(event))
+            .and_then(|event| event["at"].as_f64())
+            .unwrap_or_else(|| panic!("{service} never had a {name}"))
+    };
+    let served = first("serve-config", &|event| {
+        event["config"]["Services"].get(service).is_some()
+    });
+    let advertised = first("advertise", &|event| {
+        event["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == service)
+    });
+    (served, advertised)
+}
+
+#[test]
+fn defines_serves_then_advertises_each_apps_service() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    let organism = daemon.request("GET", "/status", None).1["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ingress = daemon.ingress_address();
+
+    create(&daemon, "shop", &["shop.example"]);
+    wait_advertised(&fake, &["svc:shop"]);
+    assert_eq!(
+        api.service("svc:shop").unwrap(),
+        json!({
+            "name": "svc:shop",
+            "comment": format!("organismd: Organism {organism}, App shop"),
+            "ports": ["tcp:443"],
+            "tags": ["tag:organism-svc"],
+        })
+    );
+    let configs = fake.events_named("serve-config");
+    assert_eq!(
+        configs.last().unwrap()["config"],
+        serve_config(&["shop"], &ingress)
+    );
+    let defined = defined_at(&api, "svc:shop");
+    let (served, advertised_at) = served_and_advertised_at(&fake, "svc:shop");
+    assert!(
+        defined < served && served < advertised_at,
+        "defined {defined}, served {served}, advertised {advertised_at}"
+    );
+
+    // A failed definition is retried, and the service is neither served
+    // nor advertised before it exists.
+    api.fail_defines(1);
+    create(&daemon, "cart", &["cart.example"]);
+    wait_advertised(&fake, &["svc:cart", "svc:shop"]);
+    assert!(daemon.logs().contains("fake services outage"));
+    let defined = defined_at(&api, "svc:cart");
+    let (served, advertised_at) = served_and_advertised_at(&fake, "svc:cart");
+    assert!(
+        defined < served && served < advertised_at,
+        "defined {defined}, served {served}, advertised {advertised_at}"
+    );
+    assert_eq!(
+        fake.events_named("serve-config").last().unwrap()["config"],
+        serve_config(&["cart", "shop"], &ingress)
+    );
+
+    // A service of the App's name that organismd didn't define is left
+    // alone, and never served or advertised.
+    let theirs = json!({
+        "name": "svc:taken",
+        "comment": "someone else's",
+        "ports": ["tcp:443"],
+        "tags": ["tag:other"],
+    });
+    api.put_service(theirs.clone());
+    create(&daemon, "taken", &["taken.example"]);
+    daemon.wait_for_log(
+        "svc:taken exists and organismd didn't define it",
+        JOIN_TIMEOUT,
+    );
+    assert_eq!(api.service("svc:taken").unwrap(), theirs);
+    assert_eq!(advertised(&fake), ["svc:cart", "svc:shop"]);
+    assert!(
+        fake.events_named("serve-config")
+            .iter()
+            .all(|event| event["config"]["Services"].get("svc:taken").is_none())
+    );
+}
+
+/// What the fake persists of its serving, in the node state of `data`.
+fn serving_file(data: &Path) -> std::path::PathBuf {
+    data.join("tailscale").join("fake-serving.json")
+}
+
+/// Waits until the node whose state is in `data` advertises `services`,
+/// returning what it serves.
+fn wait_serving(data: &Path, services: &[&str]) -> Value {
+    wait_until(
+        &format!("the node to advertise {services:?}"),
+        JOIN_TIMEOUT,
+        || {
+            let serving = std::fs::read_to_string(serving_file(data)).ok()?;
+            let serving: Value = serde_json::from_str(&serving).ok()?;
+            (serving["advertise"] == json!(services)).then(|| serving["config"].clone())
+        },
+    )
+}
+
+#[test]
+fn every_start_serves_the_live_apps_and_nothing_else() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+
+    // An App created before the Organism joined a tailnet.
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            data_dir: Some(data.path().to_path_buf()),
+            ..DaemonConfig::default()
+        },
+    );
+    create(&daemon, "shop", &["shop.example"]);
+    daemon.stop();
+
+    // gets its service at the next start.
+    let mut daemon =
+        harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    wait_serving(data.path(), &["svc:shop"]);
+    daemon.stop();
+
+    // A restart serves and advertises the App again, and drops whatever
+    // else the node served or advertised meanwhile, without a new key.
+    let stray = json!({
+        "config": {
+            "TCP": { "80": { "HTTP": true } },
+            "Services": { "svc:stray": { "TCP": { "443": { "HTTPS": true } } } },
+        },
+        "advertise": ["svc:stray"],
+    });
+    std::fs::write(serving_file(data.path()), stray.to_string()).unwrap();
+    let mut daemon =
+        harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    let config = wait_serving(data.path(), &["svc:shop"]);
+    assert_eq!(config, serve_config(&["shop"], &daemon.ingress_address()));
+    assert_eq!(api.keys().len(), 1);
+    daemon.stop();
+
+    // A daemon on another host, a node of its own, takes the bucket over
+    // and serves the App too.
+    let other = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), other.path()));
+    let config = wait_serving(other.path(), &["svc:shop"]);
+    assert_eq!(config, serve_config(&["shop"], &daemon.ingress_address()));
+    assert_eq!(api.keys().len(), 2);
+}
+
+/// A Worker answering with `name` and the Host it saw, and echoing on a
+/// WebSocket.
+fn worker(name: &str) -> Value {
+    let module = format!(
+        r#"
+export default {{
+  async fetch(request) {{
+    if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {{
+      const pair = new WebSocketPair();
+      pair[1].accept();
+      pair[1].addEventListener("message", (event) => pair[1].send(`{name}: ${{event.data}}`));
+      return new Response(null, {{ status: 101, webSocket: pair[0] }});
+    }}
+    return new Response(`{name} ${{request.headers.get("Host")}}`);
+  }},
+}};
+"#
+    );
+    json!({
+        "module": { "name": "worker.js", "content": module },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+fn deploy(daemon: &Daemon, name: &str, hosts: &[&str]) {
+    create(daemon, name, hosts);
+    let (status, body) = daemon.request("POST", "/artifacts", Some(worker(name)));
+    assert_eq!(status, 201, "stage: {body}");
+    let (status, body) = daemon.request(
+        "POST",
+        &format!("/apps/{name}/commit"),
+        Some(json!({ "artifact": body["id"] })),
+    );
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+}
+
+#[test]
+fn each_service_name_reaches_only_its_own_app() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+
+    let shop = format!("shop.{SUFFIX}");
+    deploy(&daemon, "shop", &["shop.example"]);
+    // Created later, so it would win a Host both declared.
+    deploy(&daemon, "evil", &["evil.example", &shop]);
+    wait_advertised(&fake, &["svc:evil", "svc:shop"]);
+
+    let answer = |host: &str| {
+        wait_until(&format!("{host} to answer"), JOIN_TIMEOUT, || {
+            let (status, body) = daemon.ingress(host, "/");
+            (status == 200).then_some(body)
+        })
+    };
+    assert_eq!(answer(&shop), format!("shop {shop}"));
+    assert_eq!(
+        answer(&format!("evil.{SUFFIX}")),
+        format!("evil evil.{SUFFIX}")
+    );
+    assert_eq!(answer("shop.example"), "shop shop.example");
+
+    // WebSockets too.
+    let stream = std::net::TcpStream::connect(daemon.ingress_address()).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let request = tungstenite::http::Request::builder()
+        .uri(format!("ws://{shop}/"))
+        .header("Host", &shop)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tungstenite::handshake::client::generate_key(),
+        )
+        .body(())
+        .unwrap();
+    let (mut socket, response) = tungstenite::client(request, stream).expect("upgrade");
+    assert_eq!(response.status(), 101);
+    socket.send(tungstenite::Message::text("hi")).unwrap();
+    let answer = loop {
+        match socket.read().expect("read the answer") {
+            tungstenite::Message::Text(text) => break text.to_string(),
+            tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) => {}
+            other => panic!("expected a text answer, got {other:?}"),
+        }
+    };
+    assert_eq!(answer, "shop: hi");
 }

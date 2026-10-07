@@ -55,15 +55,23 @@ An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged no
 "tailscale": {
   "hostname": "organism",       // the node's hostname; default "organism"
   "tags": ["tag:organism"],     // the node's tags; default ["tag:organism"]
+  "serviceTags": ["tag:organism-svc"], // each App's service tags; default ["tag:organism-svc"]
 }
 ```
 
 Put an OAuth client secret with the `auth_keys` and `services` scopes, whose client holds the node's tags, in `ORGANISM_TAILSCALE_CLIENT_SECRET` (never the config file). organismd refuses to start without it. When the node has no state, organismd exchanges the secret for a token, mints a single-use, pre-authorized auth key carrying the tags, and joins with it; `tailscaled` never sees the secret. The node's state lives in `<dataDir>/tailscale`, so a restart rejoins as the same device without minting a key. `tailscaled` runs with `--no-logs-no-support` and its LocalAPI socket is `$XDG_RUNTIME_DIR/organism-<hash>.sock` (else `/tmp/organism-<hash>.sock`); if that path is too long for a Unix socket, organismd refuses to start and names it. `tailscaled` runs only while organismd holds the Bucket lease, and is restarted with backoff if it exits. `organismctl status` shows the node's state, name, tags and MagicDNS suffix. The hostname and tags apply when the node joins; change them for an existing node by removing its state.
 
-The tailnet policy must let the client mint the node's tag, which a tag it holds must own:
+Each live App gets a [Tailscale Service](https://tailscale.com/docs/features/tailscale-services) named `svc:<app name>`, reachable at `https://<app>.<tailnet>.ts.net` once the tailnet approves the node as its host. organismd defines the service through the Tailscale API (HTTPS on 443, the `serviceTags`, and a comment naming the Organism and App, which marks it as organismd's), serves it from `tailscaled` by proxying to Ingress, and only then advertises it. Ingress routes `<app>.<MagicDNS suffix>` to that App alongside its declared Hosts, whatever Hosts other Apps declare, WebSockets included. organismd does this at every start, after every create or delete, and every 30 seconds, so every App's service comes back after a restart or on another host that takes the bucket over, and nothing else stays in the node's serve config or advertised services. A service of an App's name that organismd didn't define is left alone. The first request to a new service can take about 20 seconds while its certificate is issued.
+
+The tailnet policy must let the client mint the node's tag and apply the service tags, which a tag it holds must own, approve the node as the services' host, and let members reach them:
 
 ```jsonc
-"tagOwners": { "tag:organism": ["tag:organism"] }
+"tagOwners": {
+  "tag:organism": ["tag:organism"],
+  "tag:organism-svc": ["tag:organism"]
+},
+"autoApprovers": { "services": { "tag:organism-svc": ["tag:organism"] } },
+"grants": [{ "src": ["autogroup:member"], "dst": ["tag:organism-svc"], "ip": ["443"] }]
 ```
 
 **Losing the node's state (the data directory, or `<dataDir>/tailscale`) makes the next start join as a new device.** The old device is tagged and not ephemeral, so it stays in the tailnet, offline, and the new one's hostname gains a `-N` suffix. organismd can't delete it (the client has no `devices:core` scope); remove the stale device in the Tailscale admin console's Machines page, then rename the new one if you want the plain hostname back.
