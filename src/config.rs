@@ -181,6 +181,11 @@ pub struct TailscaleConfig {
     /// the API has no Tailscale Service. No App may take this name.
     #[serde(default)]
     pub api_service: Option<String>,
+    /// The API Service's tags, required with `apiService` and kept apart
+    /// from `serviceTags`, so the tailnet's grants to the API are separate
+    /// from its grants to the Apps; a tag the node holds must own them.
+    #[serde(default)]
+    pub api_service_tags: Option<Vec<String>>,
 }
 
 impl TailscaleConfig {
@@ -219,6 +224,21 @@ impl TailscaleConfig {
             bail!(
                 "tailscale.apiService: {name:?} is not a valid service name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit"
             );
+        }
+        match (&self.api_service, &self.api_service_tags) {
+            (Some(_), None) => bail!(
+                "tailscale.apiServiceTags: must be set with apiService, so the tailnet grants access to the API apart from the Apps"
+            ),
+            (None, Some(_)) => bail!("tailscale.apiServiceTags: is set, but apiService is not"),
+            (_, Some(tags)) if tags.is_empty() => {
+                bail!("tailscale.apiServiceTags: must name at least one tag")
+            }
+            (_, Some(tags)) => {
+                if let Some(tag) = tags.iter().find(|tag| !valid_tag(tag)) {
+                    bail!("tailscale.apiServiceTags: {tag:?} is not a tag; use the form tag:name");
+                }
+            }
+            (None, None) => {}
         }
         Ok(())
     }
@@ -534,6 +554,7 @@ mod tests {
         assert_eq!(tailscale.service_tags, ["tag:organism-svc"]);
         assert_eq!(tailscale.api_url, "https://api.tailscale.com");
         assert_eq!(tailscale.api_service, None);
+        assert_eq!(tailscale.api_service_tags, None);
         for (tailscale, field) in [
             (r#"{ "hostname": "my_host" }"#, "hostname"),
             (r#"{ "hostname": "-host" }"#, "hostname"),
@@ -543,9 +564,25 @@ mod tests {
             (r#"{ "serviceTags": [] }"#, "serviceTags"),
             (r#"{ "serviceTags": ["svc"] }"#, "serviceTags"),
             (r#"{ "apiUrl": "api.tailscale.com" }"#, "apiUrl"),
-            (r#"{ "apiService": "Organism_API" }"#, "apiService"),
+            (
+                r#"{ "apiService": "Organism_API", "apiServiceTags": ["tag:api"] }"#,
+                "apiService",
+            ),
+            (r#"{ "apiService": "organism-api" }"#, "apiServiceTags"),
+            (r#"{ "apiServiceTags": ["tag:api"] }"#, "apiServiceTags"),
+            (
+                r#"{ "apiService": "organism-api", "apiServiceTags": [] }"#,
+                "apiServiceTags",
+            ),
+            (
+                r#"{ "apiService": "organism-api", "apiServiceTags": ["api"] }"#,
+                "apiServiceTags",
+            ),
             // api.listen isn't set.
-            (r#"{ "apiService": "organism-api" }"#, "apiService"),
+            (
+                r#"{ "apiService": "organism-api", "apiServiceTags": ["tag:api"] }"#,
+                "apiService",
+            ),
         ] {
             let error = Config::parse(&with(tailscale)).unwrap_err();
             assert!(
@@ -555,12 +592,14 @@ mod tests {
                 "{error}"
             );
         }
-        let listening = with(r#"{ "apiService": "organism-api" }"#).replace(
-            "\"budget\"",
-            "\"api\": { \"listen\": \"127.0.0.1:7000\" }, \"budget\"",
-        );
+        let listening = with(r#"{ "apiService": "organism-api", "apiServiceTags": ["tag:api"] }"#)
+            .replace(
+                "\"budget\"",
+                "\"api\": { \"listen\": \"127.0.0.1:7000\" }, \"budget\"",
+            );
         let tailscale = Config::parse(&listening).unwrap().tailscale.unwrap();
         assert_eq!(tailscale.api_service.as_deref(), Some("organism-api"));
+        assert_eq!(tailscale.api_service_tags.unwrap(), ["tag:api"]);
     }
 
     #[test]

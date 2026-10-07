@@ -872,6 +872,7 @@ impl Tailscaled {
             })
             .collect();
         if let Some(name) = self.api_service()
+            && let Some(tags) = &self.config.api_service_tags
             && let Some(&listen) = self.api_listen.get()
         {
             match targets.contains_key(name) {
@@ -888,7 +889,7 @@ impl Tailscaled {
                 false => {
                     let target = Target {
                         api: true,
-                        tags: self.config.service_tags.clone(),
+                        tags: tags.clone(),
                         marker: api_ownership_marker(&self.organism_id),
                         proxy: listen,
                     };

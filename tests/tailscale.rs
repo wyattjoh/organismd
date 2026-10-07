@@ -1409,7 +1409,9 @@ fn api_tailnet(
     listen: bool,
 ) -> DaemonConfig {
     let mut config = tailnet(fake, api, runtime, data_dir);
-    config.tailscale.as_mut().unwrap()["apiService"] = json!(API_SERVICE);
+    let tailscale = config.tailscale.as_mut().unwrap();
+    tailscale["apiService"] = json!(API_SERVICE);
+    tailscale["apiServiceTags"] = json!(["tag:organism-api"]);
     config.api_token = listen.then(|| API_TOKEN.to_string());
     config
 }
@@ -1456,8 +1458,8 @@ fn the_api_service_serves_the_api_behind_its_bearer_token() {
     let name = format!("svc:{API_SERVICE}");
     wait_advertised(&fake, &[name.as_str()]);
 
-    // Defined with port 443 and its own ownership marker, before it is
-    // served and advertised.
+    // Defined with port 443, its own tags rather than the Apps' and its own
+    // ownership marker, before it is served and advertised.
     let mut defined = api.service(&name).unwrap();
     defined.as_object_mut().unwrap().remove("addrs");
     assert_eq!(
@@ -1466,7 +1468,7 @@ fn the_api_service_serves_the_api_behind_its_bearer_token() {
             "name": name,
             "comment": format!("organismd: Organism {organism}, API"),
             "ports": ["tcp:443"],
-            "tags": ["tag:organism-svc"],
+            "tags": ["tag:organism-api"],
         })
     );
     let defined = defined_at(&api, &name);
@@ -1524,6 +1526,7 @@ fn the_api_service_serves_the_api_behind_its_bearer_token() {
     );
     create(&daemon, "shop", &[]);
     wait_advertised(&fake, &[name.as_str(), "svc:shop"]);
+    assert_eq!(service_tags(&api, "svc:shop"), json!(["tag:organism-svc"]));
     assert_eq!(wait_api_service(&daemon, "serving")["service"], name);
 }
 

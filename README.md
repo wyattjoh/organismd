@@ -57,6 +57,7 @@ An Organism can join a [Tailscale](https://tailscale.com) tailnet as a tagged no
   "tags": ["tag:organism"],     // the node's tags; default ["tag:organism"]
   "serviceTags": ["tag:organism-svc"], // each App's service tags; default ["tag:organism-svc"]
   "apiService": "organism-api", // optional: serve the API as svc:organism-api; needs api.listen
+  "apiServiceTags": ["tag:organism-api"], // the API Service's tags; required with apiService
 }
 ```
 
@@ -66,7 +67,7 @@ Each live App gets a [Tailscale Service](https://tailscale.com/docs/features/tai
 
 An App can choose its service's tags in place of the `serviceTags`: `Organism.App`'s `tailscale: { tags: ["tag:shop"] }` in a stack (`"tailscale": {"tags": [...]}` in `POST /apps`, or in `PATCH /apps/{name}`, where `null` returns to the default). The tags are kept in the App's Registry record, and `GET /apps/{name}` and `organismctl app show` report them. Changing them redefines the service in place, without replacing the App or restarting its Nodes. Each must be a `tag:name`, which `alchemy plan` and organismd both check; an Organism without Tailscale refuses them. Every tag an App uses must be owned by the node's tag in the policy, with approval and grant rules of its own like `tag:organism-svc`'s below; a tag the client can't apply fails the service's definition, not the deploy.
 
-Set `apiService` to also serve the Organism API over the tailnet as the API Service, `svc:<apiService>`, at `https://<apiService>.<tailnet>.ts.net`. It has no default, and organismd refuses to start when it is set without `api.listen`, since the service proxies HTTPS 443 to that TCP API. Every request through it still needs the bearer token from `ORGANISM_API_TOKEN`, so point Alchemy's `ORGANISM_URL` at the service URL and keep the token. organismd defines, serves and advertises it exactly like an App's service, with the `serviceTags` and a comment naming the Organism's API, which marks it as organismd's; a service of that name organismd didn't define is a `conflict` and left alone. No App may take its name: creating one answers 409. `GET /status` reports it under `tailscale.apiService` (name, URL, state and error, the same states as an App's service), and `organismctl status` prints an `API Service:` line. organismd never deletes its definition; after unsetting `apiService`, delete `svc:<apiService>` in the admin console if you no longer want it.
+Set `apiService` to also serve the Organism API over the tailnet as the API Service, `svc:<apiService>`, at `https://<apiService>.<tailnet>.ts.net`. It has no default, and organismd refuses to start when it is set without `api.listen`, since the service proxies HTTPS 443 to that TCP API. Every request through it still needs the bearer token from `ORGANISM_API_TOKEN`, so point Alchemy's `ORGANISM_URL` at the service URL and keep the token. organismd defines and advertises it the way it does an App's service, but serves it by proxying to `api.listen`, not Ingress. It carries the `apiServiceTags`, which are required with `apiService` and never fall back to the `serviceTags`, so the tailnet's grants to the API stay separate from its grants to the Apps, and a comment naming the Organism's API, which marks it as organismd's; a service of that name organismd didn't define is a `conflict` and left alone. No App may take its name: creating one answers 409. `GET /status` reports it under `tailscale.apiService` (name, URL, state and error, the same states as an App's service), and `organismctl status` prints an `API Service:` line. organismd never deletes its definition; after unsetting `apiService`, delete `svc:<apiService>` in the admin console if you no longer want it.
 
 ### Prepare the tailnet
 
@@ -87,7 +88,7 @@ organismd edits neither the tailnet policy nor its devices; the operator sets bo
 
    An App whose stack sets its own `tailscale.tags` needs each of them in `tagOwners` owned by `tag:organism`, plus an `autoApprovers.services` entry and a grant like `tag:organism-svc`'s. Without an approval rule, approve the node as the service's host in the admin console's Services page.
 
-   The API Service carries the `serviceTags`, so the rules above already approve and grant it. To narrow who reaches the API, give it a grant of its own on `svc:<apiService>` instead of relying on the `tag:organism-svc` grant, and keep the bearer token secret either way.
+   The API Service carries the `apiServiceTags` instead, so it needs rules of its own: `tag:organism` owns each of them, an `autoApprovers.services` entry approves `tag:organism` as their host, and a grant names only those who may reach the API, such as `{ "src": ["group:operators"], "dst": ["tag:organism-api"], "ip": ["443"] }`. The bearer token still guards every request.
 
 2. **OAuth client.** In the admin console, create an OAuth client with only the `auth_keys` and `services` write scopes, holding only `tag:organism` (the node's `tags`). It needs no `devices:core` scope: organismd never reads or deletes devices. Put its secret in `ORGANISM_TAILSCALE_CLIENT_SECRET`; the client ID isn't needed.
 
