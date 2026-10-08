@@ -158,7 +158,9 @@ port; the operator's external ingress follows it after each Roll.
   `min(2 s, drain_no_progress_ms / 4)`, about
   `min(2 s, CELLD_SHUTDOWN_TOTAL_MS × 5/32)`) and answers new ones with
   `503 {"draining":true}`. From the Node's exit until the unadvertise, Serve
-  answers 502, and after it, new requests hang until MagicDNS drops the name.
+  answers 502 (on a delete, through the Prefix and secrets cleanup that
+  comes first), and after it, new requests hang until MagicDNS drops the
+  name.
   Live re-validation of this order is pending.
 - An open WebSocket holds a stop or delete for celld's 25 s drain deadline
   (the delete took 28.1 s in all), and its client gets no close frame: the

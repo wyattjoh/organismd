@@ -1573,7 +1573,7 @@ fn a_clean_stop_finishes_requests_in_flight_before_clearing_the_serve_config() {
     let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
     let cleared = ended_at(&fake, "serve-config", |event| names(event, "svc:shop"));
     assert!(
-        refused < unadvertised && answered < unadvertised && unadvertised <= cleared,
+        refused < answered && answered < unadvertised && unadvertised <= cleared,
         "refused at {refused}, answered at {answered}, unadvertised at {unadvertised}, \
          cleared at {cleared}"
     );
@@ -1632,7 +1632,7 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
     let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
     let cleared = ended_at(&fake, "serve-config", |event| names(event, "svc:shop"));
     assert!(
-        refused < unadvertised && answered < unadvertised && unadvertised <= cleared,
+        refused < answered && answered < unadvertised && unadvertised <= cleared,
         "refused at {refused}, answered at {answered}, unadvertised at {unadvertised}, \
          cleared at {cleared}"
     );
