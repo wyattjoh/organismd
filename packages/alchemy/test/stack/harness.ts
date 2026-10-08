@@ -423,6 +423,8 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
     for (const key of Object.keys(childEnv)) {
       if (key.startsWith("CLOUDFLARE_")) delete childEnv[key];
     }
+    // Tests match the CLI's plain output, and FORCE_COLOR overrides NO_COLOR.
+    delete childEnv.FORCE_COLOR;
     const child = Bun.spawn([process.execPath, ALCHEMY_CLI, command, "--stage", stage, ...args], {
       cwd: dir,
       env: childEnv,
