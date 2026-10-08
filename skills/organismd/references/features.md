@@ -39,7 +39,7 @@ Run the Alchemy plan after adapting bindings. Do not reinterpret unsupported Clo
 
 The provider always builds the Worker into exactly one JavaScript module plus optional wasm, including dynamic imports. Split JavaScript chunks and `bundle: false` are refused. Fix the source/build configuration rather than uploading chunks manually.
 
-Worker routes, domains, Access rules, tail consumers, Workflows, Python Workers, and Vite/source-mode Worker props are not supported. Route traffic with `Organism.App.hosts`. An existing framework application needs an actual compatible Worker entry and prebuilt assets; the provider is not a Cloudflare API emulator or a generic Node.js application host.
+Worker routes, domains, Access rules, tail consumers, Workflows, Python Workers, and Vite/source-mode Worker props are not supported. An existing framework application needs an actual compatible Worker entry and prebuilt assets; the provider is not a Cloudflare API emulator or a generic Node.js application host.
 
 For an exact refusal, inspect `packages/alchemy/src/checks.ts`, `bindings.ts`, and the failing plan's message in the organismd checkout. Keep valid options narrow rather than removing capability checks or assuming the full Cloudflare feature set.
 

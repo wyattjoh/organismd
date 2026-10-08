@@ -19,7 +19,7 @@ For a throwaway example inside the organismd checkout, install with `bun install
 
 ## Connect to an existing Organism
 
-The application deployment process needs only `ORGANISM_URL` and `ORGANISM_API_TOKEN`, not the daemon's bucket credentials. Supply these through the user's environment or secret manager. `ORGANISM_URL` is the API base URL, without `/status` or another route suffix. Ingress has a separate address.
+The application deployment process needs only `ORGANISM_URL` and `ORGANISM_API_TOKEN`, not the daemon's bucket credentials. Supply these through the user's environment or secret manager. `ORGANISM_URL` is the API base URL, without `/status` or another route suffix. It is not an App's URL.
 
 A live Organism deployment does not need Cloudflare credentials. `alchemy dev` is different: it runs Alchemy's stock local workerd provider and Alchemy's local state store, not organismd, so it needs no Organism credentials or profile. It still needs placeholder `CLOUDFLARE_ACCOUNT_ID` (32 hex digits) and `CLOUDFLARE_API_TOKEN`, or a Cloudflare profile. Local-dev success is not deployment verification.
 
@@ -35,7 +35,6 @@ A minimal `organism.jsonc` for the currently pinned celld:
 {
   "bucket": "my-organism-bucket",
   "region": "us-east-1",
-  "ingress": { "listen": "127.0.0.1:8080" },
   "api": { "listen": "127.0.0.1:8081" },
   "celld": { "version": "0.6.0" },
   "budget": { "memoryMb": 4096, "placementWeight": 8 },
@@ -54,7 +53,7 @@ cargo run -- daemon --config organism.jsonc
 
 This is a long-running process: use a managed/background session, and bound the readiness check. Check `GET /status` on the authenticated TCP listener before continuing. A Unix socket is enabled independently for local `organismctl` commands; `api.listen` is what makes remote Alchemy deployments possible.
 
-Ingress and the TCP API serve plain HTTP. Keep the API on a trusted network or protect it with an appropriate TLS front end; bearer authentication is not transport encryption. Point each application's DNS at Ingress or a front end that preserves its Host. Public HTTPS needs a separate TLS termination layer; declaring a Host in `Organism.App` creates neither DNS nor a certificate.
+The TCP API serves plain HTTP. Keep it on a trusted network or protect it with an appropriate TLS front end; bearer authentication is not transport encryption. Without Tailscale, each App answers only on its Node's loopback port; DNS, public HTTPS, and an ingress that follows the port after each Roll are the operator's to provide.
 
 ## Source pointers
 

@@ -7,14 +7,14 @@ description: Explains how to deploy applications to organismd through Alchemy. U
 
 ## Goal
 
-Deploy the application's Primary Worker through Alchemy to the intended Organism and stage, preserving its existing Prefix on updates. Verify the application through Ingress, not merely the deployment command's exit code.
+Deploy the application's Primary Worker through Alchemy to the intended Organism and stage, preserving its existing Prefix on updates. Verify the application at its URL, not merely the deployment command's exit code.
 
 ## Completion criteria
 
-- The user has confirmed the target Organism, stack, stage, Hosts, and any data-destructive changes.
+- The user has confirmed the target Organism, stack, stage, and any data-destructive changes.
 - The stack uses `Organism.providers()`, `Organism.state()`, and an `Organism.App` referencing its Worker; the plan has no unexplained deletions or Replacements.
-- Deployment succeeds, the App reports a non-null Version and a healthy Node, and a request through Ingress returns the application's expected response.
-- Report the physical App name, stage, Version, tested URL/Host, and any remaining failures. If only guidance was requested, provide the concrete plan and commands without deploying.
+- Deployment succeeds, the App reports a non-null Version and a healthy Node, and a request to the App's URL (its Tailscale Service, or its Node's port) returns the application's expected response.
+- Report the physical App name, stage, Version, tested URL, and any remaining failures. If only guidance was requested, provide the concrete plan and commands without deploying.
 
 ## Boundaries
 
@@ -31,7 +31,7 @@ Read [prerequisites](references/prerequisites.md) when locating the private prov
 Identify:
 
 - **API URL**: `ORGANISM_URL`, pointing to organismd's authenticated TCP API, with `ORGANISM_API_TOKEN` supplied separately. Read `GET /status` before planning to confirm the Organism's id and existing Apps.
-- **Ingress address and Hosts**: where application HTTP traffic goes. The API address is not an application URL. Inspect existing Host claims: the newest claim wins, so a new App can cut traffic away from another App. Confirm any intentional Host takeover.
+- **How clients reach the App**: with Tailscale, its Service at `https://<app>.<tailnet>.ts.net`; without it, only its Node's loopback port, which an operator's own ingress fronts. The API address is not an application URL.
 - **Stack and stage**: use an explicit `--stage` on every command; a changed stage creates separate state and Apps.
 - **Worker and resources**: one App serves one Primary Worker. KV, D1, R2, Queues, Durable Objects, crons, and static assets are supported within celld's limits. Service bindings and Co-hosted Workers are unsupported. A stack cannot mix real Cloudflare providers with Organism providers for the same resource types.
 
@@ -56,11 +56,8 @@ export default Alchemy.Stack(
       main: "./worker.ts",
       compatibility: { date: "2026-09-01" },
     });
-    const app = yield* Organism.App("Hello", {
-      worker,
-      hosts: ["hello.example"],
-    });
-    return { name: app.name, url: app.url, version: app.version };
+    const app = yield* Organism.App("Hello", { worker });
+    return { name: app.name, url: app.url, port: app.port, version: app.version };
   }),
 );
 ```
@@ -74,7 +71,7 @@ export default {
 };
 ```
 
-Adapt the example's IDs, compatibility date, and Host to the application. Every App runs exactly one Node; `memoryMb` and `placementWeight` override its share of the daemon's budget. Leave `App.name` unset unless a pinned Prefix is intentional; the default physical name includes Alchemy's instance ID. `App.env` is Node process configuration, not Worker bindings. Read real application URLs from the App, not the Worker's synthetic Cloudflare attributes; App URLs are plain `http://HOST` and do not configure DNS, ports, or TLS, except on a Tailscale-enabled Organism, where `app.url` is the App's `https://` Tailscale Service URL and `hosts` may be omitted.
+Adapt the example's IDs and compatibility date to the application. Every App runs exactly one Node; `memoryMb` and `placementWeight` override its share of the daemon's budget. Leave `App.name` unset unless a pinned Prefix is intentional; the default physical name includes Alchemy's instance ID. `App.env` is Node process configuration, not Worker bindings. Read real application URLs from the App, not the Worker's synthetic Cloudflare attributes. On a Tailscale-enabled Organism `app.url` is the App's `https://` Tailscale Service URL; otherwise it is `http://127.0.0.1:<port>`, which configures no DNS or TLS. `app.url` and `app.port` are as of the last deploy; `GET /apps/{name}` reports the Node's current `port`.
 
 ## Plan, approve, deploy, verify
 
@@ -88,16 +85,15 @@ bun node_modules/alchemy/bin/cli.js deploy --stage dev --yes
 
 Replace `dev` with the confirmed stage. `plan` needs access to organismd and takes a Stack lease; it builds/checks the Worker but does not deploy the App. Resolve provider refusals before applying; some output-dependent constraints can only be checked during deployment. `--yes` enables a non-interactive apply, not permission to skip user approval.
 
-Inspect the remote target and test its Ingress, substituting the confirmed Host, Ingress address, and application health path:
+Inspect the remote target and test the App, substituting its URL and application health path:
 
 ```sh
 curl --fail-with-body --max-time 15 \
   -H "Authorization: Bearer $ORGANISM_API_TOKEN" "$ORGANISM_URL/status"
-curl --fail-with-body --max-time 15 \
-  -H 'Host: hello.example' http://127.0.0.1:8080/
+curl --fail-with-body --max-time 15 "$APP_URL/"
 ```
 
-Match the App by its returned physical name and Hosts; confirm its Version and its Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json` and `organismctl celld APP_NAME -- diagnose` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
+`APP_URL` is the stack's `url` output; without Tailscale, run the request on the daemon host, or through the operator's ingress, using the App's current `port`. Match the App by its returned physical name; confirm its Version and its Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json` and `organismctl celld APP_NAME -- diagnose` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
 
 Give deploy/diagnostic commands an explicit execution timeout and bound any readiness wait. If a timeout expires, inspect status and report what is live before retrying: a lost response does not prove that Commit failed.
 
@@ -106,6 +102,6 @@ Give deploy/diagnostic commands an explicit execution timeout and bound any read
 - **Missing configuration, unreachable API, or 401:** check `api.listen`, API URL, connectivity, and matching token. A working Unix socket does not prove the TCP API is configured.
 - **Stack lease conflict:** identify the reported holder and let it finish; after a crashed deployment, wait for its lease to expire (default 60 seconds, configurable in `Organism.state()`). After lease loss, restore connectivity and inspect the live App before retrying.
 - **Interrupted deploy:** retry the same stack and stage after inspection. The provider recovers an App only when its owner matches that resource instance. For a pinned-name conflict with a different owner, choose another name or leave it unset; do not delete the other App.
-- **API looks healthy but HTTP fails:** verify Host/DNS and the Ingress address, then Node health and celld diagnostics. Starting a second daemon against the same bucket is refused by the Bucket lease.
+- **API looks healthy but HTTP fails:** verify the App's URL (its Service state, or its current `port` and the operator's ingress), then Node health and celld diagnostics. Starting a second daemon against the same bucket is refused by the Bucket lease.
 - **Ordinary code/config update:** repeat plan, approval, deploy, and verification with the same identities. Use `Alchemy.renamedFrom` for an intentional logical-ID rename that must preserve the App; review the resulting plan.
 - **Approved destruction:** use the same stack and stage's Alchemy `destroy --stage STAGE --yes`. A failed DELETE may already be irreversible: inspect `deleting`, `cleanupError`, and cleanup retry diagnostics. organismd retries durable tombstones automatically. Report completion only after the App is absent, not after a cleanup error.
