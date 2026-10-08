@@ -59,6 +59,17 @@ struct App {
     #[serde(default)]
     converged: bool,
     nodes: Vec<Node>,
+    roll: Option<Roll>,
+}
+
+/// An App's Roll in progress, or the last one, should it have failed.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Roll {
+    state: String,
+    generation: u64,
+    overcommit_mb: Option<u64>,
+    error: Option<String>,
 }
 
 /// Where an App's Tailscale Service stands.
@@ -368,8 +379,23 @@ fn node_errors(apps: &[App]) -> String {
         .flat_map(|app| {
             let start = (app.start_error.as_ref())
                 .map(|error| format!("{}: start failed: {error}\n", app.name));
+            let roll = app.roll.as_ref().map(|roll| match roll.state.as_str() {
+                "rolling" => {
+                    let over = (roll.overcommit_mb)
+                        .map(|mb| format!(", {mb} MB over the memory budget meanwhile"))
+                        .unwrap_or_default();
+                    format!("{}: rolling to Node {}{over}\n", app.name, roll.generation)
+                }
+                _ => format!(
+                    "{}: Roll to Node {} failed: {}\n",
+                    app.name,
+                    roll.generation,
+                    roll.error.as_deref().unwrap_or("unknown")
+                ),
+            });
             start
                 .into_iter()
+                .chain(roll)
                 .chain(app.nodes.iter().filter_map(move |node| {
                     let error = node.error.as_ref()?;
                     Some(format!("{}/{}: {error}\n", app.name, node.name))

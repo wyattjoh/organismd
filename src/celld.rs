@@ -565,12 +565,6 @@ impl Node {
         self.retired.store(true, Ordering::SeqCst);
     }
 
-    /// Returns a retired Node to supervision, so a Node whose replacement
-    /// failed to start is restarted like one that crashed.
-    pub fn reinstate(&self) {
-        self.retired.store(false, Ordering::SeqCst);
-    }
-
     pub fn retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
     }
@@ -808,7 +802,6 @@ impl Node {
 pub enum Shutdown {
     /// The Node leaves for good: it hands its cells' ownership to the rest
     /// of the Fleet so they stay reachable.
-    #[allow(dead_code, reason = "a Roll retires its old Node this way (ADR 0010)")]
     Handoff,
     /// The same Node starts again at once: it keeps ownership and its local
     /// replicas so it resumes them (`?handoff=preserve`).

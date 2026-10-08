@@ -345,6 +345,9 @@ pub struct Tailscaled {
     /// restored yet" for "no Apps" and tears down the services the node
     /// still serves.
     services: watch::Sender<Option<Apps>>,
+    /// The port Serve proxies each service to, as the last pass that
+    /// reached the serve config left it, by label.
+    served: watch::Sender<BTreeMap<String, u16>>,
     /// Held by whatever changes the serve config or advertised services: a
     /// reconcile pass, a removal, or the drain. A pass reads the live Apps
     /// under it, so once a deleting App is unpublished no pass serves it
@@ -389,6 +392,7 @@ impl Tailscaled {
             local: LocalApi { socket },
             diagnostics: Mutex::default(),
             services: watch::channel(None).0,
+            served: watch::channel(BTreeMap::new()).0,
             writes: tokio::sync::Mutex::new(()),
             draining: AtomicBool::new(false),
             changed: OnceLock::new(),
@@ -426,6 +430,19 @@ impl Tailscaled {
             *current = Some(apps);
             changed
         });
+    }
+
+    /// Waits, up to `timeout`, until Serve no longer proxies the service of
+    /// `app` to `port`, as once a pass takes up its Node's new port; returns
+    /// whether it did. A service Serve doesn't proxy at all counts.
+    pub async fn unserved(&self, app: &str, port: u16, timeout: Duration) -> bool {
+        let mut served = self.served.subscribe();
+        tokio::time::timeout(
+            timeout,
+            served.wait_for(|served| served.get(app) != Some(&port)),
+        )
+        .await
+        .is_ok_and(|waited| waited.is_ok())
     }
 
     /// Wakes `changed` whenever a service's state changes.
@@ -1029,6 +1046,11 @@ impl Tailscaled {
                 .set_serve_config(&config, etag.as_deref())
                 .await?;
         }
+        self.served.send_replace(
+            (proxies.iter())
+                .map(|(label, proxy)| (label.clone(), proxy.port()))
+                .collect(),
+        );
         let awaiting = !wanted.is_subset(&approved);
         if kept != wanted || awaiting {
             self.local.advertise(&wanted).await?;

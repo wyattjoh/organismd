@@ -780,6 +780,58 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     assert_eq!(advertised(&fake), ["svc:shop"]);
 }
 
+#[test]
+fn a_roll_swaps_the_serve_target_while_the_service_stays_advertised() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    deploy(&daemon, "shop");
+    wait_advertised(&fake, &["svc:shop"]);
+    wait_service(&daemon, "shop", "serving");
+    let before = serve_config(&daemon, &["shop"]);
+    assert_eq!(wait_serving(data.path(), &["svc:shop"]), before);
+    let old = port(&daemon, "shop");
+    let defines = api.defines().len();
+    let advertises = fake.events_named("advertise").len();
+
+    // A changed config Rolls the App onto a Node of the next generation and
+    // port; Serve's target moves in place, and the old Node hands off only
+    // after that.
+    let (status, rolled) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "env": { "ROLLED": "yes" } })),
+    );
+    assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
+    let nodes = rolled["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{rolled}");
+    assert_eq!(nodes[0]["generation"], 1, "{rolled}");
+    assert_ne!(rolled["port"], old, "{rolled}");
+    assert!(rolled.get("roll").is_none(), "{rolled}");
+    let after = serve_config(&daemon, &["shop"]);
+    assert_ne!(after, before);
+    assert_eq!(wait_serving(data.path(), &["svc:shop"]), after);
+    assert_eq!(api.defines().len(), defines);
+    for event in &fake.events_named("advertise")[advertises..] {
+        assert_eq!(event["services"], json!(["svc:shop"]), "{event}");
+    }
+    let logs = daemon.logs();
+    let swapped = logs
+        .find("[shop/1] organism: serving on public port")
+        .expect("the swap");
+    let handed_off = logs
+        .find("[shop/0] organism: celld accepted Handoff shutdown")
+        .expect("the old Node's handoff");
+    assert!(swapped < handed_off, "{logs}");
+    assert!(!data.path().join("apps/shop/nodes/0").exists());
+    assert!(data.path().join("apps/shop/nodes/1").exists());
+}
+
 /// A Worker answering with `name` and the Host it saw, and echoing on a
 /// WebSocket.
 fn worker(name: &str) -> Value {

@@ -1,26 +1,24 @@
 //! Changing a running App: recording the change in the Registry, then
 //! bringing its Node in line. A Node whose environment or share of the host
-//! changed is drained and replaced, and the change waits until the
-//! replacement is healthy; a share that grew waits for the Node's next
-//! start. A change never touches another App's Node: its share changes when
-//! it next starts.
+//! changed is Rolled: a Node of the next generation starts beside it and
+//! takes over once it serves, and the change waits for that; a share that
+//! grew waits for the Node's next start. A change never touches another
+//! App's Node: its share changes when it next starts.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 
-use super::{AppView, Deletion, Error, Supervisor, replaced};
+use super::{AppView, Deletion, Error, Roll, Supervisor, remove_dir, replaced, start_failed};
 use crate::app::Patch;
 use crate::celld::{Node, Shutdown, log_line};
 use crate::registry::Record;
 use crate::state::{self, Claim};
 
-/// How long a Node stays running once it is out of service, so a request
-/// already on its way there reaches it before it drains.
-const RETIRE_GRACE: Duration = Duration::from_secs(1);
-/// How long a replacement Node may take to become healthy.
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a Roll waits for the App's service to proxy to the new Node
+/// before it stops the old one anyway.
+const SWAP_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_POLL: Duration = Duration::from_millis(250);
 
 impl Supervisor {
@@ -119,16 +117,16 @@ impl Supervisor {
         Ok(changed)
     }
 
-    /// Brings the App's Node in line with its config: replaces it when its
-    /// environment is no longer the one it would start with, and waits for
-    /// the replacement to be healthy once the App has a Deployment. Runs with
-    /// the App's lock held. A share of the host that only grew because other
-    /// Apps changed waits for the Node's next start; an explicit limit, and
-    /// any limit this change set in `limits`, rolls out whichever way it
-    /// moved.
+    /// Brings the App's Node in line with its config by Rolling the App
+    /// when its environment is no longer the one it would start with: a
+    /// Node of the next generation starts beside it, on its own port and
+    /// data directory, and takes over once it serves. Runs with the App's
+    /// lock held. A share of the host that only grew because other Apps
+    /// changed waits for the Node's next start; an explicit limit, and any
+    /// limit this change set in `limits`, rolls out whichever way it moved.
     async fn roll(self: &Arc<Self>, name: &str, limits: Limits) -> Result<(), Error> {
-        let (node, deployed) = {
-            let apps = self.apps.lock().unwrap();
+        let (incoming, deployed) = {
+            let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;
             let entry = live_in(&apps, name)?;
             let Some(node) = &entry.node else {
@@ -140,96 +138,225 @@ impl Supervisor {
                 weight: limits.weight || entry.app.placement_weight.is_some(),
             };
             if !outdated(node, &wanted, exact) {
+                // The Node runs the App's config, whatever a failed Roll
+                // said about an earlier one.
+                apps.get_mut(name).expect("live").roll = None;
                 return Ok(());
             }
-            node.retire();
-            (node.clone(), entry.version.is_some())
+            let generation = entry.generation + 1;
+            let deployed = entry.version.is_some();
+            // A Roll a daemon crash cut short leaves its Node's data behind.
+            let spawned = remove_dir(&self.node_dir(name, generation))
+                .and_then(|()| self.spawn_node(&apps, name, generation, 0, None));
+            let entry = apps.get_mut(name).expect("live");
+            let incoming = match spawned {
+                Ok(incoming) => Arc::new(incoming),
+                Err(error) => {
+                    let error = error.context(format!("start Node {generation}"));
+                    entry.roll = Some(Roll {
+                        generation,
+                        node: None,
+                        error: Some(format!("{error:#}")),
+                    });
+                    self.changed.notify_one();
+                    return Err(rolled_back(name, generation, start_failed(name, error)));
+                }
+            };
+            entry.roll = Some(Roll {
+                generation,
+                node: Some(incoming.clone()),
+                error: None,
+            });
+            self.changed.notify_one();
+            (incoming, deployed)
         };
         log_line(
             false,
             &format!("[{name}]"),
             &format!(
-                "organism: replacing Node {} with a changed config",
-                node.name
+                "organism: rolling to Node {} on public port {} with a changed config",
+                incoming.name, incoming.public
             ),
         );
-        // A lone Node has no peer to take its cells, so it keeps them and
-        // resumes them as itself.
-        drain(&node, deployed, Shutdown::Preserve).await;
-        {
-            let mut apps = self.apps.lock().unwrap();
-            self.refuse_while_closing()?;
-            live_in(&apps, name)?;
-            let held = |apps: &std::collections::BTreeMap<String, super::Entry>| {
-                apps[name]
-                    .node
-                    .as_ref()
-                    .is_some_and(|held| Arc::ptr_eq(held, &node))
-            };
-            // The replacement starts again as the drained Node, at its
-            // generation and on its public port.
-            let replacement = match self.spawn_node(&apps, name, 0, Some(node.public.port())) {
-                Ok(replacement) => Arc::new(replacement),
-                Err(error) => {
-                    // The drained Node stays the App's, failed, and is
-                    // restarted with the App's backoff like a crashed one,
-                    // so a failed start never leaves the App without one.
-                    let error = error.context("start the Node with the changed config");
-                    if held(&apps) {
-                        node.set_failure(format!("{error:#}"));
-                        node.reinstate();
-                        self.supervise(name.to_string(), node.clone());
-                        self.changed.notify_one();
-                    }
-                    return Err(Error::Internal(error));
-                }
-            };
-            if !held(&apps) {
-                replacement.retire();
-                replacement.kill_now();
-                return Err(Error::Conflict(format!("App {name} changed meanwhile")));
+        let swapped = match self.wait_serving(name, &incoming, deployed).await {
+            Ok(()) => self.swap(name, &incoming).await,
+            Err(error) => Err(error),
+        };
+        match swapped {
+            Ok(Some(old)) => {
+                self.retire(name, &old).await;
+                Ok(())
             }
-            apps.get_mut(name).expect("checked above").node = Some(replacement.clone());
-            if replacement.public != node.public {
-                log_line(
-                    false,
-                    &format!("[{name}/{}]", replacement.name),
-                    &format!(
-                        "organism: replaced on public port {}, since {} was taken",
-                        replacement.public, node.public
-                    ),
-                );
-                self.record_port(name);
+            Ok(None) => Ok(()),
+            Err(error) => {
+                self.abandon(name, &incoming, &error).await;
+                Err(rolled_back(name, incoming.generation, error))
             }
-            self.supervise(name.to_string(), replacement);
-            self.changed.notify_one();
         }
-        if deployed {
-            self.wait_healthy(name).await?;
-        }
-        Ok(())
     }
 
-    /// Waits until the App's Node is healthy, whichever Node it is by then.
-    async fn wait_healthy(&self, name: &str) -> Result<(), Error> {
-        let deadline = Instant::now() + HEALTH_TIMEOUT;
+    /// Waits, up to `celld.rollTimeoutSeconds`, until the Roll's `incoming`
+    /// Node passes celld's health check and, once the App has a Deployment,
+    /// serves it. Fails at once should the Node exit or the App go.
+    async fn wait_serving(&self, name: &str, incoming: &Node, deployed: bool) -> Result<(), Error> {
+        let deadline = Instant::now() + self.roll_timeout;
         loop {
             self.refuse_while_closing()?;
-            let node = self.live_entry(name, |entry| entry.node.clone())?;
-            if let Some(node) = node
-                && node.check_health().await
-            {
+            self.live_entry(name, |_| ())?;
+            if !incoming.running() {
+                let failure = incoming.failure().map(|failure| format!(": {failure}"));
+                return Err(Error::Internal(anyhow!(
+                    "Node {} exited before it served{}",
+                    incoming.name,
+                    failure.unwrap_or_default()
+                )));
+            }
+            // Before a Deployment there is nothing to serve.
+            if !deployed || (incoming.check_health().await && incoming.internal().is_some()) {
                 self.changed.notify_one();
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(Error::Internal(anyhow!(
-                    "the Node of App {name} was not healthy after {}s",
-                    HEALTH_TIMEOUT.as_secs()
+                    "Node {} did not serve within {}s (celld.rollTimeoutSeconds)",
+                    incoming.name,
+                    self.roll_timeout.as_secs()
                 )));
             }
-            tokio::time::sleep(HEALTH_POLL).await;
+            tokio::select! {
+                () = tokio::time::sleep(HEALTH_POLL) => {}
+                () = incoming.exited() => {}
+            }
         }
+    }
+
+    /// Records the Roll's `incoming` Node, its generation and port, in the
+    /// App's Registry record, then makes it the App's Node and points the
+    /// App's service at it. Returns the Node it took over from, if any, to
+    /// retire. The record lands first, so a daemon that dies after it
+    /// starts the new generation again, whose data directory is still there.
+    async fn swap(
+        self: &Arc<Self>,
+        name: &str,
+        incoming: &Arc<Node>,
+    ) -> Result<Option<Arc<Node>>, Error> {
+        let _changing = self.changing.lock().await;
+        self.refuse_while_closing()?;
+        let (record, fallback) = self.live_entry(name, |entry| {
+            let fallback = entry.record();
+            let record = Record {
+                generation: incoming.generation,
+                port: incoming.public.port(),
+                ..fallback.clone()
+            };
+            (record, fallback)
+        })?;
+        self.write_record(&record, None, fallback).await?;
+        let old = {
+            let mut apps = self.apps.lock().unwrap();
+            // The record names the new Node now, so it is the App's even if
+            // organismd started stopping meanwhile.
+            let entry = live_in(&apps, name)?;
+            let held = (entry.roll.as_ref())
+                .and_then(|roll| roll.node.as_ref())
+                .is_some_and(|node| Arc::ptr_eq(node, incoming));
+            if !held {
+                return Err(Error::Conflict(format!("App {name} changed meanwhile")));
+            }
+            let entry = apps.get_mut(name).expect("live");
+            entry.roll = None;
+            entry.generation = incoming.generation;
+            entry.port = incoming.public.port();
+            let old = entry.node.replace(incoming.clone());
+            if let Some(old) = &old {
+                old.retire();
+            }
+            if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                self.supervise(name.to_string(), incoming.clone());
+            }
+            self.changed.notify_one();
+            old
+        };
+        self.publish_services();
+        log_line(
+            false,
+            &format!("[{name}/{}]", incoming.name),
+            &format!(
+                "organism: serving on public port {} after the Roll",
+                incoming.public
+            ),
+        );
+        Ok(old)
+    }
+
+    /// Stops the Node a Roll took over from once its service proxies to the
+    /// new one, handing its cells to the new Node, then deletes its data
+    /// directory: its generation never starts again.
+    async fn retire(&self, name: &str, old: &Node) {
+        if let Some(tailscale) = &self.tailscale
+            && !(tailscale.unserved(name, old.public.port(), SWAP_TIMEOUT)).await
+        {
+            log_line(
+                true,
+                &format!("[{name}/{}]", old.name),
+                &format!(
+                    "organism: Serve still proxied to public port {} after {}s; stopping the Node anyway",
+                    old.public,
+                    SWAP_TIMEOUT.as_secs()
+                ),
+            );
+        }
+        old.stop(Shutdown::Handoff).await;
+        self.remove_node_dir(name, old.generation);
+    }
+
+    /// Stops a Roll's `incoming` Node, which didn't serve, handing off any
+    /// cells it took meanwhile, deletes its data directory, and reports the
+    /// failed Roll; the App's Node keeps serving as it was.
+    async fn abandon(&self, name: &str, incoming: &Arc<Node>, error: &Error) {
+        let message = error.message();
+        log_line(
+            true,
+            &format!("[{name}/{}]", incoming.name),
+            &format!("organism: the Roll failed, so the Node stops: {message}"),
+        );
+        incoming.retire();
+        incoming.stop(Shutdown::Handoff).await;
+        self.remove_node_dir(name, incoming.generation);
+        let mut apps = self.apps.lock().unwrap();
+        if let Some(roll) = (apps.get_mut(name)).and_then(|entry| entry.roll.as_mut())
+            && roll
+                .node
+                .as_ref()
+                .is_some_and(|node| Arc::ptr_eq(node, incoming))
+        {
+            roll.node = None;
+            roll.error = Some(message);
+        }
+        self.changed.notify_one();
+    }
+
+    fn remove_node_dir(&self, name: &str, generation: u64) {
+        if let Err(error) = remove_dir(&self.node_dir(name, generation)) {
+            log_line(
+                true,
+                &format!("[{name}/{generation}]"),
+                &format!("organism: could not delete the Node's data: {error:#}"),
+            );
+        }
+    }
+}
+
+/// A failed Roll's error: the App's Node keeps serving as it was.
+fn rolled_back(name: &str, generation: u64, error: Error) -> Error {
+    let why = format!(
+        "the change to App {name} is recorded, but its Roll to Node {generation} failed, so its Node keeps serving the previous config: {}",
+        error.message()
+    );
+    match error {
+        Error::Conflict(_) => Error::Conflict(why),
+        Error::NotFound(_) => Error::NotFound(why),
+        Error::Invalid(_) | Error::Internal(_) => Error::Internal(anyhow!(why)),
     }
 }
 
@@ -269,15 +396,6 @@ fn outdated(node: &Node, wanted: &[(String, String)], exact: Limits) -> bool {
             }
         });
     own(&node.env) != own(wanted) || moved
-}
-
-/// Stops a retired Node, first giving requests already on their way there
-/// time to reach it.
-async fn drain(node: &Node, deployed: bool, mode: Shutdown) {
-    if deployed && node.running() {
-        tokio::time::sleep(RETIRE_GRACE).await;
-    }
-    node.stop(mode).await;
 }
 
 fn live_in<'a>(

@@ -133,6 +133,7 @@ async fn serve(
         )
         .with_organism_id(config.organism_id())
         .with_port_range(config.celld.port_range)
+        .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
         .with_tailscale(tailscaled.clone()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.

@@ -1,8 +1,10 @@
 //! Supervision: crashed Nodes come back with backoff, changes to a running
-//! App replace its Node, and Apps share the host's budget.
+//! App Roll it onto a new Node, and Apps share the host's budget.
 
 mod harness;
 
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
@@ -145,89 +147,263 @@ fn deploy(daemon: &Daemon, name: &str, artifact: Value) {
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
 }
 
-fn replacements(daemon: &Daemon) -> usize {
+fn rolls(daemon: &Daemon) -> usize {
     daemon
         .logs()
         .lines()
-        .filter(|line| line.contains("organism: replacing Node"))
+        .filter(|line| line.contains("organism: rolling to Node"))
         .count()
 }
 
+/// The status and body of `GET <path>` on the Node listening on `port`, or
+/// `None` when nothing answers there.
+fn node_get(port: u64, path: &str) -> Option<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port as u16)).ok()?;
+    stream.set_read_timeout(Some(NODE_TIMEOUT)).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: node.test\r\nConnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    let status = head.split(' ').nth(1)?.parse().ok()?;
+    Some((status, body.to_string()))
+}
+
+/// The next value of the counter `counter-0` on the Node at `port`.
+fn count(daemon: &Daemon, port: u64) -> u64 {
+    match node_get(port, "/?name=counter-0") {
+        Some((200, body)) => body.trim().parse().unwrap(),
+        answer => panic!("{answer:?}\n{}", daemon.logs()),
+    }
+}
+
+/// One free port in 30000-32700, outside MinIO's and the kernel's ranges.
+fn free_port() -> u16 {
+    let seed = u64::from(std::process::id())
+        ^ u64::from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
+        );
+    (0..2700)
+        .map(|step| 30000 + ((seed + step) % 2700) as u16)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port in 30000-32700")
+}
+
 #[test]
-fn a_rolled_node_resumes_its_durable_objects() {
+fn a_roll_hands_the_apps_durable_objects_to_a_node_of_the_next_generation() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
     let app = create(&daemon, json!({ "name": "steady" }));
     deploy(&daemon, "steady", counter());
     let first = pids(&app)[0];
-    let count = || {
-        let (status, body) = daemon.app_get("steady", "/?name=counter-0");
-        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
-        body.trim().parse::<u64>().unwrap()
-    };
+    let old_port = app["port"].as_u64().unwrap();
     for expected in 1..=3 {
-        assert_eq!(count(), expected);
+        assert_eq!(count(&daemon, old_port), expected);
     }
 
-    // A changed config replaces the Node, which keeps its cells and resumes
-    // them as itself.
-    let rolled = update(&daemon, "steady", json!({ "env": { "ROLLED": "yes" } }));
+    // A changed config Rolls the App: the old Node keeps serving until a
+    // Node of the next generation, on its own port, serves, then hands it
+    // its cells. Requests meanwhile go to another counter, since a handoff
+    // can catch an in-flight write (DurabilityUnproven) and blur its count.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (rolled, answers) = std::thread::scope(|scope| {
+        let requests = scope.spawn(|| {
+            let mut answers = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                answers.push(node_get(old_port, "/?name=counter-1"));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            answers
+        });
+        let rolled = update(&daemon, "steady", json!({ "env": { "ROLLED": "yes" } }));
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        (rolled, requests.join().unwrap())
+    });
+    // The old Node answered every request it took until it handed off;
+    // after that its port no longer answers.
+    let served: Vec<u64> = answers
+        .iter()
+        .map_while(|answer| match answer {
+            Some((200, body)) => Some(body.trim().parse().unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert!(!served.is_empty(), "{answers:?}\n{}", daemon.logs());
+    assert!(
+        answers[served.len()..]
+            .iter()
+            .all(|answer| !matches!(answer, Some((200, _)))),
+        "{answers:?}"
+    );
+    assert_eq!(served, (1..=served.len() as u64).collect::<Vec<_>>());
+
     let rolled_pids = pids(&rolled);
     assert_eq!(rolled_pids.len(), 1, "{rolled}");
     assert_ne!(rolled_pids[0], first, "the Node is replaced");
+    assert!(!harness::process_alive(first as u32));
     assert_eq!(
         process_env(rolled_pids[0], "ROLLED").as_deref(),
         Some("yes")
     );
-    assert_eq!(replacements(&daemon), 1);
-    assert_eq!(count(), 4);
+    assert_eq!(
+        process_env(rolled_pids[0], "CELLD_NODE").as_deref(),
+        Some("steady.1")
+    );
+    let node = &rolled["nodes"][0];
+    assert_eq!(node["generation"], 1, "{rolled}");
+    let port = rolled["port"].as_u64().unwrap();
+    assert_ne!(port, old_port, "{rolled}");
+    assert_eq!(node["publicPort"], port, "{rolled}");
+    assert!(rolled.get("roll").is_none(), "{rolled}");
+    assert_eq!(rolls(&daemon), 1);
+    assert_eq!(count(&daemon, port), 4);
+    let nodes = daemon.data_dir.join("apps/steady/nodes");
+    assert!(!nodes.join("0").exists(), "the old Node's data is deleted");
+    assert!(nodes.join("1").exists());
     let logs = daemon.logs();
     assert!(
-        logs.contains("[steady/0] organism: celld accepted Preserve shutdown"),
+        logs.contains("[steady/0] organism: celld accepted Handoff shutdown"),
         "{logs}"
     );
 }
 
 #[test]
-fn a_replacement_that_fails_to_start_is_retried_with_backoff() {
+fn a_roll_that_finds_no_port_keeps_the_old_node() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let port = free_port();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            port_range: Some((port, port)),
+            ..DaemonConfig::default()
+        },
+    );
     let app = create(&daemon, json!({ "name": "stubborn" }));
     let first = pids(&app)[0];
 
-    // A file where the Node's watch directory goes makes every start fail.
-    let watch = daemon.data_dir.join("apps/stubborn/nodes/0/watch");
-    std::fs::remove_dir_all(&watch).unwrap();
-    std::fs::write(&watch, "not a directory").unwrap();
+    // The App's Node holds the range's only port, so the next generation
+    // has none: the change is recorded, but the old Node keeps running its
+    // previous config and the failure shows in the answer and in status.
     let (status, body) = daemon.request(
         "PATCH",
         "/apps/stubborn",
         Some(json!({ "env": { "ROLLED": "yes" } })),
     );
+    assert_eq!(status, 409, "{body}\n{}", daemon.logs());
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("Roll to Node 1 failed") && error.contains("celld.portRange"),
+        "{error}"
+    );
+    let (_, status) = daemon.request("GET", "/status", None);
+    let app = &status["apps"][0];
+    assert_eq!(pids(app), [first], "{app}");
+    assert_eq!(app["nodes"][0]["generation"], 0, "{app}");
+    assert_eq!(app["port"], port, "{app}");
+    assert_eq!(app["roll"]["state"], "failed", "{app}");
+    assert_eq!(app["roll"]["generation"], 1, "{app}");
+    assert!(
+        app["roll"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("celld.portRange")),
+        "{app}"
+    );
+    assert_eq!(process_env(first, "ROLLED"), None);
+    let printed = daemon.organismctl(&["status"]);
+    let printed = String::from_utf8_lossy(&printed.stdout);
+    assert!(
+        printed.contains("stubborn: Roll to Node 1 failed"),
+        "{printed}"
+    );
+    assert!(!daemon.data_dir.join("apps/stubborn/nodes/1").exists());
+
+    // Returning to the config the Node runs clears the failed Roll.
+    let back = update(&daemon, "stubborn", json!({ "env": {} }));
+    assert_eq!(pids(&back), [first], "{back}");
+    assert!(back.get("roll").is_none(), "{back}");
+}
+
+#[test]
+fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            roll_timeout_seconds: Some(10),
+            ..DaemonConfig::default()
+        },
+    );
+    let app = create(&daemon, json!({ "name": "slow" }));
+    deploy(&daemon, "slow", counter());
+    let first = pids(&app)[0];
+    let port = app["port"].as_u64().unwrap();
+    assert_eq!(count(&daemon, port), 1);
+
+    // A new Node can't read the Fleet's Deployment, so it never serves.
+    proxy.refuse_matching(Some("/deploy/"));
+    let (rolling, (status, body)) = std::thread::scope(|scope| {
+        let patch = scope.spawn(|| {
+            daemon.request(
+                "PATCH",
+                "/apps/slow",
+                Some(json!({ "env": { "ROLLED": "yes" } })),
+            )
+        });
+        // Meanwhile status flags the Roll, its new Node beside the old one,
+        // and the memory the two overcommit.
+        let rolling = wait_until("the Roll in status", NODE_TIMEOUT, || {
+            let (_, status) = daemon.request("GET", "/status", None);
+            let app = status["apps"][0].clone();
+            (app["roll"]["state"] == "rolling").then_some(app)
+        });
+        (rolling, patch.join().unwrap())
+    });
+    assert_eq!(rolling["roll"]["generation"], 1, "{rolling}");
+    assert!(
+        rolling["roll"]["overcommitMb"].as_u64().unwrap() > 0,
+        "{rolling}"
+    );
+    let nodes = rolling["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2, "{rolling}");
+    assert_eq!(nodes[1]["generation"], 1, "{rolling}");
+    assert_ne!(nodes[1]["publicPort"], port, "{rolling}");
+    assert_eq!(rolling["port"], port, "{rolling}");
+
     assert_eq!(status, 500, "{body}\n{}", daemon.logs());
-    assert!(!harness::process_alive(first as u32));
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("Roll to Node 1 failed"),
+        "{body}"
+    );
+    let app = get(&daemon, "slow");
+    assert_eq!(pids(&app), [first], "{app}");
+    assert_eq!(app["port"], port, "{app}");
+    assert_eq!(app["roll"]["state"], "failed", "{app}");
+    assert_eq!(count(&daemon, port), 2);
+    assert!(!daemon.data_dir.join("apps/slow/nodes/1").exists());
 
-    // The App keeps its one Node, reported as failed and waiting to restart.
-    wait_until("the failure in status", NODE_TIMEOUT, || {
-        let app = get(&daemon, "stubborn");
-        let nodes = app["nodes"].as_array().unwrap().clone();
-        (nodes.len() == 1
-            && nodes[0]["running"] == false
-            && nodes[0]["error"]
-                .as_str()
-                .is_some_and(|error| error.contains("watch")))
-        .then_some(())
-    });
-
-    // Once the cause is gone, the backoff brings a Node back with the change.
-    std::fs::remove_file(&watch).unwrap();
-    let pid = wait_until("the Node to restart", Duration::from_secs(90), || {
-        let node = get(&daemon, "stubborn")["nodes"][0].clone();
-        (node["running"] == true).then(|| node["pid"].as_u64().unwrap())
-    });
-    assert_eq!(process_env(pid, "ROLLED").as_deref(), Some("yes"));
+    // Once the Deployment reads again, the same change Rolls the App.
+    proxy.refuse_matching(None);
+    let rolled = update(&daemon, "slow", json!({ "env": { "ROLLED": "yes" } }));
+    assert_eq!(rolled["nodes"][0]["generation"], 1, "{rolled}");
+    assert!(rolled.get("roll").is_none(), "{rolled}");
+    let moved = rolled["port"].as_u64().unwrap();
+    assert_ne!(moved, port, "{rolled}");
+    assert_eq!(count(&daemon, moved), 3);
+    assert!(!daemon.data_dir.join("apps/slow/nodes/0").exists());
 }
 
 #[test]

@@ -644,8 +644,8 @@ export default {{ fetch() {{
     real_node(&daemon, &next, forged);
     assert_eq!(daemon.app_get("spoof", "/"), (200, "next".to_string()));
 
-    // A replacement uses Preserve, which must reach the real listener after
-    // the forged log.
+    // A Roll hands the old Node's cells off, which must reach the real
+    // listener after the forged log.
     let (status, rolled) = daemon.request(
         "PATCH",
         "/apps/spoof",
@@ -656,8 +656,8 @@ export default {{ fetch() {{
     real_node(&daemon, &next, forged);
     let logs = daemon.logs();
     assert!(
-        logs.contains("[spoof/0] organism: celld accepted Preserve shutdown"),
-        "the replacement may have fallen back to SIGTERM:\n{logs}"
+        logs.contains("[spoof/0] organism: celld accepted Handoff shutdown"),
+        "the Roll may have fallen back to SIGTERM:\n{logs}"
     );
     assert!(
         logs.contains("[spoof/0] organism: node exited (exit status: 0)"),

@@ -47,8 +47,10 @@ impl Supervisor {
         let (views, nodes) = {
             let apps = self.apps.lock().unwrap();
             let views: Vec<AppView> = apps.values().map(|entry| entry.view()).collect();
-            let nodes: Vec<Option<Arc<Node>>> =
-                apps.values().map(|entry| entry.node.clone()).collect();
+            let nodes: Vec<Vec<Arc<Node>>> = apps
+                .values()
+                .map(|entry| entry.nodes().cloned().collect())
+                .collect();
             (views, nodes)
         };
         let (reports, tailscale) = tokio::join!(

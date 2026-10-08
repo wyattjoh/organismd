@@ -199,6 +199,8 @@ pub struct Supervisor {
     budget: Budget,
     /// Where every Node's public port comes from.
     port_range: PortRange,
+    /// How long a Roll waits for the App's new Node to serve.
+    roll_timeout: Duration,
     registry: Registry,
     /// Each App's Brokered secrets and App tokens.
     secrets: Arc<Broker>,
@@ -242,6 +244,8 @@ struct Entry {
     managed_by: Option<ManagedBy>,
     /// The App's one Node, once started.
     node: Option<Arc<Node>>,
+    /// The App's Roll in progress, or the last one, should it have failed.
+    roll: Option<Roll>,
     /// Why a restored App's Node could not start; retried with the crash
     /// backoff until it does.
     start_error: Option<String>,
@@ -276,6 +280,15 @@ struct Entry {
     /// Invalidates a sleeping retry when a manual DELETE or later failure
     /// takes ownership of this App's cleanup.
     cleanup_generation: u64,
+}
+
+/// A Roll of an App: the Node of the next generation, starting beside the
+/// App's Node until it serves, or why the Roll failed.
+struct Roll {
+    generation: u64,
+    /// The new Node while the Roll runs; gone once it failed.
+    node: Option<Arc<Node>>,
+    error: Option<String>,
 }
 
 /// A running celld operator command. Deleting its App kills it, and waits
@@ -323,7 +336,35 @@ pub struct AppView {
     /// The public port of the App's Node, which its Tailscale Service
     /// proxies to on loopback and an external ingress follows.
     pub port: u16,
+    /// The App's Node, and during a Roll the new one starting beside it.
     pub nodes: Vec<NodeView>,
+    /// A Roll in progress, or the last one, should it have failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roll: Option<RollView>,
+}
+
+/// An App's Roll in its view.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollView {
+    /// `rolling` while the new Node starts beside the old one, which keeps
+    /// serving; `failed` once the new Node didn't serve and was stopped.
+    pub state: RollState,
+    /// The new Node's generation.
+    pub generation: u64,
+    /// How far the two Nodes overcommit the host's memory budget while
+    /// both run: the old Node's share, which the new one also takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overcommit_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RollState {
+    Rolling,
+    Failed,
 }
 
 /// An App's Tailscale Service in its view.
@@ -397,6 +438,7 @@ impl Supervisor {
             data_dir,
             budget,
             port_range: PortRange::default(),
+            roll_timeout: Duration::from_secs(120),
             registry,
             secrets,
             apps: Mutex::new(BTreeMap::new()),
@@ -415,6 +457,12 @@ impl Supervisor {
     /// Picks every Node's public port from `range`.
     pub fn with_port_range(mut self, range: PortRange) -> Self {
         self.port_range = range;
+        self
+    }
+
+    /// Gives a Roll's new Node `timeout` to serve.
+    pub fn with_roll_timeout(mut self, timeout: Duration) -> Self {
+        self.roll_timeout = timeout;
         self
     }
 
@@ -633,7 +681,7 @@ impl Supervisor {
     ) -> Result<(), Error> {
         let port = apps[name].port;
         let node = Arc::new(
-            self.spawn_node(apps, name, 0, Some(port))
+            self.spawn_node(apps, name, apps[name].generation, 0, Some(port))
                 .map_err(|error| start_failed(name, error))?,
         );
         if node.public.port() != port {
@@ -1446,7 +1494,7 @@ impl Supervisor {
         self.closing.store(true, Ordering::SeqCst);
         self.cleanup_stop.cancel();
         apps.values()
-            .filter_map(|entry| entry.node.clone())
+            .flat_map(|entry| entry.nodes().cloned())
             .collect()
     }
 
@@ -1543,7 +1591,7 @@ impl Supervisor {
                 // The Node starts again as itself, on its own port unless
                 // celld lost it or something else holds it now.
                 let keep = (!node.lost_public_port()).then(|| node.public.port());
-                match supervisor.spawn_node(&apps, &app, node.restarts + 1, keep) {
+                match supervisor.spawn_node(&apps, &app, node.generation, node.restarts + 1, keep) {
                     Ok(replacement) => {
                         let message = match port_restarts {
                             0 if replacement.public == node.public => {
@@ -1592,20 +1640,24 @@ impl Supervisor {
         self.data_dir.join("apps").join(app)
     }
 
-    /// Starts the Node of the tracked App `name` at the App's generation,
-    /// with its current config and share of the host. A Node that starts
-    /// again as itself passes the public port it held in `keep`, and keeps
-    /// it unless something else took it meanwhile.
+    /// The data directory of the App's Node at `generation`.
+    fn node_dir(&self, app: &str, generation: u64) -> PathBuf {
+        self.app_dir(app).join("nodes").join(generation.to_string())
+    }
+
+    /// Starts a Node of the tracked App `name` at `generation`, with the
+    /// App's current config and share of the host. A Node that starts again
+    /// as itself passes the public port it held in `keep`, and keeps it
+    /// unless something else took it meanwhile.
     fn spawn_node(
         &self,
         apps: &BTreeMap<String, Entry>,
         name: &str,
+        generation: u64,
         restarts: u32,
         keep: Option<u16>,
     ) -> anyhow::Result<Node> {
-        let entry = &apps[name];
-        let app = &entry.app;
-        let generation = entry.generation;
+        let app = &apps[name].app;
         let node = generation.to_string();
         let mut ports = allocated_ports(apps);
         if let Some(port) = keep {
@@ -1623,7 +1675,7 @@ impl Supervisor {
             bucket: self.fleet_bucket(&app.name),
             public,
             internal,
-            data_dir: self.app_dir(&app.name).join("nodes").join(&node),
+            data_dir: self.node_dir(&app.name, generation),
             env: self.node_env(apps, app)?,
             name: node,
         })?;
@@ -1741,6 +1793,7 @@ impl Entry {
             app: record.app,
             managed_by: record.managed_by,
             node: None,
+            roll: None,
             start_error: None,
             deletion: if record.deleting {
                 Deletion::Pending
@@ -1768,6 +1821,12 @@ impl Entry {
     /// one its Registry record names.
     fn public_port(&self) -> u16 {
         (self.node.as_ref()).map_or(self.port, |node| node.public.port())
+    }
+
+    /// The App's Node, then the new one while a Roll runs.
+    fn nodes(&self) -> impl Iterator<Item = &Arc<Node>> {
+        let rolling = (self.roll.as_ref()).and_then(|roll| roll.node.as_ref());
+        self.node.iter().chain(rolling)
     }
 
     /// The App's Registry record.
@@ -1816,8 +1875,7 @@ impl Entry {
             artifact: self.artifact.clone(),
             port: self.public_port(),
             nodes: self
-                .node
-                .iter()
+                .nodes()
                 .map(|node| NodeView {
                     name: node.name.clone(),
                     id: node.id.clone(),
@@ -1841,6 +1899,18 @@ impl Entry {
                     celld: None,
                 })
                 .collect(),
+            roll: self.roll.as_ref().map(|roll| RollView {
+                state: match roll.node {
+                    Some(_) => RollState::Rolling,
+                    None => RollState::Failed,
+                },
+                generation: roll.generation,
+                overcommit_mb: (roll.node.as_ref())
+                    .and(self.node.as_ref())
+                    .filter(|node| node.running())
+                    .and_then(|node| node_setting(node, "CELLD_MAX_RSS_MB")),
+                error: roll.error.clone(),
+            }),
         }
     }
 }
@@ -1861,8 +1931,7 @@ fn allocated_ports(apps: &BTreeMap<String, Entry>) -> HashSet<u16> {
         .flat_map(|entry| {
             let recorded = (entry.deletion == Deletion::Live).then_some(entry.port);
             entry
-                .node
-                .iter()
+                .nodes()
                 .flat_map(|node| [node.public.port(), node.operator_port()])
                 .chain(recorded)
         })
