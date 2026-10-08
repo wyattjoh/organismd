@@ -43,6 +43,17 @@ jobs:
             bun run --cwd packages/console build
           '
 
+      # Every job restores this store; see the devenv action.
+      - name: Save Nix store
+        if: env.NIX_STORE_CACHE_HIT != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /nix
+            ~/.nix-profile
+            ~/.local/state/nix
+          key: ${{ env.NIX_STORE_CACHE_KEY }}
+
   # The integration tests run one at a time, so they are split across
   # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files.
   test:
@@ -88,6 +99,9 @@ jobs:
           # Avoid competing daemons within a job.
           RUST_TEST_THREADS: "1"
         run: |
+          # Build the shell first: on a cold store that alone outlasts the
+          # timeout on starting MinIO.
+          devenv shell -- true
           timeout 2m devenv up -d
           trap 'timeout 2m devenv down || echo "MinIO cleanup failed" >&2' EXIT
           devenv shell -- bash .forgejo/scripts/test-shard.sh ${{ matrix.shard }}

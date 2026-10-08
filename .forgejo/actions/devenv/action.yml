@@ -29,16 +29,28 @@ runs:
 
     # Restore the whole store with Nix and devenv installed, so a job neither
     # downloads the devenv shell's closure nor builds MinIO, which nixpkgs
-    # flags insecure and so has no binary cache entry.
+    # flags insecure and so has no binary cache entry. Only the fast job saves
+    # it, once its shell is built (see test.yml): a post-job save would also
+    # run for a cancelled job and store a store without the shell.
     - name: Restore Nix store
-      uses: actions/cache@v4
+      id: nix-store
+      uses: actions/cache/restore@v4
       with:
         path: |
           /nix
           ~/.nix-profile
           ~/.local/state/nix
-        key: nix-${{ runner.os }}-${{ hashFiles('devenv.lock', 'devenv.yaml', 'devenv.nix', 'nix/**', '.forgejo/actions/devenv/action.yml') }}
-        restore-keys: nix-${{ runner.os }}-
+        key: nix-v2-${{ runner.os }}-${{ hashFiles('devenv.lock', 'devenv.yaml', 'devenv.nix', 'nix/**', '.forgejo/actions/devenv/action.yml') }}
+        restore-keys: nix-v2-${{ runner.os }}-
+
+    - name: Export the Nix store cache key
+      shell: bash
+      env:
+        KEY: ${{ steps.nix-store.outputs.cache-primary-key }}
+        HIT: ${{ steps.nix-store.outputs.cache-hit }}
+      run: |
+        echo "NIX_STORE_CACHE_KEY=$KEY" >> "$GITHUB_ENV"
+        echo "NIX_STORE_CACHE_HIT=$HIT" >> "$GITHUB_ENV"
 
     - name: Install Nix and devenv
       shell: bash
