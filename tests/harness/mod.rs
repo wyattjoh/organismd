@@ -9,11 +9,14 @@
 // part of it.
 #![allow(dead_code)]
 
+mod celld;
 mod daemon;
 mod process;
 mod proxy;
 mod tailscale;
 
+#[allow(unused_imports)]
+pub use celld::GatedCelld;
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
 pub use daemon::{Daemon, DaemonConfig, http_get};

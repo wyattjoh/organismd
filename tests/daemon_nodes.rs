@@ -7,7 +7,9 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::time::Duration;
 
-use harness::{CELLD_VERSION, DaemonConfig, Harness, TestBucket, process_alive, wait_until};
+use harness::{
+    CELLD_VERSION, DaemonConfig, GatedCelld, Harness, TestBucket, process_alive, wait_until,
+};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -150,14 +152,22 @@ fn a_deployed_node_announces_its_internal_port_and_drains_on_delete() {
 fn a_node_whose_public_port_was_taken_restarts_on_a_new_one() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let gate = GatedCelld::default();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            env: vec![("PATH".into(), gate.path())],
+            ..DaemonConfig::default()
+        },
+    );
     let created = create_app(&daemon, "taken");
     let first = only_node(&created).clone();
     let taken_port = first["publicPort"].as_u64().unwrap();
 
-    // celld binds its public port only once a Deployment exists, so another
-    // process can claim it first.
+    // Another process claims the port after organismd picked it but before
+    // celld, which binds it as it starts, could.
     let _squatter = TcpListener::bind(("127.0.0.1", taken_port as u16)).unwrap();
+    gate.open();
     deploy(&harness, &bucket, "taken");
 
     let node = wait_until("the Node to move to a new port", NODE_TIMEOUT, || {
@@ -545,11 +555,18 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
 fn a_taken_operator_port_is_not_mistaken_for_another_process() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let gate = GatedCelld::default();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            env: vec![("PATH".into(), gate.path())],
+            ..DaemonConfig::default()
+        },
+    );
     let created = create_app(&daemon, "operator-taken");
     let pid = only_node(&created)["pid"].as_u64().unwrap();
     // The selected port is an argument to the real Node process, not a
-    // claimed address from its stdout. Bind it before celld's first deploy.
+    // claimed address from its stdout. Bind it before celld starts.
     let args = harness::process_args(pid as u32).unwrap();
     let selected: std::net::SocketAddr = args
         .windows(2)
@@ -559,6 +576,7 @@ fn a_taken_operator_port_is_not_mistaken_for_another_process() {
         .unwrap();
     assert!(selected.ip().is_loopback());
     let _squatter = TcpListener::bind(selected).unwrap();
+    gate.open();
     deploy(&harness, &bucket, "operator-taken");
 
     let restarted = wait_until(
