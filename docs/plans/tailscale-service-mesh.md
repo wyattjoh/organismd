@@ -153,8 +153,8 @@ port; the operator's external ingress follows it after each Roll.
   Node finishes draining, letting celld's `503 {"draining":true}` turn away new
   requests, and only then unadvertise and clear the Serve config.
 - An open WebSocket holds a stop or delete for celld's 25 s drain deadline
-  (the delete took 28.1 s in all), and its client gets no close frame: unadvertising drops
-  the connection silently.
+  (the delete took 28.1 s in all), and its client gets no close frame:
+  unadvertising drops the connection silently.
 - Tailscale Services are limited to 10 per user unless sales raises it
   ([GA announcement](https://tailscale.com/blog/services-ga)). Each App and the
   API Service use one.
