@@ -11,51 +11,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  fast:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.forgejo/actions/devenv
-        with:
-          agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
-
-      - uses: actions/cache@v4
-        with:
-          path: .devenv/state/bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
-      # No MinIO, celld or integration-test compilation in the feedback lane.
-      - name: Formatting and package checks
-        run: |
-          devenv shell -- bash -ec '
-            cargo fmt --check
-            bun install --cwd packages --frozen-lockfile
-            bun run --cwd packages/alchemy format:check
-            bun run --cwd packages/alchemy lint
-            bun run --cwd packages/alchemy typecheck
-            bun run --cwd packages/alchemy test
-            bun run --cwd packages/console format:check
-            bun run --cwd packages/console lint
-            bun run --cwd packages/console typecheck
-            bun run --cwd packages/console test
-            bun run --cwd packages/console build
-          '
-
-      # Every job restores this store; see the devenv action.
-      - name: Save Nix store
-        if: env.NIX_STORE_CACHE_HIT != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            /nix
-            ~/.nix-profile
-            ~/.local/state/nix
-          key: ${{ env.NIX_STORE_CACHE_KEY }}
-
   # The integration tests run one at a time, so they are split across
-  # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files.
+  # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files, and
+  # stacks-1 also runs the formatting and package checks. The runner takes
+  # four jobs at once, so a fifth job would only queue behind the shards.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -88,8 +47,8 @@ jobs:
           key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
-      # The fast job already covers formatting and the package checks, so run
-      # the shard directly against MinIO instead of through `devenv test`.
+      # Run the shard directly against MinIO instead of through `devenv test`,
+      # which would repeat the checks in every shard.
       - name: Test ${{ matrix.shard }}
         # celld samples the shared job cgroup. A replacement temporarily
         # splits this budget across two Apps; each Node needs headroom above
@@ -106,9 +65,24 @@ jobs:
           trap 'timeout 2m devenv down || echo "MinIO cleanup failed" >&2' EXIT
           devenv shell -- bash .forgejo/scripts/test-shard.sh ${{ matrix.shard }}
 
+      # Every job restores this store; see the devenv action. One shard saves
+      # it once its shell is built, whatever its tests did.
+      - name: Save Nix store
+        if: ${{ !cancelled() && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /nix
+            ~/.nix-profile
+            ~/.local/state/nix
+          key: ${{ env.NIX_STORE_CACHE_KEY }}
+
   # Informational: this probe has its own log even when the serving job skips.
   # The smoke test uses celld's actual bridge fencing, not a Docker-only proxy.
+  # It waits for the shards so it never takes a runner slot from them.
   container-probe:
+    needs: [test]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -170,9 +144,9 @@ jobs:
             timeout 25m cargo test --test alchemy_stacks -- --nocapture
           '
 
-  # One stable check only passes when both the quick checks and full tests pass.
+  # One stable check only passes when every shard passes.
   ci-complete:
-    needs: [fast, test]
+    needs: [test]
     runs-on: ubuntu-latest
     steps:
       - run: echo "all required CI jobs passed"

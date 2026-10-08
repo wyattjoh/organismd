@@ -8,8 +8,8 @@
 # of a kind close in duration.
 set -euo pipefail
 
-RUST_FIRST=(tailscale state_service commit_secrets)
-STACKS_FIRST=(test/stack/state.test.ts test/stack/queues.test.ts test/stack/secrets.test.ts)
+RUST_FIRST=(tailscale state_service commit_secrets ingress_websockets)
+STACKS_FIRST=(test/stack/state.test.ts test/stack/queues.test.ts test/stack/secrets.test.ts test/stack/app.test.ts)
 
 contains() {
   local needle=$1 item
@@ -47,6 +47,20 @@ stack_files() {
   done
 }
 
+# The formatting and package checks, which need neither MinIO nor a build.
+checks() {
+  cargo fmt --check
+  bun install --cwd packages --frozen-lockfile
+  local package
+  for package in alchemy console; do
+    bun run --cwd "packages/$package" format:check
+    bun run --cwd "packages/$package" lint
+    bun run --cwd "packages/$package" typecheck
+    bun run --cwd "packages/$package" test
+  done
+  bun run --cwd packages/console build
+}
+
 wait_for_minio() {
   local deadline=$((SECONDS + 60))
   until curl -sf "http://127.0.0.1:${MINIO_PORT}/minio/health/live" > /dev/null; do
@@ -72,6 +86,7 @@ main() {
       cargo test --bins $(rust_args rest)
       ;;
     stacks-1)
+      checks
       ORGANISM_STACK_TESTS=$(stack_files first) cargo test --test alchemy_stacks -- --nocapture
       ;;
     stacks-2)

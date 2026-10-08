@@ -29,7 +29,7 @@ runs:
 
     # Restore the whole store with Nix and devenv installed, so a job neither
     # downloads the devenv shell's closure nor builds MinIO, which nixpkgs
-    # flags insecure and so has no binary cache entry. Only the fast job saves
+    # flags insecure and so has no binary cache entry. Only one test shard saves
     # it, once its shell is built (see test.yml): a post-job save would also
     # run for a cancelled job and store a store without the shell.
     - name: Restore Nix store
