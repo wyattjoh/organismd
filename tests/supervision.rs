@@ -375,11 +375,12 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
     let port = app["port"].as_u64().unwrap();
     assert_eq!(count(&daemon, port), 1);
 
-    // A new Node can't read the Fleet's Deployment, so it never serves. The
-    // proxy can't tell Nodes apart, so the old Node's own Deployment poll
-    // (every 30 s) is refused too should it fall inside the Roll's 10 s:
-    // a running Node keeps serving the Deployment it has.
-    proxy.refuse_matching(Some("/deploy/"));
+    // A new Node's read of the Fleet's Deployment pointer hangs, so it runs
+    // but never serves (a refused read would make it exit at boot instead).
+    // The proxy can't tell Nodes apart, so the old Node's own poll of the
+    // pointer (every 30 s) hangs too should it fall inside the Roll's 10 s;
+    // it keeps serving the Deployment it has meanwhile.
+    proxy.hold_matching("deploy/current.json");
     let (rolling, (status, body)) = std::thread::scope(|scope| {
         let patch = scope.spawn(|| {
             daemon.request(
@@ -424,8 +425,8 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
     assert_eq!(count(&daemon, port), 2);
     assert!(!daemon.data_dir.join("apps/slow/nodes/1").exists());
 
-    // Once the Deployment reads again, the same change Rolls the App.
-    proxy.refuse_matching(None);
+    // Once the pointer reads again, the same change Rolls the App.
+    proxy.forward_held();
     let rolled = update(&daemon, "slow", json!({ "env": { "ROLLED": "yes" } }));
     assert_eq!(rolled["nodes"][0]["generation"], 1, "{rolled}");
     assert!(rolled.get("roll").is_none(), "{rolled}");
