@@ -22,7 +22,7 @@ Deploy the application's Primary Worker through Alchemy to the intended Organism
 - Alchemy is the supported deployment path. `organismctl` provides status and celld operator commands, not a deploy command; leave Artifact staging and Commit to the provider.
 - Keep credentials in the user's environment or secret manager. Check their presence without printing values; never embed them in config or source.
 - Preserve stack name, explicit stage, resource logical IDs, and state backend for updates. An App Replacement gets a fresh, empty Prefix; destroying an App deletes its Prefix and data. Obtain specific approval before either operation. Never destroy as a recovery shortcut.
-- `Organism.state()` owns deployment state and the Stack lease. Preserve both; do not bypass a lease conflict by switching to local state or deleting state.
+- `Organism.state()` owns deployment state and the Stack lease in live deploys. Preserve both; do not bypass a lease conflict by switching to local state or deleting state. `alchemy dev` uses Alchemy's local state instead, with no lease.
 
 ## Establish the target
 

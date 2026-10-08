@@ -69,7 +69,8 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
  * `alchemy dev` runs on Alchemy's stock local
  * workerd provider instead, and still needs placeholder
  * `CLOUDFLARE_ACCOUNT_ID` (32 hex digits) and `CLOUDFLARE_API_TOKEN` values or
- * a Cloudflare profile.
+ * a Cloudflare profile. Its state is local too, from `Organism.state()`, so
+ * a dev run needs no Organism connection.
  *
  * @returns The provider layer for `Alchemy.Stack`'s `providers` option.
  */

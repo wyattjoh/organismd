@@ -21,7 +21,7 @@ For a throwaway example inside the organismd checkout, install with `bun install
 
 The application deployment process needs only `ORGANISM_URL` and `ORGANISM_API_TOKEN`, not the daemon's bucket credentials. Supply these through the user's environment or secret manager. `ORGANISM_URL` is the API base URL, without `/status` or another route suffix. Ingress has a separate address.
 
-A live Organism deployment does not need Cloudflare credentials. `alchemy dev` is different: it runs Alchemy's stock local workerd provider, not organismd, and still needs placeholder `CLOUDFLARE_ACCOUNT_ID` (32 hex digits) and `CLOUDFLARE_API_TOKEN`, or a Cloudflare profile. Local-dev success is not deployment verification.
+A live Organism deployment does not need Cloudflare credentials. `alchemy dev` is different: it runs Alchemy's stock local workerd provider and Alchemy's local state store, not organismd, so it needs no Organism credentials or profile. It still needs placeholder `CLOUDFLARE_ACCOUNT_ID` (32 hex digits) and `CLOUDFLARE_API_TOKEN`, or a Cloudflare profile. Local-dev success is not deployment verification.
 
 ## Start organismd only when needed
 

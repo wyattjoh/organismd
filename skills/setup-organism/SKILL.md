@@ -82,7 +82,7 @@ Preserve the Worker's existing compatibility settings, env, exports, and binding
 
 Document either an Alchemy profile with the `Organism` auth provider or the complete `ORGANISM_URL`/`ORGANISM_API_TOKEN` environment pair. Profile setup becomes available after the stack registers `Organism.providers()`; let the user enter credentials through masked prompts. CI needs both environment variables. A complete environment pair overrides a profile; a partial pair does not combine with stored credentials.
 
-Update approved scripts, env-name templates, stack outputs, and CI configuration for the selected entry/profile/stage. Retain Cloudflare credentials needed by separate stacks or `alchemy dev`: local dev uses stock workerd and still needs a Cloudflare profile or placeholder account ID/token. Local-dev success does not verify organismd compatibility.
+Update approved scripts, env-name templates, stack outputs, and CI configuration for the selected entry/profile/stage. Retain Cloudflare credentials needed by separate stacks or `alchemy dev`: local dev uses stock workerd and Alchemy's local state, so it needs no Organism credentials, but still needs a Cloudflare profile or placeholder account ID/token. Local-dev success does not verify organismd compatibility.
 
 ## Validate and hand off
 

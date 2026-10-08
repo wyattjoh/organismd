@@ -1,9 +1,11 @@
 // `Organism.state()`: Alchemy's StateService against organismd, which serves
 // it at the paths of Alchemy's own HTTP state store, plus the Stack lease that
 // keeps two deploys of one stack and stage from interleaving their writes.
+// Under `alchemy dev` it is Alchemy's local state store instead.
 import os from "node:os";
+import { defaultProviderMode } from "alchemy/ProviderMode";
 import { Stack } from "alchemy/Stack";
-import { makeHttpStateStore, State, type StateService } from "alchemy/State";
+import { localState, makeHttpStateStore, State, type StateService } from "alchemy/State";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -50,8 +52,20 @@ const LEASE_REQUEST_MS = 30_000;
  *
  * Uses the selected Alchemy profile's Organism connection, overridden by
  * a complete `ORGANISM_URL` / `ORGANISM_API_TOKEN` pair.
+ *
+ * Under `alchemy dev` (the same run default that makes `providers()` local)
+ * it is Alchemy's local state store under `.alchemy/state` instead: no
+ * Organism connection, no Stack lease, and no request to organismd. The
+ * options apply only to a live deploy.
  */
 export const state = (options: StateOptions = {}): Layer.Layer<State, never, any> =>
+  Layer.unwrap(
+    Effect.map(defaultProviderMode, (mode) =>
+      mode === "local" ? localState() : liveState(options),
+    ),
+  );
+
+const liveState = (options: StateOptions): Layer.Layer<State, never, any> =>
   Layer.effectContext(
     Effect.gen(function* () {
       const stack = yield* Stack;
