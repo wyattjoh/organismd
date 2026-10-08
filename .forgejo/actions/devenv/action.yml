@@ -11,11 +11,13 @@ runs:
   using: composite
   steps:
     # The runner image uses an unprivileged user with passwordless sudo.
-    # Install Nix for that user, without a daemon or build sandbox in podman.
-    - name: Install Nix
+    # Nix is installed for that user, without a daemon or build sandbox in
+    # podman, so the user owns /nix and the cache below can restore it.
+    - name: Configure Nix
       shell: bash
       run: |
-        sudo mkdir -p /etc/nix
+        sudo mkdir -p /nix /etc/nix
+        sudo chown "$(id -u):$(id -g)" /nix
         sudo tee /etc/nix/nix.conf > /dev/null <<'EOF'
         experimental-features = nix-command flakes
         build-users-group =
@@ -24,12 +26,28 @@ runs:
         extra-substituters = https://devenv.cachix.org
         extra-trusted-public-keys = devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
         EOF
-        curl -sSfL https://nixos.org/nix/install | sh -s -- --no-daemon --yes
-        echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
 
-    - name: Install devenv
+    # Restore the whole store with Nix and devenv installed, so a job neither
+    # downloads the devenv shell's closure nor builds MinIO, which nixpkgs
+    # flags insecure and so has no binary cache entry.
+    - name: Restore Nix store
+      uses: actions/cache@v4
+      with:
+        path: |
+          /nix
+          ~/.nix-profile
+          ~/.local/state/nix
+        key: nix-${{ runner.os }}-${{ hashFiles('devenv.lock', 'devenv.yaml', 'devenv.nix', 'nix/**', '.forgejo/actions/devenv/action.yml') }}
+        restore-keys: nix-${{ runner.os }}-
+
+    - name: Install Nix and devenv
       shell: bash
-      run: nix profile install nixpkgs#devenv
+      run: |
+        if [ ! -x "$HOME/.nix-profile/bin/devenv" ]; then
+          curl -sSfL https://nixos.org/nix/install | sh -s -- --no-daemon --yes
+          "$HOME/.nix-profile/bin/nix" profile install nixpkgs#devenv
+        fi
+        echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
 
     # devenv.yaml fetches the agents input over SSH; fetch it over HTTPS
     # instead, with a token when the repository is private.

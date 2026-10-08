@@ -22,7 +22,7 @@ jobs:
 
       - uses: actions/cache@v4
         with:
-          path: ~/.bun/install/cache
+          path: .devenv/state/bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
@@ -43,42 +43,54 @@ jobs:
             bun run --cwd packages/console build
           '
 
+  # The integration tests run one at a time, so they are split across
+  # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files.
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [rust-1, rust-2, stacks-1, stacks-2]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.forgejo/actions/devenv
         with:
           agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
 
+      # devenv points CARGO_HOME and BUN_INSTALL into .devenv/state.
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            .devenv/state/cargo/registry
+            .devenv/state/cargo/git
             ~/.cache/organismctl/sccache
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'devenv.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          # Shards compile different targets, so each keeps its own cache.
+          key: cargo-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'devenv.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ matrix.shard }}-
+            cargo-${{ runner.os }}-
 
       - uses: actions/cache@v4
         with:
-          path: ~/.bun/install/cache
+          path: .devenv/state/bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
-      # Starts MinIO, runs the fmt check, clippy, the Alchemy package's checks
-      # and every test, then stops MinIO. Container tests skip themselves when
-      # no engine is reachable, as none is inside the job's container.
-      - name: devenv test
+      # The fast job already covers formatting and the package checks, so run
+      # the shard directly against MinIO instead of through `devenv test`.
+      - name: Test ${{ matrix.shard }}
         # celld samples the shared job cgroup. A replacement temporarily
         # splits this budget across two Apps; each Node needs headroom above
         # the runner's ~4 GiB working set to become healthy.
         env:
           ORGANISM_TEST_MEMORY_MB: "16384"
-          # Avoid competing daemons; fast runs independently.
+          # Avoid competing daemons within a job.
           RUST_TEST_THREADS: "1"
-        run: devenv test
+        run: |
+          timeout 2m devenv up -d
+          trap 'timeout 2m devenv down || echo "MinIO cleanup failed" >&2' EXIT
+          devenv shell -- bash .forgejo/scripts/test-shard.sh ${{ matrix.shard }}
 
   # Informational: this probe has its own log even when the serving job skips.
   # The smoke test uses celld's actual bridge fencing, not a Docker-only proxy.
@@ -118,14 +130,14 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            .devenv/state/cargo/registry
+            .devenv/state/cargo/git
             ~/.cache/organismctl/sccache
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'devenv.lock') }}
           restore-keys: cargo-${{ runner.os }}-
       - uses: actions/cache@v4
         with:
-          path: ~/.bun/install/cache
+          path: .devenv/state/bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
       - name: Rust and Alchemy container serving
