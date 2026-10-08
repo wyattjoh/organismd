@@ -7,6 +7,7 @@ mod harness;
 
 use std::io::{Read as _, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -832,6 +833,137 @@ fn a_roll_swaps_the_serve_target_while_the_service_stays_advertised() {
     assert!(data.path().join("apps/shop/nodes/1").exists());
 }
 
+#[test]
+fn serve_answers_every_request_across_a_rolls_swap() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    deploy(&daemon, "shop");
+    wait_service(&daemon, "shop", "serving");
+    wait_serving(data.path(), &["svc:shop"]);
+    let old = format!("http://127.0.0.1:{}", port(&daemon, "shop"));
+    let serve = serve_port(data.path());
+    assert_eq!(through_serve(serve, "shop").0, 200);
+    // A slow serve-config write holds Serve on the old Node for a while
+    // after the new one serves, which the Roll must wait out before it
+    // stops the old Node.
+    std::fs::write(
+        data.path().join("tailscale/fake-serve-config-delay-ms"),
+        "1500",
+    )
+    .unwrap();
+
+    // Requests through Serve, each on its own connection, run from before
+    // the Roll until after the old Node's Handoff, so they cross both the
+    // swap of Serve's target and the old Node's stop.
+    let done = AtomicBool::new(false);
+    let (rolled, answers) = thread::scope(|scope| {
+        let requests = scope.spawn(|| {
+            let mut answers = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                answers.push(through_serve(serve, "shop"));
+                thread::sleep(Duration::from_millis(10));
+            }
+            answers
+        });
+        thread::sleep(Duration::from_millis(500));
+        let rolled = daemon.request(
+            "PATCH",
+            "/apps/shop",
+            Some(json!({ "env": { "ROLLED": "yes" } })),
+        );
+        daemon.wait_for_log(
+            "[shop/0] organism: celld accepted Handoff shutdown",
+            JOIN_TIMEOUT,
+        );
+        thread::sleep(Duration::from_millis(500));
+        done.store(true, Ordering::SeqCst);
+        (rolled, requests.join().unwrap())
+    });
+    let (status, rolled) = rolled;
+    assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
+    let new = format!("http://127.0.0.1:{}", rolled["port"]);
+    assert_ne!(new, old);
+
+    let failed: Vec<_> = answers
+        .iter()
+        .filter(|(status, _, _)| *status != 200)
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {} requests failed: {failed:?}",
+        failed.len(),
+        answers.len()
+    );
+    for (_, body, _) in &answers {
+        assert_eq!(body, &format!("shop shop.{SUFFIX}"));
+    }
+    // Serve proxied to the old Node, then to the new one, never back.
+    let targets: Vec<&str> = answers
+        .iter()
+        .map(|(_, _, target)| target.as_str())
+        .collect();
+    let swapped = targets
+        .iter()
+        .position(|target| *target != old)
+        .unwrap_or_else(|| panic!("Serve never left {old}: {targets:?}"));
+    assert!(swapped > 0, "Serve never proxied to {old}: {targets:?}");
+    assert!(
+        targets[swapped..].iter().all(|target| *target == new),
+        "{targets:?}"
+    );
+}
+
+/// The loopback port the fake `tailscaled` whose state is in `data` serves
+/// its Services on.
+fn serve_port(data: &Path) -> u16 {
+    wait_until("the fake's Serve listener", JOIN_TIMEOUT, || {
+        let proxy = std::fs::read_to_string(data.join("tailscale").join("fake-proxy.json")).ok()?;
+        serde_json::from_str::<Value>(&proxy).ok()?["port"]
+            .as_u64()
+            .map(|port| port as u16)
+    })
+}
+
+/// Sends `GET /` for the App `name`'s Service through the fake's Serve on
+/// `port`, on a connection of its own, and returns the status (0 when the
+/// connection failed), the body, and the target Serve proxied it to.
+fn through_serve(port: u16, name: &str) -> (u16, String, String) {
+    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return (0, String::new(), String::new());
+    };
+    stream.set_read_timeout(Some(JOIN_TIMEOUT)).unwrap();
+    let sent = write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {name}.{SUFFIX}\r\nConnection: close\r\n\r\n"
+    );
+    let mut response = String::new();
+    if sent.is_err() || stream.read_to_string(&mut response).is_err() {
+        return (0, response, String::new());
+    }
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let target = head
+        .lines()
+        .find_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header
+                .eq_ignore_ascii_case("fake-serve-proxy")
+                .then(|| value.trim().to_string())
+        })
+        .unwrap_or_default();
+    (status, body.to_string(), target)
+}
+
 /// A Worker answering with `name` and the Host it saw, and echoing on a
 /// WebSocket.
 fn worker(name: &str) -> Value {
@@ -1324,8 +1456,7 @@ export default {
 }
 
 /// Sends a request straight to the App `name`'s Node on its public port,
-/// the address its Serve config proxies to (the fake `tailscaled` serves
-/// nothing itself), returns once the Node has accepted it, and the thread
+/// the address its Serve config proxies to, returns once the Node has accepted it, and the thread
 /// answers its status, its body, and
 /// when the answer ended, in Unix milliseconds like the fake's `at`.
 fn request_in_flight(daemon: &Daemon, name: &str) -> thread::JoinHandle<(u16, String, f64)> {

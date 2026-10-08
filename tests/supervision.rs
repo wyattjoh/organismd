@@ -8,7 +8,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, free_port, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -176,21 +176,6 @@ fn count(daemon: &Daemon, port: u64) -> u64 {
         Some((200, body)) => body.trim().parse().unwrap(),
         answer => panic!("{answer:?}\n{}", daemon.logs()),
     }
-}
-
-/// One free port in 30000-32700, outside MinIO's and the kernel's ranges.
-fn free_port() -> u16 {
-    let seed = u64::from(std::process::id())
-        ^ u64::from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos(),
-        );
-    (0..2700)
-        .map(|step| 30000 + ((seed + step) % 2700) as u16)
-        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .expect("a free port in 30000-32700")
 }
 
 #[test]

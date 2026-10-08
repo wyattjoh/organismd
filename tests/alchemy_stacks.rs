@@ -4,7 +4,8 @@
 //! destroys real stacks on isolated stages. The daemon brokers secrets, so
 //! Workers with `Redacted` env values deploy, and joins a fake tailnet, so
 //! Apps get Tailscale Services the tests can read from the fake Tailscale API.
-//! A second pass runs a few files against an organismd without Tailscale.
+//! A second pass runs a few files against an organismd without Tailscale,
+//! and a third runs the failed-Roll file against one with a single port.
 
 mod harness;
 
@@ -13,7 +14,7 @@ use std::process::Command;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    ACCESS_TOKEN, CLIENT_SECRET, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness,
+    ACCESS_TOKEN, CLIENT_SECRET, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness, free_port,
 };
 use serde_json::json;
 
@@ -22,6 +23,19 @@ const TOKEN: &str = "stack-test-token";
 /// The files the second pass runs against an Organism without Tailscale:
 /// what must behave the same there, and the console App's stack.
 const PLAIN_STACK_TESTS: &[&str] = &["test/stack/plain.test.ts", "test/stack/console.test.ts"];
+
+/// The files the third pass runs against an Organism without Tailscale whose
+/// `celld.portRange` holds one port, so an App's first Node takes it and
+/// every Roll fails.
+const ONE_PORT_STACK_TESTS: &[&str] = &["test/stack/roll.test.ts"];
+
+/// The kind of Organism a pass runs its files against.
+#[derive(Clone, Copy, PartialEq)]
+enum Organism {
+    Tailnet,
+    Plain,
+    OnePort,
+}
 
 #[test]
 fn alchemy_stacks_deploy_through_organismd() {
@@ -46,22 +60,31 @@ fn alchemy_stacks_deploy_through_organismd() {
         Some(tests) => tests.split_whitespace().map(String::from).collect(),
         None => vec!["test/stack".to_string()],
     };
-    let plain: Vec<String> = PLAIN_STACK_TESTS
-        .iter()
-        .filter(|file| narrowed.as_ref().is_none_or(|tests| tests.contains(**file)))
-        .map(|file| file.to_string())
-        .collect();
+    let named = |files: &[&str]| -> Vec<String> {
+        files
+            .iter()
+            .filter(|file| narrowed.as_ref().is_none_or(|tests| tests.contains(**file)))
+            .map(|file| file.to_string())
+            .collect()
+    };
+    let plain = named(PLAIN_STACK_TESTS);
+    let one_port = named(ONE_PORT_STACK_TESTS);
 
     let harness = Harness::start();
-    run_stack_tests(&harness, &package, &tests, true);
+    run_stack_tests(&harness, &package, &tests, Organism::Tailnet);
     if !plain.is_empty() {
-        run_stack_tests(&harness, &package, &plain, false);
+        run_stack_tests(&harness, &package, &plain, Organism::Plain);
+    }
+    if !one_port.is_empty() {
+        run_stack_tests(&harness, &package, &one_port, Organism::OnePort);
     }
 }
 
-/// Starts organismd on a fresh bucket, with a fake tailnet when `tailscale`
-/// says so, and runs `tests` against it.
-fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], tailscale: bool) {
+/// Starts organismd on a fresh bucket as the kind of Organism `organism`
+/// names and runs `tests` against it.
+fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism: Organism) {
+    let tailscale = organism == Organism::Tailnet;
+    let one_port = (organism == Organism::OnePort).then(free_port);
     let bucket = harness.bucket();
     // The container stack tests read organismd's log to tell the host's
     // known fence failure from a real one.
@@ -82,6 +105,7 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], tailscal
             ),
             log_file: Some(logs.path().to_path_buf()),
             tailscale: tailscale.then(|| json!({ "apiUrl": tailscale_api.url })),
+            port_range: one_port.map(|port| (port, port)),
             env: if tailscale {
                 vec![
                     ("PATH".to_string(), tailscaled.path()),
@@ -126,11 +150,18 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], tailscal
     } else {
         command.env("ORGANISM_TEST_TAILSCALE", "off");
     }
+    if let Some(port) = one_port {
+        command.env("ORGANISM_TEST_ONE_PORT", port.to_string());
+    }
     let status = command.status().expect("run bun test");
-    let kind = if tailscale { "with" } else { "without" };
+    let kind = match organism {
+        Organism::Tailnet => "with Tailscale",
+        Organism::Plain => "without Tailscale",
+        Organism::OnePort => "with one port",
+    };
     assert!(
         status.success(),
-        "stack tests on an Organism {kind} Tailscale failed ({status}):\norganismd:\n{}",
+        "stack tests on an Organism {kind} failed ({status}):\norganismd:\n{}",
         daemon.logs(),
     );
 }

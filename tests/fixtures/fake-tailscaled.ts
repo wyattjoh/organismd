@@ -14,7 +14,15 @@
 // checks the policy, read then from `--statedir`'s `fake-policy.json`
 // (`{"approve": [...]}`; without it every service is approved), and the
 // approved services are listed in `Self.CapMap["service-host"]`. While
-// `--statedir` holds `fake-prefs-outage`, every prefs PATCH fails with 500.
+// `--statedir` holds `fake-prefs-outage`, every prefs PATCH fails with 500,
+// and while it holds `fake-serve-config-delay-ms`, every serve-config write
+// waits that many milliseconds before it applies and answers.
+// It also stands in for Serve: a plain HTTP listener on a loopback port,
+// written to `--statedir`'s `fake-proxy.json` (`{"port": ...}`), proxies a
+// request to the `Proxy` target of the service whose `<host>:443` matches
+// its Host, read from the current serve config, so a target swaps before the
+// write's answer. It names the target it used in `Fake-Serve-Proxy` and
+// answers 502 when no service matches or the target fails.
 
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -166,6 +174,10 @@ Bun.serve({
       if (request.headers.get("if-match") !== etag()) {
         return new Response("etag mismatch", { status: 412 });
       }
+      const delay = join(flag("statedir"), "fake-serve-config-delay-ms");
+      if (existsSync(delay)) {
+        await Bun.sleep(Number(readFileSync(delay, "utf8")));
+      }
       serving.config = (await request.json()) as Record<string, unknown>;
       saveServing();
       log({ event: "serve-config", config: serving.config, at: now() });
@@ -193,3 +205,50 @@ Bun.serve({
     return new Response("not found", { status: 404 });
   },
 });
+
+/**
+ * The `Proxy` target of the service the serve config serves on `host`'s
+ * port 443.
+ */
+const target = (host: string): string | undefined => {
+  const services = (serving.config.Services ?? {}) as Record<
+    string,
+    { Web?: Record<string, { Handlers?: Record<string, { Proxy?: string }> }> }
+  >;
+  return Object.values(services)
+    .map((service) => service.Web?.[`${host}:443`]?.Handlers?.["/"]?.Proxy)
+    .find((proxy) => proxy !== undefined);
+};
+
+const proxy = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  async fetch(request) {
+    const proxied = target(request.headers.get("host") ?? "");
+    if (proxied === undefined) {
+      return new Response("no service serves this host", { status: 502 });
+    }
+    const url = new URL(request.url);
+    try {
+      const answer = await fetch(`${proxied}${url.pathname}${url.search}`, {
+        method: request.method,
+        headers: request.headers,
+        body: request.body,
+        redirect: "manual",
+        keepalive: false,
+      });
+      // fetch has already decoded the body.
+      const headers = new Headers(answer.headers);
+      headers.delete("content-encoding");
+      headers.delete("content-length");
+      headers.set("Fake-Serve-Proxy", proxied);
+      return new Response(answer.body, { status: answer.status, headers });
+    } catch (error) {
+      return new Response(`proxy to ${proxied} failed: ${error}`, {
+        status: 502,
+        headers: { "Fake-Serve-Proxy": proxied },
+      });
+    }
+  },
+});
+writeFileSync(join(flag("statedir"), "fake-proxy.json"), JSON.stringify({ port: proxy.port }));

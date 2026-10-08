@@ -190,6 +190,21 @@ pub fn wait_until<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> O
     }
 }
 
+/// One free port in 30000-32700, outside MinIO's and the kernel's ranges.
+pub fn free_port() -> u16 {
+    let seed = u64::from(std::process::id())
+        ^ u64::from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
+        );
+    (0..2700)
+        .map(|step| 30000 + ((seed + step) % 2700) as u16)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port in 30000-32700")
+}
+
 /// celld's output without the timestamped warnings its allocator logs on
 /// macOS, where jemalloc can't run a background thread.
 pub fn without_allocator_warning(output: &[u8]) -> String {
