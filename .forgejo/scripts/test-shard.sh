@@ -8,7 +8,7 @@
 # of a kind close in duration.
 set -euo pipefail
 
-RUST_FIRST=(tailscale state_service commit_secrets ingress_websockets)
+RUST_FIRST=(tailscale state_service commit_secrets supervision)
 STACKS_FIRST=(test/stack/state.test.ts test/stack/queues.test.ts test/stack/secrets.test.ts test/stack/app.test.ts)
 
 contains() {
