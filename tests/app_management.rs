@@ -103,6 +103,14 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
         bucket.get("other/operator-data.txt").as_deref(),
         Some("unrelated data")
     );
+    // The deleted App's Node exits for good, so nothing announces a restart.
+    let logs = daemon.logs();
+    assert!(
+        !logs
+            .lines()
+            .any(|line| line.contains("[shop/") && line.contains("organism: restart")),
+        "{logs}"
+    );
 }
 
 #[test]

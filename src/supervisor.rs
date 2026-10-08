@@ -1535,9 +1535,15 @@ impl Supervisor {
             let mut spawn_failed = false;
             loop {
                 node.exited().await;
-                if node.retired() {
+                // A Node stopped by a delete or a stop exits like any other;
+                // neither restarts it, so it gets no restart to announce.
+                let Some(owner) = supervisor.upgrade() else {
+                    return;
+                };
+                if !owner.holds(&owner.apps.lock().unwrap(), &app, &node) {
                     return;
                 }
+                drop(owner);
                 let prefix = format!("[{app}/{}]", node.name);
                 let delay = if !spawn_failed && node.lost_public_port() {
                     port_restarts += 1;
@@ -1576,17 +1582,7 @@ impl Supervisor {
                     return;
                 };
                 let mut apps = supervisor.apps.lock().unwrap();
-                // Deleting, stopping, or changing the App owns the Node from
-                // here on; a Node started now would escape them.
-                if supervisor.closing.load(Ordering::SeqCst) || node.retired() {
-                    return;
-                }
-                let held = apps
-                    .get(&app)
-                    .filter(|entry| entry.deletion == Deletion::Live)
-                    .and_then(|entry| entry.node.as_ref())
-                    .is_some_and(|held| Arc::ptr_eq(held, &node));
-                if !held {
+                if !supervisor.holds(&apps, &app, &node) {
                     return;
                 }
                 // The Node starts again as itself, on its own port unless
@@ -1632,6 +1628,19 @@ impl Supervisor {
                 }
             }
         });
+    }
+
+    /// Whether supervision still owns `node`: the live App's Node, with
+    /// organismd not stopping. Deleting, stopping, or changing the App owns
+    /// it otherwise; a Node started then would escape them.
+    fn holds(&self, apps: &BTreeMap<String, Entry>, app: &str, node: &Arc<Node>) -> bool {
+        !self.closing.load(Ordering::SeqCst)
+            && !node.retired()
+            && apps
+                .get(app)
+                .filter(|entry| entry.deletion == Deletion::Live)
+                .and_then(|entry| entry.node.as_ref())
+                .is_some_and(|held| Arc::ptr_eq(held, node))
     }
 
     /// The App's Fleet as celld names it: `<bucket>/<prefix>`.
