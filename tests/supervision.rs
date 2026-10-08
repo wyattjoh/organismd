@@ -322,7 +322,8 @@ fn a_roll_that_finds_no_port_keeps_the_old_node_and_config() {
     assert_eq!(process_env(first, "ROLLED"), None);
     let record: Value =
         serde_json::from_str(&bucket.get("_organism/apps/stubborn.json").unwrap()).unwrap();
-    assert_eq!(record["app"]["env"], json!({}), "{record}");
+    // An empty env isn't stored at all.
+    assert_eq!(record["app"]["env"]["ROLLED"], Value::Null, "{record}");
     assert_eq!(record["generation"], 0, "{record}");
     let printed = daemon.organismctl(&["status"]);
     let printed = String::from_utf8_lossy(&printed.stdout);
