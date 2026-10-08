@@ -28,7 +28,7 @@ fn brokered(harness: &Harness, bucket: &TestBucket) -> Daemon {
 }
 
 fn create(daemon: &Daemon, name: &str) {
-    let app = json!({ "name": name, "hosts": [format!("{name}.test")] });
+    let app = json!({ "name": name });
     let (status, body) = daemon.request("POST", "/apps", Some(app));
     assert_eq!(status, 201, "{body}");
     let (status, body) = daemon.request(
@@ -108,14 +108,14 @@ fn each_commit_revokes_the_tokens_of_the_deployments_it_replaced() {
     let body = commit(&daemon, "shop", &first);
     assert_eq!(body["revokePending"], false, "{body}");
     assert_eq!(
-        daemon.ingress("shop.test", "/"),
+        daemon.app_get("shop", "/"),
         (200, "first sk-canary".to_string())
     );
 
     let second = fetcher(&daemon, "second");
     commit(&daemon, "shop", &second);
     assert_eq!(
-        daemon.ingress("shop.test", "/"),
+        daemon.app_get("shop", "/"),
         (200, "second sk-canary".to_string())
     );
     // Only the served Deployment's token is left, and a token issued through
@@ -130,7 +130,7 @@ fn each_commit_revokes_the_tokens_of_the_deployments_it_replaced() {
     let (status, body) = daemon.request("POST", "/apps/shop/tokens/cleanup", None);
     assert_eq!((status, body), (200, json!({ "revoked": 0 })));
     assert_eq!(
-        daemon.ingress("shop.test", "/"),
+        daemon.app_get("shop", "/"),
         (200, "second sk-canary".to_string())
     );
 
@@ -164,7 +164,7 @@ fn a_cleanup_during_a_commit_never_revokes_the_token_it_issued() {
     assert_eq!(committed.0, 200, "{:?}\n{}", committed.1, daemon.logs());
     assert_eq!(cleaned.0, 200, "{:?}", cleaned.1);
     assert_eq!(
-        daemon.ingress("shop.test", "/"),
+        daemon.app_get("shop", "/"),
         (200, "second sk-canary".to_string())
     );
     assert_eq!(tokens(&bucket, "shop"), (1, 0));
@@ -203,7 +203,7 @@ fn competing_commits_and_cleanups_leave_the_served_deployment_its_token() {
     }
 
     // Whichever Commit landed last is served, and its token still fetches.
-    let (status, body) = daemon.ingress("shop.test", "/");
+    let (status, body) = daemon.app_get("shop", "/");
     assert_eq!(status, 200, "{body}");
     assert!(body.ends_with(" sk-canary"), "{body}");
     assert_eq!(tokens(&bucket, "shop"), (1, 0));
@@ -214,11 +214,7 @@ fn a_commit_that_brokers_secrets_needs_a_broker() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "shop", "hosts": ["shop.test"] })),
-    );
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
     assert_eq!(status, 201, "{body}");
     let (status, body) = daemon.request(
         "POST",
@@ -356,13 +352,17 @@ fn interrupted_commit(interruption: Interruption, first: bool) {
             live.logs()
         );
         std::thread::sleep(Duration::from_millis(250));
-        last = live.ingress("shop.test", "/");
+        // The restored Node may not be listening on its port yet.
+        let address = live.app_address("shop");
+        if std::net::TcpStream::connect(&address).is_ok() {
+            last = harness::http_get(&address, "/");
+        }
     }
     // Cleanup keeps the served Deployment's token and revokes the rest.
     let (status, body) = live.request("POST", "/apps/shop/tokens/cleanup", None);
     assert_eq!(status, 200, "{body}\n{}", live.logs());
     assert_eq!(
-        live.ingress("shop.test", "/"),
+        live.app_get("shop", "/"),
         (200, "second sk-canary".to_string())
     );
     assert_eq!(tokens(&bucket, "shop"), (1, 0), "{interruption:?}");

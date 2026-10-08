@@ -1,7 +1,7 @@
 // Stack-test harness: deploys real Alchemy stacks against the organismd that
 // `cargo test --test alchemy_stacks` starts, and observes the results the way
 // a developer or an end user would: the Alchemy CLI's outcome, the API, HTTP
-// through Ingress, and the bucket.
+// to an App's Node on the public port organismd reports, and the bucket.
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -29,7 +29,6 @@ const required = (key: string): string => {
 const env = {
   url: required("ORGANISM_URL"),
   token: required("ORGANISM_API_TOKEN"),
-  ingress: required("ORGANISM_TEST_INGRESS"),
   bucket: required("ORGANISM_TEST_BUCKET"),
   endpoint: required("ORGANISM_TEST_S3_ENDPOINT"),
   region: required("ORGANISM_TEST_S3_REGION"),
@@ -114,56 +113,79 @@ export const attributes = async (stage: string, fqn: string): Promise<any> =>
   ).body?.attr;
 
 /**
- * The App that claims `host`, if any.
+ * An App as `GET /status` lists it.
  */
-export const appFor = async (host: string) => {
-  const { body } = await api("GET", "/status");
-  return (
-    body.apps as {
-      name: string;
-      hosts: string[];
-      version: string | null;
-      managedBy?: { stack: string; stage: string };
-    }[]
-  ).find((app) => app.hosts.includes(host));
+export type AppStatus = {
+  name: string;
+  owner?: string;
+  version: string | null;
+  port: number;
+  managedBy?: { stack: string; stage: string };
 };
 
 /**
- * Sends `GET route` with `Host: host` through Ingress.
+ * Every App the test stack's resource `id` (default `Shop`) created in
+ * `stage`, oldest name first, found by the owner tag the App provider records.
  */
-export const ingress = (host: string, route = "/") =>
-  new Promise<{ status: number; body: string }>((resolve, reject) => {
-    const [hostname, port] = env.ingress.split(":");
-    const request = http.request(
-      { hostname, port: Number(port), path: route, headers: { host } },
-      (response) => {
-        let body = "";
-        response.setEncoding("utf8");
-        response.on("data", (chunk) => {
-          body += chunk;
-        });
-        response.on("end", () => resolve({ status: response.statusCode ?? 0, body }));
-      },
-    );
-    request.on("error", reject);
-    request.end();
-  });
+export const appsFor = async (stage: string, id = "Shop") => {
+  const { body } = await api("GET", "/status");
+  const owner = `alchemy:OrganismTest/${stage}/${id}/`;
+  return (body.apps as AppStatus[]).filter((app) => app.owner?.startsWith(owner));
+};
 
 /**
- * Opens a WebSocket to `route` with `Host: host` through Ingress, sends each
- * of `messages` as a text frame, and answers each reply's text, then closes
+ * The App the test stack's resource `id` (default `Shop`) created in
+ * `stage`, if any.
+ */
+export const appFor = async (stage: string, id = "Shop") => (await appsFor(stage, id))[0];
+
+/**
+ * The loopback address of App `name`'s Node, from the public port
+ * `GET /apps/{name}` reports: what an external ingress, or the App's
+ * Tailscale Service, proxies to.
+ */
+export const nodeAddress = async (name: string) => {
+  const { status, body } = await api("GET", `/apps/${name}`);
+  if (status !== 200) {
+    throw new Error(`GET /apps/${name} answered ${status}: ${JSON.stringify(body)}`);
+  }
+  return `127.0.0.1:${body.port}`;
+};
+
+/**
+ * Sends `GET route` to App `name`'s Node on its reported port.
+ */
+export const fetchApp = async (name: string, route = "/") => {
+  const response = await fetch(`http://${await nodeAddress(name)}${route}`);
+  return { status: response.status, body: await response.text() };
+};
+
+/**
+ * Sends `GET route` to the one App the test stack's resource `id` (default
+ * `Shop`) has in `stage`.
+ */
+export const serve = async (stage: string, route = "/", id = "Shop") => {
+  const apps = await appsFor(stage, id);
+  if (apps.length !== 1) {
+    throw new Error(`expected one App for ${id} in ${stage}, found ${JSON.stringify(apps)}`);
+  }
+  return fetchApp(apps[0].name, route);
+};
+
+/**
+ * Opens a WebSocket to `route` on App `name`'s Node, sends each of
+ * `messages` as a text frame, and answers each reply's text, then closes
  * with 1000 and waits for the peer's Close. Frames are small, so this speaks
  * only unfragmented frames under 64 KiB.
  */
-export const websocketExchange = (host: string, route: string, messages: string[]) =>
-  new Promise<string[]>((resolve, reject) => {
-    const [hostname, port] = env.ingress.split(":");
+export const websocketExchange = async (name: string, route: string, messages: string[]) => {
+  const [hostname, port] = (await nodeAddress(name)).split(":");
+  return new Promise<string[]>((resolve, reject) => {
     const request = http.request({
       hostname,
       port: Number(port),
       path: route,
       headers: {
-        host,
         connection: "Upgrade",
         upgrade: "websocket",
         "sec-websocket-version": "13",
@@ -222,6 +244,7 @@ export const websocketExchange = (host: string, route: string, messages: string[
     });
     request.end();
   });
+};
 
 const bucket = () =>
   new S3Client({
@@ -302,7 +325,7 @@ export const stackSource = (options: {
   stateOptions?: string;
   preamble?: string;
   workerProps?: string;
-  appProps: string;
+  appProps?: string;
   appId?: string;
   appPipe?: string;
   statements?: string;
@@ -327,7 +350,7 @@ export default Alchemy.Stack(
     ${options.statements ?? ""}
     const app = yield* Organism.App(${JSON.stringify(options.appId ?? "Shop")}, {
       worker,
-      ${options.appProps}
+      ${options.appProps ?? ""}
     })${options.appPipe ? `.pipe(${options.appPipe})` : ""};
     return { name: app.name, url: app.url };
   }),
@@ -541,16 +564,6 @@ export const holdingProxy = (
       server.stop(true);
     },
   };
-};
-
-/**
- * Every App that claims `host`.
- */
-export const appsFor = async (host: string) => {
-  const { body } = await api("GET", "/status");
-  return (body.apps as { name: string; hosts: string[] }[]).filter((app) =>
-    app.hosts.includes(host),
-  );
 };
 
 /**

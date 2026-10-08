@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { expectSuccess, stack, stackSource, unique, websocketExchange } from "./harness.ts";
+import { appFor, expectSuccess, stack, stackSource, websocketExchange } from "./harness.ts";
 
 // A deploy starts Nodes and waits for every one to serve the new Version.
 const DEPLOY_TIMEOUT = 240_000;
@@ -19,18 +19,18 @@ export default {
 };
 `;
 
-const host = `${unique("ws")}.test`;
 const echo = stack({
-  "alchemy.run.ts": stackSource({ appProps: `hosts: [${JSON.stringify(host)}]` }),
+  "alchemy.run.ts": stackSource({}),
   "worker.ts": echoWorker,
 });
 afterAll(() => echo.dispose(), DEPLOY_TIMEOUT);
 
 test(
-  "a stock Worker's WebSocket echoes through Ingress",
+  "a stock Worker's WebSocket echoes on its Node's port",
   async () => {
     expectSuccess("alchemy deploy", await echo.deploy());
-    expect(await websocketExchange(host, "/", ["hello", "again"])).toEqual([
+    const app = await appFor(echo.stage);
+    expect(await websocketExchange(app!.name, "/", ["hello", "again"])).toEqual([
       "echo: hello",
       "echo: again",
     ]);

@@ -1,13 +1,11 @@
 //! The Organism at a glance: every App with the Version its Nodes serve,
-//! what celld reports about each Node, and which App wins each Host that
-//! more than one App claims, and organismd's own tailnet node.
+//! what celld reports about each Node, and organismd's own tailnet node.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::{AppView, Supervisor, claimants};
+use super::{AppView, Supervisor};
 use crate::celld::Node;
 use crate::tailscale::TailscaleView;
 
@@ -17,7 +15,6 @@ pub struct Status {
     /// The Organism's id, derived from its bucket.
     pub id: String,
     pub apps: Vec<AppStatus>,
-    pub host_conflicts: Vec<HostConflict>,
     /// organismd's tailnet node, read from `tailscaled` at request time.
     pub tailscale: TailscaleView,
 }
@@ -29,17 +26,6 @@ pub struct AppStatus {
     pub app: AppView,
     /// Whether the App has a Version and every one of its Nodes serves it.
     pub converged: bool,
-}
-
-/// A Host more than one App claims.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostConflict {
-    pub host: String,
-    /// Every App claiming the Host, oldest first.
-    pub apps: Vec<String>,
-    /// The App Ingress routes the Host to: the newest claim.
-    pub winner: String,
 }
 
 /// A Node as celld's `GET /state` reports it.
@@ -56,32 +42,14 @@ pub struct CelldView {
 
 impl Supervisor {
     /// Every App and its Nodes, with each running Node's own report read
-    /// from celld at once, and every contested Host.
+    /// from celld at once.
     pub async fn status(&self) -> Status {
-        let (views, nodes, host_conflicts) = {
+        let (views, nodes) = {
             let apps = self.apps.lock().unwrap();
             let views: Vec<AppView> = apps.values().map(|entry| entry.view()).collect();
             let nodes: Vec<Option<Arc<Node>>> =
                 apps.values().map(|entry| entry.node.clone()).collect();
-            let hosts: BTreeSet<&str> = apps
-                .values()
-                .flat_map(|entry| entry.app.hosts.iter().map(String::as_str))
-                .collect();
-            let host_conflicts = hosts
-                .into_iter()
-                .filter_map(|host| {
-                    let claimants = claimants(&apps, host);
-                    (claimants.len() > 1).then(|| HostConflict {
-                        host: host.to_string(),
-                        apps: claimants
-                            .iter()
-                            .map(|entry| entry.app.name.clone())
-                            .collect(),
-                        winner: claimants.last().expect("claimed").app.name.clone(),
-                    })
-                })
-                .collect();
-            (views, nodes, host_conflicts)
+            (views, nodes)
         };
         let (reports, tailscale) = tokio::join!(
             futures::future::join_all(
@@ -117,7 +85,6 @@ impl Supervisor {
         Status {
             id: self.organism_id.clone(),
             apps,
-            host_conflicts,
             tailscale,
         }
     }

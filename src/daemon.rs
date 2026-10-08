@@ -1,7 +1,7 @@
 //! organismd: loads the config, checks celld (and `tailscaled`, when it
 //! joins a tailnet), takes the Bucket lease, restores the Registry, serves
-//! the API and Ingress, and drains every Node when it stops, or kills them
-//! all when it loses the lease.
+//! the API, and drains every Node when it stops, or kills them all when it
+//! loses the lease.
 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
+use crate::api;
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
 use crate::config::{self, Config, Credentials};
@@ -23,11 +24,7 @@ use crate::secrets::{self, Broker};
 use crate::state::Stacks;
 use crate::supervisor::Supervisor;
 use crate::tailscale::{self, Tailscaled};
-use crate::{api, ingress};
 
-/// How long in-flight Ingress requests may take to finish once organismd
-/// stops.
-const INGRESS_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long in-flight API requests may take to finish once organismd is
 /// asked to stop; longer than a Node's drain, so a delete usually finishes.
 /// A client that stops reading can't hold organismd open past it, and an
@@ -116,10 +113,6 @@ async fn serve(
         None => None,
     };
     let listener = bind_socket(&config.api.socket)?;
-    let ingress_listener = TcpListener::bind(config.ingress.listen)
-        .await
-        .with_context(|| format!("listen for Ingress on {}", config.ingress.listen))?;
-    let ingress_address = ingress_listener.local_addr()?;
     let registry = Registry::new(bucket.clone());
     let stacks = Arc::new(Stacks::new(bucket.clone()));
     let (broker_listener, identity) = broker.unzip();
@@ -183,20 +176,12 @@ async fn serve(
         }
         lease.check()?;
         println!(
-            "organismd: celld {} on bucket {}, API on {}, Ingress on {ingress_address}",
+            "organismd: celld {} on bucket {}, API on {}",
             config.celld.version,
             config.bucket,
             config.api.socket.display()
         );
-        let health_checks = ingress::spawn_health_checks(supervisor.clone());
-        let (stop_ingress, ingress_stopped) = tokio::sync::oneshot::channel::<()>();
-        let mut ingress = tokio::spawn(
-            axum::serve(ingress_listener, ingress::router(supervisor.clone()))
-                .with_graceful_shutdown(async {
-                    let _ = ingress_stopped.await;
-                })
-                .into_future(),
-        );
+        let health_checks = supervisor.spawn_health_checks();
         // Flips on a shutdown request or a fence, and stops both API
         // listeners and every running operator command.
         let (stop, stopping) = watch::channel(false);
@@ -247,20 +232,7 @@ async fn serve(
                 served.map(|_| ()).context("serve the API")
             }
             () = abandon => Ok(()),
-            stopped = &mut ingress => Err(match stopped {
-                Ok(Ok(())) => anyhow::anyhow!("Ingress stopped unexpectedly"),
-                Ok(Err(error)) => anyhow::Error::from(error).context("serve Ingress"),
-                Err(error) => anyhow::Error::from(error).context("serve Ingress"),
-            }),
         };
-
-        let _ = stop_ingress.send(());
-        if tokio::time::timeout(INGRESS_DRAIN_TIMEOUT, &mut ingress)
-            .await
-            .is_err()
-        {
-            ingress.abort();
-        }
         health_checks.abort();
         served
     }

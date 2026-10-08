@@ -101,6 +101,7 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], tailscal
         },
     );
     let remote = daemon.remote.expect("the daemon serves its TCP API");
+    daemon.wait_restored();
 
     let mut command = Command::new("bun");
     command
@@ -109,7 +110,6 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], tailscal
         .current_dir(package)
         .env("ORGANISM_URL", format!("http://{remote}"))
         .env("ORGANISM_API_TOKEN", TOKEN)
-        .env("ORGANISM_TEST_INGRESS", daemon.ingress_address())
         .env("ORGANISM_TEST_BUCKET", &bucket.name)
         .env("ORGANISM_TEST_DAEMON_LOG", logs.path())
         .env("ORGANISM_TEST_S3_ENDPOINT", &harness.minio.endpoint)

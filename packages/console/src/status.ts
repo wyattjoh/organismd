@@ -47,7 +47,6 @@ export const NodeView = Schema.Struct({
  */
 export const AppStatus = Schema.Struct({
   name: Schema.String,
-  hosts: Schema.Array(Schema.String),
   memoryMb: Schema.optionalKey(Schema.Number),
   placementWeight: Schema.optionalKey(Schema.Number),
   deleting: Schema.Boolean,
@@ -60,21 +59,11 @@ export const AppStatus = Schema.Struct({
 });
 
 /**
- * A Host more than one live App claims, and the App Ingress routes it to.
- */
-export const HostConflict = Schema.Struct({
-  host: Schema.String,
-  apps: Schema.Array(Schema.String),
-  winner: Schema.String,
-});
-
-/**
  * The whole Organism at a glance.
  */
 export const Status = Schema.Struct({
   id: Schema.String,
   apps: Schema.Array(AppStatus),
-  hostConflicts: Schema.Array(HostConflict),
 });
 
 /**
@@ -91,11 +80,6 @@ export type AppStatus = typeof AppStatus.Type;
  * Decoded type of {@link NodeView}.
  */
 export type NodeView = typeof NodeView.Type;
-
-/**
- * Decoded type of {@link HostConflict}.
- */
-export type HostConflict = typeof HostConflict.Type;
 
 /**
  * How healthy an App looks at a glance.

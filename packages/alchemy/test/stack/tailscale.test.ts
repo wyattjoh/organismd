@@ -4,7 +4,7 @@ import {
   appFor,
   attributes,
   expectSuccess,
-  ingress,
+  fetchApp,
   putTailscaleService,
   stack,
   stackSource,
@@ -37,9 +37,7 @@ const serviceTags = async (name: string, tags: string[]) => {
 };
 
 describe("an App's service tags", () => {
-  const host = `${unique("tagged")}.test`;
-  const source = (tailscale: string) =>
-    stackSource({ appProps: `hosts: [${JSON.stringify(host)}], ${tailscale}` });
+  const source = (tailscale: string) => stackSource({ appProps: tailscale });
   const shop = stack({
     "alchemy.run.ts": source(`tailscale: { tags: ["tag:shop"] }`),
     "worker.ts": workerSource("hello"),
@@ -60,7 +58,7 @@ describe("an App's service tags", () => {
     "define the App's service on create",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await appFor(host);
+      const app = await appFor(shop.stage);
       name = app!.name;
       version = app!.version;
       pids = (await api("GET", `/apps/${name}`)).body.nodes.map((node: any) => node.pid);
@@ -116,27 +114,26 @@ describe("an App's service tags", () => {
 
 describe("an App's service URL and state", () => {
   const name = unique("svc");
-  const host = `${name}.test`;
   const serviceUrl = `https://${name}.${SUFFIX}`;
-  const source = (hosts: string) =>
-    stackSource({ appProps: `name: ${JSON.stringify(name)}, ${hosts}` });
-  const shop = stack({ "alchemy.run.ts": source(""), "worker.ts": workerSource("hello") });
+  const shop = stack({
+    "alchemy.run.ts": stackSource({ appProps: `name: ${JSON.stringify(name)}` }),
+    "worker.ts": workerSource("hello"),
+  });
   afterAll(async () => {
     await putTailscaleService(`svc:${name}`);
     await shop.dispose();
   }, DEPLOY_TIMEOUT);
 
   test(
-    "give an App without Hosts its service's URL",
+    "give the App its service's URL",
     async () => {
       const run = await shop.deploy();
       expectSuccess("alchemy deploy", run);
       const output = await api("GET", `/state/stacks/OrganismTest/stages/${shop.stage}/output`);
       expect(JSON.stringify(output.body)).toContain(serviceUrl);
       const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.hosts).toEqual([]);
       expect(attrs.url).toBe(serviceUrl);
-      expect(attrs.urls).toEqual([serviceUrl]);
+      expect(attrs.urls).toBeUndefined();
       // The port the service proxies to, for an external ingress too.
       expect(attrs.port).toBe((await api("GET", `/apps/${name}`)).body.port);
       expect(attrs.tailscale).toEqual({
@@ -144,20 +141,9 @@ describe("an App's service URL and state", () => {
         url: serviceUrl,
         state: "serving",
       });
-      expect(await ingress(`${name}.${SUFFIX}`)).toEqual({ status: 200, body: "hello" });
-    },
-    DEPLOY_TIMEOUT,
-  );
-
-  test(
-    "list the service's URL ahead of the Hosts'",
-    async () => {
-      shop.write("alchemy.run.ts", source(`hosts: [${JSON.stringify(host)}]`));
-      expectSuccess("alchemy deploy", await shop.deploy());
-      const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.url).toBe(serviceUrl);
-      expect(attrs.urls).toEqual([serviceUrl, `http://${host}`]);
-      expect(attrs.tailscale.state).toBe("serving");
+      // The fake tailscaled routes nothing, so reach the Node the service
+      // proxies to on that port.
+      expect(await fetchApp(name)).toEqual({ status: 200, body: "hello" });
     },
     DEPLOY_TIMEOUT,
   );

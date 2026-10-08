@@ -34,8 +34,9 @@ pub struct Record {
     /// when the Version was adopted from what celld serves instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
-    /// Orders Apps by creation across restarts, so the App created last
-    /// keeps winning a Host that several claim.
+    /// Identifies this incarnation of the App across restarts, so work begun
+    /// for an App that was since deleted and created again never applies to
+    /// the new one.
     #[serde(default)]
     pub created: u64,
     /// The generation of the App's Node, which names it
@@ -170,9 +171,7 @@ impl Registry {
             let parsed = serde_json::from_slice::<Record>(&body)
                 .map_err(|error| error.to_string())
                 .and_then(|parsed| {
-                    // Its Hosts were checked when it was written, against the
-                    // Organism's config then.
-                    let app = parsed.app.validated(false)?;
+                    let app = parsed.app.validated()?;
                     match record_path(&app.name) == record.location {
                         true => Ok(Record {
                             app,

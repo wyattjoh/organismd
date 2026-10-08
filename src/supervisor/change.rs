@@ -16,8 +16,8 @@ use crate::celld::{Node, Shutdown, log_line};
 use crate::registry::Record;
 use crate::state::{self, Claim};
 
-/// How long a Node stays running once Ingress stops routing to it, so a
-/// request already routed there reaches it before it drains.
+/// How long a Node stays running once it is out of service, so a request
+/// already on its way there reaches it before it drains.
 const RETIRE_GRACE: Duration = Duration::from_secs(1);
 /// How long a replacement Node may take to become healthy.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
@@ -98,7 +98,7 @@ impl Supervisor {
                 .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
             let app = patch
                 .apply(&entry.app)
-                .validated(self.tailscale.is_none())
+                .validated()
                 .map_err(Error::Invalid)?;
             self.check_tailscale(&app)?;
             self.check_budget(&apps, &app)?;
@@ -271,8 +271,8 @@ fn outdated(node: &Node, wanted: &[(String, String)], exact: Limits) -> bool {
     own(&node.env) != own(wanted) || moved
 }
 
-/// Stops a retired Node, first giving Ingress time to stop sending it
-/// requests it already routed there.
+/// Stops a retired Node, first giving requests already on their way there
+/// time to reach it.
 async fn drain(node: &Node, deployed: bool, mode: Shutdown) {
     if deployed && node.running() {
         tokio::time::sleep(RETIRE_GRACE).await;

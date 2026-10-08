@@ -1,16 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import {
-  appFor,
-  expectSuccess,
-  ingress,
-  keys,
-  object,
-  stack,
-  stackSource,
-  unique,
-} from "./harness.ts";
+import { appFor, expectSuccess, serve, keys, object, stack, stackSource } from "./harness.ts";
 
 // A deploy pulls the image and starts Nodes; a first request starts the
 // container.
@@ -38,19 +29,18 @@ export default {
 `;
 
 /**
- * A stack serving {@link webWorker} on `host`, its Container declared with
+ * A stack serving {@link webWorker}, its Container declared with
  * `container` (the props' source) or, as `env`, its whole env, its App with
  * `memoryMb`, and `preamble` run before the Worker's declaration.
  */
 const webStack = (
-  host: string,
   container: string,
   options: { memoryMb?: number; preamble?: string; env?: string } = {},
 ) =>
   stackSource({
     preamble: options.preamble,
     workerProps: `env: ${options.env ?? `{ Web: Cloudflare.Container("Web", ${container}) }`},`,
-    appProps: `hosts: [${JSON.stringify(host)}], memoryMb: ${options.memoryMb ?? 512},`,
+    appProps: `memoryMb: ${options.memoryMb ?? 512},`,
   });
 
 // The Container's name waits on a KV namespace's output, so its precreate
@@ -118,10 +108,8 @@ const containerArtifacts = async (before: string[]) => {
 };
 
 describe("a stock Container Durable Object", () => {
-  const host = `${unique("boxed")}.test`;
   const web = stack({
     "alchemy.run.ts": webStack(
-      host,
       `{ image: "docker.io/library/busybox:1.37", maxInstances: 2, name: cache.title }`,
       delayed,
     ),
@@ -129,9 +117,9 @@ describe("a stock Container Durable Object", () => {
   });
   afterAll(() => web.dispose(), DEPLOY_TIMEOUT);
 
-  const name = "a_stock_container_answers_through_ingress_and_a_new_tag_redeploys";
+  const name = "a_stock_container_answers_on_its_node_and_a_new_tag_redeploys";
   test(
-    "answers through Ingress, and a changed image tag redeploys",
+    "answers on its Node's port, and a changed image tag redeploys",
     async () => {
       if (!engineReachable(name)) {
         if (process.env.ORGANISM_REQUIRE_CONTAINER_SERVING) {
@@ -141,7 +129,7 @@ describe("a stock Container Durable Object", () => {
       }
       const before = await keys("_organism/artifacts");
       expectSuccess("alchemy deploy", await web.deploy());
-      const app = await appFor(host);
+      const app = await appFor(web.stage);
       expect(app?.version).toBeDefined();
       const [artifact] = await containerArtifacts(before);
       expect(artifact.config.containers).toEqual([
@@ -159,7 +147,7 @@ describe("a stock Container Durable Object", () => {
       // @cloudflare/containers is bundled into the Worker's one module.
       expect(artifact.module.content).toContain("containerFetch");
 
-      const first = await ingress(host, "/one");
+      const first = await serve(web.stage, "/one");
       let serving = true;
       if (first.status !== 200) {
         const known = hostCannotFence(app!.name);
@@ -182,21 +170,20 @@ describe("a stock Container Durable Object", () => {
       web.write(
         "alchemy.run.ts",
         webStack(
-          host,
           `{ image: "docker.io/library/busybox:1.36", maxInstances: 2, name: cache.title }`,
           delayed,
         ),
       );
       const redeployed = await keys("_organism/artifacts");
       expectSuccess("alchemy deploy", await web.deploy());
-      const next = await appFor(host);
+      const next = await appFor(web.stage);
       expect(next?.name).toBe(app!.name);
       expect(next?.version).not.toBe(app!.version);
       const [updated] = await containerArtifacts(redeployed);
       expect(updated.config.containers[0].image).toBe("docker.io/library/busybox:1.36");
       if (serving) {
         // A new object starts a container from the new image.
-        const second = await ingress(host, "/two");
+        const second = await serve(web.stage, "/two");
         expect(second.status).toBe(200);
         expect(second.body).toStartWith("BusyBox v1.36");
       }
@@ -206,7 +193,7 @@ describe("a stock Container Durable Object", () => {
 });
 
 describe("a Container an Organism can't run", () => {
-  const cases: [string, string, Parameters<typeof webStack>[2], string][] = [
+  const cases: [string, string, Parameters<typeof webStack>[1], string][] = [
     [
       "a Dockerfile",
       `{ context: "./box" }`,
@@ -253,9 +240,8 @@ describe("a Container an Organism can't run", () => {
     test(
       `fails \`alchemy plan\` for ${what} and writes nothing`,
       async () => {
-        const host = `${unique("refused")}.test`;
         const refused = stack({
-          "alchemy.run.ts": webStack(host, container, options),
+          "alchemy.run.ts": webStack(container, options),
           "worker.ts": webWorker,
         });
         try {
@@ -263,7 +249,7 @@ describe("a Container an Organism can't run", () => {
           const run = await refused.plan();
           expect(run.exitCode).not.toBe(0);
           expect(run.output).toContain(message);
-          expect(await appFor(host)).toBeUndefined();
+          expect(await appFor(refused.stage)).toBeUndefined();
           expect(await keys("_organism/artifacts")).toEqual(artifacts);
         } finally {
           await refused.dispose();

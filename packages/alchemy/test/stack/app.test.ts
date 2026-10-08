@@ -3,8 +3,8 @@ import {
   api,
   appFor,
   expectSuccess,
-  ingress,
   keys,
+  serve,
   stack,
   stackSource,
   unique,
@@ -15,9 +15,8 @@ import {
 const DEPLOY_TIMEOUT = 240_000;
 
 describe("a plain Worker deployed as an App", () => {
-  const host = `${unique("shop")}.test`;
   const shop = stack({
-    "alchemy.run.ts": stackSource({ appProps: `hosts: [${JSON.stringify(host)}]` }),
+    "alchemy.run.ts": stackSource({}),
     "worker.ts": workerSource("hello v1"),
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
@@ -26,17 +25,17 @@ describe("a plain Worker deployed as an App", () => {
   let version: string | null = null;
 
   test(
-    "serves the Worker through Ingress on its Host",
+    "serves the Worker on its Node's port",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await appFor(host);
+      const app = await appFor(shop.stage);
       expect(app).toBeDefined();
       name = app!.name;
       version = app!.version;
       expect(version).not.toBeNull();
       // The default name is the full physical name, instance ID included.
       expect(name).toStartWith("organismtest-shop-");
-      expect(await ingress(host)).toEqual({ status: 200, body: "hello v1" });
+      expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello v1" });
     },
     DEPLOY_TIMEOUT,
   );
@@ -46,10 +45,10 @@ describe("a plain Worker deployed as an App", () => {
     async () => {
       shop.write("worker.ts", workerSource("hello v2"));
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await appFor(host);
+      const app = await appFor(shop.stage);
       expect(app?.name).toBe(name);
       expect(app?.version).not.toBe(version);
-      expect(await ingress(host)).toEqual({ status: 200, body: "hello v2" });
+      expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello v2" });
     },
     DEPLOY_TIMEOUT,
   );
@@ -61,7 +60,7 @@ describe("a plain Worker deployed as an App", () => {
       expectSuccess("alchemy destroy", await shop.destroy());
       expect((await api("GET", `/apps/${name}`)).status).toBe(404);
       expect(await keys(name)).toBeEmpty();
-      expect((await ingress(host)).status).toBe(404);
+      expect(await appFor(shop.stage)).toBeUndefined();
     },
     DEPLOY_TIMEOUT,
   );
@@ -70,24 +69,19 @@ describe("a plain Worker deployed as an App", () => {
 test(
   "applies an App configuration change in place",
   async () => {
-    const first = `${unique("first")}.test`;
-    const second = `${unique("second")}.test`;
     const shop = stack({
-      "alchemy.run.ts": stackSource({ appProps: `hosts: [${JSON.stringify(first)}]` }),
+      "alchemy.run.ts": stackSource({}),
       "worker.ts": workerSource("hello"),
     });
     try {
       expectSuccess("alchemy deploy", await shop.deploy());
-      const before = await appFor(first);
-      shop.write(
-        "alchemy.run.ts",
-        stackSource({ appProps: `hosts: [${JSON.stringify(second)}], placementWeight: 2` }),
-      );
+      const before = await appFor(shop.stage);
+      shop.write("alchemy.run.ts", stackSource({ appProps: "placementWeight: 2" }));
       expectSuccess("alchemy deploy", await shop.deploy());
-      const after = await appFor(second);
+      const after = await appFor(shop.stage);
       expect(after?.name).toBe(before!.name);
-      expect(await appFor(first)).toBeUndefined();
-      expect(await ingress(second)).toEqual({ status: 200, body: "hello" });
+      expect((await api("GET", `/apps/${after!.name}`)).body.placementWeight).toBe(2);
+      expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello" });
     } finally {
       await shop.dispose();
     }
@@ -99,23 +93,21 @@ test(
   "refuses a pinned name a live App already has",
   async () => {
     const taken = unique("taken");
-    const otherHost = `${taken}.test`;
-    const created = await api("POST", "/apps", { name: taken, hosts: [otherHost] });
+    const created = await api("POST", "/apps", { name: taken });
     expect(created.status).toBe(201);
-    const host = `${unique("pinned")}.test`;
     const pinned = stack({
-      "alchemy.run.ts": stackSource({
-        appProps: `hosts: [${JSON.stringify(host)}], name: ${JSON.stringify(taken)}`,
-      }),
+      "alchemy.run.ts": stackSource({ appProps: `name: ${JSON.stringify(taken)}` }),
       "worker.ts": workerSource("not mine"),
     });
     try {
       const run = await pinned.deploy();
       expect(run.exitCode).not.toBe(0);
       expect(run.output).toContain(`can't use the name ${taken}`);
-      // The live App keeps its Hosts, and nothing claims the stack's.
-      expect((await api("GET", `/apps/${taken}`)).body.hosts).toEqual([otherHost]);
-      expect(await appFor(host)).toBeUndefined();
+      // The live App stays as it was, never adopted by the stack.
+      const live = (await api("GET", `/apps/${taken}`)).body;
+      expect(live.owner).toBeUndefined();
+      expect(live.version).toBeNull();
+      expect(await appFor(pinned.stage)).toBeUndefined();
     } finally {
       await pinned.dispose();
       await api("DELETE", `/apps/${taken}`);
@@ -127,13 +119,11 @@ test(
 test(
   "refuses a Worker whose build splits into chunks at plan time",
   async () => {
-    const host = `${unique("split")}.test`;
     const split = stack({
       "alchemy.run.ts": stackSource({
         // Code splitting turned back on puts the dynamic import in a chunk
         // of its own.
         workerProps: "build: { output: { codeSplitting: true } },",
-        appProps: `hosts: [${JSON.stringify(host)}]`,
       }),
       "worker.ts": `
 export default {
@@ -151,7 +141,7 @@ export default {
       expect(run.exitCode).not.toBe(0);
       expect(run.output).toMatch(/Worker Api built into \d+ JavaScript chunks .*lazy-/);
       // Nothing was written: no App, no Artifact.
-      expect(await appFor(host)).toBeUndefined();
+      expect(await appFor(split.stage)).toBeUndefined();
       expect(await keys("_organism/artifacts")).toEqual(artifacts);
     } finally {
       await split.dispose();

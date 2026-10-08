@@ -135,14 +135,14 @@ const identity = <Props, Attributes>(
           const stack = yield* Stack;
           const props = (olds ?? {}) as Props;
           if (stack.resources[fqn] !== undefined) {
-            yield* refuseUnsupported(client);
+            yield* refuseUnsupported();
             yield* check(id, props, yield* nameFor(id, props, output));
             yield* warnShared(id, spec.check.kind, spec.check.binding);
           }
           return output;
         }),
         diff: Effect.fn(function* ({ id, news, output }) {
-          yield* refuseUnsupported(client);
+          yield* refuseUnsupported();
           if (!isResolved(news)) {
             return undefined;
           }
@@ -267,11 +267,11 @@ export const ConsumerLive = () =>
         stables: ["consumerId", "accountId"],
         read: Effect.fn(function* ({ fqn, output }) {
           if ((yield* Stack).resources[fqn] !== undefined) {
-            yield* refuseUnsupported(client);
+            yield* refuseUnsupported();
           }
           return output;
         }),
-        diff: () => refuseUnsupported(client).pipe(Effect.as(undefined)),
+        diff: () => refuseUnsupported().pipe(Effect.as(undefined)),
         reconcile: Effect.fn(function* ({ news }) {
           const props = news as Cloudflare.Queues.ConsumerProps;
           return {
@@ -345,12 +345,12 @@ export const ContainerLive = () =>
         stables: ["applicationId", "applicationName", "accountId"],
         read: Effect.fn(function* ({ fqn, output }) {
           if ((yield* Stack).resources[fqn] !== undefined) {
-            yield* refuseUnsupported(client);
+            yield* refuseUnsupported();
           }
           return output;
         }),
         diff: Effect.fn(function* ({ id, news }) {
-          yield* refuseUnsupported(client);
+          yield* refuseUnsupported();
           if (!isResolved(news)) {
             return undefined;
           }

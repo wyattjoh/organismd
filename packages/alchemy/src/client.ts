@@ -27,7 +27,6 @@ export class OrganismApiError extends Data.TaggedError("OrganismApiError")<{
  */
 export type AppView = {
   name: string;
-  hosts: string[];
   /**
    * Whoever created the App, as its create named them.
    */
@@ -69,11 +68,6 @@ export type Client = {
    * The Organism's id, from `GET /status`.
    */
   organismId: () => Effect.Effect<string, OrganismApiError>;
-  /**
-   * Whether the Organism runs a tailnet node, from `GET /status`, so an App
-   * there may declare no Hosts.
-   */
-  tailscaleEnabled: () => Effect.Effect<boolean, OrganismApiError>;
   /**
    * The App, or `undefined` when it doesn't exist.
    */
@@ -389,10 +383,6 @@ export const make = (
     organismId: () =>
       request<{ id: string }>("GET", "/status", undefined).pipe(
         Effect.map((response) => response.body.id),
-      ),
-    tailscaleEnabled: () =>
-      request<{ tailscale?: { enabled?: boolean } }>("GET", "/status", undefined).pipe(
-        Effect.map((response) => response.body.tailscale?.enabled === true),
       ),
     getApp: (name) =>
       request<AppView>("GET", app(name), undefined, {

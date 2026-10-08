@@ -43,6 +43,9 @@ const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// write to it failed or was abandoned.
 const REPAIR_ATTEMPTS: usize = 3;
 
+/// How often every running Node's health is checked for status.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
+
 const CLEANUP_FIRST_DELAY: Duration = Duration::from_secs(1);
 const CLEANUP_MAX_DELAY: Duration = Duration::from_secs(60);
 
@@ -79,7 +82,7 @@ mod cleanup_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let config = crate::config::Config::parse(&format!(
-            r#"{{"bucket":"test-delete","endpoint":"http://{}","ingress":{{"listen":"127.0.0.1:0"}},"celld":{{"version":"test"}},"budget":{{"memoryMb":2048,"placementWeight":64}}}}"#,
+            r#"{{"bucket":"test-delete","endpoint":"http://{}","celld":{{"version":"test"}},"budget":{{"memoryMb":2048,"placementWeight":64}}}}"#,
             listener.local_addr().unwrap()
         ))
         .unwrap();
@@ -100,7 +103,7 @@ mod cleanup_tests {
         ));
         let entry = |created| {
             let record: Record = serde_json::from_value(serde_json::json!({
-                "app": { "name": "shop", "hosts": [] },
+                "app": { "name": "shop" },
                 "created": created,
                 "generation": 0,
                 "port": 1
@@ -216,8 +219,8 @@ pub struct Supervisor {
     closing: AtomicBool,
     /// Cancels sleeping and in-flight background cleanup on shutdown.
     cleanup_stop: CancellationToken,
-    /// Numbers Apps in the order they were created, so the newest claim on a
-    /// Host wins.
+    /// Numbers each App incarnation as it is created, so work begun for a
+    /// deleted App never applies to one created again under its name.
     created: AtomicU64,
     /// organismd's tailnet node, when it runs one.
     tailscale: Option<Arc<Tailscaled>>,
@@ -283,20 +286,10 @@ pub struct Operator {
     pub cancelled: watch::Receiver<bool>,
 }
 
-/// Where Ingress sends a request for one Host.
-pub enum Route {
-    /// No App claims the Host.
-    Unknown,
-    /// The App claiming the Host has no healthy Node.
-    Unavailable(String),
-    Node(Arc<Node>),
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppView {
     pub name: String,
-    pub hosts: Vec<String>,
     /// Whoever created the App, as its create named them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
@@ -461,7 +454,7 @@ impl Supervisor {
         app: App,
         claim: Option<Claim>,
     ) -> Result<AppView, Error> {
-        let app = (app.validated(self.tailscale.is_none())).map_err(Error::Invalid)?;
+        let app = app.validated().map_err(Error::Invalid)?;
         self.check_tailscale(&app)?;
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
@@ -538,9 +531,8 @@ impl Supervisor {
     /// start is reported and skipped; it stays in the Registry. Stops once
     /// the Bucket lease's fence fires.
     pub async fn restore(self: &Arc<Self>, mut records: Vec<Record>) {
-        // New Apps number above every restored one, so a Host claim still
-        // goes to the App created last, whatever order the records list in,
-        // and above every deleted one too.
+        // New Apps number above every restored one, deleted ones included,
+        // so no incarnation number is ever reused.
         if let Some(newest) = records.iter().map(|record| record.created).max() {
             self.created.fetch_max(newest + 1, Ordering::SeqCst);
         }
@@ -882,27 +874,6 @@ impl Supervisor {
         view.map(|view| self.with_service(view))
     }
 
-    /// Picks the Node that serves the next request for `host`: an App's
-    /// service name always goes to that App, whatever Hosts others claim;
-    /// otherwise the newest App claiming it wins. The App's healthy Nodes
-    /// take turns.
-    pub fn route(&self, host: &str) -> Route {
-        let service = (self.tailscale.as_ref()).and_then(|tailscale| tailscale.service_app(host));
-        let apps = self.apps.lock().unwrap();
-        let entry = match service.and_then(|app| apps.get(app)) {
-            Some(entry) if entry.deletion == Deletion::Live => entry,
-            Some(_) => return Route::Unknown,
-            None => match claimants(&apps, host).last() {
-                Some(&entry) => entry,
-                None => return Route::Unknown,
-            },
-        };
-        match entry.node.as_ref().filter(|node| node.healthy()) {
-            Some(node) => Route::Node(Arc::clone(node)),
-            None => Route::Unavailable(entry.app.name.clone()),
-        }
-    }
-
     /// Tells the tailnet node which Apps are live, so each, and only those,
     /// has a service, which tags each App's service carries, and the port of
     /// the App's Node it proxies to, and which Apps' deletes are running, so
@@ -954,6 +925,21 @@ impl Supervisor {
             .values()
             .filter_map(|entry| entry.node.clone().filter(|node| node.running()))
             .collect()
+    }
+
+    /// Checks every running Node's health once per interval, so status
+    /// reports it fresh, for as long as the returned task runs.
+    pub fn spawn_health_checks(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let supervisor = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(HEALTH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let nodes = supervisor.nodes();
+                futures::future::join_all(nodes.iter().map(|node| node.check_health())).await;
+            }
+        })
     }
 
     /// Kills and reaps the App's operator commands, marks the App deleted in
@@ -1717,19 +1703,6 @@ fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
         .map(|entry| &entry.app)
 }
 
-/// The Apps that claim `host`, oldest first; the last one wins it. An App
-/// being deleted claims nothing.
-fn claimants<'a>(apps: &'a BTreeMap<String, Entry>, host: &str) -> Vec<&'a Entry> {
-    let mut claimants: Vec<&Entry> = apps
-        .values()
-        .filter(|entry| {
-            entry.deletion == Deletion::Live && entry.app.hosts.iter().any(|claim| claim == host)
-        })
-        .collect();
-    claimants.sort_by_key(|entry| entry.created);
-    claimants
-}
-
 /// Refuses a name an App, even one still being deleted, already holds.
 /// The refusal for a request whose App was deleted and created again under
 /// its name while the request waited.
@@ -1825,7 +1798,6 @@ impl Entry {
             .unwrap_or((None, None));
         AppView {
             name: self.app.name.clone(),
-            hosts: self.app.hosts.clone(),
             owner: self.app.owner.clone(),
             managed_by: self.managed_by.clone(),
             memory_mb: self.app.memory_mb,

@@ -98,7 +98,6 @@ mod tests {
     fn app(name: &str, memory_mb: Option<u64>, weight: Option<u64>) -> App {
         App {
             name: name.to_string(),
-            hosts: vec![format!("{name}.test")],
             memory_mb,
             placement_weight: weight,
             env: Default::default(),

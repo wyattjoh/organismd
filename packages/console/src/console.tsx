@@ -2,7 +2,7 @@
 // with breadcrumb topbar, stat cards, an Apps table, and an App detail with
 // segmented tabs, its Overview tab opening on a wired strip of the App's
 // committed bindings.
-import { Boxes, Cpu, Globe, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
+import { Boxes, Cpu, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
@@ -22,12 +22,11 @@ import {
 import { BindingsStrip } from "./bindings-strip.tsx";
 import { useAppConfig, useStatus } from "./data.ts";
 
-type Section = "overview" | "apps" | "hosts";
+type Section = "overview" | "apps";
 
 const RAIL: { section: Section; label: string; Icon: typeof Boxes }[] = [
   { section: "overview", label: "Overview", Icon: LayoutGrid },
   { section: "apps", label: "Apps", Icon: Boxes },
-  { section: "hosts", label: "Hosts", Icon: Globe },
 ];
 
 /**
@@ -151,7 +150,7 @@ const Shell = ({
           <div className="min-h-0 flex-1 overflow-y-auto p-5">
             <div className="mx-auto w-full max-w-[1200px]">
               {app ? (
-                <AppDetail app={app} status={status} />
+                <AppDetail app={app} />
               ) : (
                 <Overview status={status} section={section} onSelect={onSelect} />
               )}
@@ -179,7 +178,7 @@ const Overview = ({
   return (
     <div className="flex animate-fade-in flex-col gap-5">
       {section === "overview" && (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <StatCard icon={<Boxes className="size-5" />} label="Apps" value={status.apps.length} />
           <StatCard
             icon={<Server className="size-5" />}
@@ -193,44 +192,15 @@ const Overview = ({
             value={converged}
             unit={`/${status.apps.length}`}
           />
-          <StatCard
-            icon={<Globe className="size-5" />}
-            label="Host conflicts"
-            value={status.hostConflicts.length}
-          />
         </div>
       )}
-      {(section === "overview" || section === "hosts") && status.hostConflicts.length > 0 && (
-        <div className="flex flex-col gap-2">
-          {status.hostConflicts.map((conflict) => (
-            <div
-              key={conflict.host}
-              className="flex items-center gap-3 rounded-[12px] bg-warn/5 px-4 py-3 text-[14px] shadow-frame"
-            >
-              <TriangleAlert className="size-4 text-warn" />
-              <span className="font-mono text-white/90">{conflict.host}</span>
-              <span className="text-white/50">claimed by</span>
-              {conflict.apps.map((name) => (
-                <Tag key={name} tone={name === conflict.winner ? "green" : "neutral"}>
-                  {name}
-                  {name === conflict.winner ? " · routed" : ""}
-                </Tag>
-              ))}
-            </div>
-          ))}
-        </div>
-      )}
-      {section === "hosts" ? (
-        <HostsTable status={status} />
-      ) : (
-        <AppsTable status={status} onSelect={onSelect} />
-      )}
+      <AppsTable status={status} onSelect={onSelect} />
     </div>
   );
 };
 
 const appColumns =
-  "grid grid-cols-[minmax(180px,1.2fr)_minmax(220px,1.6fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(100px,0.6fr)]";
+  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(100px,0.6fr)]";
 
 const TableFrame = ({
   label,
@@ -260,7 +230,7 @@ const TableFrame = ({
 );
 
 const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: string) => void }) => (
-  <TableFrame label="Apps" head={["App", "Hosts", "Status", "Version", "Nodes", "Memory"]}>
+  <TableFrame label="Apps" head={["App", "Status", "Version", "Nodes", "Memory"]}>
     {status.apps.map((app) => {
       const health = HEALTH[appHealth(app)];
       const healthy = app.nodes.filter((node) => node.healthy).length;
@@ -282,12 +252,6 @@ const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: strin
             />
             {app.name}
           </span>
-          <span
-            role="cell"
-            className="flex items-center gap-1.5 truncate px-5 font-mono text-[12px] text-white/60"
-          >
-            {app.hosts.length === 0 ? "—" : app.hosts.join(", ")}
-          </span>
           <span role="cell" className="flex items-center px-5">
             <Tag tone={health.tone}>{health.label}</Tag>
           </span>
@@ -307,46 +271,7 @@ const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: strin
   </TableFrame>
 );
 
-const HostsTable = ({ status }: { status: Status }) => {
-  const hosts = status.apps.flatMap((app) => app.hosts.map((host) => ({ host, app })));
-  return (
-    <TableFrame label="Hosts" head={["Host", "App", "Status", "Version", "Routing", ""]}>
-      {hosts.map(({ host, app }) => {
-        const conflict = status.hostConflicts.find((c) => c.host === host);
-        const routed = !conflict || conflict.winner === app.name;
-        return (
-          <div
-            role="row"
-            key={`${host}-${app.name}`}
-            className={cn(appColumns, "h-12 border-t border-black/40 text-[14px]")}
-          >
-            <span role="cell" className="flex items-center px-5 font-mono text-[12px]">
-              {host}
-            </span>
-            <span role="cell" className="flex items-center px-5">
-              {app.name}
-            </span>
-            <span role="cell" className="flex items-center px-5">
-              <Tag tone={HEALTH[appHealth(app)].tone}>{HEALTH[appHealth(app)].label}</Tag>
-            </span>
-            <span
-              role="cell"
-              className="flex items-center px-5 font-mono text-[12px] text-white/60"
-            >
-              {version(app.version)}
-            </span>
-            <span role="cell" className="flex items-center px-5">
-              <Tag tone={routed ? "green" : "amber"}>{routed ? "Routed" : "Shadowed"}</Tag>
-            </span>
-            <span />
-          </div>
-        );
-      })}
-    </TableFrame>
-  );
-};
-
-type DetailTab = "overview" | "nodes" | "hosts" | "json";
+type DetailTab = "overview" | "nodes" | "json";
 
 const JsonPanel = ({ label, value }: { label: string; value: unknown }) => (
   <div className="flex min-w-0 flex-col gap-2">
@@ -384,7 +309,7 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
+const AppDetail = ({ app }: { app: AppStatus }) => {
   const [tab, setTab] = useState<DetailTab>("overview");
   return (
     <div className="flex animate-fade-in flex-col gap-5">
@@ -395,7 +320,6 @@ const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
         items={[
           { value: "overview", label: "Overview" },
           { value: "nodes", label: `Nodes (${app.nodes.length})` },
-          { value: "hosts", label: "Hosts" },
           { value: "json", label: "JSON" },
         ]}
       />
@@ -424,7 +348,6 @@ const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
               {app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}
             </Row>
             <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
-            <Row label="Hosts">{app.hosts.length}</Row>
           </div>
         </div>
       )}
@@ -477,29 +400,6 @@ const AppDetail = ({ app, status }: { app: AppStatus; status: Status }) => {
         </div>
       )}
       {tab === "json" && <AppJson app={app} />}
-      {tab === "hosts" && (
-        <div className="flex flex-col gap-2">
-          {app.hosts.length === 0 && (
-            <p className="text-[14px] text-white/40">This App claims no Hosts.</p>
-          )}
-          {app.hosts.map((host) => {
-            const conflict = status.hostConflicts.find((c) => c.host === host);
-            const routed = !conflict || conflict.winner === app.name;
-            return (
-              <div
-                key={host}
-                className="flex items-center gap-3 rounded-[12px] bg-card px-4 py-3 shadow-card"
-              >
-                <Globe className="size-4 text-white/40" />
-                <span className="font-mono text-[13px]">{host}</span>
-                <Tag tone={routed ? "green" : "amber"} className="ml-auto">
-                  {routed ? "Routed here" : `Routed to ${conflict!.winner}`}
-                </Tag>
-              </div>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 };

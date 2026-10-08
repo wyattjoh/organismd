@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { serviceNotice, serviceOf, urlOf, urlsOf } from "../../src/app.ts";
+import { serviceNotice, serviceOf, urlOf } from "../../src/app.ts";
 
 const view = (tailscale?: Record<string, unknown>) => ({
   name: "shop",
-  hosts: ["shop.example"],
   version: null,
   port: 41000,
   nodes: [],
@@ -47,30 +46,6 @@ describe("an App's URL", () => {
     expect(urlOf(serving, 41000)).toBe("https://shop.tailnet.ts.net");
     // Not the port, while the service's URL isn't known yet.
     expect(urlOf({ ...serving, url: undefined }, 41000)).toBeUndefined();
-  });
-});
-
-describe("an App's URLs", () => {
-  test("are the Hosts' on an Organism without Tailscale", () => {
-    expect(urlsOf(["shop.example", "localhost:8080"], undefined)).toEqual([
-      "http://shop.example",
-      "http://localhost:8080",
-    ]);
-    expect(urlsOf([], undefined)).toEqual([]);
-  });
-
-  test("put the service's URL ahead of the Hosts'", () => {
-    expect(urlsOf(["shop.example"], serving)).toEqual([
-      "https://shop.tailnet.ts.net",
-      "http://shop.example",
-    ]);
-    expect(urlsOf([], serving)).toEqual(["https://shop.tailnet.ts.net"]);
-  });
-
-  test("leave out a service whose URL isn't known yet", () => {
-    expect(urlsOf(["shop.example"], { ...serving, url: undefined })).toEqual([
-      "http://shop.example",
-    ]);
   });
 });
 

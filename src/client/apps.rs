@@ -27,7 +27,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Change an App's settings; supplied Hosts and environment replace the whole field.
+    /// Change an App's settings; a supplied environment replaces the whole field.
     Update {
         name: String,
         #[command(flatten)]
@@ -48,9 +48,6 @@ pub enum Command {
 #[derive(Args)]
 #[group(id = "changes", required = true, multiple = true)]
 pub struct Update {
-    /// Replace all Hosts; repeat this option for each Host to keep.
-    #[arg(long = "host", value_name = "HOST")]
-    hosts: Vec<String>,
     /// The Node's memory limit in MB, or auto to restore automatic sharing.
     #[arg(long, value_name = "MB|auto", value_parser = parse_limit)]
     memory_mb: Option<Limit>,
@@ -94,9 +91,6 @@ fn parse_env(value: &str) -> Result<(String, String), String> {
 impl Update {
     fn patch(self) -> anyhow::Result<Value> {
         let mut patch = Map::new();
-        if !self.hosts.is_empty() {
-            patch.insert("hosts".into(), json!(self.hosts));
-        }
         for (key, limit) in [
             ("memoryMb", self.memory_mb),
             ("placementWeight", self.placement_weight),
@@ -179,7 +173,7 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             "STATE".into(),
             if app.deleting { "deleting" } else { "active" }.into(),
         ],
-        ["HOSTS".into(), app.hosts.join(",")],
+        ["PORT".into(), app.port.to_string()],
         ["VERSION".into(), super::optional(app.version.as_deref())],
         ["ARTIFACT".into(), super::optional(app.artifact.as_deref())],
         ["OWNER".into(), super::optional(app.owner.as_deref())],

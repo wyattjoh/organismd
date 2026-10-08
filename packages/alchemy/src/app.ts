@@ -1,5 +1,5 @@
-// `Organism.App`: the organism-only settings of one App (Hosts, Nodes,
-// resources, env) and the Worker it serves. Create and update apply the
+// `Organism.App`: the organism-only settings of one App (resources, env,
+// Tailscale Service tags) and the Worker it serves. Create and update apply the
 // configuration, then Commit the Worker's Artifact; delete removes the App
 // and its Prefix (ADR 0007).
 import type * as Cloudflare from "alchemy/Cloudflare";
@@ -24,12 +24,6 @@ export type AppProps = {
    * The App's Primary Worker.
    */
   worker: Cloudflare.Worker;
-  /**
-   * The hostnames Ingress routes to this App. At least one is required on an
-   * Organism without Tailscale; with it, the App's service name always
-   * routes to the App, so `hosts` may be omitted.
-   */
-  hosts?: string[];
   /**
    * The memory limit of the App's Node, in MB. Unset leaves the limit to
    * organismd.
@@ -72,7 +66,6 @@ export type AppAttributes = {
    * The App's name, which is also its Prefix.
    */
   name: string;
-  hosts: string[];
   memoryMb: number | undefined;
   placementWeight: number | undefined;
   env: Record<string, string>;
@@ -105,18 +98,15 @@ export type AppAttributes = {
   tailscale: AppService | undefined;
   /**
    * The public port of the App's Node on loopback, for an external ingress
-   * to follow; a Roll moves it.
+   * to follow, as of the last deploy; a Roll moves it, so read the current
+   * port from `GET /apps/{name}`.
    */
   port: number | undefined;
   /**
    * The service's `https://` URL on an Organism with Tailscale, else
-   * `http://127.0.0.1:<port>`.
+   * `http://127.0.0.1:<port>` as of the last deploy.
    */
   url: string | undefined;
-  /**
-   * The service's URL, if any, then one URL per Host.
-   */
-  urls: string[];
 };
 
 /**
@@ -143,17 +133,17 @@ export type AppService = {
 };
 
 /**
- * An App an Organism runs: one Fleet, one Prefix, and a set of Hosts.
+ * An App an Organism runs: one Node, one Prefix, and its Tailscale Service.
  */
 export type App = Resource<"Organism.App", AppProps, AppAttributes, never, Cloudflare.Providers>;
 
 /**
- * Declares an App serving `worker` on `hosts`.
+ * Declares an App serving `worker`.
  *
  * @example
  * ```ts
  * const api = yield* Api;
- * const app = yield* Organism.App("Shop", { worker: api, hosts: ["shop.example"] });
+ * const app = yield* Organism.App("Shop", { worker: api });
  * ```
  */
 export const App = Resource<App>("Organism.App");
@@ -204,14 +194,6 @@ export const urlOf = (service: AppService | undefined, port: number | undefined)
 };
 
 /**
- * The App's URLs: its service's first, when it has one, then each Host's.
- */
-export const urlsOf = (hosts: string[], service: AppService | undefined) => [
-  ...(service?.url === undefined ? [] : [service.url]),
-  ...hosts.map((host) => `http://${host}`),
-];
-
-/**
  * Why a deploy should mention the App's service, or `undefined` while it
  * serves or is still being defined.
  */
@@ -245,7 +227,6 @@ const SERVICE_POLL_MS = 500;
 const UNSETTLED = new Set(["defining", "awaitingApproval"]);
 
 const configOf = (props: Resolved) => ({
-  hosts: props.hosts ?? [],
   memoryMb: props.memoryMb,
   placementWeight: props.placementWeight,
   env: props.env ?? {},
@@ -257,7 +238,6 @@ type Config = ReturnType<typeof configOf>;
 const sameConfig = (a: Config, b: Config) => JSON.stringify(a) === JSON.stringify(b);
 
 const configOfAttributes = (attributes: AppAttributes): Config => ({
-  hosts: attributes.hosts,
   memoryMb: attributes.memoryMb,
   placementWeight: attributes.placementWeight,
   env: attributes.env,
@@ -300,7 +280,6 @@ const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
  * read as unset.
  */
 const configOfView = (view: Client.AppView): Config => ({
-  hosts: view.hosts,
   memoryMb: view.memoryMb ?? undefined,
   placementWeight: view.placementWeight ?? undefined,
   env: view.env ?? {},
@@ -325,7 +304,6 @@ const attributesOfView = (view: Client.AppView): AppAttributes => {
     revokePending: false,
     port: view.port,
     url: urlOf(tailscale, view.port),
-    urls: urlsOf(config.hosts, tailscale),
   };
 };
 
@@ -379,7 +357,7 @@ export const AppLive = () =>
         // deletes it.
         read: Effect.fn(function* ({ id, fqn, instanceId, olds, output }) {
           if ((yield* Stack).resources[fqn] !== undefined) {
-            yield* refuseUnsupported(client);
+            yield* refuseUnsupported();
           }
           const props = olds as { name?: unknown };
           if (output === undefined && props.name !== undefined && typeof props.name !== "string") {
@@ -414,7 +392,7 @@ export const AppLive = () =>
               !output.revokePending
               ? ({ action: "noop" } as const)
               : ({ action: "update" } as const);
-          }).pipe(Effect.tap(() => refuseUnsupported(client))),
+          }).pipe(Effect.tap(() => refuseUnsupported())),
         reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, output }) {
           const props = news as unknown as Resolved;
           const name = output?.name ?? (yield* nameOf(id, instanceId, props));
@@ -429,7 +407,6 @@ export const AppLive = () =>
               .createApp({
                 name,
                 owner,
-                hosts: config.hosts,
                 // organismd refuses fields it doesn't know, so unset
                 // settings are left out.
                 ...(config.memoryMb === undefined ? {} : { memoryMb: config.memoryMb }),
@@ -468,7 +445,6 @@ export const AppLive = () =>
           }
           if (current !== undefined && !sameConfig(config, current)) {
             yield* client.updateApp(name, {
-              hosts: config.hosts,
               // null clears a limit an earlier deploy set.
               memoryMb: config.memoryMb ?? null,
               placementWeight: config.placementWeight ?? null,
@@ -502,7 +478,6 @@ export const AppLive = () =>
             tailscale,
             port,
             url: urlOf(tailscale, port),
-            urls: urlsOf(config.hosts, tailscale),
           };
           return attributes;
         }),
@@ -515,7 +490,7 @@ export const AppLive = () =>
 
 /**
  * The App under `alchemy dev`: there is no organismd, so the App only
- * reports the local Worker's URLs.
+ * reports the local Worker's URL.
  */
 export const AppLocal = () =>
   Provider.succeed(App, {
@@ -532,7 +507,6 @@ export const AppLocal = () =>
         tailscale: undefined,
         port: undefined,
         url: props.worker.url,
-        urls: props.worker.urls,
       };
       return attributes;
     }),

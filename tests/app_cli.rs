@@ -152,7 +152,6 @@ fn terminal_input(input: &str) -> (File, Stdio) {
 fn shop() -> Value {
     json!({
         "name": "shop",
-        "hosts": ["shop.test"],
         "owner": "resource-id",
         "managedBy": { "stack": "Store", "stage": "prod" },
         "memoryMb": 256,
@@ -164,6 +163,7 @@ fn shop() -> Value {
         "cleanupRetryRemainingMs": null,
         "version": "version-123456789",
         "artifact": "artifact-123456789",
+        "port": 4000,
         "nodes": [{
             "name": "0", "id": "shop-node", "pid": 123,
             "publicPort": 4000, "internalPort": 4001,
@@ -285,10 +285,6 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
             "app",
             "update",
             "shop",
-            "--host",
-            "www.shop.test",
-            "--host",
-            "shop.test",
             "--memory-mb",
             "512",
             "--placement-weight",
@@ -327,7 +323,7 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
                 "PATCH".into(),
                 "/apps/shop".into(),
                 json!({
-                    "hosts": ["www.shop.test", "shop.test"], "memoryMb": 512, "placementWeight": 4,
+                    "memoryMb": 512, "placementWeight": 4,
                     "env": { "RUST_LOG": "debug", "OTEL_RESOURCE_ATTRIBUTES": "a=b" }
                 })
             ),
@@ -354,7 +350,8 @@ async fn shows_readable_settings_nodes_and_pending_cleanup_without_env_values() 
     assert!(text.starts_with("APP "), "{text}");
     for value in [
         "shop",
-        "shop.test",
+        "PORT",
+        "4000",
         "version-123456789",
         "artifact-123456789",
         "resource-id",
@@ -619,10 +616,7 @@ async fn status_keeps_its_existing_node_and_cleanup_output() {
     app["deleting"] = json!(true);
     app["cleanupError"] = json!("bucket unavailable");
     app["cleanupRetryRemainingMs"] = json!(2500);
-    let server = Server::new(vec![Reply::new(
-        200,
-        json!({ "apps": [app], "hostConflicts": [] }),
-    )]);
+    let server = Server::new(vec![Reply::new(200, json!({ "apps": [app] }))]);
     let output = server.run(&["status"]).await;
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
@@ -635,6 +629,7 @@ async fn status_keeps_its_existing_node_and_cleanup_output() {
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
+    assert!(!text.contains("HOSTS"), "{text}");
 }
 
 #[tokio::test]
@@ -655,10 +650,7 @@ async fn status_and_show_report_each_apps_tailscale_service() {
         "error": "Tailscale Service svc:cart exists and organismd didn't define it",
     });
     let server = Server::new(vec![
-        Reply::new(
-            200,
-            json!({ "apps": [served.clone(), cart], "hostConflicts": [] }),
-        ),
+        Reply::new(200, json!({ "apps": [served.clone(), cart] })),
         Reply::new(200, served),
     ]);
     let output = server.run(&["status"]).await;
@@ -692,10 +684,7 @@ async fn status_and_show_report_each_apps_tailscale_service() {
 
 #[tokio::test]
 async fn status_omits_services_when_no_app_has_one() {
-    let server = Server::new(vec![Reply::new(
-        200,
-        json!({ "apps": [shop()], "hostConflicts": [] }),
-    )]);
+    let server = Server::new(vec![Reply::new(200, json!({ "apps": [shop()] }))]);
     let output = server.run(&["status"]).await;
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(!text.contains("SERVICE"), "{text}");

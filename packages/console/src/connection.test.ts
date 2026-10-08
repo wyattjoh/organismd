@@ -4,7 +4,7 @@ import { createConnection } from "./connection.ts";
 
 const snapshot = JSON.stringify({
   type: "snapshot",
-  status: { id: "test", apps: [], hostConflicts: [] },
+  status: { id: "test", apps: [] },
   configs: {},
 });
 

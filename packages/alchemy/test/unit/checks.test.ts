@@ -17,17 +17,12 @@ const cache = resource({ Type: "Cloudflare.KV.Namespace", id: "Cache", Props: {}
 const pending = new Output.PropExpr(Output.of(cache as any), "namespaceId");
 
 /**
- * The sweep's refusal for a stack of `declared` resources, or `undefined`,
- * on an Organism that runs a tailnet node when `tailscale` says so.
+ * The sweep's refusal for a stack of `declared` resources, or `undefined`.
  */
-const sweep = async (
-  declared: Declared[],
-  bindings: Record<string, unknown[]> = {},
-  tailscale = false,
-) => {
+const sweep = async (declared: Declared[], bindings: Record<string, unknown[]> = {}) => {
   const resources = Object.fromEntries([cache, ...declared.map(resource)].map((r) => [r.FQN, r]));
   const exit = await Effect.runPromiseExit(
-    refuseUnsupported({ tailscaleEnabled: () => Effect.succeed(tailscale) }).pipe(
+    refuseUnsupported().pipe(
       Effect.provide(BunServices.layer),
       Effect.provideService(Stack, {
         name: "Test",
@@ -145,7 +140,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
   const app = (id: string, worker: object): Declared => ({
     Type: "Organism.App",
     id,
-    Props: { worker, hosts: [`${id}.test`] },
+    Props: { worker },
   });
   const consumer = (id: string, Props: Record<string, unknown>): Declared => ({
     Type: "Cloudflare.Queues.Consumer",
@@ -222,7 +217,7 @@ describe("refuseUnsupported for Containers", () => {
   const app = (Props: Record<string, unknown>): Declared => ({
     Type: "Organism.App",
     id: "Shop",
-    Props: { worker: api, hosts: ["shop.test"], ...Props },
+    Props: { worker: api, ...Props },
   });
   // The Worker's rows as Alchemy's Container binding records them.
   const bound = (box: Declared) => ({
@@ -406,7 +401,7 @@ describe("refuseUnsupported for an App's service tags", () => {
   const shop = (Props: Record<string, unknown>): Declared => ({
     Type: "Organism.App",
     id: "Shop",
-    Props: { worker: pending, hosts: ["shop.example"], ...Props },
+    Props: { worker: pending, ...Props },
   });
 
   test("allows tags and no tags", async () => {
@@ -427,64 +422,14 @@ describe("refuseUnsupported for an App's service tags", () => {
   });
 
   test("checks an App whose other props wait on another resource", async () => {
-    expect(
-      await sweep([shop({ hosts: [pending], tailscale: { tags: [pending, "shop"] } })]),
-    ).toContain('"shop" is not a tag');
+    expect(await sweep([shop({ tailscale: { tags: [pending, "shop"] } })])).toContain(
+      '"shop" is not a tag',
+    );
     expect(await sweep([shop({ tailscale: { tags: pending } })])).toBeUndefined();
     expect(
       await sweep([
         shop({ tailscale: { tags: [Output.literal("tag:a").pipe(Output.map(() => "bad"))] } }),
       ]),
     ).toContain('"bad" is not a tag');
-  });
-});
-
-describe("refuseUnsupported for an App's Hosts", () => {
-  const shop = (Props: Record<string, unknown>): Declared => ({
-    Type: "Organism.App",
-    id: "Shop",
-    Props: { worker: pending, ...Props },
-  });
-  const refusal = "App Shop: `hosts` must name at least one Host on an Organism without Tailscale";
-
-  test("requires a Host on an Organism without Tailscale", async () => {
-    expect(await sweep([shop({})])).toContain(refusal);
-    expect(await sweep([shop({ hosts: [] })])).toContain(refusal);
-    expect(await sweep([shop({ hosts: ["shop.example"] })])).toBeUndefined();
-  });
-
-  test("allows no Hosts on an Organism with Tailscale", async () => {
-    expect(await sweep([shop({})], {}, true)).toBeUndefined();
-    expect(await sweep([shop({ hosts: [] })], {}, true)).toBeUndefined();
-  });
-
-  test("skips Hosts that wait on another resource", async () => {
-    expect(await sweep([shop({ hosts: pending })])).toBeUndefined();
-    expect(await sweep([shop({ hosts: [pending] })])).toBeUndefined();
-  });
-
-  test("asks organismd only when an App declares no Hosts", async () => {
-    let asked = 0;
-    const organism = {
-      tailscaleEnabled: () => Effect.sync(() => (asked++, false)),
-    };
-    const run = (declared: Declared[]) =>
-      Effect.runPromiseExit(
-        refuseUnsupported(organism).pipe(
-          Effect.provide(BunServices.layer),
-          Effect.provideService(Stack, {
-            name: "Test",
-            stage: "unit",
-            resources: Object.fromEntries(declared.map(resource).map((r) => [r.FQN, r])),
-            bindings: {},
-            actions: {},
-            output: undefined,
-          } as any),
-        ),
-      );
-    await run([shop({ hosts: ["shop.example"] })]);
-    expect(asked).toBe(0);
-    await run([shop({}), { ...shop({}), id: "Cart" }]);
-    expect(asked).toBe(1);
   });
 });

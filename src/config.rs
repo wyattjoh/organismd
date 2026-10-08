@@ -27,7 +27,6 @@ pub struct Config {
     pub api: ApiConfig,
     #[serde(default)]
     pub lease: LeaseConfig,
-    pub ingress: IngressConfig,
     /// The secret broker; unset means organismd brokers no secrets.
     #[serde(default)]
     pub secrets: Option<SecretsConfig>,
@@ -94,13 +93,6 @@ impl Default for LeaseConfig {
             ttl_seconds: default_lease_ttl_seconds(),
         }
     }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct IngressConfig {
-    /// The plain-HTTP address Ingress serves on.
-    pub listen: SocketAddr,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -544,7 +536,6 @@ mod tests {
         // comments are allowed
         "bucket": "organism",
         "endpoint": "http://127.0.0.1:9000",
-        "ingress": { "listen": "127.0.0.1:8080" },
         "celld": { "version": "0.6.0" },
         "budget": { "memoryMb": 4096, "placementWeight": 8 },
     }"#;
@@ -595,8 +586,21 @@ mod tests {
             "{error}"
         );
 
-        let error = Config::parse(&VALID.replace("127.0.0.1:8080", "nope")).unwrap_err();
-        assert!(error.to_string().starts_with("ingress.listen: "), "{error}");
+        let error = Config::parse(&VALID.replace("4096", "\"nope\"")).unwrap_err();
+        assert!(
+            error.to_string().starts_with("budget.memoryMb: "),
+            "{error}"
+        );
+
+        let error = Config::parse(&VALID.replace(
+            "\"budget\"",
+            r#""ingress": { "listen": "127.0.0.1:8080" }, "budget""#,
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field `ingress`"),
+            "{error}"
+        );
     }
 
     #[test]

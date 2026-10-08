@@ -48,7 +48,7 @@ fn proxied(harness: &Harness, bucket: &TestBucket) -> (Proxy, Daemon) {
 }
 
 fn create(daemon: &Daemon, name: &str) {
-    let app = json!({ "name": name, "hosts": [format!("{name}.test")] });
+    let app = json!({ "name": name });
     let (status, body) = daemon.request("POST", "/apps", Some(app));
     assert_eq!(status, 201, "{body}");
 }

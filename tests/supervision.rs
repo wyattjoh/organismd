@@ -80,7 +80,7 @@ fn a_killed_node_restarts_with_backoff() {
     let daemon = harness.daemon(&bucket);
     create(
         &daemon,
-        json!({ "name": "crashy", "hosts": ["crashy.test"], "env": { "RUST_LOG": "info" } }),
+        json!({ "name": "crashy", "env": { "RUST_LOG": "info" } }),
     );
 
     let (_, first) = crash(&daemon, "crashy", 1);
@@ -158,14 +158,11 @@ fn a_rolled_node_resumes_its_durable_objects() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let app = create(
-        &daemon,
-        json!({ "name": "steady", "hosts": ["steady.test"] }),
-    );
+    let app = create(&daemon, json!({ "name": "steady" }));
     deploy(&daemon, "steady", counter());
     let first = pids(&app)[0];
     let count = || {
-        let (status, body) = daemon.ingress("steady.test", "/?name=counter-0");
+        let (status, body) = daemon.app_get("steady", "/?name=counter-0");
         assert_eq!(status, 200, "{body}\n{}", daemon.logs());
         body.trim().parse::<u64>().unwrap()
     };
@@ -197,10 +194,7 @@ fn a_replacement_that_fails_to_start_is_retried_with_backoff() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let app = create(
-        &daemon,
-        json!({ "name": "stubborn", "hosts": ["stubborn.test"] }),
-    );
+    let app = create(&daemon, json!({ "name": "stubborn" }));
     let first = pids(&app)[0];
 
     // A file where the Node's watch directory goes makes every start fail.
@@ -252,7 +246,7 @@ fn apps_split_the_host_budget() {
     );
     let pinned = create(
         &daemon,
-        json!({ "name": "pinned", "hosts": ["pinned.test"], "memoryMb": 512, "placementWeight": 1 }),
+        json!({ "name": "pinned", "memoryMb": 512, "placementWeight": 1 }),
     );
     let node = &pinned["nodes"][0];
     assert_eq!(node["memoryMb"], 512, "{pinned}");
@@ -265,16 +259,13 @@ fn apps_split_the_host_budget() {
     );
 
     // Alone, an App without limits takes the rest.
-    let shared = create(
-        &daemon,
-        json!({ "name": "shared", "hosts": ["shared.test"] }),
-    );
+    let shared = create(&daemon, json!({ "name": "shared" }));
     assert_eq!(shared["nodes"][0]["memoryMb"], 1536, "{shared}");
     assert_eq!(shared["nodes"][0]["placementWeight"], 63, "{shared}");
 
     // A second one halves it. Creating it never interrupts the first, whose
     // Node takes its new share when it next starts.
-    let other = create(&daemon, json!({ "name": "other", "hosts": ["other.test"] }));
+    let other = create(&daemon, json!({ "name": "other" }));
     assert_eq!(other["nodes"][0]["memoryMb"], 768, "{other}");
     assert_eq!(other["nodes"][0]["placementWeight"], 31, "{other}");
     let node = get(&daemon, "shared")["nodes"][0].clone();
@@ -292,7 +283,7 @@ fn apps_split_the_host_budget() {
     let (status, body) = daemon.request(
         "POST",
         "/apps",
-        Some(json!({ "name": "greedy", "hosts": ["greedy.test"], "memoryMb": 1600 })),
+        Some(json!({ "name": "greedy", "memoryMb": 1600 })),
     );
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains("budget"), "{body}");
@@ -318,14 +309,14 @@ fn refuses_env_keys_organism_controls() {
         let (status, body) = daemon.request(
             "POST",
             "/apps",
-            Some(json!({ "name": "tuned", "hosts": ["tuned.test"], "env": { key: "x" } })),
+            Some(json!({ "name": "tuned", "env": { key: "x" } })),
         );
         assert_eq!(status, 400, "{key}: {body}");
         assert!(body["error"].as_str().unwrap().contains(key), "{body}");
     }
     assert!(bucket.keys("_organism/apps").is_empty());
 
-    create(&daemon, json!({ "name": "tuned", "hosts": ["tuned.test"] }));
+    create(&daemon, json!({ "name": "tuned" }));
     let (status, body) = daemon.request(
         "PATCH",
         "/apps/tuned",
@@ -343,14 +334,9 @@ fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
     let mut first = harness.daemon(&bucket);
     let app = create(
         &first,
-        json!({ "name": "grow", "hosts": ["grow.test"], "memoryMb": 256, "placementWeight": 1 }),
+        json!({ "name": "grow", "memoryMb": 256, "placementWeight": 1 }),
     );
     let original = pids(&app)[0];
-
-    // A Host change leaves the Node alone.
-    let moved = update(&first, "grow", json!({ "hosts": ["grown.test"] }));
-    assert_eq!(pids(&moved), [original], "{moved}");
-    assert_eq!(moved["hosts"], json!(["grown.test"]));
 
     // Raising the App's own limits rolls them out, though the share grows.
     let raised = update(&first, "grow", json!({ "memoryMb": 512 }));
@@ -379,7 +365,6 @@ fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
 
     let second = harness.daemon(&bucket);
     let restored = get(&second, "grow");
-    assert_eq!(restored["hosts"], json!(["grown.test"]), "{restored}");
     assert_eq!(restored["memoryMb"], 512, "{restored}");
     assert_eq!(restored["placementWeight"], 2, "{restored}");
     assert_eq!(restored["env"], json!({ "STAGE": "two" }), "{restored}");
@@ -410,7 +395,7 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
     );
     let app = create(
         &daemon,
-        json!({ "name": "clean", "hosts": ["clean.test"], "env": { "GREETING": "hello" } }),
+        json!({ "name": "clean", "env": { "GREETING": "hello" } }),
     );
     let pid = pids(&app)[0];
 

@@ -19,7 +19,6 @@ import * as Exit from "effect/Exit";
 import type * as rolldown from "rolldown";
 import { readSiteAssets } from "./assets.ts";
 import { type BindingRow, refusalOf, UNRESOLVED } from "./bindings.ts";
-import type { Client } from "./client.ts";
 import { plannedModuleName } from "./build.ts";
 import {
   assetFile,
@@ -603,42 +602,15 @@ export const appPropsRefusal = (props: Record<string, unknown>): string | undefi
 };
 
 /**
- * Whether an App declares no Hosts, which organismd allows only on an
- * Organism with Tailscale, where the App's service name routes to it.
- */
-const hostless = (props: Record<string, unknown>) =>
-  props.hosts === undefined || (Array.isArray(props.hosts) && props.hosts.length === 0);
-
-/**
- * Why organismd would refuse an App's `hosts` on an Organism that does or
- * doesn't run a tailnet node, or `undefined` when it wouldn't: without
- * Tailscale an App must declare at least one Host.
- */
-export const appHostsRefusal = (
-  props: Record<string, unknown>,
-  tailscale: boolean,
-): string | undefined =>
-  hostless(props) && !tailscale
-    ? "`hosts` must name at least one Host on an Organism without Tailscale"
-    : undefined;
-
-/**
- * What the sweep asks organismd: whether it runs a tailnet node.
- */
-export type Organism = Pick<Client, "tailscaleEnabled">;
-
-/**
  * Fails on the first Organism resource in the stack that an Organism can't
  * deploy: a Worker's props or binding data, a Queue Consumer, a Container's
- * props or an App too small for its containers, an App's service tags or
- * missing Hosts, or a data resource's props or pinned name. Values waiting
- * on another resource's output are skipped; the resource's own checks see
- * them once they are resolved. `organism` is asked whether it runs a tailnet
- * node only when some App declares no Hosts.
+ * props or an App too small for its containers, an App's service tags, or
+ * a data resource's props or pinned name. Values waiting on another
+ * resource's output are skipped; the resource's own checks see them once
+ * they are resolved.
  */
-export const refuseUnsupported = Effect.fn(function* (organism: Organism) {
+export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
-  let tailscale: boolean | undefined;
   const consumers = yield* consumersRefusal(stack);
   if (consumers !== undefined) {
     return yield* new UnsupportedResourceError({ message: `Organism: ${consumers}` });
@@ -650,10 +622,7 @@ export const refuseUnsupported = Effect.fn(function* (organism: Organism) {
   for (const resource of Object.values(stack.resources)) {
     const props = (yield* resolveKnown(resource.Props ?? {})) as Record<string, unknown>;
     if (resource.Type === "Organism.App") {
-      if (hostless(props)) {
-        tailscale ??= yield* organism.tailscaleEnabled();
-      }
-      const refusal = appPropsRefusal(props) ?? appHostsRefusal(props, tailscale ?? true);
+      const refusal = appPropsRefusal(props);
       if (refusal !== undefined) {
         return yield* new UnsupportedResourceError({
           message: `Organism: App ${resource.FQN}: ${refusal}`,

@@ -40,7 +40,7 @@ fn the_tcp_api_requires_the_bearer_token() {
     let (status, body) = daemon.remote_request("GET", "/status", Some(almost), None);
     assert_eq!(status, 401, "{body}");
     // A refused request changes nothing.
-    let app = json!({ "name": "shop", "hosts": ["shop.test"] });
+    let app = json!({ "name": "shop" });
     let (status, _) = daemon.remote_request("POST", "/apps", Some("wrong"), Some(app.clone()));
     assert_eq!(status, 401);
     assert_eq!(daemon.request("GET", "/apps/shop", None).0, 404);
@@ -313,8 +313,8 @@ fn failed_delete_cancels_an_existing_operator_and_unroutes_a_served_host() {
     let (status, response) =
         daemon.request("PUT", "/apps/shop/secrets", Some(json!({ "KEY": "value" })));
     assert_eq!(status, 200, "{response}");
-    wait_until("the App to serve its Host", NODE_TIMEOUT, || {
-        let (status, body) = daemon.ingress("shop.test", "/");
+    wait_until("the App to serve on its port", NODE_TIMEOUT, || {
+        let (status, body) = daemon.app_get("shop", "/");
         (status == 200 && body == "hello from celld").then_some(())
     });
     let node = freeze_node(&daemon, "shop");
@@ -337,7 +337,6 @@ fn failed_delete_cancels_an_existing_operator_and_unroutes_a_served_host() {
     let (status, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(status, 200, "{app}");
     assert_eq!(app["deleting"], true, "{app}");
-    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
     let (status, response) = daemon.request(
         "POST",
         "/apps/shop/celld",
@@ -460,11 +459,7 @@ fn wait_for_operator(daemon: &Daemon, command: &str) -> u32 {
 }
 
 fn create_app(daemon: &Daemon, name: &str) {
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": name, "hosts": [format!("{name}.test")] })),
-    );
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
     assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
 }
 

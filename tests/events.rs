@@ -89,11 +89,7 @@ fn events_require_auth_and_push_changes_to_every_subscriber() {
     assert_eq!(snapshot(&mut first, |_| true)["apps"], json!([]));
     let mut second = connect(&daemon);
     assert_eq!(snapshot(&mut second, |_| true)["apps"], json!([]));
-    let (code, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({"name":"shop","hosts":["shop.test"]})),
-    );
+    let (code, body) = daemon.request("POST", "/apps", Some(json!({"name":"shop"})));
     assert_eq!(code, 201, "{body}");
     for reader in [&mut first, &mut second] {
         let status = snapshot(reader, |status| {
@@ -103,19 +99,19 @@ fn events_require_auth_and_push_changes_to_every_subscriber() {
         });
         assert_eq!(status["apps"][0]["name"], "shop");
     }
-    let (code, body) = daemon.request("PATCH", "/apps/shop", Some(json!({"hosts":["new.test"]})));
+    let (code, body) = daemon.request("PATCH", "/apps/shop", Some(json!({"env":{"CHANGED":"1"}})));
     assert_eq!(code, 200, "{body}");
     let changed = snapshot(&mut first, |status| {
-        status["apps"][0]["hosts"] == json!(["new.test"])
+        status["apps"][0]["env"] == json!({"CHANGED":"1"})
     });
-    assert_eq!(changed["apps"][0]["hosts"], json!(["new.test"]));
+    assert_eq!(changed["apps"][0]["env"], json!({"CHANGED":"1"}));
     // Reconnection needs no cursor and receives a current complete snapshot.
     drop(first);
     let mut reconnected = connect(&daemon);
     assert_eq!(
-        snapshot(&mut reconnected, |status| status["apps"][0]["hosts"]
-            == json!(["new.test"]))["apps"][0]["hosts"],
-        json!(["new.test"])
+        snapshot(&mut reconnected, |status| status["apps"][0]["env"]
+            == json!({"CHANGED":"1"}))["apps"][0]["env"],
+        json!({"CHANGED":"1"})
     );
     let (code, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(code, 204, "{body}");

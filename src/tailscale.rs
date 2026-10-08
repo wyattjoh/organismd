@@ -518,15 +518,6 @@ impl Tailscaled {
         }
     }
 
-    /// The App whose service name `host` is, `<app>.<MagicDNS suffix>`,
-    /// once the node knows its suffix.
-    pub fn service_app<'a>(&self, host: &'a str) -> Option<&'a str> {
-        let diagnostics = self.diagnostics.lock().unwrap();
-        let suffix = diagnostics.magic_dns_suffix.as_deref()?;
-        let app = host.strip_suffix(suffix)?.strip_suffix('.')?;
-        (!app.is_empty() && !app.contains('.')).then_some(app)
-    }
-
     /// Stops advertising the service of `app`, which is being deleted, so
     /// the tailnet sends its Node no new requests while it drains; Serve
     /// keeps proxying the ones already on their way until

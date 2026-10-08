@@ -10,7 +10,6 @@ import {
   Cuboid,
   Database,
   FileStack,
-  Globe,
   Inbox,
   KeyRound,
   Variable,
@@ -330,11 +329,6 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
 
   const sections = config ? sectionsOf(config) : [];
   const triggers = [
-    {
-      key: "hosts",
-      label: "Hosts",
-      rows: app.hosts.map((host) => <TriggerRow key={host} Icon={Globe} name={host} />),
-    },
     {
       key: "crons",
       label: "Crons",

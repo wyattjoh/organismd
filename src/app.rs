@@ -9,14 +9,12 @@ use crate::{celld, config};
 /// celld's script-name limit; the App name doubles as its Prefix and its
 /// Primary Worker's script name.
 const MAX_NAME_BYTES: usize = 63;
-const MAX_HOST_BYTES: usize = 253;
 const MAX_OWNER_BYTES: usize = 512;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct App {
     pub name: String,
-    pub hosts: Vec<String>,
     /// An opaque tag naming whoever created the App, such as an Alchemy
     /// resource, so a creator whose create response was lost can recognize
     /// the App as its own. Set on create only.
@@ -68,8 +66,6 @@ pub struct ManagedBy {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Patch {
-    #[serde(default)]
-    pub hosts: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present")]
     pub memory_mb: Option<Option<u64>>,
     #[serde(default, deserialize_with = "present")]
@@ -95,7 +91,6 @@ impl Patch {
     pub fn apply(self, app: &App) -> App {
         App {
             name: app.name.clone(),
-            hosts: self.hosts.unwrap_or_else(|| app.hosts.clone()),
             memory_mb: self.memory_mb.unwrap_or(app.memory_mb),
             placement_weight: self.placement_weight.unwrap_or(app.placement_weight),
             env: self.env.unwrap_or_else(|| app.env.clone()),
@@ -106,10 +101,8 @@ impl Patch {
 }
 
 impl App {
-    /// Validates the App and normalizes its Hosts to lowercase, deduplicated.
-    /// Without `hosts_required`, as on an Organism whose tailnet node routes
-    /// each App's service name to it, an App may declare no Host.
-    pub fn validated(mut self, hosts_required: bool) -> Result<Self, String> {
+    /// Validates the App and deduplicates its service tags.
+    pub fn validated(mut self) -> Result<Self, String> {
         validate_name(&self.name)?;
         if self
             .owner
@@ -137,18 +130,6 @@ impl App {
             }
             tailscale.tags = tags;
         }
-        if hosts_required && self.hosts.is_empty() {
-            return Err("hosts: an App must declare at least one Host".to_string());
-        }
-        let mut hosts = Vec::with_capacity(self.hosts.len());
-        for host in self.hosts {
-            let host = host.to_ascii_lowercase();
-            validate_host(&host)?;
-            if !hosts.contains(&host) {
-                hosts.push(host);
-            }
-        }
-        self.hosts = hosts;
         Ok(self)
     }
 }
@@ -199,31 +180,6 @@ fn validate_tags(tags: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// A hostname, optionally with a port, as it appears in a Host header.
-fn validate_host(host: &str) -> Result<(), String> {
-    let invalid = || format!("hosts: {host:?} is not a valid Host");
-    let (name, port) = match host.rsplit_once(':') {
-        Some((name, port)) => (name, Some(port)),
-        None => (host, None),
-    };
-    if port.is_some_and(|port| !matches!(port.parse::<u16>(), Ok(port) if port != 0)) {
-        return Err(invalid());
-    }
-    let label_ok = |label: &str| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    };
-    if name.is_empty() || name.len() > MAX_HOST_BYTES || !name.split('.').all(label_ok) {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,7 +187,6 @@ mod tests {
     fn app(name: &str) -> App {
         App {
             name: name.to_string(),
-            hosts: vec!["shop.test".to_string()],
             memory_mb: None,
             placement_weight: None,
             env: BTreeMap::new(),
@@ -260,35 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_hosts() {
-        let app = App {
-            name: "shop".to_string(),
-            owner: None,
-            hosts: vec![
-                "Shop.Example".into(),
-                "shop.example".into(),
-                "localhost:8080".into(),
-            ],
-            ..app("shop")
-        }
-        .validated(true)
-        .unwrap();
-        assert_eq!(app.hosts, ["shop.example", "localhost:8080"]);
-    }
-
-    #[test]
-    fn rejects_bad_hosts() {
-        for host in ["", "a..b", "-a.b", "a b", "a/b", "a:0", "a:x", "http://a"] {
-            let app = App {
-                name: "shop".to_string(),
-                hosts: vec![host.to_string()],
-                ..app("shop")
-            };
-            assert!(app.validated(true).is_err(), "{host}");
-        }
-    }
-
-    #[test]
     fn refuses_env_keys_organism_controls() {
         for key in [
             "CELLD_BUCKET",
@@ -308,7 +234,7 @@ mod tests {
                 env: BTreeMap::from([(key.to_string(), "1".to_string())]),
                 ..app("shop")
             };
-            assert!(app.validated(true).is_err(), "{key}");
+            assert!(app.validated().is_err(), "{key}");
         }
         let app = App {
             env: BTreeMap::from([
@@ -318,17 +244,7 @@ mod tests {
             ]),
             ..app("shop")
         };
-        assert!(app.validated(true).is_ok());
-    }
-
-    #[test]
-    fn needs_a_host_only_when_told_to() {
-        let hostless = || App {
-            hosts: Vec::new(),
-            ..app("shop")
-        };
-        assert!(hostless().validated(true).is_err());
-        assert!(hostless().validated(false).unwrap().hosts.is_empty());
+        assert!(app.validated().is_ok());
     }
 
     #[test]
@@ -344,9 +260,9 @@ mod tests {
         assert_eq!(changed.memory_mb, None);
         assert_eq!(changed.placement_weight, Some(3));
         assert_eq!(changed.env, base.env);
-        assert_eq!(changed.hosts, base.hosts);
         assert!(serde_json::from_str::<Patch>(r#"{ "name": "other" }"#).is_err());
         assert!(serde_json::from_str::<Patch>(r#"{ "nodes": 2 }"#).is_err());
+        assert!(serde_json::from_str::<Patch>(r#"{ "hosts": ["shop.test"] }"#).is_err());
     }
 
     #[test]
@@ -358,7 +274,7 @@ mod tests {
             ..app("shop")
         };
         let app = tagged(&["tag:shop", "tag:web-1", "tag:shop"])
-            .validated(true)
+            .validated()
             .unwrap();
         assert_eq!(app.tailscale.unwrap().tags, ["tag:shop", "tag:web-1"]);
         for (tags, named) in [
@@ -368,7 +284,7 @@ mod tests {
             (&["tag:a_b"], "\"tag:a_b\""),
             (&[], "at least one"),
         ] {
-            let error = tagged(tags).validated(true).unwrap_err();
+            let error = tagged(tags).validated().unwrap_err();
             assert!(error.contains(named), "{tags:?}: {error}");
         }
     }

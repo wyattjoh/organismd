@@ -19,7 +19,6 @@ use tokio::net::UnixStream;
 #[serde(rename_all = "camelCase")]
 struct Status {
     apps: Vec<App>,
-    host_conflicts: Vec<HostConflict>,
     #[serde(default)]
     tailscale: Option<Tailscale>,
 }
@@ -43,7 +42,6 @@ struct Tailscale {
 #[serde(rename_all = "camelCase")]
 struct App {
     name: String,
-    hosts: Vec<String>,
     owner: Option<String>,
     managed_by: Option<ManagedBy>,
     memory_mb: Option<u64>,
@@ -57,6 +55,7 @@ struct App {
     cleanup_retry_remaining_ms: Option<u64>,
     start_error: Option<String>,
     version: Option<String>,
+    port: u16,
     #[serde(default)]
     converged: bool,
     nodes: Vec<Node>,
@@ -117,14 +116,6 @@ struct Backoff {
 struct Celld {
     owned_cells: Option<u64>,
     rss_bytes: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HostConflict {
-    host: String,
-    apps: Vec<String>,
-    winner: String,
 }
 
 pub async fn status(socket: &Path, json: bool) -> anyhow::Result<()> {
@@ -233,28 +224,13 @@ fn render(status: &Status) -> String {
             .collect::<Vec<_>>()
             .join("\n");
     }
-    let mut apps = vec![["APP", "VERSION", "CONVERGED", "HOSTS"].map(String::from)];
+    let mut apps = vec![["APP", "VERSION", "CONVERGED"].map(String::from)];
     for app in &status.apps {
         let name = if app.deleting {
             format!("{} (deleting)", app.name)
         } else {
             app.name.clone()
         };
-        let hosts: Vec<String> = app
-            .hosts
-            .iter()
-            .map(|host| {
-                let winner = status
-                    .host_conflicts
-                    .iter()
-                    .find(|conflict| &conflict.host == host)
-                    .map(|conflict| &conflict.winner);
-                match winner {
-                    Some(winner) if winner != &app.name => format!("{host} (lost to {winner})"),
-                    _ => host.clone(),
-                }
-            })
-            .collect();
         apps.push([
             name,
             app.version.as_deref().map_or_else(
@@ -262,22 +238,9 @@ fn render(status: &Status) -> String {
                 |version| version.chars().take(SHORT_VERSION).collect(),
             ),
             if app.converged { "yes" } else { "no" }.to_string(),
-            hosts.join(","),
         ]);
     }
     let nodes = node_table(&status.apps);
-    let conflicts: String = status
-        .host_conflicts
-        .iter()
-        .map(|conflict| {
-            format!(
-                "Host {} is claimed by {}; {} wins\n",
-                conflict.host,
-                conflict.apps.join(", "),
-                conflict.winner
-            )
-        })
-        .collect();
     let errors = node_errors(&status.apps);
     let cleanup: String = status
         .apps
@@ -296,7 +259,6 @@ fn render(status: &Status) -> String {
         table(&apps),
         nodes,
         services(&status.apps),
-        conflicts,
         errors,
         cleanup,
         tailscale,

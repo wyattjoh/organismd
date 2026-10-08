@@ -6,8 +6,8 @@ import {
   appFor,
   appsFor,
   expectSuccess,
+  fetchApp,
   holdingProxy,
-  ingress,
   keys,
   ORGANISM,
   stack,
@@ -24,10 +24,10 @@ const bindingsWorker = readFileSync(
 
 /**
  * A stack deploying the bindings Worker, which keeps a Durable Object counter
- * and a D1 table in its App's Prefix, as the App `id` on `host`, with `name`
- * pinning its name and `pipe` applied to its declaration.
+ * and a D1 table in its App's Prefix, as the App `id`, with `name` pinning
+ * its name and `pipe` applied to its declaration.
  */
-const shopSource = (host: string, options: { id?: string; name?: string; pipe?: string } = {}) => `
+const shopSource = (options: { id?: string; name?: string; pipe?: string } = {}) => `
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
@@ -39,7 +39,6 @@ export default Alchemy.Stack(
   Effect.gen(function* () {
     yield* Organism.App(${JSON.stringify(options.id ?? "Shop")}, {
       worker: yield* Api,
-      hosts: [${JSON.stringify(host)}],
       ${options.name === undefined ? "" : `name: ${JSON.stringify(options.name)},`}
     })${options.pipe ? `.pipe(${options.pipe})` : ""};
   }),
@@ -47,33 +46,32 @@ export default Alchemy.Stack(
 `;
 
 test(
-  "a Replacement cuts the Host over to a new App with a fresh Prefix and deletes only the old one",
+  "a Replacement creates a new App with a fresh Prefix and deletes only the old one",
   async () => {
-    const host = `${unique("replace")}.test`;
     const before = unique("replace");
     // The old name is a string prefix of the new one, so deleting the old
     // Prefix must stop at its own path segment.
     const after = `${before}-next`;
     const shop = stack({
-      "alchemy.run.ts": shopSource(host, { name: before }),
+      "alchemy.run.ts": shopSource({ name: before }),
       "worker.ts": bindingsWorker,
     });
     // Holds the old App's delete, which Alchemy runs after creating its
-    // replacement, so both Apps claim the Host meanwhile.
+    // replacement, so both Apps run meanwhile.
     const proxy = holdingProxy({
       hold: (method, pathname) => method === "DELETE" && pathname === `/apps/${before}`,
     });
     try {
       expectSuccess("alchemy deploy", await shop.deploy());
-      expect((await appFor(host))?.name).toBe(before);
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 1" });
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 2" });
-      expect(await ingress(host, "/d1")).toEqual({ status: 200, body: "visits 1" });
+      expect((await appFor(shop.stage))?.name).toBe(before);
+      expect(await fetchApp(before, "/do")).toEqual({ status: 200, body: "count 1" });
+      expect(await fetchApp(before, "/do")).toEqual({ status: 200, body: "count 2" });
+      expect(await fetchApp(before, "/d1")).toEqual({ status: 200, body: "visits 1" });
       const old = await keys(before);
       expect(old).not.toBeEmpty();
 
       // Pinning another name replaces the App.
-      shop.write("alchemy.run.ts", shopSource(host, { name: after }));
+      shop.write("alchemy.run.ts", shopSource({ name: after }));
       const replacing = shop.startDeploy(proxy.env);
       await Promise.race([
         proxy.held,
@@ -82,13 +80,11 @@ test(
         }),
       ]);
 
-      // Both Apps claim the Host, and Ingress routes it to the new one,
-      // which sees none of the old App's data.
-      expect((await appsFor(host)).map((app) => app.name)).toEqual([before, after]);
-      const { body: status } = await api("GET", "/status");
-      expect(status.hostConflicts).toContainEqual({ host, apps: [before, after], winner: after });
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 1" });
-      expect(await ingress(host, "/d1")).toEqual({ status: 200, body: "visits 1" });
+      // Both Apps run, each on its own Node; the new one sees none of the
+      // old App's data.
+      expect((await appsFor(shop.stage)).map((app) => app.name)).toEqual([before, after]);
+      expect(await fetchApp(after, "/do")).toEqual({ status: 200, body: "count 1" });
+      expect(await fetchApp(after, "/d1")).toEqual({ status: 200, body: "visits 1" });
       expect((await keys(after)).filter((key) => old.includes(key))).toEqual([]);
 
       proxy.release();
@@ -96,10 +92,10 @@ test(
       expect((await api("GET", `/apps/${before}`)).status).toBe(404);
       expect(await keys(before)).toBeEmpty();
       // The new App and its data are untouched.
-      expect((await appsFor(host)).map((app) => app.name)).toEqual([after]);
+      expect((await appsFor(shop.stage)).map((app) => app.name)).toEqual([after]);
       expect(await keys(after)).not.toBeEmpty();
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 2" });
-      expect(await ingress(host, "/d1")).toEqual({ status: 200, body: "visits 2" });
+      expect(await fetchApp(after, "/do")).toEqual({ status: 200, body: "count 2" });
+      expect(await fetchApp(after, "/d1")).toEqual({ status: 200, body: "visits 2" });
 
       expectSuccess("alchemy destroy", await shop.destroy());
       expect((await api("GET", `/apps/${after}`)).status).toBe(404);
@@ -115,31 +111,30 @@ test(
 test(
   "a renamedFrom rename keeps the App, its Prefix and its data",
   async () => {
-    const host = `${unique("rename")}.test`;
     const shop = stack({
-      "alchemy.run.ts": shopSource(host),
+      "alchemy.run.ts": shopSource(),
       "worker.ts": bindingsWorker,
     });
     try {
       expectSuccess("alchemy deploy", await shop.deploy());
-      const original = (await appFor(host))!.name;
+      const original = (await appFor(shop.stage))!.name;
       expect(original).toStartWith("organismtest-shop-");
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 1" });
+      expect(await fetchApp(original, "/do")).toEqual({ status: 200, body: "count 1" });
 
       shop.write(
         "alchemy.run.ts",
-        shopSource(host, { id: "Store", pipe: `Alchemy.renamedFrom("Shop")` }),
+        shopSource({ id: "Store", pipe: `Alchemy.renamedFrom("Shop")` }),
       );
       expectSuccess("alchemy deploy after the rename", await shop.deploy());
-      expect((await appsFor(host)).map((app) => app.name)).toEqual([original]);
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 2" });
+      expect((await appsFor(shop.stage)).map((app) => app.name)).toEqual([original]);
+      expect(await fetchApp(original, "/do")).toEqual({ status: 200, body: "count 2" });
 
       // New code on the renamed App still Commits to the same App.
       shop.write("worker.ts", bindingsWorker.replace('"sent"', '"queued"'));
       expectSuccess("alchemy deploy with new code", await shop.deploy());
-      expect((await appsFor(host)).map((app) => app.name)).toEqual([original]);
-      expect(await ingress(host, "/queue")).toEqual({ status: 200, body: "queued" });
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 3" });
+      expect((await appsFor(shop.stage)).map((app) => app.name)).toEqual([original]);
+      expect(await fetchApp(original, "/queue")).toEqual({ status: 200, body: "queued" });
+      expect(await fetchApp(original, "/do")).toEqual({ status: 200, body: "count 3" });
 
       expectSuccess("alchemy destroy", await shop.destroy());
       expect((await api("GET", `/apps/${original}`)).status).toBe(404);

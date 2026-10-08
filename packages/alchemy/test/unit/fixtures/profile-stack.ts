@@ -12,7 +12,7 @@ export default Alchemy.Stack(
       main: new URL("./plain-worker.ts", import.meta.url).pathname,
       env: { ORGANISM_URL: connection.url, ORGANISM_API_TOKEN: connection.token },
     });
-    const app = yield* Organism.App("App", { worker, hosts: ["profile.localhost"] });
+    const app = yield* Organism.App("App", { worker });
     return { name: app.name };
   }),
 );

@@ -230,7 +230,6 @@ impl Harness {
             "region": self.minio.region,
             "dataDir": config.data_dir.clone().unwrap_or_else(|| dir.join("data")),
             "api": api,
-            "ingress": { "listen": "127.0.0.1:0" },
             "celld": { "version": config.celld_version },
             "budget": {
                 "memoryMb": config.budget_memory_mb.unwrap_or_else(Harness::memory_budget_mb),
@@ -349,48 +348,32 @@ impl Daemon {
         exchange(stream, "GET", path, &auth, None)
     }
 
-    /// The address Ingress serves on, which organismd announces once it has
-    /// restored its Apps, which can be after its API is up.
-    pub fn ingress_address(&self) -> String {
-        wait_until("organismd to announce Ingress", READY_TIMEOUT, || {
+    /// Waits until organismd announces it has restored its Apps, which can
+    /// be after its API is up.
+    pub fn wait_restored(&self) {
+        wait_until("organismd to restore its Apps", READY_TIMEOUT, || {
             self.logs()
                 .lines()
-                .find_map(|line| line.split_once(", Ingress on ").map(|(_, address)| address))
-                .map(str::to_string)
+                .any(|line| line.starts_with("organismd: celld ") && line.contains(" on bucket "))
+                .then_some(())
         })
     }
 
-    /// Sends `GET path` with `Host: host` through Ingress and returns the
-    /// status and body.
-    pub fn ingress(&self, host: &str, path: &str) -> (u16, String) {
-        let mut stream = TcpStream::connect(self.ingress_address()).expect("connect to Ingress");
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
-        write!(
-            stream,
-            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .expect("read the response");
-        let (head, body) = response
-            .split_once("\r\n\r\n")
-            .unwrap_or_else(|| panic!("malformed response: {response:?}"));
-        let status = head
-            .split(' ')
-            .nth(1)
-            .and_then(|code| code.parse().ok())
-            .unwrap_or_else(|| panic!("malformed status line: {head:?}"));
-        let body = if head
-            .to_ascii_lowercase()
-            .contains("transfer-encoding: chunked")
-        {
-            dechunk(body)
-        } else {
-            body.to_string()
-        };
-        (status, body)
+    /// The loopback address of the App's Node, from the public port
+    /// `GET /apps/{name}` reports: what an external ingress, or the App's
+    /// Tailscale Service, proxies to.
+    pub fn app_address(&self, app: &str) -> String {
+        self.wait_restored();
+        let (status, body) = self.request("GET", &format!("/apps/{app}"), None);
+        assert_eq!(status, 200, "get App {app}: {body}");
+        let port = body["port"].as_u64().expect("the App reports its port");
+        format!("127.0.0.1:{port}")
+    }
+
+    /// Sends `GET path` to the App's Node on its reported port and returns
+    /// the status and body.
+    pub fn app_get(&self, app: &str, path: &str) -> (u16, String) {
+        http_get(&self.app_address(app), path)
     }
 
     /// Runs `organismctl` against this daemon's socket.
@@ -576,4 +559,38 @@ fn collect(
             logs.push('\n');
         }
     });
+}
+
+/// Sends `GET path` to `address` on a fresh connection and returns the
+/// status and body.
+pub fn http_get(address: &str, path: &str) -> (u16, String) {
+    let mut stream =
+        TcpStream::connect(address).unwrap_or_else(|error| panic!("connect to {address}: {error}"));
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read the response");
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("malformed response: {response:?}"));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("malformed status line: {head:?}"));
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    (status, body)
 }

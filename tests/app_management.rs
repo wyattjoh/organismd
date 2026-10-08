@@ -1,5 +1,5 @@
 //! Manage a deployed App through organismctl and observe the real daemon's
-//! API, Ingress, and bucket-visible cleanup. Requires Linux and devenv's MinIO.
+//! API, its Node's port, and bucket-visible cleanup. Requires Linux and devenv's MinIO.
 
 mod harness;
 
@@ -9,11 +9,7 @@ use harness::{Daemon, DaemonConfig, Harness, wait_until};
 use serde_json::{Value, json};
 
 fn create(daemon: &Daemon) {
-    let (code, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "shop", "hosts": ["shop.test"] })),
-    );
+    let (code, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
     assert_eq!(code, 201, "{body}\n{}", daemon.logs());
 }
 
@@ -28,6 +24,15 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
+    // Apps declare no Hosts: their Node's port, or their Tailscale Service,
+    // reaches them.
+    let (code, body) = daemon.request(
+        "POST",
+        "/apps",
+        Some(json!({ "name": "shop", "hosts": ["shop.test"] })),
+    );
+    assert_eq!(code, 400, "{body}");
+    assert!(body.to_string().contains("unknown field `hosts`"), "{body}");
     create(&daemon);
     let config = json!({
         "compatibility_date": "2026-09-01",
@@ -51,7 +56,7 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
         Some(json!({ "artifact": staged["id"] })),
     );
     assert_eq!(code, 200, "{committed}\n{}", daemon.logs());
-    assert_eq!(daemon.ingress("shop.test", "/"), (200, "hello".into()));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
 
     let app = app_json(&daemon, &["app", "show", "shop", "--json"]);
     assert_eq!(app["version"], committed["version"]);
@@ -67,8 +72,6 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
             "app",
             "update",
             "shop",
-            "--host",
-            "new.shop.test",
             "--env",
             "RUST_LOG=warn",
             "--timeout-seconds",
@@ -76,12 +79,10 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
             "--json",
         ],
     );
-    assert_eq!(updated["hosts"], json!(["new.shop.test"]));
     assert_eq!(updated["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(updated["env"], json!({ "RUST_LOG": "warn" }));
     assert_eq!(updated["version"], committed["version"]);
-    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
-    assert_eq!(daemon.ingress("new.shop.test", "/"), (200, "hello".into()));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
 
     bucket.put("shop/operator-data.txt", "App data");
     bucket.put("other/operator-data.txt", "unrelated data");
@@ -97,7 +98,6 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
     assert!(deleted.status.success(), "{deleted:?}\n{}", daemon.logs());
     assert!(String::from_utf8_lossy(&deleted.stdout).contains("Deleted App shop"));
     assert_eq!(daemon.request("GET", "/apps/shop", None).0, 404);
-    assert_eq!(daemon.ingress("new.shop.test", "/").0, 404);
     assert!(bucket.keys("shop").is_empty());
     assert_eq!(
         bucket.get("other/operator-data.txt").as_deref(),

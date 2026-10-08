@@ -15,7 +15,7 @@ mod tailscale;
 
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
-pub use daemon::{Daemon, DaemonConfig};
+pub use daemon::{Daemon, DaemonConfig, http_get};
 #[allow(unused_imports)]
 pub use proxy::Proxy;
 #[allow(unused_imports)]

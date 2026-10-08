@@ -171,10 +171,7 @@ fn apps_serve_their_own_containers_and_a_delete_reaps_only_its_own() {
     let daemon = harness.daemon(&bucket);
     let (alpha, beta) = (unique("alpha"), unique("beta"));
     for app in [&alpha, &beta] {
-        create_app(
-            &daemon,
-            json!({ "name": app, "hosts": [format!("{app}.test")] }),
-        );
+        create_app(&daemon, json!({ "name": app }));
         let artifact = stage(
             &daemon,
             boxed(
@@ -187,7 +184,7 @@ fn apps_serve_their_own_containers_and_a_delete_reaps_only_its_own() {
     }
 
     for app in [&alpha, &beta] {
-        let (status, body) = daemon.ingress(&format!("{app}.test"), "/");
+        let (status, body) = daemon.app_get(app, "/");
         if status != 200 {
             let logs = daemon.logs();
             let known = host_cannot_fence(&logs, app).unwrap_or_else(|line| {
@@ -223,7 +220,7 @@ fn apps_serve_their_own_containers_and_a_delete_reaps_only_its_own() {
         || containers(&alpha).is_empty().then_some(()),
     );
     assert_eq!(containers(&beta).len(), 1, "the other App's container");
-    let (status, body) = daemon.ingress(&format!("{beta}.test"), "/");
+    let (status, body) = daemon.app_get(&beta, "/");
     assert_eq!(
         (status, body.trim()),
         (200, format!("hello from {beta}").as_str())
@@ -270,14 +267,13 @@ fn an_app_cannot_set_the_container_engine() {
             "/apps",
             Some(json!({
                 "name": "shop",
-                "hosts": ["shop.test"],
                 "env": { key: "unix:///tmp/elsewhere.sock" },
             })),
         );
         assert_eq!(status, 400, "{key}: {body}");
         assert!(body["error"].as_str().unwrap().contains(key), "{body}");
     }
-    create_app(&daemon, json!({ "name": "shop", "hosts": ["shop.test"] }));
+    create_app(&daemon, json!({ "name": "shop" }));
     let (status, body) = daemon.request(
         "PATCH",
         "/apps/shop",
@@ -299,10 +295,7 @@ fn a_commit_whose_containers_outgrow_the_nodes_is_refused() {
             ..DaemonConfig::default()
         },
     );
-    create_app(
-        &daemon,
-        json!({ "name": "small", "hosts": ["small.test"], "memoryMb": 512 }),
-    );
+    create_app(&daemon, json!({ "name": "small", "memoryMb": 512 }));
     // basic is 1024 MB, more than the App's Node has.
     let artifact = stage(
         &daemon,
@@ -326,11 +319,7 @@ fn a_commit_whose_containers_outgrow_the_nodes_is_refused() {
     // Without its own limit, the App's share of the 2048 MB budget fits.
     let (status, body) = daemon.request("PATCH", "/apps/small", Some(json!({ "memoryMb": null })));
     assert_eq!(status, 200, "{body}");
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "neighbour", "hosts": ["neighbour.test"] })),
-    );
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "neighbour" })));
     assert_eq!(status, 201, "{body}");
     // Two Apps split the budget to 1024 MB each, below basic's 1280 MB.
     let (status, body) = commit(&daemon, "small", &artifact);
@@ -372,7 +361,7 @@ fn a_deploy_that_times_out_leaves_no_engine_cli_running() {
             ..Default::default()
         },
     );
-    create_app(&daemon, json!({ "name": "shop", "hosts": ["shop.test"] }));
+    create_app(&daemon, json!({ "name": "shop" }));
     let artifact = stage(
         &daemon,
         boxed("x", json!({ "class_name": "Box", "image": IMAGE })),

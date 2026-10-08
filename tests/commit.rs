@@ -1,21 +1,17 @@
 //! Staging an Artifact, Committing it to an App, and reaching the App's
-//! Worker through Ingress by Host.
+//! Worker on its Node's reported port.
 
 mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, Harness, wait_until};
+use harness::{Daemon, Harness, http_get, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn create_app(daemon: &Daemon, name: &str, hosts: &[&str]) {
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": name, "hosts": hosts })),
-    );
+fn create_app(daemon: &Daemon, name: &str) {
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
     assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
 }
 
@@ -56,16 +52,11 @@ fn commit(daemon: &Daemon, app: &str, artifact: &str) -> String {
 }
 
 #[test]
-fn a_committed_artifact_serves_through_ingress() {
+fn a_committed_artifact_serves_on_its_node_port() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "shop", &["shop.test"]);
-
-    let (status, body) = daemon.ingress("nobody.test", "/");
-    assert_eq!(status, 404, "{body}");
-    let (status, body) = daemon.ingress("shop.test", "/");
-    assert_eq!(status, 503, "before the first Commit: {body}");
+    create_app(&daemon, "shop");
 
     let first = stage(&daemon, greeter("hello v1"));
     assert_eq!(first.len(), 64, "{first}");
@@ -78,99 +69,38 @@ fn a_committed_artifact_serves_through_ingress() {
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], version.as_str());
     assert_eq!(app["nodes"][0]["healthy"], true, "{app}");
-    assert_eq!(
-        daemon.ingress("shop.test", "/"),
-        (200, "hello v1".to_string())
-    );
-    // Hosts match without regard to case, as DNS names do.
-    assert_eq!(
-        daemon.ingress("SHOP.test", "/"),
-        (200, "hello v1".to_string())
-    );
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello v1".to_string()));
 
     let second = stage(&daemon, greeter("hello v2"));
     assert_ne!(second, first);
     let next = commit(&daemon, "shop", &second);
     assert_ne!(next, version);
-    assert_eq!(
-        daemon.ingress("shop.test", "/"),
-        (200, "hello v2".to_string())
-    );
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello v2".to_string()));
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], next.as_str());
-
-    // Ingress still refuses Hosts no App claims.
-    let (status, _) = daemon.ingress("shop.test:8080", "/");
-    assert_eq!(status, 404);
 }
 
 #[test]
-fn the_newest_app_claiming_a_host_receives_its_traffic() {
-    let harness = Harness::start();
-    let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "old", &["old.test", "shared.test"]);
-    create_app(&daemon, "new", &["new.test", "shared.test"]);
-    let (old, new) = (
-        stage(&daemon, greeter("from old")),
-        stage(&daemon, greeter("from new")),
-    );
-    commit(&daemon, "old", &old);
-    commit(&daemon, "new", &new);
-
-    assert_eq!(
-        daemon.ingress("old.test", "/"),
-        (200, "from old".to_string())
-    );
-    assert_eq!(
-        daemon.ingress("shared.test", "/"),
-        (200, "from new".to_string())
-    );
-
-    // Once the newer App is gone, the older claim serves the Host again.
-    let (status, body) = daemon.request("DELETE", "/apps/new", None);
-    assert_eq!(status, 204, "{body}");
-    assert_eq!(
-        daemon.ingress("shared.test", "/"),
-        (200, "from old".to_string())
-    );
-}
-
-#[test]
-fn the_newest_claim_on_a_host_survives_a_restart() {
+fn a_restored_app_serves_on_the_same_port() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    // Created last, yet listed first in the bucket.
-    create_app(&first, "z-old", &["shared.test"]);
-    create_app(&first, "a-new", &["shared.test"]);
-    let (old, new) = (
-        stage(&first, greeter("from z-old")),
-        stage(&first, greeter("from a-new")),
-    );
-    commit(&first, "z-old", &old);
-    let version = commit(&first, "a-new", &new);
-    assert_eq!(
-        first.ingress("shared.test", "/"),
-        (200, "from a-new".to_string())
-    );
+    create_app(&first, "shop");
+    let artifact = stage(&first, greeter("restored"));
+    let version = commit(&first, "shop", &artifact);
+    let address = first.app_address("shop");
+    assert_eq!(http_get(&address, "/"), (200, "restored".to_string()));
     first.stop();
 
     let second = harness.daemon(&bucket);
-    let (_, app) = second.request("GET", "/apps/a-new", None);
+    let (_, app) = second.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], version.as_str());
-    let served = wait_until("the restored Apps to serve", NODE_TIMEOUT, || {
-        let (status, body) = second.ingress("shared.test", "/");
+    assert_eq!(second.app_address("shop"), address);
+    let served = wait_until("the restored App to serve", NODE_TIMEOUT, || {
+        let (status, body) = second.app_get("shop", "/");
         (status == 200).then_some(body)
     });
-    assert_eq!(served, "from a-new");
-    // Every healthy Node of a-new answers, never z-old's.
-    for _ in 0..4 {
-        assert_eq!(
-            second.ingress("shared.test", "/"),
-            (200, "from a-new".to_string())
-        );
-    }
+    assert_eq!(served, "restored");
 }
 
 #[test]
@@ -178,7 +108,7 @@ fn an_apps_config_is_its_committed_artifacts() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    create_app(&first, "shop", &["shop.test"]);
+    create_app(&first, "shop");
 
     let (status, body) = first.request("GET", "/apps/missing/config", None);
     assert_eq!(status, 404, "{body}");
@@ -229,7 +159,7 @@ fn refuses_invalid_artifacts_and_commits() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "shop", &["shop.test"]);
+    create_app(&daemon, "shop");
 
     let mut escaping = greeter("x");
     escaping["module"]["name"] = "../worker.js".into();
@@ -302,15 +232,11 @@ impl Drop for Resume {
 }
 
 #[test]
-fn ingress_sends_nothing_to_an_unhealthy_node() {
+fn status_reports_a_frozen_node_unhealthy() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let (status, app) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "lone", "hosts": ["lone.test"] })),
-    );
+    let (status, app) = daemon.request("POST", "/apps", Some(json!({ "name": "lone" })));
     assert_eq!(status, 201, "{app}");
     let nodes = app["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 1, "{app}");
@@ -319,10 +245,11 @@ fn ingress_sends_nothing_to_an_unhealthy_node() {
 
     let artifact = stage(&daemon, identifier());
     commit(&daemon, "lone", &artifact);
-    let (status, served) = daemon.ingress("lone.test", "/");
+    let (status, served) = daemon.app_get("lone", "/");
     assert_eq!(status, 200, "{served}");
 
-    // A Node that stops answering celld's health endpoint gets no traffic.
+    // A Node that stops answering celld's health endpoint is reported
+    // unhealthy.
     let frozen = app["nodes"][0]["pid"].as_u64().unwrap() as u32;
     // SAFETY: kill has no memory-safety preconditions.
     unsafe {
@@ -333,15 +260,14 @@ fn ingress_sends_nothing_to_an_unhealthy_node() {
         let (_, app) = daemon.request("GET", "/apps/lone", None);
         (app["nodes"][0]["healthy"] == false).then_some(())
     });
-    let (status, body) = daemon.ingress("lone.test", "/");
-    assert_eq!(status, 503, "{body}");
 
-    // Once it answers again, so does the App.
+    // Once it answers again, it is healthy and serves again.
     drop(resume);
-    wait_until("the Node to serve again", NODE_TIMEOUT, || {
-        let (status, body) = daemon.ingress("lone.test", "/");
-        (status == 200 && body == served).then_some(())
+    wait_until("the Node to turn healthy", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/lone", None);
+        (app["nodes"][0]["healthy"] == true).then_some(())
     });
+    assert_eq!(daemon.app_get("lone", "/"), (200, served));
 }
 
 #[test]
@@ -349,7 +275,7 @@ fn deleting_an_app_waits_for_its_commit() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "race", &["race.test"]);
+    create_app(&daemon, "race");
     let artifact = stage(&daemon, greeter("racing"));
 
     let (committed, deleted) = std::thread::scope(|scope| {
@@ -382,7 +308,5 @@ fn deleting_an_app_waits_for_its_commit() {
     assert_eq!(bucket.keys("race"), Vec::<String>::new());
     assert!(!daemon.data_dir.join("apps/race").exists());
     let (status, _) = daemon.request("GET", "/apps/race", None);
-    assert_eq!(status, 404);
-    let (status, _) = daemon.ingress("race.test", "/");
     assert_eq!(status, 404);
 }

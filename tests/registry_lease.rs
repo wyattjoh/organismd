@@ -20,11 +20,7 @@ const LEASE_TTL: Duration = Duration::from_secs(6);
 const SKEW_MARGIN: Duration = Duration::from_secs(1);
 
 fn create_app(daemon: &harness::Daemon, name: &str) -> Value {
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": name, "hosts": [format!("{name}.test")] })),
-    );
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
     assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
     body
 }
@@ -73,8 +69,6 @@ fn a_restarted_daemon_restores_every_app_from_the_registry() {
         .map(|app| app["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["blog", "shop"], "{}", second.logs());
-    let (_, shop) = second.request("GET", "/apps/shop", None);
-    assert_eq!(shop["hosts"], json!(["shop.test"]));
     assert!(process_alive(running_node(&second, "shop")));
     assert!(process_alive(running_node(&second, "blog")));
 
@@ -112,7 +106,7 @@ fn an_apps_owner_is_reported_and_restored() {
     let (status, body) = first.request(
         "POST",
         "/apps",
-        Some(json!({ "name": "shop", "hosts": ["shop.test"], "owner": "stack/dev/Shop/1" })),
+        Some(json!({ "name": "shop", "owner": "stack/dev/Shop/1" })),
     );
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["owner"], "stack/dev/Shop/1");
@@ -120,7 +114,7 @@ fn an_apps_owner_is_reported_and_restored() {
     let (status, body) = first.request(
         "POST",
         "/apps",
-        Some(json!({ "name": "wiki", "hosts": ["wiki.test"], "owner": "" })),
+        Some(json!({ "name": "wiki", "owner": "" })),
     );
     assert_eq!(status, 400, "{body}");
     first.stop();
@@ -457,7 +451,6 @@ fn partial_prefix_deletion_can_be_retried_after_a_listing_failure() {
     let record: Value =
         serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
     assert_eq!(record["deleting"], true, "{record}");
-    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
     assert_eq!(
         bucket.get("shop-2/kept").as_deref(),
         Some("other App's data")
@@ -502,7 +495,6 @@ fn a_failed_cleanup_retries_without_another_delete() {
             .then_some(())
     });
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
-    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
     proxy.refuse_matching(None);
     wait_until(
         "automatic cleanup after storage recovers",
@@ -862,7 +854,7 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
     // Prefix.
     bucket.put(
         "_organism/apps/shop.json",
-        r#"{"app":{"name":"shop","hosts":["shop.test"]},"generation":0,"port":1,"deleting":true}"#,
+        r#"{"app":{"name":"shop"},"generation":0,"port":1,"deleting":true}"#,
     );
     bucket.put("shop/leftover", "data");
 
@@ -891,20 +883,13 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, token: &str, arti
     assert_eq!(record["deleting"], true, "{record}");
     assert_ne!(record["deleted"], true, "{record}");
     assert!(bucket.keys("shop").is_empty());
-    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
     assert_eq!(
         daemon.broker_request("/apps/shop/secrets", Some(token)).0,
         401
     );
-    let (_, status) = daemon.request("GET", "/status", None);
-    assert!(status["hostConflicts"].as_array().unwrap().is_empty());
 
     for (method, path, body) in [
-        (
-            "PATCH",
-            "/apps/shop",
-            Some(json!({ "hosts": ["revived.test"] })),
-        ),
+        ("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 }))),
         (
             "POST",
             "/apps/shop/commit",
@@ -927,11 +912,7 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, token: &str, arti
         let (status, response) = daemon.request(method, path, body);
         assert_eq!(status, 409, "{method} {path}: {response}");
     }
-    let (status, response) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "shop", "hosts": ["shop.test"] })),
-    );
+    let (status, response) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
     assert_eq!(status, 409, "{response}");
     assert_eq!(
         daemon.request("GET", "/apps/shop", None).1["deleting"],
@@ -976,7 +957,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
         Some(json!({ "artifact": artifact })),
     );
     assert_eq!(status, 200, "{committed}\n{}", daemon.logs());
-    assert_eq!(daemon.ingress("shop.test", "/"), (200, "ok".to_string()));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "ok".to_string()));
     bucket.put("shop/leftover", "Prefix data");
 
     // Hold cleanup after the Prefix is gone. While it is active a second
@@ -1062,12 +1043,12 @@ fn failure_before_the_delete_tombstone_keeps_the_app_live() {
     let (status, response) = daemon.request(
         "PATCH",
         "/apps/shop",
-        Some(json!({ "hosts": ["new.test"] })),
+        Some(json!({ "env": { "CHANGED": "1" } })),
     );
     assert_eq!(status, 200, "{response}");
     assert_eq!(
-        daemon.request("GET", "/apps/shop", None).1["hosts"],
-        json!(["new.test"])
+        daemon.request("GET", "/apps/shop", None).1["env"],
+        json!({ "CHANGED": "1" })
     );
 }
 
@@ -1121,12 +1102,8 @@ fn a_committed_tombstone_with_a_lost_response_cannot_be_repaired_live() {
         serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
     assert_eq!(record["deleting"], true, "{record}");
     assert!(bucket.keys("shop").is_empty());
-    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
-    let (status, response) = daemon.request(
-        "PATCH",
-        "/apps/shop",
-        Some(json!({ "hosts": ["revived.test"] })),
-    );
+    let (status, response) =
+        daemon.request("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 })));
     assert_eq!(status, 409, "{response}");
     proxy.refuse_matching(None);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
@@ -1182,7 +1159,6 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
             .all(|node| node["running"] == false),
         "{app}"
     );
-    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
     // Without storage, retry cannot prove a tombstone and cannot destroy
     // the Prefix; after recovery, it repairs the fallback and tombstones
     // again before cleanup.
@@ -1191,11 +1167,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
     assert!(bucket.get("shop/leftover").is_some());
     proxy.refuse_matching(None);
     for (method, path, body) in [
-        (
-            "PATCH",
-            "/apps/shop",
-            Some(json!({ "hosts": ["new.test"] })),
-        ),
+        ("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 }))),
         ("POST", "/apps/shop/tokens", None),
         (
             "POST",
@@ -1253,11 +1225,7 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
     // The delete is under way, before the fence, once a create of the same
     // name is refused as still being deleted: that refusal touches no bucket.
     wait_until("shop's delete to start", LEASE_TTL / 2, || {
-        let (status, body) = daemon.request(
-            "POST",
-            "/apps",
-            Some(json!({ "name": "shop", "hosts": ["shop.test"] })),
-        );
+        let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
         assert_eq!(status, 409, "{body}");
         body.to_string()
             .contains("still being deleted")

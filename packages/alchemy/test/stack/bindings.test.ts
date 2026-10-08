@@ -5,13 +5,12 @@ import {
   api,
   appFor,
   expectSuccess,
-  ingress,
   keys,
   ORGANISM,
   type Run,
+  serve,
   stack,
   stackSource,
-  unique,
   workerSource,
 } from "./harness.ts";
 
@@ -24,10 +23,10 @@ const bindingsWorker = readFileSync(
 );
 
 /**
- * A stack deploying each Effect-native Worker module in `workers` as its own
- * App on the matching Host.
+ * A stack deploying each Effect-native Worker module in `apps` as its own
+ * App.
  */
-const appsSource = (apps: { id: string; module: string; host: string }[]) => `
+const appsSource = (apps: { id: string; module: string }[]) => `
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
@@ -41,7 +40,6 @@ ${apps
   .map(
     (app, index) => `    yield* Organism.App(${JSON.stringify(app.id)}, {
       worker: yield* Worker${index},
-      hosts: [${JSON.stringify(app.host)}],
     });`,
   )
   .join("\n")}
@@ -50,20 +48,19 @@ ${apps
 `;
 
 /**
- * Asserts that a plan failed with `message` and wrote nothing: no App claims
- * `host` and no Artifact was staged.
+ * Asserts that a plan of `stage` failed with `message` and wrote nothing:
+ * no App was created and no Artifact was staged.
  */
-const expectRefused = async (run: Run, message: string, host: string, artifacts: string[]) => {
+const expectRefused = async (run: Run, message: string, stage: string, artifacts: string[]) => {
   expect(run.exitCode).not.toBe(0);
   expect(run.output).toContain(message);
-  expect(await appFor(host)).toBeUndefined();
+  expect(await appFor(stage)).toBeUndefined();
   expect(await keys("_organism/artifacts")).toEqual(artifacts);
 };
 
 describe("a Worker using the stock data bindings", () => {
-  const host = `${unique("bound")}.test`;
   const shop = stack({
-    "alchemy.run.ts": appsSource([{ id: "Shop", module: "./worker.ts", host }]),
+    "alchemy.run.ts": appsSource([{ id: "Shop", module: "./worker.ts" }]),
     "worker.ts": bindingsWorker,
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
@@ -71,19 +68,19 @@ describe("a Worker using the stock data bindings", () => {
   let name = "";
 
   test(
-    "serves KV, D1, R2, a Queue send and a Durable Object through Ingress",
+    "serves KV, D1, R2, a Queue send and a Durable Object",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await appFor(host);
+      const app = await appFor(shop.stage);
       expect(app).toBeDefined();
       name = app!.name;
-      expect(await ingress(host, "/kv")).toEqual({ status: 200, body: "hello from kv" });
-      expect(await ingress(host, "/d1")).toEqual({ status: 200, body: "visits 1" });
-      expect(await ingress(host, "/d1")).toEqual({ status: 200, body: "visits 2" });
-      expect(await ingress(host, "/r2")).toEqual({ status: 200, body: "hello from r2" });
-      expect(await ingress(host, "/queue")).toEqual({ status: 200, body: "sent" });
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 1" });
-      expect(await ingress(host, "/do")).toEqual({ status: 200, body: "count 2" });
+      expect(await serve(shop.stage, "/kv")).toEqual({ status: 200, body: "hello from kv" });
+      expect(await serve(shop.stage, "/d1")).toEqual({ status: 200, body: "visits 1" });
+      expect(await serve(shop.stage, "/d1")).toEqual({ status: 200, body: "visits 2" });
+      expect(await serve(shop.stage, "/r2")).toEqual({ status: 200, body: "hello from r2" });
+      expect(await serve(shop.stage, "/queue")).toEqual({ status: 200, body: "sent" });
+      expect(await serve(shop.stage, "/do")).toEqual({ status: 200, body: "count 1" });
+      expect(await serve(shop.stage, "/do")).toEqual({ status: 200, body: "count 2" });
       // The data lives in the App's own Prefix.
       expect(await keys(name)).not.toBeEmpty();
     },
@@ -128,13 +125,11 @@ describe("a Worker using the stock data bindings", () => {
 test(
   "warns when one data resource is bound from more than one App",
   async () => {
-    const first = `${unique("first")}.test`;
-    const second = `${unique("second")}.test`;
     const secondWorker = bindingsWorker.replace('"Api"', '"AdminApi"');
     const shared = stack({
       "alchemy.run.ts": appsSource([
-        { id: "Shop", module: "./worker.ts", host: first },
-        { id: "Admin", module: "./admin.ts", host: second },
+        { id: "Shop", module: "./worker.ts" },
+        { id: "Admin", module: "./admin.ts" },
       ]),
       "worker.ts": bindingsWorker,
       "admin.ts": secondWorker,
@@ -160,14 +155,12 @@ test(
 test(
   "plans props backed by expressions that resolve to allowed values",
   async () => {
-    const host = `${unique("expr")}.test`;
     const allowed = stack({
       "alchemy.run.ts": stackSource({
         preamble: `yield* Cloudflare.R2.Bucket("Files", { jurisdiction: Output.literal("default"), cors: Output.literal([]) });`,
         // Not `env`: Alchemy spreads a Worker's `env` into a new object before
         // any provider sees it, so an expression there becomes a binding.
         workerProps: "routes: Output.literal([]),",
-        appProps: `hosts: [${JSON.stringify(host)}]`,
       }),
       "worker.ts": workerSource("allowed"),
     });
@@ -274,18 +267,16 @@ for (const [what, statements, message, extra] of cases) {
   test(
     `refuses ${what} at plan time before writing anything`,
     async () => {
-      const host = `${unique("refused")}.test`;
       const refused = stack({
         "alchemy.run.ts": stackSource({
           ...extra,
           statements,
-          appProps: `hosts: [${JSON.stringify(host)}]`,
         }),
         "worker.ts": workerSource("refused"),
       });
       try {
         const artifacts = await keys("_organism/artifacts");
-        await expectRefused(await refused.plan(), message, host, artifacts);
+        await expectRefused(await refused.plan(), message, refused.stage, artifacts);
       } finally {
         await refused.dispose();
       }

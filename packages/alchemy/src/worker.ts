@@ -373,7 +373,7 @@ export const WorkerLive = () =>
           if (stack.resources[fqn] === undefined) {
             return output;
           }
-          yield* refuseUnsupported(client);
+          yield* refuseUnsupported();
           const props = olds as Props;
           const rows = (stack.bindings[fqn] ?? []) as BindingRow[];
           const script = yield* scriptName(id, instanceId, props, output);
@@ -390,7 +390,7 @@ export const WorkerLive = () =>
           return output;
         }),
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
-          yield* refuseUnsupported(client);
+          yield* refuseUnsupported();
           const rows = newBindings as BindingRow[];
           if (!isResolved(news)) {
             yield* validateBindings(fqn, rows, output?.workerName, classesOf(output));

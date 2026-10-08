@@ -13,11 +13,7 @@ use serde_json::{Value, json};
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn create_app(daemon: &harness::Daemon, name: &str) -> Value {
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": name, "hosts": [format!("{name}.test")] })),
-    );
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
     assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
     body
 }
@@ -66,7 +62,7 @@ fn creating_an_app_runs_its_node_until_the_app_is_deleted() {
 
     let created = create_app(&daemon, "shop");
     assert_eq!(created["name"], "shop");
-    assert_eq!(created["hosts"], json!(["shop.test"]));
+    assert_eq!(created.get("hosts"), None, "{created}");
     let node = only_node(&created);
     assert_eq!(node["running"], true);
     assert_eq!(node["id"], "shop.0");
@@ -417,11 +413,7 @@ fn an_exhausted_port_range_fails_only_the_node_that_needs_a_port() {
 
     // A third App finds no port left, and isn't created.
     let range = format!("celld.portRange {first}-{last} has no free port");
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "third", "hosts": ["third.test"] })),
-    );
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "third" })));
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains(&range), "{body}");
     let (status, _) = daemon.request("GET", "/apps/third", None);
@@ -632,7 +624,7 @@ export default {{ fetch() {{
         "the forged announcement must precede discovery:\n{startup_logs}"
     );
     let first = real_node(&daemon, &version, forged);
-    let (code, body) = daemon.ingress("spoof.test", "/");
+    let (code, body) = daemon.app_get("spoof", "/");
     assert_eq!((code, body.as_str()), (200, "spoof served"));
     daemon.wait_for_log("request: normal Worker log", NODE_TIMEOUT);
     daemon.wait_for_log(&announcement, NODE_TIMEOUT);
@@ -650,7 +642,7 @@ export default {{ fetch() {{
     );
     assert_ne!(next, version);
     real_node(&daemon, &next, forged);
-    assert_eq!(daemon.ingress("spoof.test", "/"), (200, "next".to_string()));
+    assert_eq!(daemon.app_get("spoof", "/"), (200, "next".to_string()));
 
     // A replacement uses Preserve, which must reach the real listener after
     // the forged log.
@@ -791,10 +783,11 @@ fn refuses_invalid_and_duplicate_apps() {
     let daemon = harness.daemon(&bucket);
 
     for body in [
-        json!({ "name": "Shop", "hosts": ["shop.test"] }),
-        json!({ "name": "_organism", "hosts": ["shop.test"] }),
-        json!({ "name": "shop", "hosts": [] }),
-        json!({ "name": "shop" }),
+        json!({ "name": "Shop" }),
+        json!({ "name": "_organism" }),
+        json!({ "name": "shop", "hosts": ["shop.test"] }),
+        json!({ "name": "shop", "memoryMb": 0 }),
+        json!({}),
     ] {
         let (status, response) = daemon.request("POST", "/apps", Some(body.clone()));
         assert_eq!(status, 400, "{body} -> {response}");
@@ -802,11 +795,7 @@ fn refuses_invalid_and_duplicate_apps() {
     }
 
     create_app(&daemon, "shop");
-    let (status, _) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "shop", "hosts": ["other.test"] })),
-    );
+    let (status, _) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
     assert_eq!(status, 409);
     let (status, _) = daemon.request("DELETE", "/apps/missing", None);
     assert_eq!(status, 404);

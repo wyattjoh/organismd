@@ -79,7 +79,7 @@ fn greeter(greeting: &str) -> Value {
 }
 
 fn app() -> Value {
-    json!({ "name": "shop", "hosts": ["shop.test"], "owner": "alchemy:shop" })
+    json!({ "name": "shop", "owner": "alchemy:shop" })
 }
 
 /// A daemon whose bucket requests, celld's included, go through `proxy`.
@@ -141,7 +141,6 @@ fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
     );
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], Value::Null, "no Deployment: {app}");
-    assert_eq!(daemon.ingress("shop.test", "/").0, 503);
 
     // Staging under the expired lease is refused too.
     let (status, body) = lease.request(&daemon, "POST", "/artifacts", Some(greeter("v2")));
@@ -154,7 +153,7 @@ fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
         Some(json!({ "artifact": artifact })),
     );
     assert_eq!(status, 200, "operator commit: {body}\n{}", daemon.logs());
-    assert_eq!(daemon.ingress("shop.test", "/"), (200, "v1".to_string()));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
 }
 
 #[test]
@@ -259,7 +258,7 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
         &daemon,
         "PATCH",
         "/apps/shop",
-        Some(json!({ "hosts": ["shop.example"] })),
+        Some(json!({ "placementWeight": 2 })),
     );
     assert_eq!(status, 200, "the managing stage's new lease: {body}");
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
@@ -384,13 +383,13 @@ fn a_commit_whose_lease_is_lost_mid_deploy_finishes_and_answers_409() {
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     let served = app["version"].as_str().expect("a Version is recorded");
     assert_ne!(served, first_version, "{app}");
-    assert_eq!(daemon.ingress("shop.test", "/"), (200, "v2".to_string()));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "v2".to_string()));
 
     // The next deploy drops the Consumer, and its Commit converges.
     let dropped = stage_with(&next, &daemon, queued("v3", false));
     let (status, body) = commit_with(&next, &daemon, &dropped);
     assert_eq!(status, 200, "v3: {body}\n{}", daemon.logs());
-    assert_eq!(daemon.ingress("shop.test", "/"), (200, "v3".to_string()));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "v3".to_string()));
 
     // And the App's Nodes start again cleanly on it.
     daemon.stop();
@@ -398,7 +397,7 @@ fn a_commit_whose_lease_is_lost_mid_deploy_finishes_and_answers_409() {
     wait_until(
         "the restarted App serves v3",
         Duration::from_secs(60),
-        || (daemon.ingress("shop.test", "/") == (200, "v3".to_string())).then_some(()),
+        || (daemon.app_get("shop", "/") == (200, "v3".to_string())).then_some(()),
     );
 }
 
@@ -599,12 +598,8 @@ fn lost_lease_cannot_repair_an_uncommitted_delete_into_a_tombstone() {
         app["deleting"], true,
         "the uncertain App remains delete-only: {app}"
     );
-    assert_eq!(daemon.ingress("shop.test", "/").0, 404);
-    let (status, response) = daemon.request(
-        "PATCH",
-        "/apps/shop",
-        Some(json!({ "hosts": ["revived.test"] })),
-    );
+    let (status, response) =
+        daemon.request("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 })));
     assert_eq!(status, 409, "{response}");
 
     let successor = Lease::take(&daemon, "dev", 60);
@@ -1102,7 +1097,7 @@ fn a_commit_that_loses_its_lease_during_token_cleanup_answers_409() {
         });
         let setting = hold_broker_lock(scope, &daemon, &proxy);
         wait_until("v2 to be served", Duration::from_secs(90), || {
-            (daemon.ingress("shop.test", "/") == (200, "v2".to_string())).then_some(())
+            (daemon.app_get("shop", "/") == (200, "v2".to_string())).then_some(())
         });
         thread::sleep(Duration::from_millis(1500));
         lease.release(&daemon);
@@ -1155,7 +1150,7 @@ fn a_create_after_a_failed_repair_never_writes_back_the_refused_create() {
 
     // Create B finishes A's pending repair, then its own write is refused
     // the same way; its repair must not write A back.
-    let b = json!({ "name": "shop", "hosts": ["shop.test"], "owner": "alchemy:b" });
+    let b = json!({ "name": "shop", "owner": "alchemy:b" });
     proxy.hold_first_matching("alchemy:b");
     let (status, body) = thread::scope(|scope| {
         let create = scope.spawn(|| second.request(&daemon, "POST", "/apps", Some(b)));

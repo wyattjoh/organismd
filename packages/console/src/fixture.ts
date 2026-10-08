@@ -41,7 +41,6 @@ const node = (
 
 const app = (name: string, overrides: Record<string, unknown>) => ({
   name,
-  hosts: [],
   owner: `{"stack":"${name}","stage":"prod"}`,
   managedBy: { stack: name, stage: "prod" },
   env: { OTEL_SERVICE_NAME: name, DATABASE_URL: "postgres://not-for-the-public" },
@@ -62,23 +61,19 @@ export const fixtureStatus = {
   id: "org-7c1e94b2",
   apps: [
     app("console-a41f", {
-      hosts: ["console.trex-neon.ts.net"],
       version: "v0d1e2f3a",
       nodes: [node("console-a41f", 0, {}, { version: "v0d1e2f3a", ownedCells: 0 })],
     }),
     app("blog-91be", {
-      hosts: ["blog.trex-neon.ts.net", "www.wyattjoh.ca"],
       memoryMb: 1024,
       version: "v5c88b014",
       nodes: [0, 1, 2].map((i) => node("blog-91be", i, {}, { version: "v5c88b014" })),
     }),
     app("shop-1c2d", {
-      hosts: ["shop.trex-neon.ts.net"],
       version: "v3e0b7d55",
       nodes: [0, 1].map((i) => node("shop-1c2d", i, {}, { version: "v3e0b7d55" })),
     }),
     app("shop-8f3a", {
-      hosts: ["shop.trex-neon.ts.net"],
       version: "v9a4c6e10",
       converged: false,
       nodes: [
@@ -92,7 +87,6 @@ export const fixtureStatus = {
       ],
     }),
     app("chat-07aa", {
-      hosts: ["chat.trex-neon.ts.net"],
       placementWeight: 2,
       converged: false,
       nodes: [
@@ -115,7 +109,6 @@ export const fixtureStatus = {
       ],
     }),
     app("metrics-55d0", {
-      hosts: ["metrics.trex-neon.ts.net"],
       nodes: [
         node(
           "metrics-55d0",
@@ -144,13 +137,6 @@ export const fixtureStatus = {
       nextCleanupRetry: Date.now() + 47_000,
       cleanupRetryRemainingMs: 47_000,
     }),
-  ],
-  hostConflicts: [
-    {
-      host: "shop.trex-neon.ts.net",
-      apps: ["shop-1c2d", "shop-8f3a"],
-      winner: "shop-8f3a",
-    },
   ],
 };
 

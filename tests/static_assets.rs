@@ -1,5 +1,5 @@
 //! Staging static asset bodies, Committing an Artifact that serves them
-//! beside its Worker, and reaching both through Ingress.
+//! beside its Worker, and reaching both on the App's Node port.
 
 mod harness;
 
@@ -64,11 +64,7 @@ fn an_app_serves_its_assets_beside_its_worker() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "site", "hosts": ["site.test"] })),
-    );
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "site" })));
     assert_eq!(status, 201, "{body}");
 
     let index: &[u8] = b"<h1>version one</h1>";
@@ -112,23 +108,23 @@ fn an_app_serves_its_assets_beside_its_worker() {
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
 
     assert_eq!(
-        daemon.ingress("site.test", "/"),
+        daemon.app_get("site", "/"),
         (200, "<h1>version one</h1>".to_string())
     );
     assert_eq!(
-        daemon.ingress("site.test", "/style.css"),
+        daemon.app_get("site", "/style.css"),
         (200, "body { color: red; }".to_string())
     );
     assert_eq!(
-        daemon.ingress("site.test", "/api/hello"),
+        daemon.app_get("site", "/api/hello"),
         (200, "hello from the Worker".to_string())
     );
     assert_eq!(
-        daemon.ingress("site.test", "/via-binding"),
+        daemon.app_get("site", "/via-binding"),
         (200, "body { color: red; }".to_string())
     );
     assert_eq!(
-        daemon.ingress("site.test", "/nothing.css"),
+        daemon.app_get("site", "/nothing.css"),
         (404, "the Worker has no /nothing.css".to_string())
     );
 
@@ -154,7 +150,7 @@ fn an_app_serves_its_assets_beside_its_worker() {
     );
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
     assert_eq!(
-        daemon.ingress("site.test", "/"),
+        daemon.app_get("site", "/"),
         (200, "<h1>version two</h1>".to_string())
     );
 
