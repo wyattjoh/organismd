@@ -757,15 +757,16 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     let configs = fake.events_named("serve-config").len();
     let first = shop["nodes"][0].clone();
     let taken = first["publicPort"].as_u64().unwrap();
-    // celld binds its public port only once a Deployment exists, so another
-    // process can hold it while the Node restarts. Node ports come from
-    // `celld.portRange`, below the ephemeral range, so no client socket
-    // already holds it.
-    let _squatter = std::net::TcpListener::bind(("127.0.0.1", taken as u16)).unwrap();
+    // Another process takes the port while the Node is down, before the
+    // crash backoff restarts it. celld binds `--listen` as it starts, so the
+    // port frees only once the Node is gone.
     // SAFETY: kill has no memory-safety preconditions.
     unsafe {
         libc::kill(first["pid"].as_u64().unwrap() as libc::pid_t, libc::SIGKILL);
     }
+    let _squatter = wait_until("the killed Node to free its port", RESTART_TIMEOUT, || {
+        std::net::TcpListener::bind(("127.0.0.1", taken as u16)).ok()
+    });
     let moved = wait_until("the Node to restart on a new port", RESTART_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/shop", None);
         let node = &app["nodes"][0];

@@ -1485,9 +1485,9 @@ impl Supervisor {
     }
 
     /// Restarts each Node that exits without organismd stopping it, after a
-    /// backoff that follows its exit status. celld binds its public port only
-    /// once the App has a Deployment, so a process outside organismd can take
-    /// the port first; a Node that lost its port moves to a new one at once,
+    /// backoff that follows its exit status. celld binds its public port as
+    /// it starts, so a process outside organismd can take the port while the
+    /// Node is down; a Node that lost its port moves to a new one at once,
     /// up to a small cap.
     fn supervise(self: &Arc<Self>, app: String, node: Arc<Node>) {
         let supervisor = Arc::downgrade(self);
@@ -1928,10 +1928,10 @@ const PORT_ATTEMPTS: usize = 64;
 /// A loopback port from the kernel's ephemeral range, for a Node's operator
 /// listener, that is free now and not allocated to any Node listener. Only
 /// public ports come from `celld.portRange`: an operator port lasts only as
-/// long as its Node process. celld binds its listeners after the first
-/// Deployment, so organismd must not hand the same port out twice
-/// meanwhile. A process outside organismd can still take a port first;
-/// supervision handles the Node's bind failure.
+/// long as its Node process. organismd picks ports before celld binds them,
+/// so it must not hand the same port out twice meanwhile. A process outside
+/// organismd can still take a port first; supervision handles the Node's
+/// bind failure.
 fn free_loopback_port(allocated: &HashSet<u16>) -> anyhow::Result<SocketAddr> {
     for _ in 0..PORT_ATTEMPTS {
         let listener =

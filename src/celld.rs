@@ -450,9 +450,9 @@ impl Celld {
         // stdout includes arbitrary Worker console messages. It is only a
         // log stream, never a source of control-plane addresses.
         let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, |_| {}));
-        // celld binds its public listener only once the App has a Deployment,
-        // so a port that was free when organismd picked it can be taken by
-        // then. Name that failure instead of leaving a bare exit code.
+        // celld binds its public listener as it starts, so a port that was
+        // free when organismd picked it can be taken by then. Name that
+        // failure instead of leaving a bare exit code.
         let failure = Arc::new(Mutex::new(None));
         let lost_public_port = Arc::new(AtomicBool::new(false));
         let bind_error = format!("Error: bind --listen {}", spec.public);

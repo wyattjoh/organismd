@@ -189,6 +189,16 @@ fn kill(pid: u64) {
     }
 }
 
+/// Kills the Node `pid` and holds its public `port` once the kernel lets it
+/// go, before the crash backoff restarts the Node. celld binds `--listen` as
+/// it starts, so a running Node's port can't be held.
+fn kill_and_hold(pid: u64, port: u64) -> TcpListener {
+    kill(pid);
+    wait_until("the killed Node to free its port", NODE_TIMEOUT, || {
+        TcpListener::bind(("127.0.0.1", port as u16)).ok()
+    })
+}
+
 /// Waits until the App's Node is a running process other than `pid` that
 /// serves its Deployment, and returns it.
 fn restarted(daemon: &harness::Daemon, app: &str, pid: &Value) -> Value {
@@ -340,10 +350,8 @@ fn a_restart_whose_port_was_taken_moves_to_a_new_one() {
     let first = only_node(&created).clone();
     let taken_port = first["publicPort"].as_u64().unwrap();
 
-    // celld binds its public port only once a Deployment exists, so another
-    // process can hold it while the Node restarts.
-    let _squatter = TcpListener::bind(("127.0.0.1", taken_port as u16)).unwrap();
-    kill(first["pid"].as_u64().unwrap());
+    // Another process takes the port while the Node is down.
+    let _squatter = kill_and_hold(first["pid"].as_u64().unwrap(), taken_port);
     let node = wait_until("the Node to restart", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/moved", None);
         let node = only_node(&app).clone();
@@ -422,8 +430,7 @@ fn an_exhausted_port_range_fails_only_the_node_that_needs_a_port() {
     // A Node whose port something else takes while it restarts has nowhere
     // to go, and says so in status; the other App's Node runs on.
     let stuck_port = stuck["publicPort"].as_u64().unwrap();
-    let squatter = TcpListener::bind(("127.0.0.1", stuck_port as u16)).unwrap();
-    kill(stuck["pid"].as_u64().unwrap());
+    let squatter = kill_and_hold(stuck["pid"].as_u64().unwrap(), stuck_port);
     let failed = wait_until("the restart to fail", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/stuck", None);
         let node = only_node(&app).clone();
