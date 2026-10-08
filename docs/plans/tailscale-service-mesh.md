@@ -137,10 +137,16 @@ port; the operator's external ingress follows it after each Roll.
 - A single Node writes at bucket latency, and nothing takes over the App's
   cells while a crashed Node restarts.
 - Serve does not health-check the Node; an unhealthy Node returns 502.
-- In-flight requests get up to ~2 s to finish on a clean stop or delete: celld
-  0.6.0's Preserve shutdown bounds its connection grace at
+- A clean stop or delete loses the responses of requests in flight over the
+  tailnet. celld finishes them (its connection grace is
   `min(2 s, drain_no_progress_ms / 4)`, about
-  `min(2 s, CELLD_SHUTDOWN_TOTAL_MS × 5/32)`, and cuts a longer request.
+  `min(2 s, CELLD_SHUTDOWN_TOTAL_MS × 5/32)`), but about 0.4 s after the
+  Service is unadvertised the host's netmap update drops the Service's
+  established connections, so the client never sees those responses and
+  hangs until its own timeout. See [Live validation](#live-validation).
+- An open WebSocket holds a stop or delete for celld's 25 s drain deadline
+  (about 27 s in all), and its client gets no close frame: unadvertising drops
+  the connection silently.
 - Tailscale Services are limited to 10 per user unless sales raises it
   ([GA announcement](https://tailscale.com/blog/services-ga)). Each App and the
   API Service use one.
@@ -148,8 +154,29 @@ port; the operator's external ingress follows it after each Roll.
   a Service host that rejoins with a new node identity can stay unreachable. Keep
   the Tailnet node's state in the data directory.
 - Open issue [#18827](https://github.com/tailscale/tailscale/issues/18827)
-  reports Serve WebSockets dropping on some hosts; include WebSockets in live
+  reports Serve WebSockets dropping on some hosts; it did not reproduce in live
   validation.
+- A new Service's first HTTPS requests hang for about 35–45 s after the deploy
+  returns while its certificate is issued.
+
+### Live validation
+
+Run October 8, 2026 (UTC) on strix (`trex-neon.ts.net`, tailscaled 1.102.4,
+userspace networking) at integration commit 84dafa4, with throwaway Apps
+`live09` and `live09ws` deployed through `packages/alchemy` from a Mac on the
+tailnet. Services were auto-approved.
+
+| Check | Result |
+| --- | --- |
+| HTTPS after approval, organismd out of path | Pass. `live09` deployed 04:28:04; requests from 04:28:15 hung (10 s client timeout) until the certificate was issued, then 15/15 returned 200 from 04:28:42. `live09ws` likewise served from about 04:30:25 after a 04:29:46 deploy. Serve config: `svc:live09` `tcp:443` → `http://127.0.0.1:21970`, celld's own listener. |
+| Roll keeps the App reachable | Pass. Four env-change Rolls (04:31:14–04:32:15, each about 1.5 s; ports 21970 → 23498 → 22303 → 24240 → 21689) under one request per 100 ms: 1190/1190 returned 200, no 503 at the swap. A sixth Roll (04:33:27) during 1.5 s requests: 200/200 returned 200. |
+| WebSocket through Serve ≥ 10 min | Pass. Two sockets to `live09ws`, 04:30:52–04:41:55 (664 s): one echoed a message every 30 s (22/22), the other stayed idle and echoed after 11 min. Both closed normally (1000). |
+| Clean stop finishes in-flight requests | **Fail at the client.** Deleting `live09` at 04:37:26.28 under 1.5 s requests every 100 ms: the Node logged completing all 11 in-flight requests (04:37:26.70–27.71) inside its drain, yet each one timed out at the client after 20 s; the four requests that followed got celld's `503 {"draining":true}`, then every request hung until MagicDNS dropped the name at 04:37:40.8. An earlier delete with a WebSocket open (04:34:31) gave the same 11 lost requests; celld's drain waited 25 s on the WebSocket (`websockets=1`) and the delete took 28.1 s, and the WebSocket client never saw a close. |
+| API Service with bearer auth | Pass. `GET https://organism-api.trex-neon.ts.net/status`: 401 without a token, 401 with a wrong one, 200 with the right one. |
+| Restart keeps node identity and Services | Pass, with the clean-stop loss above. `systemctl restart organism.service` at 04:42:35: node ID `nuXhFDMTTj11CNTRL` and its node key unchanged, no second device, `svc:live09ws` still targets port 23662. Over 180 s at one request per 100 ms, `live09ws` returned 1748 × 200, 5 × 503 (draining), and 30 timeouts (04:42:35.2–39.7, the 10 in flight at the stop among them); the API Service, polled every 500 ms, returned 353 × 200, one 502 and 6 timeouts (04:42:36.4–39.4). |
+
+A deleted App's Node logs `organism: restarting in 1s` after it exits; no Node
+restarts.
 
 ## Future
 
