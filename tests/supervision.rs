@@ -275,23 +275,23 @@ fn a_roll_hands_the_apps_durable_objects_to_a_node_of_the_next_generation() {
 }
 
 #[test]
-fn a_roll_that_finds_no_port_keeps_the_old_node() {
+fn a_roll_that_finds_no_port_keeps_the_old_node_and_config() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let port = free_port();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            port_range: Some((port, port)),
-            ..DaemonConfig::default()
-        },
-    );
+    let data = tempfile::TempDir::new().unwrap();
+    let config = || DaemonConfig {
+        port_range: Some((port, port)),
+        data_dir: Some(data.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
     let app = create(&daemon, json!({ "name": "stubborn" }));
     let first = pids(&app)[0];
 
     // The App's Node holds the range's only port, so the next generation
-    // has none: the change is recorded, but the old Node keeps running its
-    // previous config and the failure shows in the answer and in status.
+    // has none: the change isn't applied, the old Node keeps running its
+    // config, and the failure shows in the answer and in status.
     let (status, body) = daemon.request(
         "PATCH",
         "/apps/stubborn",
@@ -300,7 +300,9 @@ fn a_roll_that_finds_no_port_keeps_the_old_node() {
     assert_eq!(status, 409, "{body}\n{}", daemon.logs());
     let error = body["error"].as_str().unwrap();
     assert!(
-        error.contains("Roll to Node 1 failed") && error.contains("celld.portRange"),
+        error.contains("Roll to Node 1 failed")
+            && error.contains("not applied")
+            && error.contains("celld.portRange"),
         "{error}"
     );
     let (_, status) = daemon.request("GET", "/status", None);
@@ -316,7 +318,12 @@ fn a_roll_that_finds_no_port_keeps_the_old_node() {
             .is_some_and(|error| error.contains("celld.portRange")),
         "{app}"
     );
+    assert_eq!(app["env"], json!({}), "{app}");
     assert_eq!(process_env(first, "ROLLED"), None);
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/stubborn.json").unwrap()).unwrap();
+    assert_eq!(record["app"]["env"], json!({}), "{record}");
+    assert_eq!(record["generation"], 0, "{record}");
     let printed = daemon.organismctl(&["status"]);
     let printed = String::from_utf8_lossy(&printed.stdout);
     assert!(
@@ -325,9 +332,27 @@ fn a_roll_that_finds_no_port_keeps_the_old_node() {
     );
     assert!(!daemon.data_dir.join("apps/stubborn/nodes/1").exists());
 
-    // Returning to the config the Node runs clears the failed Roll.
+    // A crash restart, and a daemon restart, start the Node again with the
+    // config it served, never the one whose Roll failed.
+    let (restarted, _) = crash(&daemon, "stubborn", 1);
+    assert_eq!(process_env(restarted, "ROLLED"), None);
+    assert_eq!(get(&daemon, "stubborn")["nodes"][0]["generation"], 0);
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config());
+    let restored = get(&daemon, "stubborn");
+    assert_eq!(restored["env"], json!({}), "{restored}");
+    assert_eq!(restored["nodes"][0]["generation"], 0, "{restored}");
+    assert_eq!(process_env(pids(&restored)[0], "ROLLED"), None);
+
+    // An update its Node runs without a Roll clears a failed one.
+    let (status, _) = daemon.request(
+        "PATCH",
+        "/apps/stubborn",
+        Some(json!({ "env": { "ROLLED": "yes" } })),
+    );
+    assert_eq!(status, 409);
+    assert_eq!(get(&daemon, "stubborn")["roll"]["state"], "failed");
     let back = update(&daemon, "stubborn", json!({ "env": {} }));
-    assert_eq!(pids(&back), [first], "{back}");
     assert!(back.get("roll").is_none(), "{back}");
 }
 
@@ -350,7 +375,10 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
     let port = app["port"].as_u64().unwrap();
     assert_eq!(count(&daemon, port), 1);
 
-    // A new Node can't read the Fleet's Deployment, so it never serves.
+    // A new Node can't read the Fleet's Deployment, so it never serves. The
+    // proxy can't tell Nodes apart, so the old Node's own Deployment poll
+    // (every 30 s) is refused too should it fall inside the Roll's 10 s:
+    // a running Node keeps serving the Deployment it has.
     proxy.refuse_matching(Some("/deploy/"));
     let (rolling, (status, body)) = std::thread::scope(|scope| {
         let patch = scope.spawn(|| {
@@ -390,6 +418,7 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
     );
     let app = get(&daemon, "slow");
     assert_eq!(pids(&app), [first], "{app}");
+    assert_eq!(app["env"], json!({}), "{app}");
     assert_eq!(app["port"], port, "{app}");
     assert_eq!(app["roll"]["state"], "failed", "{app}");
     assert_eq!(count(&daemon, port), 2);

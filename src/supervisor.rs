@@ -661,6 +661,8 @@ impl Supervisor {
         // name left data behind.
         if fresh {
             remove_dir(&self.app_dir(&name)).map_err(Error::Internal)?;
+        } else {
+            self.prune_generations(&name, record.generation);
         }
         apps.insert(name.clone(), Entry::new(record));
         self.changed.notify_one();
@@ -681,7 +683,7 @@ impl Supervisor {
     ) -> Result<(), Error> {
         let port = apps[name].port;
         let node = Arc::new(
-            self.spawn_node(apps, name, apps[name].generation, 0, Some(port))
+            self.spawn_node(apps, &apps[name].app, apps[name].generation, 0, Some(port))
                 .map_err(|error| start_failed(name, error))?,
         );
         if node.public.port() != port {
@@ -1591,7 +1593,9 @@ impl Supervisor {
                 // The Node starts again as itself, on its own port unless
                 // celld lost it or something else holds it now.
                 let keep = (!node.lost_public_port()).then(|| node.public.port());
-                match supervisor.spawn_node(&apps, &app, node.generation, node.restarts + 1, keep) {
+                let config = &apps[&app].app;
+                match supervisor.spawn_node(&apps, config, node.generation, node.restarts + 1, keep)
+                {
                     Ok(replacement) => {
                         let message = match port_restarts {
                             0 if replacement.public == node.public => {
@@ -1640,24 +1644,46 @@ impl Supervisor {
         self.data_dir.join("apps").join(app)
     }
 
+    /// Deletes the data directories of every generation of the App's Node
+    /// but `generation`: what a daemon that died mid-Roll left behind, either
+    /// the Roll's Node or, once the Registry named it, the one it replaced.
+    fn prune_generations(&self, app: &str, generation: u64) {
+        let nodes = self.app_dir(app).join("nodes");
+        let Ok(entries) = std::fs::read_dir(&nodes) else {
+            return;
+        };
+        let keep = generation.to_string();
+        for entry in entries.flatten() {
+            if entry.file_name() == keep.as_str() {
+                continue;
+            }
+            if let Err(error) = remove_dir(&entry.path()) {
+                log_line(
+                    true,
+                    &format!("[{app}]"),
+                    &format!("organism: could not delete an old Node's data: {error:#}"),
+                );
+            }
+        }
+    }
+
     /// The data directory of the App's Node at `generation`.
     fn node_dir(&self, app: &str, generation: u64) -> PathBuf {
         self.app_dir(app).join("nodes").join(generation.to_string())
     }
 
-    /// Starts a Node of the tracked App `name` at `generation`, with the
-    /// App's current config and share of the host. A Node that starts again
-    /// as itself passes the public port it held in `keep`, and keeps it
-    /// unless something else took it meanwhile.
+    /// Starts a Node of the tracked App `app` at `generation`, with that
+    /// config, the App's or a Roll's, and its share of the host. A Node that
+    /// starts again as itself passes the public port it held in `keep`, and
+    /// keeps it unless something else took it meanwhile.
     fn spawn_node(
         &self,
         apps: &BTreeMap<String, Entry>,
-        name: &str,
+        app: &App,
         generation: u64,
         restarts: u32,
         keep: Option<u16>,
     ) -> anyhow::Result<Node> {
-        let app = &apps[name].app;
         let node = generation.to_string();
         let mut ports = allocated_ports(apps);
         if let Some(port) = keep {
@@ -1723,7 +1749,10 @@ impl Supervisor {
         apps: &BTreeMap<String, Entry>,
         app: &App,
     ) -> anyhow::Result<Vec<(String, String)>> {
-        let live: Vec<&App> = live(apps).collect();
+        // `app` stands in for the App's recorded config, as a Roll's does.
+        let live: Vec<&App> = live(apps)
+            .map(|other| if other.name == app.name { app } else { other })
+            .collect();
         let share = resources::of(&self.budget, &live, app).map_err(anyhow::Error::msg)?;
         let mut env = app.env.clone();
         env.entry("OTEL_SERVICE_NAME".to_string())

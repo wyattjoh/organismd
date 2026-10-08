@@ -141,7 +141,17 @@ pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::
                 &path,
                 Some(changes.patch()?),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                // organismd finishes the change whatever becomes of this
+                // request; a Roll may take longer than the deadline.
+                match error.downcast_ref::<tokio::time::error::Elapsed>() {
+                    Some(_) => error.context(format!(
+                        "organismd may still be rolling the change out; see `organismctl app show {name}` for its Roll, or raise --timeout-seconds above celld.rollTimeoutSeconds"
+                    )),
+                    None => error,
+                }
+            })?;
             print_app(&body, json)
         }
         Command::Delete { name, yes } => delete(socket, timeout, &name, yes).await,

@@ -569,6 +569,33 @@ async fn socket_and_timeout_flags_work_before_and_after_the_app_subcommand() {
 }
 
 #[tokio::test]
+async fn a_timed_out_update_points_at_the_apps_roll() {
+    let mut delayed = Reply::new(200, shop());
+    delayed.delay = Duration::from_secs(5);
+    let server = Server::new(vec![delayed]);
+    let output = server
+        .run(&[
+            "app",
+            "update",
+            "shop",
+            "--env",
+            "ROLLED=yes",
+            "--timeout-seconds",
+            "1",
+        ])
+        .await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("still be rolling the change out")
+            && error.contains("organismctl app show shop")
+            && error.contains("timed out"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn config_reports_null_when_no_artifact_is_known() {
     let config = json!({ "app": "shop", "version": null, "artifact": null, "config": null });
     let server = Server::new(vec![Reply::new(200, config.clone())]);

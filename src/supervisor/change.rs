@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 
 use super::{AppView, Deletion, Error, Roll, Supervisor, remove_dir, replaced, start_failed};
-use crate::app::Patch;
+use crate::app::{App, Patch};
 use crate::celld::{Node, Shutdown, log_line};
 use crate::registry::Record;
 use crate::state::{self, Claim};
@@ -23,14 +23,16 @@ const HEALTH_POLL: Duration = Duration::from_millis(250);
 
 impl Supervisor {
     /// Applies `patch` to the App: refused when it no longer fits the host
-    /// budget, written to the Registry, then rolled out to the App's Node.
-    /// Other Apps' Nodes keep their share until they next start. A change
-    /// that presents a Stack lease is refused, before anything is written,
-    /// unless the lease is live and its stack and stage manage the App, and
-    /// its Registry write is abandoned the moment the lease stops being
-    /// live. Once that write lands the change is the App's, and its Node
-    /// follows it whatever becomes of the lease; the change then answers 409
-    /// if the lease was lost before it finished.
+    /// budget, then written to the Registry, at once when the App's Node
+    /// can keep running, or else by the Roll that brings it a Node with the
+    /// new config, once that Node serves. A Roll that fails leaves the App,
+    /// its Registry record and its Node as they were. Other Apps' Nodes keep
+    /// their share until they next start. A change that presents a Stack
+    /// lease is refused, before anything is written, unless the lease is
+    /// live and its stack and stage manage the App, and its Registry write
+    /// is abandoned the moment the lease stops being live. Once that write
+    /// lands the change is the App's whatever becomes of the lease; the
+    /// change then answers 409 if the lease was lost before it finished.
     pub async fn update(
         self: &Arc<Self>,
         name: &str,
@@ -45,10 +47,12 @@ impl Supervisor {
         // half rolled out.
         tokio::spawn(async move {
             let _changing = lock.lock().await;
-            let limits = supervisor
+            if let Some(app) = supervisor
                 .record_change(&name, created, patch, claim.clone())
-                .await?;
-            supervisor.roll(&name, limits).await?;
+                .await?
+            {
+                supervisor.roll(&name, app, claim.as_ref()).await?;
+            }
             let view = supervisor.live_entry(&name, |entry| entry.view())?;
             let view = supervisor.with_service(view);
             state::check(claim.as_ref()).await.map_err(|refused| match refused {
@@ -63,15 +67,19 @@ impl Supervisor {
         .map_err(|error| Error::Internal(anyhow!("the change to App failed: {error}")))?
     }
 
-    /// Records the change to incarnation `created` of the App and returns
-    /// which of the App's own limits it changed.
+    /// Records the change to incarnation `created` of the App, unless its
+    /// Node has to be Rolled to run it: then returns the changed App,
+    /// unrecorded, for the Roll. A share of the host that only grew because
+    /// other Apps changed waits for the Node's next start; an explicit
+    /// limit, and any limit this change sets, rolls out whichever way it
+    /// moved.
     async fn record_change(
         &self,
         name: &str,
         created: u64,
         patch: Patch,
         claim: Option<Claim>,
-    ) -> Result<Limits, Error> {
+    ) -> Result<Option<App>, Error> {
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
         // Neither a create nor, while this change holds the App's lock, a
@@ -88,7 +96,7 @@ impl Supervisor {
             (entry.managed_by.clone(), entry.record())
         };
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        let (record, changed) = {
+        let record = {
             let apps = self.apps.lock().unwrap();
             let entry = apps
                 .get(name)
@@ -100,54 +108,54 @@ impl Supervisor {
                 .map_err(Error::Invalid)?;
             self.check_tailscale(&app)?;
             self.check_budget(&apps, &app)?;
-            let changed = Limits {
-                memory: app.memory_mb != entry.app.memory_mb,
-                weight: app.placement_weight != entry.app.placement_weight,
-            };
-            let record = Record {
+            if let Some(node) = &entry.node {
+                let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;
+                let exact = Limits {
+                    memory: app.memory_mb != entry.app.memory_mb || app.memory_mb.is_some(),
+                    weight: app.placement_weight != entry.app.placement_weight
+                        || app.placement_weight.is_some(),
+                };
+                if outdated(node, &wanted, exact) {
+                    return Ok(Some(app));
+                }
+            }
+            Record {
                 app,
                 ..entry.record()
-            };
-            (record, changed)
+            }
         };
         self.write_record(&record, claim.as_ref(), fallback).await?;
-        self.live_entry(name, |entry| entry.app = record.app)?;
+        self.live_entry(name, |entry| {
+            entry.app = record.app;
+            // The Node runs the App's config, whatever a failed Roll said
+            // about an earlier one.
+            entry.roll = None;
+        })?;
         self.changed.notify_one();
         self.publish_services();
-        Ok(changed)
+        Ok(None)
     }
 
-    /// Brings the App's Node in line with its config by Rolling the App
-    /// when its environment is no longer the one it would start with: a
-    /// Node of the next generation starts beside it, on its own port and
-    /// data directory, and takes over once it serves. Runs with the App's
-    /// lock held. A share of the host that only grew because other Apps
-    /// changed waits for the Node's next start; an explicit limit, and any
-    /// limit this change set in `limits`, rolls out whichever way it moved.
-    async fn roll(self: &Arc<Self>, name: &str, limits: Limits) -> Result<(), Error> {
+    /// Rolls the App onto `app`, its changed config: a Node of the next
+    /// generation starts with it beside the App's Node, on its own port and
+    /// data directory, and takes over once it serves, when the change is
+    /// recorded. Until then the App's Node, a crash restart of it included,
+    /// keeps its config. Runs with the App's lock held.
+    async fn roll(
+        self: &Arc<Self>,
+        name: &str,
+        app: App,
+        claim: Option<&Claim>,
+    ) -> Result<(), Error> {
         let (incoming, deployed) = {
             let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;
             let entry = live_in(&apps, name)?;
-            let Some(node) = &entry.node else {
-                return Ok(());
-            };
-            let wanted = self.node_env(&apps, &entry.app).map_err(Error::Internal)?;
-            let exact = Limits {
-                memory: limits.memory || entry.app.memory_mb.is_some(),
-                weight: limits.weight || entry.app.placement_weight.is_some(),
-            };
-            if !outdated(node, &wanted, exact) {
-                // The Node runs the App's config, whatever a failed Roll
-                // said about an earlier one.
-                apps.get_mut(name).expect("live").roll = None;
-                return Ok(());
-            }
             let generation = entry.generation + 1;
             let deployed = entry.version.is_some();
             // A Roll a daemon crash cut short leaves its Node's data behind.
             let spawned = remove_dir(&self.node_dir(name, generation))
-                .and_then(|()| self.spawn_node(&apps, name, generation, 0, None));
+                .and_then(|()| self.spawn_node(&apps, &app, generation, 0, None));
             let entry = apps.get_mut(name).expect("live");
             let incoming = match spawned {
                 Ok(incoming) => Arc::new(incoming),
@@ -179,7 +187,7 @@ impl Supervisor {
             ),
         );
         let swapped = match self.wait_serving(name, &incoming, deployed).await {
-            Ok(()) => self.swap(name, &incoming).await,
+            Ok(()) => self.swap(name, &incoming, app, claim).await,
             Err(error) => Err(error),
         };
         match swapped {
@@ -230,8 +238,9 @@ impl Supervisor {
         }
     }
 
-    /// Records the Roll's `incoming` Node, its generation and port, in the
-    /// App's Registry record, then makes it the App's Node and points the
+    /// Records the change to `app` with the Roll's `incoming` Node, its
+    /// generation and port, in the App's Registry record, under the
+    /// change's Stack lease, then makes it the App's Node and points the
     /// App's service at it. Returns the Node it took over from, if any, to
     /// retire. The record lands first, so a daemon that dies after it
     /// starts the new generation again, whose data directory is still there.
@@ -239,19 +248,26 @@ impl Supervisor {
         self: &Arc<Self>,
         name: &str,
         incoming: &Arc<Node>,
+        app: App,
+        claim: Option<&Claim>,
     ) -> Result<Option<Arc<Node>>, Error> {
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
-        let (record, fallback) = self.live_entry(name, |entry| {
+        let (record, fallback) = {
+            let apps = self.apps.lock().unwrap();
+            let entry = live_in(&apps, name)?;
+            // Another App may have taken budget while the Node started.
+            self.check_budget(&apps, &app)?;
             let fallback = entry.record();
             let record = Record {
+                app,
                 generation: incoming.generation,
                 port: incoming.public.port(),
                 ..fallback.clone()
             };
             (record, fallback)
-        })?;
-        self.write_record(&record, None, fallback).await?;
+        };
+        self.write_record(&record, claim, fallback).await?;
         let old = {
             let mut apps = self.apps.lock().unwrap();
             // The record names the new Node now, so it is the App's even if
@@ -264,6 +280,7 @@ impl Supervisor {
                 return Err(Error::Conflict(format!("App {name} changed meanwhile")));
             }
             let entry = apps.get_mut(name).expect("live");
+            entry.app = record.app;
             entry.roll = None;
             entry.generation = incoming.generation;
             entry.port = incoming.public.port();
@@ -347,10 +364,11 @@ impl Supervisor {
     }
 }
 
-/// A failed Roll's error: the App's Node keeps serving as it was.
+/// A failed Roll's error: the change isn't recorded, and the App's Node
+/// keeps serving as it was.
 fn rolled_back(name: &str, generation: u64, error: Error) -> Error {
     let why = format!(
-        "the change to App {name} is recorded, but its Roll to Node {generation} failed, so its Node keeps serving the previous config: {}",
+        "the change to App {name} was not applied: its Roll to Node {generation} failed, so its Node keeps serving its config: {}",
         error.message()
     );
     match error {
