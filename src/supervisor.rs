@@ -1122,9 +1122,10 @@ impl Supervisor {
         if let Err(error) = marked {
             let unrepaired = self.unrepaired.lock().unwrap().contains_key(name);
             if (unrepaired || uncertain) && !pending {
-                // A tombstone may have landed. Stop the Nodes as well as
-                // blocking Ingress, and keep the delete active until they
-                // have stopped so a retry cannot overlap their drain.
+                // A tombstone may have landed. Stop the Nodes, which the
+                // App's unadvertised service no longer sends new requests,
+                // and keep the delete active until they have stopped so a
+                // retry cannot overlap their drain.
                 if let Some(node) = &node {
                     node.stop(Shutdown::Preserve).await;
                 }
