@@ -19,7 +19,7 @@ fn harness_provides_isolated_bucket_and_pinned_celld() {
         .expect("failed to run celld");
     assert!(output.status.success(), "celld version failed: {output:?}");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        harness::without_allocator_warning(&output.stdout).trim(),
         format!("celld {CELLD_VERSION}"),
     );
 

@@ -550,11 +550,7 @@ fn a_taken_operator_port_is_not_mistaken_for_another_process() {
     let pid = only_node(&created)["pid"].as_u64().unwrap();
     // The selected port is an argument to the real Node process, not a
     // claimed address from its stdout. Bind it before celld's first deploy.
-    let command = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
-    let args: Vec<&str> = command
-        .split(|byte| *byte == 0)
-        .filter_map(|arg| std::str::from_utf8(arg).ok())
-        .collect();
+    let args = harness::process_args(pid as u32).unwrap();
     let selected: std::net::SocketAddr = args
         .windows(2)
         .find(|pair| pair[0] == "--internal-listen")

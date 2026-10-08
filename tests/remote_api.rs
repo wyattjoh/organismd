@@ -142,7 +142,11 @@ fn a_failing_operator_command_propagates_its_exit_code() {
 
     assert!(!direct.status.success(), "{direct:?}");
     assert_eq!(failed.status.code(), direct.status.code(), "{failed:?}");
-    assert_eq!(failed.stderr, direct.stderr, "{failed:?}");
+    assert_eq!(
+        harness::without_allocator_warning(&failed.stderr),
+        harness::without_allocator_warning(&direct.stderr),
+        "{failed:?}"
+    );
 }
 
 #[test]
@@ -223,11 +227,7 @@ fn a_quiet_operator_command_dies_with_its_client_and_sees_no_daemon_secrets() {
     let client = start_kv_get(&daemon, "shop");
     let command = wait_for_operator(&daemon, "kv");
 
-    let environ = std::fs::read(format!("/proc/{command}/environ")).unwrap();
-    let environ: Vec<String> = environ
-        .split(|&byte| byte == 0)
-        .map(|entry| String::from_utf8_lossy(entry).into_owned())
-        .collect();
+    let environ = harness::process_environ(command).unwrap();
     assert!(
         environ.contains(&format!("CELLD_BUCKET={}/shop", bucket.name)),
         "{environ:?}"
@@ -441,18 +441,13 @@ fn start_operator(daemon: &Daemon, app: &str, args: Value) -> UnixStream {
 
 /// The pid of the one `celld <command>` process organismd is running.
 fn wait_for_operator(daemon: &Daemon, command: &str) -> u32 {
-    let parent = daemon.pid().to_string();
-    let prefix = format!("celld\0{command}\0");
     wait_until(
         &format!("organismd to start celld {command}"),
         KILL_TIMEOUT,
         || {
-            std::fs::read_dir("/proc").ok()?.find_map(|entry| {
-                let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                let ppid = stat.rsplit_once(") ")?.1.split(' ').nth(1)?;
-                let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-                (ppid == parent && cmdline.starts_with(prefix.as_bytes())).then_some(pid)
+            harness::child_pids(daemon.pid()).into_iter().find(|&pid| {
+                harness::process_args(pid)
+                    .is_some_and(|args| args.len() > 1 && args[0] == "celld" && args[1] == command)
             })
         },
     )

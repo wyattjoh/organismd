@@ -47,10 +47,8 @@ fn pids(app: &Value) -> Vec<u64> {
 
 /// The environment variable `key` of the running process `pid`.
 fn process_env(pid: u64, key: &str) -> Option<String> {
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    environ
-        .split(|&byte| byte == 0)
-        .filter_map(|entry| std::str::from_utf8(entry).ok())
+    harness::process_environ(pid as u32)?
+        .iter()
         .find_map(|entry| entry.strip_prefix(&format!("{key}=")).map(str::to_string))
 }
 

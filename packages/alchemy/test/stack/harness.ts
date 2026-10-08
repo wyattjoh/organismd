@@ -375,7 +375,12 @@ export default {
 const killTree = (pid: number) => {
   let children: string[] = [];
   try {
-    children = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").split(" ");
+    children =
+      process.platform === "linux"
+        ? readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").split(" ")
+        : Bun.spawnSync(["pgrep", "-P", String(pid)])
+            .stdout.toString()
+            .split("\n");
   } catch {}
   process.kill(pid, "SIGKILL");
   for (const child of children.filter(Boolean)) {

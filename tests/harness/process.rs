@@ -1,0 +1,145 @@
+//! What the host reports about another process: Linux reads /proc, macOS asks
+//! `ps` and the kernel's `KERN_PROCARGS2` sysctl.
+
+/// The process's state letter (`Z` for a zombie), or `None` once it is gone.
+pub fn process_state(pid: u32) -> Option<char> {
+    #[cfg(target_os = "linux")]
+    {
+        // The state follows the parenthesized command name.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(") ")?.1.chars().next()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ps = ps(&["-o", "stat=", "-p", &pid.to_string()])?;
+        ps.trim().chars().next()
+    }
+}
+
+/// Whether a process with this pid still exists (and isn't a zombie).
+pub fn process_alive(pid: u32) -> bool {
+    process_state(pid).is_some_and(|state| state != 'Z')
+}
+
+/// The process's arguments, its program name first.
+pub fn process_args(pid: u32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        nul_separated(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        procargs(pid).map(|(args, _)| args)
+    }
+}
+
+/// The process's environment as `KEY=value` entries.
+pub fn process_environ(pid: u32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        nul_separated(&std::fs::read(format!("/proc/{pid}/environ")).ok()?)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        procargs(pid).map(|(_, environ)| environ)
+    }
+}
+
+/// The pids of `parent`'s living children.
+pub fn child_pids(parent: u32) -> Vec<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|&pid: &u32| {
+                let ppid = |stat: String| stat.rsplit_once(") ")?.1.split(' ').nth(1)?.parse().ok();
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(ppid)
+                    == Some(parent)
+            })
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ps(&["-A", "-o", "pid=,ppid="])
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?.parse().ok()?;
+                let ppid: u32 = fields.next()?.parse().ok()?;
+                (ppid == parent).then_some(pid)
+            })
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn nul_separated(bytes: &[u8]) -> Option<Vec<String>> {
+    Some(
+        bytes
+            .strip_suffix(&[0])
+            .unwrap_or(bytes)
+            .split(|&byte| byte == 0)
+            .map(|entry| String::from_utf8_lossy(entry).into_owned())
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn ps(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("ps").args(args).output().ok()?;
+    String::from_utf8(output.stdout).ok()
+}
+
+/// A process's arguments and environment from `KERN_PROCARGS2`: its `argc`,
+/// its executable path padded with NULs, then its NUL-terminated arguments
+/// and environment entries.
+#[cfg(target_os = "macos")]
+fn procargs(pid: u32) -> Option<(Vec<String>, Vec<String>)> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut size: libc::size_t = 0;
+    // SAFETY: a null buffer asks only for the size.
+    let sized = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if sized != 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; size];
+    // SAFETY: the buffer holds `size` bytes.
+    let read = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 || size < 4 {
+        return None;
+    }
+    buffer.truncate(size);
+    let argc = i32::from_ne_bytes(buffer[..4].try_into().ok()?) as usize;
+    let mut entries = buffer[4..]
+        .split(|&byte| byte == 0)
+        // The executable path, then the NULs padding it.
+        .skip(1)
+        .skip_while(|entry| entry.is_empty())
+        .map(|entry| String::from_utf8_lossy(entry).into_owned());
+    let args: Vec<String> = entries.by_ref().take(argc).collect();
+    let environ = entries.take_while(|entry| !entry.is_empty()).collect();
+    Some((args, environ))
+}

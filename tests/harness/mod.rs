@@ -10,12 +10,15 @@
 #![allow(dead_code)]
 
 mod daemon;
+mod process;
 mod proxy;
 mod tailscale;
 
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
 pub use daemon::{Daemon, DaemonConfig, http_get};
+#[allow(unused_imports)]
+pub use process::{child_pids, process_alive, process_args, process_environ, process_state};
 #[allow(unused_imports)]
 pub use proxy::Proxy;
 #[allow(unused_imports)]
@@ -187,15 +190,14 @@ pub fn wait_until<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> O
     }
 }
 
-/// Whether a process with this pid still exists (and isn't a zombie).
-pub fn process_alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .map(|stat| {
-            // The state follows the parenthesized command name.
-            stat.rsplit_once(") ")
-                .is_some_and(|(_, rest)| !rest.starts_with('Z'))
-        })
-        .unwrap_or(false)
+/// celld's output without the timestamped warnings its allocator logs on
+/// macOS, where jemalloc can't run a background thread.
+pub fn without_allocator_warning(output: &[u8]) -> String {
+    String::from_utf8_lossy(output)
+        .lines()
+        .filter(|line| !line.starts_with("<jemalloc>:") && !line.contains(" celld::memory: "))
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 fn require_env(key: &str) -> String {

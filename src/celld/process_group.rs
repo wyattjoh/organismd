@@ -51,14 +51,49 @@ impl Drop for Leader {
 }
 
 /// A pidfd for `pid`, readable once the process exits, without reaping it.
-fn pidfd(pid: libc::pid_t) -> io::Result<AsyncFd<OwnedFd>> {
+#[cfg(target_os = "linux")]
+fn exit_watch(pid: libc::pid_t) -> io::Result<Option<AsyncFd<OwnedFd>>> {
     // SAFETY: pidfd_open takes a pid and flags and returns a new fd or -1.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the fd was just opened and nothing else owns it.
-    AsyncFd::new(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    AsyncFd::new(unsafe { OwnedFd::from_raw_fd(fd as i32) }).map(Some)
+}
+
+/// A kqueue watching `pid` for NOTE_EXIT, readable once the process exits,
+/// without reaping it; `None` when it already has.
+#[cfg(target_os = "macos")]
+fn exit_watch(pid: libc::pid_t) -> io::Result<Option<AsyncFd<OwnedFd>>> {
+    // SAFETY: kqueue takes no arguments and returns a new fd or -1.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the fd was just opened and nothing else owns it.
+    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+    let change = libc::kevent {
+        ident: pid as libc::uintptr_t,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    // SAFETY: one valid change in, no event buffer out.
+    let added = unsafe { libc::kevent(fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if added < 0 {
+        let error = io::Error::last_os_error();
+        // The leader isn't reaped yet, so ESRCH means it is already a
+        // zombie, which kqueue no longer watches.
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    // A kqueue is only ever readable; registering it for writes is EINVAL.
+    AsyncFd::with_interest(queue, tokio::io::Interest::READABLE).map(Some)
 }
 
 async fn read_all(stream: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
@@ -90,10 +125,12 @@ pub async fn output(mut command: Command, timeout: Duration) -> anyhow::Result<O
         pgid: pid,
         armed: true,
     };
-    let exit = pidfd(pid).context("watch the process")?;
+    let exit = exit_watch(pid).context("watch the process")?;
     let run = async {
         let exited = async {
-            exit.readable().await?.retain_ready();
+            if let Some(exit) = &exit {
+                exit.readable().await?.retain_ready();
+            }
             io::Result::Ok(())
         };
         tokio::try_join!(read_all(stdout), read_all(stderr), exited)
@@ -156,8 +193,19 @@ mod tests {
 
     /// The process's state letter, or `None` once it is reaped.
     fn state(pid: libc::pid_t) -> Option<char> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        stat.rsplit_once(") ")?.1.chars().next()
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            stat.rsplit_once(") ")?.1.chars().next()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .ok()?;
+            String::from_utf8(ps.stdout).ok()?.trim().chars().next()
+        }
     }
 
     async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {

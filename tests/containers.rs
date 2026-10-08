@@ -332,10 +332,7 @@ fn a_commit_whose_containers_outgrow_the_nodes_is_refused() {
 
 /// Whether `pid` has exited: gone, or a zombie awaiting its new parent.
 fn exited(pid: &str) -> bool {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    let state = stat
-        .rsplit_once(") ")
-        .and_then(|(_, rest)| rest.chars().next());
+    let state = pid.parse().ok().and_then(harness::process_state);
     matches!(state, None | Some('Z' | 'X'))
 }
 

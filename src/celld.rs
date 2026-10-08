@@ -174,10 +174,14 @@ fn supervise(command: &mut Command) {
     // child in its own group is stopped only by organismd, which picks the
     // path that suits it.
     command.process_group(0);
+    // macOS has no parent-death signal, so there a child outlives an
+    // organismd that dies without stopping it.
+    #[cfg(target_os = "linux")]
     let supervisor = std::process::id() as libc::pid_t;
     // SAFETY: the closure only makes async-signal-safe syscalls. The kernel
     // kills the child if organismd dies without stopping it; the parent check
     // closes the race where organismd exits between fork and prctl.
+    #[cfg(target_os = "linux")]
     unsafe {
         command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
@@ -247,9 +251,13 @@ pub fn check_version(pinned: &str) -> anyhow::Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    // On macOS celld also logs an allocator warning to stdout, before or
+    // after the version line.
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let found = stdout.trim();
-    let found = found.strip_prefix("celld ").unwrap_or(found);
+    let found = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("celld "))
+        .unwrap_or(stdout.trim());
     if found != pinned {
         bail!(
             "celld on PATH is version {found}, but the config pins {pinned}; install celld {pinned} or change celld.version"
@@ -912,10 +920,10 @@ async fn node_connection(pid: u32, operator: SocketAddr) -> anyhow::Result<TcpSt
     Ok(stream)
 }
 
-/// Linux exposes the socket inode, local/remote addresses and state in the
-/// Node's network namespace, and its open descriptors under /proc. Checking
-/// the accepted (ESTABLISHED) socket by both endpoint ports ensures a port
-/// rebind between the listener check and connect cannot redirect the request.
+/// Checks the Node's own descriptors for its loopback operator socket: the
+/// listener, or with `client` the accepted (ESTABLISHED) connection from it.
+/// Checking the accepted socket by both endpoint ports ensures a port rebind
+/// between the listener check and connect cannot redirect the request.
 fn owns_operator(pid: u32, operator: SocketAddr) -> bool {
     owns_socket(pid, operator, None)
 }
@@ -927,25 +935,33 @@ fn owns_socket(pid: u32, operator: SocketAddr, client: Option<SocketAddr>) -> bo
     if *address.ip() != Ipv4Addr::LOCALHOST {
         return false;
     }
-    let remote = match client {
-        Some(SocketAddr::V4(peer)) if *peer.ip() == Ipv4Addr::LOCALHOST => {
-            format!("0100007F:{:04X}", peer.port())
-        }
+    let peer = match client {
+        Some(SocketAddr::V4(peer)) if *peer.ip() == Ipv4Addr::LOCALHOST => Some(peer.port()),
         Some(_) => return false,
-        None => String::new(),
+        None => None,
     };
+    owns_loopback_socket(pid, operator.port(), peer)
+}
+
+/// Linux exposes the socket inode, local/remote addresses and state in the
+/// Node's network namespace, and its open descriptors under /proc.
+#[cfg(target_os = "linux")]
+fn owns_loopback_socket(pid: u32, port: u16, peer: Option<u16>) -> bool {
+    let remote = peer
+        .map(|peer| format!("0100007F:{peer:04X}"))
+        .unwrap_or_default();
     let Ok(sockets) = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")) else {
         return false;
     };
-    let local = format!("0100007F:{:04X}", operator.port());
-    let state = if client.is_some() { "01" } else { "0A" };
+    let local = format!("0100007F:{port:04X}");
+    let state = if peer.is_some() { "01" } else { "0A" };
     let inodes: Vec<&str> = sockets
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
             (fields.get(1) == Some(&local.as_str())
                 && fields.get(3) == Some(&state)
-                && (client.is_none() || fields.get(2) == Some(&remote.as_str())))
+                && (peer.is_none() || fields.get(2) == Some(&remote.as_str())))
             .then(|| fields.get(9).copied())
             .flatten()
         })
@@ -963,6 +979,100 @@ fn owns_socket(pid: u32, operator: SocketAddr, client: Option<SocketAddr>) -> bo
             inodes
                 .iter()
                 .any(|inode| link == std::path::Path::new(&format!("socket:[{inode}]")))
+        })
+}
+
+/// macOS describes each of the Node's descriptors through libproc: its
+/// `PROC_PIDLISTFDS` list, then `PROC_PIDFDSOCKETINFO` for each socket.
+#[cfg(target_os = "macos")]
+fn owns_loopback_socket(pid: u32, port: u16, peer: Option<u16>) -> bool {
+    use std::mem::size_of;
+
+    // `struct socket_fdinfo` from <sys/proc_info.h>, read at the offsets of
+    // the fields this needs: `psi.soi_kind`, then in `psi.soi_proto.pri_tcp`
+    // the `tcpsi_ini` ports (network order), `insi_vflag`, the IPv4
+    // addresses inside `insi_faddr`/`insi_laddr`, and `tcpsi_state`.
+    #[repr(C, align(8))]
+    struct SocketFdInfo([u8; 792]);
+    const SOI_KIND: usize = 256;
+    const FPORT: usize = 264;
+    const LPORT: usize = 268;
+    const VFLAG: usize = 288;
+    const FADDR4: usize = 308;
+    const LADDR4: usize = 324;
+    const TCP_STATE: usize = 344;
+    const SOCKINFO_TCP: i32 = 2;
+    const INI_IPV4: u8 = 1;
+    const TSI_S_LISTEN: i32 = 1;
+    const TSI_S_ESTABLISHED: i32 = 4;
+    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    const PROX_FDTYPE_SOCKET: u32 = 2;
+
+    let pid = pid as libc::c_int;
+    // SAFETY: a null buffer asks only for the size the list needs.
+    let needed =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return false;
+    }
+    // Room for descriptors opened since the size was taken.
+    let capacity = needed as usize / size_of::<libc::proc_fdinfo>() + 32;
+    let mut fds = vec![
+        libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        };
+        capacity
+    ];
+    // SAFETY: the buffer holds `capacity` proc_fdinfo entries.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            (capacity * size_of::<libc::proc_fdinfo>()) as libc::c_int,
+        )
+    };
+    if filled <= 0 {
+        return false;
+    }
+    fds.truncate(filled as usize / size_of::<libc::proc_fdinfo>());
+
+    let state = if peer.is_some() {
+        TSI_S_ESTABLISHED
+    } else {
+        TSI_S_LISTEN
+    };
+    fds.iter()
+        .filter(|fd| fd.proc_fdtype == PROX_FDTYPE_SOCKET)
+        .any(|fd| {
+            let mut info = SocketFdInfo([0; 792]);
+            // SAFETY: the buffer is a whole, suitably aligned socket_fdinfo.
+            let written = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    fd.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    info.0.as_mut_ptr().cast(),
+                    size_of::<SocketFdInfo>() as libc::c_int,
+                )
+            };
+            if written as usize != size_of::<SocketFdInfo>() {
+                return false;
+            }
+            let bytes = &info.0;
+            let int = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+            let port_at = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]);
+            let loopback = Ipv4Addr::LOCALHOST.octets();
+            int(SOI_KIND) == SOCKINFO_TCP
+                && bytes[VFLAG] & INI_IPV4 != 0
+                && int(TCP_STATE) == state
+                && bytes[LADDR4..LADDR4 + 4] == loopback
+                && port_at(LPORT) == port
+                && peer.is_none_or(|peer| {
+                    bytes[FADDR4..FADDR4 + 4] == loopback && port_at(FPORT) == peer
+                })
         })
 }
 
