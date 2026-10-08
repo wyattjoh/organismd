@@ -15,3 +15,5 @@ cargo test
 `organismctl` orchestrates [celld](https://github.com/denoland/celld) (self-hosted, distributed Durable Objects) to run more than one application at once. Use the vocabulary in `CONTEXT.md` (App, Node, Prefix, Artifact, Commit, …) in code, docs, and discussion. Read the relevant decisions in `docs/adr/` before changing how Apps are isolated, deployed, or configured.
 
 Detailed, file-scoped guidance lives in `.claude/rules/`: `tooling.md`, `integration-tests.md`, `celld-version.md`, `daemon.md`, `containers.md`, `alchemy.md`, `console.md`, `assets.md`, `state.md`, `secrets.md`, `tailscale.md`, `sandbox.md`, and `public.md`. Load the rules matching the paths you touch.
+
+Never cite a cap on the number of Tailscale Services as a constraint or motivation; it doesn't bind this project. Weigh Service designs on routing, Funnel, TLS, and isolation instead.
