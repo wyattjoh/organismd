@@ -312,10 +312,10 @@ pub struct AppService {
     /// The public port of the App's Node, which Serve proxies to on
     /// loopback.
     pub port: u16,
-    /// The App is being deleted: its service is no longer defined or
-    /// advertised, but Serve keeps whatever it already proxies for it, so
-    /// the Node finishes the requests it accepted, until
-    /// [`Tailscaled::remove_service`] clears it.
+    /// The App is being deleted: its service is no longer defined, but the
+    /// node keeps whatever it already advertises and serves for it, so the
+    /// Node finishes the requests it accepted and its clients receive them,
+    /// until [`Tailscaled::remove_service`] clears it.
     pub draining: bool,
 }
 
@@ -535,28 +535,6 @@ impl Tailscaled {
         }
     }
 
-    /// Stops advertising the service of `app`, which is being deleted, so
-    /// the tailnet sends its Node no new requests while it drains; Serve
-    /// keeps proxying the ones already on their way until
-    /// [`Self::remove_service`]. A failure is only logged: the reconcile
-    /// pass, which no longer advertises a draining App, retries it.
-    pub async fn unadvertise_service(&self, app: &str) {
-        let name = service_name(app);
-        let unadvertised = tokio::time::timeout(DRAIN_TIMEOUT, async {
-            let _writing = self.writes.lock().await;
-            let mut advertised = self.local.advertised().await?;
-            if advertised.remove(&name) {
-                self.local.advertise(&advertised).await?;
-            }
-            anyhow::Ok(())
-        })
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {DRAIN_TIMEOUT:?}")));
-        if let Err(error) = unadvertised {
-            eprintln!("organismd: stop advertising Tailscale Service {name}: {error:#}");
-        }
-    }
-
     /// Stops serving and advertising the service of `app`, which is no
     /// longer live and whose Node has stopped, and deletes its definition:
     /// what a deleted App's cleanup does. A service organismd didn't define
@@ -594,31 +572,12 @@ impl Tailscaled {
         Ok(())
     }
 
-    /// Stops advertising every service, the first step of a clean stop, so
-    /// the tailnet sends the Nodes no new requests while they drain; Serve
-    /// keeps proxying the ones already on their way until [`Self::stop`].
-    /// No pass runs after it.
-    pub async fn unadvertise(&self) {
-        // First, so no pass that starts after a running one advertises again.
-        self.draining.store(true, Ordering::SeqCst);
-        let unadvertised = tokio::time::timeout(DRAIN_TIMEOUT, async {
-            let _writing = self.writes.lock().await;
-            self.unadvertise_all().await
-        })
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {DRAIN_TIMEOUT:?}")));
-        match unadvertised {
-            Ok(()) => println!("organismd: stopped advertising the Tailscale Services"),
-            Err(error) => {
-                eprintln!("organismd: stop advertising the Tailscale Services: {error:#}")
-            }
-        }
-    }
-
     /// Drains every service, keeping their definitions, then stops
     /// `tailscaled` gracefully and waits for it to exit. Call it once the
-    /// Nodes have stopped, after [`Self::unadvertise`]. A fence during the
-    /// drain kills `tailscaled` at once instead.
+    /// Nodes have stopped: until then every service stays advertised and
+    /// served, so the tailnet's clients receive the responses to the
+    /// requests the Nodes finish while celld turns new ones away with a 503.
+    /// A fence during the drain kills `tailscaled` at once instead.
     pub async fn stop(&self) {
         println!("organismd: stopping tailscaled");
         tokio::select! {
@@ -637,7 +596,8 @@ impl Tailscaled {
         self.draining.store(true, Ordering::SeqCst);
         let drained = tokio::time::timeout(DRAIN_TIMEOUT, async {
             let _writing = self.writes.lock().await;
-            // Already done by `unadvertise`, unless that failed.
+            // Unadvertised first, so the tailnet stops sending requests
+            // before Serve stops proxying them.
             self.unadvertise_all().await?;
             let (etag, config) = self.local.serve_config().await?;
             if config != json!({}) {
@@ -900,8 +860,8 @@ impl Tailscaled {
     /// tags (once per join and whenever its tags change, and checked again
     /// each pass until it is approved, should its definition have gone),
     /// stops advertising what is going away, serves exactly the defined
-    /// services (and keeps serving a draining App's while its Node stops),
-    /// and then advertises them, again whenever one is not yet
+    /// services (and keeps advertising and serving a draining App's while
+    /// its Node stops), and then advertises them, again whenever one is not yet
     /// approved, since the node never re-checks a definition on its own. An
     /// App whose definition fails is neither served nor advertised (one
     /// already defined with other tags stays as it was), and is retried;
@@ -1014,8 +974,20 @@ impl Tailscaled {
             }
         }
 
-        let wanted: BTreeSet<String> = defined.keys().map(|label| service_name(label)).collect();
         let advertised = self.local.advertised().await?;
+        // A draining App's Node is finishing the requests the tailnet sent
+        // it and turning new ones away with celld's 503: keep advertising
+        // it, since unadvertising drops its established connections, but
+        // never advertise it anew, so once its removal unadvertises it no
+        // pass brings it back.
+        let held = (apps.iter())
+            .filter(|(app, service)| service.draining && !targets.contains_key(*app))
+            .map(|(app, _)| service_name(app))
+            .filter(|name| advertised.contains(name));
+        let wanted: BTreeSet<String> = (defined.keys())
+            .map(|label| service_name(label))
+            .chain(held)
+            .collect();
         let kept: BTreeSet<String> = advertised.intersection(&wanted).cloned().collect();
         if kept != advertised {
             self.local.advertise(&kept).await?;
@@ -1026,9 +998,7 @@ impl Tailscaled {
                 .and_then(|services| services.get(service_name(label)))
                 .is_some()
         };
-        // A draining App's Node is finishing the requests Serve already
-        // proxied to it: keep serving it, but never serve it anew, so once
-        // its removal clears it no pass brings it back.
+        // Likewise keep serving a draining App, but never serve it anew.
         let draining = (apps.iter())
             .filter(|(app, service)| service.draining && !targets.contains_key(*app) && served(app))
             .map(|(app, service)| {
@@ -1051,7 +1021,7 @@ impl Tailscaled {
                 .map(|(label, proxy)| (label.clone(), proxy.port()))
                 .collect(),
         );
-        let awaiting = !wanted.is_subset(&approved);
+        let awaiting = (defined.keys()).any(|label| !approved.contains(&service_name(label)));
         if kept != wanted || awaiting {
             self.local.advertise(&wanted).await?;
         }

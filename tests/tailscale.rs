@@ -1438,11 +1438,14 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
 /// A Worker that logs when a request arrives and answers it 1 s later:
 /// long enough to still be in flight once a stop or delete begins, and well
 /// inside the up to 2 s celld gives in-flight requests on a Preserve
-/// shutdown.
+/// shutdown. It answers `/fast` at once.
 fn slow_worker() -> Value {
     let module = r#"
 export default {
-  async fetch() {
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/fast") {
+      return new Response("fast");
+    }
     console.log("slow request accepted");
     await new Promise((resolve) => setTimeout(resolve, 1000));
     return new Response("finished");
@@ -1463,30 +1466,60 @@ fn request_in_flight(daemon: &Daemon, name: &str) -> thread::JoinHandle<(u16, St
     let address = format!("127.0.0.1:{}", port(daemon, name));
     let host = format!("{name}.{SUFFIX}");
     let request = thread::spawn(move || {
-        let mut stream = std::net::TcpStream::connect(address).expect("connect to the Node");
-        stream.set_read_timeout(Some(JOIN_TIMEOUT)).unwrap();
-        write!(
-            stream,
-            "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut response = String::new();
-        let _ = stream.read_to_string(&mut response);
-        let answered = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64()
-            * 1000.0;
-        let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
-        let status = head
-            .split(' ')
-            .nth(1)
-            .and_then(|code| code.parse().ok())
-            .unwrap_or(0);
-        (status, body.to_string(), answered)
+        let stream = std::net::TcpStream::connect(address).expect("connect to the Node");
+        send(stream, &host, "/")
     });
     daemon.wait_for_log("slow request accepted", JOIN_TIMEOUT);
     request
+}
+
+/// Sends `/fast` straight to the App `name`'s Node again and again until it
+/// answers with anything but a 200, and the thread answers that status, its
+/// body, and when it ended, in Unix milliseconds like the fake's `at`; or
+/// `None` should the Node stop listening first.
+fn rejected_while_draining(
+    daemon: &Daemon,
+    name: &str,
+) -> thread::JoinHandle<Option<(u16, String, f64)>> {
+    let address = format!("127.0.0.1:{}", port(daemon, name));
+    let host = format!("{name}.{SUFFIX}");
+    thread::spawn(move || {
+        let deadline = std::time::Instant::now() + JOIN_TIMEOUT;
+        while std::time::Instant::now() < deadline {
+            let stream = std::net::TcpStream::connect(&address).ok()?;
+            let answer = send(stream, &host, "/fast");
+            if answer.0 != 200 {
+                return Some(answer);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the Node never turned a request away");
+    })
+}
+
+/// Sends a `GET` of `path` on `stream` and answers its status, its body,
+/// and when the answer ended, in Unix milliseconds like the fake's `at`.
+fn send(mut stream: std::net::TcpStream, host: &str, path: &str) -> (u16, String, f64) {
+    stream.set_read_timeout(Some(JOIN_TIMEOUT)).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    let answered = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        * 1000.0;
+    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    (status, body.to_string(), answered)
 }
 
 /// When the fake first had `name` events that no longer `hold`, after the
@@ -1525,18 +1558,24 @@ fn a_clean_stop_finishes_requests_in_flight_before_clearing_the_serve_config() {
     wait_advertised(&fake, &["svc:shop"]);
     wait_serving(data.path(), &["svc:shop"]);
 
-    // The stop unadvertises shop at once, but Serve keeps proxying to its
-    // Node until the request it accepted is answered and it has stopped.
+    // shop stays advertised and served until the request its Node accepted
+    // is answered and the Node has stopped, which meanwhile turns new
+    // requests away with a 503.
     let request = request_in_flight(&daemon, "shop");
+    let rejected = rejected_while_draining(&daemon, "shop");
     daemon.stop();
     let (status, body, answered) = request.join().unwrap();
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert!(body.contains("finished"), "{body}");
+    let (status, body, refused) = rejected.join().unwrap().expect("a request turned away");
+    assert_eq!(status, 503, "{body}\n{}", daemon.logs());
+    assert!(body.contains("draining"), "{body}");
     let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
     let cleared = ended_at(&fake, "serve-config", |event| names(event, "svc:shop"));
     assert!(
-        unadvertised < answered && answered < cleared,
-        "unadvertised at {unadvertised}, answered at {answered}, cleared at {cleared}"
+        refused < unadvertised && answered < unadvertised && unadvertised <= cleared,
+        "refused at {refused}, answered at {answered}, unadvertised at {unadvertised}, \
+         cleared at {cleared}"
     );
     let serving: Value =
         serde_json::from_str(&std::fs::read_to_string(serving_file(data.path())).unwrap()).unwrap();
@@ -1552,7 +1591,12 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
     let fake = FakeTailscaled::new("1.102.4");
     let runtime = TempDir::new().unwrap();
     let data = TempDir::new().unwrap();
-    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    let proxy = harness.proxy();
+    let config = DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..tailnet(&fake, &api, runtime.path(), data.path())
+    };
+    let daemon = harness.daemon_with(&bucket, config);
     running(&daemon, None);
     create(&daemon, "shop");
     commit(&daemon, "shop", slow_worker());
@@ -1560,20 +1604,37 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
     wait_advertised(&fake, &["svc:cart", "svc:shop"]);
     wait_serving(data.path(), &["svc:cart", "svc:shop"]);
 
-    // The delete unadvertises shop at once, but Serve keeps proxying to its
-    // Node until the request it accepted is answered and it has stopped;
-    // only then is the service cleared and its definition deleted.
-    let request = request_in_flight(&daemon, "shop");
-    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
-    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
-    let (status, body, answered) = request.join().unwrap();
+    // shop stays advertised and served until the request its Node accepted
+    // is answered and the Node has stopped, which meanwhile turns new
+    // requests away with a 503; only then is the service cleared and its
+    // definition deleted. The delete is held at its Registry write until
+    // the request is in flight, so the Node's drain begins while it is.
+    let rejected = rejected_while_draining(&daemon, "shop");
+    proxy.hold_matching("_organism/apps/shop.json");
+    let (status, body, answered) = thread::scope(|scope| {
+        let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        wait_until(
+            "the delete's Registry write to be held",
+            JOIN_TIMEOUT,
+            || proxy.holding().then_some(()),
+        );
+        let request = request_in_flight(&daemon, "shop");
+        proxy.forward_held();
+        let (status, body) = delete.join().unwrap();
+        assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+        request.join().unwrap()
+    });
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert!(body.contains("finished"), "{body}");
+    let (status, body, refused) = rejected.join().unwrap().expect("a request turned away");
+    assert_eq!(status, 503, "{body}\n{}", daemon.logs());
+    assert!(body.contains("draining"), "{body}");
     let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
     let cleared = ended_at(&fake, "serve-config", |event| names(event, "svc:shop"));
     assert!(
-        unadvertised < answered && answered < cleared,
-        "unadvertised at {unadvertised}, answered at {answered}, cleared at {cleared}"
+        refused < unadvertised && answered < unadvertised && unadvertised <= cleared,
+        "refused at {refused}, answered at {answered}, unadvertised at {unadvertised}, \
+         cleared at {cleared}"
     );
     assert_eq!(api.deletes(), ["svc:shop"]);
     assert!(api.service("svc:shop").is_none());

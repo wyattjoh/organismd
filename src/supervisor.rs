@@ -1122,10 +1122,10 @@ impl Supervisor {
         if let Err(error) = marked {
             let unrepaired = self.unrepaired.lock().unwrap().contains_key(name);
             if (unrepaired || uncertain) && !pending {
-                // A tombstone may have landed. Stop the Nodes, which the
-                // App's unadvertised service no longer sends new requests,
-                // and keep the delete active until they have stopped so a
-                // retry cannot overlap their drain.
+                // A tombstone may have landed. Stop the Nodes, which turn
+                // new requests away while they drain, and keep the delete
+                // active until they have stopped so a retry cannot overlap
+                // their drain.
                 if let Some(node) = &node {
                     node.stop(Shutdown::Preserve).await;
                 }
@@ -1147,13 +1147,11 @@ impl Supervisor {
             return Err(error);
         }
         // The Node goes and the Prefix with it, so there is no one to hand
-        // ownership to. Unadvertised first, its service keeps proxying to
-        // the Node while it finishes the requests it accepted, and is
-        // cleared only once it has stopped, by `finish_delete`.
+        // ownership to. Its service stays advertised and keeps proxying to
+        // the Node while it finishes the requests it accepted and turns new
+        // ones away with a 503, and is cleared only once it has stopped, by
+        // `finish_delete`.
         if let Some(node) = &node {
-            if let Some(tailscale) = &self.tailscale {
-                tailscale.unadvertise_service(name).await;
-            }
             node.stop(Shutdown::Preserve).await;
         }
         // A tombstone can commit just before the lease is lost, including

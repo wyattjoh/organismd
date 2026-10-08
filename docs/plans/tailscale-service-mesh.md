@@ -38,10 +38,14 @@ no compatibility handling or Registry migration.
   becomes `http://127.0.0.1:<node public port>` instead of Ingress.
 - A Service stays advertised while its Node is unhealthy; clients get Serve's
   502. Approval and backend health remain distinct facts in status.
-- Clean stop and App deletion: unadvertise, stop the Node (celld finishes the
-  requests it already accepted), then clear that Service's Serve config. App
-  deletion then deletes the definition, as today. This replaces the current
-  immediate clear in `drain` and `remove_service`.
+- Clean stop and App deletion: stop the Node while the Service stays
+  advertised and served (celld finishes the requests it already accepted and
+  answers new ones with a 503), then unadvertise and clear that Service's
+  Serve config. App deletion then deletes the definition, as today. This
+  replaces the current immediate clear in `drain` and `remove_service`.
+  (Originally "unadvertise, then stop the Node"; changed in
+  [#3](https://git.trex-neon.ts.net/wyattjoh/organismd/issues/3) after live
+  validation lost the in-flight responses.)
 - Raise the tailscaled minimum (`MIN_VERSION`, devenv pin) from 1.94 to 1.98.9.
 - A Replacement gets a new Service URL. Document this for stack authors.
 
@@ -127,8 +131,11 @@ port; the operator's external ingress follows it after each Roll.
   never becomes healthy leaves the old Node serving and reports the failure.
 - A Commit and a crash restart keep the Node's port.
 - Clean stop and deletion finish accepted requests before clearing Serve config.
-  **Unmet at the client, waived:** celld finishes them, but the responses are
-  lost; accepted as a known limit (see [Known limits](#known-limits)).
+  **Unmet at the client in the first live validation:** with the Service
+  unadvertised first, celld finished them but the responses were lost.
+  [#3](https://git.trex-neon.ts.net/wyattjoh/organismd/issues/3) keeps the
+  Service advertised until the Node has stopped; the fake-tailnet tests pass,
+  and live re-validation is pending (see [Known limits](#known-limits)).
 - The API Service, when configured, serves the API over HTTPS 443 with bearer
   authentication and refuses a colliding App name.
 - organismd refuses tailscaled older than 1.98.9.
@@ -141,20 +148,23 @@ port; the operator's external ingress follows it after each Roll.
 - A single Node writes at bucket latency, and nothing takes over the App's
   cells while a crashed Node restarts.
 - Serve does not health-check the Node; an unhealthy Node returns 502.
-- A clean stop or delete loses the responses of requests in flight over the
-  tailnet. celld finishes them (its connection grace is
+- About 0.4 s after a Service is unadvertised, the host's netmap update
+  drops the Service's established connections, so a response still in
+  flight then is lost and its client hangs until its own timeout (see
+  [Live validation](#live-validation)). A clean stop or delete therefore
+  unadvertises only once the Node has stopped
+  ([#3](https://git.trex-neon.ts.net/wyattjoh/organismd/issues/3)): celld
+  finishes the requests in flight (its connection grace is
   `min(2 s, drain_no_progress_ms / 4)`, about
-  `min(2 s, CELLD_SHUTDOWN_TOTAL_MS × 5/32)`), but about 0.4 s after the
-  Service is unadvertised the host's netmap update drops the Service's
-  established connections, so the client never sees those responses and
-  hangs until its own timeout. See [Live validation](#live-validation). The
-  user accepted this as a known limit rather than block the change. Suggested
-  follow-up: keep the Service advertised and its Serve target live until the
-  Node finishes draining, letting celld's `503 {"draining":true}` turn away new
-  requests, and only then unadvertise and clear the Serve config.
+  `min(2 s, CELLD_SHUTDOWN_TOTAL_MS × 5/32)`) and answers new ones with
+  `503 {"draining":true}`. From the Node's exit until the unadvertise, Serve
+  answers 502, and after it, new requests hang until MagicDNS drops the name.
+  Live re-validation of this order is pending.
 - An open WebSocket holds a stop or delete for celld's 25 s drain deadline
-  (the delete took 28.1 s in all), and its client gets no close frame:
-  unadvertising drops the connection silently.
+  (the delete took 28.1 s in all), and its client gets no close frame: the
+  connection drops when celld exits.
+- The API listener closes before a clean stop drains the Nodes, so the API
+  Service answers 502 during the drain.
 - Tailscale Services are limited to 10 per user unless sales raises it
   ([GA announcement](https://tailscale.com/blog/services-ga)). Each App and the
   API Service use one.
