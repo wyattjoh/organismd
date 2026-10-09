@@ -97,6 +97,10 @@ const warnShared = Effect.fn(function* (id: string, kind: string, binding: strin
 
 /**
  * A live identity-only provider for one data resource type.
+ *
+ * `Provider.effect` ties a provider's types to one concrete resource, which a
+ * helper generic over four of them can't name, so the resource and the
+ * provider are `any` here; each caller fixes `Props` and `Attributes`.
  */
 const identity = <Props, Attributes>(
   resource: any,
@@ -215,6 +219,13 @@ export const DatabaseLive = () =>
   );
 
 /**
+ * A generated Queue or R2 bucket name: Alchemy's physical name, lowercased
+ * and at most 63 characters.
+ */
+const lowercasePhysicalName = (id: string) =>
+  createPhysicalName({ id, maxLength: 63 }).pipe(Effect.map((name) => name.toLowerCase()));
+
+/**
  * The Queue provider: its `queueId` is its name.
  */
 export const QueueLive = () =>
@@ -223,8 +234,7 @@ export const QueueLive = () =>
     {
       check: QUEUE_CHECK,
       stables: ["queueId", "queueName", "accountId"],
-      generate: (id) =>
-        createPhysicalName({ id, maxLength: 63 }).pipe(Effect.map((name) => name.toLowerCase())),
+      generate: lowercasePhysicalName,
       attributes: (name, _props, accountId) => ({ queueId: name, queueName: name, accountId }),
       nameOf: (attributes) => attributes.queueName,
     },
@@ -237,8 +247,7 @@ export const BucketLive = () =>
   identity<Cloudflare.R2.BucketProps, Cloudflare.R2.Bucket["Attributes"]>(Cloudflare.R2.Bucket, {
     check: R2_CHECK,
     stables: ["bucketName", "accountId"],
-    generate: (id) =>
-      createPhysicalName({ id, maxLength: 63 }).pipe(Effect.map((name) => name.toLowerCase())),
+    generate: lowercasePhysicalName,
     attributes: (name, props, accountId) => ({
       bucketName: name as Cloudflare.R2.Bucket["Attributes"]["bucketName"],
       storageClass: props.storageClass ?? "Standard",
@@ -300,10 +309,15 @@ export const ContainerLive = () =>
     Cloudflare.Container,
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
-      const refuse = (id: string, message: string) =>
-        Effect.fail(
-          new UnsupportedResourceError({ message: `Organism: Container ${id}: ${message}` }),
-        );
+      // Refuses props an Organism can't run a container with.
+      const check = (id: string, props: ContainerProps) => {
+        const refusal = containerRefusal(props);
+        return refusal === undefined
+          ? Effect.void
+          : Effect.fail(
+              new UnsupportedResourceError({ message: `Organism: Container ${id}: ${refusal}` }),
+            );
+      };
       const attributes = Effect.fn(function* (
         id: string,
         props: ContainerProps,
@@ -339,28 +353,24 @@ export const ContainerLive = () =>
       });
       return {
         stables: ["applicationId", "applicationName", "accountId"],
-        read: ({ fqn, output }: { fqn: string; output: ContainerAttributes | undefined }) =>
-          refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
+        read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
         diff: Effect.fn(function* ({ id, news }) {
           yield* refuseUnsupported();
           if (!isResolved(news)) {
             return undefined;
           }
-          const refusal = containerRefusal(news as ContainerProps);
-          return refusal === undefined ? undefined : yield* refuse(id, refusal);
+          yield* check(id, news as ContainerProps);
+          return undefined;
         }),
         precreate: Effect.fn(function* ({ id, news }) {
           return yield* attributes(id, news as ContainerProps, undefined);
         }),
         reconcile: Effect.fn(function* ({ id, news, output }) {
           const props = news as ContainerProps;
-          const refusal = containerRefusal(props);
-          if (refusal !== undefined) {
-            return yield* refuse(id, refusal);
-          }
+          yield* check(id, props);
           return yield* attributes(id, props, output);
         }),
         delete: () => Effect.void,
       };
-    }) as any,
-  ) as any;
+    }),
+  );
