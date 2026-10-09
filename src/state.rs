@@ -1252,7 +1252,7 @@ impl Claim {
 
     /// Refuses unless the lease is live.
     pub async fn check(&self) -> Result<(), Error> {
-        self.fence("", async { Ok(()) }).await
+        self.fence("the change was checked", async { Ok(()) }).await
     }
 
     /// Runs `work` only while the lease is live, abandoning it, and dropping
