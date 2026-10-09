@@ -46,13 +46,6 @@ const REPAIR_ATTEMPTS: usize = 3;
 /// How often every running Node's health is checked for status.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 
-const CLEANUP_FIRST_DELAY: Duration = Duration::from_secs(1);
-const CLEANUP_MAX_DELAY: Duration = Duration::from_secs(60);
-
-fn next_cleanup_delay(delay: Duration) -> Duration {
-    (delay * 2).min(CLEANUP_MAX_DELAY)
-}
-
 /// The outer storage error carries request timings; compare its root cause
 /// so equivalent failures do not become a new log event on every retry.
 fn cleanup_log_reason(error: &Error) -> String {
@@ -71,111 +64,6 @@ fn cleanup_retry_times(deadline: Instant, now: Instant, wall: SystemTime) -> (Op
         .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
         .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     (at, u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX))
-}
-
-#[cfg(test)]
-mod cleanup_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_prepared_delete_refuses_a_replacement_before_its_first_poll() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let config = crate::config::Config::parse(&format!(
-            r#"{{"bucket":"test-delete","endpoint":"http://{}","celld":{{"version":"test"}},"budget":{{"memoryMb":2048,"placementWeight":64}}}}"#,
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
-        let credentials = crate::config::Credentials {
-            access_key_id: "test".to_string(),
-            secret_access_key: "test".to_string(),
-            session_token: None,
-        };
-        let bucket = Bucket::new(&config, &credentials).unwrap();
-        let supervisor = Arc::new(Supervisor::new(
-            Celld::new(&config, credentials).unwrap(),
-            bucket.clone(),
-            config.bucket.clone(),
-            config.data_dir.clone(),
-            config.budget.clone(),
-            Registry::new(bucket.clone()),
-            Arc::new(Broker::new(bucket, None, None)),
-        ));
-        let entry = |created| {
-            let record: Record = serde_json::from_value(serde_json::json!({
-                "app": { "name": "shop" },
-                "created": created,
-                "generation": 0,
-                "port": 1
-            }))
-            .unwrap();
-            Entry::new(record)
-        };
-        supervisor
-            .apps
-            .lock()
-            .unwrap()
-            .insert("shop".to_string(), entry(1));
-        // This is the production path used by delete() before it spawns the
-        // owned future. Do not poll that future until the name is reused.
-        let prepared = supervisor
-            .prepare_delete("shop", None)
-            .ok()
-            .expect("the old App exists");
-        supervisor
-            .apps
-            .lock()
-            .unwrap()
-            .insert("shop".to_string(), entry(2));
-        let result = tokio::time::timeout(Duration::from_secs(1), prepared)
-            .await
-            .expect("a stale DELETE must not contact the bucket");
-        assert!(matches!(
-            result,
-            Err(Error::Conflict(message)) if message.contains("deleted and created again")
-        ));
-        assert!(supervisor.apps.lock().unwrap()["shop"].deletion == Deletion::Live);
-        assert!(
-            listener
-                .accept()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
-            "no tombstone request may reach storage"
-        );
-    }
-
-    #[test]
-    fn retry_remaining_uses_monotonic_time_even_when_wall_clock_moves() {
-        let now = Instant::now();
-        let wall = UNIX_EPOCH + Duration::from_secs(10_000);
-        let deadline = now + Duration::from_secs(10);
-        let (first_at, first_remaining) = cleanup_retry_times(deadline, now, wall);
-        let (second_at, second_remaining) = cleanup_retry_times(
-            deadline,
-            now + Duration::from_secs(2),
-            wall - Duration::from_secs(3600),
-        );
-        assert_eq!(first_remaining, 10_000);
-        assert_eq!(second_remaining, 8_000);
-        assert_eq!(first_at, Some(10_010_000));
-        assert_eq!(second_at, Some(6_408_000));
-    }
-
-    #[test]
-    fn retry_delay_doubles_and_stays_capped_without_an_attempt_limit() {
-        let mut delay = CLEANUP_FIRST_DELAY;
-        let first: Vec<u64> = (0..9)
-            .map(|_| {
-                let seconds = delay.as_secs();
-                delay = next_cleanup_delay(delay);
-                seconds
-            })
-            .collect();
-        assert_eq!(first, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
-        for _ in 0..100 {
-            delay = next_cleanup_delay(delay);
-            assert_eq!(delay, CLEANUP_MAX_DELAY);
-        }
-    }
 }
 
 /// How often a Node whose public port was taken is moved to a new one before
@@ -269,8 +157,9 @@ struct Entry {
     /// Tells the App's running operator commands to stop; each holds a
     /// receiver until its process is reaped.
     operators: watch::Sender<bool>,
-    /// Only the Registry tombstone grants authority to retry cleanup.
-    retry_delay: Duration,
+    /// How long the next cleanup retry waits. Only the Registry tombstone
+    /// grants authority to retry cleanup.
+    retry: Backoff,
     cleanup_failures: u64,
     /// In-memory diagnostics only; the Registry tombstone grants delete authority.
     cleanup_error: Option<String>,
@@ -1202,8 +1091,7 @@ impl Supervisor {
             let reason = cleanup_log_reason(error);
             let changed = entry.cleanup_log_reason.as_deref() != Some(reason.as_str());
             entry.cleanup_log_reason = Some(reason);
-            let delay = entry.retry_delay;
-            entry.retry_delay = next_cleanup_delay(delay);
+            let delay = entry.retry.delay(None, Duration::ZERO);
             let deadline = Instant::now() + delay;
             entry.next_cleanup_retry = Some(deadline);
             (
@@ -1849,7 +1737,7 @@ impl Entry {
             stored: record.stored,
             commit: Arc::default(),
             operators: watch::Sender::new(false),
-            retry_delay: CLEANUP_FIRST_DELAY,
+            retry: Backoff::default(),
             cleanup_failures: 0,
             cleanup_error: None,
             cleanup_log_reason: None,
@@ -2042,5 +1930,93 @@ fn remove_dir(dir: &std::path::Path) -> anyhow::Result<()> {
             Err(error).with_context(|| format!("remove {}", dir.display()))
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_prepared_delete_refuses_a_replacement_before_its_first_poll() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = crate::config::Config::parse(&format!(
+            r#"{{"bucket":"test-delete","endpoint":"http://{}","celld":{{"version":"test"}},"budget":{{"memoryMb":2048,"placementWeight":64}}}}"#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let credentials = crate::config::Credentials {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+        };
+        let bucket = Bucket::new(&config, &credentials).unwrap();
+        let supervisor = Arc::new(Supervisor::new(
+            Celld::new(&config, credentials).unwrap(),
+            bucket.clone(),
+            config.bucket.clone(),
+            config.data_dir.clone(),
+            config.budget.clone(),
+            Registry::new(bucket.clone()),
+            Arc::new(Broker::new(bucket, None, None)),
+        ));
+        let entry = |created| {
+            let record: Record = serde_json::from_value(serde_json::json!({
+                "app": { "name": "shop" },
+                "created": created,
+                "generation": 0,
+                "port": 1
+            }))
+            .unwrap();
+            Entry::new(record)
+        };
+        supervisor
+            .apps
+            .lock()
+            .unwrap()
+            .insert("shop".to_string(), entry(1));
+        // This is the production path used by delete() before it spawns the
+        // owned future. Do not poll that future until the name is reused.
+        let prepared = supervisor
+            .prepare_delete("shop", None)
+            .ok()
+            .expect("the old App exists");
+        supervisor
+            .apps
+            .lock()
+            .unwrap()
+            .insert("shop".to_string(), entry(2));
+        let result = tokio::time::timeout(Duration::from_secs(1), prepared)
+            .await
+            .expect("a stale DELETE must not contact the bucket");
+        assert!(matches!(
+            result,
+            Err(Error::Conflict(message)) if message.contains("deleted and created again")
+        ));
+        assert!(supervisor.apps.lock().unwrap()["shop"].deletion == Deletion::Live);
+        assert!(
+            listener
+                .accept()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
+            "no tombstone request may reach storage"
+        );
+    }
+
+    #[test]
+    fn retry_remaining_uses_monotonic_time_even_when_wall_clock_moves() {
+        let now = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(10_000);
+        let deadline = now + Duration::from_secs(10);
+        let (first_at, first_remaining) = cleanup_retry_times(deadline, now, wall);
+        let (second_at, second_remaining) = cleanup_retry_times(
+            deadline,
+            now + Duration::from_secs(2),
+            wall - Duration::from_secs(3600),
+        );
+        assert_eq!(first_remaining, 10_000);
+        assert_eq!(second_remaining, 8_000);
+        assert_eq!(first_at, Some(10_010_000));
+        assert_eq!(second_at, Some(6_408_000));
     }
 }
