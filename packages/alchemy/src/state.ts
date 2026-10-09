@@ -69,11 +69,14 @@ const liveState = (options: StateOptions): Layer.Layer<State, never, any> =>
       const stack = yield* Stack;
       const scope = yield* Effect.scope;
       const context = yield* Effect.context<HttpClient.HttpClient>();
-      const fence = makeFence(stack.name, stack.stage, (options.ttlSeconds ?? 60) * 1000);
+      const ttlMs = (options.ttlSeconds ?? 60) * 1000;
+      const fence = makeFence(stack.name, stack.stage, ttlMs);
       // Building the layer takes nothing: Alchemy also builds it to collect
       // auth providers, under a placeholder stage.
       const service = yield* Effect.cached(
-        open(stack.name, stack.stage, options, scope, fence).pipe(Effect.provideContext(context)),
+        open(stack.name, stack.stage, ttlMs, options.holder, scope, fence).pipe(
+          Effect.provideContext(context),
+        ),
       );
       return Context.make(State, service).pipe(Context.add(Client.StackLeaseFence, fence));
     }),
@@ -150,13 +153,13 @@ const makeFence = (stack: string, stage: string, ttlMs: number) => {
 const open = Effect.fn(function* (
   stack: string,
   stage: string,
-  options: StateOptions,
+  ttlMs: number,
+  holder: string | undefined,
   scope: Scope.Scope,
   fence: Fence,
 ) {
   const { url, token } = yield* Client.settings().pipe(Effect.orDie);
   const client = Client.make(url, token);
-  const ttlMs = (options.ttlSeconds ?? 60) * 1000;
   const { where } = fence;
   const sent = performance.now();
   // Renewals may hand out a new token; the release presents the latest.
@@ -168,7 +171,7 @@ const open = Effect.fn(function* (
       .acquireStackLease(
         stack,
         stage,
-        { ttlSeconds: ttlMs / 1000, holder: options.holder ?? defaultHolder() },
+        { ttlSeconds: ttlMs / 1000, holder: holder ?? defaultHolder() },
         LEASE_REQUEST_MS,
       )
       .pipe(
