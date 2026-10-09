@@ -43,3 +43,18 @@ export const useAppConfig = (app: string, version: string | null): DataState<App
   const current = config === null || config?.version === version ? config : undefined;
   return dataState(current, state.error);
 };
+
+/**
+ * What to show in place of an App's config while it loads, fails, or was
+ * never committed, in the caller's own words; `undefined` once there is a
+ * config to draw.
+ */
+export const configNotice = (
+  config: DataState<AppConfig | null>,
+  wording: { loading: string; failed: string; none: string },
+): { text: string; failed: boolean } | undefined => {
+  if (config.isPending) return { text: wording.loading, failed: false };
+  if (config.isError) return { text: `${wording.failed}: ${String(config.error)}`, failed: true };
+  if (config.data === null) return { text: wording.none, failed: false };
+  return undefined;
+};

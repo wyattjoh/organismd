@@ -3,9 +3,8 @@ import react from "@vitejs/plugin-react";
 import * as Effect from "effect/Effect";
 import { defineConfig, type Plugin } from "vite";
 import { WebSocketServer } from "ws";
-import { publicAppConfig, publicStatus } from "./src/api.ts";
+import { publicAppConfig, publicStatus, snapshotFrame } from "./src/api.ts";
 import { fixtureCommittedConfig, fixtureStatus } from "./src/fixture.ts";
-import type { Snapshot } from "./src/messages.ts";
 
 /**
  * Serves the production WebSocket protocol from fixtures during vite dev,
@@ -17,10 +16,9 @@ const fixtureFeed = (): Plugin => ({
     const sockets = new WebSocketServer({ noServer: true });
     const snapshot = () => {
       const status = Effect.runSync(publicStatus(fixtureStatus));
-      return JSON.stringify({
-        type: "snapshot",
+      return snapshotFrame(
         status,
-        configs: Object.fromEntries(
+        Object.fromEntries(
           status.apps.map((app) => {
             const committed = fixtureCommittedConfig(app.name);
             return [
@@ -29,7 +27,7 @@ const fixtureFeed = (): Plugin => ({
             ];
           }),
         ),
-      } satisfies Snapshot);
+      );
     };
     const upgrade = (
       request: import("node:http").IncomingMessage,

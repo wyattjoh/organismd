@@ -7,10 +7,18 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
 import { bytes, duration, version } from "./format.ts";
-import { appHealth, nodeHealth, type AppStatus, type Status } from "./status.ts";
+import {
+  appHealth,
+  healthyNodes,
+  nodeHealth,
+  type AppStatus,
+  type NodeView,
+  type Status,
+} from "./status.ts";
 import {
   Button,
   cn,
+  ConvergedTag,
   Divider,
   HEALTH,
   NODE_HEALTH,
@@ -20,7 +28,7 @@ import {
   Tag,
 } from "./ui/ui.tsx";
 import { BindingsStrip } from "./bindings-strip.tsx";
-import { useAppConfig, useStatus } from "./data.ts";
+import { configNotice, useAppConfig, useStatus } from "./data.ts";
 
 type Section = "overview" | "apps";
 
@@ -73,6 +81,7 @@ const Shell = ({
 }) => {
   const [section, setSection] = useState<Section>("overview");
   const app = status.apps.find((candidate) => candidate.name === selected);
+  const health = app && HEALTH[appHealth(app)];
 
   return (
     <section className="flex h-dvh bg-canvas">
@@ -127,14 +136,14 @@ const Shell = ({
               Organism
             </Button>
             <span className="text-ink/20">/</span>
-            {app ? (
+            {app && health ? (
               <>
                 <Button variant="crumb" size="crumb" onClick={() => onSelect(undefined)}>
                   Apps
                 </Button>
                 <span className="text-ink/20">/</span>
                 <span className="text-[14px] font-[550] text-ink/90">{app.name}</span>
-                <Tag tone={HEALTH[appHealth(app)].tone}>{HEALTH[appHealth(app)].label}</Tag>
+                <Tag tone={health.tone}>{health.label}</Tag>
               </>
             ) : (
               <span className="font-mono text-[13px] text-ink/90">{status.id}</span>
@@ -171,8 +180,8 @@ const Overview = ({
   section: Section;
   onSelect: (app: string) => void;
 }) => {
-  const nodes = status.apps.flatMap((app) => app.nodes);
-  const healthy = nodes.filter((node) => node.healthy).length;
+  const nodes = status.apps.reduce((n, app) => n + app.nodes.length, 0);
+  const healthy = status.apps.reduce((n, app) => n + healthyNodes(app), 0);
   const converged = status.apps.filter((app) => app.converged).length;
 
   return (
@@ -184,7 +193,7 @@ const Overview = ({
             icon={<Server className="size-5" />}
             label="Healthy Nodes"
             value={healthy}
-            unit={`/${nodes.length}`}
+            unit={`/${nodes}`}
           />
           <StatCard
             icon={<Cpu className="size-5" />}
@@ -204,16 +213,18 @@ const appColumns =
 
 const TableFrame = ({
   label,
+  columns,
   head,
   children,
 }: {
   label: string;
+  columns: string;
   head: string[];
   children: ReactNode;
 }) => (
   <div className="relative overflow-x-auto rounded-[12px] shadow-frame">
     <div role="table" aria-label={label} className="min-w-[900px] bg-panel">
-      <div role="row" className={cn(appColumns, "h-11 bg-header")}>
+      <div role="row" className={cn(columns, "h-11 bg-header")}>
         {head.map((column) => (
           <span
             key={column}
@@ -230,10 +241,13 @@ const TableFrame = ({
 );
 
 const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: string) => void }) => (
-  <TableFrame label="Apps" head={["App", "Status", "Version", "Nodes", "Memory"]}>
+  <TableFrame
+    label="Apps"
+    columns={appColumns}
+    head={["App", "Status", "Version", "Nodes", "Memory"]}
+  >
     {status.apps.map((app) => {
       const health = HEALTH[appHealth(app)];
-      const healthy = app.nodes.filter((node) => node.healthy).length;
       return (
         <button
           type="button"
@@ -256,7 +270,7 @@ const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: strin
             {version(app.version)}
           </span>
           <span role="cell" className="flex items-center gap-1 px-5">
-            <span className="font-[550] tabular-nums">{healthy}</span>
+            <span className="font-[550] tabular-nums">{healthyNodes(app)}</span>
             <span className="text-white/50">/ {app.nodes.length} healthy</span>
           </span>
           <span role="cell" className="flex items-center px-5 text-white/60 tabular-nums">
@@ -281,17 +295,18 @@ const JsonPanel = ({ label, value }: { label: string; value: unknown }) => (
 
 const AppJson = ({ app }: { app: AppStatus }) => {
   const config = useAppConfig(app.name, app.version);
+  const notice = configNotice(config, {
+    loading: "Loading committed config…",
+    failed: "Couldn't read committed config",
+    none: "No committed config for this App.",
+  });
   return (
     <div className="flex min-w-0 flex-col gap-5">
       <JsonPanel label="App status" value={app} />
-      {config.isPending ? (
-        <p className="text-[14px] text-white/40">Loading committed config…</p>
-      ) : config.isError ? (
-        <p className="text-[14px] text-err">
-          Couldn't read committed config: {String(config.error)}
+      {notice ? (
+        <p className={cn("text-[14px]", notice.failed ? "text-err" : "text-white/40")}>
+          {notice.text}
         </p>
-      ) : config.data === null ? (
-        <p className="text-[14px] text-white/40">No committed config for this App.</p>
       ) : (
         <JsonPanel label="Committed config" value={config.data} />
       )}
@@ -303,6 +318,81 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   <div className="flex items-center justify-between gap-6 px-5 py-3.5 text-[14px]">
     <span className="text-white/50">{label}</span>
     <span className="text-right text-white/90">{children}</span>
+  </div>
+);
+
+const AppOverview = ({ app }: { app: AppStatus }) => (
+  <div className="flex flex-col gap-5">
+    {app.cleanupError && (
+      <div className="rounded-[12px] bg-err/5 px-5 py-4 shadow-frame">
+        <div className="flex items-center gap-2 text-[14px] text-err">
+          <TriangleAlert className="size-4" /> Cleanup failed, retrying in{" "}
+          {duration((app.cleanupRetryRemainingMs ?? 0) / 1000)}
+        </div>
+        <pre className="mt-2 font-mono text-[12px] whitespace-pre-wrap text-white/60">
+          {app.cleanupError}
+        </pre>
+      </div>
+    )}
+    <BindingsStrip app={app} />
+    <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
+      <Row label="Version">
+        <span className="font-mono text-[13px]">{version(app.version)}</span>
+      </Row>
+      <Row label="Converged">
+        <ConvergedTag converged={app.converged} />
+      </Row>
+      <Row label="Memory per Node">{app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}</Row>
+      <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
+    </div>
+  </div>
+);
+
+const NodeCard = ({ node }: { node: NodeView }) => {
+  const health = NODE_HEALTH[nodeHealth(node)];
+  return (
+    <div className="flex flex-col gap-3 rounded-[12px] bg-card p-4 shadow-card">
+      <div className="flex items-center gap-2.5">
+        <StatusDot tone={health.tone} />
+        <span className="font-[550]">{node.name}</span>
+        <Tag tone={health.tone} className="ml-auto">
+          {health.label}
+        </Tag>
+      </div>
+      <div className="grid grid-cols-3 gap-px overflow-hidden rounded-[8px] bg-black/40 text-[12px]">
+        {[
+          ["Uptime", duration(node.uptimeSeconds)],
+          ["RSS", bytes(node.celld?.rssBytes)],
+          ["Cells", node.celld?.ownedCells ?? "—"],
+          ["Restarts", node.restarts],
+          ["PID", node.pid],
+          ["Serves", version(node.celld?.version)],
+        ].map(([label, value]) => (
+          <div key={label} className="flex flex-col gap-0.5 bg-raise px-3 py-2">
+            <span className="text-white/40">{label}</span>
+            <span className="truncate font-mono text-white/90">{value}</span>
+          </div>
+        ))}
+      </div>
+      {(node.error || node.celld?.error) && (
+        <p className="font-mono text-[12px] text-err">{node.error ?? node.celld?.error}</p>
+      )}
+      {node.backoff && (
+        <p className="text-[12px] text-warn">
+          Restarting in {duration(node.backoff.remainingMs / 1000)} of a{" "}
+          {duration(node.backoff.delayMs / 1000)} backoff
+        </p>
+      )}
+    </div>
+  );
+};
+
+const AppNodes = ({ app }: { app: AppStatus }) => (
+  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+    {app.nodes.length === 0 && <p className="text-[14px] text-white/40">No Nodes.</p>}
+    {app.nodes.map((node) => (
+      <NodeCard key={node.id} node={node} />
+    ))}
   </div>
 );
 
@@ -320,82 +410,8 @@ const AppDetail = ({ app }: { app: AppStatus }) => {
           { value: "json", label: "JSON" },
         ]}
       />
-      {tab === "overview" && (
-        <div className="flex flex-col gap-5">
-          {app.cleanupError && (
-            <div className="rounded-[12px] bg-err/5 px-5 py-4 shadow-frame">
-              <div className="flex items-center gap-2 text-[14px] text-err">
-                <TriangleAlert className="size-4" /> Cleanup failed, retrying in{" "}
-                {duration((app.cleanupRetryRemainingMs ?? 0) / 1000)}
-              </div>
-              <pre className="mt-2 font-mono text-[12px] whitespace-pre-wrap text-white/60">
-                {app.cleanupError}
-              </pre>
-            </div>
-          )}
-          <BindingsStrip app={app} />
-          <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
-            <Row label="Version">
-              <span className="font-mono text-[13px]">{version(app.version)}</span>
-            </Row>
-            <Row label="Converged">
-              <Tag tone={app.converged ? "green" : "violet"}>{app.converged ? "Yes" : "No"}</Tag>
-            </Row>
-            <Row label="Memory per Node">
-              {app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}
-            </Row>
-            <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
-          </div>
-        </div>
-      )}
-      {tab === "nodes" && (
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          {app.nodes.length === 0 && <p className="text-[14px] text-white/40">No Nodes.</p>}
-          {app.nodes.map((node) => {
-            const health = NODE_HEALTH[nodeHealth(node)];
-            return (
-              <div
-                key={node.id}
-                className="flex flex-col gap-3 rounded-[12px] bg-card p-4 shadow-card"
-              >
-                <div className="flex items-center gap-2.5">
-                  <StatusDot tone={health.tone} />
-                  <span className="font-[550]">{node.name}</span>
-                  <Tag tone={health.tone} className="ml-auto">
-                    {health.label}
-                  </Tag>
-                </div>
-                <div className="grid grid-cols-3 gap-px overflow-hidden rounded-[8px] bg-black/40 text-[12px]">
-                  {[
-                    ["Uptime", duration(node.uptimeSeconds)],
-                    ["RSS", bytes(node.celld?.rssBytes)],
-                    ["Cells", node.celld?.ownedCells ?? "—"],
-                    ["Restarts", node.restarts],
-                    ["PID", node.pid],
-                    ["Serves", version(node.celld?.version)],
-                  ].map(([label, value]) => (
-                    <div key={label} className="flex flex-col gap-0.5 bg-raise px-3 py-2">
-                      <span className="text-white/40">{label}</span>
-                      <span className="truncate font-mono text-white/90">{value}</span>
-                    </div>
-                  ))}
-                </div>
-                {(node.error || node.celld?.error) && (
-                  <p className="font-mono text-[12px] text-err">
-                    {node.error ?? node.celld?.error}
-                  </p>
-                )}
-                {node.backoff && (
-                  <p className="text-[12px] text-warn">
-                    Restarting in {duration(node.backoff.remainingMs / 1000)} of a{" "}
-                    {duration(node.backoff.delayMs / 1000)} backoff
-                  </p>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
+      {tab === "overview" && <AppOverview app={app} />}
+      {tab === "nodes" && <AppNodes app={app} />}
       {tab === "json" && <AppJson app={app} />}
     </div>
   );

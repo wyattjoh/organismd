@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
-import { publicAppConfig, publicStatus } from "./api.ts";
+import { publicAppConfig, publicStatus, snapshotFrame } from "./api.ts";
 import type { CommittedConfig } from "./config.ts";
-import type { Snapshot } from "./messages.ts";
+import type { FeedError, Snapshot } from "./messages.ts";
 
 /**
  * A viewer transport; the Durable Object owns the actual WebSocket.
@@ -19,7 +19,17 @@ export type FeedSource = {
   config: (app: string, signal: AbortSignal) => Promise<CommittedConfig | undefined>;
 };
 
-const failure = JSON.stringify({ type: "error", message: "Couldn't reach Organism" });
+const failure = JSON.stringify({
+  type: "error",
+  message: "Couldn't reach Organism",
+} satisfies FeedError);
+
+// An App's public config, kept until its Version or deleting state changes.
+type CachedConfig = {
+  version: string | null;
+  deleting: boolean;
+  config: Snapshot["configs"][string];
+};
 
 /**
  * Fans one upstream event connection out to every viewer. Retains only
@@ -34,10 +44,7 @@ export const createFeed = (
 ) => {
   const viewers = new Set<Viewer>();
   let latest: string | undefined;
-  let configs = new Map<
-    string,
-    { version: string | null; deleting: boolean; config: Snapshot["configs"][string] }
-  >();
+  let configs = new Map<string, CachedConfig>();
   let controller: AbortController | undefined;
 
   const remove = (viewer: Viewer) => {
@@ -72,25 +79,19 @@ export const createFeed = (
       try {
         await source.watch(async (raw) => {
           const status = await Effect.runPromise(publicStatus(raw), { signal: active.signal });
-          const next = new Map<
-            string,
-            { version: string | null; deleting: boolean; config: Snapshot["configs"][string] }
-          >();
+          const next = new Map<string, CachedConfig>();
           for (const app of status.apps) {
             const cached = configs.get(app.name);
             if (cached?.version === app.version && cached.deleting === app.deleting) {
               next.set(app.name, cached);
               continue;
             }
-            const committed =
-              app.version === null || app.deleting
-                ? undefined
-                : await source.config(app.name, active.signal);
+            const live = app.version !== null && !app.deleting;
+            const committed = live ? await source.config(app.name, active.signal) : undefined;
             // A Commit or delete may have overtaken this status snapshot.
             // Reconnect for a current snapshot instead of caching mismatched data.
             if (
-              app.version !== null &&
-              !app.deleting &&
+              live &&
               (committed === undefined ||
                 committed.version !== app.version ||
                 committed.app !== app.name)
@@ -105,11 +106,10 @@ export const createFeed = (
           }
           if (active.signal.aborted) return;
           configs = next;
-          latest = JSON.stringify({
-            type: "snapshot",
+          latest = snapshotFrame(
             status,
-            configs: Object.fromEntries([...next].map(([app, value]) => [app, value.config])),
-          } satisfies Snapshot);
+            Object.fromEntries([...next].map(([app, value]) => [app, value.config])),
+          );
           broadcast(latest);
           retry = 1_000;
         }, active.signal);

@@ -30,6 +30,6 @@ export const duration = (seconds: number | null | undefined): string => {
 };
 
 /**
- * Shortens a Version for display.
+ * Shows a Version, or `none` when there is none.
  */
 export const version = (value: string | null | undefined): string => value ?? "none";

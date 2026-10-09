@@ -87,12 +87,18 @@ export type NodeView = typeof NodeView.Type;
 export type Health = "healthy" | "rolling" | "degraded" | "down" | "deleting" | "empty";
 
 /**
+ * Counts an App's healthy Nodes.
+ */
+export const healthyNodes = (app: AppStatus): number =>
+  app.nodes.filter((node) => node.healthy).length;
+
+/**
  * Collapses an App's Nodes and convergence into one {@link Health}.
  */
 export const appHealth = (app: AppStatus): Health => {
   if (app.deleting) return "deleting";
   if (app.version === null) return "empty";
-  const healthy = app.nodes.filter((node) => node.healthy).length;
+  const healthy = healthyNodes(app);
   if (healthy === 0) return "down";
   if (healthy < app.nodes.length) return "degraded";
   if (!app.converged) return "rolling";

@@ -28,3 +28,8 @@ export const ServerMessage = Schema.Union([Snapshot, FeedError]);
  * The decoded public snapshot sent over the WebSocket.
  */
 export type Snapshot = typeof Snapshot.Type;
+
+/**
+ * The decoded failure frame.
+ */
+export type FeedError = typeof FeedError.Type;

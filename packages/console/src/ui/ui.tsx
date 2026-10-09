@@ -105,6 +105,13 @@ export const Tag = ({
 );
 
 /**
+ * Whether an App's Node serves its Version, as a Yes/No {@link Tag}.
+ */
+export const ConvergedTag = ({ converged }: { converged: boolean }) => (
+  <Tag tone={converged ? "green" : "violet"}>{converged ? "Yes" : "No"}</Tag>
+);
+
+/**
  * The two-tone groove that separates panel regions.
  */
 export const Divider = ({ className }: { className?: string | undefined }) => (

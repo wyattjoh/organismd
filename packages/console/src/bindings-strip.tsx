@@ -17,10 +17,10 @@ import {
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { AppConfig } from "./config.ts";
-import { useAppConfig } from "./data.ts";
+import { configNotice, useAppConfig } from "./data.ts";
 import { bytes, duration, version } from "./format.ts";
-import { appHealth, nodeHealth, type AppStatus } from "./status.ts";
-import { cn, HEALTH, NODE_HEALTH, StatusDot, Tag } from "./ui/ui.tsx";
+import { appHealth, healthyNodes, nodeHealth, type AppStatus } from "./status.ts";
+import { cn, ConvergedTag, HEALTH, NODE_HEALTH, StatusDot, Tag } from "./ui/ui.tsx";
 
 // workflow-editor's accents, one per kind of binding.
 const KINDS = {
@@ -39,30 +39,18 @@ type Kind = Exclude<keyof typeof KINDS, "worker">;
 type Row = { name: string; target: string; note?: string | undefined };
 type Section = { kind: Kind; label: string; rows: Row[] };
 
-const sectionsOf = (config: AppConfig): Section[] =>
-  [
+// A KV, D1, R2 or Queue producer binding's row: its name and the resource it names.
+const resourceRows = (bindings: AppConfig["kv"]): Row[] =>
+  bindings.map((b) => ({ name: b.binding, target: b.resource }));
+
+const sectionsOf = (config: AppConfig): Section[] => {
+  const sections: Section[] = [
+    { kind: "d1", label: "D1 database", rows: resourceRows(config.d1) },
+    { kind: "r2", label: "R2 bucket", rows: resourceRows(config.r2) },
+    { kind: "kv", label: "KV namespace", rows: resourceRows(config.kv) },
+    { kind: "queue", label: "Queue producer", rows: resourceRows(config.producers) },
     {
-      kind: "d1" as const,
-      label: "D1 database",
-      rows: config.d1.map((b) => ({ name: b.binding, target: b.resource })),
-    },
-    {
-      kind: "r2" as const,
-      label: "R2 bucket",
-      rows: config.r2.map((b) => ({ name: b.binding, target: b.resource })),
-    },
-    {
-      kind: "kv" as const,
-      label: "KV namespace",
-      rows: config.kv.map((b) => ({ name: b.binding, target: b.resource })),
-    },
-    {
-      kind: "queue" as const,
-      label: "Queue producer",
-      rows: config.producers.map((b) => ({ name: b.binding, target: b.resource })),
-    },
-    {
-      kind: "do" as const,
+      kind: "do",
       label: "Durable Object",
       rows: config.durableObjects.map(({ name, class_name }) => {
         const container = config.containers.find((c) => c.class_name === class_name);
@@ -75,12 +63,12 @@ const sectionsOf = (config: AppConfig): Section[] =>
       }),
     },
     {
-      kind: "assets" as const,
+      kind: "assets",
       label: "Assets",
       rows: config.assets ? [{ name: config.assets.binding, target: "static assets" }] : [],
     },
     {
-      kind: "env" as const,
+      kind: "env",
       label: "Environment",
       rows: [
         ...config.vars.map((name) => ({ name, target: "var" })),
@@ -88,7 +76,9 @@ const sectionsOf = (config: AppConfig): Section[] =>
         ...config.secrets.map((name) => ({ name, target: "brokered secret" })),
       ],
     },
-  ].filter((section) => section.rows.length > 0);
+  ];
+  return sections.filter((section) => section.rows.length > 0);
+};
 
 // An elbow from (x1, y1) to (x2, y2) turning at the gap's midpoint.
 const elbow = (x1: number, y1: number, x2: number, y2: number) => {
@@ -276,14 +266,14 @@ const Deployment = ({ app }: { app: AppStatus }) => (
       <span className="font-mono text-[12px] text-white/90">{version(app.version)}</span>
     </Fact>
     <Fact label="Converged">
-      <Tag tone={app.converged ? "green" : "violet"}>{app.converged ? "Yes" : "No"}</Tag>
+      <ConvergedTag converged={app.converged} />
     </Fact>
   </div>
 );
 
 // The Worker, shared by every Node of the App, listing its Nodes as rows.
 const FleetCard = ({ app }: { app: AppStatus }) => {
-  const healthy = app.nodes.filter((node) => node.healthy).length;
+  const healthy = healthyNodes(app);
   return (
     <div className={cn(CARD, "flex w-[300px] shrink-0 flex-col overflow-hidden")}>
       <div data-wire="worker" className="flex h-12 shrink-0 items-center gap-2 px-4">
@@ -352,13 +342,11 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
     ["worker", "bindings"] as const,
   ];
 
-  const status = query.isPending
-    ? "Loading config…"
-    : query.isError
-      ? `Couldn't read config: ${String(query.error)}`
-      : config === null
-        ? "No Version committed, so there are no bindings to show."
-        : undefined;
+  const notice = configNotice(query, {
+    loading: "Loading config…",
+    failed: "Couldn't read config",
+    none: "No Version committed, so there are no bindings to show.",
+  });
 
   return (
     <div
@@ -386,12 +374,12 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
         </div>
         <FleetCard app={app} />
         <div className="flex w-[340px] shrink-0 flex-col gap-3">
-          {status && (
+          {notice && (
             <Panel wire="bindings" header="Bindings" count={0} open onToggle={() => {}}>
-              <Empty>{status}</Empty>
+              <Empty>{notice.text}</Empty>
             </Panel>
           )}
-          {!status && (
+          {!notice && (
             <Panel
               wire="bindings"
               header="Bindings"

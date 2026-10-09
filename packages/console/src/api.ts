@@ -2,6 +2,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AppConfig, publicConfig, type CommittedConfig } from "./config.ts";
+import type { Snapshot } from "./messages.ts";
 import { Status } from "./status.ts";
 
 /**
@@ -19,3 +20,10 @@ export const publicAppConfig = ({ app, version, artifact, config }: CommittedCon
   version === null || artifact === null || config === null
     ? Effect.succeed(null)
     : Schema.encodeEffect(AppConfig)(publicConfig(app, version, artifact, config));
+
+/**
+ * Serializes the snapshot frame viewers receive: public status and each
+ * App's public config, keyed by App name.
+ */
+export const snapshotFrame = (status: Snapshot["status"], configs: Snapshot["configs"]): string =>
+  JSON.stringify({ type: "snapshot", status, configs } satisfies Snapshot);
