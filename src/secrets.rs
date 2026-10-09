@@ -15,15 +15,12 @@ use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use object_store::path::Path;
-use object_store::{
-    ObjectStore as _, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
-};
+use object_store::{PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::bucket::Bucket;
-use crate::lease;
 use crate::token::{hex, random, same_secret};
 
 /// The daemon's environment variable holding the age identity
@@ -183,30 +180,12 @@ impl Broker {
         let ciphertext =
             age::encrypt(&identity.to_public(), &plaintext).context("encrypt the App's secrets")?;
         let path = Path::from(scoped_secrets_key(app, created));
-        let store = self.bucket.store();
-        let mode = match store.head(&path).await {
-            Ok(meta) => PutMode::Update(UpdateVersion {
-                e_tag: meta.e_tag,
-                version: meta.version,
-            }),
-            Err(object_store::Error::NotFound { .. }) => PutMode::Create,
-            Err(error) => return Err(error.into()),
-        };
-        lease::guard(self.bucket.fence(), async {
-            store
-                .put_opts(
-                    &path,
-                    PutPayload::from(ciphertext),
-                    PutOptions {
-                        mode,
-                        ..PutOptions::default()
-                    },
-                )
-                .await?;
-            Ok(())
-        })
-        .await
-        .with_context(|| format!("write App {app}'s secrets"))
+        let mode = self.bucket.mode_for(&path).await?;
+        self.bucket
+            .put_conditional(&path, ciphertext, mode)
+            .await
+            .with_context(|| format!("write App {app}'s secrets"))?;
+        Ok(())
     }
 
     /// Reads the current set without a token. A caller holds the App's broker
@@ -309,16 +288,10 @@ impl Broker {
         created: u64,
     ) -> anyhow::Result<Option<(Intent, UpdateVersion)>> {
         let path = Path::from(intent_key(app, created));
-        let result = match self.bucket.store().get(&path).await {
-            Ok(result) => result,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some((body, version)) = self.bucket.get_versioned(&path).await? else {
+            return Ok(None);
         };
-        let version = UpdateVersion {
-            e_tag: result.meta.e_tag.clone(),
-            version: result.meta.version.clone(),
-        };
-        let intent = serde_json::from_slice(&result.bytes().await?)
+        let intent = serde_json::from_slice(&body)
             .with_context(|| format!("read App {app}'s secret repair intent"))?;
         Ok(Some((intent, version)))
     }
@@ -336,22 +309,11 @@ impl Broker {
             nonce: hex(&random::<16>()?),
             ..intent.clone()
         })?;
-        lease::guard(self.bucket.fence(), async {
-            self.bucket
-                .store()
-                .put_opts(
-                    &path,
-                    PutPayload::from(body),
-                    PutOptions {
-                        mode,
-                        ..PutOptions::default()
-                    },
-                )
-                .await?;
-            Ok(())
-        })
-        .await
-        .with_context(|| format!("write App {app}'s secret repair intent"))
+        self.bucket
+            .put_conditional(&path, body, mode)
+            .await
+            .with_context(|| format!("write App {app}'s secret repair intent"))?;
+        Ok(())
     }
 
     /// Issues a new App token for `app`; a `managed` one belongs to a

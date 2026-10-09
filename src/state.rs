@@ -40,17 +40,15 @@ use std::time::Duration;
 use anyhow::Context as _;
 use futures::{StreamExt as _, TryStreamExt as _};
 use object_store::path::Path;
-use object_store::{
-    ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
-};
+use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{RwLock, watch};
 
 use crate::app::ManagedBy;
-use crate::bucket::Bucket;
-use crate::lease::{self, now_ms};
+use crate::bucket::{self, Bucket};
+use crate::lease::now_ms;
 use crate::supervisor::Error;
 use crate::token::{self, same_secret};
 
@@ -742,7 +740,7 @@ impl Stacks {
         let gate = self.gate(stack);
         let _shared = gate.read().await;
         let write = async {
-            write.await.map_err(|error| match conflict(&error) {
+            write.await.map_err(|error| match bucket::lost_race(&error) {
                 true => Error::Conflict(format!(
                     "the state of stack {stack} stage {stage} changed while it was being written; try again"
                 )),
@@ -796,21 +794,12 @@ impl Stacks {
     /// The lease at `path` with its version. An unreadable lease can't name a
     /// live holder, so it reads as expired.
     async fn read_lease(&self, path: &Path) -> Result<Known, Error> {
-        let result = match self.bucket.store().get(path).await {
-            Err(object_store::Error::NotFound { .. }) => return Ok(Known::Absent),
-            result => result
-                .context("read the Stack lease")
-                .map_err(Error::Internal)?,
-        };
-        let version = UpdateVersion {
-            e_tag: result.meta.e_tag.clone(),
-            version: result.meta.version.clone(),
-        };
-        let body = result
-            .bytes()
-            .await
+        let stored = (self.bucket.get_versioned(path).await)
             .context("read the Stack lease")
             .map_err(Error::Internal)?;
+        let Some((body, version)) = stored else {
+            return Ok(Known::Absent);
+        };
         let record = serde_json::from_slice(&body).unwrap_or_default();
         Ok(Known::Held(record, version))
     }
@@ -830,19 +819,7 @@ impl Stacks {
             PutMode::Update(version) => Some(version.clone()),
             _ => None,
         };
-        let options = PutOptions {
-            mode,
-            ..PutOptions::default()
-        };
-        let written = lease::guard(self.bucket.fence(), async {
-            let written = self
-                .bucket
-                .store()
-                .put_opts(path, PutPayload::from(body), options)
-                .await?;
-            Ok(written)
-        })
-        .await;
+        let written = self.bucket.put_conditional(path, body, mode).await;
         let replace = |next: Known| match &expected {
             Some(expected) => replace_if_version(lease, expected, next),
             None => {
@@ -851,7 +828,7 @@ impl Stacks {
         };
         match written {
             Ok(written) => {
-                replace(Known::Held(record, written.into()));
+                replace(Known::Held(record, written));
                 Ok(())
             }
             Err(error) => {
@@ -861,7 +838,7 @@ impl Stacks {
                 if let Ok(fresh) = self.read_lease(path).await {
                     replace(fresh);
                 }
-                Err(match conflict(&error) {
+                Err(match bucket::lost_race(&error) {
                     true => Error::Conflict(format!(
                         "another deploy took the Stack lease of stack {stack} stage {stage} first"
                     )),
@@ -883,24 +860,12 @@ impl Stacks {
             _ => anyhow::anyhow!("read the State baseline"),
         })?;
         let body = serde_json::to_vec(&StateValue::new(value))?;
-        let result = lease::guard(self.bucket.fence(), async {
-            self.bucket
-                .store()
-                .put_opts(
-                    &marker,
-                    PutPayload::from(body),
-                    PutOptions {
-                        mode: PutMode::Create,
-                        ..PutOptions::default()
-                    },
-                )
-                .await?;
-            Ok(())
-        })
-        .await;
-        match result {
-            Err(error) if conflict(&error) => Ok(()),
-            other => other,
+        let created = (self.bucket)
+            .put_conditional(&marker, body, PutMode::Create)
+            .await;
+        match created {
+            Err(error) if bucket::lost_race(&error) => Ok(()),
+            other => other.map(drop),
         }
     }
 
@@ -1002,60 +967,31 @@ impl Stacks {
             }
             let id = new_token()?;
             let bytes = serde_json::to_vec(&snapshot)?;
-            lease::guard(self.bucket.fence(), async {
-                self.bucket
-                    .store()
-                    .put_opts(
-                        &journal_path(stack, stage, &id),
-                        PutPayload::from(bytes),
-                        PutOptions {
-                            mode: PutMode::Create,
-                            ..PutOptions::default()
-                        },
-                    )
-                    .await?;
-                Ok(())
-            })
-            .await?;
+            self.bucket
+                .put_conditional(&journal_path(stack, stage, &id), bytes, PutMode::Create)
+                .await?;
             let next = LeaseRecord {
                 state_root: Some(id),
                 nonce: new_token()?,
                 ..record
             };
             let bytes = serde_json::to_vec(&next)?;
-            let expected = version.clone();
-            let result = lease::guard(self.bucket.fence(), async {
-                self.bucket
-                    .store()
-                    .put_opts(
-                        &lease_key,
-                        PutPayload::from(bytes),
-                        PutOptions {
-                            mode: PutMode::Update(version.clone()),
-                            ..PutOptions::default()
-                        },
-                    )
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-            .await;
+            let result = (self.bucket)
+                .put_conditional(&lease_key, bytes, PutMode::Update(version.clone()))
+                .await;
             match result {
                 Ok(written) => {
-                    let version = UpdateVersion {
-                        e_tag: written.e_tag,
-                        version: written.version,
-                    };
-                    replace_if_version(&lease, &expected, Known::Held(next, version));
+                    replace_if_version(&lease, &version, Known::Held(next, written));
                     return Ok(());
                 }
-                Err(error) if conflict(&error) => {
+                Err(error) if bucket::lost_race(&error) => {
                     // A renewal, release or another State commit won the CAS.
                     // Keep lease watchers live across an ordinary renewal or
                     // competing commit rather than falsely reporting loss.
                     let fresh = self.read_lease(&lease_key).await.map_err(|_| {
                         anyhow::anyhow!("reload the Stack lease after a State conflict")
                     })?;
-                    replace_if_version(&lease, &expected, fresh);
+                    replace_if_version(&lease, &version, fresh);
                 }
                 Err(error) => return Err(error),
             }
@@ -1072,26 +1008,9 @@ impl Stacks {
         };
         let mut body = GENERATION_MAGIC.to_vec();
         body.extend(serde_json::to_vec(&generation).context("encode the state generation")?);
-        let store = self.bucket.store();
-        let mode = match store.head(path).await {
-            Ok(meta) => PutMode::Update(UpdateVersion {
-                e_tag: meta.e_tag,
-                version: meta.version,
-            }),
-            Err(object_store::Error::NotFound { .. }) => PutMode::Create,
-            Err(error) => return Err(error.into()),
-        };
-        let options = PutOptions {
-            mode,
-            ..PutOptions::default()
-        };
-        lease::guard(self.bucket.fence(), async {
-            store
-                .put_opts(path, PutPayload::from(body), options)
-                .await?;
-            Ok(())
-        })
-        .await
+        let mode = self.bucket.mode_for(path).await?;
+        self.bucket.put_conditional(path, body, mode).await?;
+        Ok(())
     }
 
     /// Read the accepted snapshot in one bucket GET, independent of the
@@ -1371,14 +1290,6 @@ fn held_by(stack: &str, stage: &str, record: &LeaseRecord, remaining: Duration) 
         record.holder,
         remaining.as_secs_f64()
     ))
-}
-
-/// Whether a write failed because its object changed under it.
-fn conflict(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<object_store::Error>(),
-        Some(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })
-    )
 }
 
 fn replace_if_version(lease: &StageLease, expected: &UpdateVersion, next: Known) {

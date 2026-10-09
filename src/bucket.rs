@@ -3,7 +3,9 @@
 use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt as _};
+use object_store::{
+    ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Credentials};
@@ -69,6 +71,58 @@ impl Bucket {
         .await
     }
 
+    /// Writes `bytes` at `path` only if it is still as `mode` expects, and
+    /// returns the new object's version.
+    pub async fn put_conditional(
+        &self,
+        path: &Path,
+        bytes: Vec<u8>,
+        mode: PutMode,
+    ) -> anyhow::Result<UpdateVersion> {
+        let options = PutOptions {
+            mode,
+            ..PutOptions::default()
+        };
+        lease::guard(&self.fence, async {
+            let written = self
+                .store
+                .put_opts(path, PutPayload::from(bytes), options)
+                .await?;
+            Ok(written.into())
+        })
+        .await
+    }
+
+    /// The mode that replaces whatever is at `path` now: an update of the
+    /// object there, or a create when there is none.
+    pub async fn mode_for(&self, path: &Path) -> anyhow::Result<PutMode> {
+        match self.store.head(path).await {
+            Ok(meta) => Ok(PutMode::Update(UpdateVersion {
+                e_tag: meta.e_tag,
+                version: meta.version,
+            })),
+            Err(object_store::Error::NotFound { .. }) => Ok(PutMode::Create),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The object at `path` and its version, or `None` when there is none.
+    pub async fn get_versioned(
+        &self,
+        path: &Path,
+    ) -> anyhow::Result<Option<(bytes::Bytes, UpdateVersion)>> {
+        let result = match self.store.get(path).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let version = UpdateVersion {
+            e_tag: result.meta.e_tag.clone(),
+            version: result.meta.version.clone(),
+        };
+        Ok(Some((result.bytes().await?, version)))
+    }
+
     /// The object at `key`, or `None` when there is none.
     pub async fn get(&self, key: &str) -> anyhow::Result<Option<bytes::Bytes>> {
         self.get_path(&Path::from(key)).await
@@ -76,11 +130,8 @@ impl Bucket {
 
     /// The object at `path`, or `None` when there is none.
     pub async fn get_path(&self, path: &Path) -> anyhow::Result<Option<bytes::Bytes>> {
-        match self.store.get(path).await {
-            Ok(result) => Ok(Some(result.bytes().await?)),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        let stored = self.get_versioned(path).await?;
+        Ok(stored.map(|(bytes, _)| bytes))
     }
 
     /// The size of the object at `key`, or `None` when there is none.
@@ -104,7 +155,7 @@ impl Bucket {
     /// Completion requires strongly consistent LIST and HEAD: an empty
     /// listing on a weakly consistent store cannot prove the Prefix is empty.
     /// Key ordering is immaterial. See ADR 0007.
-    pub async fn delete_under(&self, prefix: &Path) -> anyhow::Result<usize> {
+    async fn delete_under(&self, prefix: &Path) -> anyhow::Result<usize> {
         let mut deleted = 0;
         loop {
             // Start a fresh listing after each batch: a continuation token
@@ -148,4 +199,12 @@ impl Bucket {
             deleted += count;
         }
     }
+}
+
+/// Whether a conditional write failed because its object changed under it.
+pub fn lost_race(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<object_store::Error>(),
+        Some(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })
+    )
 }

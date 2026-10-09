@@ -20,15 +20,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use object_store::path::Path;
-use object_store::{
-    ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
-};
+use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::bucket::Bucket;
+use crate::bucket::{self, Bucket};
 
 const LEASE: &str = "_organism/lease.json";
 
@@ -79,16 +77,11 @@ impl Lease {
         bucket_name: &str,
         ttl: Duration,
     ) -> anyhow::Result<Arc<Self>> {
-        let path = Path::from(LEASE);
-        let mode = match bucket.store().get(&path).await {
-            Err(object_store::Error::NotFound { .. }) => PutMode::Create,
-            Err(error) => return Err(error).context("read the Bucket lease"),
-            Ok(result) => {
-                let version = UpdateVersion {
-                    e_tag: result.meta.e_tag.clone(),
-                    version: result.meta.version.clone(),
-                };
-                let body = result.bytes().await.context("read the Bucket lease")?;
+        let stored =
+            (bucket.get_versioned(&Path::from(LEASE)).await).context("read the Bucket lease")?;
+        let mode = match stored {
+            None => PutMode::Create,
+            Some((body, version)) => {
                 // An unreadable lease can't name a live holder, so it is taken
                 // over like an expired one.
                 if let Ok(record) = serde_json::from_slice::<Record>(&body)
@@ -264,7 +257,8 @@ impl Lease {
             .bucket
             .store()
             .put_opts(&Path::from(LEASE), PutPayload::from(body), options)
-            .await;
+            .await
+            .map_err(anyhow::Error::from);
         match written {
             Ok(result) => {
                 self.state.send_modify(|state| {
@@ -273,19 +267,13 @@ impl Lease {
                     if state.lost.is_some() {
                         return;
                     }
-                    state.version = UpdateVersion {
-                        e_tag: result.e_tag,
-                        version: result.version,
-                    };
+                    state.version = result.into();
                     state.fence = started + ttl.saturating_sub(clock_skew_margin(ttl));
                 });
                 Ok(())
             }
-            Err(
-                object_store::Error::AlreadyExists { .. }
-                | object_store::Error::Precondition { .. },
-            ) => Err(WriteError::Lost),
-            Err(error) => Err(WriteError::Failed(error.into())),
+            Err(error) if bucket::lost_race(&error) => Err(WriteError::Lost),
+            Err(error) => Err(WriteError::Failed(error)),
         }
     }
 }

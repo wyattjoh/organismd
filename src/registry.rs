@@ -5,15 +5,12 @@
 use anyhow::Context;
 use futures::TryStreamExt;
 use object_store::path::Path;
-use object_store::{
-    ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
-};
+use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
-use crate::lease;
 
 /// `_` never appears in an App name, so no Prefix collides with this one.
 const APPS: &str = "_organism/apps";
@@ -67,7 +64,7 @@ pub struct Record {
 }
 
 impl Record {
-    pub fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Vec<u8> {
         serde_json::to_vec_pretty(self).expect("a Registry record serializes")
     }
 }
@@ -106,32 +103,11 @@ impl Registry {
         }
         .encode();
         let written = async {
-            let store = self.bucket.store();
             let mode = match version {
                 Some(version) => PutMode::Update(version),
-                None => match store.head(&path).await {
-                    Ok(meta) => PutMode::Update(UpdateVersion {
-                        e_tag: meta.e_tag,
-                        version: meta.version,
-                    }),
-                    Err(object_store::Error::NotFound { .. }) => PutMode::Create,
-                    Err(error) => return Err(error.into()),
-                },
+                None => self.bucket.mode_for(&path).await?,
             };
-            let options = PutOptions {
-                mode,
-                ..PutOptions::default()
-            };
-            lease::guard(self.bucket.fence(), async {
-                let written = store
-                    .put_opts(&path, PutPayload::from(body), options)
-                    .await?;
-                Ok(UpdateVersion {
-                    e_tag: written.e_tag,
-                    version: written.version,
-                })
-            })
-            .await
+            self.bucket.put_conditional(&path, body, mode).await
         };
         written
             .await
@@ -201,12 +177,7 @@ fn nonce() -> anyhow::Result<String> {
 }
 
 /// Whether a Registry write failed because the record changed under it.
-pub fn changed(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<object_store::Error>(),
-        Some(object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })
-    )
-}
+pub use crate::bucket::lost_race as changed;
 
 fn record_path(name: &str) -> Path {
     Path::from(format!("{APPS}/{name}.json"))
