@@ -175,10 +175,7 @@ impl Broker {
         created: u64,
         secrets: &BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
-        let identity = self.identity()?;
-        let plaintext = serde_json::to_vec(secrets)?;
-        let ciphertext =
-            age::encrypt(&identity.to_public(), &plaintext).context("encrypt the App's secrets")?;
+        let ciphertext = self.seal(secrets)?;
         let path = Path::from(scoped_secrets_key(app, created));
         let mode = self.bucket.mode_for(&path).await?;
         self.bucket
@@ -210,10 +207,7 @@ impl Broker {
         created: u64,
         previous: &BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
-        let ciphertext = age::encrypt(
-            &self.identity()?.to_public(),
-            &serde_json::to_vec(previous)?,
-        )?;
+        let ciphertext = self.seal(previous)?;
         let version = self.intent(app, created).await?.map(|(_, version)| version);
         self.write_intent(
             app,
@@ -261,10 +255,11 @@ impl Broker {
         let encrypted = BASE64URL
             .decode(&intent.previous)
             .context("decode the secret repair intent")?;
-        let plaintext = age::decrypt(self.identity()?, &encrypted)
-            .with_context(|| format!("decrypt App {app}'s secret repair intent"))?;
-        let previous: BTreeMap<String, String> = serde_json::from_slice(&plaintext)
-            .with_context(|| format!("read App {app}'s secret repair intent"))?;
+        let previous = self.open(
+            &encrypted,
+            || format!("decrypt App {app}'s secret repair intent"),
+            || format!("read App {app}'s secret repair intent"),
+        )?;
         for attempt in 1..=REPAIR_ATTEMPTS {
             match self.put_set(app, created, &previous).await {
                 Ok(()) => break,
@@ -425,10 +420,30 @@ impl Broker {
         let Some(ciphertext) = ciphertext else {
             return Ok(BTreeMap::new());
         };
-        let plaintext = age::decrypt(self.identity()?, &ciphertext)
-            .with_context(|| format!("decrypt App {app}'s secrets"))?;
-        serde_json::from_slice(&plaintext)
-            .with_context(|| format!("read App {app}'s decrypted secrets"))
+        self.open(
+            &ciphertext,
+            || format!("decrypt App {app}'s secrets"),
+            || format!("read App {app}'s decrypted secrets"),
+        )
+    }
+
+    /// A secret set, encrypted to the broker's identity.
+    fn seal(&self, secrets: &BTreeMap<String, String>) -> anyhow::Result<Vec<u8>> {
+        let identity = self.identity()?;
+        let plaintext = serde_json::to_vec(secrets)?;
+        age::encrypt(&identity.to_public(), &plaintext).context("encrypt the App's secrets")
+    }
+
+    /// The secret set [`Broker::seal`] encrypted as `ciphertext`; `decrypt`
+    /// and `parse` describe the two steps that may fail.
+    fn open(
+        &self,
+        ciphertext: &[u8],
+        decrypt: impl FnOnce() -> String,
+        parse: impl FnOnce() -> String,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        let plaintext = age::decrypt(self.identity()?, ciphertext).with_context(decrypt)?;
+        serde_json::from_slice(&plaintext).with_context(parse)
     }
 
     fn identity(&self) -> anyhow::Result<&age::x25519::Identity> {
