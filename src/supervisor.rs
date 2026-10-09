@@ -1817,8 +1817,8 @@ impl Entry {
                     exit_code: node.exit_code(),
                     error: node.failure(),
                     restarts: node.restarts,
-                    memory_mb: node_setting(node, celld::MAX_RSS_ENV),
-                    placement_weight: node_setting(node, celld::PLACEMENT_WEIGHT_ENV),
+                    memory_mb: env_setting(&node.env, celld::MAX_RSS_ENV),
+                    placement_weight: env_setting(&node.env, celld::PLACEMENT_WEIGHT_ENV),
                     uptime_seconds: node.running().then(|| node.started.elapsed().as_secs()),
                     backoff: node.restart().map(|(at, delay)| BackoffView {
                         delay_ms: delay.as_millis() as u64,
@@ -1837,16 +1837,16 @@ impl Entry {
                 overcommit_mb: (roll.node.as_ref())
                     .and(self.node.as_ref())
                     .filter(|node| node.running())
-                    .and_then(|node| node_setting(node, celld::MAX_RSS_ENV)),
+                    .and_then(|node| env_setting(&node.env, celld::MAX_RSS_ENV)),
                 error: roll.error.clone(),
             }),
         }
     }
 }
 
-fn node_setting(node: &Node, key: &str) -> Option<u64> {
-    node.env
-        .iter()
+/// The number `env`, a Node's environment, sets `key` to.
+fn env_setting(env: &[(String, String)], key: &str) -> Option<u64> {
+    env.iter()
         .find(|(name, _)| name == key)
         .and_then(|(_, value)| value.parse().ok())
 }

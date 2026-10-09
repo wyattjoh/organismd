@@ -29,9 +29,7 @@ impl Supervisor {
         claim: Option<Claim>,
     ) -> Result<(), Error> {
         if !assets::valid_digest(digest) {
-            return Err(Error::Invalid(format!(
-                "{digest:?} is not a lowercase hex SHA-256"
-            )));
+            return Err(invalid_digest(digest));
         }
         if body.len() as u64 > assets::MAX_FILE_BYTES {
             return Err(Error::Invalid(format!(
@@ -70,9 +68,7 @@ impl Supervisor {
             )));
         }
         if let Some(digest) = digests.iter().find(|digest| !assets::valid_digest(digest)) {
-            return Err(Error::Invalid(format!(
-                "{digest:?} is not a lowercase hex SHA-256"
-            )));
+            return Err(invalid_digest(digest));
         }
         let sizes = self.staged_sizes(digests.iter()).await?;
         Ok(digests
@@ -177,4 +173,9 @@ impl Supervisor {
             .await
             .map_err(Error::Internal)
     }
+}
+
+/// The refusal for a digest that isn't a lowercase hex SHA-256.
+fn invalid_digest(digest: &str) -> Error {
+    Error::Invalid(format!("{digest:?} is not a lowercase hex SHA-256"))
 }

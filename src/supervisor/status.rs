@@ -44,15 +44,10 @@ impl Supervisor {
     /// Every App and its Nodes, with each running Node's own report read
     /// from celld at once.
     pub async fn status(&self) -> Status {
-        let (views, nodes) = {
-            let apps = self.apps.lock().unwrap();
-            let views: Vec<AppView> = apps.values().map(|entry| entry.view()).collect();
-            let nodes: Vec<Vec<Arc<Node>>> = apps
-                .values()
-                .map(|entry| entry.nodes().cloned().collect())
-                .collect();
-            (views, nodes)
-        };
+        let (views, nodes): (Vec<AppView>, Vec<Vec<Arc<Node>>>) = (self.apps.lock().unwrap())
+            .values()
+            .map(|entry| (entry.view(), entry.nodes().cloned().collect()))
+            .unzip();
         let (reports, tailscale) = tokio::join!(
             futures::future::join_all(
                 nodes

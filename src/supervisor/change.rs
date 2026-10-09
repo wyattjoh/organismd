@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 
 use super::{
-    AppView, Error, Roll, Supervisor, check_incarnation, live_in, live_in_mut, remove_dir,
-    start_failed,
+    AppView, Error, Roll, Supervisor, check_incarnation, env_setting, live_in, live_in_mut,
+    remove_dir, start_failed,
 };
 use crate::app::{App, Patch};
 use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown, log_line};
@@ -180,10 +180,11 @@ impl Supervisor {
                 incoming.name, incoming.public
             ),
         );
-        let swapped = match self.wait_serving(name, &incoming, deployed).await {
-            Ok(()) => self.swap(name, &incoming, app, claim).await,
-            Err(error) => Err(error),
-        };
+        let swapped = async {
+            self.wait_serving(name, &incoming, deployed).await?;
+            self.swap(name, &incoming, app, claim).await
+        }
+        .await;
         match swapped {
             Ok(Some(old)) => {
                 self.retire(name, &old).await;
@@ -395,16 +396,12 @@ fn outdated(node: &Node, wanted: &[(String, String)], exact: Limits) -> bool {
     let moved = SHARE_ENV
         .into_iter()
         .zip([exact.memory, exact.weight])
-        .any(|(key, exact)| {
-            let share = wanted
-                .iter()
-                .find(|(name, _)| name == key)
-                .and_then(|(_, value)| value.parse::<u64>().ok());
-            match (super::node_setting(node, key), share) {
+        .any(
+            |(key, exact)| match (env_setting(&node.env, key), env_setting(wanted, key)) {
                 (Some(held), Some(share)) if exact => held != share,
                 (Some(held), Some(share)) => held > share,
                 (held, share) => held != share,
-            }
-        });
+            },
+        );
     own(&node.env) != own(wanted) || moved
 }

@@ -368,7 +368,7 @@ impl Supervisor {
             (artifact.materialize(name, project.path())).map_err(Error::Internal)?;
             (self.write_assets(artifact, project.path()).await).map_err(Error::Internal)?;
             state::check(claim).await?;
-            let bucket = format!("{}/{name}", self.bucket_name);
+            let bucket = self.fleet_bucket(name);
             let run = self.celld.deploy(project.path(), &bucket);
             (lease::guard(self.bucket.fence(), run).await).map_err(Error::Internal)
         }

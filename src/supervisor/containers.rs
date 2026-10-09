@@ -3,7 +3,7 @@
 //! (`CELLD_MAX_RSS_MB`), so a Node whose limit can't hold the largest
 //! container and celld itself would shed its cells for good.
 
-use super::{Error, Supervisor, live, node_setting, not_found, resources};
+use super::{Error, Supervisor, env_setting, live, not_found, resources};
 use crate::artifact::{Artifact, NODE_HEADROOM_MB};
 use crate::celld::MAX_RSS_ENV;
 
@@ -28,7 +28,7 @@ impl Supervisor {
             entry
                 .node
                 .iter()
-                .filter_map(|node| node_setting(node, MAX_RSS_ENV))
+                .filter_map(|node| env_setting(&node.env, MAX_RSS_ENV))
                 .fold(share.memory_mb, u64::min)
         };
         if memory >= needed {
