@@ -9,7 +9,8 @@
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Client from "./client.ts";
-import { SECRETS_TOKEN_VAR, SECRETS_URL_VAR, secretsDigest } from "./env.ts";
+import { secretsDigest } from "./env.ts";
+import { SECRETS_TOKEN_VAR, SECRETS_URL_VAR } from "./runtime.ts";
 
 /**
  * A Worker with Brokered secrets can't deploy because organismd brokers no

@@ -50,7 +50,7 @@ let fetching: Promise<void> | undefined;
  * @param raw - celld's `env`, which carries the broker's URL and token.
  * @returns A promise that settles once the secrets are cached.
  */
-export const loadSecrets = (raw: Env): Promise<void> => {
+const loadSecrets = (raw: Env): Promise<void> => {
   if (secrets !== undefined) {
     return Promise.resolve();
   }

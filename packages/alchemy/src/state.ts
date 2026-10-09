@@ -17,8 +17,6 @@ import type * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
 import * as Client from "./client.ts";
 
-export { StackLeaseError } from "./client.ts";
-
 export type StateOptions = {
   /**
    * How long the Stack lease outlives a deploy that stops renewing it, such

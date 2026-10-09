@@ -18,7 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import type * as rolldown from "rolldown";
 import { readSiteAssets } from "./assets.ts";
-import { type BindingRow, refusalOf, UNRESOLVED } from "./bindings.ts";
+import { type BindingRow, isSet, refusalOf, UNRESOLVED } from "./bindings.ts";
 import { plannedModuleName } from "./build.ts";
 import {
   assetFile,
@@ -64,13 +64,6 @@ const UNSUPPORTED_WORKER_PROPS = [
   "streamingTailConsumers",
   "rules",
 ] as const satisfies (keyof Cloudflare.WorkerProps)[];
-
-const isEmpty = (value: unknown) =>
-  (Array.isArray(value) && value.length === 0) ||
-  (typeof value === "object" && value !== null && Object.keys(value).length === 0);
-
-const isSet = (value: unknown) =>
-  value !== UNRESOLVED && value !== undefined && value !== null && !isEmpty(value);
 
 /**
  * Resolves `value` as far as it can be without any other resource's output:
@@ -367,7 +360,7 @@ const propsOf = (resource: { Props?: unknown }) =>
  * @param value - A declared value, such as a Consumer's `scriptName`.
  * @returns The Worker's FQN, or `undefined` when it names no Worker here.
  */
-export const workerNamedBy = (stack: Declared, value: unknown): string | undefined => {
+const workerNamedBy = (stack: Declared, value: unknown): string | undefined => {
   if (Output.isExpr(value)) {
     const workers = Object.values(Output.upstreamAny(value)).filter(
       (resource) => resource.Type === Cloudflare.Worker.Type,

@@ -75,7 +75,7 @@ export type Built = {
  * The compatibility date a Worker gets when it sets none, matching Alchemy's
  * own default.
  */
-export const DEFAULT_COMPATIBILITY_DATE = "2026-08-31";
+const DEFAULT_COMPATIBILITY_DATE = "2026-08-31";
 
 // Cloudflare turns on nodejs_compat by default from this date.
 const NODEJS_COMPAT_DEFAULT_ON = "2026-08-04";
@@ -129,7 +129,7 @@ export const plannedModuleName = (output: rolldown.OutputOptions | undefined) =>
  * @param output - The module's path as rolldown emits it.
  * @returns The module's name in the Artifact.
  */
-export const moduleName = (output: string) => path.basename(output);
+const moduleName = (output: string) => path.basename(output);
 
 const toFsPath = (main: string) =>
   main.startsWith("file:") ? fileURLToPath(main) : path.resolve(main);

@@ -26,7 +26,7 @@ const known = (value: unknown) => value !== UNRESOLVED && isResolved(value);
 /**
  * One binding in a row's `bindings`, in Alchemy's metadata shape.
  */
-type Item = Record<string, unknown> & { type: string; name: string };
+export type Item = Record<string, unknown> & { type: string; name: string };
 
 /**
  * Binding data that only tunes Cloudflare features an Organism doesn't have,
@@ -38,7 +38,7 @@ const IGNORED_DATA = new Set(["cache", "observability"]);
  * The binding types that name a data resource (KV, D1, R2, and a Queue
  * producer), which an Organism deploys alongside Durable Object namespaces.
  */
-export const DATA_BINDING_TYPES: ReadonlySet<string> = new Set([
+const DATA_BINDING_TYPES: ReadonlySet<string> = new Set([
   "kv_namespace",
   "d1",
   "r2_bucket",
@@ -49,25 +49,49 @@ export const DATA_BINDING_TYPES: ReadonlySet<string> = new Set([
  * The binding types of env values, which `env.ts` deploys as vars and
  * Brokered secrets.
  */
-const ENV_BINDING_TYPES: ReadonlySet<string> = new Set(["plain_text", "secret_text", "json"]);
+export const ENV_BINDING_TYPES: ReadonlySet<string> = new Set([
+  "plain_text",
+  "secret_text",
+  "json",
+]);
 
 /**
  * Keys Alchemy adds to a binding for its own use, which celld never sees.
  */
 const ALCHEMY_ONLY_KEYS = new Set(["queueId", "shim"]);
 
-const isEmpty = (value: unknown) =>
+/**
+ * Whether `value` is absent: `undefined`, `null`, or an empty list or object.
+ *
+ * @param value - Any declared value.
+ * @returns `true` when it holds nothing.
+ */
+export const isEmpty = (value: unknown) =>
   value === undefined ||
   value === null ||
   (Array.isArray(value) && value.length === 0) ||
   (typeof value === "object" && Object.keys(value).length === 0);
 
 /**
- * celld's rule for a binding name: a JavaScript identifier of at most 128
- * characters.
+ * Whether a declared value is set: known (not {@link UNRESOLVED}) and not
+ * {@link isEmpty}.
+ *
+ * @param value - Any declared value.
+ * @returns `true` when it is known and holds something.
+ */
+export const isSet = (value: unknown) => value !== UNRESOLVED && !isEmpty(value);
+
+/**
+ * The longest name celld accepts for a binding or var.
+ */
+export const MAX_BINDING_NAME = 128;
+
+/**
+ * celld's rule for a binding name: a JavaScript identifier of at most
+ * {@link MAX_BINDING_NAME} characters.
  */
 const isBindingName = (name: string) =>
-  name.length <= 128 && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+  name.length <= MAX_BINDING_NAME && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
 
 /**
  * One container-backed class in a row's `containers`, as Alchemy's
@@ -101,8 +125,14 @@ export const pendingContainers = (rows: readonly BindingRow[]) =>
     ),
   ].sort();
 
-const itemsOf = (rows: readonly BindingRow[]) =>
-  rows.flatMap((row) => ((row.data?.bindings as Item[] | undefined) ?? []).map((item) => item));
+/**
+ * Every binding the Worker's binding data records, in row order.
+ *
+ * @param rows - The Worker's binding data.
+ * @returns The bindings, duplicates included.
+ */
+export const itemsOf = (rows: readonly BindingRow[]) =>
+  rows.flatMap((row) => (row.data?.bindings as Item[] | undefined) ?? []);
 
 /**
  * Whether a Durable Object binding reaches a class this Worker hosts. A
@@ -180,7 +210,7 @@ export const refusalOf = (
       return `binding ${name} has type \`${type}\`, which an Organism does not support`;
     }
     if (!isBindingName(name)) {
-      return `binding name ${JSON.stringify(name)} is not one celld accepts; use a JavaScript identifier of at most 128 characters`;
+      return `binding name ${JSON.stringify(name)} is not one celld accepts; use a JavaScript identifier of at most ${MAX_BINDING_NAME} characters`;
     }
     if (type === "r2_bucket") {
       const jurisdiction = item.jurisdiction;

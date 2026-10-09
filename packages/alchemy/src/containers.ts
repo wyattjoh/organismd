@@ -6,7 +6,7 @@
 // (`src/artifact/containers.rs`, `src/supervisor/containers.rs`).
 import type * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
-import { UNRESOLVED } from "./bindings.ts";
+import { isSet, UNRESOLVED } from "./bindings.ts";
 import type { Artifact } from "./client.ts";
 
 /**
@@ -94,13 +94,6 @@ const BUILD_PROPS = ["main", "context", "dockerfile"] as const;
  */
 const PULLABLE =
   "the Organism needs an image its host can pull: push it to a registry the organismd host can reach and set `image` to that reference";
-
-const isSet = (value: unknown) =>
-  value !== UNRESOLVED &&
-  value !== undefined &&
-  value !== null &&
-  !(Array.isArray(value) && value.length === 0) &&
-  !(typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0);
 
 /**
  * The celld config organismd writes beside the module.

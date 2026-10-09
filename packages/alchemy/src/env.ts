@@ -5,17 +5,15 @@
 // the Entry wrapper parses back.
 import { createHash } from "node:crypto";
 import * as Redacted from "effect/Redacted";
-import { type BindingRow, UNRESOLVED } from "./bindings.ts";
+import {
+  type BindingRow,
+  ENV_BINDING_TYPES,
+  itemsOf,
+  MAX_BINDING_NAME,
+  UNRESOLVED,
+} from "./bindings.ts";
 import type { Built } from "./build.ts";
 import { JSON_VAR_PREFIX, RESERVED_PREFIX, SECRET_NAMES_VAR } from "./runtime.ts";
-
-export {
-  JSON_VAR_PREFIX,
-  RESERVED_PREFIX,
-  SECRET_NAMES_VAR,
-  SECRETS_TOKEN_VAR,
-  SECRETS_URL_VAR,
-} from "./runtime.ts";
 
 /**
  * A Worker's env values, by kind.
@@ -34,16 +32,6 @@ export type WorkerEnv = {
    */
   secrets: Record<string, string>;
 };
-
-/**
- * The types of the binding entries Alchemy records for env values.
- */
-const ENV_BINDING_TYPES = new Set(["plain_text", "secret_text", "json"]);
-
-type Item = Record<string, unknown> & { type: string; name: string };
-
-const itemsOf = (rows: readonly BindingRow[]) =>
-  rows.flatMap((row) => (row.data?.bindings as Item[] | undefined) ?? []);
 
 /**
  * The shape Alchemy's state gives a `Redacted` value it has read back.
@@ -137,9 +125,11 @@ export const envRefusal = (env: WorkerEnv): string | undefined => {
   }
   // A json var's name is longer than the value's own, and must still be a
   // name celld accepts.
-  const tooLong = Object.keys(env.json).find((name) => `${JSON_VAR_PREFIX}${name}`.length > 128);
+  const tooLong = Object.keys(env.json).find(
+    (name) => `${JSON_VAR_PREFIX}${name}`.length > MAX_BINDING_NAME,
+  );
   if (tooLong !== undefined) {
-    return `json env value ${tooLong} has a name too long to deploy; use at most ${128 - JSON_VAR_PREFIX.length} characters`;
+    return `json env value ${tooLong} has a name too long to deploy; use at most ${MAX_BINDING_NAME - JSON_VAR_PREFIX.length} characters`;
   }
   const unencodable = Object.entries(env.json).find(
     ([, value]) => JSON.stringify(value) === undefined,

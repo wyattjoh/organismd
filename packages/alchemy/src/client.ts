@@ -7,8 +7,6 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { credentials } from "./auth.ts";
 
-export { OrganismConfigError, TOKEN_ENV, URL_ENV } from "./auth.ts";
-
 /**
  * A request organismd refused or could not serve.
  */
@@ -182,8 +180,8 @@ export const STACK_LEASE_HEADER = "Organism-Stack-Lease";
  * The headers naming the stack and stage, each percent-encoded, whose Stack
  * lease a request that changes an App presents.
  */
-export const STACK_HEADER = "Organism-Stack";
-export const STAGE_HEADER = "Organism-Stage";
+const STACK_HEADER = "Organism-Stack";
+const STAGE_HEADER = "Organism-Stage";
 
 /**
  * The Stack lease a deploy holds, as its requests present it.
