@@ -265,10 +265,8 @@ async fn serve(
         broker.abort();
     }
     let _ = std::fs::remove_file(&config.api.socket);
-    match lease.check() {
-        Err(error) => Err(error),
-        Ok(()) => served,
-    }
+    lease.check()?;
+    served
 }
 
 async fn stopped(mut stopping: watch::Receiver<bool>) {
@@ -308,8 +306,6 @@ fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("create {}", dir.display()))?;
     let metadata =
         std::fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
     let mode = metadata.mode() & 0o777;
     if !metadata.is_dir() {
         bail!(
@@ -317,17 +313,28 @@ fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
             dir.display()
         );
     }
-    if metadata.uid() != uid {
-        bail!(
-            "refusing the API socket directory {}: it is owned by uid {}, not by organismd's uid {uid}",
-            dir.display(),
-            metadata.uid()
-        );
-    }
+    check_owned_by_us(
+        &metadata,
+        &format!("the API socket directory {}", dir.display()),
+    )?;
     if mode & 0o077 != 0 {
         bail!(
             "refusing the API socket directory {}: its mode is {mode:04o}, but it must be private to its owner (0700)",
             dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Refuses `what`, which `metadata` describes, unless organismd's own uid
+/// owns it.
+pub(crate) fn check_owned_by_us(metadata: &std::fs::Metadata, what: &str) -> anyhow::Result<()> {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if metadata.uid() != uid {
+        bail!(
+            "refusing {what}: it is owned by uid {}, not by organismd's uid {uid}",
+            metadata.uid()
         );
     }
     Ok(())

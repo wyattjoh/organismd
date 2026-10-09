@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +58,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::celld::inherited_env;
 use crate::config::TailscaleConfig;
+use crate::daemon::check_owned_by_us;
 use crate::log::pass_through;
 use crate::supervisor::backoff::Backoff;
 
@@ -1332,15 +1333,10 @@ fn check_socket_owner(path: &Path, required: bool) -> anyhow::Result<()> {
             return Err(error).with_context(|| format!("inspect {}", path.display()));
         }
     };
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    if metadata.uid() != uid {
-        bail!(
-            "refusing the tailscaled socket {}: it is owned by uid {}, not by organismd's uid {uid}",
-            path.display(),
-            metadata.uid()
-        );
-    }
+    check_owned_by_us(
+        &metadata,
+        &format!("the tailscaled socket {}", path.display()),
+    )?;
     if !metadata.file_type().is_socket() {
         bail!(
             "refusing the tailscaled socket {}: it is not a socket",
