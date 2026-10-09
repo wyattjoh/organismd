@@ -8,6 +8,7 @@ mod config;
 mod daemon;
 mod http;
 mod lease;
+mod log;
 mod registry;
 mod secrets;
 mod state;

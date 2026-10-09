@@ -51,7 +51,6 @@ use hyper::header::{HeaderMap, HeaderName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
@@ -59,6 +58,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::celld::inherited_env;
 use crate::config::TailscaleConfig;
+use crate::log::pass_through;
 use crate::supervisor::backoff::Backoff;
 
 /// The daemon's environment variable holding the OAuth client secret, with
@@ -1067,8 +1067,20 @@ impl Tailscaled {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn().context("start tailscaled")?;
-        forward(child.stdout.take());
-        forward(child.stderr.take());
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        tokio::spawn(pass_through(
+            stdout,
+            "tailscaled:".to_string(),
+            false,
+            |_| {},
+        ));
+        tokio::spawn(pass_through(
+            stderr,
+            "tailscaled:".to_string(),
+            true,
+            |_| {},
+        ));
         Ok(child)
     }
 
@@ -1247,19 +1259,6 @@ async fn terminate(child: &mut Child, kill: &CancellationToken) {
             let _ = child.kill().await;
         }
     }
-}
-
-/// Copies `tailscaled`'s output into organismd's log, line by line.
-fn forward(stream: Option<impl AsyncRead + Unpin + Send + 'static>) {
-    let Some(stream) = stream else {
-        return;
-    };
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stream).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            eprintln!("tailscaled: {line}");
-        }
-    });
 }
 
 /// Refuses a socket path another user holds: the socket may sit in a shared

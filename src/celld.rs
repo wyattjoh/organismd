@@ -6,7 +6,6 @@
 //! and a handoff-preserving shutdown before any signal.
 
 use std::ffi::OsString;
-use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -17,12 +16,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 use crate::config::{Config, Credentials};
+use crate::log::{log_line, pass_through};
 
 mod container_env;
 mod process_group;
@@ -1086,32 +1085,10 @@ fn owns_loopback_socket(pid: u32, port: u16, peer: Option<u16>) -> bool {
         })
 }
 
-/// Copies a Node's output to organismd's, one prefixed line at a time,
-/// showing each line to `inspect` first.
-async fn pass_through(
-    stream: impl AsyncRead + Unpin,
-    prefix: String,
-    stderr: bool,
-    mut inspect: impl FnMut(&str),
-) {
-    let mut lines = BufReader::new(stream).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        log_line(stderr, &prefix, &line);
-        inspect(&line);
-    }
-}
-
-pub fn log_line(stderr: bool, prefix: &str, line: &str) {
-    // A closed stdout must not take the daemon down with it.
-    let _ = if stderr {
-        writeln!(std::io::stderr().lock(), "{prefix} {line}")
-    } else {
-        writeln!(std::io::stdout().lock(), "{prefix} {line}")
-    };
-}
-
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
     use super::*;
 
     /// Only run in a child of the peer-ownership test, never in a normal

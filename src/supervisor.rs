@@ -26,9 +26,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
-use crate::celld::{self, Celld, Node, NodeSpec, Shutdown, log_line};
+use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
 use crate::config::{Budget, PortRange};
 use crate::lease;
+use crate::log::log_line;
 use crate::registry::{Record, Registry};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};

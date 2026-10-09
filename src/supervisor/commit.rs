@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use super::{Error, Supervisor, check_incarnation, not_found};
 use crate::artifact::{self, Artifact};
-use crate::celld::log_line;
 use crate::lease;
+use crate::log::log_line;
 use crate::registry::Record;
 use crate::secrets;
 use crate::state::{self, Claim};

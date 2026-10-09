@@ -15,7 +15,8 @@ use super::{
     remove_dir, start_failed,
 };
 use crate::app::{App, Patch};
-use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown, log_line};
+use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown};
+use crate::log::log_line;
 use crate::registry::Record;
 use crate::state::{self, Claim};
 
