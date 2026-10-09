@@ -642,14 +642,10 @@ impl Tailscaled {
         let mut diagnostics = self.diagnostics.lock().unwrap();
         let mut view = TailscaleView {
             enabled: true,
-            state: None,
-            dns_name: None,
-            magic_dns_suffix: None,
-            tags: Vec::new(),
             pid: diagnostics.pid,
             restarts: diagnostics.restarts,
             error: diagnostics.error.clone(),
-            api_service: None,
+            ..TailscaleView::disabled()
         };
         match read {
             Ok(status) => {
@@ -781,34 +777,64 @@ impl Tailscaled {
     /// until the node needs a login. Waits for the first set of live Apps
     /// before touching anything.
     async fn keep_services(&self, services: &mut watch::Receiver<Option<Apps>>) {
+        /// What a turn found while it held `writes`.
+        enum Turn {
+            /// A clean stop drained the services.
+            Drained,
+            /// The supervisor hasn't set the live Apps yet.
+            Unset,
+            /// A pass ran over these live Apps.
+            Reconciled(Apps, anyhow::Result<Pass>),
+        }
+
         let mut backoff = Backoff::default();
         let mut repeats = Repeats::default();
         let mut approval = APPROVAL_INTERVAL;
         // Per join, so a node that joined again defines every service anew.
         let mut defined = BTreeMap::new();
         loop {
-            let writing = self.writes.lock().await;
-            if self.draining.load(Ordering::SeqCst) {
-                // The stop that drained the services ends tailscaled.
-                drop(writing);
-                return std::future::pending().await;
-            }
-            let Some(apps) = services.borrow_and_update().clone() else {
-                drop(writing);
-                if services.changed().await.is_err() {
-                    return;
+            let turn = {
+                let _writing = self.writes.lock().await;
+                if self.draining.load(Ordering::SeqCst) {
+                    Turn::Drained
+                } else {
+                    let apps = services.borrow_and_update().clone();
+                    match apps {
+                        None => Turn::Unset,
+                        Some(apps) => {
+                            let reconciled = self.reconcile(&apps, &mut defined).await;
+                            Turn::Reconciled(apps, reconciled)
+                        }
+                    }
                 }
-                continue;
             };
-            let reconciled = self.reconcile(&apps, &mut defined).await;
-            drop(writing);
-            let delay = match reconciled {
+            let (apps, reconciled) = match turn {
+                // The stop that drained the services ends tailscaled.
+                Turn::Drained => return std::future::pending().await,
+                Turn::Unset => {
+                    if services.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Turn::Reconciled(apps, reconciled) => (apps, reconciled),
+            };
+            let applied = match reconciled {
                 Ok(Pass::Rejoin) => return,
                 Ok(Pass::Applied {
                     awaiting,
                     defined: fresh,
                     failed,
-                }) if failed.is_empty() => {
+                }) if failed.is_empty() => Ok((awaiting, fresh)),
+                Ok(Pass::Applied { failed, .. }) => Err(failed.join("; ")),
+                Err(error) => {
+                    let cause = format!("{error:#}");
+                    self.fail_services(&apps, &cause);
+                    Err(cause)
+                }
+            };
+            let delay = match applied {
+                Ok((awaiting, fresh)) => {
                     backoff = Backoff::default();
                     repeats = Repeats::default();
                     self.record_error(None);
@@ -824,22 +850,12 @@ impl Tailscaled {
                         delay
                     }
                 }
-                Ok(Pass::Applied { failed, .. }) => self.retry(
+                Err(cause) => self.retry(
                     &mut backoff,
                     &mut repeats,
                     "serve the Apps on the tailnet",
-                    &failed.join("; "),
+                    &cause,
                 ),
-                Err(error) => {
-                    let cause = format!("{error:#}");
-                    self.fail_services(&apps, &cause);
-                    self.retry(
-                        &mut backoff,
-                        &mut repeats,
-                        "serve the Apps on the tailnet",
-                        &cause,
-                    )
-                }
             };
             tokio::select! {
                 () = tokio::time::sleep(delay) => {}
@@ -889,6 +905,35 @@ impl Tailscaled {
                 .retain(|app, _| apps.get(app).is_some_and(|service| !service.draining));
         }
 
+        let targets = self.targets(apps);
+        defined.retain(|label, _| targets.contains_key(label));
+        let (failed, fresh) = self.define(&targets, &approved, defined).await;
+        // The Apps being deleted, by name, with their Nodes' ports.
+        let draining: BTreeMap<&str, u16> = (apps.iter())
+            .filter(|(app, service)| service.draining && !targets.contains_key(*app))
+            .map(|(app, service)| (app.as_str(), service.port))
+            .collect();
+        let awaiting = self
+            .advertise_and_serve(&targets, defined, &draining, &approved, &suffix)
+            .await?;
+        for label in defined.keys().filter(|label| !failed.contains_key(*label)) {
+            let state = match approved.contains(&service_name(label)) {
+                true => ServiceState::Serving,
+                false => ServiceState::AwaitingApproval,
+            };
+            self.record_service(label, targets[label].api, state, None);
+        }
+        Ok(Pass::Applied {
+            awaiting,
+            defined: fresh,
+            failed: failed.into_values().collect(),
+        })
+    }
+
+    /// The services a pass keeps in place, by label: each live App's but
+    /// those draining, and the API Service unless an App holds its name,
+    /// which is recorded as a conflict.
+    fn targets(&self, apps: &Apps) -> BTreeMap<String, Target> {
         let mut targets: BTreeMap<String, Target> = apps
             .iter()
             .filter(|(_, service)| !service.draining)
@@ -929,12 +974,22 @@ impl Tailscaled {
                 }
             }
         }
+        targets
+    }
 
-        defined.retain(|label, _| targets.contains_key(label));
-        let mut failed = Vec::new();
-        let mut errored = BTreeSet::new();
+    /// Defines each of `targets` not yet `defined` with its tags, or not
+    /// yet `approved`, recording each it defines in `defined` and dropping
+    /// each in conflict from it. Returns the error of each whose definition
+    /// failed, by label, and whether it defined any.
+    async fn define(
+        &self,
+        targets: &BTreeMap<String, Target>,
+        approved: &BTreeSet<String>,
+        defined: &mut BTreeMap<String, Vec<String>>,
+    ) -> (BTreeMap<String, String>, bool) {
+        let mut failed = BTreeMap::new();
         let mut fresh = false;
-        for (label, target) in &targets {
+        for (label, target) in targets {
             let current = defined.get(label) == Some(&target.tags);
             if current && approved.contains(&service_name(label)) {
                 continue;
@@ -965,21 +1020,33 @@ impl Tailscaled {
                         ServiceState::Error,
                         Some(error.clone()),
                     );
-                    errored.insert(label.clone());
-                    failed.push(error);
+                    failed.insert(label.clone(), error);
                 }
             }
         }
+        (failed, fresh)
+    }
 
+    /// Stops advertising what is going, serves exactly the `defined`
+    /// services, and the `draining` Apps' it already serves, then advertises
+    /// them, again whenever one is not yet `approved`. Returns whether one
+    /// awaits approval.
+    async fn advertise_and_serve(
+        &self,
+        targets: &BTreeMap<String, Target>,
+        defined: &BTreeMap<String, Vec<String>>,
+        draining: &BTreeMap<&str, u16>,
+        approved: &BTreeSet<String>,
+        suffix: &str,
+    ) -> anyhow::Result<bool> {
         let advertised = self.local.advertised().await?;
         // A draining App's Node is finishing the requests the tailnet sent
         // it and turning new ones away with celld's 503: keep advertising
         // it, since unadvertising drops its established connections, but
         // never advertise it anew, so once its removal unadvertises it no
         // pass brings it back.
-        let held = (apps.iter())
-            .filter(|(app, service)| service.draining && !targets.contains_key(*app))
-            .map(|(app, _)| service_name(app))
+        let held = (draining.keys())
+            .map(|app| service_name(app))
             .filter(|name| advertised.contains(name));
         let wanted: BTreeSet<String> = (defined.keys())
             .map(|label| service_name(label))
@@ -996,18 +1063,20 @@ impl Tailscaled {
                 .is_some()
         };
         // Likewise keep serving a draining App, but never serve it anew.
-        let draining = (apps.iter())
-            .filter(|(app, service)| service.draining && !targets.contains_key(*app) && served(app))
-            .map(|(app, service)| {
-                let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, service.port));
-                (app.clone(), proxy)
+        let still_served = (draining.iter())
+            .filter(|(app, _)| served(app))
+            .map(|(app, port)| {
+                (
+                    app.to_string(),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, *port)),
+                )
             });
         let proxies: BTreeMap<String, SocketAddr> = defined
             .keys()
             .map(|label| (label.clone(), targets[label].proxy))
-            .chain(draining)
+            .chain(still_served)
             .collect();
-        let config = serve_config(&proxies, &suffix);
+        let config = serve_config(&proxies, suffix);
         if current != config {
             self.local
                 .set_serve_config(&config, etag.as_deref())
@@ -1028,18 +1097,7 @@ impl Tailscaled {
                 wanted.iter().cloned().collect::<Vec<_>>().join(", ")
             );
         }
-        for label in defined.keys().filter(|label| !errored.contains(*label)) {
-            let state = match approved.contains(&service_name(label)) {
-                true => ServiceState::Serving,
-                false => ServiceState::AwaitingApproval,
-            };
-            self.record_service(label, targets[label].api, state, None);
-        }
-        Ok(Pass::Applied {
-            awaiting,
-            defined: fresh,
-            failed,
-        })
+        Ok(awaiting)
     }
 
     fn spawn(&self) -> anyhow::Result<Child> {
@@ -1355,9 +1413,7 @@ impl LocalApi {
     }
 
     async fn post(&self, path: &str, body: Value) -> anyhow::Result<Bytes> {
-        let (_, body) = self
-            .request(Method::POST, path, &[], Some(body.to_string().into()))
-            .await?;
+        let (_, body) = self.request(Method::POST, path, &[], Some(&body)).await?;
         Ok(body)
     }
 
@@ -1378,13 +1434,8 @@ impl LocalApi {
     /// Advertises exactly `services`.
     async fn advertise(&self, services: &BTreeSet<String>) -> anyhow::Result<()> {
         let body = json!({ "AdvertiseServices": services, "AdvertiseServicesSet": true });
-        self.request(
-            Method::PATCH,
-            "/localapi/v0/prefs",
-            &[],
-            Some(body.to_string().into()),
-        )
-        .await?;
+        self.request(Method::PATCH, "/localapi/v0/prefs", &[], Some(&body))
+            .await?;
         Ok(())
     }
 
@@ -1413,7 +1464,7 @@ impl LocalApi {
             Method::POST,
             "/localapi/v0/serve-config",
             &headers,
-            Some(config.to_string().into()),
+            Some(config),
         )
         .await?;
         Ok(())
@@ -1424,9 +1475,10 @@ impl LocalApi {
         method: Method,
         path: &str,
         headers: &[(HeaderName, String)],
-        body: Option<Bytes>,
+        body: Option<&Value>,
     ) -> anyhow::Result<(HeaderMap, Bytes)> {
         check_socket_owner(&self.socket, true)?;
+        let body = body.map(|body| Bytes::from(body.to_string()));
         let stream = UnixStream::connect(&self.socket)
             .await
             .with_context(|| format!("connect to tailscaled at {}", self.socket.display()))?;
@@ -1571,7 +1623,7 @@ impl Api {
     ) -> anyhow::Result<Definition> {
         let name = service_name(label);
         let token = self.token().await?;
-        let url = format!("{}/api/v2/tailnet/-/services/{name}", self.base);
+        let url = self.service_url(&name);
         let existing = self.service(&name, &url, &token).await?;
         if let Some(existing) = &existing {
             if existing.comment != *marker {
@@ -1614,7 +1666,7 @@ impl Api {
     async fn delete(&self, app: &str, organism_id: &str) -> anyhow::Result<Removal> {
         let name = service_name(app);
         let token = self.token().await?;
-        let url = format!("{}/api/v2/tailnet/-/services/{name}", self.base);
+        let url = self.service_url(&name);
         let Some(existing) = self.service(&name, &url, &token).await? else {
             return Ok(Removal::Absent);
         };
@@ -1628,11 +1680,13 @@ impl Api {
         match status {
             status if status.is_success() => Ok(Removal::Deleted),
             reqwest::StatusCode::NOT_FOUND => Ok(Removal::Absent),
-            status => bail!(
-                "{what}: the Tailscale API answered {status}: {}",
-                excerpt(&body)
-            ),
+            status => Err(refused(&what, status, &body)),
         }
+    }
+
+    /// The URL of the service `name`'s definition.
+    fn service_url(&self, name: &str) -> String {
+        format!("{}/api/v2/tailnet/-/services/{name}", self.base)
     }
 
     /// The service `name` at `url`, or `None` when there is none.
@@ -1650,10 +1704,7 @@ impl Api {
             return Ok(None);
         }
         if !status.is_success() {
-            bail!(
-                "{what}: the Tailscale API answered {status}: {}",
-                excerpt(&body)
-            );
+            return Err(refused(&what, status, &body));
         }
         serde_json::from_slice(&body)
             .map(Some)
@@ -1667,10 +1718,7 @@ impl Api {
     ) -> anyhow::Result<T> {
         let (status, body) = self.exchange(what, request).await?;
         if !status.is_success() {
-            bail!(
-                "{what}: the Tailscale API answered {status}: {}",
-                excerpt(&body)
-            );
+            return Err(refused(what, status, &body));
         }
         serde_json::from_slice(&body)
             .with_context(|| format!("{what}: decode the Tailscale API's answer"))
@@ -1696,6 +1744,15 @@ impl Api {
         }
         Ok((status, body))
     }
+}
+
+/// The error for a request to `what` that the Tailscale API refused with
+/// `status`.
+fn refused(what: &str, status: reqwest::StatusCode, body: &[u8]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{what}: the Tailscale API answered {status}: {}",
+        excerpt(body)
+    )
 }
 
 /// The start of an answer's body, for an error message.
