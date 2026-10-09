@@ -225,11 +225,10 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
         if let Some(error) = &app.cleanup_error {
             fields.push(["CLEANUP ERROR".into(), error.clone()]);
         }
-        let next = app.cleanup_retry_remaining_ms.map_or_else(
-            || "no retry scheduled".into(),
-            |remaining| format!("retry in {}", super::duration(remaining.div_ceil(1000))),
-        );
-        fields.push(["CLEANUP RETRY".into(), next]);
+        fields.push([
+            "CLEANUP RETRY".into(),
+            super::cleanup_retry(app.cleanup_retry_remaining_ms),
+        ]);
     }
     let apps = std::slice::from_ref(&app);
     print!("{}\n{}", super::table(&fields), super::node_table(apps));
@@ -266,10 +265,7 @@ async fn delete(socket: &Path, timeout: Duration, name: &str, yes: bool) -> anyh
     }
     let deleted = match raw_request(socket, timeout, Method::DELETE, &path, None).await {
         Ok((StatusCode::NO_CONTENT, _)) => Ok(()),
-        Ok((status, body)) => Err(anyhow::anyhow!(
-            "organismd answered {status}: {}",
-            String::from_utf8_lossy(&body)
-        )),
+        Ok((status, body)) => Err(super::answered(status, &body)),
         Err(error) => Err(error),
     };
     if let Err(error) = deleted {
@@ -304,15 +300,12 @@ async fn deletion_state(socket: &Path, timeout: Duration, path: &str) -> String 
         state.push_str(&format!("; cleanup failed: {error}"));
     }
     if let Some(remaining) = app.cleanup_retry_remaining_ms {
-        state.push_str(&format!(
-            "; retry in {}",
-            super::duration(remaining.div_ceil(1000))
-        ));
+        state.push_str(&format!("; {}", super::retry_in(remaining)));
     }
     state
 }
 
-fn app_path(name: &str) -> String {
+pub(super) fn app_path(name: &str) -> String {
     format!("/apps/{}", utf8_percent_encode(name, NON_ALPHANUMERIC))
 }
 
@@ -323,14 +316,7 @@ async fn request(
     path: &str,
     body: Option<Value>,
 ) -> anyhow::Result<Bytes> {
-    let (status, body) = raw_request(socket, timeout, method, path, body).await?;
-    if !status.is_success() {
-        bail!(
-            "organismd answered {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
-    }
-    Ok(body)
+    super::success(raw_request(socket, timeout, method, path, body).await?)
 }
 
 async fn raw_request(

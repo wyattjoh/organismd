@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt as _;
-use hyper::Method;
+use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::net::UnixStream;
@@ -153,7 +153,7 @@ enum Frame {
 /// its output here as it arrives, and returns celld's exit code.
 pub async fn celld(socket: &Path, app: &str, args: Vec<String>) -> anyhow::Result<i32> {
     let body = json!({ "args": args }).to_string().into();
-    let path = format!("/apps/{app}/celld");
+    let path = format!("{}/celld", apps::app_path(app));
     let response = crate::http::send(
         connect(socket).await?,
         Method::POST,
@@ -166,10 +166,7 @@ pub async fn celld(socket: &Path, app: &str, args: Vec<String>) -> anyhow::Resul
     let mut body = response.into_body();
     if !status.is_success() {
         let body = body.collect().await?.to_bytes();
-        bail!(
-            "organismd answered {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
+        return Err(answered(status, &body));
     }
     let mut pending = Vec::new();
     while let Some(frame) = body.frame().await {
@@ -208,14 +205,24 @@ async fn connect(socket: &Path) -> anyhow::Result<UnixStream> {
 
 async fn get(socket: &Path, path: &str) -> anyhow::Result<bytes::Bytes> {
     let stream = connect(socket).await?;
-    let (status, body) = crate::http::request(stream, Method::GET, "organismd", path, None).await?;
+    success(crate::http::request(stream, Method::GET, "organismd", path, None).await?)
+}
+
+/// The body of a successful answer from organismd, else an error naming
+/// the answer.
+fn success((status, body): (StatusCode, bytes::Bytes)) -> anyhow::Result<bytes::Bytes> {
     if !status.is_success() {
-        bail!(
-            "organismd answered {status}: {}",
-            String::from_utf8_lossy(&body)
-        );
+        return Err(answered(status, &body));
     }
     Ok(body)
+}
+
+/// The error for an answer from organismd that wasn't the one asked for.
+fn answered(status: StatusCode, body: &[u8]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "organismd answered {status}: {}",
+        String::from_utf8_lossy(body)
+    )
 }
 
 /// How many characters of a Version the table shows.
@@ -259,10 +266,7 @@ fn render(status: &Status) -> String {
         .filter(|app| app.deleting)
         .filter_map(|app| {
             let error = app.cleanup_error.as_ref()?;
-            let next = app.cleanup_retry_remaining_ms.map_or_else(
-                || "no retry scheduled".to_string(),
-                |remaining| format!("retry in {}", duration(remaining.div_ceil(1000))),
-            );
+            let next = cleanup_retry(app.cleanup_retry_remaining_ms);
             Some(format!("{}: cleanup failed: {error}; {next}\n", app.name))
         })
         .collect();
@@ -361,13 +365,10 @@ fn node_table(apps: &[App]) -> String {
                 node.public_port.to_string(),
                 optional(node.internal_port),
                 state(node, app.version.is_some()),
-                node.uptime_seconds
-                    .map_or_else(|| "-".to_string(), duration),
+                optional(node.uptime_seconds.map(duration)),
                 node.restarts.to_string(),
                 optional(celld.and_then(|celld| celld.owned_cells)),
-                celld
-                    .and_then(|celld| celld.rss_bytes)
-                    .map_or_else(|| "-".to_string(), mebibytes),
+                optional(celld.and_then(|celld| celld.rss_bytes).map(mebibytes)),
             ]);
         }
     }
@@ -418,8 +419,8 @@ fn state(node: &Node, deployed: bool) -> String {
     if let Some(backoff) = &node.backoff {
         return format!(
             "restarting in {} (backoff {})",
-            duration(backoff.remaining_ms.div_ceil(1000)),
-            duration(backoff.delay_ms.div_ceil(1000))
+            duration_ms(backoff.remaining_ms),
+            duration_ms(backoff.delay_ms)
         );
     }
     match node.exit_code {
@@ -439,6 +440,22 @@ fn duration(seconds: u64) -> String {
         3600..86400 => format!("{}h{}m", seconds / 3600, seconds % 3600 / 60),
         _ => format!("{}d{}h", seconds / 86400, seconds % 86400 / 3600),
     }
+}
+
+/// A span of milliseconds, rounded up to whole seconds.
+fn duration_ms(milliseconds: u64) -> String {
+    duration(milliseconds.div_ceil(1000))
+}
+
+/// When a deleting App's cleanup is retried, `remaining` milliseconds from
+/// now.
+fn retry_in(remaining: u64) -> String {
+    format!("retry in {}", duration_ms(remaining))
+}
+
+/// When a deleting App's cleanup is retried, if it is.
+fn cleanup_retry(remaining: Option<u64>) -> String {
+    remaining.map_or_else(|| "no retry scheduled".to_string(), retry_in)
 }
 
 fn mebibytes(bytes: u64) -> String {
