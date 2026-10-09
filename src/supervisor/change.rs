@@ -58,11 +58,10 @@ impl Supervisor {
             }
             let view = supervisor.live_entry(&name, |entry| entry.view())?;
             let view = supervisor.with_service(view);
-            state::check(claim.as_ref()).await.map_err(|refused| match refused {
-                Error::Conflict(why) => Error::Conflict(format!(
+            state::check(claim.as_ref()).await.map_err(|refused| {
+                refused.map_conflict(|why| format!(
                     "the change to App {name} is recorded and rolled out, but its Stack lease was lost before it finished: {why}"
-                )),
-                refused => refused,
+                ))
             })?;
             Ok(view)
         })

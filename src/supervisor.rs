@@ -1058,11 +1058,10 @@ impl Supervisor {
         self.publish_services();
         // The App is gone either way; the answer says whether the deploy
         // that asked still held its lease.
-        state::check(claim.as_ref()).await.map_err(|refused| match refused {
-            Error::Conflict(why) => Error::Conflict(format!(
+        state::check(claim.as_ref()).await.map_err(|refused| {
+            refused.map_conflict(|why| format!(
                 "App {name} was deleted, but the delete's Stack lease was lost before it finished: {why}"
-            )),
-            refused => refused,
+            ))
         })
     }
 
@@ -1640,6 +1639,22 @@ impl Error {
                 message.clone()
             }
             Self::Internal(error) => format!("{error:#}"),
+        }
+    }
+
+    /// A conflict reworded by `reword`; any other error as it is.
+    fn map_conflict(self, reword: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Conflict(why) => Self::Conflict(reword(why)),
+            other => other,
+        }
+    }
+
+    /// An internal error with `context` added; any other error as it is.
+    fn context(self, context: String) -> Self {
+        match self {
+            Self::Internal(error) => Self::Internal(error.context(context)),
+            other => other,
         }
     }
 }

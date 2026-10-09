@@ -191,12 +191,7 @@ impl Supervisor {
         let version = self
             .deploy(name, &artifact, claim.as_ref())
             .await
-            .map_err(|failure| match failure {
-                Error::Internal(error) => {
-                    Error::Internal(error.context(format!("Commit Artifact {id} to App {name}")))
-                }
-                failure => failure,
-            })?;
+            .map_err(|failure| failure.context(format!("Commit Artifact {id} to App {name}")))?;
 
         // The Deployment is the App's now, whether or not every Node adopts it.
         // A record that can't be written fails the Commit: the Deployment
@@ -211,20 +206,18 @@ impl Supervisor {
         let recorded = self.write_record(&record, None, record.clone()).await;
         self.converge(name, &version).await?;
         self.changed.notify_one();
-        recorded.map_err(|failure| match failure {
-            Error::Internal(error) => Error::Internal(error.context(format!(
+        recorded.map_err(|failure| {
+            failure.context(format!(
                 "record Version {version} of App {name} in the Registry"
-            ))),
-            failure => failure,
+            ))
         })?;
         // A deploy that lost its lease revokes nothing; the next Commit or a
         // cleanup does. Checked again once the cleanup is done, since its
         // reads and waits come between this check and the answer.
-        let lost = |refused| match refused {
-            Error::Conflict(why) => Error::Conflict(format!(
+        let lost = |refused: Error| {
+            refused.map_conflict(|why| format!(
                 "App {name} now serves Version {version}, but the Commit's Stack lease was lost before it finished: {why}"
-            )),
-            refused => refused,
+            ))
         };
         claimed().await.map_err(lost)?;
         let revoke_pending = self.revoke_superseded_tokens(name).await.is_err();
