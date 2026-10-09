@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 
-use super::{AppView, Deletion, Error, Roll, Supervisor, remove_dir, replaced, start_failed};
+use super::{
+    AppView, Error, Roll, Supervisor, live_in, live_in_mut, remove_dir, replaced, start_failed,
+};
 use crate::app::{App, Patch};
 use crate::celld::{Node, Shutdown, log_line};
 use crate::registry::Record;
@@ -86,10 +88,7 @@ impl Supervisor {
         // delete can replace the App from here on.
         let (managed_by, fallback) = {
             let apps = self.apps.lock().unwrap();
-            let entry = apps
-                .get(name)
-                .filter(|entry| entry.deletion == Deletion::Live)
-                .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+            let entry = live_in(&apps, name)?;
             if entry.created != created {
                 return Err(replaced(name));
             }
@@ -98,10 +97,7 @@ impl Supervisor {
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let record = {
             let apps = self.apps.lock().unwrap();
-            let entry = apps
-                .get(name)
-                .filter(|entry| entry.deletion == Deletion::Live)
-                .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+            let entry = live_in(&apps, name)?;
             let app = patch
                 .apply(&entry.app)
                 .validated()
@@ -272,14 +268,13 @@ impl Supervisor {
             let mut apps = self.apps.lock().unwrap();
             // The record names the new Node now, so it is the App's even if
             // organismd started stopping meanwhile.
-            let entry = live_in(&apps, name)?;
+            let entry = live_in_mut(&mut apps, name)?;
             let held = (entry.roll.as_ref())
                 .and_then(|roll| roll.node.as_ref())
                 .is_some_and(|node| Arc::ptr_eq(node, incoming));
             if !held {
                 return Err(Error::Conflict(format!("App {name} changed meanwhile")));
             }
-            let entry = apps.get_mut(name).expect("live");
             entry.app = record.app;
             entry.roll = None;
             entry.generation = incoming.generation;
@@ -414,17 +409,4 @@ fn outdated(node: &Node, wanted: &[(String, String)], exact: Limits) -> bool {
             }
         });
     own(&node.env) != own(wanted) || moved
-}
-
-fn live_in<'a>(
-    apps: &'a std::collections::BTreeMap<String, super::Entry>,
-    name: &str,
-) -> Result<&'a super::Entry, Error> {
-    let entry = apps
-        .get(name)
-        .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
-    if entry.deletion != Deletion::Live {
-        return Err(Error::Conflict(format!("App {name} is being deleted")));
-    }
-    Ok(entry)
 }

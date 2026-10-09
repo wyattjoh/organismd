@@ -3,7 +3,7 @@
 //! (`CELLD_MAX_RSS_MB`), so a Node whose limit can't hold the largest
 //! container and celld itself would shed its cells for good.
 
-use super::{Error, Supervisor, live, node_setting, resources};
+use super::{Error, Supervisor, live, node_setting, not_found, resources};
 use crate::artifact::{Artifact, NODE_HEADROOM_MB};
 
 impl Supervisor {
@@ -21,9 +21,7 @@ impl Supervisor {
         };
         let memory = {
             let apps = self.apps.lock().unwrap();
-            let entry = apps
-                .get(name)
-                .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+            let entry = apps.get(name).ok_or_else(|| not_found(name))?;
             let share = resources::of(&self.budget, &live(&apps).collect::<Vec<_>>(), &entry.app)
                 .map_err(Error::Conflict)?;
             entry

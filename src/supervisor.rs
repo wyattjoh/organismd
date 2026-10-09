@@ -1040,7 +1040,7 @@ impl Supervisor {
             .unwrap()
             .get(name)
             .map(|entry| (entry.managed_by.clone(), entry.created))
-            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+            .ok_or_else(|| not_found(name))?;
         if let Some(expected) = expected_created {
             check_delete_target(name, expected, created)?;
         }
@@ -1048,9 +1048,7 @@ impl Supervisor {
         let (commit, operators, pending, uncertain) = {
             let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;
-            let entry = apps
-                .get_mut(name)
-                .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+            let entry = apps.get_mut(name).ok_or_else(|| not_found(name))?;
             // The App checked above, not one created again under its name
             // meanwhile; once it is deleting, no other can take its name.
             check_delete_target(name, created, entry.created)?;
@@ -1088,7 +1086,7 @@ impl Supervisor {
             record.deleting = pending;
             (record, entry.node.clone())
         }) else {
-            return Err(Error::NotFound(format!("App {name} does not exist")));
+            return Err(not_found(name));
         };
         // First, so a daemon that dies part-way finishes the delete when it
         // restarts rather than restoring the App against a partial Prefix.
@@ -1362,7 +1360,7 @@ impl Supervisor {
     /// Issues an App token that fetches the App's secrets.
     pub async fn issue_token(&self, name: &str) -> Result<Issued, Error> {
         let held = self.broker_lock(name).await?;
-        self.check_live(name)?;
+        self.live_entry(name, |_| ())?;
         self.secrets
             .issue(&held, name, false)
             .await
@@ -1372,7 +1370,7 @@ impl Supervisor {
     /// Revokes the App token `id`, which fetches nothing from then on.
     pub async fn revoke_token(&self, name: &str, id: &str) -> Result<(), Error> {
         let held = self.broker_lock(name).await?;
-        self.check_live(name)?;
+        self.live_entry(name, |_| ())?;
         match self.secrets.revoke(&held, name, id).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::NotFound(format!("App {name} has no App token {id}"))),
@@ -1391,19 +1389,15 @@ impl Supervisor {
         name: &str,
         token: &str,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
-        if !secrets::well_formed(token) || self.check_live(name).is_err() {
+        if !secrets::well_formed(token) || self.live_entry(name, |_| ()).is_err() {
             return Ok(None);
         }
         let fetch = async {
             let held = self.secrets.lock(name).await;
-            if self.check_live(name).is_err() {
+            let Ok(created) = self.live_entry(name, |entry| entry.created) else {
                 return Ok(None);
-            }
-            let created = self.live_entry(name, |entry| entry.created).ok();
-            match created {
-                Some(created) => self.secrets.fetch(&held, name, created, token).await,
-                None => Ok(None),
-            }
+            };
+            self.secrets.fetch(&held, name, created, token).await
         };
         tokio::time::timeout(FETCH_TIMEOUT, fetch)
             .await
@@ -1423,15 +1417,11 @@ impl Supervisor {
         Ok(self.secrets.lock(name).await)
     }
 
-    /// Refuses an App that doesn't exist or is being deleted.
-    fn check_live(&self, name: &str) -> Result<(), Error> {
-        match self.apps.lock().unwrap().get(name) {
-            None => Err(Error::NotFound(format!("App {name} does not exist"))),
-            Some(entry) if entry.deletion != Deletion::Live => {
-                Err(Error::Conflict(format!("App {name} is being deleted")))
-            }
-            Some(_) => Ok(()),
-        }
+    /// Runs `read` on the App's entry, failing when the App doesn't exist or
+    /// is being deleted.
+    fn live_entry<T>(&self, name: &str, read: impl FnOnce(&mut Entry) -> T) -> Result<T, Error> {
+        let mut apps = self.apps.lock().unwrap();
+        Ok(read(live_in_mut(&mut apps, name)?))
     }
 
     /// Starts a celld operator command against the App's Fleet.
@@ -1441,12 +1431,7 @@ impl Supervisor {
         // Under the lock `close` sets it with, so a command either starts
         // before a fence cancels every App's commands or not at all.
         self.refuse_while_closing()?;
-        let entry = apps
-            .get(name)
-            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
-        if entry.deletion != Deletion::Live {
-            return Err(Error::Conflict(format!("App {name} is being deleted")));
-        }
+        let entry = live_in(&apps, name)?;
         let child = self
             .celld
             .operator(&self.fleet_bucket(name), args)
@@ -1798,7 +1783,7 @@ fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
 fn delete_target(apps: &BTreeMap<String, Entry>, name: &str) -> Result<u64, Error> {
     apps.get(name)
         .map(|entry| entry.created)
-        .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))
+        .ok_or_else(|| not_found(name))
 }
 
 fn check_delete_target(name: &str, expected: u64, current: u64) -> Result<(), Error> {
@@ -1806,6 +1791,28 @@ fn check_delete_target(name: &str, expected: u64, current: u64) -> Result<(), Er
         return Err(replaced(name));
     }
     Ok(())
+}
+
+fn not_found(name: &str) -> Error {
+    Error::NotFound(format!("App {name} does not exist"))
+}
+
+/// The App's entry, refused when the App doesn't exist or is being deleted.
+fn live_in<'a>(apps: &'a BTreeMap<String, Entry>, name: &str) -> Result<&'a Entry, Error> {
+    let entry = apps.get(name).ok_or_else(|| not_found(name))?;
+    if entry.deletion != Deletion::Live {
+        return Err(Error::Conflict(format!("App {name} is being deleted")));
+    }
+    Ok(entry)
+}
+
+/// [`live_in`], for changing the entry.
+fn live_in_mut<'a>(
+    apps: &'a mut BTreeMap<String, Entry>,
+    name: &str,
+) -> Result<&'a mut Entry, Error> {
+    live_in(apps, name)?;
+    Ok(apps.get_mut(name).expect("live"))
 }
 
 fn replaced(name: &str) -> Error {

@@ -10,7 +10,7 @@ use anyhow::{Context, anyhow};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Error, Supervisor, replaced};
+use super::{Error, Supervisor, not_found, replaced};
 use crate::artifact::{self, Artifact};
 use crate::celld::log_line;
 use crate::lease;
@@ -403,7 +403,7 @@ impl Supervisor {
             .unwrap()
             .get(name)
             .map(|entry| (entry.version.clone(), entry.artifact.clone()))
-            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
+            .ok_or_else(|| not_found(name))?;
         let Some(id) = artifact else {
             return Ok(CommittedConfig {
                 version,
@@ -498,22 +498,5 @@ impl Supervisor {
             }
             tokio::time::sleep(CONVERGE_POLL).await;
         }
-    }
-
-    /// Runs `read` on the App's entry, failing when the App doesn't exist or
-    /// is being deleted.
-    pub(super) fn live_entry<T>(
-        &self,
-        name: &str,
-        read: impl FnOnce(&mut super::Entry) -> T,
-    ) -> Result<T, Error> {
-        let mut apps = self.apps.lock().unwrap();
-        let entry = apps
-            .get_mut(name)
-            .ok_or_else(|| Error::NotFound(format!("App {name} does not exist")))?;
-        if entry.deletion != super::Deletion::Live {
-            return Err(Error::Conflict(format!("App {name} is being deleted")));
-        }
-        Ok(read(entry))
     }
 }
