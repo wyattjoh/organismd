@@ -176,9 +176,6 @@ fn nonce() -> anyhow::Result<String> {
     Ok(crate::token::hex(&bytes))
 }
 
-/// Whether a Registry write failed because the record changed under it.
-pub use crate::bucket::lost_race as changed;
-
 fn record_path(name: &str) -> Path {
     Path::from(format!("{APPS}/{name}.json"))
 }

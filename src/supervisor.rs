@@ -29,7 +29,7 @@ use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown, log_line};
 use crate::config::{Budget, PortRange};
 use crate::lease;
-use crate::registry::{self, Record, Registry};
+use crate::registry::{Record, Registry};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
 use crate::tailscale::{AppService, ServiceView, Tailscaled};
@@ -704,7 +704,7 @@ impl Supervisor {
         let previous = stored.clone();
         let what = format!("the Registry record of App {name} was written");
         let written = state::fence(claim, &what, async {
-            (self.registry.put(record, stored).await).map_err(|error| match registry::changed(&error) {
+            (self.registry.put(record, stored).await).map_err(|error| match crate::bucket::lost_race(&error) {
                 true => Error::Conflict(format!(
                     "the Registry record of App {name} changed while it was being written; try again"
                 )),
