@@ -86,16 +86,16 @@ const NODEJS_COMPAT_V2_DATE = "2024-09-23";
  * The Worker's compatibility settings, with Alchemy's default date and its
  * default `nodejs_compat` flag.
  *
- * @param compatibility - The Worker's `compatibility` prop.
+ * @param declared - The Worker's `compatibility` prop.
  * @param external - Whether the Worker is an ordinary module Worker.
  * @returns The date and flags to build and deploy with.
  */
 export const compatibility = (
-  compatibility: { date?: string; flags?: string[] } | undefined,
+  declared: { date?: string; flags?: string[] } | undefined,
   external: boolean,
 ) => {
-  const date = compatibility?.date ?? DEFAULT_COMPATIBILITY_DATE;
-  const flags = compatibility?.flags ?? [];
+  const date = declared?.date ?? DEFAULT_COMPATIBILITY_DATE;
+  const flags = declared?.flags ?? [];
   const nodejsCompat =
     flags.includes("no_nodejs_compat") ||
     flags.includes("nodejs_compat") ||

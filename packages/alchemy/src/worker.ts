@@ -64,36 +64,30 @@ type Props = Cloudflare.WorkerProps & {
 };
 
 /**
- * Refuses props an Organism can't deploy yet, so the plan fails before
- * anything is written.
+ * Fails with `refusal`, naming the Worker, unless it is `undefined`.
  */
-const validateProps = (fqn: string, props: Props) => {
-  const refusal = workerPropsRefusal(props);
-  return refusal === undefined ? Effect.void : refuse(fqn, refusal);
-};
+const refuseIf = (fqn: string, refusal: string | undefined) =>
+  refusal === undefined ? Effect.void : refuse(fqn, refusal);
 
 /**
- * Refuses binding data an Organism can't deploy, naming the binding or
- * class. `previousClasses` are the Durable Object classes the Worker hosted
+ * Refuses props, binding data or env values an Organism can't deploy, so the
+ * plan fails before anything is written, naming the prop, binding, class or
+ * value. `previousClasses` are the Durable Object classes the Worker hosted
  * before, none of which may go away.
  */
-const validateBindings = (
+const validate = (
   fqn: string,
+  props: Props,
   rows: readonly BindingRow[],
   script: string | undefined,
   previousClasses: readonly string[],
-) => {
-  const refusal = refusalOf(rows, { script, previousClasses });
-  return refusal === undefined ? Effect.void : refuse(fqn, refusal);
-};
-
-/**
- * Refuses env values an Organism can't deploy, naming the value.
- */
-const validateEnv = (fqn: string, props: Props, rows: readonly BindingRow[]) => {
-  const refusal = envRefusal(workerEnv(props.env, rows));
-  return refusal === undefined ? Effect.void : refuse(fqn, refusal);
-};
+) =>
+  refuseIf(
+    fqn,
+    workerPropsRefusal(props) ??
+      refusalOf(rows, { script, previousClasses }) ??
+      envRefusal(workerEnv(props.env, rows)),
+  );
 
 /**
  * Refuses a Container image that names one of the files organismd
@@ -196,12 +190,36 @@ const scriptName = (
   instanceId: string,
   props: Props,
   output: WorkerAttributes | undefined,
-): Effect.Effect<string | undefined, never, any> =>
-  props.name !== undefined
-    ? Effect.succeed(isResolved(props.name) ? props.name : undefined)
-    : output !== undefined
-      ? Effect.succeed(output.workerName)
-      : defaultScriptName(id, instanceId);
+): Effect.Effect<
+  string | undefined,
+  never,
+  Effect.Services<ReturnType<typeof defaultScriptName>>
+> => {
+  if (props.name !== undefined) {
+    return Effect.succeed(isResolved(props.name) ? props.name : undefined);
+  }
+  if (output !== undefined) {
+    return Effect.succeed(output.workerName);
+  }
+  return defaultScriptName(id, instanceId);
+};
+
+/**
+ * The Worker's script name as {@link scriptName} gives it, with the
+ * normalized physical name in place of a pinned name that isn't resolved
+ * yet. Props that are resolved always give their own name.
+ */
+const knownScriptName = (
+  id: string,
+  instanceId: string,
+  props: Props,
+  output: WorkerAttributes | undefined,
+) =>
+  scriptName(id, instanceId, props, output).pipe(
+    Effect.flatMap((name) =>
+      name === undefined ? defaultScriptName(id, instanceId) : Effect.succeed(name),
+    ),
+  );
 
 /**
  * What Alchemy last recorded for the resource `fqn`: its attributes once a
@@ -339,6 +357,35 @@ const assetsHash = (built: Built) =>
         .digest("hex");
 
 /**
+ * The Worker's synthetic attributes (ADR 0003) under the script name `name`,
+ * with `durableObjectNamespaces` mapping each class `rows` host to its
+ * namespace.
+ */
+const attributesOf = (
+  name: string,
+  rows: readonly BindingRow[],
+  accountId: string,
+  { tags, crons, hash, secrets }: Pick<WorkerAttributes, "tags" | "crons" | "hash" | "secrets">,
+): WorkerAttributes => ({
+  workerId: name,
+  workerName: name,
+  namespace: undefined,
+  logpush: undefined,
+  url: undefined,
+  urls: [],
+  domain: undefined,
+  tags,
+  durableObjectNamespaces: Object.fromEntries(
+    hostedClasses(rows, name).map((className) => [className, `${name}:${className}`]),
+  ),
+  accountId,
+  routes: [],
+  crons,
+  hash,
+  secrets,
+});
+
+/**
  * The plan for a Worker that changes. Its `workerName` never changes in
  * place, but it stays out of the stable attributes here, so every resource
  * reading it, such as its Queue Consumers, plans an update too and is
@@ -377,9 +424,7 @@ export const WorkerLive = () =>
           const props = olds as Props;
           const rows = (stack.bindings[fqn] ?? []) as BindingRow[];
           const script = yield* scriptName(id, instanceId, props, output);
-          yield* validateProps(fqn, props);
-          yield* validateBindings(fqn, rows, script, classesOf(output));
-          yield* validateEnv(fqn, props, rows);
+          yield* validate(fqn, props, rows, script, classesOf(output));
           const built = yield* build(fqn, props, rows);
           const site = props.assets === undefined ? undefined : yield* readSiteAssets(props.assets);
           yield* validateImages(
@@ -393,14 +438,18 @@ export const WorkerLive = () =>
           yield* refuseUnsupported();
           const rows = newBindings as BindingRow[];
           if (!isResolved(news)) {
-            yield* validateBindings(fqn, rows, output?.workerName, classesOf(output));
+            yield* refuseIf(
+              fqn,
+              refusalOf(rows, {
+                script: output?.workerName,
+                previousClasses: classesOf(output),
+              }),
+            );
             return UPDATE;
           }
           const props = news as Props;
-          const script = (yield* scriptName(id, instanceId, props, output)) as string;
-          yield* validateProps(fqn, props);
-          yield* validateBindings(fqn, rows, script, classesOf(output));
-          yield* validateEnv(fqn, props, rows);
+          const script = yield* knownScriptName(id, instanceId, props, output);
+          yield* validate(fqn, props, rows, script, classesOf(output));
           // A Container whose settings aren't known yet changes the Worker
           // once they are.
           if (!isResolved(newBindings) || pendingContainers(rows).length > 0) {
@@ -425,40 +474,21 @@ export const WorkerLive = () =>
         // Alchemy reconciles the Worker once the Container's attributes are
         // known.
         precreate: Effect.fn(function* ({ id, instanceId, news, bindings }) {
-          const name =
-            (yield* scriptName(id, instanceId, news as Props, undefined)) ??
-            (yield* defaultScriptName(id, instanceId));
-          return {
-            workerId: name,
-            workerName: name,
-            namespace: undefined,
-            logpush: undefined,
-            url: undefined,
-            urls: [],
-            domain: undefined,
+          const name = yield* knownScriptName(id, instanceId, news as Props, undefined);
+          return attributesOf(name, bindings as BindingRow[], yield* client.organismId(), {
             tags: undefined,
-            durableObjectNamespaces: Object.fromEntries(
-              hostedClasses(bindings as BindingRow[], name).map((className) => [
-                className,
-                `${name}:${className}`,
-              ]),
-            ),
-            accountId: yield* client.organismId(),
-            routes: [],
             crons: [],
             hash: undefined,
             secrets: undefined,
-          } satisfies WorkerAttributes;
+          });
         }),
         reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, bindings, output }) {
           const props = news as Props;
           const rows = bindings as BindingRow[];
-          const name = (yield* scriptName(id, instanceId, props, output)) as string;
+          const name = yield* knownScriptName(id, instanceId, props, output);
           // The plan checked these already; nothing unsupported is staged
           // even if a binding changed after planning.
-          yield* validateProps(fqn, props);
-          yield* validateBindings(fqn, rows, name, classesOf(output));
-          yield* validateEnv(fqn, props, rows);
+          yield* validate(fqn, props, rows, name, classesOf(output));
           const secrets = workerEnv(props.env, rows).secrets;
           const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
           if (consumers === undefined) {
@@ -478,20 +508,8 @@ export const WorkerLive = () =>
             yield* stageAssets(client, built.site);
           }
           const artifact = pending ? undefined : yield* client.stage(built.artifact);
-          const attributes: WorkerAttributes = {
-            workerId: name,
-            workerName: name,
-            namespace: undefined,
-            logpush: undefined,
-            url: undefined,
-            urls: [],
-            domain: undefined,
+          return attributesOf(name, rows, yield* client.organismId(), {
             tags: props.tags,
-            durableObjectNamespaces: Object.fromEntries(
-              hostedClasses(rows, name).map((className) => [className, `${name}:${className}`]),
-            ),
-            accountId: yield* client.organismId(),
-            routes: [],
             crons: cronsOf(props, rows),
             hash:
               artifact === undefined
@@ -505,8 +523,7 @@ export const WorkerLive = () =>
             // The App hands these to organismd's secret broker; they never
             // reach the Artifact.
             secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
-          };
-          return attributes;
+          });
         }),
         // Staged Artifacts are content-addressed and shared, so nothing is
         // deleted; the App's delete removes the Deployment.
