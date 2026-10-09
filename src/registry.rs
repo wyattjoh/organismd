@@ -196,11 +196,8 @@ impl Registry {
 }
 
 fn nonce() -> anyhow::Result<String> {
-    let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| std::io::Read::read_exact(&mut random, &mut bytes))
-        .context("generate a Registry record nonce")?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    let bytes = crate::token::random::<16>().context("generate a Registry record nonce")?;
+    Ok(crate::token::hex(&bytes))
 }
 
 /// Whether a Registry write failed because the record changed under it.

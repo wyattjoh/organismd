@@ -159,10 +159,7 @@ fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
 /// the data directory, whose depth could overflow `sun_path`; refused when
 /// even this path would.
 pub fn socket_path(data_dir: &Path) -> anyhow::Result<PathBuf> {
-    let hash: String = Sha256::digest(data_dir.as_os_str().as_bytes())[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = crate::token::hex(&Sha256::digest(data_dir.as_os_str().as_bytes())[..8]);
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);

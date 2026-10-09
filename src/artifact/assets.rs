@@ -51,10 +51,7 @@ pub fn key(sha256: &str) -> String {
 
 /// Whether `digest` is a lowercase hex SHA-256, so it is safe in a key.
 pub fn valid_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crate::token::is_sha256_hex(digest)
 }
 
 /// Checks the manifest and the `assets` config against celld's limits and

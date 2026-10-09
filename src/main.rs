@@ -13,6 +13,7 @@ mod secrets;
 mod state;
 mod supervisor;
 mod tailscale;
+mod token;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

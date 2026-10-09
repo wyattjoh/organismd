@@ -337,10 +337,7 @@ impl Config {
             self.region,
             self.bucket
         );
-        Sha256::digest(bucket.as_bytes())[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::token::hex(&Sha256::digest(bucket.as_bytes())[..16])
     }
 
     fn validate(&self) -> anyhow::Result<()> {

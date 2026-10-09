@@ -4,14 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Context, anyhow, bail};
-use futures::{StreamExt as _, TryStreamExt as _};
-use sha2::{Digest as _, Sha256};
-
 use super::{Error, Supervisor};
 use crate::artifact::assets::{self, Asset};
 use crate::artifact::{self, Artifact};
 use crate::state::{self, Claim};
+use crate::token::sha256_hex;
+use anyhow::{Context, anyhow, bail};
+use futures::{StreamExt as _, TryStreamExt as _};
 
 /// How many asset bodies are checked or fetched from the bucket at once.
 const CONCURRENCY: usize = 16;
@@ -40,7 +39,7 @@ impl Supervisor {
                 assets::MAX_FILE_BYTES / 1024 / 1024
             )));
         }
-        let actual = hex(&Sha256::digest(&body));
+        let actual = sha256_hex(&body);
         if actual != digest {
             return Err(Error::Invalid(format!(
                 "the body's SHA-256 is {actual}, not {digest}"
@@ -141,7 +140,7 @@ impl Supervisor {
                         .await
                         .with_context(|| format!("read asset {digest}"))?
                         .ok_or_else(|| anyhow!("asset body {digest} is no longer staged"))?;
-                    if hex(&Sha256::digest(&body)) != digest {
+                    if sha256_hex(&body) != digest {
                         bail!("staged asset body {digest} does not match its digest");
                     }
                     for file in files {
@@ -178,8 +177,4 @@ impl Supervisor {
             .await
             .map_err(Error::Internal)
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

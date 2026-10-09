@@ -34,7 +34,6 @@
 //! commit CAS cannot succeed again after lease handoff or identical payloads.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -47,14 +46,13 @@ use object_store::{
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 use tokio::sync::{RwLock, watch};
 
-use crate::api::same_secret;
 use crate::app::ManagedBy;
 use crate::bucket::Bucket;
 use crate::lease::{self, now_ms};
 use crate::supervisor::Error;
+use crate::token::{self, same_secret};
 
 const STATE: &str = "_organism/state";
 const LEASES: &str = "_organism/stack-leases";
@@ -1473,16 +1471,10 @@ fn decode(segment: &str) -> Result<String, Error> {
 }
 
 fn digest(token: &str) -> String {
-    Sha256::digest(token.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    token::sha256_hex(token.as_bytes())
 }
 
 fn new_token() -> anyhow::Result<String> {
-    let mut bytes = [0; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut bytes))
-        .context("generate a fresh State or Stack lease nonce")?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    let bytes = token::random::<32>().context("generate a fresh State or Stack lease nonce")?;
+    Ok(token::hex(&bytes))
 }

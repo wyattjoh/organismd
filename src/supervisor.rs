@@ -1721,8 +1721,7 @@ impl Supervisor {
         let start = match keep {
             Some(port) => port.wrapping_add(1),
             None => {
-                let mut bytes = [0; 2];
-                getrandom::getrandom(&mut bytes).context("read random bytes")?;
+                let bytes = crate::token::random::<2>()?;
                 let span = u32::from(range.last - range.first) + 1;
                 let offset = u32::from(u16::from_ne_bytes(bytes)) % span;
                 range.first + offset as u16

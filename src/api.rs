@@ -86,7 +86,9 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if !presented.is_some_and(|presented| same_secret(presented.as_bytes(), token.as_bytes())) {
+    if !presented
+        .is_some_and(|presented| crate::token::same_secret(presented.as_bytes(), token.as_bytes()))
+    {
         let mut response = error(
             StatusCode::UNAUTHORIZED,
             "a valid bearer token is required".to_string(),
@@ -97,17 +99,6 @@ async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) 
         return response;
     }
     next.run(request).await
-}
-
-/// Compares in time that depends only on the lengths, so a guess can't be
-/// refined byte by byte.
-pub fn same_secret(presented: &[u8], expected: &[u8]) -> bool {
-    presented.len() == expected.len()
-        && presented
-            .iter()
-            .zip(expected)
-            .fold(0, |diff, (a, b)| diff | (a ^ b))
-            == 0
 }
 
 #[derive(Deserialize)]

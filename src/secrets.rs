@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
-use crate::api::same_secret;
 use crate::bucket::Bucket;
 use crate::lease;
+use crate::token::{hex, random, same_secret};
 
 /// The daemon's environment variable holding the age identity
 /// (`AGE-SECRET-KEY-1…`) Brokered secrets are encrypted to.
@@ -543,16 +543,6 @@ fn retired_key(app: &str) -> String {
 
 fn tokens_key(app: &str) -> String {
     format!("{SECRETS}/{app}/tokens.json")
-}
-
-fn random<const N: usize>() -> anyhow::Result<[u8; N]> {
-    let mut bytes = [0; N];
-    getrandom::getrandom(&mut bytes).context("read random bytes")?;
-    Ok(bytes)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]

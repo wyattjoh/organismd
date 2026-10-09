@@ -15,7 +15,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest as _, Sha256};
 
 pub use containers::NODE_HEADROOM_MB;
 
@@ -119,10 +118,7 @@ impl Artifact {
     /// keys serialize in sorted order.
     pub fn id(&self) -> String {
         let json = serde_json::to_vec(self).expect("an Artifact serializes");
-        Sha256::digest(&json)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        crate::token::sha256_hex(&json)
     }
 
     /// The Artifact with `vars` added to its Worker vars. A name the Artifact
@@ -182,10 +178,7 @@ pub fn key(id: &str) -> String {
 
 /// Whether `id` could be an Artifact id, so it is safe inside a bucket key.
 pub fn valid_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    crate::token::is_sha256_hex(id)
 }
 
 /// A relative path whose every component is a plain file or directory name.
