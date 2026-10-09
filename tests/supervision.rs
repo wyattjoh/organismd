@@ -3,21 +3,15 @@
 
 mod harness;
 
-use std::io::{Read as _, Write as _};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, free_port, wait_until};
+use harness::{
+    Daemon, DaemonConfig, Harness, counter, free_port, signal, try_http_get, wait_until,
+};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn create(daemon: &Daemon, app: Value) -> Value {
-    let (status, body) = daemon.request("POST", "/apps", Some(app.clone()));
-    assert_eq!(status, 201, "create {app}: {body}\n{}", daemon.logs());
-    body
-}
 
 fn update(daemon: &Daemon, name: &str, patch: Value) -> Value {
     let (status, body) = daemon.request("PATCH", &format!("/apps/{name}"), Some(patch.clone()));
@@ -52,19 +46,12 @@ fn process_env(pid: u64, key: &str) -> Option<String> {
         .find_map(|entry| entry.strip_prefix(&format!("{key}=")).map(str::to_string))
 }
 
-fn kill(pid: u64) {
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
 /// Kills the App's only Node and returns the replacement's pid and how long
 /// it took to start.
 fn crash(daemon: &Daemon, name: &str, restarts: u64) -> (u64, Duration) {
     let pid = pids(&get(daemon, name))[0];
     let killed = Instant::now();
-    kill(pid);
+    signal(pid as u32, libc::SIGKILL);
     let replacement = wait_until("the Node to restart", NODE_TIMEOUT, || {
         let node = get(daemon, name)["nodes"][0].clone();
         (node["pid"].as_u64() != Some(pid) && node["running"] == true).then_some(node)
@@ -78,10 +65,7 @@ fn a_killed_node_restarts_with_backoff() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create(
-        &daemon,
-        json!({ "name": "crashy", "env": { "RUST_LOG": "info" } }),
-    );
+    daemon.create_app_with(json!({ "name": "crashy", "env": { "RUST_LOG": "info" } }));
 
     let (_, first) = crash(&daemon, "crashy", 1);
     assert!(first >= Duration::from_millis(900), "{first:?}");
@@ -103,48 +87,6 @@ fn a_killed_node_restarts_with_backoff() {
     assert_eq!(process_env(pid, "CELLD_NODE").as_deref(), Some("crashy.0"));
 }
 
-/// A Worker that counts requests in one Durable Object per `name`, so a
-/// counter that skips or restarts shows a Durable Object lost or reset.
-fn counter() -> Value {
-    json!({
-        "module": {
-            "name": "worker.js",
-            "content": r#"
-export class Counter {
-  constructor(state) { this.state = state; }
-  async fetch() {
-    const n = ((await this.state.storage.get("n")) ?? 0) + 1;
-    await this.state.storage.put("n", n);
-    return new Response(String(n));
-  }
-}
-export default {
-  fetch(request, env) {
-    const name = new URL(request.url).searchParams.get("name");
-    return env.COUNTER.get(env.COUNTER.idFromName(name)).fetch(request);
-  },
-};
-"#,
-        },
-        "config": {
-            "compatibility_date": "2026-09-01",
-            "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
-            "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }],
-        },
-    })
-}
-
-fn deploy(daemon: &Daemon, name: &str, artifact: Value) {
-    let (status, body) = daemon.request("POST", "/artifacts", Some(artifact));
-    assert_eq!(status, 201, "stage: {body}");
-    let (status, body) = daemon.request(
-        "POST",
-        &format!("/apps/{name}/commit"),
-        Some(json!({ "artifact": body["id"] })),
-    );
-    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
-}
-
 fn rolls(daemon: &Daemon) -> usize {
     daemon
         .logs()
@@ -156,18 +98,14 @@ fn rolls(daemon: &Daemon) -> usize {
 /// The status and body of `GET <path>` on the Node listening on `port`, or
 /// `None` when nothing answers there.
 fn node_get(port: u64, path: &str) -> Option<(u16, String)> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port as u16)).ok()?;
-    stream.set_read_timeout(Some(NODE_TIMEOUT)).ok()?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: node.test\r\nConnection: close\r\n\r\n"
+    let response = try_http_get(
+        &format!("127.0.0.1:{port}"),
+        "node.test",
+        path,
+        Some(NODE_TIMEOUT),
     )
     .ok()?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    let (head, body) = response.split_once("\r\n\r\n")?;
-    let status = head.split(' ').nth(1)?.parse().ok()?;
-    Some((status, body.to_string()))
+    Some((response.status, response.body))
 }
 
 /// The next value of the counter `counter-0` on the Node at `port`.
@@ -183,8 +121,8 @@ fn a_roll_hands_the_apps_durable_objects_to_a_node_of_the_next_generation() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let app = create(&daemon, json!({ "name": "steady" }));
-    deploy(&daemon, "steady", counter());
+    let app = daemon.create_app("steady");
+    daemon.commit_artifact("steady", counter());
     let first = pids(&app)[0];
     let old_port = app["port"].as_u64().unwrap();
     for expected in 1..=3 {
@@ -269,7 +207,7 @@ fn a_roll_that_finds_no_port_keeps_the_old_node_and_config() {
         ..DaemonConfig::default()
     };
     let mut daemon = harness.daemon_with(&bucket, config());
-    let app = create(&daemon, json!({ "name": "stubborn" }));
+    let app = daemon.create_app("stubborn");
     let first = pids(&app)[0];
 
     // The App's Node holds the range's only port, so the next generation
@@ -353,8 +291,8 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
             ..DaemonConfig::default()
         },
     );
-    let app = create(&daemon, json!({ "name": "slow" }));
-    deploy(&daemon, "slow", counter());
+    let app = daemon.create_app("slow");
+    daemon.commit_artifact("slow", counter());
     let first = pids(&app)[0];
     let port = app["port"].as_u64().unwrap();
     assert_eq!(count(&daemon, port), 1);
@@ -434,10 +372,8 @@ fn apps_split_the_host_budget() {
             ..DaemonConfig::default()
         },
     );
-    let pinned = create(
-        &daemon,
-        json!({ "name": "pinned", "memoryMb": 512, "placementWeight": 1 }),
-    );
+    let pinned =
+        daemon.create_app_with(json!({ "name": "pinned", "memoryMb": 512, "placementWeight": 1 }));
     let node = &pinned["nodes"][0];
     assert_eq!(node["memoryMb"], 512, "{pinned}");
     assert_eq!(node["placementWeight"], 1, "{pinned}");
@@ -449,13 +385,13 @@ fn apps_split_the_host_budget() {
     );
 
     // Alone, an App without limits takes the rest.
-    let shared = create(&daemon, json!({ "name": "shared" }));
+    let shared = daemon.create_app("shared");
     assert_eq!(shared["nodes"][0]["memoryMb"], 1536, "{shared}");
     assert_eq!(shared["nodes"][0]["placementWeight"], 63, "{shared}");
 
     // A second one halves it. Creating it never interrupts the first, whose
     // Node takes its new share when it next starts.
-    let other = create(&daemon, json!({ "name": "other" }));
+    let other = daemon.create_app("other");
     assert_eq!(other["nodes"][0]["memoryMb"], 768, "{other}");
     assert_eq!(other["nodes"][0]["placementWeight"], 31, "{other}");
     let node = get(&daemon, "shared")["nodes"][0].clone();
@@ -506,7 +442,7 @@ fn refuses_env_keys_organism_controls() {
     }
     assert!(bucket.keys("_organism/apps").is_empty());
 
-    create(&daemon, json!({ "name": "tuned" }));
+    daemon.create_app("tuned");
     let (status, body) = daemon.request(
         "PATCH",
         "/apps/tuned",
@@ -522,10 +458,8 @@ fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    let app = create(
-        &first,
-        json!({ "name": "grow", "memoryMb": 256, "placementWeight": 1 }),
-    );
+    let app =
+        first.create_app_with(json!({ "name": "grow", "memoryMb": 256, "placementWeight": 1 }));
     let original = pids(&app)[0];
 
     // Raising the App's own limits rolls them out, though the share grows.
@@ -583,10 +517,7 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
             ..DaemonConfig::default()
         },
     );
-    let app = create(
-        &daemon,
-        json!({ "name": "clean", "env": { "GREETING": "hello" } }),
-    );
+    let app = daemon.create_app_with(json!({ "name": "clean", "env": { "GREETING": "hello" } }));
     let pid = pids(&app)[0];
 
     for key in [

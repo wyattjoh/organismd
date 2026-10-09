@@ -14,18 +14,23 @@ mod daemon;
 mod process;
 mod proxy;
 mod tailscale;
+mod workers;
 
 #[allow(unused_imports)]
 pub use celld::GatedCelld;
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
-pub use daemon::{Daemon, DaemonConfig, http_get};
+pub use daemon::{Daemon, DaemonConfig, HttpResponse, http_get, try_http_get};
 #[allow(unused_imports)]
-pub use process::{child_pids, process_alive, process_args, process_environ, process_state};
+pub use process::{
+    child_pids, process_alive, process_args, process_environ, process_state, signal,
+};
 #[allow(unused_imports)]
 pub use proxy::Proxy;
 #[allow(unused_imports)]
 pub use tailscale::{ACCESS_TOKEN, CLIENT_SECRET, FakeTailscaleApi, FakeTailscaled, which};
+#[allow(unused_imports)]
+pub use workers::{counter, greeter};
 
 use std::env;
 use std::io::Write as _;

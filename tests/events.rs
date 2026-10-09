@@ -89,8 +89,7 @@ fn events_require_auth_and_push_changes_to_every_subscriber() {
     assert_eq!(snapshot(&mut first, |_| true)["apps"], json!([]));
     let mut second = connect(&daemon);
     assert_eq!(snapshot(&mut second, |_| true)["apps"], json!([]));
-    let (code, body) = daemon.request("POST", "/apps", Some(json!({"name":"shop"})));
-    assert_eq!(code, 201, "{body}");
+    daemon.create_app("shop");
     for reader in [&mut first, &mut second] {
         let status = snapshot(reader, |status| {
             status["apps"]

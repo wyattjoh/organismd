@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{CELLD_VERSION, Harness, TestBucket, wait_until};
+use super::{CELLD_VERSION, Harness, TestBucket, signal, wait_until};
 
 const ORGANISMCTL: &str = env!("CARGO_BIN_EXE_organismctl");
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -160,13 +160,7 @@ impl Harness {
             daemon.remote = Some(wait_until(
                 "organismd to serve its TCP API",
                 READY_TIMEOUT,
-                || {
-                    let logs = daemon.logs();
-                    let line = logs
-                        .lines()
-                        .find_map(|line| line.strip_prefix(REMOTE_ANNOUNCEMENT))?;
-                    line.trim().parse().ok()
-                },
+                || announced(&daemon.logs(), REMOTE_ANNOUNCEMENT),
             ));
         }
         if config.secrets_identity.is_some() {
@@ -297,7 +291,7 @@ impl Daemon {
     /// Like [`Daemon::request`], with a raw `application/octet-stream` body.
     pub fn request_bytes(&self, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
         let stream = UnixStream::connect(&self.socket).expect("connect to organismd");
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        stream.set_read_timeout(Some(self.request_timeout)).unwrap();
         exchange_bytes(
             stream,
             method,
@@ -316,7 +310,7 @@ impl Daemon {
         body: Option<Value>,
     ) -> (u16, Value) {
         let stream = UnixStream::connect(&self.socket).expect("connect to organismd");
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        stream.set_read_timeout(Some(self.request_timeout)).unwrap();
         let headers: String = headers
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
@@ -335,7 +329,7 @@ impl Daemon {
     ) -> (u16, Value) {
         let address = self.remote.expect("the daemon serves no TCP API");
         let stream = TcpStream::connect(address).expect("connect to organismd over TCP");
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+        stream.set_read_timeout(Some(self.request_timeout)).unwrap();
         let auth = token
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
@@ -352,6 +346,48 @@ impl Daemon {
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
         exchange(stream, "GET", path, &auth, None)
+    }
+
+    /// Creates the App `name` with no further settings and returns it.
+    pub fn create_app(&self, name: &str) -> Value {
+        self.create_app_with(json!({ "name": name }))
+    }
+
+    /// Creates an App from the `POST /apps` body `app` and returns it,
+    /// failing the test unless organismd answers 201.
+    pub fn create_app_with(&self, app: Value) -> Value {
+        let (status, body) = self.request("POST", "/apps", Some(app.clone()));
+        assert_eq!(status, 201, "create {app}: {body}\n{}", self.logs());
+        body
+    }
+
+    /// Stages `artifact` (`POST /artifacts`) and returns its id.
+    pub fn stage(&self, artifact: Value) -> String {
+        let (status, body) = self.request("POST", "/artifacts", Some(artifact));
+        assert_eq!(status, 201, "stage: {body}");
+        body["id"].as_str().expect("the id is a string").to_string()
+    }
+
+    /// Commits the staged Artifact `artifact` to `app` and returns
+    /// organismd's answer, failing the test unless it is a 200.
+    pub fn commit(&self, app: &str, artifact: &str) -> Value {
+        let (status, body) = self.request(
+            "POST",
+            &format!("/apps/{app}/commit"),
+            Some(json!({ "artifact": artifact })),
+        );
+        assert_eq!(status, 200, "commit: {body}\n{}", self.logs());
+        body
+    }
+
+    /// Stages `artifact`, commits it to `app`, and returns the Version the
+    /// Commit deployed.
+    pub fn commit_artifact(&self, app: &str, artifact: Value) -> String {
+        let id = self.stage(artifact);
+        self.commit(app, &id)["version"]
+            .as_str()
+            .expect("the version is a string")
+            .to_string()
     }
 
     /// Waits until organismd announces it has restored its Apps, which can
@@ -418,10 +454,7 @@ impl Daemon {
         if let Some(status) = self.exit {
             return status;
         }
-        // SAFETY: kill has no memory-safety preconditions.
-        unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
-        }
+        signal(self.child.id(), libc::SIGTERM);
         let deadline = Instant::now() + STOP_TIMEOUT;
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -472,18 +505,19 @@ impl Drop for Daemon {
     }
 }
 
-/// Decodes a chunked HTTP/1.1 body.
-fn dechunk(mut body: &str) -> String {
+/// Decodes a chunked HTTP/1.1 body, or `None` when it is malformed or cut
+/// short.
+fn dechunk(mut body: &str) -> Option<String> {
     let mut decoded = String::new();
     while let Some((size, rest)) = body.split_once("\r\n") {
-        let size = usize::from_str_radix(size.trim(), 16).expect("chunk size");
+        let size = usize::from_str_radix(size.trim(), 16).ok()?;
         if size == 0 {
             break;
         }
-        decoded.push_str(&rest[..size]);
-        body = &rest[size + 2..];
+        decoded.push_str(rest.get(..size)?);
+        body = rest.get(size + 2..)?;
     }
-    decoded
+    Some(decoded)
 }
 
 /// Writes one HTTP/1.1 request with `headers` (each ending in CRLF) and
@@ -570,33 +604,71 @@ fn collect(
 /// Sends `GET path` to `address` on a fresh connection and returns the
 /// status and body.
 pub fn http_get(address: &str, path: &str) -> (u16, String) {
-    let mut stream =
-        TcpStream::connect(address).unwrap_or_else(|error| panic!("connect to {address}: {error}"));
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    let response = try_http_get(address, address, path, Some(REQUEST_TIMEOUT))
+        .unwrap_or_else(|error| panic!("GET {path} from {address}: {error}"));
+    (response.status, response.body)
+}
+
+/// One HTTP/1.1 response, its body dechunked.
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    /// The status line and headers.
+    pub head: String,
+    pub body: String,
+}
+
+impl HttpResponse {
+    /// The value of the header `name`, matched case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().skip(1).find_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+}
+
+/// Sends `GET path` with `host` as its Host header to `address` on a fresh
+/// connection, waiting up to `timeout` (forever when `None`) for the whole
+/// response. Fails when connecting, sending or reading fails, or the response
+/// is malformed.
+pub fn try_http_get(
+    address: &str,
+    host: &str,
+    path: &str,
+    timeout: Option<Duration>,
+) -> std::io::Result<HttpResponse> {
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(timeout)?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+    )?;
     let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .expect("read the response");
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("malformed response: {response:?}"));
+    stream.read_to_string(&mut response)?;
+    let malformed = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("malformed response: {response:?}"),
+        )
+    };
+    let (head, body) = response.split_once("\r\n\r\n").ok_or_else(malformed)?;
     let status = head
         .split(' ')
         .nth(1)
         .and_then(|code| code.parse().ok())
-        .unwrap_or_else(|| panic!("malformed status line: {head:?}"));
+        .ok_or_else(malformed)?;
     let body = if head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        dechunk(body)
+        dechunk(body).ok_or_else(malformed)?
     } else {
         body.to_string()
     };
-    (status, body)
+    Ok(HttpResponse {
+        status,
+        head: head.to_string(),
+        body,
+    })
 }

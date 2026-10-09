@@ -4,9 +4,48 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::which;
+use super::{Harness, TestBucket, which};
+
+impl Harness {
+    /// Deploys a Worker answering `hello from celld` into `app`'s Prefix
+    /// with `celld deploy`, as an operator would without organismd. `config`
+    /// adds to (or overrides) its wrangler config, such as bindings.
+    pub fn celld_deploy(&self, bucket: &TestBucket, app: &str, config: Value) {
+        let project = TempDir::new().unwrap();
+        let mut wrangler = json!({
+            "name": app,
+            "main": "index.js",
+            "no_bundle": true,
+            "compatibility_date": "2026-09-01",
+        });
+        let Value::Object(config) = config else {
+            panic!("the wrangler config to add is an object: {config}");
+        };
+        wrangler.as_object_mut().unwrap().extend(config);
+        std::fs::write(project.path().join("wrangler.json"), wrangler.to_string()).unwrap();
+        std::fs::write(
+            project.path().join("index.js"),
+            "export default { fetch() { return new Response('hello from celld'); } };",
+        )
+        .unwrap();
+        let deployed = self
+            .celld()
+            .arg("deploy")
+            .arg(project.path())
+            .args(["--bucket", &format!("{}/{app}", bucket.name)])
+            .args(["--endpoint", &self.minio.endpoint])
+            .args(["--region", &self.minio.region])
+            .arg("--json")
+            .env("AWS_ACCESS_KEY_ID", &self.minio.access_key)
+            .env("AWS_SECRET_ACCESS_KEY", &self.minio.secret_key)
+            .output()
+            .unwrap();
+        assert!(deployed.status.success(), "celld deploy: {deployed:?}");
+    }
+}
 
 /// A directory holding a gated `celld` wrapper to put first on organismd's
 /// PATH. Only Nodes (`--listen`) wait; `celld --version` and `celld deploy`

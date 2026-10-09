@@ -5,13 +5,8 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, DaemonConfig, Harness, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, greeter, wait_until};
 use serde_json::{Value, json};
-
-fn create(daemon: &Daemon) {
-    let (code, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
-    assert_eq!(code, 201, "{body}\n{}", daemon.logs());
-}
 
 fn app_json(daemon: &Daemon, args: &[&str]) -> Value {
     let output = daemon.organismctl(args);
@@ -33,38 +28,19 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
     );
     assert_eq!(code, 400, "{body}");
     assert!(body.to_string().contains("unknown field `hosts`"), "{body}");
-    create(&daemon);
-    let config = json!({
-        "compatibility_date": "2026-09-01",
-        "vars": { "GREETING": "hello" }
-    });
-    let (code, staged) = daemon.request(
-        "POST",
-        "/artifacts",
-        Some(json!({
-            "module": {
-                "name": "worker.js",
-                "content": "export default { fetch(request, env) { return new Response(env.GREETING); } };"
-            },
-            "config": config
-        })),
-    );
-    assert_eq!(code, 201, "{staged}");
-    let (code, committed) = daemon.request(
-        "POST",
-        "/apps/shop/commit",
-        Some(json!({ "artifact": staged["id"] })),
-    );
-    assert_eq!(code, 200, "{committed}\n{}", daemon.logs());
+    daemon.create_app("shop");
+    let worker = greeter("hello");
+    let artifact = daemon.stage(worker.clone());
+    let committed = daemon.commit("shop", &artifact);
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
 
     let app = app_json(&daemon, &["app", "show", "shop", "--json"]);
     assert_eq!(app["version"], committed["version"]);
-    assert_eq!(app["artifact"], staged["id"]);
+    assert_eq!(app["artifact"], artifact);
     let fetched = app_json(&daemon, &["app", "config", "shop"]);
-    assert_eq!(fetched["config"], config);
+    assert_eq!(fetched["config"], worker["config"]);
     assert_eq!(fetched["version"], committed["version"]);
-    assert_eq!(fetched["artifact"], staged["id"]);
+    assert_eq!(fetched["artifact"], artifact);
 
     let updated = app_json(
         &daemon,
@@ -125,7 +101,7 @@ fn incomplete_cli_deletion_reports_pending_cleanup_and_recovers_in_the_daemon() 
             ..DaemonConfig::default()
         },
     );
-    create(&daemon);
+    daemon.create_app("shop");
     bucket.put("shop/operator-data.txt", "App data");
     proxy.refuse_matching(Some("prefix=shop%2F"));
     let output = daemon.organismctl(&["app", "delete", "shop", "--yes"]);

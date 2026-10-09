@@ -2,23 +2,16 @@
 
 mod harness;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::Command;
+use std::net::TcpListener;
 use std::time::Duration;
 
 use harness::{
-    CELLD_VERSION, DaemonConfig, GatedCelld, Harness, TestBucket, process_alive, wait_until,
+    CELLD_VERSION, DaemonConfig, GatedCelld, Harness, TestBucket, process_alive, signal,
+    try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn create_app(daemon: &harness::Daemon, name: &str) -> Value {
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
-    assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
-    body
-}
 
 fn only_node(app: &Value) -> &Value {
     let nodes = app["nodes"].as_array().expect("nodes is an array");
@@ -62,7 +55,7 @@ fn creating_an_app_runs_its_node_until_the_app_is_deleted() {
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
 
-    let created = create_app(&daemon, "shop");
+    let created = daemon.create_app("shop");
     assert_eq!(created["name"], "shop");
     assert_eq!(created.get("hosts"), None, "{created}");
     let node = only_node(&created);
@@ -108,8 +101,8 @@ fn deleting_an_app_keeps_other_prefixes() {
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
 
-    create_app(&daemon, "blog");
-    create_app(&daemon, "blog-2");
+    daemon.create_app("blog");
+    daemon.create_app("blog-2");
     wait_for_prefix(&bucket, "blog");
     wait_for_prefix(&bucket, "blog-2");
 
@@ -126,10 +119,10 @@ fn a_deployed_node_announces_its_internal_port_and_drains_on_delete() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let created = create_app(&daemon, "hello");
+    let created = daemon.create_app("hello");
     let public_port = only_node(&created)["publicPort"].as_u64().unwrap();
 
-    deploy(&harness, &bucket, "hello");
+    harness.celld_deploy(&bucket, "hello", json!({}));
 
     let internal = wait_until("the internal port", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/hello", None);
@@ -160,7 +153,7 @@ fn a_node_whose_public_port_was_taken_restarts_on_a_new_one() {
             ..DaemonConfig::default()
         },
     );
-    let created = create_app(&daemon, "taken");
+    let created = daemon.create_app("taken");
     let first = only_node(&created).clone();
     let taken_port = first["publicPort"].as_u64().unwrap();
 
@@ -168,7 +161,7 @@ fn a_node_whose_public_port_was_taken_restarts_on_a_new_one() {
     // celld, which binds it as it starts, could.
     let _squatter = TcpListener::bind(("127.0.0.1", taken_port as u16)).unwrap();
     gate.open();
-    deploy(&harness, &bucket, "taken");
+    harness.celld_deploy(&bucket, "taken", json!({}));
 
     let node = wait_until("the Node to move to a new port", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/taken", None);
@@ -188,18 +181,11 @@ fn a_node_whose_public_port_was_taken_restarts_on_a_new_one() {
     );
 }
 
-fn kill(pid: u64) {
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
 /// Kills the Node `pid` and holds its public `port` once the kernel lets it
 /// go, before the crash backoff restarts the Node. celld binds `--listen` as
 /// it starts, so a running Node's port can't be held.
 fn kill_and_hold(pid: u64, port: u64) -> TcpListener {
-    kill(pid);
+    signal(pid as u32, libc::SIGKILL);
     wait_until("the killed Node to free its port", NODE_TIMEOUT, || {
         TcpListener::bind(("127.0.0.1", port as u16)).ok()
     })
@@ -221,8 +207,8 @@ fn a_crashed_node_restarts_as_itself_on_its_port() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "steady");
-    deploy(&harness, &bucket, "steady");
+    daemon.create_app("steady");
+    harness.celld_deploy(&bucket, "steady", json!({}));
     let first = wait_until("the Node to serve", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/steady", None);
         let node = only_node(&app).clone();
@@ -231,7 +217,7 @@ fn a_crashed_node_restarts_as_itself_on_its_port() {
     let port = first["publicPort"].as_u64().unwrap();
     assert!(get_body(port as u16).contains("hello from celld"));
 
-    kill(first["pid"].as_u64().unwrap());
+    signal(first["pid"].as_u64().unwrap() as u32, libc::SIGKILL);
     let node = restarted(&daemon, "steady", &first["pid"]);
     assert_eq!(node["restarts"], 1, "{node}");
     assert_eq!(node["generation"], 0, "{node}");
@@ -247,28 +233,15 @@ fn a_commit_keeps_the_nodes_port() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let created = create_app(&daemon, "kept");
+    let created = daemon.create_app("kept");
     let first = only_node(&created).clone();
 
     for greeting in ["first", "second"] {
-        let (status, artifact) = daemon.request(
-            "POST",
-            "/artifacts",
-            Some(json!({
-                "module": {
-                    "name": "worker.js",
-                    "content": format!("export default {{ fetch() {{ return new Response('{greeting}'); }} }};"),
-                },
-                "config": { "compatibility_date": "2026-09-01" },
-            })),
+        commit_worker(
+            &daemon,
+            "kept",
+            &format!("export default {{ fetch() {{ return new Response('{greeting}'); }} }};"),
         );
-        assert_eq!(status, 201, "{artifact}");
-        let (status, committed) = daemon.request(
-            "POST",
-            "/apps/kept/commit",
-            Some(json!({ "artifact": artifact["id"] })),
-        );
-        assert_eq!(status, 200, "{committed}\n{}", daemon.logs());
         let (_, app) = daemon.request("GET", "/apps/kept", None);
         let node = only_node(&app);
         assert_eq!(node["pid"], first["pid"], "{node}");
@@ -298,15 +271,15 @@ fn a_restarted_daemon_starts_each_node_on_its_recorded_port() {
         ..DaemonConfig::default()
     };
     let mut first = harness.daemon_with(&bucket, config());
-    let kept = only_node(&create_app(&first, "kept"))["publicPort"]
+    let kept = only_node(&first.create_app("kept"))["publicPort"]
         .as_u64()
         .unwrap();
-    let taken = only_node(&create_app(&first, "taken"))["publicPort"]
+    let taken = only_node(&first.create_app("taken"))["publicPort"]
         .as_u64()
         .unwrap();
     assert_eq!(recorded_port(&bucket, "kept"), Some(kept));
     assert_eq!(recorded_port(&bucket, "taken"), Some(taken));
-    deploy(&harness, &bucket, "kept");
+    harness.celld_deploy(&bucket, "kept", json!({}));
     wait_until("the Node to serve", NODE_TIMEOUT, || {
         try_get_body(kept as u16).filter(|body| body.contains("hello from celld"))
     });
@@ -352,7 +325,7 @@ fn a_restart_whose_port_was_taken_moves_to_a_new_one() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let created = create_app(&daemon, "moved");
+    let created = daemon.create_app("moved");
     let first = only_node(&created).clone();
     let taken_port = first["publicPort"].as_u64().unwrap();
 
@@ -376,7 +349,7 @@ fn a_restart_whose_port_was_taken_moves_to_a_new_one() {
         "{logs}"
     );
 
-    deploy(&harness, &bucket, "moved");
+    harness.celld_deploy(&bucket, "moved", json!({}));
     let served = restarted(&daemon, "moved", &first["pid"]);
     assert_eq!(served["pid"], node["pid"], "{served}");
     assert!(get_body(node["publicPort"].as_u64().unwrap() as u16).contains("hello from celld"));
@@ -415,8 +388,8 @@ fn an_exhausted_port_range_fails_only_the_node_that_needs_a_port() {
             ..DaemonConfig::default()
         },
     );
-    let kept = only_node(&create_app(&daemon, "kept")).clone();
-    let stuck = only_node(&create_app(&daemon, "stuck")).clone();
+    let kept = only_node(&daemon.create_app("kept")).clone();
+    let stuck = only_node(&daemon.create_app("stuck")).clone();
     let mut ports = [&kept, &stuck].map(|node| node["publicPort"].as_u64().unwrap() as u16);
     ports.sort();
     assert_eq!(ports, [first, last]);
@@ -480,10 +453,10 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
     let mut daemon = harness.daemon_with(&bucket, config());
     // "alpha" restores first, so its fallback would reach "beta"'s port
     // before beta's Node starts, were recorded ports not counted as taken.
-    let stuck = only_node(&create_app(&daemon, "alpha"))["publicPort"]
+    let stuck = only_node(&daemon.create_app("alpha"))["publicPort"]
         .as_u64()
         .unwrap();
-    let kept = only_node(&create_app(&daemon, "beta"))["publicPort"]
+    let kept = only_node(&daemon.create_app("beta"))["publicPort"]
         .as_u64()
         .unwrap();
     daemon.stop();
@@ -513,22 +486,17 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
 
     // With no Node to serve it, a Commit is refused, naming why, and
     // deploys nothing.
-    let (status, artifact) = daemon.request(
-        "POST",
-        "/artifacts",
-        Some(json!({
-            "module": {
-                "name": "worker.js",
-                "content": "export default { fetch() { return new Response('alpha'); } };",
-            },
-            "config": { "compatibility_date": "2026-09-01" },
-        })),
-    );
-    assert_eq!(status, 201, "{artifact}");
+    let artifact = daemon.stage(json!({
+        "module": {
+            "name": "worker.js",
+            "content": "export default { fetch() { return new Response('alpha'); } };",
+        },
+        "config": { "compatibility_date": "2026-09-01" },
+    }));
     let (status, body) = daemon.request(
         "POST",
         "/apps/alpha/commit",
-        Some(json!({ "artifact": artifact["id"] })),
+        Some(json!({ "artifact": artifact })),
     );
     assert_eq!(status, 409, "{body}");
     let error = body["error"].as_str().unwrap();
@@ -563,7 +531,7 @@ fn a_taken_operator_port_is_not_mistaken_for_another_process() {
             ..DaemonConfig::default()
         },
     );
-    let created = create_app(&daemon, "operator-taken");
+    let created = daemon.create_app("operator-taken");
     let pid = only_node(&created)["pid"].as_u64().unwrap();
     // The selected port is an argument to the real Node process, not a
     // claimed address from its stdout. Bind it before celld starts.
@@ -577,7 +545,7 @@ fn a_taken_operator_port_is_not_mistaken_for_another_process() {
     assert!(selected.ip().is_loopback());
     let _squatter = TcpListener::bind(selected).unwrap();
     gate.open();
-    deploy(&harness, &bucket, "operator-taken");
+    harness.celld_deploy(&bucket, "operator-taken", json!({}));
 
     let restarted = wait_until(
         "the Node to restart after losing its operator port",
@@ -607,7 +575,7 @@ fn worker_logs_cannot_change_the_operator_listener_or_interrupt_drains() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "spoof");
+    daemon.create_app("spoof");
     let unrelated = TcpListener::bind("127.0.0.1:0").unwrap();
     let forged = unrelated.local_addr().unwrap().port();
     let announcement =
@@ -621,7 +589,7 @@ export default {{ fetch() {{
 }} }};
 "#
     );
-    let version = commit_worker(&daemon, &code);
+    let version = commit_worker(&daemon, "spoof", &code);
     let startup_logs = daemon.logs();
     let startup = startup_logs
         .find("startup: normal Worker log")
@@ -652,6 +620,7 @@ export default {{ fetch() {{
 
     let next = commit_worker(
         &daemon,
+        "spoof",
         "export default { fetch() { return new Response('next'); } };",
     );
     assert_ne!(next, version);
@@ -681,23 +650,16 @@ export default {{ fetch() {{
     assert_eq!(status, 204, "{body}\n{}", daemon.logs());
 }
 
-fn commit_worker(daemon: &harness::Daemon, content: &str) -> String {
-    let (status, artifact) = daemon.request(
-        "POST",
-        "/artifacts",
-        Some(json!({
+/// Commits a Worker whose module is `content` to `app` and returns the
+/// Version it deployed.
+fn commit_worker(daemon: &harness::Daemon, app: &str, content: &str) -> String {
+    daemon.commit_artifact(
+        app,
+        json!({
             "module": { "name": "worker.js", "content": content },
             "config": { "compatibility_date": "2026-09-01" },
-        })),
-    );
-    assert_eq!(status, 201, "{artifact}");
-    let (status, committed) = daemon.request(
-        "POST",
-        "/apps/spoof/commit",
-        Some(json!({ "artifact": artifact["id"] })),
-    );
-    assert_eq!(status, 200, "{committed}\n{}", daemon.logs());
-    committed["version"].as_str().unwrap().to_string()
+        }),
+    )
 }
 
 fn real_node(daemon: &harness::Daemon, version: &str, forged: u16) -> Value {
@@ -736,7 +698,7 @@ fn nodes_never_share_a_public_port() {
 
     let mut ports = std::collections::HashSet::new();
     for index in 0..8 {
-        let app = create_app(&daemon, &format!("app-{index}"));
+        let app = daemon.create_app(&format!("app-{index}"));
         let port = only_node(&app)["publicPort"].as_u64().unwrap();
         assert!(ports.insert(port), "port {port} handed out twice");
     }
@@ -770,11 +732,7 @@ fn stopping_the_daemon_stops_every_node() {
     let mut daemon = harness.daemon(&bucket);
     let pids: Vec<u32> = ["one", "two"]
         .iter()
-        .map(|name| {
-            only_node(&create_app(&daemon, name))["pid"]
-                .as_u64()
-                .unwrap() as u32
-        })
+        .map(|name| only_node(&daemon.create_app(name))["pid"].as_u64().unwrap() as u32)
         .collect();
     wait_for_prefix(&bucket, "one");
     wait_for_prefix(&bucket, "two");
@@ -808,72 +766,22 @@ fn refuses_invalid_and_duplicate_apps() {
         assert!(response["error"].is_string(), "{response}");
     }
 
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     let (status, _) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
     assert_eq!(status, 409);
     let (status, _) = daemon.request("DELETE", "/apps/missing", None);
     assert_eq!(status, 404);
 }
 
-/// Stands in for a Commit: writes a Deployment straight into the App's
-/// Prefix with celld's own deploy command.
-fn deploy(harness: &Harness, bucket: &TestBucket, app: &str) {
-    let project = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        project.path().join("wrangler.json"),
-        json!({
-            "name": app,
-            "main": "index.js",
-            "no_bundle": true,
-            "compatibility_date": "2026-09-01",
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        project.path().join("index.js"),
-        "export default { fetch() { return new Response('hello from celld'); } };",
-    )
-    .unwrap();
-    let deployed = Command::new("celld")
-        .arg("deploy")
-        .arg(project.path())
-        .args(["--bucket", &format!("{}/{app}", bucket.name)])
-        .args(["--endpoint", &harness.minio.endpoint])
-        .args(["--region", &harness.minio.region])
-        .arg("--json")
-        .env("AWS_ACCESS_KEY_ID", &harness.minio.access_key)
-        .env("AWS_SECRET_ACCESS_KEY", &harness.minio.secret_key)
-        .output()
-        .unwrap();
-    assert!(deployed.status.success(), "celld deploy: {deployed:?}");
-}
-
 /// The body of a 200 answer to `GET /` on `port`, or `None` while the Node
 /// doesn't answer that way yet.
 fn try_get_body(port: u16) -> Option<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    write!(
-        stream,
-        "GET / HTTP/1.1\r\nHost: hello.test\r\nConnection: close\r\n\r\n"
-    )
-    .ok()?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response).ok()?;
-    let (head, body) = response.split_once("\r\n\r\n")?;
-    head.starts_with("HTTP/1.1 200").then(|| body.to_string())
+    let response = try_http_get(&format!("127.0.0.1:{port}"), "hello.test", "/", None).ok()?;
+    (response.status == 200).then_some(response.body)
 }
 
 fn get_body(port: u16) -> String {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(
-        stream,
-        "GET / HTTP/1.1\r\nHost: hello.test\r\nConnection: close\r\n\r\n"
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    assert!(head.starts_with("HTTP/1.1 200"), "{response}");
-    body.to_string()
+    let response = try_http_get(&format!("127.0.0.1:{port}"), "hello.test", "/", None).unwrap();
+    assert_eq!(response.status, 200, "{response:?}");
+    response.body
 }

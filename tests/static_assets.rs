@@ -64,8 +64,7 @@ fn an_app_serves_its_assets_beside_its_worker() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "site" })));
-    assert_eq!(status, 201, "{body}");
+    daemon.create_app("site");
 
     let index: &[u8] = b"<h1>version one</h1>";
     let style: &[u8] = b"body { color: red; }";
@@ -97,15 +96,8 @@ fn an_app_serves_its_assets_beside_its_worker() {
         missing(&daemon, &[&digest(index), &digest(style)]),
         json!([])
     );
-    let (status, body) = daemon.request("POST", "/artifacts", Some(first));
-    assert_eq!(status, 201, "{body}");
-    let artifact = body["id"].as_str().unwrap().to_string();
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps/site/commit",
-        Some(json!({ "artifact": artifact })),
-    );
-    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    let artifact = daemon.stage(first);
+    daemon.commit("site", &artifact);
 
     assert_eq!(
         daemon.app_get("site", "/"),
@@ -135,20 +127,9 @@ fn an_app_serves_its_assets_beside_its_worker() {
         json!([digest(changed)])
     );
     put_asset(&daemon, changed);
-    let (status, body) = daemon.request(
-        "POST",
-        "/artifacts",
-        Some(site(&[("index.html", changed), ("style.css", style)])),
-    );
-    assert_eq!(status, 201, "{body}");
-    let second = body["id"].as_str().unwrap().to_string();
+    let second = daemon.stage(site(&[("index.html", changed), ("style.css", style)]));
     assert_ne!(second, artifact);
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps/site/commit",
-        Some(json!({ "artifact": second })),
-    );
-    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    daemon.commit("site", &second);
     assert_eq!(
         daemon.app_get("site", "/"),
         (200, "<h1>version two</h1>".to_string())

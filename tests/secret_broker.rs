@@ -47,12 +47,6 @@ fn proxied(harness: &Harness, bucket: &TestBucket) -> (Proxy, Daemon) {
     (proxy, daemon)
 }
 
-fn create(daemon: &Daemon, name: &str) {
-    let app = json!({ "name": name });
-    let (status, body) = daemon.request("POST", "/apps", Some(app));
-    assert_eq!(status, 201, "{body}");
-}
-
 fn set_secrets(daemon: &Daemon, name: &str, secrets: Value) {
     let path = format!("/apps/{name}/secrets");
     let (status, body) = daemon.request("PUT", &path, Some(secrets));
@@ -87,7 +81,7 @@ fn a_valid_token_fetches_secrets_that_the_bucket_holds_only_encrypted() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = brokered(&harness, &bucket, &identity());
-    create(&daemon, "shop");
+    daemon.create_app("shop");
 
     set_secrets(&daemon, "shop", shop_secrets());
     let (_, token) = issue(&daemon, "shop");
@@ -124,8 +118,8 @@ fn refuses_revoked_foreign_and_missing_tokens() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = brokered(&harness, &bucket, &identity());
-    create(&daemon, "shop");
-    create(&daemon, "blog");
+    daemon.create_app("shop");
+    daemon.create_app("blog");
     set_secrets(&daemon, "shop", shop_secrets());
     set_secrets(&daemon, "blog", json!({ "BLOG_KEY": "blog-only" }));
     let (revoked_id, revoked) = issue(&daemon, "shop");
@@ -169,7 +163,7 @@ fn secrets_and_tokens_survive_a_restart() {
     let bucket = harness.bucket();
     let identity = identity();
     let mut daemon = brokered(&harness, &bucket, &identity);
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     set_secrets(&daemon, "shop", shop_secrets());
     let (_, token) = issue(&daemon, "shop");
     daemon.stop();
@@ -185,7 +179,7 @@ fn deleting_an_app_deletes_its_secrets_and_tokens() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = brokered(&harness, &bucket, &identity());
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     set_secrets(&daemon, "shop", shop_secrets());
     let (_, token) = issue(&daemon, "shop");
     assert!(!bucket.keys("_organism/secrets/shop").is_empty());
@@ -197,7 +191,7 @@ fn deleting_an_app_deletes_its_secrets_and_tokens() {
 
     // A new App of the same name starts with no secrets, and the old token
     // unlocks nothing.
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     assert_eq!(fetch(&daemon, "shop", Some(&token)).0, 401);
     let (_, fresh) = issue(&daemon, "shop");
     // An abandoned pre-upgrade write to the legacy key must not become the
@@ -220,7 +214,7 @@ fn refuses_invalid_secret_names() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = brokered(&harness, &bucket, &identity());
-    create(&daemon, "shop");
+    daemon.create_app("shop");
 
     let bad = json!({ "not-a-name": "value" });
     let (status, body) = daemon.request("PUT", "/apps/shop/secrets", Some(bad));
@@ -234,7 +228,7 @@ fn without_a_broker_secrets_are_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create(&daemon, "shop");
+    daemon.create_app("shop");
 
     let (status, body) = daemon.request("PUT", "/apps/shop/secrets", Some(shop_secrets()));
     assert_eq!(status, 409, "{body}");
@@ -268,7 +262,7 @@ fn a_fetch_delayed_across_a_revoke_and_rotation_never_reads_the_new_secrets() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let (proxy, daemon) = proxied(&harness, &bucket);
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     set_secrets(&daemon, "shop", shop_secrets());
     let (id, token) = issue(&daemon, "shop");
 
@@ -302,7 +296,7 @@ fn a_fetch_delayed_across_a_delete_and_recreate_never_reads_the_new_apps_secrets
     let harness = Harness::start();
     let bucket = harness.bucket();
     let (proxy, daemon) = proxied(&harness, &bucket);
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     set_secrets(&daemon, "shop", shop_secrets());
     let (_, token) = issue(&daemon, "shop");
 
@@ -316,7 +310,7 @@ fn a_fetch_delayed_across_a_delete_and_recreate_never_reads_the_new_apps_secrets
 
         let (status, body) = deleted.join().unwrap();
         assert_eq!(status, 204, "{body}");
-        create(&daemon, "shop");
+        daemon.create_app("shop");
         set_secrets(&daemon, "shop", json!({ "API_KEY": "recreated" }));
 
         let (status, body) = fetched.join().unwrap();
@@ -339,8 +333,8 @@ fn a_slow_read_for_one_app_never_holds_up_another() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let (proxy, daemon) = proxied(&harness, &bucket);
-    create(&daemon, "shop");
-    create(&daemon, "blog");
+    daemon.create_app("shop");
+    daemon.create_app("blog");
     set_secrets(&daemon, "shop", shop_secrets());
     set_secrets(&daemon, "blog", json!({ "BLOG_KEY": "blog-only" }));
     let (_, shop) = issue(&daemon, "shop");

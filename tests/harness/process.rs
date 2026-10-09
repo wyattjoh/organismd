@@ -1,5 +1,14 @@
 //! What the host reports about another process: Linux reads /proc, macOS asks
-//! `ps` and the kernel's `KERN_PROCARGS2` sysctl.
+//! `ps` and the kernel's `KERN_PROCARGS2` sysctl, and signals it.
+
+/// Sends `signal` (such as `libc::SIGKILL`) to the process, ignoring a
+/// process that is already gone.
+pub fn signal(pid: u32, signal: libc::c_int) {
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe {
+        libc::kill(pid as libc::pid_t, signal);
+    }
+}
 
 /// The process's state letter (`Z` for a zombie), or `None` once it is gone.
 pub fn process_state(pid: u32) -> Option<char> {

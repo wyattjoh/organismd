@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, greeter, wait_until};
 use serde_json::{Value, json};
 
 const STAGE: &str = "/state/stacks/shop/stages";
@@ -63,19 +63,6 @@ impl Lease {
             body,
         )
     }
-}
-
-fn greeter(greeting: &str) -> Value {
-    json!({
-        "module": {
-            "name": "worker.js",
-            "content": "export default { fetch(request, env) { return new Response(env.GREETING); } };",
-        },
-        "config": {
-            "compatibility_date": "2026-09-01",
-            "vars": { "GREETING": greeting },
-        },
-    })
 }
 
 fn app() -> Value {
@@ -537,8 +524,7 @@ fn a_started_delete_waiting_on_its_stack_lease_cannot_remove_a_replacement() {
         wait_held(&proxy);
         let (status, body) = daemon.request("DELETE", "/apps/shop", None);
         assert_eq!(status, 204, "old App: {body}");
-        let (status, body) = daemon.request("POST", "/apps", Some(app()));
-        assert_eq!(status, 201, "new App: {body}");
+        daemon.create_app_with(app());
         bucket.put("shop/replacement", "must survive");
         proxy.forward_held();
         queued.join().unwrap()
@@ -849,7 +835,7 @@ fn an_abandoned_secret_put_cannot_overwrite_the_successor_or_a_recreated_app() {
     assert_eq!(secret(&daemon, &token), json!({"API_KEY": "successor"}));
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}");
-    assert_eq!(daemon.request("POST", "/apps", Some(app())).0, 201);
+    daemon.create_app_with(app());
     let fresh = secret_token(&daemon);
     assert_eq!(secret(&daemon, &fresh), json!({}));
     assert_eq!(
@@ -1023,7 +1009,7 @@ fn a_secret_put_arriving_after_delete_and_recreate_cannot_affect_the_new_app() {
         dev.release(&daemon);
         assert_eq!(old.join().unwrap().0, 409);
         assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 204);
-        assert_eq!(daemon.request("POST", "/apps", Some(app())).0, 201);
+        daemon.create_app_with(app());
         let fresh = secret_token(&daemon);
         assert_eq!(
             daemon

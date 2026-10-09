@@ -27,10 +27,9 @@ fn brokered(harness: &Harness, bucket: &TestBucket) -> Daemon {
     )
 }
 
+/// Creates the App `name` with an `API_KEY` secret.
 fn create(daemon: &Daemon, name: &str) {
-    let app = json!({ "name": name });
-    let (status, body) = daemon.request("POST", "/apps", Some(app));
-    assert_eq!(status, 201, "{body}");
+    daemon.create_app(name);
     let (status, body) = daemon.request(
         "PUT",
         &format!("/apps/{name}/secrets"),
@@ -51,13 +50,10 @@ fn fetcher(daemon: &Daemon, label: &str) -> String {
   }}
 }};"#
     );
-    let artifact = json!({
+    daemon.stage(json!({
         "module": { "name": "worker.js", "content": module },
         "config": { "compatibility_date": "2026-09-01" },
-    });
-    let (status, body) = daemon.request("POST", "/artifacts", Some(artifact));
-    assert_eq!(status, 201, "stage: {body}");
-    body["id"].as_str().unwrap().to_string()
+    }))
 }
 
 fn commit_request(artifact: &str) -> Value {
@@ -214,20 +210,13 @@ fn a_commit_that_brokers_secrets_needs_a_broker() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
-    assert_eq!(status, 201, "{body}");
-    let (status, body) = daemon.request(
-        "POST",
-        "/artifacts",
-        Some(json!({
-            "module": { "name": "worker.js", "content": "export default {};" },
-            "config": { "compatibility_date": "2026-09-01" },
-        })),
-    );
-    assert_eq!(status, 201, "{body}");
-    let artifact = body["id"].as_str().unwrap();
+    daemon.create_app("shop");
+    let artifact = daemon.stage(json!({
+        "module": { "name": "worker.js", "content": "export default {};" },
+        "config": { "compatibility_date": "2026-09-01" },
+    }));
     let (status, body) =
-        daemon.request("POST", "/apps/shop/commit", Some(commit_request(artifact)));
+        daemon.request("POST", "/apps/shop/commit", Some(commit_request(&artifact)));
     assert_eq!(status, 409, "{body}");
     let (status, _) = daemon.request("POST", "/apps/shop/tokens/cleanup", None);
     assert_eq!(status, 409);

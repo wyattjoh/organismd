@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness::{
     CLIENT_SECRET, Daemon, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness, TestBucket,
-    process_alive, wait_until,
+    process_alive, signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -184,10 +184,7 @@ fn joins_with_a_minted_key_and_keeps_the_node_across_restarts() {
 
     // tailscaled exiting on its own starts again as the same node.
     let first = pid(&tailscale);
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(first as libc::pid_t, libc::SIGKILL);
-    }
+    signal(first, libc::SIGKILL);
     let tailscale = wait_until("tailscaled to start again", RESTART_TIMEOUT, || {
         let tailscale = tailscale_status(&daemon);
         (tailscale["state"] == "Running"
@@ -277,7 +274,7 @@ fn a_node_logged_out_under_a_running_tailscaled_joins_again() {
 
     // The next reconcile, here one an App's create prompts, finds the node
     // needing a login and joins it again with a fresh key.
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     wait_serving(data.path(), &["svc:shop"]);
     assert_eq!(api.keys().len(), 2);
     assert!(daemon.logs().contains("the node left the tailnet"));
@@ -396,18 +393,13 @@ fn an_organism_without_tailscale_needs_no_tailscaled() {
     assert!(!printed.contains("Tailscale"), "{printed}");
 
     // Without Tailscale an App's view has no service.
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert!(app.get("tailscale").is_none(), "{app}");
 }
 
 /// The fake's MagicDNS suffix.
 const SUFFIX: &str = "fake-tailnet.ts.net";
-
-fn create(daemon: &Daemon, name: &str) {
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
-    assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
-}
 
 /// The services the fake advertises after its latest change.
 fn advertised(fake: &FakeTailscaled) -> Vec<String> {
@@ -506,7 +498,7 @@ fn defines_serves_then_advertises_each_apps_service() {
         .unwrap()
         .to_string();
 
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     wait_advertised(&fake, &["svc:shop"]);
     let mut shop = api.service("svc:shop").unwrap();
     assert!(shop["addrs"].is_array(), "{shop}");
@@ -535,7 +527,7 @@ fn defines_serves_then_advertises_each_apps_service() {
     // A failed definition is retried, and the service is neither served
     // nor advertised before it exists.
     api.fail_defines(1);
-    create(&daemon, "cart");
+    daemon.create_app("cart");
     wait_advertised(&fake, &["svc:cart", "svc:shop"]);
     assert!(daemon.logs().contains("fake services outage"));
     let defined = defined_at(&api, "svc:cart");
@@ -558,7 +550,7 @@ fn defines_serves_then_advertises_each_apps_service() {
         "tags": ["tag:other"],
     });
     api.put_service(theirs.clone());
-    create(&daemon, "taken");
+    daemon.create_app("taken");
     daemon.wait_for_log(
         "svc:taken exists and organismd didn't define it",
         JOIN_TIMEOUT,
@@ -607,7 +599,7 @@ fn a_restart_never_drops_a_restored_apps_service() {
         ..tailnet(&fake, &api, runtime.path(), data.path())
     };
     let mut daemon = harness.daemon_with(&bucket, config());
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     wait_serving(data.path(), &["svc:shop"]);
     let serving = std::fs::read_to_string(serving_file(data.path())).unwrap();
     daemon.stop();
@@ -678,7 +670,7 @@ fn every_start_serves_the_live_apps_and_nothing_else() {
             ..DaemonConfig::default()
         },
     );
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     daemon.stop();
 
     // gets its service at the next start.
@@ -723,7 +715,7 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     let data = TempDir::new().unwrap();
     let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
     running(&daemon, None);
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     wait_advertised(&fake, &["svc:shop"]);
     wait_service(&daemon, "shop", "serving");
 
@@ -749,10 +741,7 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     // Another process takes the port while the Node is down, before the
     // crash backoff restarts it. celld binds `--listen` as it starts, so the
     // port frees only once the Node is gone.
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(first["pid"].as_u64().unwrap() as libc::pid_t, libc::SIGKILL);
-    }
+    signal(first["pid"].as_u64().unwrap() as u32, libc::SIGKILL);
     let _squatter = wait_until("the killed Node to free its port", RESTART_TIMEOUT, || {
         std::net::TcpListener::bind(("127.0.0.1", taken as u16)).ok()
     });
@@ -931,37 +920,24 @@ fn serve_port(data: &Path) -> u16 {
 }
 
 /// Sends `GET /` for the App `name`'s Service through the fake's Serve on
-/// `port`, on a connection of its own, and returns the status (0 when the
-/// connection failed), the body, and the target Serve proxied it to.
+/// `port`, on a connection of its own, and returns the status, the body, and the target Serve proxied it to, or 0
+/// and the error when the request failed.
 fn through_serve(port: u16, name: &str) -> (u16, String, String) {
-    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-        return (0, String::new(), String::new());
-    };
-    stream.set_read_timeout(Some(JOIN_TIMEOUT)).unwrap();
-    let sent = write!(
-        stream,
-        "GET / HTTP/1.1\r\nHost: {name}.{SUFFIX}\r\nConnection: close\r\n\r\n"
-    );
-    let mut response = String::new();
-    if sent.is_err() || stream.read_to_string(&mut response).is_err() {
-        return (0, response, String::new());
+    match try_http_get(
+        &format!("127.0.0.1:{port}"),
+        &format!("{name}.{SUFFIX}"),
+        "/",
+        Some(JOIN_TIMEOUT),
+    ) {
+        Ok(response) => {
+            let target = response
+                .header("fake-serve-proxy")
+                .unwrap_or_default()
+                .to_string();
+            (response.status, response.body, target)
+        }
+        Err(error) => (0, error.to_string(), String::new()),
     }
-    let (head, body) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
-    let status = head
-        .split(' ')
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .unwrap_or(0);
-    let target = head
-        .lines()
-        .find_map(|line| {
-            let (header, value) = line.split_once(':')?;
-            header
-                .eq_ignore_ascii_case("fake-serve-proxy")
-                .then(|| value.trim().to_string())
-        })
-        .unwrap_or_default();
-    (status, body.to_string(), target)
 }
 
 /// A Worker answering with `name` and the Host it saw, and echoing on a
@@ -989,20 +965,8 @@ export default {{
 }
 
 fn deploy(daemon: &Daemon, name: &str) {
-    create(daemon, name);
-    commit(daemon, name, worker(name));
-}
-
-/// Stages `artifact` and Commits it to the App `name`.
-fn commit(daemon: &Daemon, name: &str, artifact: Value) {
-    let (status, body) = daemon.request("POST", "/artifacts", Some(artifact));
-    assert_eq!(status, 201, "stage: {body}");
-    let (status, body) = daemon.request(
-        "POST",
-        &format!("/apps/{name}/commit"),
-        Some(json!({ "artifact": body["id"] })),
-    );
-    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    daemon.create_app(name);
+    daemon.commit_artifact(name, worker(name));
 }
 
 #[test]
@@ -1116,21 +1080,16 @@ fn an_apps_own_tags_define_its_service() {
 
     // An App naming its own tags gets exactly those; one naming none gets
     // the default service tags.
-    let (status, body) = daemon.request(
-        "POST",
-        "/apps",
-        Some(json!({
-            "name": "shop",
+    let body = daemon.create_app_with(json!({
+        "name": "shop",
             // Explicit limits, so cart's create leaves shop's share alone
             // and only a tag change could replace its Node.
             "memoryMb": 512,
             "placementWeight": 16,
             "tailscale": { "tags": ["tag:shop", "tag:web"] },
-        })),
-    );
-    assert_eq!(status, 201, "{body}\n{}", daemon.logs());
+    }));
     assert_eq!(body["tailscale"]["tags"], json!(["tag:shop", "tag:web"]));
-    create(&daemon, "cart");
+    daemon.create_app("cart");
     wait_advertised(&fake, &["svc:cart", "svc:shop"]);
     assert_eq!(
         service_tags(&api, "svc:shop"),
@@ -1232,7 +1191,7 @@ fn service_tags_need_tailscale() {
         body.to_string().contains("Tailscale is not enabled"),
         "{body}"
     );
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     let (status, body) = daemon.request(
         "PATCH",
         "/apps/shop",
@@ -1273,8 +1232,8 @@ fn deleting_an_app_deletes_its_service() {
 
     // A Replacement: the new App is created before Alchemy deletes the old
     // one.
-    create(&daemon, "shop-old");
-    create(&daemon, "shop-new");
+    daemon.create_app("shop-old");
+    daemon.create_app("shop-new");
     wait_advertised(&fake, &["svc:shop-new", "svc:shop-old"]);
     let replacement = api.service("svc:shop-new").unwrap();
 
@@ -1301,7 +1260,7 @@ fn deleting_an_app_deletes_its_service() {
         "tags": ["tag:other"],
     });
     api.put_service(theirs.clone());
-    create(&daemon, "taken");
+    daemon.create_app("taken");
     daemon.wait_for_log(
         "svc:taken exists and organismd didn't define it",
         JOIN_TIMEOUT,
@@ -1311,7 +1270,7 @@ fn deleting_an_app_deletes_its_service() {
     assert_eq!(api.service("svc:taken").unwrap(), theirs);
 
     // One already gone counts as deleted.
-    create(&daemon, "gone");
+    daemon.create_app("gone");
     wait_advertised(&fake, &["svc:gone", "svc:shop-new"]);
     let organism = organism_id(&daemon);
     assert_eq!(
@@ -1367,7 +1326,7 @@ fn a_failed_service_deletion_is_retried_with_the_apps_cleanup() {
 
     // A deletion still failing when organismd stops is retried after it
     // starts again.
-    create(&daemon, "cart");
+    daemon.create_app("cart");
     wait_advertised(&fake, &["svc:cart"]);
     api.fail_deletes(usize::MAX);
     let (status, body) = daemon.request("DELETE", "/apps/cart", None);
@@ -1406,8 +1365,8 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
         ..tailnet(&fake, &api, runtime.path(), data.path())
     };
     let mut daemon = harness.daemon_with(&bucket, config());
-    create(&daemon, "shop");
-    create(&daemon, "cart");
+    daemon.create_app("shop");
+    daemon.create_app("cart");
     wait_serving(data.path(), &["svc:cart", "svc:shop"]);
     let addrs = |service: &str| api.service(service).unwrap()["addrs"].clone();
     let (shop, cart) = (addrs("svc:shop"), addrs("svc:cart"));
@@ -1553,8 +1512,8 @@ fn a_clean_stop_finishes_requests_in_flight_before_clearing_the_serve_config() {
     let mut daemon =
         harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
     running(&daemon, None);
-    create(&daemon, "shop");
-    commit(&daemon, "shop", slow_worker());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", slow_worker());
     wait_advertised(&fake, &["svc:shop"]);
     wait_serving(data.path(), &["svc:shop"]);
 
@@ -1598,9 +1557,9 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
     };
     let daemon = harness.daemon_with(&bucket, config);
     running(&daemon, None);
-    create(&daemon, "shop");
-    commit(&daemon, "shop", slow_worker());
-    create(&daemon, "cart");
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", slow_worker());
+    daemon.create_app("cart");
     wait_advertised(&fake, &["svc:cart", "svc:shop"]);
     wait_serving(data.path(), &["svc:cart", "svc:shop"]);
 
@@ -1705,8 +1664,7 @@ fn a_service_awaits_approval_until_a_readvertise_finds_it_approved() {
     running(&daemon, None);
 
     // Create answers at once, whatever the service's state.
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
-    assert_eq!(status, 201, "{body}\n{}", daemon.logs());
+    let body = daemon.create_app("shop");
     assert_eq!(body["tailscale"]["service"], "svc:shop");
 
     let shop = wait_service(&daemon, "shop", "awaitingApproval");
@@ -1852,7 +1810,7 @@ fn conflicts_and_failures_never_fail_an_apps_changes() {
     // So is a LocalAPI failure, for every service but the conflict.
     let outage = data.path().join("tailscale").join("fake-prefs-outage");
     std::fs::write(&outage, "").unwrap();
-    create(&daemon, "pay");
+    daemon.create_app("pay");
     let cart = wait_service(&daemon, "cart", "error");
     assert!(
         cart["error"]
@@ -1990,7 +1948,7 @@ fn the_api_service_serves_the_api_behind_its_bearer_token() {
         body["error"].as_str().unwrap().contains("API Service"),
         "{body}"
     );
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     wait_advertised(&fake, &[name.as_str(), "svc:shop"]);
     assert_eq!(service_tags(&api, "svc:shop"), json!(["tag:organism-svc"]));
     assert_eq!(wait_api_service(&daemon, "serving")["service"], name);
@@ -2028,7 +1986,7 @@ fn a_foreign_api_service_is_a_conflict_left_alone() {
     );
 
     // An App still gets its service; the foreign one is never touched.
-    create(&daemon, "shop");
+    daemon.create_app("shop");
     wait_advertised(&fake, &["svc:shop"]);
     assert_eq!(api.service(&name).unwrap(), theirs);
     assert!(

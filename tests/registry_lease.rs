@@ -19,12 +19,6 @@ const LEASE_TTL: Duration = Duration::from_secs(6);
 /// over waits past the expiry it reads.
 const SKEW_MARGIN: Duration = Duration::from_secs(1);
 
-fn create_app(daemon: &harness::Daemon, name: &str) -> Value {
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
-    assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
-    body
-}
-
 fn short_lease() -> DaemonConfig {
     DaemonConfig {
         lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
@@ -47,8 +41,8 @@ fn a_restarted_daemon_restores_every_app_from_the_registry() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    create_app(&first, "shop");
-    create_app(&first, "blog");
+    first.create_app("shop");
+    first.create_app("blog");
     let mut records = bucket.keys("_organism/apps");
     records.sort();
     assert_eq!(
@@ -103,14 +97,9 @@ fn an_apps_owner_is_reported_and_restored() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    let (status, body) = first.request(
-        "POST",
-        "/apps",
-        Some(json!({ "name": "shop", "owner": "stack/dev/Shop/1" })),
-    );
-    assert_eq!(status, 201, "{body}");
+    let body = first.create_app_with(json!({ "name": "shop", "owner": "stack/dev/Shop/1" }));
     assert_eq!(body["owner"], "stack/dev/Shop/1");
-    create_app(&first, "blog");
+    first.create_app("blog");
     let (status, body) = first.request(
         "POST",
         "/apps",
@@ -139,7 +128,7 @@ fn a_second_daemon_on_the_same_bucket_is_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let first = harness.daemon(&bucket);
-    create_app(&first, "shop");
+    first.create_app("shop");
 
     let output = harness.daemon_refusal(&bucket, DaemonConfig::default());
 
@@ -163,7 +152,7 @@ fn a_crashed_daemons_lease_expires_and_another_daemon_takes_over() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut crashed = harness.daemon_with(&bucket, short_lease());
-    create_app(&crashed, "shop");
+    crashed.create_app("shop");
     let old_pid = running_node(&crashed, "shop");
     crashed.kill();
     // Its Nodes die with it.
@@ -193,7 +182,7 @@ fn a_daemon_that_loses_its_lease_kills_every_node_and_stops() {
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
     for name in ["shop", "blog"] {
-        create_app(&first, name);
+        first.create_app(name);
     }
     first.stop();
 
@@ -228,8 +217,8 @@ fn deleting_a_large_prefix_removes_only_that_apps_objects() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "shop");
-    create_app(&daemon, "shop-2");
+    daemon.create_app("shop");
+    daemon.create_app("shop-2");
     // Three batches, not just one full page and a short tail.
     fill_prefix(&bucket, "shop", 2007);
     bucket.put("shop-2/kept", "other App's data");
@@ -257,7 +246,7 @@ fn deleting_a_prefix_accepts_directory_ordered_keys() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/deploy/current.json", "deployment");
     bucket.put("shop/deploy-blobs/asset", "asset");
     bucket.put("shop-2/kept", "other App's data");
@@ -297,7 +286,7 @@ fn deleting_a_prefix_accepts_batches_that_move_backwards_lexically() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     fill_prefix(&bucket, "shop/deploy", 1000);
     bucket.put("shop/deploy-blobs/asset", "asset");
     bucket.put("shop-2/kept", "other App's data");
@@ -343,7 +332,7 @@ fn stale_listing_after_a_delete_fails_instead_of_looping_or_finishing() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/data", "data");
     let stale_page = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -389,7 +378,7 @@ fn an_acknowledged_delete_that_keeps_the_key_fails_without_finishing() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/data", "data");
     // The store claims a successful DeleteObjects without removing the key.
     // Cleanup must prove progress, not accept an acknowledgement as evidence.
@@ -431,7 +420,7 @@ fn partial_prefix_deletion_can_be_retried_after_a_listing_failure() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     fill_prefix(&bucket, "shop", 1007);
     bucket.put("shop-2/kept", "other App's data");
     // The first page is deleted; the fresh listing for the remainder fails.
@@ -478,7 +467,7 @@ fn a_failed_cleanup_retries_without_another_delete() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
     proxy.refuse_matching(Some("list-type=2"));
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
@@ -515,7 +504,7 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
         ..DaemonConfig::default()
     };
     let mut daemon = harness.daemon_with(&bucket, config());
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
     proxy.refuse_matching(Some("prefix=shop%2F"));
     let (code, response) = daemon.request("DELETE", "/apps/shop", None);
@@ -634,7 +623,7 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
     });
     let (_, status) = restarted.request("GET", "/status", None);
     assert!(status["apps"].as_array().unwrap().is_empty(), "{status}");
-    create_app(&restarted, "shop");
+    restarted.create_app("shop");
     let (_, new_app) = restarted.request("GET", "/apps/shop", None);
     assert_eq!(new_app["deleting"], false);
     assert_eq!(new_app["cleanupError"], Value::Null);
@@ -658,7 +647,7 @@ fn disconnecting_after_a_durable_tombstone_does_not_strand_cleanup() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
     proxy.hold_matching("list-type=2");
     let mut request = UnixStream::connect(&daemon.socket).unwrap();
@@ -705,7 +694,7 @@ fn a_manual_failure_supersedes_an_older_retry_timer() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
     proxy.refuse_matching(Some("list-type=2"));
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
@@ -754,7 +743,7 @@ fn a_manual_delete_cannot_overlap_a_held_automatic_retry_or_delete_its_replaceme
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/old", "old data");
     // Exclude concurrent Node listings of shop/cells/ and other subprefixes.
     proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
@@ -770,7 +759,7 @@ fn a_manual_delete_cannot_overlap_a_held_automatic_retry_or_delete_its_replaceme
         (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
     });
     assert_deleted(&bucket, "shop");
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/new", "replacement data");
     thread::sleep(Duration::from_secs(2));
     assert_eq!(bucket.get("shop/new").as_deref(), Some("replacement data"));
@@ -787,7 +776,7 @@ fn a_held_cleanup_retry_stops_with_organismd_and_restart_resumes_it() {
         ..DaemonConfig::default()
     };
     let mut daemon = harness.daemon_with(&bucket, config());
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
     // Fault only the App Prefix listing; the Node may list its subprefixes.
     proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
@@ -819,7 +808,7 @@ fn a_held_cleanup_retry_stops_on_bucket_lease_loss() {
             ..short_lease()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
     // Fault only the App Prefix listing; the Node may list its subprefixes.
     proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
@@ -846,8 +835,8 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    create_app(&first, "shop");
-    create_app(&first, "blog");
+    first.create_app("shop");
+    first.create_app("blog");
     first.stop();
 
     // A daemon died after marking shop deleted and deleting part of its
@@ -935,7 +924,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
         ..DaemonConfig::default()
     };
     let mut daemon = harness.daemon_with(&bucket, config());
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     let (status, _) = daemon.request(
         "PUT",
         "/apps/shop/secrets",
@@ -945,18 +934,11 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
     let (status, issued) = daemon.request("POST", "/apps/shop/tokens", None);
     assert_eq!(status, 201, "{issued}");
     let token = issued["token"].as_str().unwrap();
-    let (status, staged) = daemon.request("POST", "/artifacts", Some(json!({
+    let artifact = daemon.stage(json!({
         "module": { "name": "worker.js", "content": "export default { fetch() { return new Response('ok'); } };" },
         "config": { "compatibility_date": "2026-09-01" }
-    })));
-    assert_eq!(status, 201, "{staged}");
-    let artifact = staged["id"].as_str().unwrap();
-    let (status, committed) = daemon.request(
-        "POST",
-        "/apps/shop/commit",
-        Some(json!({ "artifact": artifact })),
-    );
-    assert_eq!(status, 200, "{committed}\n{}", daemon.logs());
+    }));
+    daemon.commit("shop", &artifact);
     assert_eq!(daemon.app_get("shop", "/"), (200, "ok".to_string()));
     bucket.put("shop/leftover", "Prefix data");
 
@@ -979,7 +961,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
         let (status, response) = deleting.join().unwrap();
         assert_eq!(status, 500, "{response}");
     });
-    assert_pending_delete(&daemon, &bucket, token, artifact);
+    assert_pending_delete(&daemon, &bucket, token, &artifact);
     assert!(!bucket.keys("_organism/secrets/shop").is_empty());
 
     daemon.stop();
@@ -992,7 +974,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
             .contains("could not finish deleting App shop")
             .then_some(())
     });
-    assert_pending_delete(&daemon, &bucket, token, artifact);
+    assert_pending_delete(&daemon, &bucket, token, &artifact);
     proxy.refuse_matching(None);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{response}\n{}", daemon.logs());
@@ -1004,7 +986,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
         daemon.broker_request("/apps/shop/secrets", Some(token)).0,
         401
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     assert_eq!(
         daemon.broker_request("/apps/shop/secrets", Some(token)).0,
         401
@@ -1023,7 +1005,7 @@ fn failure_before_the_delete_tombstone_keeps_the_app_live() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
     // The first PUT never reaches MinIO; the fallback repair succeeds, so
     // returning the App to live operation is safe.
@@ -1069,7 +1051,7 @@ fn a_committed_tombstone_with_a_lost_response_cannot_be_repaired_live() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     let (status, response) = daemon.request(
         "PUT",
         "/apps/shop/secrets",
@@ -1123,7 +1105,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/leftover", "intact until tombstone is proved");
 
     // The Registry accepted the tombstone, but its reply was lost. The
@@ -1199,7 +1181,7 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
             ..short_lease()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     running_node(&daemon, "shop");
     bucket.put("shop/data", "kept");
     let record = bucket

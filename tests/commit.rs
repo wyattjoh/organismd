@@ -5,44 +5,15 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, Harness, http_get, wait_until};
+use harness::{Daemon, Harness, greeter, http_get, signal, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn create_app(daemon: &Daemon, name: &str) {
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
-    assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
-}
-
-/// A Worker that answers every request with its `GREETING` var, which the
-/// Artifact's config sets.
-fn greeter(greeting: &str) -> Value {
-    json!({
-        "module": {
-            "name": "worker.js",
-            "content": "export default { fetch(request, env) { return new Response(env.GREETING); } };",
-        },
-        "config": {
-            "compatibility_date": "2026-09-01",
-            "vars": { "GREETING": greeting },
-        },
-    })
-}
-
-fn stage(daemon: &Daemon, artifact: Value) -> String {
-    let (status, body) = daemon.request("POST", "/artifacts", Some(artifact));
-    assert_eq!(status, 201, "stage: {body}");
-    body["id"].as_str().expect("the id is a string").to_string()
-}
-
+/// Commits `artifact` to `app`, checks that the answer names both, and
+/// returns the Version it deployed.
 fn commit(daemon: &Daemon, app: &str, artifact: &str) -> String {
-    let (status, body) = daemon.request(
-        "POST",
-        &format!("/apps/{app}/commit"),
-        Some(json!({ "artifact": artifact })),
-    );
-    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    let body = daemon.commit(app, artifact);
     assert_eq!(body["app"], app);
     assert_eq!(body["artifact"], artifact);
     body["version"]
@@ -56,9 +27,9 @@ fn a_committed_artifact_serves_on_its_node_port() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
 
-    let first = stage(&daemon, greeter("hello v1"));
+    let first = daemon.stage(greeter("hello v1"));
     assert_eq!(first.len(), 64, "{first}");
     assert_eq!(
         bucket.keys("_organism/artifacts"),
@@ -71,7 +42,7 @@ fn a_committed_artifact_serves_on_its_node_port() {
     assert_eq!(app["nodes"][0]["healthy"], true, "{app}");
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello v1".to_string()));
 
-    let second = stage(&daemon, greeter("hello v2"));
+    let second = daemon.stage(greeter("hello v2"));
     assert_ne!(second, first);
     let next = commit(&daemon, "shop", &second);
     assert_ne!(next, version);
@@ -85,8 +56,8 @@ fn a_restored_app_serves_on_the_same_port() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    create_app(&first, "shop");
-    let artifact = stage(&first, greeter("restored"));
+    first.create_app("shop");
+    let artifact = first.stage(greeter("restored"));
     let version = commit(&first, "shop", &artifact);
     let address = first.app_address("shop");
     assert_eq!(http_get(&address, "/"), (200, "restored".to_string()));
@@ -108,7 +79,7 @@ fn an_apps_config_is_its_committed_artifacts() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    create_app(&first, "shop");
+    first.create_app("shop");
 
     let (status, body) = first.request("GET", "/apps/missing/config", None);
     assert_eq!(status, 404, "{body}");
@@ -121,10 +92,10 @@ fn an_apps_config_is_its_committed_artifacts() {
     let (_, app) = first.request("GET", "/apps/shop", None);
     assert_eq!(app["artifact"], Value::Null, "{app}");
 
-    let old = stage(&first, greeter("hello v1"));
+    let old = first.stage(greeter("hello v1"));
     commit(&first, "shop", &old);
     // The vars a Commit adds are its Deployment's, never the Artifact's.
-    let new = stage(&first, greeter("hello v2"));
+    let new = first.stage(greeter("hello v2"));
     let (status, body) = first.request(
         "POST",
         "/apps/shop/commit",
@@ -159,7 +130,7 @@ fn refuses_invalid_artifacts_and_commits() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
 
     let mut escaping = greeter("x");
     escaping["module"]["name"] = "../worker.js".into();
@@ -172,8 +143,8 @@ fn refuses_invalid_artifacts_and_commits() {
     }
 
     // Staging is content-addressed, so the same Worker stages once.
-    let id = stage(&daemon, greeter("x"));
-    assert_eq!(stage(&daemon, greeter("x")), id);
+    let id = daemon.stage(greeter("x"));
+    assert_eq!(daemon.stage(greeter("x")), id);
 
     let missing = "0".repeat(64);
     for (path, artifact) in [
@@ -188,7 +159,7 @@ fn refuses_invalid_artifacts_and_commits() {
     // A config celld refuses fails the Commit with celld's reason.
     let mut refused = greeter("x");
     refused["config"]["routes"] = json!(["shop.test/*"]);
-    let refused = stage(&daemon, refused);
+    let refused = daemon.stage(refused);
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
@@ -224,10 +195,7 @@ struct Resume(u32);
 
 impl Drop for Resume {
     fn drop(&mut self) {
-        // SAFETY: kill has no memory-safety preconditions.
-        unsafe {
-            libc::kill(self.0 as libc::pid_t, libc::SIGCONT);
-        }
+        signal(self.0, libc::SIGCONT);
     }
 }
 
@@ -236,14 +204,13 @@ fn status_reports_a_frozen_node_unhealthy() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let (status, app) = daemon.request("POST", "/apps", Some(json!({ "name": "lone" })));
-    assert_eq!(status, 201, "{app}");
+    let app = daemon.create_app("lone");
     let nodes = app["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 1, "{app}");
     assert_eq!(nodes[0]["id"], "lone.0");
     assert!(daemon.data_dir.join("apps/lone/nodes/0").is_dir());
 
-    let artifact = stage(&daemon, identifier());
+    let artifact = daemon.stage(identifier());
     commit(&daemon, "lone", &artifact);
     let (status, served) = daemon.app_get("lone", "/");
     assert_eq!(status, 200, "{served}");
@@ -251,10 +218,7 @@ fn status_reports_a_frozen_node_unhealthy() {
     // A Node that stops answering celld's health endpoint is reported
     // unhealthy.
     let frozen = app["nodes"][0]["pid"].as_u64().unwrap() as u32;
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(frozen as libc::pid_t, libc::SIGSTOP);
-    }
+    signal(frozen, libc::SIGSTOP);
     let resume = Resume(frozen);
     wait_until("the Node to turn unhealthy", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/lone", None);
@@ -275,8 +239,8 @@ fn deleting_an_app_waits_for_its_commit() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "race");
-    let artifact = stage(&daemon, greeter("racing"));
+    daemon.create_app("race");
+    let artifact = daemon.stage(greeter("racing"));
 
     let (committed, deleted) = std::thread::scope(|scope| {
         let committing = scope.spawn(|| {

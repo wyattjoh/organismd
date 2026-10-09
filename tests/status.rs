@@ -6,15 +6,10 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, Harness, wait_until};
-use serde_json::{Value, json};
+use harness::{Daemon, Harness, counter, signal, wait_until};
+use serde_json::Value;
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn create(daemon: &Daemon, name: &str) {
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
-    assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
-}
 
 fn status(daemon: &Daemon) -> Value {
     let (code, body) = daemon.request("GET", "/status", None);
@@ -44,62 +39,12 @@ fn row<'a>(text: &'a str, start: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no row for {start}:\n{text}"))
 }
 
-/// A Worker that keeps a count in one Durable Object per `name`, so a
-/// request gives its Node a cell to own.
-fn counter() -> Value {
-    json!({
-        "module": {
-            "name": "worker.js",
-            "content": r#"
-export class Counter {
-  constructor(state) { this.state = state; }
-  async fetch() {
-    const n = ((await this.state.storage.get("n")) ?? 0) + 1;
-    await this.state.storage.put("n", n);
-    return new Response(String(n));
-  }
-}
-export default {
-  fetch(request, env) {
-    const name = new URL(request.url).searchParams.get("name");
-    return env.COUNTER.get(env.COUNTER.idFromName(name)).fetch(request);
-  },
-};
-"#,
-        },
-        "config": {
-            "compatibility_date": "2026-09-01",
-            "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
-            "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }],
-        },
-    })
-}
-
-fn commit(daemon: &Daemon, name: &str, artifact: Value) -> String {
-    let (code, body) = daemon.request("POST", "/artifacts", Some(artifact));
-    assert_eq!(code, 201, "stage: {body}");
-    let (code, body) = daemon.request(
-        "POST",
-        &format!("/apps/{name}/commit"),
-        Some(json!({ "artifact": body["id"] })),
-    );
-    assert_eq!(code, 200, "commit: {body}\n{}", daemon.logs());
-    body["version"].as_str().unwrap().to_string()
-}
-
-fn kill(pid: u64) {
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
 #[test]
 fn a_healthy_app_reports_its_version_and_converged_nodes() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create(&daemon, "shop");
+    daemon.create_app("shop");
 
     let before = status(&daemon);
     let shop = app(&before, "shop");
@@ -110,7 +55,7 @@ fn a_healthy_app_reports_its_version_and_converged_nodes() {
         "no Deployment, so no operator listener yet: {before}"
     );
 
-    let version = commit(&daemon, "shop", counter());
+    let version = daemon.commit_artifact("shop", counter());
     let (code, body) = daemon.app_get("shop", "/?name=a");
     assert_eq!((code, body.as_str()), (200, "1"));
 
@@ -159,14 +104,14 @@ fn a_crash_looping_node_reports_its_restarts_and_backoff() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create(&daemon, "crashy");
+    daemon.create_app("crashy");
 
     // The first crash waits out 1s, the second 2s.
     for restarts in [1u64, 2] {
         let pid = app(&status(&daemon), "crashy")["nodes"][0]["pid"]
             .as_u64()
             .unwrap();
-        kill(pid);
+        signal(pid as u32, libc::SIGKILL);
         let waiting = wait_until("the Node to back off", NODE_TIMEOUT, || {
             let status = status(&daemon);
             let node = &app(&status, "crashy")["nodes"][0];

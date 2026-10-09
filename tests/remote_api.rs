@@ -9,7 +9,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, TestBucket, process_alive, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, TestBucket, process_alive, signal, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -134,7 +134,7 @@ fn a_failing_operator_command_propagates_its_exit_code() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
 
     let args = ["kv", "frobnicate", NAMESPACE];
     let failed = daemon.organismctl(&["celld", "shop", "--", args[0], args[1], args[2]]);
@@ -154,7 +154,7 @@ fn refuses_commands_outside_the_apps_fleet() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
 
     let run = |app: &str, args: Value| {
         daemon.request(
@@ -243,7 +243,7 @@ fn a_quiet_operator_command_dies_with_its_client_and_sees_no_daemon_secrets() {
     wait_until("the operator command to be killed", KILL_TIMEOUT, || {
         (!process_alive(command)).then_some(())
     });
-    thaw(node);
+    signal(node, libc::SIGCONT);
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn deleting_an_app_kills_its_operator_commands_first() {
     );
     assert_eq!(status, 409, "{body}");
 
-    thaw(node);
+    signal(node, libc::SIGCONT);
     let response = deleting.join().unwrap();
     assert!(response.starts_with("HTTP/1.1 204"), "{response}");
     assert!(bucket.keys("shop").is_empty());
@@ -330,7 +330,7 @@ fn failed_delete_cancels_an_existing_operator_and_unroutes_a_served_host() {
         client.read_to_string(&mut response).unwrap();
         assert!(response.contains(r#"{"exit":137}"#), "{response}");
         assert!(!process_alive(command));
-        thaw(node);
+        signal(node, libc::SIGCONT);
         deleting.join().unwrap()
     });
     assert_eq!(deleting.0, 500, "{}", deleting.1);
@@ -350,7 +350,7 @@ fn deleting_an_app_kills_a_command_whose_client_stopped_reading() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     // Far more output than the stream's channel, the socket and the pipe
     // hold together. `celld r2` reads the bucket directly, so no Node needs
     // to serve.
@@ -380,7 +380,7 @@ fn losing_the_bucket_lease_kills_running_operator_commands() {
             ..DaemonConfig::default()
         },
     );
-    create_app(&daemon, "shop");
+    daemon.create_app("shop");
     bucket.put("shop/r2/files/big", &"x".repeat(32 << 20));
     // A client that never reads keeps `r2 get`, and its credentials, alive.
     let client = start_operator(&daemon, "shop", json!(["r2", "get", "files", "big"]));
@@ -405,18 +405,8 @@ fn losing_the_bucket_lease_kills_running_operator_commands() {
 fn freeze_node(daemon: &Daemon, app: &str) -> u32 {
     let (_, body) = daemon.request("GET", &format!("/apps/{app}"), None);
     let pid = body["nodes"][0]["pid"].as_u64().unwrap() as u32;
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGSTOP);
-    }
+    signal(pid, libc::SIGSTOP);
     pid
-}
-
-fn thaw(pid: u32) {
-    // SAFETY: kill has no memory-safety preconditions.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGCONT);
-    }
 }
 
 /// Starts `kv get` through the API and returns the open connection without
@@ -453,47 +443,19 @@ fn wait_for_operator(daemon: &Daemon, command: &str) -> u32 {
     )
 }
 
-fn create_app(daemon: &Daemon, name: &str) {
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": name })));
-    assert_eq!(status, 201, "create {name}: {body}\n{}", daemon.logs());
-}
-
 /// Creates the App, deploys a Worker with a KV binding into its Prefix, and
 /// waits until its Node serves it.
 fn serving_app(harness: &Harness, bucket: &TestBucket, daemon: &Daemon, name: &str) {
-    create_app(daemon, name);
-    deploy(harness, bucket, name);
+    daemon.create_app(name);
+    harness.celld_deploy(
+        bucket,
+        name,
+        json!({ "kv_namespaces": [{ "binding": "VALUES", "id": NAMESPACE }] }),
+    );
     wait_until(&format!("{name}'s Node to serve"), NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", &format!("/apps/{name}"), None);
         app["nodes"][0]["internalPort"].as_u64()
     });
-}
-
-/// Stands in for a Commit: writes a Deployment straight into the App's
-/// Prefix with celld's own deploy command.
-fn deploy(harness: &Harness, bucket: &TestBucket, app: &str) {
-    let project = tempfile::TempDir::new().unwrap();
-    std::fs::write(
-        project.path().join("wrangler.json"),
-        json!({
-            "name": app,
-            "main": "index.js",
-            "no_bundle": true,
-            "compatibility_date": "2026-09-01",
-            "kv_namespaces": [{ "binding": "VALUES", "id": NAMESPACE }],
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        project.path().join("index.js"),
-        "export default { fetch() { return new Response('hello from celld'); } };",
-    )
-    .unwrap();
-    let mut command = harness.celld();
-    command.arg("deploy").arg(project.path()).arg("--json");
-    let deployed = fleet(harness, bucket, app, &mut command).output().unwrap();
-    assert!(deployed.status.success(), "celld deploy: {deployed:?}");
 }
 
 /// Runs celld by hand against the App's Fleet, the way an operator would
