@@ -326,6 +326,56 @@ export const AppLive = () =>
       });
 
       /**
+       * Creates the App `name` with `config`. An App this resource instance
+       * already owns under the name is adopted instead: an earlier attempt of
+       * this same create may have made it and lost the response. `current` is
+       * what organismd holds for an adopted App, and `undefined` for one this
+       * call created.
+       */
+      const createOrAdopt = Effect.fn(function* (
+        id: string,
+        fqn: string,
+        instanceId: string,
+        name: string,
+        config: Config,
+      ) {
+        const owner = yield* ownerOf(fqn, instanceId);
+        return yield* client
+          .createApp({
+            name,
+            owner,
+            // organismd refuses fields it doesn't know, so unset settings
+            // are left out.
+            ...(config.memoryMb === undefined ? {} : { memoryMb: config.memoryMb }),
+            ...(config.placementWeight === undefined
+              ? {}
+              : { placementWeight: config.placementWeight }),
+            ...(Object.keys(config.env).length === 0 ? {} : { env: config.env }),
+            ...(config.tailscaleTags === undefined
+              ? {}
+              : { tailscale: { tags: config.tailscaleTags } }),
+          })
+          .pipe(
+            Effect.as({ created: true, current: undefined as Config | undefined }),
+            Effect.catchIf(
+              (error) => error.status === 409,
+              (error) =>
+                owned(name, fqn, instanceId).pipe(
+                  Effect.flatMap((view) =>
+                    view === undefined
+                      ? Effect.fail(
+                          new AppConflictError({
+                            message: `Organism: App ${id} can't use the name ${name}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
+                          }),
+                        )
+                      : Effect.succeed({ created: false, current: configOfView(view) }),
+                  ),
+                ),
+            ),
+          );
+      });
+
+      /**
        * The App's service once organismd knows its URL and it is neither
        * `defining` nor `awaitingApproval`, or as it stands after
        * {@link SERVICE_SETTLE_MS}, with its Node's port as of then. A
@@ -397,50 +447,10 @@ export const AppLive = () =>
           const config = configOf(props);
           // What organismd holds now: nothing for a create, else the last
           // configuration applied.
-          let current: Config | undefined = output && configOfAttributes(output);
-          let created = false;
-          if (output === undefined) {
-            const owner = yield* ownerOf(fqn, instanceId);
-            const createdView = yield* client
-              .createApp({
-                name,
-                owner,
-                // organismd refuses fields it doesn't know, so unset
-                // settings are left out.
-                ...(config.memoryMb === undefined ? {} : { memoryMb: config.memoryMb }),
-                ...(config.placementWeight === undefined
-                  ? {}
-                  : { placementWeight: config.placementWeight }),
-                ...(Object.keys(config.env).length === 0 ? {} : { env: config.env }),
-                ...(config.tailscaleTags === undefined
-                  ? {}
-                  : { tailscale: { tags: config.tailscaleTags } }),
-              })
-              .pipe(
-                Effect.map(() => true),
-                Effect.catchIf(
-                  (error) => error.status === 409,
-                  (error) =>
-                    // An earlier attempt of this same create may have made
-                    // the App and lost the response; that App is ours.
-                    owned(name, fqn, instanceId).pipe(
-                      Effect.flatMap((view) =>
-                        view === undefined
-                          ? Effect.fail(
-                              new AppConflictError({
-                                message: `Organism: App ${id} can't use the name ${name}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
-                              }),
-                            )
-                          : Effect.sync(() => {
-                              current = configOfView(view);
-                              return false;
-                            }),
-                      ),
-                    ),
-                ),
-              );
-            created = createdView;
-          }
+          const { created, current } =
+            output === undefined
+              ? yield* createOrAdopt(id, fqn, instanceId, name, config)
+              : { created: false, current: configOfAttributes(output) };
           if (current !== undefined && !sameConfig(config, current)) {
             yield* client.updateApp(name, {
               // null clears a limit an earlier deploy set.
