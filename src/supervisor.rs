@@ -911,7 +911,7 @@ impl Supervisor {
         let name = name.to_string();
         Ok(async move {
             supervisor
-                .delete_incarnation(&name, claim, Some(created), None)
+                .delete_incarnation(&name, claim, created, None)
                 .await
         })
     }
@@ -920,19 +920,17 @@ impl Supervisor {
         self: &Arc<Self>,
         name: &str,
         claim: Option<Claim>,
-        expected_created: Option<u64>,
+        created: u64,
         expected_generation: Option<u64>,
     ) -> Result<(), Error> {
-        let (managed_by, created) = self
+        let (managed_by, current) = self
             .apps
             .lock()
             .unwrap()
             .get(name)
             .map(|entry| (entry.managed_by.clone(), entry.created))
             .ok_or_else(|| not_found(name))?;
-        if let Some(expected) = expected_created {
-            check_delete_target(name, expected, created)?;
-        }
+        check_incarnation(name, created, current)?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let (commit, operators, pending, uncertain) = {
             let mut apps = self.apps.lock().unwrap();
@@ -940,7 +938,7 @@ impl Supervisor {
             let entry = apps.get_mut(name).ok_or_else(|| not_found(name))?;
             // The App checked above, not one created again under its name
             // meanwhile; once it is deleting, no other can take its name.
-            check_delete_target(name, created, entry.created)?;
+            check_incarnation(name, created, entry.created)?;
             if entry.deletion == Deletion::Active {
                 return Err(Error::Conflict(format!(
                     "App {name} is already being deleted"
@@ -1007,26 +1005,24 @@ impl Supervisor {
         }
         .await;
         if let Err(error) = marked {
-            let unrepaired = self.unrepaired.lock().unwrap().contains_key(name);
-            if (unrepaired || uncertain) && !pending {
+            if pending {
+                self.schedule_cleanup(name, created, &error);
+            } else {
+                let landed = uncertain || self.unrepaired.lock().unwrap().contains_key(name);
                 // A tombstone may have landed. Stop the Nodes, which turn
                 // new requests away while they drain, and keep the delete
                 // active until they have stopped so a retry cannot overlap
                 // their drain.
-                if let Some(node) = &node {
+                if landed && let Some(node) = &node {
                     node.stop(Shutdown::Preserve).await;
                 }
-            }
-            if pending {
-                self.schedule_cleanup(name, created, &error);
-            } else if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
-                entry.deletion = if unrepaired || uncertain {
-                    Deletion::Uncertain
-                } else {
-                    Deletion::Live
-                };
-                if entry.deletion == Deletion::Live {
-                    entry.operators.send_replace(false);
+                if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+                    if landed {
+                        entry.deletion = Deletion::Uncertain;
+                    } else {
+                        entry.deletion = Deletion::Live;
+                        entry.operators.send_replace(false);
+                    }
                 }
             }
             self.changed.notify_one();
@@ -1051,18 +1047,13 @@ impl Supervisor {
             return Err(error);
         }
 
-        let removed = self.finish_delete(&tombstone).await;
-        {
-            let mut apps = self.apps.lock().unwrap();
-            if let Err(error) = removed {
-                // The Nodes are stopped; a retried delete finishes the job.
-                drop(apps);
-                self.schedule_cleanup(name, created, &error);
-                self.publish_services();
-                return Err(error);
-            }
-            apps.remove(name);
+        if let Err(error) = self.finish_delete(&tombstone).await {
+            // The Nodes are stopped; a retried delete finishes the job.
+            self.schedule_cleanup(name, created, &error);
+            self.publish_services();
+            return Err(error);
         }
+        self.apps.lock().unwrap().remove(name);
         self.changed.notify_one();
         self.publish_services();
         // The App is gone either way; the answer says whether the deploy
@@ -1136,7 +1127,7 @@ impl Supervisor {
             tokio::select! {
                 _ = supervisor.cleanup_stop.cancelled() => {}
                 _ = supervisor.registry.fence().cancelled() => {}
-                _ = supervisor.delete_incarnation(&name, None, Some(created), Some(generation)) => {}
+                _ = supervisor.delete_incarnation(&name, None, created, Some(generation)) => {}
             }
         });
     }
@@ -1188,9 +1179,7 @@ impl Supervisor {
             self.live_entry(name, |entry| (entry.created, entry.managed_by.clone()))?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let held = self.broker_lock(name).await?;
-        self.live_entry(name, |entry| entry.created == created)?
-            .then_some(())
-            .ok_or_else(|| replaced(name))?;
+        check_incarnation(name, created, self.live_entry(name, |entry| entry.created)?)?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let previous = self
             .secrets
@@ -1662,16 +1651,16 @@ fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
         .map(|entry| &entry.app)
 }
 
-/// Refuses a name an App, even one still being deleted, already holds.
-/// The refusal for a request whose App was deleted and created again under
-/// its name while the request waited.
+/// The incarnation of the App `name`, even one still being deleted.
 fn delete_target(apps: &BTreeMap<String, Entry>, name: &str) -> Result<u64, Error> {
     apps.get(name)
         .map(|entry| entry.created)
         .ok_or_else(|| not_found(name))
 }
 
-fn check_delete_target(name: &str, expected: u64, current: u64) -> Result<(), Error> {
+/// Refuses a request for incarnation `expected` of the App once `current`,
+/// another incarnation, holds its name.
+fn check_incarnation(name: &str, expected: u64, current: u64) -> Result<(), Error> {
     if expected != current {
         return Err(replaced(name));
     }
@@ -1700,12 +1689,15 @@ fn live_in_mut<'a>(
     Ok(apps.get_mut(name).expect("live"))
 }
 
+/// The refusal for a request whose App was deleted and created again under
+/// its name while the request waited.
 fn replaced(name: &str) -> Error {
     Error::Conflict(format!(
         "App {name} was deleted and created again while this request waited"
     ))
 }
 
+/// Refuses a name an App, even one still being deleted, already holds.
 fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
     match apps.get(name) {
         None => Ok(()),

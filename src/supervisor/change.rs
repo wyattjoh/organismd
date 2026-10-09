@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 
 use super::{
-    AppView, Error, Roll, Supervisor, live_in, live_in_mut, remove_dir, replaced, start_failed,
+    AppView, Error, Roll, Supervisor, check_incarnation, live_in, live_in_mut, remove_dir,
+    start_failed,
 };
 use crate::app::{App, Patch};
 use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown, log_line};
@@ -89,9 +90,7 @@ impl Supervisor {
         let (managed_by, fallback) = {
             let apps = self.apps.lock().unwrap();
             let entry = live_in(&apps, name)?;
-            if entry.created != created {
-                return Err(replaced(name));
-            }
+            check_incarnation(name, created, entry.created)?;
             (entry.managed_by.clone(), entry.record())
         };
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;

@@ -10,7 +10,7 @@ use anyhow::{Context, anyhow};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Error, Supervisor, not_found, replaced};
+use super::{Error, Supervisor, check_incarnation, not_found};
 use crate::artifact::{self, Artifact};
 use crate::celld::log_line;
 use crate::lease;
@@ -131,11 +131,11 @@ impl Supervisor {
         // The App may have gone, or been deleted and created again, while
         // this Commit waited. The App it checked keeps its managers, and no
         // delete finishes while this Commit holds its lock.
-        let (same, waiting) = self.live_entry(name, |entry| {
+        let (current, waiting) = self.live_entry(name, |entry| {
             let waiting = entry.node.is_none().then(|| entry.start_error.clone());
-            (entry.created == created, waiting)
+            (entry.created, waiting)
         })?;
-        same.then_some(()).ok_or_else(|| replaced(name))?;
+        check_incarnation(name, created, current)?;
         // A restored App whose Node couldn't start has nothing to serve a
         // Deployment; refused before anything is issued or deployed.
         if let Some(error) = waiting {
