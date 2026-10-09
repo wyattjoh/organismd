@@ -198,20 +198,18 @@ fn reference_ok(image: &str) -> bool {
     if !tag.is_none_or(tag_ok) || name.is_empty() || name.len() > 255 {
         return false;
     }
-    let mut components: Vec<&str> = name.split('/').collect();
+    let components: Vec<&str> = name.split('/').collect();
     let first = components[0];
-    if components.len() > 1
-        && (first.contains(['.', ':']) || first == "localhost")
-        && !domain_ok(first)
-    {
+    let registry = components.len() > 1 && (first.contains(['.', ':']) || first == "localhost");
+    if registry && !domain_ok(first) {
         return false;
     }
-    if components.len() > 1 && (first.contains(['.', ':']) || first == "localhost") {
-        components.remove(0);
-    }
-    components
-        .iter()
-        .all(|component| path_component_ok(component))
+    let path = if registry {
+        &components[1..]
+    } else {
+        &components[..]
+    };
+    path.iter().all(|component| path_component_ok(component))
 }
 
 /// `[a-z0-9]+` runs joined by `.`, `_`, `__` or any number of `-`.

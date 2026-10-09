@@ -93,13 +93,7 @@ impl Artifact {
         let served: Vec<String> = self
             .assets
             .iter()
-            .map(|asset| {
-                format!(
-                    "{}/{}",
-                    assets::DIRECTORY,
-                    asset.path.trim_start_matches('/')
-                )
-            })
+            .map(|asset| format!("{}/{}", assets::DIRECTORY, asset.path))
             .collect();
         let mut files = names;
         files.push("wrangler.json");
