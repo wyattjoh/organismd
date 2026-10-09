@@ -30,6 +30,13 @@ use crate::token::{hex, random, same_secret};
 /// (`AGE-SECRET-KEY-1…`) Brokered secrets are encrypted to.
 pub const IDENTITY_ENV: &str = "ORGANISM_SECRETS_IDENTITY";
 
+/// The refusal of every broker route on a daemon that brokers no secrets.
+pub fn not_configured() -> String {
+    format!(
+        "the secret broker is not configured: set secrets.listen in the config and {IDENTITY_ENV} in organismd's environment"
+    )
+}
+
 /// `_` never appears in an App name, so no Prefix collides with this one.
 const SECRETS: &str = "_organism/secrets";
 
@@ -463,11 +470,9 @@ impl Broker {
     }
 
     fn identity(&self) -> anyhow::Result<&age::x25519::Identity> {
-        self.identity.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "the secret broker is not configured: set secrets.listen in the config and {IDENTITY_ENV} in organismd's environment"
-            )
-        })
+        self.identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!(not_configured()))
     }
 
     async fn tokens(&self, app: &str) -> anyhow::Result<Tokens> {

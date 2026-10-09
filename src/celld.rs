@@ -208,12 +208,17 @@ fn celld_command() -> Command {
     command
 }
 
+/// A Node's memory limit, in MB: its share of the host's memory budget.
+pub const MAX_RSS_ENV: &str = "CELLD_MAX_RSS_MB";
+/// A Node's placement weight: its share of the host's cells.
+pub const PLACEMENT_WEIGHT_ENV: &str = "CELLD_PLACEMENT_WEIGHT";
+
 /// Further settings organism sets on each Node itself: its resource share,
 /// its shutdown bound, which organismd's own stop grace follows, and the
 /// data directory and re-exec identity celld manages.
 const NODE_ENV: &[&str] = &[
-    "CELLD_MAX_RSS_MB",
-    "CELLD_PLACEMENT_WEIGHT",
+    MAX_RSS_ENV,
+    PLACEMENT_WEIGHT_ENV,
     "CELLD_REEXEC_PROBE_SIGNING_KEY",
     "CELLD_SHUTDOWN_TOTAL_MS",
     "CELLD_TEST_DATA_DIR",

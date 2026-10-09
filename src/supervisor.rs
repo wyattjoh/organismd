@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
-use crate::celld::{Celld, Node, NodeSpec, Shutdown, log_line};
+use crate::celld::{self, Celld, Node, NodeSpec, Shutdown, log_line};
 use crate::config::{Budget, PortRange};
 use crate::lease;
 use crate::registry::{self, Record, Registry};
@@ -1295,12 +1295,7 @@ impl Supervisor {
         claim: Option<Claim>,
     ) -> Result<(), Error> {
         secrets::validate(&secrets).map_err(Error::Invalid)?;
-        if !self.secrets.configured() {
-            return Err(Error::Conflict(format!(
-                "the secret broker is not configured: set secrets.listen in the config and {} in organismd's environment",
-                secrets::IDENTITY_ENV
-            )));
-        }
+        self.require_broker()?;
         let (created, managed_by) =
             self.live_entry(name, |entry| (entry.created, entry.managed_by.clone()))?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
@@ -1408,13 +1403,16 @@ impl Supervisor {
 
     /// The App's broker lock, refused when the daemon brokers no secrets.
     async fn broker_lock(&self, name: &str) -> Result<secrets::Held, Error> {
-        if !self.secrets.configured() {
-            return Err(Error::Conflict(format!(
-                "the secret broker is not configured: set secrets.listen in the config and {} in organismd's environment",
-                secrets::IDENTITY_ENV
-            )));
-        }
+        self.require_broker()?;
         Ok(self.secrets.lock(name).await)
+    }
+
+    /// Refuses a broker route when the daemon brokers no secrets.
+    fn require_broker(&self) -> Result<(), Error> {
+        if !self.secrets.configured() {
+            return Err(Error::Conflict(secrets::not_configured()));
+        }
+        Ok(())
     }
 
     /// Runs `read` on the App's entry, failing when the App doesn't exist or
@@ -1749,9 +1747,9 @@ impl Supervisor {
         let mut env = app.env.clone();
         env.entry("OTEL_SERVICE_NAME".to_string())
             .or_insert_with(|| app.name.clone());
-        env.insert("CELLD_MAX_RSS_MB".to_string(), share.memory_mb.to_string());
+        env.insert(celld::MAX_RSS_ENV.to_string(), share.memory_mb.to_string());
         env.insert(
-            "CELLD_PLACEMENT_WEIGHT".to_string(),
+            celld::PLACEMENT_WEIGHT_ENV.to_string(),
             share.placement_weight.to_string(),
         );
         Ok(env.into_iter().collect())
@@ -1931,8 +1929,8 @@ impl Entry {
                     exit_code: node.exit_code(),
                     error: node.failure(),
                     restarts: node.restarts,
-                    memory_mb: node_setting(node, "CELLD_MAX_RSS_MB"),
-                    placement_weight: node_setting(node, "CELLD_PLACEMENT_WEIGHT"),
+                    memory_mb: node_setting(node, celld::MAX_RSS_ENV),
+                    placement_weight: node_setting(node, celld::PLACEMENT_WEIGHT_ENV),
                     uptime_seconds: node.running().then(|| node.started.elapsed().as_secs()),
                     backoff: node.restart().map(|(at, delay)| BackoffView {
                         delay_ms: delay.as_millis() as u64,
@@ -1951,7 +1949,7 @@ impl Entry {
                 overcommit_mb: (roll.node.as_ref())
                     .and(self.node.as_ref())
                     .filter(|node| node.running())
-                    .and_then(|node| node_setting(node, "CELLD_MAX_RSS_MB")),
+                    .and_then(|node| node_setting(node, celld::MAX_RSS_ENV)),
                 error: roll.error.clone(),
             }),
         }

@@ -242,10 +242,8 @@ impl Supervisor {
         let lock = self.live_entry(name, |entry| entry.commit.clone())?;
         let _committing = lock.lock().await;
         self.live_entry(name, |_| ())?;
-        if !self.secrets.configured() {
-            // Refused the same way every other broker route is.
-            self.broker_lock(name).await?;
-        }
+        // Refused the same way every other broker route is.
+        self.require_broker()?;
         self.revoke_superseded_tokens(name).await
     }
 

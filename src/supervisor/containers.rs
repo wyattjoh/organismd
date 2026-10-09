@@ -5,6 +5,7 @@
 
 use super::{Error, Supervisor, live, node_setting, not_found, resources};
 use crate::artifact::{Artifact, NODE_HEADROOM_MB};
+use crate::celld::MAX_RSS_ENV;
 
 impl Supervisor {
     /// Refuses to Commit `artifact` to App `name` when a Node's memory limit,
@@ -27,7 +28,7 @@ impl Supervisor {
             entry
                 .node
                 .iter()
-                .filter_map(|node| node_setting(node, "CELLD_MAX_RSS_MB"))
+                .filter_map(|node| node_setting(node, MAX_RSS_ENV))
                 .fold(share.memory_mb, u64::min)
         };
         if memory >= needed {

@@ -14,7 +14,7 @@ use super::{
     AppView, Error, Roll, Supervisor, live_in, live_in_mut, remove_dir, replaced, start_failed,
 };
 use crate::app::{App, Patch};
-use crate::celld::{Node, Shutdown, log_line};
+use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown, log_line};
 use crate::registry::Record;
 use crate::state::{self, Claim};
 
@@ -374,7 +374,7 @@ fn rolled_back(name: &str, generation: u64, error: Error) -> Error {
 }
 
 /// The settings that are the Node's share of the host.
-const SHARE_ENV: [&str; 2] = ["CELLD_MAX_RSS_MB", "CELLD_PLACEMENT_WEIGHT"];
+const SHARE_ENV: [&str; 2] = [MAX_RSS_ENV, PLACEMENT_WEIGHT_ENV];
 
 /// One flag per share of the host: memory, then placement weight.
 #[derive(Clone, Copy)]
