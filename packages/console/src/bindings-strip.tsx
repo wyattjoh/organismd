@@ -263,7 +263,7 @@ const WorkerTitle = ({ app }: { app: AppStatus }) => {
         {app.nodes.length} {app.nodes.length === 1 ? "Node" : "Nodes"}
       </Tag>
       <span className="ml-auto">
-        <StatusDot tone={health.tone} live={health.tone !== "neutral"} />
+        <StatusDot tone={health.tone} />
       </span>
     </>
   );
@@ -300,7 +300,7 @@ const FleetCard = ({ app }: { app: AppStatus }) => {
             const health = NODE_HEALTH[nodeHealth(node)];
             return (
               <div key={node.id} className="flex items-center gap-2.5 font-mono text-[12px]">
-                <StatusDot tone={health.tone} live={health.tone === "green"} />
+                <StatusDot tone={health.tone} />
                 <span className="truncate text-white/90">{node.name}</span>
                 <span className="ml-auto shrink-0 text-white/40">
                   {node.healthy

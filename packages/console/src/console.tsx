@@ -140,7 +140,7 @@ const Shell = ({
               <span className="font-mono text-[13px] text-ink/90">{status.id}</span>
             )}
             <span className="ml-auto flex items-center gap-3 text-[12px] text-white/40">
-              <StatusDot tone={connected ? "green" : "amber"} live={connected} />
+              <StatusDot tone={connected ? "green" : "amber"} />
               {connected ? "Live" : "Reconnecting"} · updated{" "}
               {new Date(updatedAt).toLocaleTimeString()}
               <Tag tone="neutral">Read-only</Tag>
@@ -246,10 +246,7 @@ const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: strin
           )}
         >
           <span role="cell" className="flex items-center gap-2.5 px-5 font-[550]">
-            <StatusDot
-              tone={health.tone}
-              live={health.tone !== "green" && health.tone !== "neutral"}
-            />
+            <StatusDot tone={health.tone} />
             {app.name}
           </span>
           <span role="cell" className="flex items-center px-5">
@@ -362,7 +359,7 @@ const AppDetail = ({ app }: { app: AppStatus }) => {
                 className="flex flex-col gap-3 rounded-[12px] bg-card p-4 shadow-card"
               >
                 <div className="flex items-center gap-2.5">
-                  <StatusDot tone={health.tone} live={health.tone === "green"} />
+                  <StatusDot tone={health.tone} />
                   <span className="font-[550]">{node.name}</span>
                   <Tag tone={health.tone} className="ml-auto">
                     {health.label}

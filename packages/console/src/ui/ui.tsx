@@ -198,11 +198,11 @@ const dot: Record<Tone, string> = {
 };
 
 /**
- * A status dot, pinging while `live`.
+ * A status dot, pinging while healthy (green).
  */
-export const StatusDot = ({ tone, live = false }: { tone: Tone; live?: boolean | undefined }) => (
+export const StatusDot = ({ tone }: { tone: Tone }) => (
   <span className="relative inline-grid size-2 shrink-0 place-items-center">
-    {live && (
+    {tone === "green" && (
       <span
         aria-hidden
         className={cn("absolute inset-0 rounded-full animate-run-ping", dot[tone])}
