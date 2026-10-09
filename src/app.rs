@@ -121,7 +121,7 @@ impl App {
             validate_env(key, value)?;
         }
         if let Some(tailscale) = &mut self.tailscale {
-            validate_tags(&tailscale.tags)?;
+            config::check_tags("tailscale.tags", &tailscale.tags)?;
             let mut tags = Vec::with_capacity(tailscale.tags.len());
             for tag in tailscale.tags.drain(..) {
                 if !tags.contains(&tag) {
@@ -162,19 +162,6 @@ fn validate_env(key: &str, value: &str) -> Result<(), String> {
     if celld::controlled_env(key) {
         return Err(format!(
             "env: {key} is controlled by organism and can't be set per App"
-        ));
-    }
-    Ok(())
-}
-
-/// Service tags as Tailscale names them, `tag:name`, at least one.
-fn validate_tags(tags: &[String]) -> Result<(), String> {
-    if tags.is_empty() {
-        return Err("tailscale.tags: must name at least one tag".to_string());
-    }
-    if let Some(tag) = tags.iter().find(|tag| !config::valid_tag(tag)) {
-        return Err(format!(
-            "tailscale.tags: {tag:?} is not a tag; use the form tag:name"
         ));
     }
     Ok(())

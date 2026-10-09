@@ -250,15 +250,8 @@ impl TailscaleConfig {
                 "tailscale.tags: must name at least one tag; a node hosting services must be tagged"
             );
         }
-        if let Some(tag) = self.tags.iter().find(|tag| !valid_tag(tag)) {
-            bail!("tailscale.tags: {tag:?} is not a tag; use the form tag:name");
-        }
-        if self.service_tags.is_empty() {
-            bail!("tailscale.serviceTags: must name at least one tag");
-        }
-        if let Some(tag) = self.service_tags.iter().find(|tag| !valid_tag(tag)) {
-            bail!("tailscale.serviceTags: {tag:?} is not a tag; use the form tag:name");
-        }
+        check_tags("tailscale.tags", &self.tags).map_err(anyhow::Error::msg)?;
+        check_tags("tailscale.serviceTags", &self.service_tags).map_err(anyhow::Error::msg)?;
         if !(self.api_url.starts_with("https://") || self.api_url.starts_with("http://")) {
             bail!("tailscale.apiUrl: must be an http:// or https:// URL");
         }
@@ -274,18 +267,27 @@ impl TailscaleConfig {
                 "tailscale.apiServiceTags: must be set with apiService, so the tailnet grants access to the API apart from the Apps"
             ),
             (None, Some(_)) => bail!("tailscale.apiServiceTags: is set, but apiService is not"),
-            (_, Some(tags)) if tags.is_empty() => {
-                bail!("tailscale.apiServiceTags: must name at least one tag")
-            }
             (_, Some(tags)) => {
-                if let Some(tag) = tags.iter().find(|tag| !valid_tag(tag)) {
-                    bail!("tailscale.apiServiceTags: {tag:?} is not a tag; use the form tag:name");
-                }
+                check_tags("tailscale.apiServiceTags", tags).map_err(anyhow::Error::msg)?
             }
             (None, None) => {}
         }
         Ok(())
     }
+}
+
+/// Checks that the setting `field` names at least one tag, each in
+/// Tailscale's `tag:name` form.
+pub fn check_tags(field: &str, tags: &[String]) -> Result<(), String> {
+    if tags.is_empty() {
+        return Err(format!("{field}: must name at least one tag"));
+    }
+    if let Some(tag) = tags.iter().find(|tag| !valid_tag(tag)) {
+        return Err(format!(
+            "{field}: {tag:?} is not a tag; use the form tag:name"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `tag` has Tailscale's `tag:name` form: a letter, then letters,
