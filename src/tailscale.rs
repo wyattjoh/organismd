@@ -57,7 +57,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::celld::INHERITED_ENV;
+use crate::celld::inherited_env;
 use crate::config::TailscaleConfig;
 use crate::supervisor::backoff::Backoff;
 
@@ -1053,13 +1053,9 @@ impl Tailscaled {
         // None of organismd's credentials reach tailscaled. HOME is its own
         // state directory, so nothing it writes lands outside the data
         // directory.
-        command.env_clear();
-        for key in INHERITED_ENV.iter().filter(|key| **key != "HOME") {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
         command
+            .env_clear()
+            .envs(inherited_env().filter(|(key, _)| *key != "HOME"))
             .env("HOME", &self.state_dir)
             .arg("--tun=userspace-networking")
             .arg(format!("--statedir={}", self.state_dir.display()))

@@ -215,7 +215,9 @@ impl Supervisor {
                 )));
             }
             // Before a Deployment there is nothing to serve.
-            if !deployed || (incoming.check_health().await && incoming.internal().is_some()) {
+            if !deployed
+                || (incoming.check_health().await && incoming.announced_operator().is_some())
+            {
                 self.changed.notify_one();
                 return Ok(());
             }

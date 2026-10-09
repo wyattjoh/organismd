@@ -5,6 +5,7 @@
 //! group, a parent-death signal, a daemon-selected loopback operator port,
 //! and a handoff-preserving shutdown before any signal.
 
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use hyper::Method;
+use bytes::Bytes;
+use hyper::{Method, StatusCode};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
@@ -195,16 +197,19 @@ fn supervise(command: &mut Command) {
     }
 }
 
+/// The [`INHERITED_ENV`] variables set in organismd's own environment, with
+/// their values.
+pub(crate) fn inherited_env() -> impl Iterator<Item = (&'static str, OsString)> {
+    INHERITED_ENV
+        .iter()
+        .filter_map(|key| Some((*key, std::env::var_os(key)?)))
+}
+
 /// `celld` with none of organismd's environment but [`INHERITED_ENV`]; the
 /// caller adds everything else explicitly.
 fn celld_command() -> Command {
     let mut command = Command::new("celld");
-    command.env_clear();
-    for key in INHERITED_ENV {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
+    command.env_clear().envs(inherited_env());
     command
 }
 
@@ -295,7 +300,7 @@ pub struct NodeSpec {
     pub bucket: String,
     pub public: SocketAddr,
     /// The daemon-selected loopback operator listener, not celld's stdout.
-    pub internal: SocketAddr,
+    pub operator: SocketAddr,
     pub data_dir: PathBuf,
     /// The App's own environment for the Node, on top of what organism sets.
     pub env: Vec<(String, String)>,
@@ -400,6 +405,9 @@ impl Celld {
     }
 
     pub fn spawn(&self, spec: NodeSpec) -> anyhow::Result<Node> {
+        if spec.operator.ip() != Ipv4Addr::LOCALHOST || spec.operator.port() == 0 {
+            bail!("the Node operator listener must be a loopback address with a port");
+        }
         let watch_dir = spec.data_dir.join("watch");
         let asset_cache = spec.data_dir.join("assets");
         for dir in [&watch_dir, &asset_cache] {
@@ -408,10 +416,7 @@ impl Celld {
 
         let mut command = celld_command();
         let public = spec.public.to_string();
-        if spec.internal.ip() != Ipv4Addr::LOCALHOST || spec.internal.port() == 0 {
-            bail!("the Node operator listener must be a loopback address with a port");
-        }
-        let internal = spec.internal.to_string();
+        let operator = spec.operator.to_string();
         command.args([
             "--no-control-plane",
             "--bucket",
@@ -421,7 +426,7 @@ impl Celld {
             "--listen",
             &public,
             "--internal-listen",
-            &internal,
+            &operator,
         ]);
         if let Some(endpoint) = &self.endpoint {
             command.args(["--endpoint", endpoint]);
@@ -444,13 +449,13 @@ impl Celld {
         let pid = child.id().context("celld exited before it was tracked")?;
 
         let prefix = format!("[{}/{}]", spec.app, spec.name);
-        let (internal_tx, internal) = watch::channel(None);
+        let (announced_tx, announced) = watch::channel(None);
         let (exit_tx, exit) = watch::channel(None);
         let discovery = tokio::spawn(discover_operator(
             pid,
-            spec.id.clone(),
-            spec.internal,
-            internal_tx.clone(),
+            prefix.clone(),
+            spec.operator,
+            announced_tx.clone(),
             exit.clone(),
         ));
         let stdout = child.stdout.take().expect("stdout is piped");
@@ -477,6 +482,7 @@ impl Celld {
                 lost_sink.store(true, Ordering::SeqCst);
             }
         }));
+        let exit_prefix = prefix.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
             // Publish the exit only once the Node's last words are read, so a
@@ -488,10 +494,16 @@ impl Celld {
             })
             .await;
             match &status {
-                Ok(status) => {
-                    log_line(false, &prefix, &format!("organism: node exited ({status})"))
-                }
-                Err(error) => log_line(true, &prefix, &format!("organism: lost the node: {error}")),
+                Ok(status) => log_line(
+                    false,
+                    &exit_prefix,
+                    &format!("organism: node exited ({status})"),
+                ),
+                Err(error) => log_line(
+                    true,
+                    &exit_prefix,
+                    &format!("organism: lost the node: {error}"),
+                ),
             }
             let _ = exit_tx.send(Some(status.ok()));
             discovery.abort();
@@ -503,13 +515,14 @@ impl Celld {
             generation: spec.generation,
             pid,
             public: spec.public,
-            operator: spec.internal,
+            operator: spec.operator,
+            prefix,
             env: spec.env,
             started: Instant::now(),
             restarts: 0,
             retired: AtomicBool::new(false),
-            internal,
-            internal_tx,
+            announced,
+            announced_tx,
             exit,
             failure,
             lost_public_port,
@@ -540,8 +553,11 @@ pub struct Node {
     retired: AtomicBool,
     /// Fixed before spawn; published only after the Node serves /state or reload.
     operator: SocketAddr,
-    internal: watch::Receiver<Option<SocketAddr>>,
-    internal_tx: watch::Sender<Option<SocketAddr>>,
+    /// What organismd's log lines about the Node start with, `[<app>/<name>]`.
+    prefix: String,
+    /// `operator`, once the Node is verified to serve on it.
+    announced: watch::Receiver<Option<SocketAddr>>,
+    announced_tx: watch::Sender<Option<SocketAddr>>,
     /// `Some` once the process has exited; the inner value is `None` when its
     /// status couldn't be read.
     exit: watch::Receiver<Option<Option<ExitStatus>>>,
@@ -608,15 +624,9 @@ impl Node {
     /// Asks the Node to adopt the Fleet's current Deployment and returns the
     /// Version it serves afterwards.
     pub async fn reload(&self) -> anyhow::Result<String> {
-        let internal = self.operator;
-        let attempt = async {
-            let stream = node_connection(self.pid, internal).await?;
-            crate::http::request(stream, Method::POST, &internal.to_string(), "/reload", None).await
-        };
-        let (status, body) = tokio::time::timeout(RELOAD_TIMEOUT, attempt)
-            .await
-            .context("POST /reload timed out")?
-            .context("POST /reload")?;
+        let operator = self.operator;
+        let (status, body) =
+            operator_request(self.pid, operator, Method::POST, "/reload", RELOAD_TIMEOUT).await?;
         #[derive(serde::Deserialize)]
         struct Reloaded {
             version: Option<String>,
@@ -628,18 +638,12 @@ impl Node {
                 String::from_utf8_lossy(&body)
             )
         })?;
-        if !owns_operator(self.pid, internal) {
+        if !owns_operator(self.pid, operator) {
             bail!("the Node lost its operator listener during reload");
         }
         match (status.is_success(), reloaded.version) {
             (true, Some(version)) => {
-                if publish_operator(&self.internal_tx, internal) {
-                    log_line(
-                        false,
-                        &format!("[{}]", self.id.replace('.', "/")),
-                        &format!("organism: verified operator listener {internal}"),
-                    );
-                }
+                announce_operator(&self.announced_tx, operator, &self.prefix);
                 Ok(version)
             }
             _ => bail!(
@@ -651,17 +655,11 @@ impl Node {
 
     /// Reads the Node's snapshot from celld's `GET /state`.
     pub async fn state(&self) -> anyhow::Result<NodeState> {
-        let internal = self
-            .internal()
+        let operator = self
+            .announced_operator()
             .context("its operator listener isn't up yet")?;
-        let attempt = async {
-            let stream = node_connection(self.pid, internal).await?;
-            crate::http::request(stream, Method::GET, &internal.to_string(), "/state", None).await
-        };
-        let (status, body) = tokio::time::timeout(STATE_TIMEOUT, attempt)
-            .await
-            .context("GET /state timed out")?
-            .context("GET /state")?;
+        let (status, body) =
+            operator_request(self.pid, operator, Method::GET, "/state", STATE_TIMEOUT).await?;
         #[derive(serde::Deserialize)]
         struct Deployment {
             version: Option<String>,
@@ -710,8 +708,8 @@ impl Node {
 
     /// The daemon-selected operator listener, reported once celld serves
     /// its first Deployment.
-    pub fn internal(&self) -> Option<SocketAddr> {
-        *self.internal.borrow()
+    pub fn announced_operator(&self) -> Option<SocketAddr> {
+        *self.announced.borrow()
     }
 
     pub fn running(&self) -> bool {
@@ -752,14 +750,14 @@ impl Node {
         if !self.running() {
             return;
         }
-        let requested = match self.internal() {
-            Some(internal) => request_shutdown(self.pid, internal, mode).await,
+        let requested = match self.announced_operator() {
+            Some(operator) => request_shutdown(self.pid, operator, mode).await,
             None => false,
         };
         if requested {
             log_line(
                 false,
-                &format!("[{}]", self.id.replace('.', "/")),
+                &self.prefix,
                 &format!("organism: celld accepted {mode:?} shutdown"),
             );
         } else {
@@ -774,12 +772,7 @@ impl Node {
         }
         // The Node leads its own process group, so this also reaches anything
         // it started.
-        if self.running() {
-            // SAFETY: kill has no memory-safety preconditions.
-            unsafe {
-                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
-            }
-        }
+        self.kill_now();
         let _ = exit.wait_for(Option::is_some).await;
     }
 
@@ -821,21 +814,34 @@ pub enum Shutdown {
     Preserve,
 }
 
-async fn request_shutdown(pid: u32, internal: SocketAddr, mode: Shutdown) -> bool {
+async fn request_shutdown(pid: u32, operator: SocketAddr, mode: Shutdown) -> bool {
     let path = match mode {
         Shutdown::Handoff => "/shutdown",
         Shutdown::Preserve => "/shutdown?handoff=preserve",
     };
+    operator_request(pid, operator, Method::POST, path, SHUTDOWN_REQUEST_TIMEOUT)
+        .await
+        .is_ok_and(|(status, _)| status.is_success())
+}
+
+/// Sends one request to the Node's operator listener over a connection
+/// verified as the Node's, within `timeout`.
+async fn operator_request(
+    pid: u32,
+    operator: SocketAddr,
+    method: Method,
+    path: &str,
+    timeout: Duration,
+) -> anyhow::Result<(StatusCode, Bytes)> {
+    let what = format!("{method} {path}");
     let attempt = async {
-        let stream = node_connection(pid, internal).await?;
-        let (status, _) =
-            crate::http::request(stream, Method::POST, &internal.to_string(), path, None).await?;
-        anyhow::Ok(status.is_success())
+        let stream = node_connection(pid, operator).await?;
+        crate::http::request(stream, method, &operator.to_string(), path, None).await
     };
-    matches!(
-        tokio::time::timeout(SHUTDOWN_REQUEST_TIMEOUT, attempt).await,
-        Ok(Ok(true))
-    )
+    tokio::time::timeout(timeout, attempt)
+        .await
+        .with_context(|| format!("{what} timed out"))?
+        .context(what)
 }
 
 /// Waits for the selected listener to serve a real Deployment. Discovery
@@ -843,38 +849,25 @@ async fn request_shutdown(pid: u32, internal: SocketAddr, mode: Shutdown) -> boo
 /// listener announcement. A failed bind exits through ordinary supervision.
 async fn discover_operator(
     pid: u32,
-    node_id: String,
+    prefix: String,
     operator: SocketAddr,
-    internal: watch::Sender<Option<SocketAddr>>,
+    announced: watch::Sender<Option<SocketAddr>>,
     mut exit: watch::Receiver<Option<Option<ExitStatus>>>,
 ) {
     loop {
         if exit.borrow().is_some() {
             return;
         }
-        let attempt = async {
-            let stream = node_connection(pid, operator).await?;
-            let (status, body) =
-                crate::http::request(stream, Method::GET, &operator.to_string(), "/state", None)
-                    .await?;
-            let state: serde_json::Value = serde_json::from_slice(&body)?;
-            anyhow::Ok(
+        let serving = operator_request(pid, operator, Method::GET, "/state", STATE_TIMEOUT)
+            .await
+            .is_ok_and(|(status, body)| {
                 status.is_success()
-                    && state["deployment"]["version"].is_string()
-                    && owns_operator(pid, operator),
-            )
-        };
-        if matches!(
-            tokio::time::timeout(STATE_TIMEOUT, attempt).await,
-            Ok(Ok(true))
-        ) {
-            if publish_operator(&internal, operator) {
-                log_line(
-                    false,
-                    &format!("[{}]", node_id.replace('.', "/")),
-                    &format!("organism: verified operator listener {operator}"),
-                );
-            }
+                    && serde_json::from_slice::<serde_json::Value>(&body)
+                        .is_ok_and(|state| state["deployment"]["version"].is_string())
+                    && owns_operator(pid, operator)
+            });
+        if serving {
+            announce_operator(&announced, operator, &prefix);
             return;
         }
         tokio::select! {
@@ -884,16 +877,28 @@ async fn discover_operator(
     }
 }
 
-/// Publishes only once. A suppressed watch notification must not replace a
-/// previously established address.
-fn publish_operator(internal: &watch::Sender<Option<SocketAddr>>, operator: SocketAddr) -> bool {
-    internal.send_if_modified(|current| {
+/// Publishes the verified operator listener, logging it, only once. A
+/// suppressed watch notification must not replace a previously established
+/// address.
+fn announce_operator(
+    announced: &watch::Sender<Option<SocketAddr>>,
+    operator: SocketAddr,
+    prefix: &str,
+) {
+    let published = announced.send_if_modified(|current| {
         if current.is_some() {
             return false;
         }
         *current = Some(operator);
         true
-    })
+    });
+    if published {
+        log_line(
+            false,
+            prefix,
+            &format!("organism: verified operator listener {operator}"),
+        );
+    }
 }
 
 /// Connect first, then prove the *accepted connection*, not just the

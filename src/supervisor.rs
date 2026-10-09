@@ -1551,7 +1551,7 @@ impl Supervisor {
         }
         let public = self.pick_public_port(&ports, keep)?;
         ports.insert(public.port());
-        let internal = free_loopback_port(&ports)?;
+        let operator = free_loopback_port(&ports)?;
         let mut node = self.celld.spawn(NodeSpec {
             app: app.name.clone(),
             // Stable across restarts, so celld can reload cleanly, and unique
@@ -1560,7 +1560,7 @@ impl Supervisor {
             generation,
             bucket: self.fleet_bucket(&app.name),
             public,
-            internal,
+            operator,
             data_dir: self.node_dir(&app.name, generation),
             env: self.node_env(apps, app)?,
             name: node,
@@ -1811,7 +1811,7 @@ impl Entry {
                     generation: node.generation,
                     pid: node.pid,
                     public_port: node.public.port(),
-                    internal_port: node.internal().map(|address| address.port()),
+                    internal_port: node.announced_operator().map(|address| address.port()),
                     running: node.running(),
                     healthy: node.healthy(),
                     exit_code: node.exit_code(),
