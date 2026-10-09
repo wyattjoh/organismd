@@ -520,18 +520,9 @@ impl Supervisor {
             if self.closing.load(Ordering::SeqCst) {
                 return;
             }
-            match self.start_node(&mut apps, &name) {
-                Ok(()) => println!("organismd: restored App {name}"),
-                Err(error) => {
-                    // Kept, with the error in status, and retried like a
-                    // Node that failed to restart.
-                    let message = error.message();
-                    eprintln!("organismd: could not restore App {name}: {message}");
-                    let entry = apps.get_mut(&name).expect("tracked");
-                    entry.start_error = Some(message);
-                    self.retry_start(name, entry.created);
-                    self.changed.notify_one();
-                }
+            // Retried like a Node that failed to restart.
+            if !self.restore_node(&mut apps, &name) {
+                self.retry_start(name.clone(), apps[&name].created);
             }
         }
         self.publish_services();
@@ -570,11 +561,15 @@ impl Supervisor {
         apps: &mut BTreeMap<String, Entry>,
         name: &str,
     ) -> Result<(), Error> {
-        let port = apps[name].port;
+        let entry = &apps[name];
+        let port = entry.port;
         let node = Arc::new(
-            self.spawn_node(apps, &apps[name].app, apps[name].generation, 0, Some(port))
+            self.spawn_node(apps, &entry.app, entry.generation, 0, Some(port))
                 .map_err(|error| start_failed(name, error))?,
         );
+        let entry = apps.get_mut(name).expect("tracked");
+        entry.node = Some(node.clone());
+        entry.start_error = None;
         if node.public.port() != port {
             log_line(
                 false,
@@ -584,15 +579,25 @@ impl Supervisor {
                     node.public
                 ),
             );
-        }
-        let entry = apps.get_mut(name).expect("tracked");
-        entry.node = Some(node.clone());
-        entry.start_error = None;
-        if node.public.port() != port {
             self.record_port(name);
         }
         self.supervise(name.to_string(), node);
         Ok(())
+    }
+
+    /// Starts the Node of the restored App `name`, reporting either way. One
+    /// that fails stays tracked without a Node, with the error in status;
+    /// returns whether it started.
+    fn restore_node(self: &Arc<Self>, apps: &mut BTreeMap<String, Entry>, name: &str) -> bool {
+        let Err(error) = self.start_node(apps, name) else {
+            println!("organismd: restored App {name}");
+            return true;
+        };
+        let message = error.message();
+        eprintln!("organismd: could not restore App {name}: {message}");
+        apps.get_mut(name).expect("tracked").start_error = Some(message);
+        self.changed.notify_one();
+        false
     }
 
     /// Starts the Node of the restored App `name` (of incarnation `created`)
@@ -622,20 +627,11 @@ impl Supervisor {
                 if !waiting {
                     return;
                 }
-                match supervisor.start_node(&mut apps, &name) {
-                    Ok(()) => {
-                        println!("organismd: restored App {name}");
-                        drop(apps);
-                        supervisor.changed.notify_one();
-                        supervisor.publish_services();
-                        return;
-                    }
-                    Err(error) => {
-                        let message = error.message();
-                        eprintln!("organismd: could not restore App {name}: {message}");
-                        apps.get_mut(&name).expect("checked above").start_error = Some(message);
-                        supervisor.changed.notify_one();
-                    }
+                if supervisor.restore_node(&mut apps, &name) {
+                    drop(apps);
+                    supervisor.changed.notify_one();
+                    supervisor.publish_services();
+                    return;
                 }
             }
         });
@@ -1384,7 +1380,7 @@ impl Supervisor {
     /// Node is down; a Node that lost its port moves to a new one at once,
     /// up to a small cap.
     fn supervise(self: &Arc<Self>, app: String, node: Arc<Node>) {
-        let supervisor = Arc::downgrade(self);
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut node = node;
             let mut backoff = Backoff::default();
@@ -1396,48 +1392,45 @@ impl Supervisor {
                 node.exited().await;
                 // A Node stopped by a delete or a stop exits like any other;
                 // neither restarts it, so it gets no restart to announce.
-                let Some(owner) = supervisor.upgrade() else {
+                let Some(supervisor) = weak.upgrade() else {
                     return;
                 };
-                if !owner.holds(&owner.apps.lock().unwrap(), &app, &node) {
+                if !supervisor.holds(&supervisor.apps.lock().unwrap(), &app, &node) {
                     return;
                 }
-                drop(owner);
                 let prefix = format!("[{app}/{}]", node.name);
-                let delay = if !spawn_failed && node.lost_public_port() {
-                    port_restarts += 1;
-                    if port_restarts > PORT_COLLISION_RESTARTS {
-                        let failure = node.failure().unwrap_or_default();
-                        node.set_failure(format!(
-                            "{failure}; gave up after {PORT_COLLISION_RESTARTS} restarts on new ports"
-                        ));
-                        if let Some(supervisor) = supervisor.upgrade() {
-                            supervisor.changed.notify_one();
-                        }
-                        return;
-                    }
-                    std::time::Duration::ZERO
+                // A Node that lost its public port moves to a new one at once.
+                let moving = !spawn_failed && node.lost_public_port();
+                port_restarts = if moving { port_restarts + 1 } else { 0 };
+                if port_restarts > PORT_COLLISION_RESTARTS {
+                    let failure = node.failure().unwrap_or_default();
+                    node.set_failure(format!(
+                        "{failure}; gave up after {PORT_COLLISION_RESTARTS} restarts on new ports"
+                    ));
+                    supervisor.changed.notify_one();
+                    return;
+                }
+                let delay = if moving {
+                    Duration::ZERO
+                } else if spawn_failed {
+                    backoff.delay(None, Duration::ZERO)
                 } else {
-                    port_restarts = 0;
-                    let delay = if spawn_failed {
-                        backoff.delay(None, Duration::ZERO)
-                    } else {
-                        backoff.delay(node.exit_code(), node.started.elapsed())
-                    };
+                    backoff.delay(node.exit_code(), node.started.elapsed())
+                };
+                if !moving {
                     log_line(
                         true,
                         &prefix,
                         &format!("organism: restarting in {}s", delay.as_secs_f32()),
                     );
                     node.set_restart(Some(delay));
-                    if let Some(supervisor) = supervisor.upgrade() {
-                        supervisor.changed.notify_one();
-                    }
-                    delay
-                };
+                    supervisor.changed.notify_one();
+                }
+                // Not kept through the wait, so the Supervisor can go.
+                drop(supervisor);
                 tokio::time::sleep(delay).await;
 
-                let Some(supervisor) = supervisor.upgrade() else {
+                let Some(supervisor) = weak.upgrade() else {
                     return;
                 };
                 let mut apps = supervisor.apps.lock().unwrap();
