@@ -18,7 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import type * as rolldown from "rolldown";
 import { readSiteAssets } from "./assets.ts";
-import { type BindingRow, isSet, refusalOf, UNRESOLVED } from "./bindings.ts";
+import { type BindingRow, containerItemsOf, isSet, refusalOf, UNRESOLVED } from "./bindings.ts";
 import { plannedModuleName } from "./build.ts";
 import {
   assetFile,
@@ -352,6 +352,21 @@ const propsOf = (resource: { Props?: unknown }) =>
   (resource.Props ?? {}) as Record<string, unknown>;
 
 /**
+ * The resource type of an `Organism.App`.
+ */
+export const APP_TYPE = "Organism.App";
+
+/**
+ * The FQN of the Primary Worker a declared App serves, or `undefined` when
+ * its `worker` isn't a declared Worker.
+ *
+ * @param app - The App's declared resource.
+ * @returns The Worker's FQN.
+ */
+export const primaryWorkerOf = (app: { Props?: unknown }) =>
+  (propsOf(app).worker as { FQN?: string } | undefined)?.FQN;
+
+/**
  * The FQN of the Worker in the stack that `value` names: a Worker's
  * `workerName` output (or an expression over it), or a literal naming a
  * Worker whose `name` prop pins it.
@@ -394,8 +409,8 @@ export const consumersOf = (stack: Declared, fqn: string) =>
 const primariesOf = (stack: Declared) =>
   new Set(
     Object.values(stack.resources)
-      .filter((resource) => resource.Type === "Organism.App")
-      .map((resource) => (propsOf(resource).worker as { FQN?: string } | undefined)?.FQN)
+      .filter((resource) => resource.Type === APP_TYPE)
+      .map(primaryWorkerOf)
       .filter((fqn) => fqn !== undefined),
   );
 
@@ -446,19 +461,16 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
  */
 export const containersOf = (stack: Declared, fqn: string) => {
   const found = new Map<string, { className: string; resource: Declared["resources"][string] }>();
-  for (const row of (stack.bindings[fqn] ?? []) as BindingRow[]) {
-    const items = (row.data?.containers as { className?: unknown; hash?: unknown }[]) ?? [];
-    for (const { className, hash } of items) {
-      if (!Output.isExpr(hash)) {
-        continue;
-      }
-      for (const resource of Object.values(Output.upstreamAny(hash))) {
-        if (resource.Type === CONTAINER_TYPE) {
-          found.set(`${String(className)}\0${resource.FQN}`, {
-            className: String(className),
-            resource,
-          });
-        }
+  for (const { className, hash } of containerItemsOf((stack.bindings[fqn] ?? []) as BindingRow[])) {
+    if (!Output.isExpr(hash)) {
+      continue;
+    }
+    for (const resource of Object.values(Output.upstreamAny(hash))) {
+      if (resource.Type === CONTAINER_TYPE) {
+        found.set(`${String(className)}\0${resource.FQN}`, {
+          className: String(className),
+          resource,
+        });
       }
     }
   }
@@ -540,10 +552,10 @@ const containerClassRefusal = (stack: Declared, fqn: string) => {
  */
 const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
   for (const app of Object.values(stack.resources)) {
-    if (app.Type !== "Organism.App") {
+    if (app.Type !== APP_TYPE) {
       continue;
     }
-    const worker = (propsOf(app).worker as { FQN?: string } | undefined)?.FQN;
+    const worker = primaryWorkerOf(app);
     const memoryMb = yield* resolveKnown(propsOf(app).memoryMb);
     if (worker === undefined || typeof memoryMb !== "number") {
       continue;
@@ -595,6 +607,65 @@ export const appPropsRefusal = (props: Record<string, unknown>): string | undefi
 };
 
 /**
+ * `refusal` prefixed with `label`, which names what it refuses, or
+ * `undefined` without one.
+ */
+const labelled = (label: string, refusal: string | undefined) =>
+  refusal === undefined ? undefined : `${label}: ${refusal}`;
+
+/**
+ * Why an Organism can't deploy the Worker `fqn` with these props: its props,
+ * Containers, binding data or env values, each resolved as far as a plan
+ * allows.
+ */
+const workerRefusal = Effect.fn(function* (
+  stack: Declared,
+  fqn: string,
+  props: Record<string, unknown>,
+) {
+  const rows = (yield* resolveKnown(stack.bindings[fqn] ?? [])) as BindingRow[];
+  return (
+    workerPropsRefusal(props as Cloudflare.WorkerProps) ??
+    containerClassRefusal(stack, fqn) ??
+    (yield* containerImagesRefusal(stack, fqn, props)) ??
+    refusalOf(rows, {
+      script: typeof props.name === "string" ? props.name : undefined,
+      previousClasses: [],
+    }) ??
+    envRefusal(workerEnv(props.env as Record<string, unknown> | undefined, rows))
+  );
+});
+
+/**
+ * Why an Organism can't deploy an App, a Container or a data resource with
+ * these props, naming it, or `undefined` when it can or the resource is none
+ * of those.
+ */
+const resourceRefusal = (
+  resource: Declared["resources"][string],
+  props: Record<string, unknown>,
+): string | undefined => {
+  if (resource.Type === APP_TYPE) {
+    return labelled(`App ${resource.FQN}`, appPropsRefusal(props));
+  }
+  if (resource.Type === CONTAINER_TYPE) {
+    return labelled(`Container ${resource.LogicalId}`, containerRefusal(props as ContainerProps));
+  }
+  const check = DATA_CHECKS[resource.Type];
+  if (check === undefined) {
+    return undefined;
+  }
+  const pinned = check.pinned(props);
+  return labelled(
+    `${check.kind} ${resource.LogicalId}`,
+    dataRefusal(check, props, typeof pinned === "string" ? pinned : undefined),
+  );
+};
+
+const unsupportedResource = (refusal: string) =>
+  Effect.fail(new UnsupportedResourceError({ message: `Organism: ${refusal}` }));
+
+/**
  * Fails on the first Organism resource in the stack that an Organism can't
  * deploy: a Worker's props or binding data, a Queue Consumer, a Container's
  * props or an App too small for its containers, an App's service tags, or
@@ -604,45 +675,14 @@ export const appPropsRefusal = (props: Record<string, unknown>): string | undefi
  */
 export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
-  const consumers = yield* consumersRefusal(stack);
-  if (consumers !== undefined) {
-    return yield* new UnsupportedResourceError({ message: `Organism: ${consumers}` });
-  }
-  const memory = yield* containerMemoryRefusal(stack);
-  if (memory !== undefined) {
-    return yield* new UnsupportedResourceError({ message: `Organism: ${memory}` });
+  const stackRefusal = (yield* consumersRefusal(stack)) ?? (yield* containerMemoryRefusal(stack));
+  if (stackRefusal !== undefined) {
+    return yield* unsupportedResource(stackRefusal);
   }
   for (const resource of Object.values(stack.resources)) {
     const props = (yield* resolveKnown(resource.Props ?? {})) as Record<string, unknown>;
-    if (resource.Type === "Organism.App") {
-      const refusal = appPropsRefusal(props);
-      if (refusal !== undefined) {
-        return yield* new UnsupportedResourceError({
-          message: `Organism: App ${resource.FQN}: ${refusal}`,
-        });
-      }
-      continue;
-    }
-    if (resource.Type === CONTAINER_TYPE) {
-      const refusal = containerRefusal(props as ContainerProps);
-      if (refusal !== undefined) {
-        return yield* new UnsupportedResourceError({
-          message: `Organism: Container ${resource.LogicalId}: ${refusal}`,
-        });
-      }
-      continue;
-    }
     if (resource.Type === Cloudflare.Worker.Type) {
-      const rows = (yield* resolveKnown(stack.bindings[resource.FQN] ?? [])) as BindingRow[];
-      const refusal =
-        workerPropsRefusal(props as Cloudflare.WorkerProps) ??
-        containerClassRefusal(stack, resource.FQN) ??
-        (yield* containerImagesRefusal(stack, resource.FQN, props)) ??
-        refusalOf(rows, {
-          script: typeof props.name === "string" ? props.name : undefined,
-          previousClasses: [],
-        }) ??
-        envRefusal(workerEnv(props.env as Record<string, unknown> | undefined, rows));
+      const refusal = yield* workerRefusal(stack, resource.FQN, props);
       if (refusal !== undefined) {
         return yield* new UnsupportedWorkerError({
           message: `Organism: Worker ${resource.FQN}: ${refusal}`,
@@ -650,16 +690,20 @@ export const refuseUnsupported = Effect.fn(function* () {
       }
       continue;
     }
-    const check = DATA_CHECKS[resource.Type];
-    if (check === undefined) {
-      continue;
-    }
-    const pinned = check.pinned(props);
-    const refusal = dataRefusal(check, props, typeof pinned === "string" ? pinned : undefined);
+    const refusal = resourceRefusal(resource, props);
     if (refusal !== undefined) {
-      return yield* new UnsupportedResourceError({
-        message: `Organism: ${check.kind} ${resource.LogicalId}: ${refusal}`,
-      });
+      return yield* unsupportedResource(refusal);
     }
+  }
+});
+
+/**
+ * Sweeps the stack with {@link refuseUnsupported} while the resource `fqn`
+ * is declared in it. A destroy recovering an interrupted create reads a
+ * resource the stack no longer declares, and there is nothing to check then.
+ */
+export const refuseUnsupportedIfDeclared = Effect.fn(function* (fqn: string) {
+  if ((yield* Stack).resources[fqn] !== undefined) {
+    yield* refuseUnsupported();
   }
 });

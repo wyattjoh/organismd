@@ -21,6 +21,7 @@ import {
   type BindingRow,
   bindingConfig,
   consumerEntry,
+  containerItemsOf,
   hostedClasses,
   pendingContainers,
   refusalOf,
@@ -108,13 +109,10 @@ const validateImages = Effect.fn(function* (
       images.set(image, className);
     }
   }
-  for (const row of rows) {
-    const items = (row.data?.containers as { className?: unknown; hash?: unknown }[]) ?? [];
-    for (const { className, hash } of items) {
-      const image = decodeSettings(hash)?.image;
-      if (image !== undefined) {
-        images.set(image, String(className));
-      }
+  for (const { className, hash } of containerItemsOf(rows)) {
+    const image = decodeSettings(hash)?.image;
+    if (image !== undefined) {
+      images.set(image, String(className));
     }
   }
   const files = materializedFiles(artifact);

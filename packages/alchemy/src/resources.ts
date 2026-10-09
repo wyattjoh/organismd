@@ -14,13 +14,16 @@ import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type { BindingRow } from "./bindings.ts";
 import {
+  APP_TYPE,
   D1_CHECK,
   type DataCheck,
   dataRefusal,
   KV_CHECK,
+  primaryWorkerOf,
   QUEUE_CHECK,
   R2_CHECK,
   refuseUnsupported,
+  refuseUnsupportedIfDeclared,
   UnsupportedResourceError,
 } from "./checks.ts";
 import * as Client from "./client.ts";
@@ -81,9 +84,7 @@ const warnShared = Effect.fn(function* (id: string, kind: string, binding: strin
   );
   const apps = Object.values(stack.resources)
     .filter(
-      (resource) =>
-        resource.Type === "Organism.App" &&
-        binders.has((resource.Props as { worker?: { FQN?: string } })?.worker?.FQN ?? ""),
+      (resource) => resource.Type === APP_TYPE && binders.has(primaryWorkerOf(resource) ?? ""),
     )
     .map((resource) => resource.FQN)
     .sort();
@@ -265,12 +266,7 @@ export const ConsumerLive = () =>
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
       return {
         stables: ["consumerId", "accountId"],
-        read: Effect.fn(function* ({ fqn, output }) {
-          if ((yield* Stack).resources[fqn] !== undefined) {
-            yield* refuseUnsupported();
-          }
-          return output;
-        }),
+        read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
         diff: () => refuseUnsupported().pipe(Effect.as(undefined)),
         reconcile: Effect.fn(function* ({ news }) {
           const props = news as Cloudflare.Queues.ConsumerProps;
@@ -343,12 +339,8 @@ export const ContainerLive = () =>
       });
       return {
         stables: ["applicationId", "applicationName", "accountId"],
-        read: Effect.fn(function* ({ fqn, output }) {
-          if ((yield* Stack).resources[fqn] !== undefined) {
-            yield* refuseUnsupported();
-          }
-          return output;
-        }),
+        read: ({ fqn, output }: { fqn: string; output: ContainerAttributes | undefined }) =>
+          refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
         diff: Effect.fn(function* ({ id, news }) {
           yield* refuseUnsupported();
           if (!isResolved(news)) {

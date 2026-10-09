@@ -100,7 +100,14 @@ const isBindingName = (name: string) =>
  */
 type ContainerItem = { className: unknown; hash: unknown };
 
-const containersOf = (rows: readonly BindingRow[]) =>
+/**
+ * Every container-backed class the Worker's binding data records, each with
+ * the `sid` of the row that recorded it.
+ *
+ * @param rows - The Worker's binding data.
+ * @returns The classes, in row order, duplicates included.
+ */
+export const containerItemsOf = (rows: readonly BindingRow[]) =>
   rows.flatMap((row) =>
     ((row.data?.containers as ContainerItem[] | undefined) ?? []).map((container) => ({
       sid: row.sid,
@@ -119,7 +126,7 @@ const containersOf = (rows: readonly BindingRow[]) =>
 export const pendingContainers = (rows: readonly BindingRow[]) =>
   [
     ...new Set(
-      containersOf(rows)
+      containerItemsOf(rows)
         .filter((container) => container.hash === undefined)
         .map((container) => String(container.className)),
     ),
@@ -239,7 +246,7 @@ export const refusalOf = (
 
   const current = new Set(hostedClasses(rows, options.script));
   const settingsByClass = new Map<string, { sid: string; hash: unknown }>();
-  for (const { sid, className, hash } of containersOf(rows)) {
+  for (const { sid, className, hash } of containerItemsOf(rows)) {
     if (!known(className)) {
       continue;
     }
@@ -321,7 +328,7 @@ export const consumerEntry = (props: Cloudflare.Queues.ConsumerProps): Record<st
  */
 const containerEntries = (rows: readonly BindingRow[]) => {
   const byClass = new Map<string, Record<string, unknown>>();
-  for (const container of containersOf(rows)) {
+  for (const container of containerItemsOf(rows)) {
     const className = String(container.className);
     byClass.set(className, { class_name: className, ...decodeSettings(container.hash) });
   }

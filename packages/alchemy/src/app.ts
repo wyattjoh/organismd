@@ -10,7 +10,7 @@ import { Stack } from "alchemy/Stack";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { refuseUnsupported } from "./checks.ts";
+import { APP_TYPE, refuseUnsupported, refuseUnsupportedIfDeclared } from "./checks.ts";
 import * as Client from "./client.ts";
 import { commitWorker } from "./commit.ts";
 import { secretsDigest } from "./env.ts";
@@ -135,7 +135,7 @@ export type AppService = {
 /**
  * An App an Organism runs: one Node, one Prefix, and its Tailscale Service.
  */
-export type App = Resource<"Organism.App", AppProps, AppAttributes, never, Cloudflare.Providers>;
+export type App = Resource<typeof APP_TYPE, AppProps, AppAttributes, never, Cloudflare.Providers>;
 
 /**
  * Declares an App serving `worker`.
@@ -146,7 +146,7 @@ export type App = Resource<"Organism.App", AppProps, AppAttributes, never, Cloud
  * const app = yield* Organism.App("Shop", { worker: api });
  * ```
  */
-export const App = Resource<App>("Organism.App");
+export const App = Resource<App>(APP_TYPE);
 
 /**
  * The App's configuration was refused, such as a pinned name a live App
@@ -356,9 +356,7 @@ export const AppLive = () =>
         // reads as absent, so a create still refuses it and a destroy never
         // deletes it.
         read: Effect.fn(function* ({ id, fqn, instanceId, olds, output }) {
-          if ((yield* Stack).resources[fqn] !== undefined) {
-            yield* refuseUnsupported();
-          }
+          yield* refuseUnsupportedIfDeclared(fqn);
           const props = olds as { name?: unknown };
           if (output === undefined && props.name !== undefined && typeof props.name !== "string") {
             return undefined;
