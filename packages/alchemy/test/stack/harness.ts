@@ -55,6 +55,40 @@ const tailscaleEnv = () => ({
 });
 
 /**
+ * How long a test that deploys may take: a deploy starts Nodes and waits for
+ * every one to serve the new Version.
+ */
+export const DEPLOY_TIMEOUT = 240_000;
+
+/**
+ * The source of the stack-test fixture `file`.
+ */
+export const fixture = (file: string) =>
+  readFileSync(path.join(import.meta.dirname, "fixtures", file), "utf8");
+
+/**
+ * Calls `probe` every `intervalMs` until `done` accepts what it returns or
+ * `timeoutMs` passes, and returns the last value it returned.
+ */
+export const pollUntil = async <T>(
+  probe: () => Promise<T>,
+  done: (value: T) => boolean,
+  { timeoutMs, intervalMs }: { timeoutMs: number; intervalMs: number },
+): Promise<T> => {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await probe();
+    if (done(value)) {
+      return value;
+    }
+    await Bun.sleep(intervalMs);
+    if (Date.now() >= deadline) {
+      return value;
+    }
+  }
+};
+
+/**
  * A name no other test shares.
  */
 export const unique = (prefix: string) =>

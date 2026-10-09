@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  DEPLOY_TIMEOUT,
   api,
   appFor,
   attributes,
   expectSuccess,
   fetchApp,
+  pollUntil,
   putTailscaleService,
   stack,
   stackSource,
@@ -13,8 +15,6 @@ import {
   workerSource,
 } from "./harness.ts";
 
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
 // The daemon's default service tags.
 const DEFAULT_TAGS = ["tag:organism-svc"];
 // The fake tailscaled's MagicDNS suffix.
@@ -23,18 +23,12 @@ const SUFFIX = "fake-tailnet.ts.net";
 /**
  * Waits until the App's service is defined with `tags`, returning them.
  */
-const serviceTags = async (name: string, tags: string[]) => {
-  const deadline = Date.now() + 30_000;
-  let seen: unknown;
-  while (Date.now() < deadline) {
-    seen = (await tailscaleService(`svc:${name}`))?.tags;
-    if (JSON.stringify(seen) === JSON.stringify(tags)) {
-      return seen;
-    }
-    await Bun.sleep(250);
-  }
-  return seen;
-};
+const serviceTags = (name: string, tags: string[]): Promise<unknown> =>
+  pollUntil(
+    async () => (await tailscaleService(`svc:${name}`))?.tags,
+    (seen) => JSON.stringify(seen) === JSON.stringify(tags),
+    { timeoutMs: 30_000, intervalMs: 250 },
+  );
 
 describe("an App's service tags", () => {
   const source = (tailscale: string) => stackSource({ appProps: tailscale });

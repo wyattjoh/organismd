@@ -3,6 +3,7 @@
 // Organism has Tailscale, so it skips here.
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  DEPLOY_TIMEOUT,
   api,
   attributes,
   expectSuccess,
@@ -11,9 +12,6 @@ import {
   tailscaleEnabled,
   workerSource,
 } from "./harness.ts";
-
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
 
 describe.skipIf(tailscaleEnabled)("an App on an Organism without Tailscale", () => {
   const shop = stack({

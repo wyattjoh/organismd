@@ -3,6 +3,7 @@
 // one port, which the App's first Node takes; every other pass skips here.
 import { describe, expect, test } from "bun:test";
 import {
+  DEPLOY_TIMEOUT,
   api,
   appFor,
   expectSuccess,
@@ -12,9 +13,6 @@ import {
   stackSource,
   workerSource,
 } from "./harness.ts";
-
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
 
 describe.skipIf(onePort === undefined)("an App on an Organism with one port", () => {
   test(

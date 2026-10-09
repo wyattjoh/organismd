@@ -1,31 +1,27 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import path from "node:path";
-import { appFor, expectSuccess, ORGANISM, object, serve, stack, unique } from "./harness.ts";
-
-// A deploy starts Nodes and waits for every one to serve the new Version;
-// the cron needs up to a minute more to fire.
-const DEPLOY_TIMEOUT = 240_000;
-
-const fixture = (file: string) =>
-  readFileSync(path.join(import.meta.dirname, "fixtures", file), "utf8");
+import {
+  DEPLOY_TIMEOUT,
+  appFor,
+  expectSuccess,
+  fixture,
+  ORGANISM,
+  object,
+  pollUntil,
+  serve,
+  stack,
+  unique,
+} from "./harness.ts";
 
 /**
  * Polls `GET route` on the App of `stage` until its body is `expected`, and
  * returns the last body seen.
  */
-const eventually = async (stage: string, route: string, expected: string, timeoutMs = 60_000) => {
-  const deadline = Date.now() + timeoutMs;
-  let body = "";
-  while (Date.now() < deadline) {
-    body = (await serve(stage, route)).body;
-    if (body === expected) {
-      break;
-    }
-    await Bun.sleep(1_000);
-  }
-  return body;
-};
+const eventually = (stage: string, route: string, expected: string, timeoutMs = 60_000) =>
+  pollUntil(
+    async () => (await serve(stage, route)).body,
+    (body) => body === expected,
+    { timeoutMs, intervalMs: 1_000 },
+  );
 
 describe("a Primary Worker that consumes its Queue and runs a cron", () => {
   const shop = stack({
@@ -174,15 +170,9 @@ describe("explicit Queue Consumers of a Primary Worker", () => {
  * Polls `/dead?id=` until the dead-letter consumer recorded `id`, and
  * returns what it recorded.
  */
-const waitForDead = async (stage: string, id: string) => {
-  const deadline = Date.now() + 60_000;
-  let body = "pending";
-  while (Date.now() < deadline) {
-    body = (await serve(stage, `/dead?id=${id}`)).body;
-    if (body !== "pending") {
-      break;
-    }
-    await Bun.sleep(1_000);
-  }
-  return body;
-};
+const waitForDead = (stage: string, id: string) =>
+  pollUntil(
+    async () => (await serve(stage, `/dead?id=${id}`)).body,
+    (body) => body !== "pending",
+    { timeoutMs: 60_000, intervalMs: 1_000 },
+  );

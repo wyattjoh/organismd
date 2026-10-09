@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import {
+  DEPLOY_TIMEOUT,
+  fixture,
   api,
   appFor,
   appsFor,
@@ -14,13 +14,7 @@ import {
   unique,
 } from "./harness.ts";
 
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
-
-const bindingsWorker = readFileSync(
-  path.join(import.meta.dirname, "fixtures/bindings-worker.ts"),
-  "utf8",
-);
+const bindingsWorker = fixture("bindings-worker.ts");
 
 /**
  * A stack deploying the bindings Worker, which keeps a Durable Object counter

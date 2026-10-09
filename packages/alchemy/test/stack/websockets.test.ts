@@ -1,8 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
-import { appFor, expectSuccess, stack, stackSource, websocketExchange } from "./harness.ts";
-
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
+import {
+  DEPLOY_TIMEOUT,
+  appFor,
+  expectSuccess,
+  stack,
+  stackSource,
+  websocketExchange,
+} from "./harness.ts";
 
 const echoWorker = `
 export default {

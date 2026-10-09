@@ -1,10 +1,17 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { api, appFor, expectSuccess, keys, read, serve, stack, stackSource } from "./harness.ts";
-
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
+import {
+  DEPLOY_TIMEOUT,
+  api,
+  appFor,
+  expectSuccess,
+  keys,
+  read,
+  serve,
+  stack,
+  stackSource,
+} from "./harness.ts";
 
 /**
  * Sends `GET route` to the App of `stage`, keeping the headers.

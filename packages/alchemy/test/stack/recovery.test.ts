@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  DEPLOY_TIMEOUT,
   api,
   appFor,
   appsFor,
@@ -11,9 +12,6 @@ import {
   stackSource,
   workerSource,
 } from "./harness.ts";
-
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
 
 const shopStack = (body = "hello") =>
   stack({

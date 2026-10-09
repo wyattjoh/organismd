@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import {
+  DEPLOY_TIMEOUT,
   api,
   appFor,
   appsFor,
@@ -15,9 +16,6 @@ import {
   stackSource,
   workerSource,
 } from "./harness.ts";
-
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
 
 const files = (body: string, stateOptions?: string) => ({
   "alchemy.run.ts": stackSource({ stateOptions }),

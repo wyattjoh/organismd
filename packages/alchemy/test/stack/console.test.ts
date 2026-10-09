@@ -3,9 +3,17 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import * as Schema from "effect/Schema";
 import { ServerMessage } from "../../../console/src/messages.ts";
-import { api, expectSuccess, fetchApp, nodeAddress, ORGANISM, stack, unique } from "./harness.ts";
+import {
+  DEPLOY_TIMEOUT,
+  api,
+  expectSuccess,
+  fetchApp,
+  nodeAddress,
+  ORGANISM,
+  stack,
+  unique,
+} from "./harness.ts";
 
-const DEPLOY_TIMEOUT = 240_000;
 const name = unique("console-live");
 const worker = path.resolve(import.meta.dirname, "../../../console/src/worker.ts");
 const site = stack({

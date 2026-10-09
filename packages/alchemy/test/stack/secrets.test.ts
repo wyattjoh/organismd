@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import {
+  DEPLOY_TIMEOUT,
+  fixture,
   appFor,
   expectSuccess,
   keys,
@@ -16,13 +16,7 @@ import {
   unique,
 } from "./harness.ts";
 
-// A deploy starts Nodes and waits for every one to serve the new Version.
-const DEPLOY_TIMEOUT = 240_000;
-
-const secretsWorker = readFileSync(
-  path.join(import.meta.dirname, "fixtures/secrets-worker.ts"),
-  "utf8",
-);
+const secretsWorker = fixture("secrets-worker.ts");
 
 /**
  * A stack whose ordinary Worker has the Brokered secret `apiKey`, a json
@@ -159,10 +153,7 @@ test(
   DEPLOY_TIMEOUT,
 );
 
-const effectWorker = readFileSync(
-  path.join(import.meta.dirname, "fixtures/secrets-effect-worker.ts"),
-  "utf8",
-);
+const effectWorker = fixture("secrets-effect-worker.ts");
 
 describe("an Effect-native Worker reading a Brokered secret through Config", () => {
   const secret = `sk-live-${unique("config")}`;
