@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -81,24 +81,48 @@ pub fn remote(router: Router, token: String) -> Router {
 }
 
 async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if !presented
+    if !bearer(request.headers())
         .is_some_and(|presented| crate::token::same_secret(presented.as_bytes(), token.as_bytes()))
     {
-        let mut response = error(
-            StatusCode::UNAUTHORIZED,
-            "a valid bearer token is required".to_string(),
-        );
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return response;
+        return unauthorized("a valid bearer token is required");
     }
     next.run(request).await
+}
+
+/// The bearer token `headers` present, if any.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+}
+
+/// The 401 that asks for a bearer token.
+fn unauthorized(message: &str) -> Response {
+    let mut response = error(StatusCode::UNAUTHORIZED, message.to_string());
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+/// A JSON request body. One that doesn't read as `T` is refused with a 400
+/// saying why.
+struct JsonBody<T>(T);
+
+impl<T, S> FromRequest<S> for JsonBody<T>
+where
+    Json<T>: FromRequest<S, Rejection = JsonRejection>,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(body)) => Ok(Self(body)),
+            Err(rejection) => Err(error(StatusCode::BAD_REQUEST, rejection.body_text())),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -131,12 +155,8 @@ async fn run_celld(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(Stopping(stopping)): Extension<Stopping>,
     Path(name): Path<String>,
-    body: Result<Json<OperatorCommand>, JsonRejection>,
+    JsonBody(command): JsonBody<OperatorCommand>,
 ) -> Response {
-    let Json(command) = match body {
-        Ok(body) => body,
-        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
-    };
     let operator = match supervisor.operator(&name, &command.args) {
         Ok(operator) => operator,
         Err(failure) => return failure.into_response(),
@@ -276,12 +296,8 @@ async fn status(State(supervisor): State<Arc<Supervisor>>) -> Response {
 async fn create_app(
     State(supervisor): State<Arc<Supervisor>>,
     Leased(claim): Leased,
-    body: Result<Json<App>, JsonRejection>,
+    JsonBody(app): JsonBody<App>,
 ) -> Response {
-    let Json(app) = match body {
-        Ok(body) => body,
-        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
-    };
     match supervisor.create(app, claim).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(failure) => failure.into_response(),
@@ -299,32 +315,24 @@ async fn app_config(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
 ) -> Response {
-    match supervisor.committed_config(&name).await {
-        Ok(committed) => Json(json!({
+    let committed = supervisor.committed_config(&name).await;
+    respond(committed.map(|committed| {
+        json!({
             "app": name,
             "version": committed.version,
             "artifact": committed.artifact,
             "config": committed.config,
-        }))
-        .into_response(),
-        Err(failure) => failure.into_response(),
-    }
+        })
+    }))
 }
 
 async fn update_app(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
     Leased(claim): Leased,
-    body: Result<Json<Patch>, JsonRejection>,
+    JsonBody(patch): JsonBody<Patch>,
 ) -> Response {
-    let Json(patch) = match body {
-        Ok(body) => body,
-        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
-    };
-    match supervisor.update(&name, patch, claim).await {
-        Ok(view) => Json(view).into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    respond(supervisor.update(&name, patch, claim).await)
 }
 
 async fn delete_app(
@@ -332,10 +340,7 @@ async fn delete_app(
     Path(name): Path<String>,
     Leased(claim): Leased,
 ) -> Response {
-    match supervisor.delete(&name, claim).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    no_content(supervisor.delete(&name, claim).await)
 }
 
 async fn stage(
@@ -369,10 +374,7 @@ async fn stage_asset(
         Ok(body) => body,
         Err(rejection) => return error(rejection.status(), rejection.body_text()),
     };
-    match supervisor.stage_asset(&digest, body, claim).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    no_content(supervisor.stage_asset(&digest, body, claim).await)
 }
 
 #[derive(Deserialize)]
@@ -383,16 +385,10 @@ struct MissingAssets {
 
 async fn missing_assets(
     State(supervisor): State<Arc<Supervisor>>,
-    body: Result<Json<MissingAssets>, JsonRejection>,
+    JsonBody(request): JsonBody<MissingAssets>,
 ) -> Response {
-    let Json(request) = match body {
-        Ok(body) => body,
-        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
-    };
-    match supervisor.missing_assets(request.digests).await {
-        Ok(missing) => Json(json!({ "missing": missing })).into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    let missing = supervisor.missing_assets(request.digests).await;
+    respond(missing.map(|missing| json!({ "missing": missing })))
 }
 
 #[derive(Deserialize)]
@@ -413,13 +409,9 @@ async fn commit(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
     Leased(claim): Leased,
-    body: Result<Json<CommitRequest>, JsonRejection>,
+    JsonBody(request): JsonBody<CommitRequest>,
 ) -> Response {
-    let Json(request) = match body {
-        Ok(body) => body,
-        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
-    };
-    match supervisor
+    let committed = supervisor
         .commit(
             &name,
             &request.artifact,
@@ -427,17 +419,15 @@ async fn commit(
             request.secrets.as_ref(),
             claim,
         )
-        .await
-    {
-        Ok(committed) => Json(json!({
+        .await;
+    respond(committed.map(|committed| {
+        json!({
             "app": name,
             "artifact": request.artifact,
             "version": committed.version,
             "revokePending": committed.revoke_pending,
-        }))
-        .into_response(),
-        Err(failure) => failure.into_response(),
-    }
+        })
+    }))
 }
 
 impl IntoResponse for supervisor::Error {
@@ -450,6 +440,22 @@ impl IntoResponse for supervisor::Error {
                 error(StatusCode::INTERNAL_SERVER_ERROR, format!("{failure:#}"))
             }
         }
+    }
+}
+
+/// A JSON body for a success, the failure's response otherwise.
+fn respond<T: Serialize>(result: Result<T, supervisor::Error>) -> Response {
+    match result {
+        Ok(body) => Json(body).into_response(),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+/// A 204 for a success, the failure's response otherwise.
+fn no_content(result: Result<(), supervisor::Error>) -> Response {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(failure) => failure.into_response(),
     }
 }
 

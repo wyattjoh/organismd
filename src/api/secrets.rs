@@ -7,15 +7,14 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use serde_json::json;
 
-use super::error;
 use super::state::Leased;
+use super::{JsonBody, bearer, error, no_content, respond, unauthorized};
 use crate::state::Stacks;
 use crate::supervisor::Supervisor;
 
@@ -45,17 +44,11 @@ async fn set(
     State(supervisor): Shared,
     Path(name): Path<String>,
     Leased(claim): Leased,
-    body: Result<Json<BTreeMap<String, String>>, JsonRejection>,
+    JsonBody(secrets): JsonBody<BTreeMap<String, String>>,
 ) -> Response {
-    let Json(secrets) = match body {
-        Ok(body) => body,
-        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
-    };
     let names: Vec<String> = secrets.keys().cloned().collect();
-    match supervisor.set_secrets(&name, secrets, claim).await {
-        Ok(()) => Json(json!({ "app": name, "names": names })).into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    let set = supervisor.set_secrets(&name, secrets, claim).await;
+    respond(set.map(|()| json!({ "app": name, "names": names })))
 }
 
 async fn issue(State(supervisor): Shared, Path(name): Path<String>) -> Response {
@@ -68,17 +61,12 @@ async fn issue(State(supervisor): Shared, Path(name): Path<String>) -> Response 
 /// Revokes the tokens Commits issued for Deployments the App no longer
 /// serves, once every Node serves its last Commit's Version.
 async fn cleanup(State(supervisor): Shared, Path(name): Path<String>) -> Response {
-    match supervisor.clean_up_tokens(&name).await {
-        Ok(revoked) => Json(json!({ "revoked": revoked })).into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    let revoked = supervisor.clean_up_tokens(&name).await;
+    respond(revoked.map(|revoked| json!({ "revoked": revoked })))
 }
 
 async fn revoke(State(supervisor): Shared, Path((name, id)): Path<(String, String)>) -> Response {
-    match supervisor.revoke_token(&name, &id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    no_content(supervisor.revoke_token(&name, &id).await)
 }
 
 /// Answers the App's secrets to a bearer of one of its App tokens, and the
@@ -88,26 +76,13 @@ async fn fetch(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    let fetched = match presented {
+    let fetched = match bearer(&headers) {
         Some(token) => supervisor.fetch_secrets(&name, token).await,
         None => Ok(None),
     };
     match fetched {
         Ok(Some(secrets)) => (no_store(), Json(json!({ "secrets": secrets }))).into_response(),
-        Ok(None) => {
-            let mut response = error(
-                StatusCode::UNAUTHORIZED,
-                "a valid App token is required".to_string(),
-            );
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-            response
-        }
+        Ok(None) => unauthorized("a valid App token is required"),
         Err(failure) => error(StatusCode::INTERNAL_SERVER_ERROR, format!("{failure:#}")),
     }
 }

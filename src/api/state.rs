@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
@@ -18,7 +17,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::error;
+use super::{JsonBody, error, no_content, respond};
 use crate::app::ManagedBy;
 use crate::state::{Claim, DEFAULT_TTL, STATE_STORE_VERSION, Stacks};
 use crate::supervisor::Error;
@@ -128,20 +127,6 @@ fn token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|value| value.to_str().ok())
 }
 
-fn respond<T: serde::Serialize>(result: Result<T, crate::supervisor::Error>) -> Response {
-    match result {
-        Ok(body) => Json(body).into_response(),
-        Err(failure) => failure.into_response(),
-    }
-}
-
-fn no_content(result: Result<(), crate::supervisor::Error>) -> Response {
-    match result {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(failure) => failure.into_response(),
-    }
-}
-
 /// Alchemy's `getVersion`: the state store contract this service implements.
 async fn version() -> Response {
     Json(serde_json::json!({ "version": STATE_STORE_VERSION })).into_response()
@@ -172,12 +157,8 @@ async fn set_resource(
     State(stacks): Shared,
     Path((stack, stage, fqn)): Path<(String, String, String)>,
     headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    JsonBody(value): JsonBody<Value>,
 ) -> Response {
-    let Json(value) = match body {
-        Ok(body) => body,
-        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
-    };
     let set = stacks
         .set(&stack, &stage, &fqn, token(&headers), &value)
         .await;
@@ -207,12 +188,8 @@ async fn set_output(
     State(stacks): Shared,
     Path((stack, stage)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    JsonBody(value): JsonBody<Value>,
 ) -> Response {
-    let Json(value) = match body {
-        Ok(body) => body,
-        Err(rejection) => return error(StatusCode::BAD_REQUEST, rejection.body_text()),
-    };
     let set = stacks
         .set_output(&stack, &stage, token(&headers), &value)
         .await;
