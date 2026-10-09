@@ -77,18 +77,28 @@ fn legacy_resources_possible() -> bool {
     true
 }
 
-/// JSON `null` is a stored value, distinct from a logical deletion.
-#[derive(Serialize, Deserialize)]
+/// A snapshot entry or a baseline. JSON `null` is a stored value, distinct
+/// from a logical deletion.
+#[derive(Clone, Serialize, Deserialize)]
 struct StateValue {
     deleted: bool,
     value: Value,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Baseline {
-    deleted: bool,
-    value: Value,
+impl StateValue {
+    /// `None` is a deletion.
+    fn new(value: Option<Value>) -> Self {
+        Self {
+            deleted: value.is_none(),
+            value: value.unwrap_or(Value::Null),
+        }
+    }
+
+    fn into_value(self) -> Option<Value> {
+        (!self.deleted).then_some(self.value)
+    }
 }
+
 /// Not valid JSON: no legacy JSON value can be mistaken for this format.
 const GENERATION_MAGIC: &[u8] = b"ORGANISM_STATE_V1\n";
 
@@ -116,7 +126,7 @@ pub const MAX_TTL: Duration = Duration::from_secs(3600);
 const READ_CONCURRENCY: usize = 16;
 
 /// A Stack lease as it is stored.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LeaseRecord {
     /// SHA-256 of the lease's token, hex; the token itself never touches the
@@ -196,11 +206,7 @@ impl Stacks {
     }
 
     pub async fn stacks(&self) -> Result<Vec<String>, Error> {
-        let mut names = self.children(&Path::from(STATE)).await?;
-        names.extend(self.children(&Path::from(BASELINES)).await?);
-        names.sort();
-        names.dedup();
-        let live: Vec<_> = futures::stream::iter(names)
+        let live: Vec<_> = futures::stream::iter(self.named(None).await?)
             .map(|stack| async move {
                 Ok::<_, Error>((!self.stages(&stack).await?.is_empty()).then_some(stack))
             })
@@ -212,11 +218,7 @@ impl Stacks {
 
     pub async fn stages(&self, stack: &str) -> Result<Vec<String>, Error> {
         valid("stack", stack)?;
-        let mut names = self.children(&Path::from(STATE).join(stack)).await?;
-        names.extend(self.children(&Path::from(BASELINES).join(stack)).await?);
-        names.sort();
-        names.dedup();
-        let live: Vec<_> = futures::stream::iter(names)
+        let live: Vec<_> = futures::stream::iter(self.named(Some(stack)).await?)
             .map(|stage| async move {
                 let has_output = self.output(stack, &stage).await?.is_some();
                 let has_resources = !self.list(stack, &stage).await?.is_empty();
@@ -246,15 +248,7 @@ impl Stacks {
         stage: &str,
     ) -> Result<Vec<(String, Value)>, Error> {
         let prefix = resources(stack, stage)?;
-        let lease = self.stage_lease(stack, stage);
-        let root = match self.known(&lease, stack, stage).await? {
-            Known::Held(record, _) => record.state_root,
-            _ => None,
-        };
-        let snapshot = self
-            .snapshot(stack, stage, root.as_deref())
-            .await
-            .map_err(Error::Internal)?;
+        let (root, snapshot) = self.accepted(stack, stage).await?;
         let mut names: Vec<String> = snapshot
             .values
             .keys()
@@ -287,13 +281,7 @@ impl Stacks {
                 async move {
                     let fqn = decode(&name)?;
                     let path = resource(stack, stage, &fqn)?;
-                    let value = if let Some(value) = snapshot.values.get(&state_key(&path)) {
-                        (!value.deleted).then(|| value.value.clone())
-                    } else if snapshot.cleared {
-                        None
-                    } else {
-                        self.read_fallback(&path).await?
-                    };
+                    let value = self.resolve(snapshot, &path).await?;
                     Ok::<_, Error>(value.map(|value| (fqn, value)))
                 }
             })
@@ -453,11 +441,7 @@ impl Stacks {
                 )))
             }
             deleted = async {
-                let mut stages = self.children(&Path::from(STATE).join(stack)).await?;
-                stages.extend(self.children(&Path::from(BASELINES).join(stack)).await?);
-                stages.sort();
-                stages.dedup();
-                for stage in stages {
+                for stage in self.named(Some(stack)).await? {
                     // A release may already have committed while its storage
                     // response is held, leaving the in-memory watcher live.
                     // Check the durable lease before touching another stage.
@@ -513,12 +497,8 @@ impl Stacks {
                 return Ok(());
             }
             let record = LeaseRecord {
-                token: String::new(),
-                holder: String::new(),
-                ttl_seconds: 0,
-                expires_at: 0,
-                state_root: None,
                 nonce: new_token().map_err(Error::Internal)?,
+                ..LeaseRecord::default()
             };
             match self
                 .write_lease(&lease, stack, stage, &path, record, PutMode::Create)
@@ -568,9 +548,9 @@ impl Stacks {
         if let Some((record, remaining)) = live(&known) {
             return Err(held_by(stack, stage, &record, remaining));
         }
-        let mode = match known {
-            Known::Held(_, ref version) => PutMode::Update(version.clone()),
-            _ => PutMode::Create,
+        let (mode, state_root) = match known {
+            Known::Held(old, version) => (PutMode::Update(version), old.state_root),
+            _ => (PutMode::Create, None),
         };
         let token = new_token().map_err(Error::Internal)?;
         let record = LeaseRecord {
@@ -578,10 +558,7 @@ impl Stacks {
             holder,
             ttl_seconds,
             expires_at: now_ms() + ttl.as_millis() as u64,
-            state_root: match &known {
-                Known::Held(old, _) => old.state_root.clone(),
-                _ => None,
-            },
+            state_root,
             nonce: new_token().map_err(Error::Internal)?,
         };
         self.write_lease(&lease, stack, stage, &path, record.clone(), mode)
@@ -644,11 +621,8 @@ impl Stacks {
         let _transition = lease.transition.lock().await;
         loop {
             let known = self.load(&lease, &path).await?;
-            held(stack, stage, &known, token)?;
             // Retain the accepted root when handing the lease back.
-            let Known::Held(record, version) = known else {
-                unreachable!()
-            };
+            let (record, version, _) = held(stack, stage, &known, token)?;
             let released = LeaseRecord {
                 expires_at: 0,
                 nonce: new_token().map_err(Error::Internal)?,
@@ -837,14 +811,7 @@ impl Stacks {
             .await
             .context("read the Stack lease")
             .map_err(Error::Internal)?;
-        let record = serde_json::from_slice(&body).unwrap_or(LeaseRecord {
-            token: String::new(),
-            holder: String::new(),
-            ttl_seconds: 0,
-            expires_at: 0,
-            state_root: None,
-            nonce: String::new(),
-        });
+        let record = serde_json::from_slice(&body).unwrap_or_default();
         Ok(Known::Held(record, version))
     }
 
@@ -876,17 +843,15 @@ impl Stacks {
             Ok(written)
         })
         .await;
+        let replace = |next: Known| match &expected {
+            Some(expected) => replace_if_version(lease, expected, next),
+            None => {
+                lease.known.send_replace(next);
+            }
+        };
         match written {
             Ok(written) => {
-                let version = UpdateVersion {
-                    e_tag: written.e_tag,
-                    version: written.version,
-                };
-                if let Some(expected) = &expected {
-                    replace_if_version(lease, expected, Known::Held(record, version));
-                } else {
-                    lease.known.send_replace(Known::Held(record, version));
-                }
+                replace(Known::Held(record, written.into()));
                 Ok(())
             }
             Err(error) => {
@@ -894,11 +859,7 @@ impl Stacks {
                 // signal lease loss for an unconfirmed storage error: that
                 // would let a request answer 409 without a durable fence.
                 if let Ok(fresh) = self.read_lease(path).await {
-                    if let Some(expected) = &expected {
-                        replace_if_version(lease, expected, fresh);
-                    } else {
-                        lease.known.send_replace(fresh);
-                    }
+                    replace(fresh);
                 }
                 Err(match conflict(&error) {
                     true => Error::Conflict(format!(
@@ -921,10 +882,7 @@ impl Stacks {
             Error::Internal(error) => error,
             _ => anyhow::anyhow!("read the State baseline"),
         })?;
-        let body = serde_json::to_vec(&Baseline {
-            deleted: value.is_none(),
-            value: value.unwrap_or(Value::Null),
-        })?;
+        let body = serde_json::to_vec(&StateValue::new(value))?;
         let result = lease::guard(self.bucket.fence(), async {
             self.bucket
                 .store()
@@ -1021,7 +979,7 @@ impl Stacks {
                         // distinguishes a real raw value from a new key whose
                         // original value was absent.
                         if let Some(bytes) = self.bucket.get_path(&baseline(&path)).await? {
-                            let original: Baseline = serde_json::from_slice(&bytes)
+                            let original: StateValue = serde_json::from_slice(&bytes)
                                 .context("parse the State baseline")?;
                             if !original.deleted {
                                 snapshot.legacy_resources = true;
@@ -1038,13 +996,9 @@ impl Stacks {
                 }
                 // Retain explicit deletions: a missing entry could still
                 // refer to an untouched raw State key before the first clear.
-                snapshot.values.insert(
-                    key.clone(),
-                    StateValue {
-                        deleted: value.is_none(),
-                        value: value.cloned().unwrap_or(Value::Null),
-                    },
-                );
+                snapshot
+                    .values
+                    .insert(key.clone(), StateValue::new(value.cloned()));
             }
             let id = new_token()?;
             let bytes = serde_json::to_vec(&snapshot)?;
@@ -1162,6 +1116,17 @@ impl Stacks {
     /// An abandoned shadow cannot change the accepted snapshot. Untouched
     /// keys in stages containing raw State still use their prepared baseline.
     async fn read(&self, stack: &str, stage: &str, path: &Path) -> Result<Option<Value>, Error> {
+        let (_, snapshot) = self.accepted(stack, stage).await?;
+        self.resolve(&snapshot, path).await
+    }
+
+    /// The stage's accepted root, as organismd's view of its lease has it,
+    /// and the snapshot it names.
+    async fn accepted(
+        &self,
+        stack: &str,
+        stage: &str,
+    ) -> Result<(Option<String>, StateSnapshot), Error> {
         let lease = self.stage_lease(stack, stage);
         let root = match self.known(&lease, stack, stage).await? {
             Known::Held(record, _) => record.state_root,
@@ -1171,8 +1136,14 @@ impl Stacks {
             .snapshot(stack, stage, root.as_deref())
             .await
             .map_err(Error::Internal)?;
+        Ok((root, snapshot))
+    }
+
+    /// The value at `path` in `snapshot`, falling back to its baseline or
+    /// raw State only for a key the snapshot never touched before a clear.
+    async fn resolve(&self, snapshot: &StateSnapshot, path: &Path) -> Result<Option<Value>, Error> {
         if let Some(value) = snapshot.values.get(&state_key(path)) {
-            return Ok((!value.deleted).then(|| value.value.clone()));
+            return Ok(value.clone().into_value());
         }
         if snapshot.cleared {
             return Ok(None);
@@ -1187,10 +1158,10 @@ impl Stacks {
             .await
             .map_err(Error::Internal)?
         {
-            let baseline: Baseline = serde_json::from_slice(&bytes)
+            let baseline: StateValue = serde_json::from_slice(&bytes)
                 .context("parse the State baseline")
                 .map_err(Error::Internal)?;
-            return Ok((!baseline.deleted).then_some(baseline.value));
+            return Ok(baseline.into_value());
         }
         self.read_raw(path).await
     }
@@ -1209,6 +1180,22 @@ impl Stacks {
             .with_context(|| format!("parse the state generation at {path}"))
             .map_err(Error::Internal)?;
         Ok((!generation.deleted).then_some(generation.value))
+    }
+
+    /// The names of the stacks, or of `stack`'s stages, with State or
+    /// baselines stored.
+    async fn named(&self, stack: Option<&str>) -> Result<Vec<String>, Error> {
+        let mut names = Vec::new();
+        for root in [STATE, BASELINES] {
+            let prefix = match stack {
+                Some(stack) => Path::from(root).join(stack),
+                None => Path::from(root),
+            };
+            names.extend(self.children(&prefix).await?);
+        }
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     /// The decoded names of the segments directly under `prefix`.
