@@ -49,7 +49,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     secrets::refuse_identity_env()?;
     let celld_path = celld::locate()?;
     let sandbox = match config.sandbox.mode {
-        SandboxMode::Landlock => Some(check_sandbox(&config, config_path, &celld_path)?),
+        SandboxMode::Landlock => Some(check_sandbox(&config, &celld_path)?),
         SandboxMode::None => None,
     };
     // Under the sandbox, `celld version` runs confined as a Node is, so a
@@ -409,11 +409,7 @@ fn sandbox_settings(config: &Config, celld: &Path) -> sandbox::Settings {
 /// `celld.portRange` the kernel hands out as source ports, a grant that
 /// holds `dataDir` or one of organismd's credentials. Returns the sandbox
 /// as configured and the kernel's ABI.
-fn check_sandbox(
-    config: &Config,
-    config_path: &Path,
-    celld: &Path,
-) -> anyhow::Result<(Sandbox, u32)> {
+fn check_sandbox(config: &Config, celld: &Path) -> anyhow::Result<(Sandbox, u32)> {
     let abi = sandbox::check_abi()?;
     sandbox::check_ephemeral(config.celld.port_range)?;
     std::fs::DirBuilder::new()
@@ -427,8 +423,9 @@ fn check_sandbox(
         .public
         .as_ref()
         .map(|public| public.tunnel_token_file.clone());
+    // Not the config: it holds no credential, and a NixOS host keeps it in
+    // the store, which every Node reads anyway.
     let private = [
-        ("organismd's config", Some(config_path.to_path_buf())),
         ("the secrets identity", identity),
         ("the Cloudflare Tunnel token", token),
         ("the API socket", Some(config.api.socket.clone())),
