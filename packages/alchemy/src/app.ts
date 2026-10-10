@@ -485,6 +485,9 @@ export const routesOf = (props: Resolved): Routes | undefined =>
 const routedRefusal = (name: string, props: Resolved) => {
   const scripts = workersOf(props).map((worker) => worker.workerName);
   for (const [service, worker] of Object.entries(props.workerServices ?? {})) {
+    if (service === name) {
+      return `Organism: App ${name}'s Worker Service ${service} is the App's own name, whose Tailscale Service, svc:${name}, is the App's; choose another name`;
+    }
     if (!scripts.includes(worker.workerName)) {
       return `Organism: App ${name}'s Worker Service ${service} names Worker ${worker.workerName}, which isn't one of the App's Workers; name its Primary Worker or a Worker it binds`;
     }
@@ -730,8 +733,15 @@ export const AppLive = () =>
             output === undefined
               ? yield* createOrAdopt(id, fqn, instanceId, name, config)
               : { created: false, current: configOfAttributes(output) };
-          if (current !== undefined && !sameConfig(config, current)) {
-            yield* client.updateApp(name, updateBody(config));
+          // Worker Services the App drops go before the Commit, which may
+          // drop the router reaching them, and ones it adds after it, once
+          // that router is deployed, so no Service routes to the wrong Worker.
+          const kept = (current?.workerServices ?? []).filter((service) =>
+            config.workerServices?.includes(service),
+          );
+          const before = { ...config, workerServices: listOrUndefined(kept) };
+          if (current !== undefined && !sameConfig(before, current)) {
+            yield* client.updateApp(name, { ...updateBody(config), workerServices: kept });
           }
 
           // The router is staged each reconcile, which costs nothing when its
@@ -763,6 +773,10 @@ export const AppLive = () =>
             // create it again under the same name.
             created ? client.deleteApp(name).pipe(Effect.ignore) : Effect.void,
           );
+
+          if (current !== undefined && !sameConfig(before, config)) {
+            yield* client.updateApp(name, { workerServices: config.workerServices ?? [] });
+          }
 
           const { service: tailscale, port, endpoint } = yield* settledService(name);
           for (const service of servicesOf(tailscale)) {

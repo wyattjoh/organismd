@@ -117,18 +117,25 @@ fn node_pid(daemon: &Daemon) -> u32 {
 
 /// Waits until `GET path` on the App answers `body`.
 fn serves(daemon: &Daemon, path: &str, body: &str) {
+    serves_as(daemon, "shop", path, body);
+}
+
+/// Waits until `GET path` with `Host: host` on the App answers `body`, as
+/// a Tailscale Service named `host`, which keeps the client's Host, would
+/// reach it.
+fn serves_as(daemon: &Daemon, host: &str, path: &str, body: &str) {
     let deadline = Instant::now() + NODE_TIMEOUT;
     let mut last = None;
     while Instant::now() < deadline {
         let address = format!("127.0.0.1:{}", app(daemon)["port"]);
-        match try_http_get(&address, "shop", path, Some(Duration::from_secs(5))) {
+        match try_http_get(&address, host, path, Some(Duration::from_secs(5))) {
             Ok(response) if response.status == 200 && response.body == body => return,
             answer => last = Some(answer.map(|response| (response.status, response.body))),
         }
         thread::sleep(Duration::from_millis(250));
     }
     panic!(
-        "the App never answered {path} with {body:?}, last {last:?}\n{}\n{}",
+        "the App never answered {host}{path} with {body:?}, last {last:?}\n{}\n{}",
         app(daemon),
         daemon.logs()
     );
@@ -438,8 +445,9 @@ fn a_restored_app_rolls_back_a_commit_its_daemon_died_in() {
     assert!(selector.contains("\"shop\""), "{selector}");
 }
 
-/// The App's router, answering with `router <version>: ` and the Primary
-/// Worker's answer.
+/// The App's router, answering with `router <version>: ` and the answer of
+/// the Co-hosted Worker for the Host `greeter`, as its Worker Service, and
+/// of the Primary Worker for any other.
 fn router(version: &str) -> Value {
     json!({
         "module": {
@@ -447,7 +455,8 @@ fn router(version: &str) -> Value {
             "content": r#"
 export default {
   async fetch(request, env) {
-    const response = await env.PRIMARY.fetch(request);
+    const host = request.headers.get("Host").split(".")[0].split(":")[0];
+    const response = await (host === "greeter" ? env.GREETER : env.PRIMARY).fetch(request);
     return new Response(`router ${env.VERSION}: ${await response.text()}`);
   },
 };
@@ -456,7 +465,10 @@ export default {
         "config": {
             "compatibility_date": "2026-09-01",
             "vars": { "VERSION": version },
-            "services": [{ "binding": "PRIMARY", "service": "shop" }],
+            "services": [
+                { "binding": "PRIMARY", "service": "shop" },
+                { "binding": "GREETER", "service": "greeter" },
+            ],
         },
     })
 }
@@ -505,6 +517,7 @@ fn a_commit_failing_on_its_router_rolls_back_and_a_routed_app_restores() {
     );
     serves(&daemon, "/", "router v1: primary v1");
     serves(&daemon, "/greeter", "router v1: cohosted v1");
+    serves_as(&daemon, "greeter", "/", "router v1: cohosted v1");
     let selector = bucket.get(SELECTOR).expect("the selector");
     assert!(selector.contains("\"organism-router\""), "{selector}");
     let rolled = app(&daemon);
@@ -526,4 +539,142 @@ fn a_commit_failing_on_its_router_rolls_back_and_a_routed_app_restores() {
         "{}",
         restored.logs()
     );
+}
+
+/// Kills the daemon, its Nodes and its `celld deploy`s, whose deploy of
+/// the App's router `proxy` holds, and lets the held write go.
+fn kill_mid_commit(daemon: &mut Daemon, proxy: &harness::Proxy) {
+    // macOS has no parent-death signal, so the daemon's Node and its held
+    // `celld deploy` die with it only when killed too.
+    let children = child_pids(daemon.pid());
+    daemon.kill();
+    for child in children {
+        signal(child, libc::SIGKILL);
+    }
+    proxy.release_held();
+}
+
+const ROUTER_POINTER: &str = "deploy/organism-router/current.json";
+
+/// Runs a routed Commit of `v2` to the App until its router's deploy, kills
+/// the daemon there, and restores it, holding the rollback's write of
+/// `rollback` until the App is seen to have no Node, then returns the
+/// restored daemon.
+fn restore_cut_short_before_the_router(
+    harness: &Harness,
+    bucket: &harness::TestBucket,
+    proxy: &harness::Proxy,
+    config: impl Fn() -> DaemonConfig,
+    mut daemon: Daemon,
+    rollback: &str,
+) -> Daemon {
+    proxy.hold_matching(ROUTER_POINTER);
+    let artifacts = routed(&daemon, "v2");
+    let socket = daemon.socket.clone();
+    let committing = thread::spawn(move || commit_workers(&socket, &artifacts));
+    wait_until("the router's deploy", NODE_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    kill_mid_commit(&mut daemon, proxy);
+    let _ = committing.join();
+    // The Primary Worker's deploy moved the selector back to it.
+    let selector = bucket.get(SELECTOR).expect("the selector");
+    assert!(selector.contains("\"shop\""), "{selector}");
+
+    thread::sleep(LEASE_TTL + SKEW_MARGIN);
+    proxy.hold_matching(rollback);
+    let restored = harness.daemon_with(bucket, config());
+    wait_until("the rollback's last deploy", NODE_TIMEOUT, || {
+        proxy.holding().then_some(())
+    });
+    // Node starts are held until the rollback's last deploy.
+    let held = app(&restored);
+    let nodes = held["nodes"].as_array();
+    assert!(
+        nodes.is_none_or(|nodes| nodes.iter().all(|node| node["running"] != true)),
+        "{held}"
+    );
+    proxy.release_held();
+    restored
+}
+
+#[test]
+fn a_restore_rolls_back_a_routed_commit_cut_short_before_its_router() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let data_dir = tempfile::tempdir().unwrap();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+        data_dir: Some(data_dir.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let (status, body) = commit_workers(&daemon.socket, &routed(&daemon, "v1"));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+
+    let restored = restore_cut_short_before_the_router(
+        &harness,
+        &bucket,
+        &proxy,
+        config,
+        daemon,
+        ROUTER_POINTER,
+    );
+    serves(&restored, "/", "router v1: primary v1");
+    serves_as(&restored, "greeter", "/", "router v1: cohosted v1");
+    let selector = bucket.get(SELECTOR).expect("the selector");
+    assert!(selector.contains("\"organism-router\""), "{selector}");
+    assert!(
+        restored
+            .logs()
+            .contains("rolled back to the last good Commit"),
+        "{}",
+        restored.logs()
+    );
+}
+
+#[test]
+fn a_restore_rolls_back_an_apps_first_routed_commit_cut_short_before_its_router() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let data_dir = tempfile::tempdir().unwrap();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+        data_dir: Some(data_dir.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let (status, body) = commit(&daemon, "v1");
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+
+    // The selector is on the App's name, as after the unrouted Commit, but
+    // the Registry says the Commit under way ends on its router.
+    let restored = restore_cut_short_before_the_router(
+        &harness,
+        &bucket,
+        &proxy,
+        config,
+        daemon,
+        PRIMARY_POINTER,
+    );
+    serves(&restored, "/", "primary v1");
+    serves(&restored, "/greeter", "cohosted v1");
+    assert!(
+        restored
+            .logs()
+            .contains("rolled back to the last good Commit"),
+        "{}",
+        restored.logs()
+    );
+    // The rollback records that the Commit under way ended.
+    wait_until("the rollback's record", NODE_TIMEOUT, || {
+        let record: Value = serde_json::from_str(&bucket.get("_organism/apps/shop.json")?).ok()?;
+        record.get("committing").is_none().then_some(())
+    });
 }

@@ -159,6 +159,8 @@ struct Entry {
     artifact: Option<String>,
     /// How that Commit deployed it; see [`Record::deployed`].
     deployed: Option<Deployed>,
+    /// See [`Record::committing`].
+    committing: Option<String>,
     /// `true` while no Node of the App may start: a Commit is between its
     /// first and last deploy, or one cut short is not yet rolled back, so
     /// the Fleet's selector may name a Co-hosted Worker, which a starting
@@ -511,6 +513,7 @@ impl Supervisor {
             version: None,
             artifact: None,
             deployed: None,
+            committing: None,
             created: self.next_created(),
             generation: 0,
             port,
@@ -2079,6 +2082,7 @@ impl Entry {
             version: record.version,
             artifact: record.artifact,
             deployed: record.deployed,
+            committing: record.committing,
             held: watch::Sender::new(false),
             rollback_error: None,
             rollback_failures: 0,
@@ -2116,6 +2120,7 @@ impl Entry {
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             deployed: self.deployed.clone(),
+            committing: self.committing.clone(),
             created: self.created,
             generation: self.generation,
             port: self.public_port(),

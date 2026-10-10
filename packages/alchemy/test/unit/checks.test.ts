@@ -293,6 +293,15 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         "App Shop: Worker Service other names Worker Other, which isn't one of the App's Workers",
       ],
       [
+        [
+          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
+          appWith("Back", other, [], {
+            workerServices: { "test-shop-unit-0123456789abcdef": other },
+          }),
+        ],
+        "App Back: Worker Service test-shop-unit-0123456789abcdef starts like the name generated for App Shop",
+      ],
+      [
         [appWith("Shop", api, [helper], { name: "organism-router" })],
         "App Shop has more than one Worker, so its router deploys under the script organism-router",
       ],

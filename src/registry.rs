@@ -40,6 +40,12 @@ pub struct Record {
     /// written before Co-hosted Workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployed: Option<Deployed>,
+    /// The script a Commit under way ends on, when it isn't the one
+    /// `deployed` ends on, such as an App's first router: written before
+    /// that Commit's first deploy, so a restore finding the selector short
+    /// of it rolls the Commit back rather than adopt half of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committing: Option<String>,
     /// Identifies this incarnation of the App across restarts, so work begun
     /// for an App that was since deleted and created again never applies to
     /// the new one.

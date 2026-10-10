@@ -40,7 +40,7 @@ import {
   neededMemoryMb,
 } from "./containers.ts";
 import { envRefusal, workerEnv } from "./env.ts";
-import { isScriptName } from "./name.ts";
+import { MAX_SCRIPT_NAME, isScriptName, normalizeScriptName } from "./name.ts";
 import { ROUTER_SCRIPT } from "./router.ts";
 
 /**
@@ -644,20 +644,44 @@ const declaredWorkerServicesOf = (app: { Props?: unknown }) => {
 };
 
 /**
+ * A stack's declared resources, with the stack's name and stage.
+ */
+type Staged = Declared & { name: string; stage: string };
+
+/**
+ * How Alchemy's physical name of the resource `logicalId` starts, before its
+ * instance suffix, normalized as `defaultScriptName` does: a name that
+ * doesn't start so can't be that resource's default name. A name too long
+ * for a script keeps only the head that Alchemy's 8-character hash and
+ * 16-character suffix leave room for.
+ */
+const defaultNameStart = (stack: Staged, logicalId: string) => {
+  const prefix = `${stack.name}-${logicalId}-${stack.stage}-`.toLowerCase();
+  const kept =
+    prefix.length + 16 > MAX_SCRIPT_NAME ? prefix.slice(0, MAX_SCRIPT_NAME - 24) : prefix;
+  return normalizeScriptName(kept);
+};
+
+/**
  * Why the stack's Apps' Worker Services and routers can't be deployed, or
  * `undefined` when they can: each Service name must be a valid name, unique
- * across the Apps' pinned names and Worker Services, and name one of its
+ * across the Apps' names and Worker Services, and name one of its
  * App's Workers; and an App with more than one Worker, which a router
  * serves, can't be pinned to the router's script name or have a Worker
- * pinned to it.
+ * pinned to it. An App without a pinned name gets a generated one, whose
+ * instance suffix isn't known until it is created, so a Service name that
+ * starts like it is refused.
  */
-const workerServicesRefusal = (stack: Declared) => {
+const workerServicesRefusal = (stack: Staged) => {
   const taken = new Map<string, string>();
+  const generated: [start: string, app: string][] = [];
   const apps = Object.values(stack.resources).filter((resource) => resource.Type === APP_TYPE);
   for (const app of apps) {
     const pinned = propsOf(app).name;
     if (typeof pinned === "string") {
       taken.set(pinned, `App ${app.FQN}'s name`);
+    } else if (pinned === undefined) {
+      generated.push([defaultNameStart(stack, app.LogicalId), app.FQN]);
     }
   }
   for (const app of apps) {
@@ -670,6 +694,10 @@ const workerServicesRefusal = (stack: Declared) => {
       const other = taken.get(name);
       if (other !== undefined) {
         return `App ${app.FQN}: Worker Service ${name} is also ${other}, but each names one Tailscale Service, svc:${name}; choose another name`;
+      }
+      const like = generated.find(([start]) => start !== "" && name.startsWith(start));
+      if (like !== undefined) {
+        return `App ${app.FQN}: Worker Service ${name} starts like the name generated for App ${like[1]}, which it could equal, but each names one Tailscale Service; choose another name or pin the App's \`name\``;
       }
       taken.set(name, `a Worker Service of App ${app.FQN}`);
       if (fqn === undefined || (workers.length > 0 && !workers.includes(fqn))) {

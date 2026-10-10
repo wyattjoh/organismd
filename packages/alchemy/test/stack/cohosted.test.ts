@@ -246,8 +246,9 @@ const fetchAs = async (name: string, host: string) => {
 describe("an App whose Co-hosted Worker has a Worker Service", () => {
   // Service names are unique across the Organism, which other tests share.
   const label = unique("greeter").replaceAll(/[^a-z0-9-]/g, "-");
-  const shop = stack({
-    "alchemy.run.ts": appSource({
+  const other = unique("front").replaceAll(/[^a-z0-9-]/g, "-");
+  const source = (appProps: string) =>
+    appSource({
       body: `const greeter = yield* Cloudflare.Worker("Greeter", {
       main: "./greeter.js",
       compatibility: { date: "2026-09-01" },
@@ -258,8 +259,10 @@ describe("an App whose Co-hosted Worker has a Worker Service", () => {
       env: { GREETER: greeter },
     });`,
       primary: "worker",
-      appProps: `workerServices: { ${JSON.stringify(label)}: greeter }`,
-    }),
+      appProps,
+    });
+  const shop = stack({
+    "alchemy.run.ts": source(`workerServices: { ${JSON.stringify(label)}: greeter }`),
     "api.js": `export default { fetch(request) { return new Response("api " + request.headers.get("Host")); } };`,
     "greeter.js": `export default { fetch(request) { return new Response("greeter " + request.headers.get("Host")); } };`,
   });
@@ -289,6 +292,28 @@ describe("an App whose Co-hosted Worker has a Worker Service", () => {
       expect(attrs.router?.artifact).toEqual(attrs.artifacts.at(-1));
       expect(attrs.tailscale.workerServices.map((service: any) => service.service)).toEqual([
         `svc:${label}`,
+      ]);
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "drops a Service name before the Commit and adds one after it",
+    async () => {
+      shop.write("alchemy.run.ts", source(`workerServices: { ${JSON.stringify(other)}: worker }`));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const name = (await appFor(shop.stage))!.name;
+      expect(await fetchAs(name, `${other}.fake-tailnet.ts.net`)).toBe(
+        `api ${other}.fake-tailnet.ts.net`,
+      );
+      // The dropped name reaches the Primary Worker, as any other Host does.
+      expect(await fetchAs(name, `${label}.fake-tailnet.ts.net`)).toBe(
+        `api ${label}.fake-tailnet.ts.net`,
+      );
+      const attrs = await attributes(shop.stage, "Shop");
+      expect(attrs.workerServices).toEqual([other]);
+      expect(attrs.tailscale.workerServices.map((service: any) => service.service)).toEqual([
+        `svc:${other}`,
       ]);
     },
     DEPLOY_TIMEOUT,

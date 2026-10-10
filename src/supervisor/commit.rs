@@ -176,6 +176,15 @@ fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<
     Ok(scripts)
 }
 
+/// The script the Commit of `workers` ends on, which the Fleet's selector
+/// names once it finishes: the router's, or else the App's name.
+fn served_script<'a>(name: &'a str, workers: &[CommitWorker]) -> &'a str {
+    match workers.last() {
+        Some(last) if last.router => ROUTER_SCRIPT,
+        _ => name,
+    }
+}
+
 /// A Commit's outcome.
 pub struct Committed {
     pub version: String,
@@ -370,6 +379,10 @@ impl Supervisor {
         let cohosted = workers.len() > 1;
         if cohosted {
             self.hold_starts(name).await?;
+            if let Err(error) = self.record_intent(name, served_script(name, workers)).await {
+                self.release_starts(name).await;
+                return Err(error);
+            }
         }
         let version = match self
             .deploy_all(name, workers, &artifacts, claim.as_ref())
@@ -537,6 +550,31 @@ impl Supervisor {
         Ok(version)
     }
 
+    /// Records in the Registry that a Commit ending on `script` is under
+    /// way, when the App's last Commit ended on another, so a restore whose
+    /// daemon died before that Commit's last deploy finds the selector short
+    /// of it ([`Record::committing`]). Nothing is written otherwise: a
+    /// selector short of the last Commit's own script already shows it.
+    async fn record_intent(&self, name: &str, script: &str) -> Result<(), Error> {
+        let record = self.live_entry(name, |entry| {
+            let recorded =
+                (entry.deployed.as_ref()).map(|deployed| served_script(name, &deployed.workers));
+            (recorded != Some(script)).then(|| {
+                entry.committing = Some(script.to_string());
+                entry.record()
+            })
+        })?;
+        let Some(record) = record else {
+            return Ok(());
+        };
+        let written = self.write_record(&record, None, record.clone()).await;
+        written.map(|_| ()).map_err(|failure| {
+            failure.context(format!(
+                "record in the Registry that App {name}'s Commit is under way"
+            ))
+        })
+    }
+
     /// Holds every Node start of the App until [`Self::release_starts`]:
     /// a crash restart, a restore's retry, and a Roll all wait. A Node that
     /// serves a Deployment never reads the selector again unless a forced
@@ -576,6 +614,7 @@ impl Supervisor {
                 return;
             };
             let held = entry.held.send_replace(false);
+            entry.committing = None;
             entry.rollback_error = None;
             entry.rollback_failures = 0;
             entry.rollback_log_reason = None;
@@ -738,6 +777,17 @@ impl Supervisor {
                 )));
             }
             self.release_starts(name).await;
+            let record = self.live_entry(name, |entry| entry.record())?;
+            if let Err(error) = self.write_record(&record, None, record.clone()).await {
+                log_line(
+                    true,
+                    &format!("[{name}]"),
+                    &format!(
+                        "organism: could not record that App {name}'s Commit ended: {}",
+                        error.message()
+                    ),
+                );
+            }
             return Ok(());
         };
         let version = async {
@@ -756,6 +806,7 @@ impl Supervisor {
         })?;
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
+            entry.committing = None;
             entry.record()
         })?;
         self.release_starts(name).await;
@@ -889,9 +940,12 @@ impl Supervisor {
 
     /// Sets `record`'s Version to the one celld serves, rewriting the record
     /// when they differ. A pointer that can't be read leaves it as it was.
-    /// Returns whether the selector names a Co-hosted Worker instead, left
-    /// by a Commit cut short between its first and last deploy, which is
-    /// rolled back rather than adopted.
+    /// Returns whether the selector names another script than the one the
+    /// App's last Commit ended on, or the one a Commit under way would have
+    /// ([`Record::committing`]), as a Co-hosted Worker, or a routed App's
+    /// Primary Worker, left by a Commit cut short between its first and last
+    /// deploy, which is rolled back rather than adopted. Without a record of
+    /// either, only a Co-hosted Worker is.
     pub(super) async fn adopt_served_version(&self, record: &mut Record) -> bool {
         let name = record.app.name.clone();
         let selector = match self.read_selector(&name).await {
@@ -901,10 +955,14 @@ impl Supervisor {
                 return false;
             }
         };
-        if selector
-            .as_ref()
-            .is_some_and(|selector| !selector.names_served(&name))
-        {
+        let ends_on = (record.committing.as_deref()).or_else(|| {
+            (record.deployed.as_ref()).map(|deployed| served_script(&name, &deployed.workers))
+        });
+        let cut_short = |selector: &Selector| match (ends_on, selector.script.as_deref()) {
+            (Some(ends_on), Some(script)) => script != ends_on,
+            _ => !selector.names_served(&name),
+        };
+        if selector.as_ref().is_some_and(cut_short) {
             return true;
         }
         let served = selector.map(|selector| selector.version);
