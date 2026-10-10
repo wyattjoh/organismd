@@ -1616,36 +1616,36 @@ impl Supervisor {
             return Err(SlotTaken(block.map_or(port, |block| slot(block, generation))).into());
         }
         let after = block.map_or(port, |block| block.wrapping_add(BLOCK_PORTS));
-        let public = slot(self.free_block(&taken, after, block)?, generation);
-        Ok((loopback(public), loopback(public + 1)))
+        self.free_block(&taken, after, block, generation)
     }
 
-    /// The first port of a free block for the new App `app`, after a random
-    /// port of the range, so daemons sharing a host rarely pick alike.
+    /// The public port of slot A of a free block for the new App `app`,
+    /// after a random port of the range, so daemons sharing a host rarely
+    /// pick alike.
     fn new_block(&self, apps: &BTreeMap<String, Entry>, app: &str) -> anyhow::Result<u16> {
         let range = self.port_range;
         let bytes = crate::token::random::<2>()?;
         let span = u32::from(range.last - range.first) + 1;
         let offset = u32::from(u16::from_ne_bytes(bytes)) % span;
-        self.free_block(
-            &self.allocated_blocks(apps, app),
-            range.first + offset as u16,
-            None,
-        )
+        let taken = self.allocated_blocks(apps, app);
+        let (public, _) = self.free_block(&taken, range.first + offset as u16, None, 0)?;
+        Ok(public.port())
     }
 
-    /// The first usable block from the one holding `start` on, other than
-    /// `skip`, none of whose ports anything is bound to.
+    /// The slot of `generation` in the first usable block from the one
+    /// holding `start` on, other than `skip`, whose ports nothing is bound
+    /// to. The block's other slot may be taken: a Roll would then fail.
     fn free_block(
         &self,
         taken: &HashSet<u16>,
         start: u16,
         skip: Option<u16>,
-    ) -> anyhow::Result<u16> {
+        generation: u64,
+    ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
         self.port_range
             .blocks_from(start)
             .filter(|block| Some(*block) != skip && self.usable(*block, taken))
-            .find(|block| (0..BLOCK_PORTS).all(|offset| bindable(block + offset)))
+            .find_map(|block| free_slot(slot(block, generation)))
             .ok_or_else(|| PortsExhausted(self.port_range).into())
     }
 
