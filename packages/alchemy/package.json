@@ -14,11 +14,11 @@
     "test:stack": "bun test test/stack"
   },
   "dependencies": {
-    "@alchemy.run/cloudflare-runtime": "2.0.0-beta.79",
-    "@effect/platform-bun": "4.0.0-rc.117",
-    "@effect/platform-node": "4.0.0-rc.117",
-    "alchemy": "2.0.0-beta.79",
-    "effect": "4.0.0-rc.117",
+    "@alchemy.run/cloudflare-runtime": "2.0.0-beta.81",
+    "@effect/platform-bun": "4.0.2",
+    "@effect/platform-node": "4.0.2",
+    "alchemy": "2.0.0-beta.81",
+    "effect": "4.0.2",
     "rolldown": "1.2.5"
   },
   "devDependencies": {
@@ -29,12 +29,12 @@
     "typescript": "5.9.3"
   },
   "overrides": {
-    "@effect/platform-bun": "4.0.0-rc.117",
-    "@effect/platform-node": "4.0.0-rc.117",
-    "@effect/platform-node-shared": "4.0.0-rc.117",
-    "@effect/sql-d1": "4.0.0-rc.117",
-    "@effect/sql-sqlite-do": "4.0.0-rc.117",
-    "@effect/vitest": "4.0.0-rc.117",
-    "effect": "4.0.0-rc.117"
+    "@effect/platform-bun": "4.0.2",
+    "@effect/platform-node": "4.0.2",
+    "@effect/platform-node-shared": "4.0.2",
+    "@effect/sql-d1": "4.0.2",
+    "@effect/sql-sqlite-do": "4.0.2",
+    "@effect/vitest": "4.0.2",
+    "effect": "4.0.2"
   }
 }
