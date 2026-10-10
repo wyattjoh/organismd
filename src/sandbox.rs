@@ -639,7 +639,7 @@ mod linux_tests {
     use std::net::{Ipv4Addr, TcpListener};
     use std::os::fd::{AsRawFd as _, BorrowedFd};
     use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::process::CommandExt as _;
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 
     use super::*;
 
@@ -843,9 +843,12 @@ mod linux_tests {
     }
 
     /// Runs the real celld (`version`, or the arguments in
-    /// `SANDBOX_CELLD_ARGS`) as a Node runs: with only the inherited
-    /// environment, under a full Node ruleset with `/proc/self` added in the
-    /// child, logging denials after exec to the audit log.
+    /// `SANDBOX_CELLD_ARGS`, where `{public}` and `{operator}` stand for the
+    /// Node's ports) as a Node runs: with the inherited environment, a
+    /// Node's `CELLD_` paths and any `AWS_` or `CELLD_` variables the test
+    /// has, under a full Node ruleset with `/proc/self` added in the child,
+    /// logging denials after exec to the audit log. A long-running Node is
+    /// stopped with SIGTERM from outside.
     #[tokio::test]
     #[ignore = "host check; run on the Landlock host inside devenv shell"]
     async fn celld_runs_under_a_node_ruleset() {
@@ -873,18 +876,31 @@ mod linux_tests {
             .for_node(&node_dir, range.first)
             .unwrap();
 
+        for dir in ["watch", "assets"] {
+            std::fs::create_dir_all(node_dir.join(dir)).unwrap();
+        }
+        let (public, operator) = (range.first, range.first + 1);
+        println!("celld Node ports: public {public}, operator {operator}");
         let args: Vec<String> = std::env::var("SANDBOX_CELLD_ARGS")
             .unwrap_or_else(|_| "version".to_string())
             .split_whitespace()
-            .map(str::to_string)
+            .map(|arg| {
+                arg.replace("{public}", &public.to_string())
+                    .replace("{operator}", &operator.to_string())
+            })
             .collect();
+        let passed = std::env::vars()
+            .filter(|(key, _)| key.starts_with("AWS_") || key.starts_with("CELLD_"));
         let proc_self = c_path(Path::new("/proc/self"));
         let mut command = std::process::Command::new(&celld);
         command
             .args(&args)
             .env_clear()
             .envs(crate::celld::inherited_env())
+            .envs(passed)
             .env("TMPDIR", node_dir.join("tmp"))
+            .env("CELLD_WATCH", node_dir.join("watch"))
+            .env("CELLD_ASSET_CACHE_DIR", node_dir.join("assets"))
             .current_dir(&node_dir);
         // SAFETY: the hook makes only syscalls and allocates nothing.
         unsafe {
@@ -912,6 +928,6 @@ mod linux_tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(output.status.success());
+        assert!(output.status.success() || output.status.signal() == Some(libc::SIGTERM));
     }
 }
