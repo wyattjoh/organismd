@@ -183,7 +183,7 @@ describe("refusalOf", () => {
           scriptName: "other",
         }),
       ],
-      "Durable Object binding Counter reaches class Counter on another Worker (other)",
+      "Durable Object binding Counter reaches class Counter on another Worker (other), which an Organism does not support; expose RPC methods on other that use it and call them through `bindWorker`",
     ],
     [
       "a container on a class the Worker doesn't host",

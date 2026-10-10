@@ -18,7 +18,16 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import type * as rolldown from "rolldown";
 import { readSiteAssets } from "./assets.ts";
-import { type BindingRow, containerItemsOf, isSet, refusalOf, UNRESOLVED } from "./bindings.ts";
+import {
+  type BindingRow,
+  containerItemsOf,
+  crossWorkerRefusal,
+  type Item,
+  isSet,
+  itemsOf,
+  refusalOf,
+  UNRESOLVED,
+} from "./bindings.ts";
 import { plannedModuleName } from "./build.ts";
 import {
   assetFile,
@@ -451,6 +460,101 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
 });
 
 /**
+ * The declared bindings of the Worker `fqn`, before any value resolves.
+ */
+const declaredItemsOf = (stack: Declared, fqn: string) =>
+  itemsOf((stack.bindings[fqn] ?? []) as BindingRow[]);
+
+/**
+ * The FQN of the Worker hosting the class a Durable Object binding of the
+ * Worker `fqn` reaches: `fqn` itself without a `scriptName`, else the Worker
+ * its declared `scriptName` names, so a Worker this plan creates is found
+ * before its name resolves.
+ *
+ * @returns The host's FQN, or `undefined` when the `scriptName` names no
+ *   Worker in this stack.
+ */
+const hostOf = (stack: Declared, fqn: string, item: Item) =>
+  item.scriptName === undefined ? fqn : workerNamedBy(stack, item.scriptName);
+
+/**
+ * The Durable Object classes the Worker `fqn` hosts, as its declared
+ * bindings name them.
+ */
+const declaredClassesOf = (stack: Declared, fqn: string) =>
+  new Set(
+    declaredItemsOf(stack, fqn)
+      .filter(
+        (item) => item.type === "durable_object_namespace" && hostOf(stack, fqn, item) === fqn,
+      )
+      .map((item) => String(item.className ?? item.name)),
+  );
+
+/**
+ * Why the Worker `fqn` can't reach its Durable Object classes, or
+ * `undefined` when it can: a binding whose `scriptName` names another Worker
+ * of the stack is refused, naming it, even while that Worker's name waits on
+ * this plan.
+ */
+const crossWorkerClassRefusal = (stack: Declared, fqn: string) => {
+  for (const item of declaredItemsOf(stack, fqn)) {
+    if (item.type !== "durable_object_namespace") {
+      continue;
+    }
+    const host = hostOf(stack, fqn, item);
+    if (host !== undefined && host !== fqn) {
+      return crossWorkerRefusal(item.name, String(item.className ?? item.name), host);
+    }
+  }
+  return undefined;
+};
+
+/**
+ * The FQNs of the Workers an App would run: its Primary Worker and every
+ * Worker of the stack reachable from it through service bindings.
+ */
+const appWorkersOf = (stack: Declared, primary: string) => {
+  const found = new Set([primary]);
+  // A Set visits the members added while iterating it.
+  for (const fqn of found) {
+    for (const item of declaredItemsOf(stack, fqn)) {
+      const target = item.type === "service" ? workerNamedBy(stack, item.service) : undefined;
+      if (target !== undefined) {
+        found.add(target);
+      }
+    }
+  }
+  return [...found];
+};
+
+/**
+ * Why an App's Workers can't run together, or `undefined` when they can:
+ * celld keeps one Durable Object class registry per App and fails a
+ * generation that declares a class twice, which leaves its Node unable to
+ * start, so two of its Workers hosting one class are refused, naming both.
+ */
+const sharedClassRefusal = (stack: Declared) => {
+  for (const app of Object.values(stack.resources)) {
+    // A `worker` that is another resource's output isn't a declared Worker.
+    const primary = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
+    if (typeof primary !== "string") {
+      continue;
+    }
+    const hosts = new Map<string, string>();
+    for (const fqn of appWorkersOf(stack, primary)) {
+      for (const className of declaredClassesOf(stack, fqn)) {
+        const other = hosts.get(className);
+        if (other !== undefined) {
+          return `App ${app.FQN}: Workers ${other} and ${fqn} both host Durable Object class ${className}, and celld runs one class of a name per App; host it on one Worker, expose RPC methods on it that use the class, and call them through \`bindWorker\``;
+        }
+        hosts.set(className, fqn);
+      }
+    }
+  }
+  return undefined;
+};
+
+/**
  * The Container resources bound to the Worker `fqn`'s classes, each with the
  * class, found through the `hash` each Container binding records on the
  * Worker. A Container bound twice to one class counts once.
@@ -665,6 +769,7 @@ const workerRefusal = Effect.fn(function* (
   return (
     workerPropsRefusal(props as Cloudflare.WorkerProps) ??
     containerClassRefusal(stack, fqn) ??
+    crossWorkerClassRefusal(stack, fqn) ??
     (yield* containerImagesRefusal(stack, fqn, props)) ??
     refusalOf(rows, {
       script: typeof props.name === "string" ? props.name : undefined,
@@ -705,7 +810,8 @@ const unsupportedResource = (refusal: string) =>
 
 /**
  * Fails on the first Organism resource in the stack that an Organism can't
- * deploy: a Worker's props or binding data, a Queue Consumer, a Container's
+ * deploy: a Worker's props or binding data, a Queue Consumer, two of an
+ * App's Workers hosting one Durable Object class, a Container's
  * props or an App too small for its containers, an App's service tags or
  * public hostname, or a data resource's props or pinned name. Values waiting on another
  * resource's output are skipped; the resource's own checks see them once
@@ -713,7 +819,10 @@ const unsupportedResource = (refusal: string) =>
  */
 export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
-  const stackRefusal = (yield* consumersRefusal(stack)) ?? (yield* containerMemoryRefusal(stack));
+  const stackRefusal =
+    (yield* consumersRefusal(stack)) ??
+    sharedClassRefusal(stack) ??
+    (yield* containerMemoryRefusal(stack));
   if (stackRefusal !== undefined) {
     return yield* unsupportedResource(stackRefusal);
   }

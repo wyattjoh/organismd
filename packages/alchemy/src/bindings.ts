@@ -143,13 +143,29 @@ export const itemsOf = (rows: readonly BindingRow[]) =>
 
 /**
  * Whether a Durable Object binding reaches a class this Worker hosts. A
- * `scriptName` that isn't known yet counts as this Worker.
+ * `scriptName` that isn't known yet counts as this Worker; the stack sweep
+ * (`checks.ts`) refuses one naming another Worker of the stack before it
+ * resolves.
  */
 const isHosted = (item: Item, script: string | undefined) =>
   item.scriptName === undefined ||
   !known(item.scriptName) ||
   script === undefined ||
   item.scriptName === script;
+
+/**
+ * The refusal for a Durable Object binding `name` that reaches class
+ * `className` on the Worker `host`, naming the workaround. celld drops a
+ * binding's `script_name` and keys its objects by the binding Worker, so it
+ * can't reach another Worker's objects.
+ *
+ * @param name - The binding's name.
+ * @param className - The bound class.
+ * @param host - The Worker hosting the class, as the message names it.
+ * @returns The refusal.
+ */
+export const crossWorkerRefusal = (name: string, className: string, host: string) =>
+  `Durable Object binding ${name} reaches class ${className} on another Worker (${host}), which an Organism does not support; expose RPC methods on ${host} that use it and call them through \`bindWorker\``;
 
 /**
  * The Durable Object classes a Worker hosts, sorted.
@@ -231,7 +247,7 @@ export const refusalOf = (
         return `Durable Object class ${className} is transferred from another Worker, which an Organism does not support`;
       }
       if (!isHosted(item, options.script)) {
-        return `Durable Object binding ${name} reaches class ${className} on another Worker (${String(item.scriptName)}), which an Organism does not support`;
+        return crossWorkerRefusal(name, className, String(item.scriptName));
       }
     }
     // Stock layers bind the same resource from several places; identical

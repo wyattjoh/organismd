@@ -162,6 +162,69 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     );
   });
 
+  // A Durable Object binding of class `className`, hosted by the Worker its
+  // `scriptName` names, if any.
+  const counter = (scriptName?: unknown, className = "Counter") => ({
+    sid: className,
+    data: {
+      bindings: [{ type: "durable_object_namespace", name: className, className, scriptName }],
+    },
+  });
+
+  test("refuses a Durable Object of a Worker whose name this plan creates", async () => {
+    const refusal = await sweep(
+      [worker({}), helperOf({}), app("Shop", api), app("Admin", helper)],
+      {
+        Api: [counter(nameOf(helper))],
+        Helper: [counter()],
+      },
+    );
+    expect(refusal).toContain(
+      "Worker Api: Durable Object binding Counter reaches class Counter on another Worker (Helper)",
+    );
+    expect(refusal).toContain(
+      "expose RPC methods on Helper that use it and call them through `bindWorker`",
+    );
+    expect(
+      await sweep([worker({}), helperOf({ name: "helper" }), app("Shop", api)], {
+        Api: [counter("helper")],
+      }),
+    ).toContain("Durable Object binding Counter reaches class Counter on another Worker (Helper)");
+  });
+
+  test("allows a Durable Object bound through its own Worker", async () => {
+    expect(
+      await sweep([worker({}), app("Shop", api)], { Api: [counter(nameOf(api)), counter()] }),
+    ).toBeUndefined();
+  });
+
+  test("refuses two of an App's Workers hosting one Durable Object class", async () => {
+    const binds = {
+      Api: [
+        counter(),
+        {
+          sid: "Helper",
+          data: { bindings: [{ type: "service", name: "Helper", service: nameOf(helper) }] },
+        },
+      ],
+      Helper: [counter(nameOf(helper))],
+    };
+    const refusal = await sweep([worker({}), helperOf({}), app("Shop", api)], binds);
+    expect(refusal).toContain(
+      "App Shop: Workers Api and Helper both host Durable Object class Counter",
+    );
+    expect(refusal).toContain("call them through `bindWorker`");
+  });
+
+  test("allows two Apps' Workers hosting one Durable Object class", async () => {
+    expect(
+      await sweep([worker({}), helperOf({}), app("Shop", api), app("Admin", helper)], {
+        Api: [counter()],
+        Helper: [counter()],
+      }),
+    ).toBeUndefined();
+  });
+
   test("allows crons on a Primary Worker", async () => {
     expect(await sweep([worker({ crons: ["* * * * *"] }), app("Shop", api)])).toBeUndefined();
   });
