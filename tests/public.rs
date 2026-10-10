@@ -199,7 +199,7 @@ fn pingap_routes_each_public_app_to_its_node() {
     let started = fakes.log("cloudflared").join("\n");
     assert!(
         started.contains(&format!(
-            "tunnel --no-autoupdate run --token-file {}",
+            "tunnel --no-autoupdate --metrics 127.0.0.1:0 run --token-file {}",
             fakes.token().display()
         )),
         "{started}"

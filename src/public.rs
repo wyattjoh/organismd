@@ -445,7 +445,16 @@ impl Public {
             Kind::Cloudflared => {
                 check_token_file(&self.config.tunnel_token_file)?;
                 command
-                    .args(["tunnel", "--no-autoupdate", "run", "--token-file"])
+                    // cloudflared's metrics server would otherwise take a port of
+                    // 20241-20245, inside the default celld.portRange.
+                    .args([
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--metrics",
+                        "127.0.0.1:0",
+                        "run",
+                    ])
+                    .arg("--token-file")
                     .arg(&self.config.tunnel_token_file);
             }
         }
