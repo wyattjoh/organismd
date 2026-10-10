@@ -30,7 +30,7 @@ Use stock Alchemy Workers bindings for KV, D1, R2, Queue producers/consumers, an
 
 - Queue consumers must target a Primary Worker served by an App. Multiple consumers of the same queue are refused.
 - Durable Object classes must be hosted by the Worker binding them. Cross-Worker classes (`Counter.from(WorkerA)`), two Workers of one App hosting the same class, and class renames/deletes/transfers are refused.
-- Cron triggers belong to the Primary Worker; keep the application's scheduled handler and stock cron declarations. A Co-hosted Worker's crons are refused.
+- Cron triggers belong to the Primary Worker of a single-Worker App; keep the application's scheduled handler and stock cron declarations. In an App with more than one Worker, which a generated router serves, every Worker's crons are refused for now.
 
 ## Service bindings and Co-hosted Workers
 
@@ -38,7 +38,7 @@ A Worker bound from the Primary Worker, with `Cloudflare.Workers.bindWorker(Gree
 
 - Declare `Organism.App` after its Workers; it reads their bindings when declared.
 - A service binding must reach a Worker of the same stack; one Worker belongs to one App, so a Worker reachable from two Apps' Primary Workers is refused.
-- Only the Primary Worker is served publicly. Give a Worker clients reach directly its own App unless the Primary Worker forwards to it.
+- Requests reach the Primary Worker unless their Host names one of the App's `workerServices` (`Organism.App("Shop", { worker: api, workerServices: { greeter } })`), which reaches that Worker; on a Tailscale-enabled Organism each name is a Service of its own (see `tailscale.md`). The router behind this deploys under the reserved script `organism-router`, which no Worker of the App may be named.
 - To use another Worker's Durable Object, expose RPC methods on the hosting Worker that use it, and call them through `bindWorker`:
 
 ```ts

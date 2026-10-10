@@ -82,6 +82,7 @@ describe("an App's public endpoint", () => {
     env: {},
     tailscaleTags: undefined,
     public: setting,
+    workerServices: undefined,
   });
 
   test("is left out of a create without one", () => {

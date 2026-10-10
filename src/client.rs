@@ -61,6 +61,8 @@ struct App {
     tailscale: Option<AppTailscale>,
     #[serde(default)]
     public: Option<AppPublic>,
+    #[serde(default)]
+    worker_services: Vec<String>,
     artifact: Option<String>,
     deleting: bool,
     cleanup_error: Option<String>,
@@ -123,13 +125,24 @@ struct Service {
 }
 
 /// An App's Tailscale Service: the tags the App sets for it, and where it
-/// stands while the App is live on a tailnet node.
+/// and each of its Worker Services stand while the App is live on a tailnet
+/// node.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AppTailscale {
     #[serde(default)]
     tags: Option<Vec<String>>,
+    #[serde(default)]
+    worker_services: Vec<Service>,
     #[serde(flatten)]
     service: Option<Service>,
+}
+
+impl AppTailscale {
+    /// The App's own service, then its Worker Services'.
+    fn services(&self) -> impl Iterator<Item = &Service> {
+        self.service.iter().chain(&self.worker_services)
+    }
 }
 
 #[derive(Deserialize)]
@@ -431,12 +444,17 @@ fn render_tailscale(tailscale: &Tailscale) -> String {
     line
 }
 
-/// Each App's Tailscale Service, then the latest error of each that has
-/// one; nothing when no App has a service.
+/// Each App's Tailscale Services, its own then its Worker Services', then
+/// the latest error of each that has one; nothing when no App has a
+/// service.
 fn services(apps: &[App]) -> String {
     let services: Vec<(&App, &Service)> = apps
         .iter()
-        .filter_map(|app| Some((app, app.tailscale.as_ref()?.service.as_ref()?)))
+        .flat_map(|app| {
+            (app.tailscale.iter())
+                .flat_map(AppTailscale::services)
+                .map(move |service| (app, service))
+        })
         .collect();
     if services.is_empty() {
         return String::new();

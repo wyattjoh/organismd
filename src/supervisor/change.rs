@@ -12,7 +12,7 @@ use anyhow::anyhow;
 
 use super::{
     AppView, Error, Placement, Roll, Supervisor, check_incarnation, env_setting, held_starts,
-    live_in, live_in_mut, remove_dir, start_failed,
+    live_in, live_in_mut, remove_dir, service_conflict, start_failed,
 };
 use crate::app::{App, Patch};
 use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown};
@@ -103,6 +103,7 @@ impl Supervisor {
                 .map_err(Error::Invalid)?;
             self.check_tailscale(&app)?;
             self.check_public(&apps, &app)?;
+            service_conflict(&apps, &app)?;
             self.check_budget(&apps, &app)?;
             if let Some(node) = &entry.node {
                 let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;
@@ -325,7 +326,7 @@ impl Supervisor {
         let (served, routed) = tokio::join!(
             async {
                 match &self.tailscale {
-                    Some(tailscale) => tailscale.unserved(name, port, SWAP_TIMEOUT).await,
+                    Some(tailscale) => tailscale.unserved(port, SWAP_TIMEOUT).await,
                     None => true,
                 }
             },

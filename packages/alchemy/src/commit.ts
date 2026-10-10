@@ -52,9 +52,11 @@ const isNoBroker = (error: Client.OrganismApiError) =>
 
 /**
  * One Worker an App Commits: its staged Artifact, unknown while it waits on
- * a Container's settings, and its script name.
+ * a Container's settings, and its script name; or, last, the App's router.
  */
-export type WorkerArtifact = { artifact: string | undefined; script: string };
+export type WorkerArtifact =
+  | { artifact: string | undefined; script: string }
+  | { artifact: string; router: true };
 
 /**
  * Whether `artifacts`, in Commit order, are what the App last Committed.
@@ -104,10 +106,10 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
     secrets: digest,
     revokePending: previous?.revokePending ?? false,
   };
-  const workers = want.workers.flatMap(({ artifact, script }) =>
-    artifact === undefined ? [] : [{ artifact, script }],
+  const workers = want.workers.flatMap((worker) =>
+    worker.artifact === undefined ? [] : [{ ...worker, artifact: worker.artifact }],
   );
-  const primary = workers.at(-1);
+  const primary = workers.findLast((worker) => !("router" in worker));
   // A Worker waiting on a Container's settings has no Artifact yet; Alchemy
   // reconciles it, and then the App, again once it does.
   if (primary === undefined || workers.length < want.workers.length) {

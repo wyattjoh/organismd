@@ -9,6 +9,7 @@ On a Tailscale-enabled Organism every App gets a Tailscale Service, `svc:<app na
 - `app.url` is that service URL, which proxies straight to the App's Node on loopback; and `app.port` is that Node's public port. Both are as of the last deploy; `GET /apps/{name}` reports the Node's current `port`. A Replacement gets a new service URL.
 - The App's `tailscale` attribute holds the service's `service`, `url`, `state` and `error` as organismd reported them at the end of the deploy.
 - `tailscale: { tags: ["tag:shop"] }` replaces the daemon's default service tags for that App.
+- `workerServices: { greeter }` gives a Worker of the App (its Primary Worker or one it binds) its own Service, `svc:greeter` at `https://greeter.<tailnet>.ts.net`, with the App's tags, proxying to the same Node; the attribute's `tailscale.workerServices` lists each with its state. An App with more than one Worker is served by a generated router, which sends a request whose Host starts with a Worker Service's name to its Worker and the rest to the Primary Worker. Each name is unique across the Organism's Apps and Worker Services.
 
 Pin the App's `name` to choose its service name. On an Organism without Tailscale, `url` is `http://127.0.0.1:<port>` for an external ingress to front, there is no `tailscale` attribute, and setting `tailscale.tags` is refused.
 

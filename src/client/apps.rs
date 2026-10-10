@@ -207,7 +207,13 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
     if let Some(tags) = tailscale.and_then(|tailscale| tailscale.tags.as_ref()) {
         fields.push(["SERVICE TAGS".into(), tags.join(",")]);
     }
-    if let Some(service) = tailscale.and_then(|tailscale| tailscale.service.as_ref()) {
+    if !app.worker_services.is_empty() {
+        fields.push(["WORKER SERVICES".into(), app.worker_services.join(",")]);
+    }
+    for service in tailscale
+        .into_iter()
+        .flat_map(super::AppTailscale::services)
+    {
         fields.push(["TAILSCALE SERVICE".into(), service.service.clone()]);
         fields.push(["SERVICE STATE".into(), service.state.clone()]);
         fields.push([

@@ -240,6 +240,9 @@ pub struct AppView {
     /// serves public endpoints, else the hostname the App sets, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public: Option<AppPublicView>,
+    /// The Service names of the App's Worker Services.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worker_services: Vec<String>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
@@ -305,6 +308,9 @@ pub struct AppServiceView {
     /// live and organismd runs a tailnet node. In-memory diagnostics only.
     #[serde(flatten)]
     pub service: Option<ServiceView>,
+    /// Each of the App's Worker Services the same way, in the App's order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worker_services: Vec<ServiceView>,
 }
 
 #[derive(Serialize)]
@@ -456,7 +462,12 @@ impl Supervisor {
     /// its effective public hostname. Called without the `apps` lock held.
     fn with_service(&self, mut view: AppView) -> AppView {
         if let Some(tailscale) = self.tailscale.as_ref().filter(|_| !view.deleting) {
-            view.tailscale.get_or_insert_default().service = Some(tailscale.service(&view.name));
+            let worker_services = (view.worker_services.iter())
+                .map(|label| tailscale.service(label))
+                .collect();
+            let services = view.tailscale.get_or_insert_default();
+            services.service = Some(tailscale.service(&view.name));
+            services.worker_services = worker_services;
         }
         if let (Some(public), Some(own)) = (&self.public, &view.public) {
             let hostname = (own.hostname.clone())
@@ -488,6 +499,7 @@ impl Supervisor {
             let apps = self.apps.lock().unwrap();
             conflict(&apps, &app.name)?;
             self.check_public(&apps, &app)?;
+            service_conflict(&apps, &app)?;
             self.check_budget(&apps, &app)?;
             self.new_block(&apps, &app.name)
                 .map_err(|error| start_failed(&app.name, error))?
@@ -957,6 +969,7 @@ impl Supervisor {
             .map(|entry| {
                 let service = AppService {
                     tags: (entry.app.tailscale.as_ref()).map(|tailscale| tailscale.tags.clone()),
+                    worker_services: entry.app.worker_services.clone(),
                     port: entry.public_port(),
                     draining: entry.deletion == Deletion::Active,
                 };
@@ -998,9 +1011,12 @@ impl Supervisor {
             )));
         }
         let api_service = (self.tailscale.as_ref()).and_then(|tailscale| tailscale.api_service());
-        if api_service == Some(app.name.as_str()) {
+        if let Some(label) = app
+            .service_labels()
+            .find(|label| Some(*label) == api_service)
+        {
             return Err(Error::Conflict(format!(
-                "App {0} would take the Tailscale Service svc:{0}, which is this Organism's API Service; choose another name",
+                "App {} would take the Tailscale Service svc:{label}, which is this Organism's API Service; choose another name",
                 app.name
             )));
         }
@@ -1337,7 +1353,8 @@ impl Supervisor {
             // The App is no longer live, so the tailnet node has stopped
             // taking its service up; only the lease holder changes it.
             if let Some(tailscale) = &self.tailscale {
-                lease::guard(self.registry.fence(), tailscale.remove_service(name)).await?;
+                let removed = tailscale.remove_services(&tombstone.app);
+                lease::guard(self.registry.fence(), removed).await?;
             }
             if let Some(public) = &self.public {
                 lease::guard(self.registry.fence(), public.remove_route(name)).await?;
@@ -2019,6 +2036,30 @@ fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
     }
 }
 
+/// Refuses `app` when one of its Service labels, its name or a Worker
+/// Service's, is already another App's, live or still being deleted: each
+/// label names one Tailscale Service, `svc:<label>`.
+fn service_conflict(apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Error> {
+    for other in apps.values().filter(|entry| entry.app.name != app.name) {
+        let taken = (other.app.worker_services.iter()).find(|label| **label == app.name);
+        if let Some(label) = taken {
+            return Err(Error::Conflict(format!(
+                "App {} would take the Tailscale Service svc:{label}, which is a Worker Service of App {}; choose another name",
+                app.name, other.app.name
+            )));
+        }
+        let taken = (app.worker_services.iter())
+            .find(|label| **label == other.app.name || other.app.worker_services.contains(label));
+        if let Some(label) = taken {
+            return Err(Error::Conflict(format!(
+                "App {}'s Worker Service svc:{label} is already App {}'s; choose another name",
+                app.name, other.app.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Entry {
     fn new(record: Record) -> Self {
         Self {
@@ -2103,12 +2144,13 @@ impl Entry {
             env: self.app.env.clone(),
             tailscale: self.app.tailscale.as_ref().map(|tailscale| AppServiceView {
                 tags: Some(tailscale.tags.clone()),
-                service: None,
+                ..AppServiceView::default()
             }),
             public: (self.app.public.as_ref()).map(|public| AppPublicView {
                 hostname: public.hostname.clone(),
                 url: None,
             }),
+            worker_services: self.app.worker_services.clone(),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,

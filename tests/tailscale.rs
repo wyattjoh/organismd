@@ -1045,6 +1045,166 @@ fn each_service_proxies_to_its_own_apps_node() {
     assert_eq!(answer, "shop: hi");
 }
 
+/// A router sending a request whose Host starts with `greeter.` to the
+/// Worker `greeter`, and every other request to the Primary Worker `api`.
+fn router() -> Value {
+    json!({
+        "module": {
+            "name": "router.js",
+            "content": r#"
+export default {
+  fetch(request, env) {
+    const label = (request.headers.get("Host") ?? "").split(".")[0];
+    return (label === "greeter" ? env.GREETER : env.API).fetch(request);
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "services": [
+                { "binding": "GREETER", "service": "greeter" },
+                { "binding": "API", "service": "api" },
+            ],
+        },
+    })
+}
+
+/// The App `name`'s view of its Worker Services.
+fn worker_services(daemon: &Daemon, name: &str) -> Value {
+    service(daemon, name)["workerServices"].clone()
+}
+
+#[test]
+fn each_worker_service_reaches_its_own_worker_through_the_apps_node() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+
+    daemon.create_app_with(json!({ "name": "shop", "workerServices": ["greeter"] }));
+    // Each name is one Tailscale Service, so no other App may take it.
+    for (app, error) in [
+        (
+            json!({ "name": "greeter" }),
+            "svc:greeter, which is a Worker Service of App shop",
+        ),
+        (
+            json!({ "name": "other", "workerServices": ["shop"] }),
+            "svc:shop is already App shop's",
+        ),
+        (
+            json!({ "name": "other", "workerServices": ["greeter"] }),
+            "svc:greeter is already App shop's",
+        ),
+    ] {
+        let (status, body) = daemon.request("POST", "/apps", Some(app.clone()));
+        assert_eq!(status, 409, "{app} -> {body}");
+        assert!(body["error"].as_str().unwrap().contains(error), "{body}");
+    }
+
+    let artifacts = json!([
+        { "artifact": daemon.stage(worker("greeter")), "script": "greeter" },
+        { "artifact": daemon.stage(worker("api")), "script": "api" },
+        { "artifact": daemon.stage(router()), "router": true },
+    ]);
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({ "artifacts": artifacts })),
+    );
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+
+    // Both services proxy to the App's one Node, and each reaches its own
+    // Worker through the router.
+    wait_advertised(&fake, &["svc:greeter", "svc:shop"]);
+    let node = format!("http://127.0.0.1:{}", port(&daemon, "shop"));
+    let config = wait_until("both services to be served", JOIN_TIMEOUT, || {
+        let config = fake.events_named("serve-config").last()?["config"].clone();
+        (config["Services"].as_object()?.len() == 2).then_some(config)
+    });
+    for label in ["shop", "greeter"] {
+        assert_eq!(
+            config["Services"][format!("svc:{label}")]["Web"][format!("{label}.{SUFFIX}:443")]["Handlers"]
+                ["/"]["Proxy"],
+            node.as_str(),
+            "{config}"
+        );
+    }
+    let serve = serve_port(data.path());
+    for (label, worker) in [("greeter", "greeter"), ("shop", "api")] {
+        let (status, body, _) = through_serve(serve, label);
+        assert_eq!(
+            (status, body),
+            (200, format!("{worker} {label}.{SUFFIX}")),
+            "{label}"
+        );
+    }
+    let organism = organism_id(&daemon);
+    assert_eq!(
+        api.service("svc:greeter").unwrap()["comment"],
+        format!("organismd: Organism {organism}, App shop, Worker Service greeter")
+    );
+
+    // The App's view, status and app show list every service with its state.
+    wait_service(&daemon, "shop", "serving");
+    let listed = wait_until("the Worker Service to serve", JOIN_TIMEOUT, || {
+        let listed = worker_services(&daemon, "shop");
+        (listed[0]["state"] == "serving").then_some(listed)
+    });
+    assert_eq!(listed[0]["service"], "svc:greeter", "{listed}");
+    assert_eq!(listed[0]["url"], format!("https://greeter.{SUFFIX}"));
+    let (_, status) = daemon.request("GET", "/status", None);
+    let app = (status["apps"].as_array().unwrap().iter())
+        .find(|app| app["name"] == "shop")
+        .unwrap();
+    assert_eq!(app["tailscale"]["workerServices"], listed, "{app}");
+    for args in [&["status"][..], &["app", "show", "shop"]] {
+        let output = daemon.organismctl(args);
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{printed}");
+        for service in ["svc:shop", "svc:greeter"] {
+            assert!(printed.contains(service), "{args:?}: {printed}");
+        }
+    }
+
+    // A Worker Service the App drops is deleted; the App's own stays.
+    let (status, body) =
+        daemon.request("PATCH", "/apps/shop", Some(json!({ "workerServices": [] })));
+    assert_eq!(status, 200, "{body}");
+    wait_advertised(&fake, &["svc:shop"]);
+    wait_until("the dropped service's deletion", JOIN_TIMEOUT, || {
+        api.service("svc:greeter").is_none().then_some(())
+    });
+    assert_eq!(api.deletes(), ["svc:greeter"]);
+    assert!(worker_services(&daemon, "shop").is_null());
+
+    // Deleting the App deletes every one of its services.
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "workerServices": ["greeter"] })),
+    );
+    assert_eq!(status, 200, "{body}");
+    wait_advertised(&fake, &["svc:greeter", "svc:shop"]);
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert_eq!(advertised(&fake), Vec::<String>::new());
+    assert!(api.service("svc:shop").is_none());
+    assert!(api.service("svc:greeter").is_none());
+    let deletes = api.deletes();
+    for service in ["svc:shop", "svc:greeter"] {
+        assert!(
+            deletes.iter().any(|deleted| deleted == service),
+            "{deletes:?}"
+        );
+    }
+}
+
 /// The tags `service` was last defined with.
 fn service_tags(api: &FakeTailscaleApi, service: &str) -> Value {
     api.service(service)

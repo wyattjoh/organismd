@@ -67,12 +67,16 @@ The Workers-style script code an App runs, as authored in an Alchemy stack.
 _Avoid_: script, function, service
 
 **Primary Worker**:
-The one Worker an App serves publicly and whose crons fire. A Commit deploys it last, under the App's name, so celld's Fleet-wide selector ends on it.
+The Worker an App names as its own, which gets every request no Worker Service claims. A Commit deploys it after its Co-hosted Workers, under the App's name, and last unless the App has a Router; in a single-Worker App its crons fire.
 _Avoid_: main worker, entry worker
 
 **Co-hosted Worker**:
-A Worker committed into an App alongside its Primary Worker because the Primary Worker binds it through a service binding, directly or through other Co-hosted Workers. It shares the App's Node, Prefix and data, deploys under its own name before the Primary Worker, and is reached only through service bindings, not served publicly; its crons don't fire yet, so they are refused. One Worker belongs to one App.
+A Worker committed into an App alongside its Primary Worker because the Primary Worker binds it through a service binding, directly or through other Co-hosted Workers. It shares the App's Node, Prefix and data, deploys under its own name before the Primary Worker, and is reached through service bindings, or through a Worker Service of its own. One Worker belongs to one App.
 _Avoid_: sidecar, secondary worker, dependency
+
+**Router**:
+The Worker the Alchemy provider generates for an App with more than one Worker, deployed last under the reserved script `organism-router` so celld's Fleet-wide selector ends on it. It sends each request whose Host names a Worker Service to that Service's Worker, and every other request to the Primary Worker. Until it forwards crons, no Worker of a routed App may declare any.
+_Avoid_: gateway, proxy, dispatcher
 
 **Artifact**:
 A built Worker that has been staged with organismd but is not yet part of any App.
@@ -83,7 +87,7 @@ celld's immutable, versioned copy of an App's Workers inside its Prefix.
 _Avoid_: release, rollout, publish
 
 **Version**:
-The content-derived identifier of one Deployment, as celld derives it from the Primary Worker alone. A Commit that changes only a Co-hosted Worker keeps the App's Version, since each Node reports, and organismd converges on and adopts, the Primary Worker's.
+The content-derived identifier of one Deployment, as celld derives it from the Worker deployed last alone: the Router, else the Primary Worker. A Commit that changes only another Worker keeps the App's Version, since each Node reports, and organismd converges on and adopts, that last Worker's.
 _Avoid_: revision, tag, build number
 
 **Commit**:
@@ -127,11 +131,15 @@ A single-use, pre-authorized key carrying the node's tags, minted from the Clien
 _Avoid_: join token, login key
 
 **Service**:
-An App's Tailscale Service, `svc:<app name>`, which organismd defines, serves from the Tailnet node by proxying directly to the App's Node, and advertises, in that order; its comment is organismd's ownership marker naming the Organism and App. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes the Service with it; a clean stop only drains it.
+One of an App's Tailscale Services: its own, `svc:<app name>`, and one per Worker Service, `svc:<worker service name>`. organismd defines each, serves it from the Tailnet node by proxying directly to the App's one Node, and advertises it, in that order; its comment is organismd's ownership marker naming the Organism and App, and the Worker Service for one. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes all of them; a clean stop only drains them.
 _Avoid_: VIP service, tailnet App, endpoint
 
+**Worker Service**:
+A name an App gives one of its Workers, as each Cloudflare Worker has its own URL: a Service of its own on an Organism with Tailscale, and on any Organism a Host the App's Router sends to that Worker. Unique across the Organism's App names and Worker Services.
+_Avoid_: Worker route, subdomain, alias
+
 **Service name**:
-`<app name>.<MagicDNS suffix>`, the HTTPS address clients use to reach an App through its Service. A Replacement gets a new one.
+`<app name>.<MagicDNS suffix>`, or `<worker service name>.<MagicDNS suffix>`, the HTTPS address clients use to reach an App, or one of its Workers, through its Service. A Replacement gets a new one for the App's own.
 _Avoid_: tailnet Host, MagicDNS name, Host
 
 **API Service**:

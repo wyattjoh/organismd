@@ -224,19 +224,93 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     );
   });
 
-  test("refuses crons on a Co-hosted Worker", async () => {
-    const cases: [Record<string, unknown>, Record<string, unknown[]>][] = [
-      [{ crons: ["* * * * *"] }, {}],
-      [{}, { Helper: [{ sid: "Cron", data: { crons: ["* * * * *"] } }] }],
+  test("refuses crons in an App with more than one Worker", async () => {
+    const cases: [Record<string, unknown>, Record<string, unknown>, Record<string, unknown[]>][] = [
+      [{}, { crons: ["* * * * *"] }, {}],
+      [{}, {}, { Helper: [{ sid: "Cron", data: { crons: ["* * * * *"] } }] }],
+      // The router serves the App, so its Primary Worker's crons don't fire either.
+      [{ crons: ["* * * * *"] }, {}, {}],
     ];
-    for (const [props, binds] of cases) {
-      expect(
-        await sweep([worker({}), helperOf(props), app("Shop", api, [helper])], {
-          Api: [bindsTo(helper)],
-          ...binds,
-        }),
-      ).toContain("App Shop: Co-hosted Worker Helper declares crons");
+    for (const [apiProps, props, binds] of cases) {
+      const refusal = await sweep([worker(apiProps), helperOf(props), app("Shop", api, [helper])], {
+        Api: [bindsTo(helper)],
+        ...binds,
+      });
+      expect(refusal).toContain("App Shop: Worker ");
+      expect(refusal).toContain("declares crons, but the App has more than one Worker");
     }
+    // A single-Worker App keeps its crons.
+    expect(await sweep([worker({ crons: ["* * * * *"] }), app("Shop", api)])).toBeUndefined();
+  });
+
+  // An App declared as `app` does, with its Worker Services and a pinned name.
+  const appWith = (
+    id: string,
+    worker: object,
+    cohosted: object[],
+    Props: Record<string, unknown>,
+  ): Declared => ({ Type: "Organism.App", id, Props: { worker, cohosted, ...Props } });
+
+  test("allows Worker Services naming an App's Workers", async () => {
+    expect(
+      await sweep(
+        [
+          worker({}),
+          helperOf({}),
+          appWith("Shop", api, [helper], { workerServices: { greeter: helper, api } }),
+        ],
+        { Api: [bindsTo(helper)] },
+      ),
+    ).toBeUndefined();
+  });
+
+  test("refuses a Worker Service that is invalid, taken, or names no Worker of its App", async () => {
+    const other = resource(workerOf("Other"));
+    const cases: [Declared[], string][] = [
+      [
+        [appWith("Shop", api, [helper], { workerServices: { Greeter: helper } })],
+        'App Shop: Worker Service "Greeter" is not a valid Service name',
+      ],
+      [
+        [
+          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
+          appWith("Back", other, [], { name: "greeter" }),
+        ],
+        "App Shop: Worker Service greeter is also App Back's name",
+      ],
+      [
+        [
+          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
+          appWith("Back", other, [], { workerServices: { greeter: other } }),
+        ],
+        "App Back: Worker Service greeter is also a Worker Service of App Shop",
+      ],
+      [
+        [
+          appWith("Shop", api, [helper], { workerServices: { other } }),
+          appWith("Back", other, [], {}),
+        ],
+        "App Shop: Worker Service other names Worker Other, which isn't one of the App's Workers",
+      ],
+      [
+        [appWith("Shop", api, [helper], { name: "organism-router" })],
+        "App Shop has more than one Worker, so its router deploys under the script organism-router",
+      ],
+    ];
+    for (const [apps, refusal] of cases) {
+      expect(
+        await sweep([worker({}), helperOf({}), workerOf("Other"), ...apps], {
+          Api: [bindsTo(helper)],
+        }),
+      ).toContain(refusal);
+    }
+    expect(
+      await sweep([worker({}), helperOf({ name: "organism-router" }), app("Shop", api, [helper])], {
+        Api: [bindsTo(helper)],
+      }),
+    ).toContain("App Shop: Worker Helper is named organism-router");
+    // A single-Worker App gets no router, so the name is free.
+    expect(await sweep([worker({ name: "organism-router" }), app("Shop", api)])).toBeUndefined();
   });
 
   // A Durable Object binding of class `className`, hosted by the Worker its

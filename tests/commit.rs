@@ -5,7 +5,7 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, Harness, greeter, http_get, signal, wait_until};
+use harness::{Daemon, Harness, counter, greeter, http_get, signal, try_http_get, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -149,6 +149,108 @@ fn a_primary_worker_reaches_its_cohosted_worker() {
     assert_eq!(
         daemon.app_get("shop", "/rpc"),
         (200, "howdy, api".to_string())
+    );
+}
+
+/// A router sending a request whose Host starts with `greeter.` to the
+/// Worker `greeter`, and every other request to `api`, the Primary Worker's
+/// script name, which the Commit points at the App.
+fn router() -> Value {
+    json!({
+        "module": {
+            "name": "router.js",
+            "content": r#"
+export default {
+  fetch(request, env) {
+    const label = (request.headers.get("Host") ?? "").split(".")[0];
+    return (label === "greeter" ? env.GREETER : env.API).fetch(request);
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "services": [
+                { "binding": "GREETER", "service": "greeter" },
+                { "binding": "API", "service": "api" },
+            ],
+        },
+    })
+}
+
+#[test]
+fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let commit = |artifacts: Value| {
+        let request = json!({ "artifacts": artifacts });
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+        body
+    };
+    let count = || daemon.app_get("shop", "/?name=kept");
+
+    let api = daemon.stage(counter());
+    commit(json!([{ "artifact": api, "script": "api" }]));
+    assert_eq!(count(), (200, "1".to_string()));
+
+    // The router deploys last, so it serves the App, while the Primary
+    // Worker stays under the App's name and keeps its Durable Objects.
+    let greeter = daemon.stage(greeter("hello"));
+    let router = daemon.stage(router());
+    let body = commit(json!([
+        { "artifact": greeter, "script": "greeter" },
+        { "artifact": api, "script": "api" },
+        { "artifact": router, "router": true },
+    ]));
+    assert_eq!(body["artifact"], router.as_str());
+    assert_eq!(count(), (200, "2".to_string()));
+    let address = daemon.app_address("shop");
+    let response = try_http_get(&address, "greeter.example.test", "/", Some(NODE_TIMEOUT)).unwrap();
+    assert_eq!((response.status, response.body.as_str()), (200, "hello"));
+
+    // Without the router, the Primary Worker serves the App again.
+    commit(json!([{ "artifact": api, "script": "api" }]));
+    let response = try_http_get(
+        &address,
+        "greeter.example.test",
+        "/?name=kept",
+        Some(NODE_TIMEOUT),
+    )
+    .unwrap();
+    assert_eq!((response.status, response.body.as_str()), (200, "3"));
+
+    let named = |script: &str| json!({ "artifact": greeter, "script": script });
+    let routed = json!({ "artifact": router, "router": true });
+    for (artifacts, error) in [
+        (json!([routed]), "besides a router"),
+        (
+            json!([routed, named("api")]),
+            "artifacts[0]: only the last Worker of a Commit can be the App's router",
+        ),
+        (
+            json!([named("organism-router"), named("api"), routed]),
+            "organism-router is reserved for the App's router",
+        ),
+    ] {
+        let request = json!({ "artifacts": artifacts });
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 400, "{artifacts} -> {body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains(error), "{body}");
+    }
+    daemon.create_app("organism-router");
+    let request = json!({ "artifacts": [named("api"), routed] });
+    let (status, body) = daemon.request("POST", "/apps/organism-router/commit", Some(request));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("named like the script its router deploys under"),
+        "{body}"
     );
 }
 

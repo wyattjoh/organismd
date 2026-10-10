@@ -395,8 +395,10 @@ async fn missing_assets(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommitRequest {
     /// The Workers to deploy, in order, callees before callers; the Primary
-    /// Worker's last. Each is an Artifact id, or `{"artifact", "script"}`
-    /// with the script name the App's service bindings reach it by.
+    /// Worker's last, but for the App's router, `{"artifact", "router":
+    /// true}`, after it. Each other is an Artifact id, or `{"artifact",
+    /// "script"}` with the script name the App's service bindings reach it
+    /// by.
     artifacts: Vec<supervisor::CommitWorker>,
     /// Worker vars this Commit adds to the Artifact's own, such as an App
     /// token, which must not ride in a content-addressed Artifact.

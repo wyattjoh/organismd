@@ -41,6 +41,7 @@ import {
 } from "./containers.ts";
 import { envRefusal, workerEnv } from "./env.ts";
 import { isScriptName } from "./name.ts";
+import { ROUTER_SCRIPT } from "./router.ts";
 
 /**
  * A Worker that uses something an Organism can't deploy.
@@ -595,8 +596,9 @@ const hasCrons = Effect.fn(function* (stack: Declared, fqn: string) {
  * they can: one Worker belongs to one App, so a Worker reachable from two
  * Apps' Primary Workers is refused; the App must have been declared after
  * the bindings that reach its Co-hosted Workers, or it wouldn't Commit them;
- * and a Co-hosted Worker can't declare crons, since celld fires only the
- * Primary Worker's.
+ * and no Worker of an App with more than one can declare crons, since celld
+ * fires only the crons of the Worker it serves, which is then the App's
+ * router.
  */
 const appWorkersRefusal = Effect.fn(function* (stack: Declared) {
   const owners = new Map<string, string>();
@@ -618,14 +620,75 @@ const appWorkersRefusal = Effect.fn(function* (stack: Declared) {
     if (cohosted.join("\0") !== declared.join("\0")) {
       return `App ${app.FQN}: its Primary Worker reaches ${cohosted.length === 0 ? "no other Worker" : `Workers ${cohosted.join(", ")}`} through service bindings, but the App was declared when it reached ${declared.length === 0 ? "none" : declared.join(", ")}; declare \`Organism.App\` after its Workers and their bindings`;
     }
-    for (const fqn of cohosted) {
+    for (const fqn of cohosted.length === 0 ? [] : workers) {
       if (yield* hasCrons(stack, fqn)) {
-        return `App ${app.FQN}: Co-hosted Worker ${fqn} declares crons, but celld fires only an App's Primary Worker's crons; move them to ${primary}`;
+        return `App ${app.FQN}: Worker ${fqn} declares crons, but the App has more than one Worker, so celld serves its router and fires only the router's crons, which don't reach its Workers yet; move the crons to an App of their own`;
       }
     }
   }
   return undefined;
 });
+
+/**
+ * The App `app`'s Worker Services as declared: each Service name with the
+ * FQN of the Worker it names, `undefined` for a value that is no declared
+ * Worker.
+ */
+const declaredWorkerServicesOf = (app: { Props?: unknown }) => {
+  const declared = propsOf(app).workerServices;
+  return typeof declared === "object" && declared !== null
+    ? Object.entries(declared).map(
+        ([name, worker]) => [name, (worker as { FQN?: string } | undefined)?.FQN] as const,
+      )
+    : [];
+};
+
+/**
+ * Why the stack's Apps' Worker Services and routers can't be deployed, or
+ * `undefined` when they can: each Service name must be a valid name, unique
+ * across the Apps' pinned names and Worker Services, and name one of its
+ * App's Workers; and an App with more than one Worker, which a router
+ * serves, can't be pinned to the router's script name or have a Worker
+ * pinned to it.
+ */
+const workerServicesRefusal = (stack: Declared) => {
+  const taken = new Map<string, string>();
+  const apps = Object.values(stack.resources).filter((resource) => resource.Type === APP_TYPE);
+  for (const app of apps) {
+    const pinned = propsOf(app).name;
+    if (typeof pinned === "string") {
+      taken.set(pinned, `App ${app.FQN}'s name`);
+    }
+  }
+  for (const app of apps) {
+    const primary = primaryWorkerOf(app);
+    const workers = typeof primary === "string" ? appWorkersOf(stack, primary) : [];
+    for (const [name, fqn] of declaredWorkerServicesOf(app)) {
+      if (!isScriptName(name)) {
+        return `App ${app.FQN}: Worker Service ${JSON.stringify(name)} is not a valid Service name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`;
+      }
+      const other = taken.get(name);
+      if (other !== undefined) {
+        return `App ${app.FQN}: Worker Service ${name} is also ${other}, but each names one Tailscale Service, svc:${name}; choose another name`;
+      }
+      taken.set(name, `a Worker Service of App ${app.FQN}`);
+      if (fqn === undefined || (workers.length > 0 && !workers.includes(fqn))) {
+        return `App ${app.FQN}: Worker Service ${name} names ${fqn === undefined ? "something that isn't a Worker" : `Worker ${fqn}`}, which isn't one of the App's Workers; name its Primary Worker or a Worker it binds`;
+      }
+    }
+    if (workers.length < 2) {
+      continue;
+    }
+    if (propsOf(app).name === ROUTER_SCRIPT) {
+      return `App ${app.FQN} has more than one Worker, so its router deploys under the script ${ROUTER_SCRIPT}, which the App can't be named; pin another name`;
+    }
+    const named = workers.find((fqn) => propsOf(stack.resources[fqn] ?? {}).name === ROUTER_SCRIPT);
+    if (named !== undefined) {
+      return `App ${app.FQN}: Worker ${named} is named ${ROUTER_SCRIPT}, which the App's router deploys under, since the App has more than one Worker; rename the Worker`;
+    }
+  }
+  return undefined;
+};
 
 /**
  * Why an App's Workers can't run together, or `undefined` when they can:
@@ -913,8 +976,10 @@ const unsupportedResource = (refusal: string) =>
  * Fails on the first Organism resource in the stack that an Organism can't
  * deploy: a Worker's props or binding data, a service binding reaching no
  * Worker of the stack, a Queue Consumer, a Worker two Apps reach, an App
- * declared before its Co-hosted Workers' bindings, a Co-hosted Worker's
- * crons, two of an App's Workers hosting one Durable Object class, a Container's
+ * declared before its Co-hosted Workers' bindings, crons in an App with
+ * more than one Worker, a Worker Service name that is invalid, taken or
+ * names no Worker of its App, a routed App or Worker taking the router's
+ * script name, two of an App's Workers hosting one Durable Object class, a Container's
  * props or an App too small for its containers, an App's service tags or
  * public hostname, or a data resource's props or pinned name. Values waiting on another
  * resource's output are skipped; the resource's own checks see them once
@@ -925,6 +990,7 @@ export const refuseUnsupported = Effect.fn(function* () {
   const stackRefusal =
     (yield* consumersRefusal(stack)) ??
     (yield* appWorkersRefusal(stack)) ??
+    workerServicesRefusal(stack) ??
     sharedClassRefusal(stack) ??
     (yield* containerMemoryRefusal(stack));
   if (stackRefusal !== undefined) {

@@ -437,3 +437,93 @@ fn a_restored_app_rolls_back_a_commit_its_daemon_died_in() {
     let selector = bucket.get(SELECTOR).expect("the selector");
     assert!(selector.contains("\"shop\""), "{selector}");
 }
+
+/// The App's router, answering with `router <version>: ` and the Primary
+/// Worker's answer.
+fn router(version: &str) -> Value {
+    json!({
+        "module": {
+            "name": "router.js",
+            "content": r#"
+export default {
+  async fetch(request, env) {
+    const response = await env.PRIMARY.fetch(request);
+    return new Response(`router ${env.VERSION}: ${await response.text()}`);
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "vars": { "VERSION": version },
+            "services": [{ "binding": "PRIMARY", "service": "shop" }],
+        },
+    })
+}
+
+/// Both Workers of `version` and its router, last.
+fn routed(daemon: &Daemon, version: &str) -> Value {
+    let mut artifacts = workers(daemon, version);
+    let router = daemon.stage(router(version));
+    (artifacts.as_array_mut().unwrap()).push(json!({ "artifact": router, "router": true }));
+    artifacts
+}
+
+#[test]
+fn a_commit_failing_on_its_router_rolls_back_and_a_routed_app_restores() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let data_dir = tempfile::tempdir().unwrap();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        lease_ttl_seconds: Some(LEASE_TTL.as_secs()),
+        data_dir: Some(data_dir.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let (status, body) = commit_workers(&daemon.socket, &routed(&daemon, "v1"));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let version = body["version"].clone();
+    serves(&daemon, "/", "router v1: primary v1");
+    // The Registry keeps the router among the Workers a rollback deploys.
+    let record: Value =
+        serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
+    let workers = &record["deployed"]["workers"];
+    assert_eq!(workers[2]["router"], true, "{record}");
+
+    // The router's deploy fails once, after the Primary Worker's moved the
+    // selector; the rollback deploys the last good Commit, router and all.
+    proxy.refuse_first_matching("deploy/organism-router/current.json");
+    let (status, body) = commit_workers(&daemon.socket, &routed(&daemon, "v2"));
+    assert_eq!(status, 500, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("of Worker organism-router to App shop"),
+        "{error}"
+    );
+    serves(&daemon, "/", "router v1: primary v1");
+    serves(&daemon, "/greeter", "router v1: cohosted v1");
+    let selector = bucket.get(SELECTOR).expect("the selector");
+    assert!(selector.contains("\"organism-router\""), "{selector}");
+    let rolled = app(&daemon);
+    assert_eq!(rolled["version"], version, "{rolled}");
+    assert!(rolled.get("rollbackError").is_none(), "{rolled}");
+
+    // A restored App whose selector names its router serves it, rolling
+    // nothing back.
+    let children = child_pids(daemon.pid());
+    daemon.kill();
+    for child in children {
+        signal(child, libc::SIGKILL);
+    }
+    thread::sleep(LEASE_TTL + SKEW_MARGIN);
+    let restored = harness.daemon_with(&bucket, config());
+    serves(&restored, "/", "router v1: primary v1");
+    assert!(
+        !restored.logs().contains("rolled back"),
+        "{}",
+        restored.logs()
+    );
+}

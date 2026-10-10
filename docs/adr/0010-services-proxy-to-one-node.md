@@ -24,3 +24,4 @@ Ingress kept organismd in every App request to do Host routing and round-robin a
 - The tailscaled minimum rises to 1.98.9 for the Serve and Services fixes in TS-2026-005, TS-2026-007 and TS-2026-008.
 - Each App, and the API Service, is its own Service with its own name, certificate and tags, so tailnet grants and approvals apply per App, and one App's Serve entry never routes another's requests.
 - Apps stay tailnet-only here; [ADR 0011](0011-landlock-node-sandbox-and-public-endpoint.md) adds an opt-in public hostname through Cloudflare Tunnel and Pingap, which also proxies straight to the App's Node.
+- [ADR 0012](0012-worker-services-through-a-router.md) amends this one: each of an App's Worker Services is a Service of its own, proxying to the App's same Node.

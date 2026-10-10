@@ -111,6 +111,24 @@ describe("commitWorkers", () => {
     ]);
   });
 
+  test("Commits a router last and records the Primary Worker's Artifact", async () => {
+    const organism = fakeOrganism();
+    const workers = [
+      { artifact: "g1", script: "greeter" },
+      { artifact: "a1", script: "api" },
+      { artifact: "r1", router: true as const },
+    ];
+    const run = (previous: Committed | undefined) =>
+      Effect.runPromiseExit(
+        commitWorkers(organism.client, "shop", { workers, secrets: {} }, previous),
+      );
+    const first = succeeded(await run(undefined));
+    expect(first).toMatchObject({ artifact: "a1", artifacts: ["g1", "a1", "r1"] });
+    expect(organism.commits.map((commit) => commit.artifacts)).toEqual([workers]);
+    succeeded(await run(first));
+    expect(organism.commits).toHaveLength(1);
+  });
+
   test("Commits nothing while a Worker has no Artifact yet", async () => {
     const organism = fakeOrganism();
     const first = succeeded(await deploy(organism, undefined, {}));

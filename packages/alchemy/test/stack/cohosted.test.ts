@@ -1,19 +1,30 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { request } from "node:http";
 import {
   appFor,
+  attributes,
   DEPLOY_TIMEOUT,
   expectSuccess,
   fixture,
+  nodeAddress,
   ORGANISM,
+  pollUntil,
   serve,
   stack,
+  tailscaleService,
+  unique,
 } from "./harness.ts";
 
 /**
  * A stack declaring `body`, then an App serving the Primary Worker
  * `primary`; its Co-hosted Workers come from what that Worker binds.
  */
-const appSource = (options: { imports?: string; body?: string; primary: string }) => `
+const appSource = (options: {
+  imports?: string;
+  body?: string;
+  primary: string;
+  appProps?: string;
+}) => `
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Effect from "effect/Effect";
@@ -25,7 +36,7 @@ export default Alchemy.Stack(
   { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
     ${options.body ?? ""}
-    const app = yield* Organism.App("Shop", { worker: ${options.primary} });
+    const app = yield* Organism.App("Shop", { worker: ${options.primary}, ${options.appProps ?? ""} });
     return { name: app.name };
   }),
 );
@@ -214,3 +225,72 @@ test(
   },
   DEPLOY_TIMEOUT,
 );
+
+/**
+ * Sends `GET /` to the App `name`'s Node with the Host `host`, as Tailscale
+ * Serve does for a request to one of its services.
+ */
+const fetchAs = async (name: string, host: string) => {
+  const [hostname, port] = (await nodeAddress(name)).split(":");
+  return new Promise<string>((resolve, reject) => {
+    request({ hostname, port, path: "/", headers: { host } }, (response) => {
+      let body = "";
+      response.on("data", (chunk) => (body += chunk));
+      response.on("end", () => resolve(body));
+    })
+      .on("error", reject)
+      .end();
+  });
+};
+
+describe("an App whose Co-hosted Worker has a Worker Service", () => {
+  // Service names are unique across the Organism, which other tests share.
+  const label = unique("greeter").replaceAll(/[^a-z0-9-]/g, "-");
+  const shop = stack({
+    "alchemy.run.ts": appSource({
+      body: `const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+    });
+    const worker = yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { GREETER: greeter },
+    });`,
+      primary: "worker",
+      appProps: `workerServices: { ${JSON.stringify(label)}: greeter }`,
+    }),
+    "api.js": `export default { fetch(request) { return new Response("api " + request.headers.get("Host")); } };`,
+    "greeter.js": `export default { fetch(request) { return new Response("greeter " + request.headers.get("Host")); } };`,
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "routes each Service name to its own Worker through the router",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const app = await appFor(shop.stage);
+      const name = app!.name;
+      expect(await fetchAs(name, `${label}.fake-tailnet.ts.net`)).toBe(
+        `greeter ${label}.fake-tailnet.ts.net`,
+      );
+      expect(await fetchAs(name, `${name}.fake-tailnet.ts.net`)).toBe(
+        `api ${name}.fake-tailnet.ts.net`,
+      );
+      expect((await tailscaleService(`svc:${label}`))?.comment).toContain(
+        `App ${name}, Worker Service ${label}`,
+      );
+      const attrs = await pollUntil(
+        () => attributes(shop.stage, "Shop"),
+        (attrs) => attrs !== undefined,
+        { timeoutMs: 10_000, intervalMs: 250 },
+      );
+      expect(attrs.workerServices).toEqual([label]);
+      expect(attrs.router?.artifact).toEqual(attrs.artifacts.at(-1));
+      expect(attrs.tailscale.workerServices.map((service: any) => service.service)).toEqual([
+        `svc:${label}`,
+      ]);
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
