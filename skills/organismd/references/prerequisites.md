@@ -4,13 +4,13 @@
 
 Locate an organismd checkout and call its absolute path `ORGANISM_REPO`. When this skill is used in its source checkout, the repository root is `$SKILL_DIR/../..`; otherwise ask for the checkout location. The package `@wyattjoh/organism-alchemy` lives in `packages/alchemy`, is private, and is not published to npm.
 
-Read that checkout's `packages/alchemy/package.json` and the application's manifest/lockfile before integrating it. Use a local `file:` dependency or the application's existing workspace link. Match the provider's pinned Alchemy and Effect versions, including overrides for `@effect/*`; upgrade them together rather than accepting a different prerelease. At the time this skill was written, the direct dependencies are Alchemy `2.0.0-beta.79` and Effect `4.0.0-rc.117`; the manifest remains authoritative.
+Read that checkout's `packages/alchemy/package.json` and the application's manifest/lockfile before integrating it. Use a local `file:` dependency or the application's existing workspace link. Match the provider's pinned Alchemy and Effect versions, including overrides for `@effect/*`; upgrade them together rather than accepting a different prerelease. At the time this skill was written, the direct dependencies are Alchemy `2.0.0-beta.81` and Effect `4.0.2`; the manifest remains authoritative.
 
 For a new Bun application repository, after confirming integration and checking those versions:
 
 ```sh
 # ORGANISM_REPO is the absolute path to the organismd checkout.
-bun add "file:$ORGANISM_REPO/packages/alchemy" alchemy@2.0.0-beta.79 effect@4.0.0-rc.117
+bun add "file:$ORGANISM_REPO/packages/alchemy" alchemy@2.0.0-beta.81 effect@4.0.2
 ```
 
 Adapt the existing package manager and lockfile rather than adding a second one. Preserve the provider manifest's overrides where the application's resolver would otherwise select mismatched Effect packages. Confirm the application can import `alchemy`, `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.

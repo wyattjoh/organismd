@@ -5,7 +5,7 @@ import { Stack } from "alchemy/Stack";
 import { State } from "alchemy/State";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import * as FetchHttpClient from "effect/unstable/http/FetchHttpClient";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { state } from "../../src/state.ts";
 
 const stack = {

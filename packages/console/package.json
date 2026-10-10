@@ -18,7 +18,7 @@
     "@tanstack/react-router": "1.170.41",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
-    "effect": "4.0.0-rc.117",
+    "effect": "4.0.2",
     "lucide-react": "1.52.0",
     "radix-ui": "1.6.7",
     "react": "19.3.0",
@@ -26,7 +26,7 @@
     "tailwind-merge": "3.7.0"
   },
   "devDependencies": {
-    "@effect/platform-bun": "4.0.0-rc.117",
+    "@effect/platform-bun": "4.0.2",
     "@tailwindcss/vite": "4.3.3",
     "@types/bun": "1.4.2",
     "@types/react": "19.3.0",
@@ -34,7 +34,7 @@
     "@types/ws": "8.18.2",
     "@vitejs/plugin-react": "6.1.1",
     "@wyattjoh/organism-alchemy": "workspace:*",
-    "alchemy": "2.0.0-beta.79",
+    "alchemy": "2.0.0-beta.81",
     "oxfmt": "0.71.0",
     "oxlint": "1.86.0",
     "tailwindcss": "4.3.3",
@@ -43,12 +43,12 @@
     "ws": "8.22.0"
   },
   "overrides": {
-    "@effect/platform-bun": "4.0.0-rc.117",
-    "@effect/platform-node": "4.0.0-rc.117",
-    "@effect/platform-node-shared": "4.0.0-rc.117",
-    "@effect/sql-d1": "4.0.0-rc.117",
-    "@effect/sql-sqlite-do": "4.0.0-rc.117",
-    "@effect/vitest": "4.0.0-rc.117",
-    "effect": "4.0.0-rc.117"
+    "@effect/platform-bun": "4.0.2",
+    "@effect/platform-node": "4.0.2",
+    "@effect/platform-node-shared": "4.0.2",
+    "@effect/sql-d1": "4.0.2",
+    "@effect/sql-sqlite-do": "4.0.2",
+    "@effect/vitest": "4.0.2",
+    "effect": "4.0.2"
   }
 }

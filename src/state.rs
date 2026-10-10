@@ -110,7 +110,7 @@ struct StateGeneration {
 }
 
 /// The version of Alchemy's state store contract this service implements
-/// (`STATE_STORE_VERSION` in Alchemy 2.0.0-beta.79), which `getVersion`
+/// (`STATE_STORE_VERSION` in Alchemy 2.0.0-beta.81), which `getVersion`
 /// reports.
 pub const STATE_STORE_VERSION: u32 = 5;
 
