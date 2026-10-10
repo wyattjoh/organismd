@@ -5,7 +5,7 @@ import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
-import { appWorkersOf, refuseUnsupported } from "../../src/checks.ts";
+import { appWorkersOf, isRoutedWorker, refuseUnsupported } from "../../src/checks.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
 
@@ -224,23 +224,66 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     );
   });
 
-  test("refuses crons in an App with more than one Worker", async () => {
+  test("allows crons on any Worker of an App with more than one, which its router fires", async () => {
     const cases: [Record<string, unknown>, Record<string, unknown>, Record<string, unknown[]>][] = [
       [{}, { crons: ["* * * * *"] }, {}],
       [{}, {}, { Helper: [{ sid: "Cron", data: { crons: ["* * * * *"] } }] }],
-      // The router serves the App, so its Primary Worker's crons don't fire either.
-      [{ crons: ["* * * * *"] }, {}, {}],
+      [{ crons: ["* * * * *"] }, { crons: ["* * * * *"] }, {}],
     ];
     for (const [apiProps, props, binds] of cases) {
-      const refusal = await sweep([worker(apiProps), helperOf(props), app("Shop", api, [helper])], {
-        Api: [bindsTo(helper)],
-        ...binds,
-      });
-      expect(refusal).toContain("App Shop: Worker ");
-      expect(refusal).toContain("declares crons, but the App has more than one Worker");
+      expect(
+        await sweep([worker(apiProps), helperOf(props), app("Shop", api, [helper])], {
+          Api: [bindsTo(helper)],
+          ...binds,
+        }),
+      ).toBeUndefined();
     }
-    // A single-Worker App keeps its crons.
-    expect(await sweep([worker({ crons: ["* * * * *"] }), app("Shop", api)])).toBeUndefined();
+  });
+
+  test("tells a routed App's Workers from a single-Worker App's", () => {
+    const admin = resource(workerOf("Admin"));
+    const stack = {
+      resources: Object.fromEntries(
+        [
+          api,
+          helper,
+          admin,
+          resource(app("Shop", api, [helper])),
+          resource(app("Back", admin)),
+        ].map((r) => [r.FQN, r]),
+      ),
+      bindings: { Api: [bindsTo(helper)] },
+    };
+    expect(isRoutedWorker(stack, "Api")).toBe(true);
+    expect(isRoutedWorker(stack, "Helper")).toBe(true);
+    expect(isRoutedWorker(stack, "Admin")).toBe(false);
+  });
+
+  test("refuses an export or service binding taking the reserved scheduled entrypoint", async () => {
+    expect(await sweep([worker({ exports: { __OrganismScheduled: {} } })])).toContain(
+      "Worker Api: export __OrganismScheduled takes a name organism reserves",
+    );
+    expect(
+      await sweep([worker({}), helperOf({}), app("Shop", api, [helper])], {
+        Api: [
+          {
+            sid: "Helper",
+            data: {
+              bindings: [
+                {
+                  type: "service",
+                  name: "Helper",
+                  service: nameOf(helper),
+                  entrypoint: "__OrganismScheduled",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ).toContain(
+      "Worker Api: service binding Helper reaches the entrypoint __OrganismScheduled, which organism reserves",
+    );
   });
 
   // An App declared as `app` does, with its Worker Services and a pinned name.

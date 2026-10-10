@@ -226,6 +226,98 @@ test(
   DEPLOY_TIMEOUT,
 );
 
+describe("an App whose Workers both declare one cron", () => {
+  // Each Worker records the cron it ran in the KV namespace they share.
+  const cronWorker = (name: string, fetch = "") => `
+export default {
+  async scheduled(controller, env) {
+    await env.CACHE.put(${JSON.stringify(`cron:${name}`)}, "fired " + controller.cron);
+  },
+  async fetch(request, env) {
+    ${fetch}
+    return new Response(${JSON.stringify(name)});
+  },
+};
+`;
+  const shop = stack({
+    "alchemy.run.ts": appSource({
+      body: `const cache = yield* Cloudflare.KV.Namespace("Cache");
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+      env: { CACHE: cache },
+      crons: ["* * * * *"],
+    });
+    const worker = yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { CACHE: cache, GREETER: greeter },
+      crons: ["* * * * *"],
+    });`,
+      primary: "worker",
+    }),
+    "api.js": cronWorker(
+      "api",
+      `if (new URL(request.url).pathname === "/cron") {
+      const [api, greeter] = await Promise.all([env.CACHE.get("cron:api"), env.CACHE.get("cron:greeter")]);
+      return new Response(\`api: \${api ?? "pending"}, greeter: \${greeter ?? "pending"}\`);
+    }`,
+    ),
+    "greeter.js": cronWorker("greeter"),
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "fires it on the Co-hosted Worker and the Primary Worker through the router",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const attrs = await attributes(shop.stage, "Shop");
+      expect(attrs.router?.artifact).toEqual(attrs.artifacts.at(-1));
+      // celld fires a `* * * * *` cron at the top of each minute.
+      const expected = "api: fired * * * * *, greeter: fired * * * * *";
+      expect(
+        await pollUntil(
+          async () => (await serve(shop.stage, "/cron")).body,
+          (body) => body === expected,
+          { timeoutMs: 120_000, intervalMs: 1_000 },
+        ),
+      ).toBe(expected);
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+test(
+  "refuses a Worker exporting the reserved scheduled entrypoint's name at plan time",
+  async () => {
+    const refused = stack({
+      "alchemy.run.ts": appSource({
+        body: `const worker = yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+    });`,
+        primary: "worker",
+      }),
+      "api.js": `
+import { WorkerEntrypoint } from "cloudflare:workers";
+export class __OrganismScheduled extends WorkerEntrypoint {}
+export default { fetch() { return new Response("x"); } };
+`,
+    });
+    try {
+      const run = await refused.plan();
+      expect(run.exitCode).not.toBe(0);
+      expect(run.output).toContain(
+        "Worker Api exports __OrganismScheduled, a name organism reserves",
+      );
+      expect(await appFor(refused.stage)).toBeUndefined();
+    } finally {
+      await refused.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
 /**
  * Sends `GET /` to the App `name`'s Node with the Host `host`, as Tailscale
  * Serve does for a request to one of its services.

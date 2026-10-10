@@ -37,6 +37,7 @@ import {
 import {
   consumersOf,
   containersOf,
+  isRoutedWorker,
   refuseUnsupported,
   resolveKnown,
   UnsupportedWorkerError,
@@ -150,6 +151,7 @@ const builds = new Map<string, Built>();
 const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly BindingRow[]) {
   const stack = yield* Stack;
   const external = props.isExternal === true;
+  const crons = cronsOf(props, bindings);
   const input: BuildInput = {
     fqn,
     main: props.main as string,
@@ -164,7 +166,10 @@ const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly
           .sort(),
     wrap: needsWrapper(workerEnv(props.env, bindings)),
     compatibility: compatibility(props.compatibility, external),
-    crons: cronsOf(props, bindings),
+    crons,
+    // A Worker of an App with more than one has its crons fired by the
+    // App's router (ADR 0012).
+    scheduled: crons.length > 0 && isRoutedWorker(stack, fqn),
     stack: { name: stack.name, stage: stack.stage },
     output: props.build?.output,
   };

@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { ROUTER_MODULE, ROUTES_VAR, routerArtifact } from "../../src/router.ts";
 
-type Handler = { fetch: (request: Request, env: Record<string, unknown>) => Promise<Response> };
+type Controller = { cron: string; scheduledTime: number; noRetry: () => void };
+type Handler = {
+  fetch: (request: Request, env: Record<string, unknown>) => Promise<Response>;
+  scheduled: (controller: Controller, env: Record<string, unknown>) => Promise<void>;
+};
 
 /**
  * The router's module, loaded as celld would load it.
@@ -72,5 +76,104 @@ describe("an App's router", () => {
     expect(routerArtifact(routes).digest).not.toBe(
       routerArtifact({ ...routes, workerServices: { hello: "greeter" } }).digest,
     );
+  });
+});
+
+describe("an App's router firing its Workers' crons", () => {
+  const routes = {
+    primary: "api",
+    workerServices: {},
+    crons: { api: ["0 * * * *", "* * * * *"], greeter: ["* * * * *"], quiet: [] },
+  };
+  const { artifact } = routerArtifact(routes);
+  const config = artifact.config as {
+    services: { binding: string; service: string; entrypoint?: string }[];
+    vars: Record<string, string>;
+    triggers?: { crons: string[] };
+  };
+
+  test("declares the union of its Workers' crons and binds each one's scheduled entrypoint", () => {
+    expect(config.triggers).toEqual({ crons: ["* * * * *", "0 * * * *"] });
+    expect(config.services).toEqual([
+      { binding: "__ORGANISM_WORKER_0", service: "api" },
+      { binding: "__ORGANISM_SCHEDULED_0", service: "api", entrypoint: "__OrganismScheduled" },
+      { binding: "__ORGANISM_SCHEDULED_1", service: "greeter", entrypoint: "__OrganismScheduled" },
+    ]);
+    // Without crons, it declares none and binds no scheduled entrypoint.
+    const plain = routerArtifact({ primary: "api", workerServices: {}, crons: { api: [] } });
+    expect(plain.artifact.config.triggers).toBeUndefined();
+    expect(plain.artifact.config.services).toEqual([
+      { binding: "__ORGANISM_WORKER_0", service: "api" },
+    ]);
+    expect(plain.digest).toBe(routerArtifact({ primary: "api", workerServices: {} }).digest);
+  });
+
+  /**
+   * The router's env, with each scheduled entrypoint answering through
+   * `answer` for its Worker, recording each call in `calls`.
+   */
+  const envWith = (
+    calls: string[],
+    answer: (script: string) => { error?: string; noRetry: boolean } = () => ({ noRetry: false }),
+  ) => ({
+    ...config.vars,
+    ...Object.fromEntries(
+      config.services.map((service) => [
+        service.binding,
+        {
+          run: async (event: { cron: string; scheduledTime: number }) => {
+            calls.push(`${service.service} ${event.cron} ${event.scheduledTime}`);
+            return answer(service.service);
+          },
+        },
+      ]),
+    ),
+  });
+  const controller = (cron: string, scheduledTime: number) => {
+    const state = { noRetry: false };
+    return { state, controller: { cron, scheduledTime, noRetry: () => (state.noRetry = true) } };
+  };
+
+  test("runs a cron on every Worker declaring it, two Workers with one expression both", async () => {
+    const router = await loadRouter();
+    const calls: string[] = [];
+    await router.scheduled(controller("* * * * *", 60_000).controller, envWith(calls));
+    expect(calls.sort()).toEqual(["api * * * * * 60000", "greeter * * * * * 60000"]);
+    calls.length = 0;
+    await router.scheduled(controller("0 * * * *", 3_600_000).controller, envWith(calls));
+    expect(calls).toEqual(["api 0 * * * * 3600000"]);
+  });
+
+  test("fails a run a Worker failed, and its retry runs only the Workers still owed", async () => {
+    const router = await loadRouter();
+    const calls: string[] = [];
+    let failing = true;
+    const env = envWith(calls, (script) =>
+      script === "greeter" && failing ? { error: "boom", noRetry: false } : { noRetry: false },
+    );
+    const first = controller("* * * * *", 120_000);
+    await expect(router.scheduled(first.controller, env)).rejects.toThrow(
+      'cron "* * * * *" failed on Worker greeter: boom',
+    );
+    expect(first.state.noRetry).toBe(false);
+    failing = false;
+    calls.length = 0;
+    await router.scheduled(controller("* * * * *", 120_000).controller, env);
+    expect(calls).toEqual(["greeter * * * * * 120000"]);
+    // The occurrence is settled, so a later one runs on both again.
+    calls.length = 0;
+    await router.scheduled(controller("* * * * *", 180_000).controller, env);
+    expect(calls.sort()).toEqual(["api * * * * * 180000", "greeter * * * * * 180000"]);
+  });
+
+  test("passes a Worker's noRetry on when no failing Worker wants a retry", async () => {
+    const router = await loadRouter();
+    const calls: string[] = [];
+    const env = envWith(calls, (script) =>
+      script === "greeter" ? { error: "boom", noRetry: true } : { noRetry: false },
+    );
+    const run = controller("* * * * *", 240_000);
+    await expect(router.scheduled(run.controller, env)).rejects.toThrow("boom");
+    expect(run.state.noRetry).toBe(true);
   });
 });

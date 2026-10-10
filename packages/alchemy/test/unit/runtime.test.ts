@@ -1,7 +1,7 @@
 // The Entry wrapper's runtime. Its secret cache is per isolate, so these
 // tests share one and run in order: before the fetch, then after it.
 import { afterAll, describe, expect, test } from "bun:test";
-import { envView, wrapDurableObject, wrapWorker } from "../../src/runtime.ts";
+import { envView, scheduledEntrypoint, wrapDurableObject, wrapWorker } from "../../src/runtime.ts";
 
 let fetches = 0;
 const broker = Bun.serve({
@@ -92,5 +92,51 @@ describe("the Entry wrapper", () => {
       "Counter",
     );
     expect(() => new Wrapped({}, raw())).toThrow("Durable Object Counter");
+  });
+});
+
+describe("the scheduled entrypoint", () => {
+  // celld's WorkerEntrypoint, which keeps its ctx and env.
+  class WorkerEntrypoint {
+    constructor(
+      readonly ctx: unknown,
+      readonly env: unknown,
+    ) {}
+  }
+  const event = { cron: "* * * * *", scheduledTime: 60_000 };
+
+  test("runs an object handler's scheduled with its env and ctx", async () => {
+    const seen: unknown[] = [];
+    const Entry = scheduledEntrypoint(WorkerEntrypoint, {
+      scheduled(controller: any, env: unknown, ctx: unknown) {
+        seen.push(controller.cron, controller.scheduledTime, env, ctx);
+      },
+    });
+    expect(await new Entry("ctx", { A: 1 }).run(event)).toEqual({ noRetry: false });
+    expect(seen).toEqual(["* * * * *", 60_000, { A: 1 }, "ctx"]);
+  });
+
+  test("runs a class handler's scheduled on a new instance, reporting noRetry", async () => {
+    const Entry = scheduledEntrypoint(
+      WorkerEntrypoint,
+      class extends WorkerEntrypoint {
+        scheduled(controller: any) {
+          controller.noRetry();
+          expect(this.env).toEqual({ A: 1 });
+        }
+      },
+    );
+    expect(await new Entry("ctx", { A: 1 }).run(event)).toEqual({ noRetry: true });
+  });
+
+  test("reports a failing handler rather than throwing", async () => {
+    const Entry = scheduledEntrypoint(WorkerEntrypoint, {
+      scheduled() {
+        throw new Error("boom");
+      },
+    });
+    const outcome = await new Entry("ctx", {}).run(event);
+    expect(outcome.noRetry).toBe(false);
+    expect(outcome.error).toContain("boom");
   });
 });

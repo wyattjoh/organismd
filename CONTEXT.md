@@ -67,7 +67,7 @@ The Workers-style script code an App runs, as authored in an Alchemy stack.
 _Avoid_: script, function, service
 
 **Primary Worker**:
-The Worker an App names as its own, which gets every request no Worker Service claims. A Commit deploys it after its Co-hosted Workers, under the App's name, and last unless the App has a Router; in a single-Worker App its crons fire.
+The Worker an App names as its own, which gets every request no Worker Service claims. A Commit deploys it after its Co-hosted Workers, under the App's name, and last unless the App has a Router; in a single-Worker App celld fires its crons, and in a routed App the Router does.
 _Avoid_: main worker, entry worker
 
 **Co-hosted Worker**:
@@ -75,7 +75,7 @@ A Worker committed into an App alongside its Primary Worker because the Primary 
 _Avoid_: sidecar, secondary worker, dependency
 
 **Router**:
-The Worker the Alchemy provider generates for an App with more than one Worker, deployed last under the reserved script `organism-router` so celld's Fleet-wide selector ends on it. It sends each request whose Host names a Worker Service to that Service's Worker, and every other request to the Primary Worker. Until it forwards crons, no Worker of a routed App may declare any.
+The Worker the Alchemy provider generates for an App with more than one Worker, deployed last under the reserved script `organism-router` so celld's Fleet-wide selector ends on it. It sends each request whose Host names a Worker Service to that Service's Worker, and every other request to the Primary Worker. It declares every Worker's crons, which celld fires only for the script it serves, and runs each on every Worker declaring it through the reserved scheduled entrypoint of that Worker's Entry wrapper.
 _Avoid_: gateway, proxy, dispatcher
 
 **Artifact**:

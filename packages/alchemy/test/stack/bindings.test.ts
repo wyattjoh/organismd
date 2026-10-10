@@ -186,14 +186,6 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
     'R2 bucket Files: jurisdiction "eu" is not supported',
   ],
   [
-    "crons on a Co-hosted Worker",
-    `yield* worker.bind("Helper", { bindings: [{ type: "service", name: "Helper", service: helper.workerName }] });`,
-    "Co-hosted Worker Helper declares crons",
-    {
-      preamble: `const helper = yield* Cloudflare.Worker("Helper", { main: "./worker.ts", compatibility: { date: "2026-09-01" }, crons: ["* * * * *"] });`,
-    },
-  ],
-  [
     "a Durable Object transfer",
     `yield* worker.bind("Counter", { bindings: [{ type: "durable_object_namespace", name: "Counter", className: "Counter", transferredFrom: "OldApi" }] });`,
     "Durable Object class Counter is transferred from another Worker",

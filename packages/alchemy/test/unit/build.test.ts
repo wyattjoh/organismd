@@ -14,6 +14,7 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
   wrap: false,
   compatibility: compatibility({ date: "2026-09-01" }, true),
   crons: [],
+  scheduled: false,
   stack: { name: "Test", stage: "unit" },
   output: undefined,
   ...overrides,
@@ -136,6 +137,43 @@ describe("buildWorker", () => {
       buildWorker(input({ fqn: "Crons", crons: ["*/5 * * * *"] })),
     );
     expect(built.artifact.config.triggers).toEqual({ crons: ["*/5 * * * *"] });
+  });
+
+  for (const [kind, main, external] of [
+    ["an ordinary", "plain-worker.ts", true],
+    ["an Effect-native", "effect-worker.ts", false],
+  ] as const) {
+    test(
+      `gives ${kind} Worker whose router fires its crons the scheduled entrypoint and no triggers`,
+      async () => {
+        const built = await Effect.runPromise(
+          buildWorker(
+            input({
+              fqn: `Scheduled${external}`,
+              main: fixture(main),
+              external,
+              crons: ["* * * * *"],
+              scheduled: true,
+              compatibility: compatibility({ date: "2026-09-01" }, external),
+            }),
+          ),
+        );
+        expect(built.artifact.config.triggers).toBeUndefined();
+        expect(built.artifact.module.content).toContain("__OrganismScheduled");
+        expect(built.artifact.module.content).toContain("from a lazily imported module");
+      },
+      BUILD_TIMEOUT,
+    );
+  }
+
+  test("refuses an ordinary Worker exporting the scheduled entrypoint's name", async () => {
+    const exit = await Effect.runPromiseExit(
+      buildWorker(input({ fqn: "Reserved", main: fixture("reserved-export-worker.ts") })),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(String(exit)).toContain(
+      "Worker Reserved exports __OrganismScheduled, a name organism reserves",
+    );
   });
 
   test("the digest follows the content", async () => {

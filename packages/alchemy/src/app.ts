@@ -461,8 +461,8 @@ const workerArtifactsOf = (props: Resolved) =>
   workersOf(props).map((worker) => ({ artifact: worker.hash?.bundle, script: worker.workerName }));
 
 /**
- * Where the App's router sends requests, or `undefined` for an App with one
- * Worker, which needs no router.
+ * Where the App's router sends requests and which crons it fires on which
+ * Worker, or `undefined` for an App with one Worker, which needs no router.
  */
 export const routesOf = (props: Resolved): Routes | undefined =>
   (props.cohosted ?? []).length === 0
@@ -474,6 +474,11 @@ export const routesOf = (props: Resolved): Routes | undefined =>
             name,
             worker.workerName,
           ]),
+        ),
+        crons: Object.fromEntries(
+          workersOf(props)
+            .filter((worker) => (worker.crons ?? []).length > 0)
+            .map((worker) => [worker.workerName, worker.crons ?? []]),
         ),
       };
 

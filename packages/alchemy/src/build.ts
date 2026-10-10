@@ -3,7 +3,7 @@
 // from a generated entry that wraps the user's module.
 
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import cloudflareRolldown from "@alchemy.run/cloudflare-runtime/rolldown";
@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import type * as rolldown from "rolldown";
 import { esmExternalRequirePlugin } from "rolldown/plugins";
 import type { Artifact, AssetEntry } from "./client.ts";
+import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 
 /**
  * A Worker that can't be built into a single module celld deploys.
@@ -52,6 +53,13 @@ export type BuildInput = {
    * Cron triggers, deployed as celld's `triggers.crons`.
    */
   crons: string[];
+  /**
+   * Whether the Worker's crons fire through its App's router rather than
+   * celld: it then exports the Entry wrapper's reserved scheduled
+   * entrypoint, which the router calls, and declares no `triggers.crons`
+   * of its own, since celld fires only the router's.
+   */
+  scheduled: boolean;
   stack: { name: string; stage: string };
   /**
    * The Worker's rolldown output overrides (`build.output`).
@@ -190,26 +198,41 @@ const RUNTIME = JSON.stringify(fileURLToPath(new URL("./runtime.ts", import.meta
  * bridges an Effect-native one as Alchemy's own entry does, adjusted for
  * where celld differs from workerd. A Worker with Brokered secrets or `json`
  * env values also gets the Entry wrapper (ADR 0005) around its default
- * export and each Durable Object class.
+ * export and each Durable Object class, and a Worker whose crons its App's
+ * router fires exports the reserved scheduled entrypoint over its default
+ * export.
  */
 const entrySource = (input: BuildInput) => {
   const main = JSON.stringify(toFsPath(input.main));
   const doClasses = input.durableObjects;
-  const wrapperImport = input.wrap
-    ? [`import { wrapDurableObject, wrapWorker } from ${RUNTIME};`]
-    : [];
+  const runtimeImports = [
+    ...(input.wrap ? ["wrapDurableObject", "wrapWorker"] : []),
+    ...(input.scheduled ? ["scheduledEntrypoint"] : []),
+  ];
+  const wrapperImport =
+    runtimeImports.length > 0 ? [`import { ${runtimeImports.join(", ")} } from ${RUNTIME};`] : [];
   const wrapped = (expression: string) => (input.wrap ? `wrapWorker(${expression})` : expression);
   const wrappedClass = (expression: string, name: string) =>
     input.wrap ? `wrapDurableObject(${expression}, ${JSON.stringify(name)})` : expression;
+  // The default export, and the scheduled entrypoint over it.
+  const defaultExport = (expression: string) =>
+    input.scheduled
+      ? [
+          `const handler = ${wrapped(expression)};`,
+          `export default handler;`,
+          `export const ${SCHEDULED_ENTRYPOINT} = scheduledEntrypoint(WorkerEntrypoint, handler);`,
+        ]
+      : [`export default ${wrapped(expression)};`];
   if (input.external) {
-    if (!input.wrap) {
+    if (!input.wrap && !input.scheduled) {
       return `export * from ${main};\nexport { default } from ${main};\n`;
     }
     return [
+      ...(input.scheduled ? [`import { WorkerEntrypoint } from "cloudflare:workers";`] : []),
       ...wrapperImport,
       `import * as user from ${main};`,
       `export * from ${main};`,
-      `export default ${wrapped("user.default")};`,
+      ...defaultExport("user.default"),
       ...doClasses.map((name) => `export const ${name} = ${wrappedClass(`user.${name}`, name)};`),
       "",
     ].join("\n");
@@ -222,7 +245,7 @@ const entrySource = (input: BuildInput) => {
     STDIN_SHIM,
     `const meta = { entrypoint, stack: ${JSON.stringify(input.stack)} };`,
     RPC_VISIBLE,
-    `export default ${wrapped("rpcVisible(makeWorkerBridge(WorkerEntrypoint, meta))")};`,
+    ...defaultExport("rpcVisible(makeWorkerBridge(WorkerEntrypoint, meta))"),
     ...(doClasses.length > 0
       ? [
           `const DurableObjectBridge = makeDurableObjectBridge(DurableObject, meta);`,
@@ -235,6 +258,33 @@ const entrySource = (input: BuildInput) => {
       : []),
     "",
   ].join("\n");
+};
+
+const realpathOrSelf = (file: string) => {
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
+  }
+};
+
+/**
+ * Refuses an ordinary Worker whose own module exports the name of the
+ * reserved scheduled entrypoint, which the generated entry may take, and
+ * which would then shadow the Worker's own export without a word.
+ */
+const reservedExport = (input: BuildInput): rolldown.Plugin => {
+  const main = realpathOrSelf(toFsPath(input.main));
+  return {
+    name: "organism:reserved-export",
+    moduleParsed(info) {
+      if (info.exports.includes(SCHEDULED_ENTRYPOINT) && realpathOrSelf(info.id) === main) {
+        this.error(
+          `Worker ${input.fqn} exports ${SCHEDULED_ENTRYPOINT}, a name organism reserves for the entrypoint its App's router fires crons through; rename the export`,
+        );
+      }
+    },
+  };
 };
 
 const WORKERS_VIEW = "\0organism:cloudflare-workers";
@@ -316,6 +366,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
       external: ["lightningcss", "fsevents"],
       plugins: [
         stubPlanOnlyModules,
+        ...(input.external ? [reservedExport(input)] : []),
         ...(input.wrap ? [workersEnvView] : []),
         ...rebindBuiltins([
           cloudflareRolldown({
@@ -374,7 +425,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
     config: {
       compatibility_date: input.compatibility.date,
       compatibility_flags: input.compatibility.flags,
-      ...(input.crons.length > 0 ? { triggers: { crons: input.crons } } : {}),
+      ...(input.crons.length > 0 && !input.scheduled ? { triggers: { crons: input.crons } } : {}),
     },
   };
   return { artifact, digest: digestOf(artifact) } satisfies Built;

@@ -30,7 +30,7 @@ Use stock Alchemy Workers bindings for KV, D1, R2, Queue producers/consumers, an
 
 - Queue consumers must target a Primary Worker served by an App. Multiple consumers of the same queue are refused.
 - Durable Object classes must be hosted by the Worker binding them. Cross-Worker classes (`Counter.from(WorkerA)`), two Workers of one App hosting the same class, and class renames/deletes/transfers are refused.
-- Cron triggers belong to the Primary Worker of a single-Worker App; keep the application's scheduled handler and stock cron declarations. In an App with more than one Worker, which a generated router serves, every Worker's crons are refused for now.
+- Keep the application's scheduled handlers and stock cron declarations on any Worker. In an App with more than one Worker, the generated router declares every Worker's crons and runs each on every Worker declaring it, two Workers with one expression both; a Worker can't export or bind an entrypoint named `__OrganismScheduled`, which organism reserves for this.
 
 ## Service bindings and Co-hosted Workers
 

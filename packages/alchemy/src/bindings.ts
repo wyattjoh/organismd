@@ -5,6 +5,7 @@
 import type * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
 import { decodeSettings } from "./containers.ts";
+import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 
 /**
  * One contribution to a Worker's binding data, as `worker.bind` records it.
@@ -229,6 +230,9 @@ export const refusalOf = (
       const entrypoint = item.entrypoint;
       if (known(entrypoint) && entrypoint !== undefined && typeof entrypoint !== "string") {
         return `service binding ${name}'s \`entrypoint\` must be the name of a class the Worker exports`;
+      }
+      if (entrypoint === SCHEDULED_ENTRYPOINT) {
+        return `service binding ${name} reaches the entrypoint ${SCHEDULED_ENTRYPOINT}, which organism reserves for the App's router to fire crons through`;
       }
     }
     if (

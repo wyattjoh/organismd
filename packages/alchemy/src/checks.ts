@@ -42,6 +42,7 @@ import {
 import { envRefusal, workerEnv } from "./env.ts";
 import { MAX_SCRIPT_NAME, isScriptName, normalizeScriptName } from "./name.ts";
 import { ROUTER_SCRIPT } from "./router.ts";
+import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 
 /**
  * A Worker that uses something an Organism can't deploy.
@@ -184,6 +185,9 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
   );
   if (workflow !== undefined) {
     return `Workflow ${workflow[0]} is not supported`;
+  }
+  if (Object.hasOwn(props.exports ?? {}, SCHEDULED_ENTRYPOINT)) {
+    return `export ${SCHEDULED_ENTRYPOINT} takes a name organism reserves for the entrypoint its App's router fires crons through; rename it`;
   }
   if (
     props.name !== undefined &&
@@ -579,28 +583,30 @@ const declaredCohostedOf = (app: { Props?: unknown }) =>
   ((propsOf(app).cohosted as { FQN?: string }[] | undefined) ?? []).map((worker) => worker.FQN);
 
 /**
- * Whether the Worker `fqn` declares crons, through its props or a cron
- * binding.
+ * Whether the Worker `fqn` belongs to an App with more than one Worker, so
+ * that App's router, not celld, fires its crons.
+ *
+ * @param stack - The stack's declared resources.
+ * @param fqn - The Worker's FQN.
+ * @returns Whether the Worker is one of a routed App's.
  */
-const hasCrons = Effect.fn(function* (stack: Declared, fqn: string) {
-  const declared = stack.resources[fqn];
-  const crons = declared === undefined ? undefined : yield* resolveKnown(propsOf(declared).crons);
-  return (
-    isSet(crons) ||
-    ((stack.bindings[fqn] ?? []) as BindingRow[]).some((row) => isSet(row.data?.crons))
-  );
-});
+export const isRoutedWorker = (stack: Declared, fqn: string) =>
+  Object.values(stack.resources).some((app) => {
+    const primary = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
+    if (typeof primary !== "string") {
+      return false;
+    }
+    const workers = appWorkersOf(stack, primary);
+    return workers.length > 1 && workers.includes(fqn);
+  });
 
 /**
  * Why an App's Workers can't be Committed together, or `undefined` when
  * they can: one Worker belongs to one App, so a Worker reachable from two
  * Apps' Primary Workers is refused; the App must have been declared after
- * the bindings that reach its Co-hosted Workers, or it wouldn't Commit them;
- * and no Worker of an App with more than one can declare crons, since celld
- * fires only the crons of the Worker it serves, which is then the App's
- * router.
+ * the bindings that reach its Co-hosted Workers, or it wouldn't Commit them.
  */
-const appWorkersRefusal = Effect.fn(function* (stack: Declared) {
+const appWorkersRefusal = (stack: Declared) => {
   const owners = new Map<string, string>();
   for (const app of Object.values(stack.resources)) {
     const primary = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
@@ -620,14 +626,9 @@ const appWorkersRefusal = Effect.fn(function* (stack: Declared) {
     if (cohosted.join("\0") !== declared.join("\0")) {
       return `App ${app.FQN}: its Primary Worker reaches ${cohosted.length === 0 ? "no other Worker" : `Workers ${cohosted.join(", ")}`} through service bindings, but the App was declared when it reached ${declared.length === 0 ? "none" : declared.join(", ")}; declare \`Organism.App\` after its Workers and their bindings`;
     }
-    for (const fqn of cohosted.length === 0 ? [] : workers) {
-      if (yield* hasCrons(stack, fqn)) {
-        return `App ${app.FQN}: Worker ${fqn} declares crons, but the App has more than one Worker, so celld serves its router and fires only the router's crons, which don't reach its Workers yet; move the crons to an App of their own`;
-      }
-    }
   }
   return undefined;
-});
+};
 
 /**
  * The App `app`'s Worker Services as declared: each Service name with the
@@ -1004,8 +1005,7 @@ const unsupportedResource = (refusal: string) =>
  * Fails on the first Organism resource in the stack that an Organism can't
  * deploy: a Worker's props or binding data, a service binding reaching no
  * Worker of the stack, a Queue Consumer, a Worker two Apps reach, an App
- * declared before its Co-hosted Workers' bindings, crons in an App with
- * more than one Worker, a Worker Service name that is invalid, taken or
+ * declared before its Co-hosted Workers' bindings, a Worker Service name that is invalid, taken or
  * names no Worker of its App, a routed App or Worker taking the router's
  * script name, two of an App's Workers hosting one Durable Object class, a Container's
  * props or an App too small for its containers, an App's service tags or
@@ -1017,7 +1017,7 @@ export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
   const stackRefusal =
     (yield* consumersRefusal(stack)) ??
-    (yield* appWorkersRefusal(stack)) ??
+    appWorkersRefusal(stack) ??
     workerServicesRefusal(stack) ??
     sharedClassRefusal(stack) ??
     (yield* containerMemoryRefusal(stack));
