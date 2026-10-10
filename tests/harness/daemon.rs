@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -39,10 +39,16 @@ pub struct DaemonConfig {
     pub endpoint: Option<String>,
     /// Also serve the API on a loopback TCP port, requiring this bearer token.
     pub api_token: Option<String>,
-    /// Broker secrets on a loopback port, with this age identity.
+    /// Broker secrets on a loopback port, with this age identity, written to
+    /// a 0600 file that `secrets.identityFile` names.
     pub secrets_identity: Option<String>,
+    /// Pass the identity file as the systemd credential in
+    /// `$CREDENTIALS_DIRECTORY` rather than as `secrets.identityFile`.
+    pub secrets_identity_credential: bool,
     /// The broker's address; unset picks a free port. Pin it across a
-    /// restart, as Deployments carry the broker's URL.
+    /// restart, as Deployments carry the broker's URL. Set without
+    /// `secrets_identity`, it configures a broker whose identity file is
+    /// missing.
     pub secrets_listen: Option<String>,
     /// Further variables in organismd's own environment.
     pub env: Vec<(String, String)>,
@@ -77,6 +83,7 @@ impl Default for DaemonConfig {
             endpoint: None,
             api_token: None,
             secrets_identity: None,
+            secrets_identity_credential: false,
             secrets_listen: None,
             env: Vec::new(),
             containers: None,
@@ -233,9 +240,27 @@ impl Harness {
                 "placementWeight": config.budget_placement_weight.unwrap_or(64),
             },
         });
-        if config.secrets_identity.is_some() {
+        let credentials = dir.join("credentials");
+        if config.secrets_identity.is_some() || config.secrets_listen.is_some() {
             let listen = config.secrets_listen.as_deref().unwrap_or("127.0.0.1:0");
             body["secrets"] = json!({ "listen": listen });
+            let identity_file = credentials.join("organism-secrets-identity");
+            if !config.secrets_identity_credential {
+                body["secrets"]["identityFile"] = json!(identity_file);
+            }
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&credentials)
+                .expect("create the credentials dir");
+            if let Some(identity) = &config.secrets_identity {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&identity_file)
+                    .and_then(|mut file| file.write_all(identity.as_bytes()))
+                    .expect("write the secrets identity file");
+            }
         }
         if let Some(containers) = &config.containers {
             body["containers"] = containers.clone();
@@ -267,12 +292,13 @@ impl Harness {
             .env_remove("ORGANISM_API_TOKEN")
             .env_remove("ORGANISM_SECRETS_IDENTITY")
             .env_remove("ORGANISM_TAILSCALE_CLIENT_SECRET")
+            .env_remove("CREDENTIALS_DIRECTORY")
             .stdin(Stdio::null());
         if let Some(token) = &config.api_token {
             command.env("ORGANISM_API_TOKEN", token);
         }
-        if let Some(identity) = &config.secrets_identity {
-            command.env("ORGANISM_SECRETS_IDENTITY", identity);
+        if config.secrets_identity_credential {
+            command.env("CREDENTIALS_DIRECTORY", &credentials);
         }
         command.envs(config.env.iter().map(|(key, value)| (key, value)));
         command

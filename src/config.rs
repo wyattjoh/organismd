@@ -100,9 +100,14 @@ impl Default for LeaseConfig {
 pub struct SecretsConfig {
     /// The loopback address the secrets endpoint serves Nodes' Workers on.
     /// Keep its port fixed: the URL rides in every Deployment. Setting it
-    /// needs the age identity from [`crate::secrets::IDENTITY_ENV`] in the
-    /// daemon's environment.
+    /// needs the age identity, read from `identity_file` or the systemd
+    /// credential [`crate::secrets::IDENTITY_CREDENTIAL`].
     pub listen: SocketAddr,
+    /// The file holding the age identity (`AGE-SECRET-KEY-1…`) Brokered
+    /// secrets are encrypted to; unset reads the systemd credential from
+    /// `$CREDENTIALS_DIRECTORY` instead.
+    #[serde(default)]
+    pub identity_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -759,6 +764,24 @@ mod tests {
         assert_eq!(config.secrets.unwrap().listen.port(), 7443);
         let error = Config::parse(&with("0.0.0.0:7443")).unwrap_err();
         assert!(error.to_string().starts_with("secrets.listen: "), "{error}");
+    }
+
+    #[test]
+    fn reads_the_secrets_identity_file_path() {
+        let secrets = |section: &str| {
+            let text = VALID.replace("\"budget\"", &format!("\"secrets\": {section}, \"budget\""));
+            Config::parse(&text).unwrap().secrets.unwrap()
+        };
+        let configured =
+            secrets(r#"{ "listen": "127.0.0.1:7443", "identityFile": "/etc/organism/identity" }"#);
+        assert_eq!(
+            configured.identity_file.as_deref(),
+            Some(Path::new("/etc/organism/identity"))
+        );
+        assert_eq!(
+            secrets(r#"{ "listen": "127.0.0.1:7443" }"#).identity_file,
+            None
+        );
     }
 
     #[test]

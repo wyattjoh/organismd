@@ -32,9 +32,26 @@ use crate::tailscale::{self, Tailscaled};
 const API_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub async fn run(config_path: &Path) -> anyhow::Result<()> {
+    // Before any credential is read: a non-dumpable organismd writes no core
+    // dump, and another process of its user can neither ptrace it nor read
+    // its memory or environment through /proc. celld processes exec, which
+    // restores their own dumpability. macOS has no equivalent.
+    // SAFETY: PR_SET_DUMPABLE only changes a flag of this process.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0) == -1 {
+            return Err(std::io::Error::last_os_error()).context("make organismd non-dumpable");
+        }
+    }
     let config = Config::load(config_path)?;
+    secrets::refuse_identity_env()?;
     celld::check_version(&config.celld.version)?;
     let credentials = Credentials::from_env()?;
+    let identity = config
+        .secrets
+        .as_ref()
+        .map(secrets::load_identity)
+        .transpose()?;
     let tailscaled = match &config.tailscale {
         Some(settings) => {
             let secret = tailscale::secret_from_env()?;
@@ -65,6 +82,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         bucket.fenced(lease.fence()),
         lease.clone(),
         tailscaled,
+        identity,
     )
     .await;
     renewal.abort();
@@ -84,6 +102,7 @@ async fn serve(
     bucket: Bucket,
     lease: Arc<Lease>,
     tailscaled: Option<Arc<Tailscaled>>,
+    identity: Option<age::x25519::Identity>,
 ) -> anyhow::Result<()> {
     let fence = lease.fence();
     let celld = Celld::new(config, credentials)?;
@@ -102,20 +121,17 @@ async fn serve(
         }
         None => None,
     };
-    let broker = match &config.secrets {
-        Some(settings) => {
-            let identity = secrets::identity_from_env()?;
-            let listener = TcpListener::bind(settings.listen)
+    let broker_listener = match &config.secrets {
+        Some(settings) => Some(
+            TcpListener::bind(settings.listen)
                 .await
-                .with_context(|| format!("listen for secrets on {}", settings.listen))?;
-            Some((listener, identity))
-        }
+                .with_context(|| format!("listen for secrets on {}", settings.listen))?,
+        ),
         None => None,
     };
     let listener = bind_socket(&config.api.socket)?;
     let registry = Registry::new(bucket.clone());
     let stacks = Arc::new(Stacks::new(bucket.clone()));
-    let (broker_listener, identity) = broker.unzip();
     let origin = match &broker_listener {
         Some(listener) => Some(format!("http://{}", listener.local_addr()?)),
         None => None,

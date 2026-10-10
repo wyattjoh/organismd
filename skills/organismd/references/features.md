@@ -20,7 +20,7 @@ const apiKey = yield * Config.Redacted("API_KEY");
 // env: { API_KEY: apiKey }
 ```
 
-The daemon needs `secrets.listen` on a fixed loopback address, for example `127.0.0.1:8082`, and a persistent age X25519 identity in `ORGANISM_SECRETS_IDENTITY`. Add the broker config only after confirming the daemon change. Keep and back up the identity securely; replacement hosts need it to decrypt the bucket's secrets. Preserve the listener address because its URL is embedded in Deployments.
+The daemon needs `secrets.listen` on a fixed loopback address, for example `127.0.0.1:8082`, and a persistent age X25519 identity in a file: the file `secrets.identityFile` names (`age-keygen -o <file>` writes one; keep it 0600), or, when that is unset, the systemd credential `organism-secrets-identity` (`LoadCredential=`). organismd refuses to start with the identity in `ORGANISM_SECRETS_IDENTITY`. Add the broker config only after confirming the daemon change. Keep and back up the identity securely; replacement hosts need it to decrypt the bucket's secrets. Preserve the listener address because its URL is embedded in Deployments.
 
 The Entry wrapper fetches Brokered secrets before handlers and Durable Object methods run. Read them there, not at module scope or in a synchronous Durable Object constructor. Rotation changes the Worker's input and requires another deployment; verify behavior without returning or logging the secret. Superseded token cleanup can be retried by the next deployment if `revokePending` is reported.
 

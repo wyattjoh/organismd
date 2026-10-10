@@ -510,11 +510,14 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let identity = age::x25519::Identity::generate();
+    let identity = identity.to_string().expose_secret().to_string();
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
             api_token: Some("a-test-token-that-is-long-enough".to_string()),
-            secrets_identity: Some(identity.to_string().expose_secret().to_string()),
+            secrets_identity: Some(identity.clone()),
+            // The identity's file reaches organismd through its environment.
+            secrets_identity_credential: true,
             env: vec![(
                 "ORGANISM_TEST_CANARY".to_string(),
                 "daemon-only".to_string(),
@@ -528,10 +531,15 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
     for key in [
         "ORGANISM_TEST_CANARY",
         "ORGANISM_API_TOKEN",
-        "ORGANISM_SECRETS_IDENTITY",
+        "CREDENTIALS_DIRECTORY",
     ] {
         assert_eq!(process_env(pid, key), None, "{key} reached the Node");
     }
+    let environ = harness::process_environ(pid as u32).expect("read the Node's environment");
+    assert!(
+        !environ.iter().any(|entry| entry.contains(&identity)),
+        "the secrets identity reached the Node"
+    );
     // What the Node does get: the App's own env, the bucket credentials,
     // and organism's own settings.
     assert_eq!(process_env(pid, "GREETING").as_deref(), Some("hello"));

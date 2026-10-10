@@ -2,12 +2,15 @@
 //! in the bucket under `_organism/secrets/<app>/`, and the App tokens that
 //! unlock them for that App's Workers alone.
 //!
-//! The identity that decrypts them comes from organismd's environment and is
-//! never logged or written anywhere. App tokens are stored only as SHA-256
-//! hashes, so the bucket alone reveals neither a secret nor a usable token.
+//! The identity that decrypts them is read from a file at startup, never from
+//! organismd's environment, and is never logged or written anywhere. App
+//! tokens are stored only as SHA-256 hashes, so the bucket alone reveals
+//! neither a secret nor a usable token.
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex};
 
@@ -21,16 +24,22 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::bucket::Bucket;
+use crate::config::SecretsConfig;
 use crate::token::{hex, random, same_secret};
 
-/// The daemon's environment variable holding the age identity
-/// (`AGE-SECRET-KEY-1…`) Brokered secrets are encrypted to.
+/// The environment variable organismd refuses to start with: the identity
+/// belongs in a file, which neither `/proc/<pid>/environ` nor a child
+/// process's environment exposes.
 pub const IDENTITY_ENV: &str = "ORGANISM_SECRETS_IDENTITY";
+
+/// The systemd credential (`LoadCredential=`) in `$CREDENTIALS_DIRECTORY`
+/// the identity is read from when `secrets.identityFile` is unset.
+pub const IDENTITY_CREDENTIAL: &str = "organism-secrets-identity";
 
 /// The refusal of every broker route on a daemon that brokers no secrets.
 pub fn not_configured() -> String {
     format!(
-        "the secret broker is not configured: set secrets.listen in the config and {IDENTITY_ENV} in organismd's environment"
+        "the secret broker is not configured: set secrets.listen in the config, with the age identity in secrets.identityFile or the systemd credential {IDENTITY_CREDENTIAL}"
     )
 }
 
@@ -60,20 +69,67 @@ struct Intent {
     nonce: String,
 }
 
-/// The age identity the Brokered secrets are encrypted to, read from the
-/// daemon's environment so it never sits in the config file.
-pub fn identity_from_env() -> anyhow::Result<age::x25519::Identity> {
-    let Some(identity) = env::var(IDENTITY_ENV)
-        .ok()
-        .filter(|identity| !identity.trim().is_empty())
-    else {
+/// Refuses to start with an identity in organismd's environment rather than
+/// ignore one an operator meant to use.
+pub fn refuse_identity_env() -> anyhow::Result<()> {
+    if env::var_os(IDENTITY_ENV).is_some() {
         bail!(
-            "secrets.listen is set, but the secrets identity is missing: set {IDENTITY_ENV} in organismd's environment"
+            "{IDENTITY_ENV} is set, but organismd reads the secrets identity only from a file: move it to the file secrets.identityFile names, or to the systemd credential {IDENTITY_CREDENTIAL}, and unset {IDENTITY_ENV}"
+        );
+    }
+    Ok(())
+}
+
+/// The age identity the Brokered secrets are encrypted to, read from
+/// `secrets.identityFile`, else from the systemd credential in
+/// `$CREDENTIALS_DIRECTORY`, so it sits in neither the config nor the
+/// environment.
+pub fn load_identity(settings: &SecretsConfig) -> anyhow::Result<age::x25519::Identity> {
+    let path = identity_path(
+        settings.identity_file.as_deref(),
+        env::var_os("CREDENTIALS_DIRECTORY"),
+    )?;
+    read_identity(&path)
+}
+
+/// Where the identity is read from: the configured file, else the systemd
+/// credential.
+fn identity_path(
+    configured: Option<&std::path::Path>,
+    credentials: Option<OsString>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(path) = configured {
+        return Ok(path.to_path_buf());
+    }
+    let Some(directory) = credentials.filter(|directory| !directory.is_empty()) else {
+        bail!(
+            "secrets.listen is set, but the secrets identity is missing: set secrets.identityFile in the config, or pass organismd the systemd credential {IDENTITY_CREDENTIAL}"
         );
     };
+    Ok(PathBuf::from(directory).join(IDENTITY_CREDENTIAL))
+}
+
+/// Reads the identity file at `path`; an error names the file, never what it
+/// holds.
+fn read_identity(path: &std::path::Path) -> anyhow::Result<age::x25519::Identity> {
+    let context = || format!("read the secrets identity from {}", path.display());
+    let text = std::fs::read_to_string(path).with_context(context)?;
+    parse_identity(&text).with_context(context)
+}
+
+/// Parses an identity file the way `age-keygen` writes one: a single
+/// `AGE-SECRET-KEY-1…` line among blank lines and `#` comments.
+fn parse_identity(text: &str) -> anyhow::Result<age::x25519::Identity> {
+    let mut keys = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let (Some(key), None) = (keys.next(), keys.next()) else {
+        bail!("the file must hold exactly one age X25519 identity");
+    };
     // The parse error never repeats the identity itself.
-    age::x25519::Identity::from_str(identity.trim())
-        .map_err(|error| anyhow::anyhow!("{IDENTITY_ENV} is not an age X25519 identity: {error}"))
+    age::x25519::Identity::from_str(key)
+        .map_err(|error| anyhow::anyhow!("not an age X25519 identity: {error}"))
 }
 
 pub struct Broker {
@@ -539,6 +595,96 @@ mod tests {
         for bad in ["", "2FA", "api-key", "a.b", "é"] {
             assert!(validate(&set(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    /// A fresh identity and its `AGE-SECRET-KEY-1…` text.
+    fn generated() -> (age::x25519::Identity, String) {
+        use age::secrecy::ExposeSecret as _;
+        let identity = age::x25519::Identity::generate();
+        let key = identity.to_string().expose_secret().to_string();
+        (identity, key)
+    }
+
+    /// The whole error chain of a refused identity, which has no `Debug`.
+    fn refusal(loaded: anyhow::Result<age::x25519::Identity>) -> String {
+        let Err(error) = loaded else {
+            panic!("the identity was accepted");
+        };
+        format!("{error:#}")
+    }
+
+    #[test]
+    fn prefers_the_configured_identity_file_to_the_credential() {
+        let configured = std::path::Path::new("/etc/organism/identity");
+        let credentials = || Some(OsString::from("/run/credentials/organismd.service"));
+        let path = identity_path(Some(configured), credentials()).unwrap();
+        assert_eq!(path, configured);
+        let path = identity_path(None, credentials()).unwrap();
+        assert_eq!(
+            path,
+            PathBuf::from("/run/credentials/organismd.service").join(IDENTITY_CREDENTIAL)
+        );
+        for credentials in [None, Some(OsString::new())] {
+            let error = identity_path(None, credentials).unwrap_err().to_string();
+            assert!(error.contains("secrets.identityFile"), "{error}");
+            assert!(error.contains(IDENTITY_CREDENTIAL), "{error}");
+        }
+    }
+
+    #[test]
+    fn parses_an_age_keygen_identity_file() {
+        let (identity, key) = generated();
+        let file = format!(
+            "# created: 2026-01-01T00:00:00Z\n# public key: {}\n{key}\n",
+            identity.to_public()
+        );
+        let public = identity.to_public().to_string();
+        assert_eq!(
+            parse_identity(&file).unwrap().to_public().to_string(),
+            public
+        );
+        let padded = format!("\n  {key}  \n\n");
+        assert_eq!(
+            parse_identity(&padded).unwrap().to_public().to_string(),
+            public
+        );
+    }
+
+    #[test]
+    fn refuses_an_identity_file_without_exactly_one_valid_key() {
+        let (_, key) = generated();
+        for text in [
+            String::new(),
+            "# public key: age1…\n".to_string(),
+            format!("{key}\n{key}\n"),
+            "AGE-SECRET-KEY-1NOTAKEY\n".to_string(),
+        ] {
+            let error = refusal(parse_identity(&text));
+            assert!(!error.contains("NOTAKEY"), "{error}");
+            assert!(!error.contains(&key), "the error repeated the identity");
+        }
+    }
+
+    #[test]
+    fn names_a_missing_or_invalid_identity_file_but_never_its_content() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("missing");
+        let error = refusal(read_identity(&missing));
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+
+        let path = dir.path().join(IDENTITY_CREDENTIAL);
+        std::fs::write(&path, "AGE-SECRET-KEY-1NOTAKEY\n").unwrap();
+        let error = refusal(read_identity(&path));
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(!error.contains("NOTAKEY"), "{error}");
+
+        let (identity, key) = generated();
+        std::fs::write(&path, format!("{key}\n")).unwrap();
+        let read = read_identity(&path).unwrap();
+        assert_eq!(
+            read.to_public().to_string(),
+            identity.to_public().to_string()
+        );
     }
 
     #[test]

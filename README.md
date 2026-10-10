@@ -46,7 +46,7 @@ cargo run -- status --json
 cargo run -- celld APP_NAME -- diagnose
 ```
 
-The daemon's configuration is global; Alchemy supplies each App's Node settings. `secrets.listen` and `ORGANISM_SECRETS_IDENTITY` are required only if you use Brokered secrets. Container Apps additionally need a reachable rootful Docker or Podman engine and registry-pullable images. See [AGENTS.md](AGENTS.md) for development-specific behavior and constraints.
+The daemon's configuration is global; Alchemy supplies each App's Node settings. `secrets.listen` and an age identity file (`secrets.identityFile`, or the systemd credential `organism-secrets-identity`) are required only if you use Brokered secrets; organismd refuses to start with the identity in `ORGANISM_SECRETS_IDENTITY`. Container Apps additionally need a reachable rootful Docker or Podman engine and registry-pullable images. See [AGENTS.md](AGENTS.md) for development-specific behavior and constraints.
 
 ## Join a tailnet
 

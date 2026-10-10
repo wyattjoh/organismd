@@ -102,7 +102,7 @@ export const commitWorker = Effect.fn("Organism.commitWorker")(function* (
       Effect.catchIf(isNoBroker, () =>
         Effect.fail(
           new SecretBrokerError({
-            message: `Organism: App ${name}'s Worker has Brokered secrets, but organismd has no secret broker; set \`secrets.listen\` in its config and ORGANISM_SECRETS_IDENTITY in its environment`,
+            message: `Organism: App ${name}'s Worker has Brokered secrets, but organismd has no secret broker; set \`secrets.listen\` in its config, with its age identity in \`secrets.identityFile\` or the systemd credential organism-secrets-identity`,
           }),
         ),
       ),

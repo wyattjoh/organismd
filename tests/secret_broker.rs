@@ -252,9 +252,87 @@ fn refuses_to_broker_without_a_valid_identity() {
         );
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("ORGANISM_SECRETS_IDENTITY"), "{stderr}");
+        assert!(stderr.contains("organism-secrets-identity"), "{stderr}");
+        assert!(stderr.contains("age X25519 identity"), "{stderr}");
         assert!(!stderr.contains("NOTAKEY"), "{stderr}");
     }
+}
+
+#[test]
+fn refuses_to_broker_without_its_identity_file() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+
+    // Named by secrets.identityFile, then as the systemd credential.
+    for credential in [false, true] {
+        let output = harness.daemon_refusal(
+            &bucket,
+            DaemonConfig {
+                secrets_listen: Some("127.0.0.1:0".to_string()),
+                secrets_identity_credential: credential,
+                ..DaemonConfig::default()
+            },
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("read the secrets identity from ")
+                && stderr.contains("organism-secrets-identity"),
+            "{stderr}"
+        );
+    }
+    assert!(bucket.keys("_organism").is_empty(), "took the Bucket lease");
+}
+
+#[test]
+fn refuses_to_start_with_the_identity_in_its_environment() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let identity = identity();
+
+    // Even beside a valid identity file, and with no broker at all.
+    for secrets_identity in [Some(identity.clone()), None] {
+        let output = harness.daemon_refusal(
+            &bucket,
+            DaemonConfig {
+                secrets_identity,
+                env: vec![("ORGANISM_SECRETS_IDENTITY".to_string(), identity.clone())],
+                ..DaemonConfig::default()
+            },
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("ORGANISM_SECRETS_IDENTITY is set")
+                && stderr.contains("secrets.identityFile"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains(&identity),
+            "the refusal repeated the identity"
+        );
+    }
+    assert!(bucket.keys("_organism").is_empty(), "took the Bucket lease");
+}
+
+#[test]
+fn brokers_with_the_identity_from_the_systemd_credential() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            secrets_identity: Some(identity()),
+            secrets_identity_credential: true,
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    set_secrets(&daemon, "shop", shop_secrets());
+    let (_, token) = issue(&daemon, "shop");
+    let (status, body) = fetch(&daemon, "shop", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({ "secrets": shop_secrets() }));
 }
 
 #[test]
