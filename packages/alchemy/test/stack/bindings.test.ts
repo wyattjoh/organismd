@@ -186,11 +186,11 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
     'R2 bucket Files: jurisdiction "eu" is not supported',
   ],
   [
-    "a service binding to another Worker of the stack",
+    "crons on a Co-hosted Worker",
     `yield* worker.bind("Helper", { bindings: [{ type: "service", name: "Helper", service: helper.workerName }] });`,
-    "service binding Helper reaches another Worker, but Co-hosted Workers are not supported on an Organism in v1",
+    "Co-hosted Worker Helper declares crons",
     {
-      preamble: `const helper = yield* Cloudflare.Worker("Helper", { main: "./worker.ts", compatibility: { date: "2026-09-01" } });`,
+      preamble: `const helper = yield* Cloudflare.Worker("Helper", { main: "./worker.ts", compatibility: { date: "2026-09-01" }, crons: ["* * * * *"] });`,
     },
   ],
   [

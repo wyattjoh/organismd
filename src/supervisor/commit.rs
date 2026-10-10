@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Error, Supervisor, check_incarnation, not_found};
+use crate::app;
 use crate::artifact::{self, Artifact};
 use crate::lease;
 use crate::log::log_line;
@@ -25,6 +26,82 @@ use crate::state::{self, Claim};
 pub struct CommitSecrets {
     pub url_var: String,
     pub token_var: String,
+}
+
+/// One Worker of a Commit: its staged Artifact and the script name its
+/// App's service bindings reach it by, which is that Worker's own name in
+/// the stack. A bare Artifact id is a Worker no service binding reaches.
+#[derive(Debug, Deserialize)]
+#[serde(from = "WorkerEntry")]
+pub struct CommitWorker {
+    pub artifact: String,
+    pub script: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkerEntry {
+    Id(String),
+    Named(NamedWorker),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NamedWorker {
+    artifact: String,
+    script: String,
+}
+
+impl From<WorkerEntry> for CommitWorker {
+    fn from(entry: WorkerEntry) -> Self {
+        match entry {
+            WorkerEntry::Id(artifact) => Self {
+                artifact,
+                script: None,
+            },
+            WorkerEntry::Named(NamedWorker { artifact, script }) => Self {
+                artifact,
+                script: Some(script),
+            },
+        }
+    }
+}
+
+/// The script name each Co-hosted Worker of the App `name`'s Commit deploys
+/// under: the one its App's service bindings reach it by. The Primary
+/// Worker deploys under the App's name, so its Prefix and the Durable
+/// Objects it keys by script name stay where they were.
+fn cohosted_scripts<'a>(
+    name: &str,
+    primary: &CommitWorker,
+    cohosted: &'a [CommitWorker],
+) -> Result<Vec<&'a str>, Error> {
+    let mut scripts = Vec::with_capacity(cohosted.len());
+    for (index, worker) in cohosted.iter().enumerate() {
+        let Some(script) = worker.script.as_deref() else {
+            return Err(Error::Invalid(format!(
+                "artifacts[{index}]: a Co-hosted Worker needs the script name its App's service bindings reach it by"
+            )));
+        };
+        let refused = |why: &str| Error::Invalid(format!("artifacts[{index}].script: {why}"));
+        if app::validate_name(script).is_err() {
+            return Err(refused(&format!(
+                "{script:?} is not a valid script name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit"
+            )));
+        }
+        if script == name {
+            return Err(refused(&format!(
+                "{script} is the App's name, which its Primary Worker deploys under"
+            )));
+        }
+        if scripts.contains(&script) || primary.script.as_deref() == Some(script) {
+            return Err(refused(&format!(
+                "{script} names two Workers of this Commit"
+            )));
+        }
+        scripts.push(script);
+    }
+    Ok(scripts)
 }
 
 /// A Commit's outcome.
@@ -93,12 +170,15 @@ impl Supervisor {
         Ok(id)
     }
 
-    /// Deploys the staged Worker Artifacts `ids`, with `vars` added to each
+    /// Deploys the staged Artifacts of `workers`, with `vars` added to each
     /// one's own, as the App's new Deployment and returns its Version once
-    /// every Node serves it. `ids` is in deploy order, callees before
-    /// callers, so the Primary Worker's Artifact comes last and the App's
-    /// Registry record names it. Until Co-hosted Workers are supported it is
-    /// the only one.
+    /// every Node serves it. `workers` is in deploy order, callees before
+    /// callers: every Co-hosted Worker, each under its own script name, then
+    /// the Primary Worker, last and under the App's name, so the Fleet's
+    /// selector ends on it and the App's Registry record names its Artifact.
+    /// A service binding reaching the Primary Worker's own script name is
+    /// pointed at the App's name, and one reaching a script outside the
+    /// Commit is refused, since celld could load no Deployment for it.
     ///
     /// With `secrets`, the Commit issues an App token for the Deployment and
     /// adds the broker's URL and the token as the vars it names. Once every
@@ -116,17 +196,17 @@ impl Supervisor {
     pub async fn commit(
         &self,
         name: &str,
-        ids: &[String],
+        workers: &[CommitWorker],
         vars: &BTreeMap<String, String>,
         secrets: Option<&CommitSecrets>,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
-        let Some(primary) = ids.last().filter(|_| ids.len() == 1) else {
-            return Err(Error::Invalid(format!(
-                "artifacts: a Commit takes exactly one Worker Artifact, not {}; Co-hosted Workers are not supported yet",
-                ids.len()
-            )));
+        let Some((primary, cohosted)) = workers.split_last() else {
+            return Err(Error::Invalid(
+                "artifacts: a Commit takes at least one Worker Artifact".to_string(),
+            ));
         };
+        let scripts = cohosted_scripts(name, primary, cohosted)?;
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
             (
                 entry.commit.clone(),
@@ -154,11 +234,28 @@ impl Supervisor {
             )));
         }
 
-        let mut artifacts = Vec::with_capacity(ids.len());
-        for id in ids {
-            let artifact = self.load_artifact(id).await?;
+        let load = async |worker: &CommitWorker| {
+            let artifact = self.load_artifact(&worker.artifact).await?;
             self.check_container_memory(name, &artifact)?;
-            artifacts.push(artifact);
+            Ok::<_, Error>(match &primary.script {
+                Some(script) => artifact.retarget_services(script, name),
+                None => artifact,
+            })
+        };
+        let mut artifacts = Vec::with_capacity(cohosted.len());
+        for worker in cohosted {
+            artifacts.push(load(worker).await?);
+        }
+        let primary_artifact = load(primary).await?;
+        let deployed = (scripts.iter().copied().zip(&artifacts)).chain([(name, &primary_artifact)]);
+        for (script, artifact) in deployed {
+            let outside = (artifact.service_targets().into_iter())
+                .find(|target| *target != name && !scripts.contains(target));
+            if let Some(target) = outside {
+                return Err(Error::Invalid(format!(
+                    "artifacts: Worker {script} has a service binding reaching {target}, which this Commit doesn't deploy"
+                )));
+            }
         }
         let mut vars = vars.clone();
         if let Some(secrets) = secrets {
@@ -200,21 +297,30 @@ impl Supervisor {
             vars.insert(secrets.url_var.clone(), url);
             vars.insert(secrets.token_var.clone(), issued.token);
         }
+        // Every Worker of the Deployment carries the same vars, the App token
+        // among them, so the Primary Worker's manifest, which decides which
+        // tokens stay live, carries every token a Co-hosted Worker uses.
         let artifacts = (artifacts.into_iter())
             .map(|artifact| artifact.with_vars(&vars))
             .collect::<Result<Vec<_>, _>>()
             .map_err(Error::Invalid)?;
-        // Each `celld deploy` points the Fleet at the Worker it deployed, so
-        // the Primary Worker's, deployed last, is the one the App serves.
-        let mut version = String::new();
-        for (id, artifact) in ids.iter().zip(&artifacts) {
-            version = self
-                .deploy(name, artifact, claim.as_ref())
+        let primary_artifact = primary_artifact.with_vars(&vars).map_err(Error::Invalid)?;
+        let committing = |id: &str, script: &str| {
+            format!("Commit Artifact {id} of Worker {script} to App {name}")
+        };
+        // Each `celld deploy` also points the Fleet's selector at the Worker it
+        // deployed, so the Primary Worker's, deployed last, is the one the App
+        // serves, and each Co-hosted Worker is reached through its own named
+        // pointer.
+        for ((worker, script), artifact) in cohosted.iter().zip(&scripts).zip(&artifacts) {
+            self.deploy_as(name, script, artifact, claim.as_ref())
                 .await
-                .map_err(|failure| {
-                    failure.context(format!("Commit Artifact {id} to App {name}"))
-                })?;
+                .map_err(|failure| failure.context(committing(&worker.artifact, script)))?;
         }
+        let version = self
+            .deploy_as(name, name, &primary_artifact, claim.as_ref())
+            .await
+            .map_err(|failure| failure.context(committing(&primary.artifact, name)))?;
 
         // The Deployment is the App's now, whether or not every Node adopts it.
         // A record that can't be written fails the Commit: the Deployment
@@ -222,11 +328,14 @@ impl Supervisor {
         // adopts the Version celld serves.
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
-            entry.artifact = Some(primary.clone());
+            entry.artifact = Some(primary.artifact.clone());
             entry.record()
         })?;
         self.changed.notify_one();
         let recorded = self.write_record(&record, None, record.clone()).await;
+        // celld's `POST /reload` always rebuilds the Deployment graph, even
+        // when the Primary Worker's Version is unchanged, so a Commit that
+        // changed only a Co-hosted Worker reaches every Node too.
         self.converge(name, &version).await?;
         self.changed.notify_one();
         recorded.map_err(|failure| {
@@ -365,16 +474,18 @@ impl Supervisor {
         }
     }
 
-    /// Materializes the Artifact into a project directory of its own, runs
-    /// `celld deploy` on it, and removes it again. celld deploy starts only
-    /// while the Commit's Stack lease, if it presented one, is live, and then
-    /// runs to its end whatever becomes of that lease: celld publishes Queue
-    /// consumer attachments before it moves either Deployment pointer, and a
-    /// deploy stopped in between would leave attachments no later deploy
-    /// cleans up. Only losing the Bucket lease kills it.
-    async fn deploy(
+    /// Materializes the Artifact as the script `script` of the App `name`'s
+    /// Fleet into a project directory of its own, runs `celld deploy` on it,
+    /// and removes it again. celld deploy starts only while the Commit's
+    /// Stack lease, if it presented one, is live, and then runs to its end
+    /// whatever becomes of that lease: celld publishes Queue consumer
+    /// attachments before it moves either Deployment pointer, and a deploy
+    /// stopped in between would leave attachments no later deploy cleans up.
+    /// Only losing the Bucket lease kills it.
+    async fn deploy_as(
         &self,
         name: &str,
+        script: &str,
         artifact: &Artifact,
         claim: Option<&Claim>,
     ) -> Result<String, Error> {
@@ -388,7 +499,7 @@ impl Supervisor {
         };
         let project = project.await.map_err(Error::Internal)?;
         let deployed = async {
-            (artifact.materialize(name, project.path())).map_err(Error::Internal)?;
+            (artifact.materialize(script, project.path())).map_err(Error::Internal)?;
             (self.write_assets(artifact, project.path()).await).map_err(Error::Internal)?;
             state::check(claim).await?;
             let bucket = self.fleet_bucket(name);

@@ -103,14 +103,14 @@ export type Client = {
    */
   stageAsset: (sha256: string, body: Uint8Array) => Effect.Effect<void, OrganismApiError>;
   /**
-   * Commits staged Worker Artifacts to the App, deployed in order, so the
-   * Primary Worker's comes last; for now there is exactly one. With
-   * `secrets`, organismd issues the Deployment an App token and adds the
-   * broker URL and token as the named vars.
+   * Commits the App's Workers' staged Artifacts, deployed in order, callees
+   * before callers, so the Primary Worker's comes last. With `secrets`,
+   * organismd issues the Deployment an App token and adds the broker URL and
+   * token as the named vars of every Worker.
    */
   commit: (
     name: string,
-    artifacts: ReadonlyArray<string>,
+    workers: ReadonlyArray<CommitWorker>,
     secrets?: CommitSecrets,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
@@ -157,6 +157,14 @@ export type Client = {
  * token in.
  */
 export type CommitSecrets = { urlVar: string; tokenVar: string };
+
+/**
+ * One Worker of a Commit: its staged Artifact, and its script name, which
+ * the App's service bindings reach it by. organismd deploys the Primary
+ * Worker under the App's name and points bindings reaching its script name
+ * there.
+ */
+export type CommitWorker = { artifact: string; script: string };
 
 /**
  * A Commit's outcome.
@@ -421,11 +429,11 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, artifacts, secrets) =>
+    commit: (name, workers, secrets) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
-        { artifacts, ...(secrets === undefined ? {} : { secrets }) },
+        { artifacts: workers, ...(secrets === undefined ? {} : { secrets }) },
         { leased: true },
       ).pipe(
         Effect.map((response) => ({

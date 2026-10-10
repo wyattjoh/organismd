@@ -6,7 +6,7 @@ mod change;
 mod commit;
 mod containers;
 mod events;
-pub use commit::CommitSecrets;
+pub use commit::{CommitSecrets, CommitWorker};
 mod resources;
 mod status;
 

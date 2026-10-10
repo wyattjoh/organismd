@@ -29,11 +29,34 @@ The Entry wrapper fetches Brokered secrets before handlers and Durable Object me
 Use stock Alchemy Workers bindings for KV, D1, R2, Queue producers/consumers, and Durable Objects. The provider translates them into celld configuration; it does not provision real Cloudflare resources. Data lives under each App's Prefix even when two Apps reference the same resource declaration.
 
 - Queue consumers must target a Primary Worker served by an App. Multiple consumers of the same queue are refused.
-- Durable Object classes must be hosted by that Worker. Cross-Worker classes, class renames/deletes/transfers, and service bindings are refused.
-- Cron triggers belong to the Primary Worker; keep the application's scheduled handler and stock cron declarations.
+- Durable Object classes must be hosted by the Worker binding them. Cross-Worker classes (`Counter.from(WorkerA)`), two Workers of one App hosting the same class, and class renames/deletes/transfers are refused.
+- Cron triggers belong to the Primary Worker; keep the application's scheduled handler and stock cron declarations. A Co-hosted Worker's crons are refused.
+
+## Service bindings and Co-hosted Workers
+
+A Worker bound from the Primary Worker, with `Cloudflare.Workers.bindWorker(Greeter)`, `Cloudflare.Workers.Fetch`, or a Worker in an async Worker's `env` (`GREETER: greeter`, or `Cloudflare.WorkerEntrypoint(greeter, "Named")` for a named `WorkerEntrypoint`), deploys into the same App as a Co-hosted Worker, transitively. Fetch and RPC work as on Cloudflare; only plain data crosses an RPC call (no stubs, functions, `RpcTarget` or streams), and entrypoint `props` are refused. Co-hosted Workers share the App's Node, Prefix, data bindings and Brokered secrets: a KV, D1, R2 or Queue bound from two of its Workers is one dataset, and two Workers may share a secret name only with one value.
+
+- Declare `Organism.App` after its Workers; it reads their bindings when declared.
+- A service binding must reach a Worker of the same stack; one Worker belongs to one App, so a Worker reachable from two Apps' Primary Workers is refused.
+- Only the Primary Worker is served publicly. Give a Worker clients reach directly its own App unless the Primary Worker forwards to it.
+- To use another Worker's Durable Object, expose RPC methods on the hosting Worker that use it, and call them through `bindWorker`:
+
+```ts
+// WorkerA hosts Counter and exposes it over RPC
+export class WorkerA extends Cloudflare.Worker<
+  WorkerA,
+  { increment: (name: string) => Effect.Effect<number> }
+>()("WorkerA") {}
+// WorkerA.make(...): const counters = yield* Counter;
+//   return { increment: (name) => counters.getByName(name).increment() };
+
+// WorkerB calls WorkerA, not Counter
+const a = yield* Cloudflare.Workers.bindWorker(WorkerA);
+const value = yield* a.increment("foo");
+```
 - Static assets use the Worker's `assets` configuration. Supply an existing, built asset directory; prefer `assets.runWorkerFirst` over unsupported `serveDirectly`. The provider stages asset bodies and celld builds the asset index.
 
-Run the Alchemy plan after adapting bindings. Do not reinterpret unsupported Cloudflare options as supported just because TypeScript accepts them. If exact binding syntax is uncertain, inspect the pinned dependency and the checkout's `packages/alchemy/test/stack/{bindings,queues,assets}.test.ts` examples.
+Run the Alchemy plan after adapting bindings. Do not reinterpret unsupported Cloudflare options as supported just because TypeScript accepts them. If exact binding syntax is uncertain, inspect the pinned dependency and the checkout's `packages/alchemy/test/stack/{bindings,cohosted,queues,assets}.test.ts` examples.
 
 ## Build and unsupported features
 

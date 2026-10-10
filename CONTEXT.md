@@ -67,11 +67,11 @@ The Workers-style script code an App runs, as authored in an Alchemy stack.
 _Avoid_: script, function, service
 
 **Primary Worker**:
-The one Worker an App serves publicly and whose crons fire.
+The one Worker an App serves publicly and whose crons fire. A Commit deploys it last, under the App's name, so celld's Fleet-wide selector ends on it.
 _Avoid_: main worker, entry worker
 
 **Co-hosted Worker**:
-A Worker committed into an App alongside its Primary Worker because the Primary Worker binds it. Not supported in v1: stock celld moves a Fleet's Primary selector on every deploy, so an App runs exactly one Worker and service bindings to other Workers are refused at plan time.
+A Worker committed into an App alongside its Primary Worker because the Primary Worker binds it through a service binding, directly or through other Co-hosted Workers. It shares the App's Node, Prefix and data, deploys under its own name before the Primary Worker, and is reached only through service bindings, not served publicly; its crons don't fire yet, so they are refused. One Worker belongs to one App.
 _Avoid_: sidecar, secondary worker, dependency
 
 **Artifact**:

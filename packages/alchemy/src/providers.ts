@@ -8,7 +8,7 @@ import * as Provider from "alchemy/Provider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { App, AppLive, AppLocal } from "./app.ts";
+import { AppLive, AppLocal, AppResource } from "./app.ts";
 import { OrganismAuth } from "./auth.ts";
 import {
   BucketLive,
@@ -79,7 +79,7 @@ export const providers = () =>
     Cloudflare.Providers,
     Provider.collection([
       Cloudflare.Worker,
-      App,
+      AppResource,
       Cloudflare.KV.Namespace,
       Cloudflare.D1.Database,
       Cloudflare.Queues.Queue,
@@ -120,7 +120,7 @@ export const providers = () =>
           live: () => ContainerLive(),
           local: () => stockLocal(Cloudflare.Container, Cloudflare.ContainerProvider()),
         }),
-        ProviderLayer.dual(App, {
+        ProviderLayer.dual(AppResource, {
           live: () => AppLive(),
           local: () => AppLocal(),
         }),

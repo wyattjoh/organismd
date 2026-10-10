@@ -1,17 +1,23 @@
-// commitWorker's side of App tokens: which token each Deployment carries and
+// commitWorkers' side of App tokens: which token each Deployment carries and
 // when the others are revoked is organismd's, under the App's Commit lock
 // (see tests/commit_secrets.rs). Here: when a Commit asks for a token, and
 // how a pending revocation is carried to a later deploy.
 import { describe, expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { type Client, type CommitSecrets, OrganismApiError } from "../../src/client.ts";
-import { type Committed, commitWorker } from "../../src/commit.ts";
+import {
+  type Client,
+  type CommitSecrets,
+  type CommitWorker,
+  OrganismApiError,
+} from "../../src/client.ts";
+import { type Committed, commitWorkers } from "../../src/commit.ts";
 
 type Outcome = "ok" | "revoke-failed" | "failed" | "no-broker";
 
 const fakeOrganism = () => {
-  const commits: { artifacts: ReadonlyArray<string>; secrets: CommitSecrets | undefined }[] = [];
+  const commits: { artifacts: ReadonlyArray<CommitWorker>; secrets: CommitSecrets | undefined }[] =
+    [];
   const commitOutcomes: Outcome[] = [];
   const cleanupOutcomes: ("ok" | "failed")[] = [];
   let cleanups = 0;
@@ -21,7 +27,7 @@ const fakeOrganism = () => {
 
   const client = {
     putSecrets: () => Effect.void,
-    commit: (_name: string, artifacts: ReadonlyArray<string>, secrets?: CommitSecrets) =>
+    commit: (_name: string, artifacts: ReadonlyArray<CommitWorker>, secrets?: CommitSecrets) =>
       Effect.suspend(() => {
         commits.push({ artifacts, secrets });
         const outcome = commitOutcomes.shift() ?? "ok";
@@ -55,11 +61,18 @@ const deploy = (
   organism: ReturnType<typeof fakeOrganism>,
   previous: Committed | undefined,
   secrets: Record<string, string>,
-  artifact = "a1",
+  artifact: string | undefined = "a1",
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
+  cohosted: { artifact: string | undefined; script: string }[] = [],
 ) =>
   Effect.runPromiseExit(
-    commitWorker(organism.client, "shop", { artifact, secrets }, previous, onFailedFirstCommit),
+    commitWorkers(
+      organism.client,
+      "shop",
+      { workers: [...cohosted, { artifact, script: "api" }], secrets },
+      previous,
+      onFailedFirstCommit,
+    ),
   );
 
 const succeeded = (exit: Exit.Exit<Committed, unknown>) => {
@@ -67,11 +80,50 @@ const succeeded = (exit: Exit.Exit<Committed, unknown>) => {
   return exit.value;
 };
 
-describe("commitWorker", () => {
+describe("commitWorkers", () => {
   test("Commits a single Worker's Artifact as a list of one", async () => {
     const organism = fakeOrganism();
     succeeded(await deploy(organism, undefined, {}));
-    expect(organism.commits.map((commit) => commit.artifacts)).toEqual([["a1"]]);
+    expect(organism.commits.map((commit) => commit.artifacts)).toEqual([
+      [{ artifact: "a1", script: "api" }],
+    ]);
+  });
+
+  test("Commits Co-hosted Workers first, and again when only one of them changes", async () => {
+    const organism = fakeOrganism();
+    const greeter = (artifact: string | undefined) => [{ artifact, script: "greeter" }];
+    const first = succeeded(
+      await deploy(organism, undefined, {}, "a1", Effect.void, greeter("g1")),
+    );
+    expect(first).toMatchObject({ artifact: "a1", artifacts: ["g1", "a1"] });
+    const same = succeeded(await deploy(organism, first, {}, "a1", Effect.void, greeter("g1")));
+    const changed = succeeded(await deploy(organism, same, {}, "a1", Effect.void, greeter("g2")));
+    expect(changed.artifacts).toEqual(["g2", "a1"]);
+    expect(organism.commits.map((commit) => commit.artifacts)).toEqual([
+      [
+        { artifact: "g1", script: "greeter" },
+        { artifact: "a1", script: "api" },
+      ],
+      [
+        { artifact: "g2", script: "greeter" },
+        { artifact: "a1", script: "api" },
+      ],
+    ]);
+  });
+
+  test("Commits nothing while a Worker has no Artifact yet", async () => {
+    const organism = fakeOrganism();
+    const first = succeeded(await deploy(organism, undefined, {}));
+    const pending = [{ artifact: undefined, script: "greeter" }];
+    expect(succeeded(await deploy(organism, first, {}, "a2", Effect.void, pending))).toEqual(first);
+    expect(organism.commits).toHaveLength(1);
+  });
+
+  test("a single-Worker App's state from before Co-hosted Workers needs no Commit", async () => {
+    const organism = fakeOrganism();
+    const { artifacts: _, ...before } = succeeded(await deploy(organism, undefined, {}));
+    succeeded(await deploy(organism, before, {}));
+    expect(organism.commits).toHaveLength(1);
   });
 
   test("asks organismd for an App token only when the Worker has secrets", async () => {

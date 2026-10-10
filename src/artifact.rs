@@ -137,6 +137,32 @@ impl Artifact {
         Ok(self)
     }
 
+    /// The script each of the Artifact's service bindings reaches, as its
+    /// `config.services` names it.
+    pub fn service_targets(&self) -> Vec<&str> {
+        let services = self.config.get("services").and_then(Value::as_array);
+        (services.into_iter().flatten())
+            .filter_map(|service| service.get("service").and_then(Value::as_str))
+            .collect()
+    }
+
+    /// The Artifact with every service binding that reaches the script
+    /// `from` reaching `to` instead.
+    pub fn retarget_services(mut self, from: &str, to: &str) -> Self {
+        let services = self
+            .config
+            .get_mut("services")
+            .and_then(Value::as_array_mut);
+        for service in services.into_iter().flatten() {
+            if let Some(target) = service.get_mut("service")
+                && target.as_str() == Some(from)
+            {
+                *target = to.into();
+            }
+        }
+        self
+    }
+
     /// Writes the module, its wasm, and a `wrangler.json` that deploys them
     /// unbundled as `script` into `dir`. With `config.assets`, it also
     /// creates the empty asset directory `assets.directory` names; the
@@ -297,6 +323,25 @@ mod tests {
 
         let clash = BTreeMap::from([("A".to_string(), "x".to_string())]);
         assert!(artifact(hello()).with_vars(&clash).is_err());
+    }
+
+    #[test]
+    fn retargets_the_service_bindings_reaching_one_script() {
+        let mut body = hello();
+        body["config"]["services"] = json!([
+            { "binding": "API", "service": "api" },
+            { "binding": "OTHER", "service": "other", "entrypoint": "Named" },
+        ]);
+        let artifact = artifact(body);
+        assert_eq!(artifact.service_targets(), ["api", "other"]);
+        let retargeted = artifact.retarget_services("api", "shop");
+        assert_eq!(
+            retargeted.config["services"],
+            json!([
+                { "binding": "API", "service": "shop" },
+                { "binding": "OTHER", "service": "other", "entrypoint": "Named" },
+            ])
+        );
     }
 
     #[test]

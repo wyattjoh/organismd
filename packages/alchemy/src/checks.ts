@@ -510,22 +510,122 @@ const crossWorkerClassRefusal = (stack: Declared, fqn: string) => {
 };
 
 /**
- * The FQNs of the Workers an App would run: its Primary Worker and every
- * Worker of the stack reachable from it through service bindings.
+ * The FQNs of the Workers of the stack the Worker `fqn`'s service bindings
+ * reach, in binding order.
  */
-const appWorkersOf = (stack: Declared, primary: string) => {
-  const found = new Set([primary]);
-  // A Set visits the members added while iterating it.
-  for (const fqn of found) {
-    for (const item of declaredItemsOf(stack, fqn)) {
-      const target = item.type === "service" ? workerNamedBy(stack, item.service) : undefined;
-      if (target !== undefined) {
-        found.add(target);
+const boundWorkersOf = (stack: Declared, fqn: string) =>
+  declaredItemsOf(stack, fqn).flatMap((item) => {
+    const target = item.type === "service" ? workerNamedBy(stack, item.service) : undefined;
+    return target === undefined ? [] : [target];
+  });
+
+/**
+ * The FQNs of the Workers an App runs, in Commit order: every Worker of the
+ * stack its Primary Worker reaches through service bindings, transitively,
+ * each after the Workers it binds (callees before callers; a cycle is cut
+ * where it closes), and the Primary Worker last.
+ *
+ * @param stack - The stack's declared resources.
+ * @param primary - The Primary Worker's FQN.
+ * @returns The Workers' FQNs, the Primary Worker's last.
+ */
+export const appWorkersOf = (stack: Declared, primary: string) => {
+  const visited = new Set<string>();
+  const ordered: string[] = [];
+  const visit = (fqn: string) => {
+    if (visited.has(fqn)) {
+      return;
+    }
+    visited.add(fqn);
+    boundWorkersOf(stack, fqn).forEach(visit);
+    ordered.push(fqn);
+  };
+  visit(primary);
+  return ordered;
+};
+
+/**
+ * Describes the target of a service binding that names no Worker of the
+ * stack.
+ */
+const describeTarget = (value: unknown) => {
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  const upstream = Output.isExpr(value) ? Object.keys(Output.upstreamAny(value)).sort() : [];
+  return upstream.length === 0 ? "a value" : `an output of ${upstream.join(", ")}`;
+};
+
+/**
+ * Why the Worker `fqn`'s service bindings can't be deployed, or `undefined`
+ * when they can: each must reach a Worker of this stack, which its App
+ * Commits with it.
+ */
+const serviceTargetRefusal = (stack: Declared, fqn: string) => {
+  for (const item of declaredItemsOf(stack, fqn)) {
+    if (item.type === "service" && workerNamedBy(stack, item.service) === undefined) {
+      return `service binding ${item.name} reaches ${describeTarget(item.service)}, which is no Worker in this stack; an App Commits only Workers of its own stack, so declare that Worker here`;
+    }
+  }
+  return undefined;
+};
+
+/**
+ * The FQNs of the Co-hosted Workers an App's resource recorded when it was
+ * declared.
+ */
+const declaredCohostedOf = (app: { Props?: unknown }) =>
+  ((propsOf(app).cohosted as { FQN?: string }[] | undefined) ?? []).map((worker) => worker.FQN);
+
+/**
+ * Whether the Worker `fqn` declares crons, through its props or a cron
+ * binding.
+ */
+const hasCrons = Effect.fn(function* (stack: Declared, fqn: string) {
+  const declared = stack.resources[fqn];
+  const crons = declared === undefined ? undefined : yield* resolveKnown(propsOf(declared).crons);
+  return (
+    isSet(crons) ||
+    ((stack.bindings[fqn] ?? []) as BindingRow[]).some((row) => isSet(row.data?.crons))
+  );
+});
+
+/**
+ * Why an App's Workers can't be Committed together, or `undefined` when
+ * they can: one Worker belongs to one App, so a Worker reachable from two
+ * Apps' Primary Workers is refused; the App must have been declared after
+ * the bindings that reach its Co-hosted Workers, or it wouldn't Commit them;
+ * and a Co-hosted Worker can't declare crons, since celld fires only the
+ * Primary Worker's.
+ */
+const appWorkersRefusal = Effect.fn(function* (stack: Declared) {
+  const owners = new Map<string, string>();
+  for (const app of Object.values(stack.resources)) {
+    const primary = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
+    if (typeof primary !== "string") {
+      continue;
+    }
+    const workers = appWorkersOf(stack, primary);
+    for (const fqn of workers) {
+      const other = owners.get(fqn);
+      if (other !== undefined) {
+        return `Worker ${fqn} is reached from the Primary Workers of both App ${other} and App ${app.FQN}, but one Worker belongs to one App; give each App its own Worker`;
+      }
+      owners.set(fqn, app.FQN);
+    }
+    const cohosted = workers.slice(0, -1);
+    const declared = declaredCohostedOf(app);
+    if (cohosted.join("\0") !== declared.join("\0")) {
+      return `App ${app.FQN}: its Primary Worker reaches ${cohosted.length === 0 ? "no other Worker" : `Workers ${cohosted.join(", ")}`} through service bindings, but the App was declared when it reached ${declared.length === 0 ? "none" : declared.join(", ")}; declare \`Organism.App\` after its Workers and their bindings`;
+    }
+    for (const fqn of cohosted) {
+      if (yield* hasCrons(stack, fqn)) {
+        return `App ${app.FQN}: Co-hosted Worker ${fqn} declares crons, but celld fires only an App's Primary Worker's crons; move them to ${primary}`;
       }
     }
   }
-  return [...found];
-};
+  return undefined;
+});
 
 /**
  * Why an App's Workers can't run together, or `undefined` when they can:
@@ -770,6 +870,7 @@ const workerRefusal = Effect.fn(function* (
     workerPropsRefusal(props as Cloudflare.WorkerProps) ??
     containerClassRefusal(stack, fqn) ??
     crossWorkerClassRefusal(stack, fqn) ??
+    serviceTargetRefusal(stack, fqn) ??
     (yield* containerImagesRefusal(stack, fqn, props)) ??
     refusalOf(rows, {
       script: typeof props.name === "string" ? props.name : undefined,
@@ -810,8 +911,10 @@ const unsupportedResource = (refusal: string) =>
 
 /**
  * Fails on the first Organism resource in the stack that an Organism can't
- * deploy: a Worker's props or binding data, a Queue Consumer, two of an
- * App's Workers hosting one Durable Object class, a Container's
+ * deploy: a Worker's props or binding data, a service binding reaching no
+ * Worker of the stack, a Queue Consumer, a Worker two Apps reach, an App
+ * declared before its Co-hosted Workers' bindings, a Co-hosted Worker's
+ * crons, two of an App's Workers hosting one Durable Object class, a Container's
  * props or an App too small for its containers, an App's service tags or
  * public hostname, or a data resource's props or pinned name. Values waiting on another
  * resource's output are skipped; the resource's own checks see them once
@@ -821,6 +924,7 @@ export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
   const stackRefusal =
     (yield* consumersRefusal(stack)) ??
+    (yield* appWorkersRefusal(stack)) ??
     sharedClassRefusal(stack) ??
     (yield* containerMemoryRefusal(stack));
   if (stackRefusal !== undefined) {

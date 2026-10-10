@@ -220,12 +220,19 @@ export const refusalOf = (
   const seen = new Map<string, string>();
   for (const item of itemsOf(rows)) {
     const { type, name } = item;
-    // Another Worker would have to be deployed into the App beside this one,
-    // and every `celld deploy` also makes its Worker the one the App serves.
+    // A service binding reaches a Co-hosted Worker, which the App Commits
+    // beside this one; the stack sweep (`checks.ts`) checks it is one.
     if (type === "service") {
-      return `service binding ${name} reaches another Worker, but Co-hosted Workers are not supported on an Organism in v1; deploy that Worker as its own App`;
+      if (isSet(item.props)) {
+        return `service binding ${name} passes \`props\` to its entrypoint, which celld does not deliver`;
+      }
+      const entrypoint = item.entrypoint;
+      if (known(entrypoint) && entrypoint !== undefined && typeof entrypoint !== "string") {
+        return `service binding ${name}'s \`entrypoint\` must be the name of a class the Worker exports`;
+      }
     }
     if (
+      type !== "service" &&
       !DATA_BINDING_TYPES.has(type) &&
       !ENV_BINDING_TYPES.has(type) &&
       type !== "durable_object_namespace"
@@ -308,6 +315,12 @@ const celldEntry = (item: Item): Record<string, unknown> => {
       return { binding: item.name, queue: item.queueName };
     case "durable_object_namespace":
       return { name: item.name, class_name: item.className ?? item.name };
+    case "service":
+      return {
+        binding: item.name,
+        service: item.service,
+        ...(item.entrypoint === undefined ? {} : { entrypoint: item.entrypoint }),
+      };
     default:
       return Object.fromEntries(
         Object.entries(item).filter(([key]) => !ALCHEMY_ONLY_KEYS.has(key)),
@@ -355,7 +368,8 @@ const containerEntries = (rows: readonly BindingRow[]) => {
 
 /**
  * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
- * databases, R2 buckets, Queue producers and consumers, and the
+ * databases, R2 buckets, Queue producers and consumers, service bindings to
+ * the App's other Workers, and the
  * Durable Object namespaces it hosts, each of whose classes a migration
  * creates as SQLite-backed, and the containers those classes run. Assumes {@link refusalOf} found nothing and every
  * value is resolved.
@@ -393,6 +407,7 @@ export const bindingConfig = (
     r2_buckets: entries("r2_bucket"),
     queues,
     durable_objects: durableObjects.length > 0 ? { bindings: durableObjects } : undefined,
+    services: entries("service"),
     containers: containerEntries(rows),
     // celld keeps no migration history of its own, so each class gets the
     // step that creates it, every time.

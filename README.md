@@ -10,7 +10,7 @@ An **App** owns one celld **Fleet**, one **Prefix** in a shared bucket, and exac
 
 Alchemy builds a Worker into an **Artifact** and stages it with organismd. An App **Commits** that Artifact by running the pinned, unmodified `celld deploy` against its Prefix. organismd keeps the App **Registry**, staged Artifacts, Alchemy state, and optional Brokered secrets in the same bucket under `_organism/`. A **Bucket lease** prevents two daemons from owning that bucket at once; a **Stack lease** prevents concurrent Alchemy deployments of one stack and stage from interleaving their state changes. A replacement host can restore the Organism from the bucket.
 
-The provider supports Workers, Durable Objects, KV, D1, R2, Queues, Cron Triggers, static assets, and registry-backed containers (experimental). An App serves one Primary Worker; Co-hosted Workers and service bindings are not supported. For the domain terms and design trade-offs, see [CONTEXT.md](CONTEXT.md) and the [architecture decisions](docs/adr/).
+The provider supports Workers, Durable Objects, KV, D1, R2, Queues, Cron Triggers, static assets, and registry-backed containers (experimental). An App serves one Primary Worker, and Commits with it the Co-hosted Workers it binds through service bindings (`bindWorker`, or Wrangler-style `services`), which share its Node and data. For the domain terms and design trade-offs, see [CONTEXT.md](CONTEXT.md) and the [architecture decisions](docs/adr/).
 
 ## Run an Organism
 

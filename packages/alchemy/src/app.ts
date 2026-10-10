@@ -1,18 +1,27 @@
 // `Organism.App`: the organism-only settings of one App (resources, env,
-// Tailscale Service tags, public endpoint) and the Worker it serves. Create and update apply the
-// configuration, then Commit the Worker's Artifact; delete removes the App
-// and its Prefix (ADR 0007).
+// Tailscale Service tags, public endpoint) and the Workers it serves: its
+// Primary Worker and the Co-hosted Workers it binds. Create and update apply
+// the configuration, then Commit the Workers' Artifacts; delete removes the
+// App and its Prefix (ADR 0007).
 import type * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
+import type { PropsInput } from "alchemy/Input";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import { Stack } from "alchemy/Stack";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { APP_TYPE, refuseUnsupported, refuseUnsupportedIfDeclared } from "./checks.ts";
+import {
+  APP_TYPE,
+  appWorkersOf,
+  primaryWorkerOf,
+  refuseUnsupported,
+  refuseUnsupportedIfDeclared,
+  UnsupportedWorkerError,
+} from "./checks.ts";
 import * as Client from "./client.ts";
-import { commitWorker } from "./commit.ts";
+import { commitWorkers, isCommitted } from "./commit.ts";
 import { secretsDigest } from "./env.ts";
 import { defaultScriptName } from "./name.ts";
 
@@ -21,7 +30,9 @@ import { defaultScriptName } from "./name.ts";
  */
 export type AppProps = {
   /**
-   * The App's Primary Worker.
+   * The App's Primary Worker. Every Worker of the stack it reaches through
+   * service bindings, transitively, is Committed with it as a Co-hosted
+   * Worker.
    */
   worker: Cloudflare.Worker;
   /**
@@ -91,9 +102,14 @@ export type AppAttributes = {
    */
   public: AppPublic | undefined;
   /**
-   * The Artifact the App last Committed.
+   * The Primary Worker's Artifact the App last Committed.
    */
   artifact: string | undefined;
+  /**
+   * Every Worker's Artifact the App last Committed, Co-hosted Workers
+   * first, callees before callers, and the Primary Worker's last.
+   */
+  artifacts?: string[] | undefined;
   /**
    * The Version the App serves.
    */
@@ -176,12 +192,33 @@ export type AppService = {
 };
 
 /**
- * An App an Organism runs: one Node, one Prefix, and its Tailscale Service.
+ * The props an App's resource records: its {@link AppProps} and the
+ * Co-hosted Workers `Organism.App` found for it, which it Commits in this
+ * order, callees before callers.
  */
-export type App = Resource<typeof APP_TYPE, AppProps, AppAttributes, never, Cloudflare.Providers>;
+type AppResourceProps = AppProps & { cohosted?: Cloudflare.Worker[] };
 
 /**
- * Declares an App serving `worker`.
+ * An App an Organism runs: one Node, one Prefix, and its Tailscale Service.
+ */
+export type App = Resource<
+  typeof APP_TYPE,
+  AppResourceProps,
+  AppAttributes,
+  never,
+  Cloudflare.Providers
+>;
+
+/**
+ * The App resource itself, which its providers register for.
+ */
+export const AppResource = Resource<App>(APP_TYPE);
+
+/**
+ * Declares an App serving `worker` as its Primary Worker, with every Worker
+ * of the stack it reaches through service bindings (`bindWorker`, or a
+ * Worker in `env`), transitively, as its Co-hosted Workers. Those bindings
+ * are read as the App is declared, so declare it after its Workers.
  *
  * @example
  * ```ts
@@ -189,7 +226,18 @@ export type App = Resource<typeof APP_TYPE, AppProps, AppAttributes, never, Clou
  * const app = yield* Organism.App("Shop", { worker: api });
  * ```
  */
-export const App = Resource<App>(APP_TYPE);
+export const App = (id: string, props: PropsInput<AppProps>) =>
+  Effect.gen(function* () {
+    const stack = yield* Stack;
+    const primary = primaryWorkerOf({ Props: props });
+    const cohosted =
+      primary === undefined
+        ? []
+        : appWorkersOf(stack, primary)
+            .slice(0, -1)
+            .map((fqn) => stack.resources[fqn] as unknown as Cloudflare.Worker);
+    return yield* AppResource(id, { ...props, cohosted } as PropsInput<AppResourceProps>);
+  });
 
 /**
  * The App's configuration was refused, such as a pinned name a live App
@@ -204,9 +252,12 @@ type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
 };
 
 /**
- * The resolved props: the Worker reference arrives as its attributes.
+ * The resolved props: each Worker reference arrives as its attributes.
  */
-type Resolved = Omit<AppProps, "worker"> & { worker: WorkerAttributes };
+type Resolved = Omit<AppProps, "worker"> & {
+  worker: WorkerAttributes;
+  cohosted?: WorkerAttributes[];
+};
 
 /**
  * The App's service from organismd's view of it, or `undefined` on an
@@ -341,19 +392,45 @@ const configOfAttributes = (attributes: AppAttributes): Config => ({
   public: attributes.public,
 });
 
-const artifactOf = (props: Resolved) => props.worker.hash?.bundle;
+/**
+ * The App's Workers in Commit order: its Co-hosted Workers, callees before
+ * callers, then its Primary Worker.
+ */
+const workersOf = (props: Resolved) => [...(props.cohosted ?? []), props.worker];
 
 /**
- * The Worker's Brokered secrets (ADR 0005), which its provider hands over as
- * a `Redacted` attribute.
+ * Each Worker's Artifact and script name, in Commit order.
  */
-const secretsOf = (props: Resolved): Record<string, string> => {
-  const secrets = props.worker.secrets;
-  if (Redacted.isRedacted(secrets)) {
-    return Redacted.value(secrets) as Record<string, string>;
-  }
-  return {};
-};
+const workerArtifactsOf = (props: Resolved) =>
+  workersOf(props).map((worker) => ({ artifact: worker.hash?.bundle, script: worker.workerName }));
+
+/**
+ * The App's Brokered secrets (ADR 0005): every one of its Workers', which
+ * each Worker's provider hands over as a `Redacted` attribute. organismd
+ * keeps one set per App, and each Worker reads only the names it declares,
+ * so two Workers may share a name only with the same value.
+ */
+const secretsOf = (props: Resolved) =>
+  Effect.gen(function* () {
+    const secrets: Record<string, string> = {};
+    const setBy: Record<string, string> = {};
+    for (const worker of workersOf(props)) {
+      const own = Redacted.isRedacted(worker.secrets)
+        ? (Redacted.value(worker.secrets) as Record<string, string>)
+        : {};
+      for (const [secret, value] of Object.entries(own)) {
+        const other = setBy[secret];
+        if (other !== undefined && secrets[secret] !== value) {
+          return yield* new UnsupportedWorkerError({
+            message: `Organism: Workers ${other} and ${worker.workerName} give the secret ${secret} different values, but an App's Workers share one set of Brokered secrets; give them one value or different names`,
+          });
+        }
+        secrets[secret] = value;
+        setBy[secret] = worker.workerName;
+      }
+    }
+    return secrets;
+  });
 
 /**
  * The name of a new App: the pinned one, or the normalized physical name.
@@ -401,6 +478,7 @@ const attributesOfView = (view: Client.AppView): AppAttributes => {
     publicHostname: endpoint.hostname,
     publicUrl: endpoint.url,
     artifact: undefined,
+    artifacts: undefined,
     version: view.version ?? undefined,
     // Unknown too, so the next reconcile stores the secrets again.
     secrets: undefined,
@@ -415,7 +493,7 @@ const attributesOfView = (view: Client.AppView): AppAttributes => {
  */
 export const AppLive = () =>
   Provider.effect(
-    App,
+    AppResource,
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
 
@@ -507,7 +585,7 @@ export const AppLive = () =>
           return view === undefined ? undefined : attributesOfView(view);
         }),
         diff: ({ olds, news, output }) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             if (output === undefined) {
               return undefined;
             }
@@ -524,8 +602,11 @@ export const AppLive = () =>
             }
             const props = news as unknown as Resolved;
             return sameConfig(configOf(props), configOfAttributes(output)) &&
-              artifactOf(props) === output.artifact &&
-              secretsDigest(secretsOf(props)) === output.secrets &&
+              isCommitted(
+                workerArtifactsOf(props).map((worker) => worker.artifact),
+                output,
+              ) &&
+              secretsDigest(yield* secretsOf(props)) === output.secrets &&
               !output.revokePending
               ? ({ action: "noop" } as const)
               : ({ action: "update" } as const);
@@ -545,11 +626,12 @@ export const AppLive = () =>
           }
 
           // Brokered secrets and the App tokens that fetch them (ADR 0005)
-          // follow the Commit; see `commit.ts`.
-          const committed = yield* commitWorker(
+          // follow the Commit, which carries every Worker of the App; see
+          // `commit.ts`.
+          const committed = yield* commitWorkers(
             client,
             name,
-            { artifact: artifactOf(props), secrets: secretsOf(props) },
+            { workers: workerArtifactsOf(props), secrets: yield* secretsOf(props) },
             output,
             // A first Commit that fails leaves no App behind, so a retry can
             // create it again under the same name.
@@ -585,7 +667,7 @@ export const AppLive = () =>
  * reports the local Worker's URL.
  */
 export const AppLocal = () =>
-  Provider.succeed(App, {
+  Provider.succeed(AppResource, {
     reconcile: Effect.fn(function* ({ id, instanceId, news }) {
       const props = news as unknown as Resolved;
       const config = configOf(props);
@@ -593,6 +675,7 @@ export const AppLocal = () =>
         name: yield* nameOf(id, instanceId, props),
         ...config,
         artifact: undefined,
+        artifacts: undefined,
         version: undefined,
         secrets: undefined,
         revokePending: false,
