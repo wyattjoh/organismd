@@ -83,7 +83,7 @@ celld's immutable, versioned copy of an App's Workers inside its Prefix.
 _Avoid_: release, rollout, publish
 
 **Version**:
-The content-derived identifier of one Deployment.
+The content-derived identifier of one Deployment, as celld derives it from the Primary Worker alone. A Commit that changes only a Co-hosted Worker keeps the App's Version, since each Node reports, and organismd converges on and adopts, the Primary Worker's.
 _Avoid_: revision, tag, build number
 
 **Commit**:

@@ -145,6 +145,49 @@ export default {
 });
 
 test(
+  "warns when a Co-hosted Worker's data resource is also bound from another App",
+  async () => {
+    const shared = stack({
+      "alchemy.run.ts": `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const cache = yield* Cloudflare.KV.Namespace("Cache");
+    const compatibility = { date: "2026-09-01" };
+    // Bound as the stock binding layers do, under the resource's own id.
+    const kv = { bindings: [{ type: "kv_namespace", name: "Cache", namespaceId: cache.namespaceId }] };
+    const greeter = yield* Cloudflare.Worker("Greeter", { main: "./worker.js", compatibility });
+    yield* greeter.bind("Cache", kv);
+    const api = yield* Cloudflare.Worker("Api", { main: "./worker.js", compatibility, env: { GREETER: greeter } });
+    const admin = yield* Cloudflare.Worker("Admin", { main: "./worker.js", compatibility });
+    yield* admin.bind("Cache", kv);
+    yield* Organism.App("Shop", { worker: api });
+    yield* Organism.App("Back", { worker: admin });
+  }),
+);
+`,
+      "worker.js": "export default { fetch() { return new Response('x'); } };",
+    });
+    try {
+      const run = await shared.plan();
+      expectSuccess("alchemy plan", run);
+      expect(run.output).toContain(
+        "Organism: KV namespace Cache is bound from more than one App (Back, Shop)",
+      );
+    } finally {
+      await shared.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test(
   "refuses a service binding to a Worker outside the stack at plan time",
   async () => {
     const refused = stack({
