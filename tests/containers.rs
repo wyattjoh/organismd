@@ -138,6 +138,44 @@ export default {
     })
 }
 
+/// A daemon whose Nodes run unconfined, as container Apps need until the
+/// sandbox grants them the engine.
+fn unconfined() -> DaemonConfig {
+    DaemonConfig {
+        sandbox: Some("none".into()),
+        ..DaemonConfig::default()
+    }
+}
+
+#[test]
+fn a_sandboxed_organism_refuses_containers() {
+    if !harness::landlock_abi().is_some_and(|abi| abi >= 9) {
+        println!("SKIPPED a_sandboxed_organism_refuses_containers: no Landlock ABI 9 here");
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            sandbox: Some("landlock".into()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("boxed");
+    let artifact = daemon.stage(boxed(
+        "x",
+        json!({ "class_name": "Box", "image": IMAGE, "instance_type": "lite" }),
+    ));
+    let (status, body) = commit(&daemon, "boxed", &artifact);
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("sandbox.mode"),
+        "{body}"
+    );
+    assert!(bucket.keys("boxed/deploy").is_empty(), "{body}");
+}
+
 fn commit(daemon: &Daemon, app: &str, artifact: &str) -> (u16, Value) {
     daemon.request(
         "POST",
@@ -157,7 +195,7 @@ fn apps_serve_their_own_containers_and_a_delete_reaps_only_its_own() {
     }
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let daemon = harness.daemon_with(&bucket, unconfined());
     let (alpha, beta) = (unique("alpha"), unique("beta"));
     for app in [&alpha, &beta] {
         daemon.create_app(app);
@@ -220,7 +258,7 @@ fn apps_serve_their_own_containers_and_a_delete_reaps_only_its_own() {
 fn a_dockerfile_image_is_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let daemon = harness.daemon_with(&bucket, unconfined());
     for image in ["./Dockerfile", "Dockerfile", "worker.js"] {
         let artifact = boxed("x", json!({ "class_name": "Box", "image": image }));
         let (status, body) = daemon.request("POST", "/artifacts", Some(artifact));
@@ -242,7 +280,7 @@ fn a_dockerfile_image_is_refused() {
 fn an_app_cannot_set_the_container_engine() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let daemon = harness.daemon_with(&bucket, unconfined());
     for key in [
         "DOCKER_HOST",
         "CELLD_CONTAINER_RUNTIME",
@@ -278,6 +316,7 @@ fn a_commit_whose_containers_outgrow_the_nodes_is_refused() {
         &bucket,
         DaemonConfig {
             budget_memory_mb: Some(2048),
+            sandbox: Some("none".into()),
             ..DaemonConfig::default()
         },
     );
@@ -336,6 +375,7 @@ fn a_deploy_that_times_out_leaves_no_engine_cli_running() {
         &bucket,
         DaemonConfig {
             containers: Some(json!({ "cli": cli })),
+            sandbox: Some("none".into()),
             deploy_timeout_seconds: Some(3),
             ..Default::default()
         },

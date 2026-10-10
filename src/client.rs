@@ -23,6 +23,14 @@ struct Status {
     tailscale: Option<Tailscale>,
     #[serde(default)]
     public: Option<Public>,
+    sandbox: Option<Sandbox>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Sandbox {
+    mode: String,
+    abi: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -272,8 +280,13 @@ fn render(status: &Status) -> String {
         .filter(|public| public.enabled)
         .map(render_public)
         .unwrap_or_default();
+    let sandbox = status
+        .sandbox
+        .as_ref()
+        .map(render_sandbox)
+        .unwrap_or_default();
     if status.apps.is_empty() {
-        return ["No Apps.\n".to_string(), tailscale, public]
+        return ["No Apps.\n".to_string(), sandbox, tailscale, public]
             .into_iter()
             .filter(|section| !section.is_empty())
             .collect::<Vec<_>>()
@@ -313,6 +326,7 @@ fn render(status: &Status) -> String {
         services(&status.apps),
         errors,
         cleanup,
+        sandbox,
         tailscale,
         public,
     ]
@@ -367,6 +381,17 @@ fn render_public(public: &Public) -> String {
         }
     }
     text
+}
+
+/// How every Node is confined, with a warning when it isn't.
+fn render_sandbox(sandbox: &Sandbox) -> String {
+    match (sandbox.mode.as_str(), sandbox.abi) {
+        ("landlock", Some(abi)) => format!("Sandbox: landlock (ABI {abi})\n"),
+        ("none", _) => {
+            "Sandbox: none (warning: Nodes run unconfined, with organismd's uid)\n".to_string()
+        }
+        (mode, _) => format!("Sandbox: {mode}\n"),
+    }
 }
 
 /// organismd's tailnet node: its state, name, tags and tailnet, then its

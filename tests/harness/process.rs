@@ -54,6 +54,23 @@ pub fn process_environ(pid: u32) -> Option<Vec<String>> {
     }
 }
 
+/// Whether the process set `PR_SET_NO_NEW_PRIVS`, which only Linux has.
+pub fn process_no_new_privs(pid: u32) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let value = status
+            .lines()
+            .find_map(|line| line.strip_prefix("NoNewPrivs:"))?;
+        Some(value.trim() == "1")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The pids of `parent`'s living children.
 pub fn child_pids(parent: u32) -> Vec<u32> {
     #[cfg(target_os = "linux")]

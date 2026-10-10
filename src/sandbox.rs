@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use serde::Serialize;
 
-use crate::config::PortRange;
+use crate::config::{PortRange, SandboxMode};
 use landlock::{
     ACCESS_FS_EXECUTE, ACCESS_FS_IOCTL_DEV, ACCESS_FS_MAKE_BLOCK, ACCESS_FS_MAKE_CHAR,
     ACCESS_FS_READ_DIR, ACCESS_FS_READ_FILE, ACCESS_FS_RESOLVE_UNIX, ACCESS_FS_TRUNCATE,
@@ -66,6 +67,9 @@ const FILE_ACCESS: u64 = ACCESS_FS_EXECUTE
     | ACCESS_FS_TRUNCATE
     | ACCESS_FS_IOCTL_DEV
     | ACCESS_FS_RESOLVE_UNIX;
+
+/// Where the system's programs and libraries live.
+const LIBRARIES: &[&str] = &["/nix/store", "/usr", "/lib", "/lib64", "/bin"];
 
 /// Host files under `/etc` that name resolution and TLS read.
 const ETC_READ: &[&str] = &[
@@ -108,6 +112,15 @@ const RESOLVER_SOCKETS: &[&str] = &[
     "/run/systemd/resolve/io.systemd.Resolve",
 ];
 
+/// How every Node is confined, as status reports it.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxView {
+    pub mode: SandboxMode,
+    /// The kernel's Landlock ABI, under `landlock`.
+    pub abi: Option<u32>,
+}
+
 /// What the sandbox is built from, all fixed for the daemon's life.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -127,6 +140,8 @@ pub struct Settings {
     pub data_dir: PathBuf,
     /// `sandbox.readPaths`: more paths every Node may read.
     pub read_paths: Vec<PathBuf>,
+    /// `sandbox.apiApps`: the Apps whose Nodes may connect to the TCP API.
+    pub api_apps: Vec<String>,
 }
 
 /// One path a ruleset allows, and the `ACCESS_FS_*` rights it allows there.
@@ -159,6 +174,9 @@ struct Plan {
     paths: Vec<Grant>,
     /// `dataDir`, resolved.
     data_dir: PathBuf,
+    /// The TCP API's port, which only `api_apps`' Nodes may connect to.
+    api_port: Option<u16>,
+    api_apps: Vec<String>,
 }
 
 impl Sandbox {
@@ -187,7 +205,26 @@ impl Sandbox {
             connect,
             paths,
             data_dir,
+            api_port: settings.api_port,
+            api_apps: settings.api_apps,
         })))
+    }
+
+    /// Refuses a grant that would let every Node read `path`, a credential
+    /// of organismd's such as the secrets identity, which `what` names.
+    pub fn check_private(&self, what: &str, path: &Path) -> anyhow::Result<()> {
+        let Ok(path) = path.canonicalize() else {
+            return Ok(());
+        };
+        let grants = resolve(&self.0.paths)?;
+        let Some(grant) = grants.iter().find(|grant| path.starts_with(&grant.path)) else {
+            return Ok(());
+        };
+        bail!(
+            "sandbox: every Node may read {}, which holds {what} ({}); move it or drop the path from sandbox.readPaths",
+            grant.path.display(),
+            path.display()
+        )
     }
 
     /// A fresh ruleset with every Node's rules, built off the runtime's
@@ -196,14 +233,14 @@ impl Sandbox {
     /// that moved is followed.
     pub async fn prepare(&self) -> anyhow::Result<BaseRuleset> {
         let plan = self.0.clone();
-        tokio::task::spawn_blocking(move || plan.build())
+        tokio::task::spawn_blocking(move || Plan::build(&plan))
             .await
             .context("sandbox: building the ruleset")?
     }
 }
 
 impl Plan {
-    fn build(&self) -> anyhow::Result<BaseRuleset> {
+    fn build(self: &Arc<Self>) -> anyhow::Result<BaseRuleset> {
         let ruleset = Ruleset::create(&HANDLED).context("sandbox: creating a Landlock ruleset")?;
         for &port in &self.connect {
             ruleset
@@ -217,7 +254,7 @@ impl Plan {
         }
         Ok(BaseRuleset {
             ruleset,
-            port_range: self.port_range,
+            plan: self.clone(),
         })
     }
 }
@@ -228,21 +265,25 @@ impl Plan {
 #[derive(Debug)]
 pub struct BaseRuleset {
     ruleset: Ruleset,
-    port_range: PortRange,
+    plan: Arc<Plan>,
 }
 
 impl BaseRuleset {
-    /// Adds the rules of the Node with data directory `node_dir` and public
-    /// port `public`: its directory (creating it and its `tmp/` if absent),
-    /// connecting to its App's block of ports and binding its own slot's.
-    /// The child still adds `/proc/self` and restricts itself.
-    pub fn for_node(self, node_dir: &Path, public: u16) -> anyhow::Result<Ruleset> {
-        let ports = node_ports(self.port_range, public)?;
+    /// Adds the rules of App `app`'s Node with data directory `node_dir` and
+    /// public port `public`: its directory (creating it and its `tmp/` if
+    /// absent), connecting to its App's block of ports and binding its own
+    /// slot's, and connecting to the TCP API when `sandbox.apiApps` names
+    /// the App. The child still adds `/proc/self` and restricts itself.
+    pub fn for_node(self, app: &str, node_dir: &Path, public: u16) -> anyhow::Result<Ruleset> {
+        let ports = node_ports(self.plan.port_range, public)?;
         let tmp = node_dir.join("tmp");
         std::fs::create_dir_all(&tmp)
             .with_context(|| format!("sandbox: creating {}", tmp.display()))?;
         allow(&self.ruleset, &Grant::new(node_dir, NODE_DIR))?;
-        for (port, access) in ports {
+        let api = (self.plan.api_port)
+            .filter(|_| self.plan.api_apps.iter().any(|name| name == app))
+            .map(|port| (port, ACCESS_NET_CONNECT_TCP));
+        for (port, access) in ports.into_iter().chain(api) {
             self.ruleset
                 .add_net_port(port, access)
                 .with_context(|| format!("sandbox: allowing port {port}"))?;
@@ -348,14 +389,11 @@ pub fn path_plan(
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<Grant> {
     let mut plan = vec![Grant::new(celld, READ_EXEC)];
-    // A Nix-built celld links only against the store; otherwise it may
-    // need any of the system's libraries.
-    let libraries: &[&str] = if celld.starts_with("/nix/store") {
-        &["/nix/store"]
-    } else {
-        &["/usr", "/lib", "/lib64"]
-    };
-    plan.extend(libraries.iter().map(|path| Grant::new(path, READ_EXEC)));
+    // The system's programs and libraries, which every user reads anyway:
+    // a Nix-built celld links against the store, another celld (or a
+    // wrapper script that execs one) against the rest. Missing ones are
+    // skipped.
+    plan.extend(LIBRARIES.iter().map(|path| Grant::new(path, READ_EXEC)));
     plan.extend(ETC_READ.iter().map(|path| Grant::new(path, READ)));
     plan.extend(
         TLS_ENV
@@ -408,6 +446,78 @@ pub fn check_data_dir(data_dir: &Path, grants: &[Grant]) -> anyhow::Result<()> {
         grant.path.display(),
         data_dir.display()
     )
+}
+
+/// The running kernel's Landlock ABI, refused unless it handles everything
+/// a Node's ruleset does ([`MIN_ABI`]).
+pub fn check_abi() -> anyhow::Result<u32> {
+    let advice = "set sandbox.mode to \"none\" to run Nodes unconfined";
+    let abi = landlock::abi().map_err(|error| match landlock::unavailable(&error) {
+        Some(landlock::Unavailable::NotLinux) => {
+            anyhow::anyhow!("sandbox: Landlock needs Linux, and this host isn't; {advice}")
+        }
+        Some(landlock::Unavailable::NotBuilt) => anyhow::anyhow!(
+            "sandbox: this kernel was built without Landlock (ENOSYS); use Linux 7.1 or newer with CONFIG_SECURITY_LANDLOCK, or {advice}"
+        ),
+        Some(landlock::Unavailable::Disabled) => anyhow::anyhow!(
+            "sandbox: Landlock is built but not enabled (EOPNOTSUPP); add landlock to the kernel's lsm= boot parameter, or {advice}"
+        ),
+        None => anyhow::Error::new(error).context("sandbox: probing Landlock"),
+    })?;
+    if abi < MIN_ABI {
+        bail!(
+            "sandbox: this kernel has Landlock ABI {abi}, but Nodes need ABI {MIN_ABI} (Linux 7.1) or newer; upgrade the kernel, or {advice}"
+        );
+    }
+    Ok(abi)
+}
+
+/// Refuses a `range` that overlaps the kernel's ephemeral ports, which an
+/// outgoing connection's source port could take from a Node; a host without
+/// the setting (not Linux) passes.
+pub fn check_ephemeral(range: PortRange) -> anyhow::Result<()> {
+    const SETTING: &str = "/proc/sys/net/ipv4/ip_local_port_range";
+    let Ok(text) = std::fs::read_to_string(SETTING) else {
+        return Ok(());
+    };
+    let mut bounds = text.split_whitespace().map(str::parse::<u16>);
+    let (Some(Ok(first)), Some(Ok(last))) = (bounds.next(), bounds.next()) else {
+        bail!("sandbox: read {SETTING}: expected two ports, got {text:?}");
+    };
+    if range.first <= last && first <= range.last {
+        bail!(
+            "celld.portRange {range} overlaps the kernel's ephemeral ports {first}-{last} (net.ipv4.ip_local_port_range); move the range below {first}"
+        );
+    }
+    Ok(())
+}
+
+/// What a forked Node child runs before it execs: allows itself its own
+/// `/proc/self`, sets `PR_SET_NO_NEW_PRIVS` and enforces `ruleset`, logging
+/// denials after the exec. It makes only syscalls and allocates nothing, so
+/// it is fit for `pre_exec`; the ruleset's descriptor closes on exec.
+pub fn confinement(ruleset: Ruleset) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+    move || {
+        #[cfg(target_os = "linux")]
+        // SAFETY: open and close take a valid C string and a descriptor
+        // this closure owns.
+        unsafe {
+            let fd = libc::open(c"/proc/self".as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let added = ruleset.add_path_beneath(std::os::fd::BorrowedFd::borrow_raw(fd), READ);
+            libc::close(fd);
+            added?;
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        landlock::restrict_self(
+            std::os::fd::AsRawFd::as_raw_fd(&ruleset),
+            landlock::RESTRICT_SELF_LOG_NEW_EXEC_ON,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -501,22 +611,13 @@ mod tests {
     }
 
     #[test]
-    fn a_nix_celld_gets_the_store_and_any_other_the_system_libraries() {
-        let nix = path_plan(Path::new("/nix/store/abc-celld/bin/celld"), &[], |_| None);
-        assert_eq!(
-            nix[..2],
-            [
-                Grant::new("/nix/store/abc-celld/bin/celld", READ_EXEC),
-                Grant::new("/nix/store", READ_EXEC)
-            ]
-        );
-        assert!(!paths(&nix).contains(&Path::new("/usr")));
-
-        let system = path_plan(Path::new("/usr/local/bin/celld"), &[], |_| None);
-        for path in ["/usr", "/lib", "/lib64"] {
-            assert!(system.contains(&Grant::new(path, READ_EXEC)), "{path}");
+    fn celld_runs_with_the_systems_programs_and_libraries() {
+        let plan = path_plan(Path::new("/opt/celld/bin/celld"), &[], |_| None);
+        assert_eq!(plan[0], Grant::new("/opt/celld/bin/celld", READ_EXEC));
+        for path in ["/nix/store", "/usr", "/lib", "/lib64", "/bin"] {
+            assert!(plan.contains(&Grant::new(path, READ_EXEC)), "{path}");
         }
-        assert!(!paths(&system).contains(&Path::new("/nix/store")));
+        assert!(!paths(&plan).contains(&Path::new("/opt")));
     }
 
     #[test]
@@ -545,7 +646,7 @@ mod tests {
             .iter()
             .filter(|grant| grant.access & ACCESS_FS_EXECUTE != 0)
             .collect();
-        assert_eq!(executable.len(), 4);
+        assert_eq!(executable.len(), 1 + LIBRARIES.len());
     }
 
     #[test]
@@ -604,6 +705,7 @@ mod tests {
             celld: celld.clone(),
             data_dir: data_dir.clone(),
             read_paths,
+            api_apps: vec![],
         };
         Sandbox::new(settings(vec![])).unwrap();
         let err = Sandbox::new(settings(vec![dir.path().to_path_buf()])).unwrap_err();
@@ -625,6 +727,7 @@ mod tests {
             celld,
             data_dir: data_dir.path().to_path_buf(),
             read_paths: vec![],
+            api_apps: vec![],
         })
         .unwrap();
         let err = sandbox.prepare().await.unwrap_err();
@@ -797,13 +900,14 @@ mod linux_tests {
             celld: std::env::current_exe().unwrap(),
             data_dir,
             read_paths: vec![],
+            api_apps: vec![],
         })
         .unwrap();
         let ruleset = sandbox
             .prepare()
             .await
             .unwrap()
-            .for_node(&node_dir, range.first)
+            .for_node("app", &node_dir, range.first)
             .unwrap();
         assert!(node_dir.join("tmp").is_dir());
         let in_child = |run: &dyn Fn() -> i32| in_restricted_child(&ruleset, run);
@@ -867,13 +971,14 @@ mod linux_tests {
             celld: celld.clone(),
             data_dir: dir.path().to_path_buf(),
             read_paths: vec![],
+            api_apps: vec![],
         })
         .unwrap();
         let ruleset = sandbox
             .prepare()
             .await
             .unwrap()
-            .for_node(&node_dir, range.first)
+            .for_node("app", &node_dir, range.first)
             .unwrap();
 
         for dir in ["watch", "assets"] {

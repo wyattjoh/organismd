@@ -437,7 +437,12 @@ fn wait_for_operator(daemon: &Daemon, command: &str) -> u32 {
         || {
             harness::child_pids(daemon.pid()).into_iter().find(|&pid| {
                 harness::process_args(pid)
-                    .is_some_and(|args| args.len() > 1 && args[0] == "celld" && args[1] == command)
+                    // organismd runs celld by its absolute path.
+                    .is_some_and(|args| {
+                        args.len() > 1
+                            && std::path::Path::new(&args[0]).file_name() == Some("celld".as_ref())
+                            && args[1] == command
+                    })
             })
         },
     )

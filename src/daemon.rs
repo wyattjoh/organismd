@@ -17,10 +17,11 @@ use tokio::sync::watch;
 use crate::api;
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
-use crate::config::{self, Config, Credentials};
+use crate::config::{self, Config, Credentials, SandboxMode};
 use crate::lease::Lease;
 use crate::public::{self, Public};
 use crate::registry::Registry;
+use crate::sandbox::{self, Sandbox, SandboxView};
 use crate::secrets::{self, Broker};
 use crate::state::Stacks;
 use crate::supervisor::Supervisor;
@@ -46,7 +47,35 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     }
     let config = Config::load(config_path)?;
     secrets::refuse_identity_env()?;
-    celld::check_version(&config.celld.version)?;
+    let celld_path = celld::locate()?;
+    let sandbox = match config.sandbox.mode {
+        SandboxMode::Landlock => Some(check_sandbox(&config, config_path, &celld_path)?),
+        SandboxMode::None => None,
+    };
+    // Under the sandbox, `celld version` runs confined as a Node is, so a
+    // host where celld can't run there refuses to start.
+    let check_dir = config.data_dir.join("sandbox-check");
+    let ruleset = match &sandbox {
+        Some((sandbox, _)) => Some(sandbox.prepare().await?.for_node(
+            "",
+            &check_dir,
+            config.celld.port_range.first,
+        )?),
+        None => None,
+    };
+    let checked = celld::check_version(&celld_path, &config.celld.version, ruleset).await;
+    let _ = std::fs::remove_dir_all(&check_dir);
+    checked?;
+    let sandbox_view = SandboxView {
+        mode: config.sandbox.mode,
+        abi: sandbox.as_ref().map(|(_, abi)| *abi),
+    };
+    match sandbox_view.abi {
+        Some(abi) => println!("organismd: every Node runs in its own Landlock domain (ABI {abi})"),
+        None => eprintln!(
+            "organismd: sandbox.mode is \"none\": Nodes run unconfined, with organismd's uid and everything it can reach"
+        ),
+    }
     let credentials = Credentials::from_env()?;
     let identity = config
         .secrets
@@ -84,14 +113,19 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     .await?;
     // From the moment the lease is taken, so a slow startup can't outlive it.
     let renewal = lease.spawn_renewal();
-    let served = serve(
-        &config,
-        credentials,
-        bucket.fenced(lease.fence()),
-        lease.clone(),
+    let celld = Celld::new(&config, celld_path, credentials)?;
+    let checked = Checked {
+        celld,
+        sandbox: sandbox_view,
         tailscaled,
         public,
         identity,
+    };
+    let served = serve(
+        &config,
+        checked,
+        bucket.fenced(lease.fence()),
+        lease.clone(),
     )
     .await;
     renewal.abort();
@@ -101,21 +135,33 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs the Organism while organismd holds the Bucket lease. The moment the
-/// lease's fence fires, in any phase, every Node of every App and
-/// `tailscaled` are killed at once, with no handoff, and no Node starts
-/// again.
-async fn serve(
-    config: &Config,
-    credentials: Credentials,
-    bucket: Bucket,
-    lease: Arc<Lease>,
+/// What [`run`] checked and built before it took the Bucket lease.
+struct Checked {
+    celld: Celld,
+    sandbox: SandboxView,
     tailscaled: Option<Arc<Tailscaled>>,
     public: Option<Arc<Public>>,
     identity: Option<age::x25519::Identity>,
+}
+
+/// Runs the Organism while organismd holds the Bucket lease. The moment the
+/// lease's fence fires, in any phase, every Node of every App, `tailscaled`,
+/// Pingap and `cloudflared` are killed at once, with no handoff, and no
+/// Node starts again.
+async fn serve(
+    config: &Config,
+    checked: Checked,
+    bucket: Bucket,
+    lease: Arc<Lease>,
 ) -> anyhow::Result<()> {
+    let Checked {
+        celld,
+        sandbox: sandbox_view,
+        tailscaled,
+        public,
+        identity,
+    } = checked;
     let fence = lease.fence();
-    let celld = Celld::new(config, credentials)?;
     let remote = match config.api.listen {
         Some(address) => {
             let token = config::api_token_from_env()?;
@@ -153,6 +199,21 @@ async fn serve(
         .map(|listener| listener.local_addr().map(|address| address.port()))
         .chain(config.loopback_endpoint_port().map(Ok))
         .collect::<std::io::Result<Vec<_>>>()?;
+    // With the ports as bound, so a kernel-picked API port is denied too.
+    let sandbox = match sandbox_view.mode {
+        SandboxMode::Landlock => Some(Sandbox::new(sandbox::Settings {
+            api_port: match &remote {
+                Some((listener, _)) => Some(listener.local_addr()?.port()),
+                None => None,
+            },
+            broker_port: match &broker_listener {
+                Some(listener) => Some(listener.local_addr()?.port()),
+                None => None,
+            },
+            ..sandbox_settings(config, celld.program())
+        })?),
+        SandboxMode::None => None,
+    };
     let supervisor = Arc::new(
         Supervisor::new(
             celld,
@@ -166,6 +227,7 @@ async fn serve(
         .with_organism_id(config.organism_id())
         .with_port_range(config.celld.port_range)
         .with_reserved_ports(reserved)
+        .with_sandbox(sandbox, sandbox_view)
         .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
         .with_tailscale(tailscaled.clone())
         .with_public(public.clone()),
@@ -321,6 +383,62 @@ async fn serve(
     let _ = std::fs::remove_file(&config.api.socket);
     lease.check()?;
     served
+}
+
+/// What every Node's sandbox is built from, with the configured listener
+/// ports; [`serve`] replaces them with the bound ones.
+fn sandbox_settings(config: &Config, celld: &Path) -> sandbox::Settings {
+    let fixed = |address: Option<std::net::SocketAddr>| {
+        address
+            .map(|address| address.port())
+            .filter(|port| *port != 0)
+    };
+    sandbox::Settings {
+        port_range: config.celld.port_range,
+        api_port: fixed(config.api.listen),
+        broker_port: fixed(config.secrets.as_ref().map(|secrets| secrets.listen)),
+        s3_port: config.loopback_endpoint_port(),
+        celld: celld.to_path_buf(),
+        data_dir: config.data_dir.clone(),
+        read_paths: config.sandbox.read_paths.clone(),
+        api_apps: config.sandbox.api_apps.clone(),
+    }
+}
+
+/// Refuses to start a sandbox this host can't keep: no Landlock ABI 9, a
+/// `celld.portRange` the kernel hands out as source ports, a grant that
+/// holds `dataDir` or one of organismd's credentials. Returns the sandbox
+/// as configured and the kernel's ABI.
+fn check_sandbox(
+    config: &Config,
+    config_path: &Path,
+    celld: &Path,
+) -> anyhow::Result<(Sandbox, u32)> {
+    let abi = sandbox::check_abi()?;
+    sandbox::check_ephemeral(config.celld.port_range)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config.data_dir)
+        .with_context(|| format!("create dataDir {}", config.data_dir.display()))?;
+    let sandbox = Sandbox::new(sandbox_settings(config, celld))?;
+    let identity = config.secrets.as_ref().and_then(secrets::identity_file);
+    let token = config
+        .public
+        .as_ref()
+        .map(|public| public.tunnel_token_file.clone());
+    let private = [
+        ("organismd's config", Some(config_path.to_path_buf())),
+        ("the secrets identity", identity),
+        ("the Cloudflare Tunnel token", token),
+        ("the API socket", Some(config.api.socket.clone())),
+    ];
+    for (what, path) in private {
+        if let Some(path) = path {
+            sandbox.check_private(what, &path)?;
+        }
+    }
+    Ok((sandbox, abi))
 }
 
 async fn stopped(mut stopping: watch::Receiver<bool>) {

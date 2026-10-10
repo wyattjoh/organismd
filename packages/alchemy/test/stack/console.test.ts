@@ -14,7 +14,9 @@ import {
   unique,
 } from "./harness.ts";
 
-const name = unique("console-live");
+// Fixed, since the runner names it in `sandbox.apiApps` so its Node may
+// reach the API; each pass runs on an Organism of its own.
+const name = "console-live";
 const worker = path.resolve(import.meta.dirname, "../../../console/src/worker.ts");
 const site = stack({
   "alchemy.run.ts": `

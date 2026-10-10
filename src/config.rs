@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -43,6 +43,36 @@ pub struct Config {
     /// unset means no App may ask for one.
     #[serde(default)]
     pub public: Option<PublicConfig>,
+    /// How every Node is confined.
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
+}
+
+/// How every Node is confined (ADR 0011).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SandboxConfig {
+    #[serde(default)]
+    pub mode: SandboxMode,
+    /// More paths every Node may read, for a host whose celld needs one the
+    /// sandbox doesn't grant.
+    #[serde(default)]
+    pub read_paths: Vec<PathBuf>,
+    /// The Apps whose Nodes may connect to the TCP API, such as the
+    /// console; every other Node is denied its port.
+    #[serde(default)]
+    pub api_apps: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SandboxMode {
+    /// Every Node runs in its own Landlock domain; organismd refuses to
+    /// start without Landlock ABI 9.
+    #[default]
+    Landlock,
+    /// Nodes run unconfined, with organismd's uid and all it can reach.
+    None,
 }
 
 #[derive(Clone, Debug, Deserialize)]

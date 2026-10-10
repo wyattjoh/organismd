@@ -8,6 +8,7 @@ use serde::Serialize;
 use super::{AppView, Supervisor};
 use crate::celld::Node;
 use crate::public::PublicView;
+use crate::sandbox::SandboxView;
 use crate::tailscale::TailscaleView;
 
 #[derive(Serialize)]
@@ -20,6 +21,8 @@ pub struct Status {
     pub tailscale: TailscaleView,
     /// The public endpoint, Pingap and `cloudflared`.
     pub public: PublicView,
+    /// How every Node is confined.
+    pub sandbox: SandboxView,
 }
 
 #[derive(Serialize)]
@@ -90,6 +93,7 @@ impl Supervisor {
                 Some(public) => public.view(),
                 None => PublicView::disabled(),
             },
+            sandbox: self.sandbox_view,
         }
     }
 }

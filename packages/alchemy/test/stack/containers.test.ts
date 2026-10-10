@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { appFor, expectSuccess, serve, keys, object, stack, stackSource } from "./harness.ts";
+import { api, appFor, expectSuccess, serve, keys, object, stack, stackSource } from "./harness.ts";
 
 // A deploy pulls the image and starts Nodes; a first request starts the
 // container.
@@ -65,6 +65,19 @@ const engineReachable = (test: string) => {
 };
 
 /**
+ * Whether the Organism confines its Nodes, which can't run containers yet;
+ * says why the test skips when it does.
+ */
+const sandboxed = async (test: string) => {
+  const { body } = await api("GET", "/status");
+  if (body.sandbox?.mode !== "landlock") {
+    return false;
+  }
+  console.warn(`SKIPPED ${test}: the Organism's Nodes run under sandbox.mode "landlock"`);
+  return true;
+};
+
+/**
  * celld's warning when a Node can't fence its container bridges, after which
  * no container starts on it.
  */
@@ -121,9 +134,11 @@ describe("a stock Container Durable Object", () => {
   test(
     "answers on its Node's port, and a changed image tag redeploys",
     async () => {
-      if (!engineReachable(name)) {
+      if (!engineReachable(name) || (await sandboxed(name))) {
         if (process.env.ORGANISM_REQUIRE_CONTAINER_SERVING) {
-          throw new Error("container serving is required but the engine is unreachable");
+          throw new Error(
+            "container serving is required, but this Organism can't serve containers",
+          );
         }
         return;
       }

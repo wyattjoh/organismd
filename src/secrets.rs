@@ -92,6 +92,15 @@ pub fn load_identity(settings: &SecretsConfig) -> anyhow::Result<age::x25519::Id
     read_identity(&path)
 }
 
+/// The file the identity is read from, when one is configured.
+pub fn identity_file(settings: &SecretsConfig) -> Option<PathBuf> {
+    identity_path(
+        settings.identity_file.as_deref(),
+        env::var_os("CREDENTIALS_DIRECTORY"),
+    )
+    .ok()
+}
+
 /// Where the identity is read from: the configured file, else the systemd
 /// credential.
 fn identity_path(

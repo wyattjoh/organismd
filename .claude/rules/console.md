@@ -12,3 +12,5 @@ Reuse `src/api.ts`'s public status/config projections before broadcasting, and v
 Use `src/connection.ts` for the single browser connection and `src/data.ts` for React subscriptions. Match the production protocol in Vite's fixture WebSocket handler. Keep Bun tests under `src/*.test.ts`; `worker.test.ts` verifies the real Worker/DO bundle. `stack.test.ts` compiles `alchemy.run.ts` in local mode and asserts the console App asks for no public endpoint. The deployed celld path is covered by `packages/alchemy/test/stack/console.test.ts`, which requires the integration harness (see [integration-tests.md](integration-tests.md)).
 
 Run `bun install --cwd packages --frozen-lockfile`, then console `format`, `lint`, `typecheck`, `test` and `build` through its package scripts. Typecheck includes the Worker, Durable Object and stack, not only the SPA.
+
+Under the Landlock Node sandbox the console's Node can reach organismd's TCP API only when the daemon config names its App in `sandbox.apiApps`; the stack runner names `console-live`, the fixed App name `test/stack/console.test.ts` deploys.

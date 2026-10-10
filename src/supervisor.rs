@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use object_store::UpdateVersion;
 use serde::Serialize;
 use tokio::process::Child;
@@ -27,11 +27,12 @@ use tokio_util::sync::CancellationToken;
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
-use crate::config::{BLOCK_PORTS, Budget, PortRange};
+use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::log_line;
 use crate::public::{AppPublicView, Public, Route};
 use crate::registry::{Record, Registry};
+use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
 use crate::tailscale::{AppService, ServiceView, Tailscaled};
@@ -118,6 +119,9 @@ pub struct Supervisor {
     created: AtomicU64,
     /// organismd's tailnet node, when it runs one.
     tailscale: Option<Arc<Tailscaled>>,
+    /// Confines every Node; `None` with `sandbox.mode` `none`.
+    sandbox: Option<Sandbox>,
+    sandbox_view: SandboxView,
     /// The config's `public` section, when Apps may have public hostnames.
     public: Option<Arc<Public>>,
 }
@@ -305,6 +309,8 @@ pub struct NodeView {
     pub uptime_seconds: Option<u64>,
     /// Set while organismd waits out a backoff before restarting the Node.
     pub backoff: Option<BackoffView>,
+    /// Whether the Node runs in its own Landlock domain.
+    pub sandboxed: bool,
     /// What celld itself reports about the Node. Only status reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub celld: Option<status::CelldView>,
@@ -351,6 +357,11 @@ impl Supervisor {
             cleanup_stop: CancellationToken::new(),
             created: AtomicU64::new(0),
             tailscale: None,
+            sandbox: None,
+            sandbox_view: SandboxView {
+                mode: SandboxMode::None,
+                abi: None,
+            },
             public: None,
         }
     }
@@ -378,6 +389,24 @@ impl Supervisor {
     pub fn with_organism_id(mut self, id: String) -> Self {
         self.organism_id = id;
         self
+    }
+
+    /// Confines every Node in its own Landlock domain, and reports `view`
+    /// in status.
+    pub fn with_sandbox(mut self, sandbox: Option<Sandbox>, view: SandboxView) -> Self {
+        self.sandbox = sandbox;
+        self.sandbox_view = view;
+        self
+    }
+
+    /// A fresh base ruleset for a Node about to start, built before the
+    /// `apps` lock is taken, since it takes tens of thousands of syscalls;
+    /// `None` when Nodes run unconfined.
+    async fn sandbox_base(&self) -> anyhow::Result<Option<BaseRuleset>> {
+        match &self.sandbox {
+            Some(sandbox) => sandbox.prepare().await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Reports the tailnet node in status, gives each live App a Tailscale
@@ -471,9 +500,12 @@ impl Supervisor {
             },
             Err(error) => return Err(Error::Internal(error)),
         };
+        // Built before the record is written, so a sandbox that can't be
+        // built leaves nothing to undo.
+        let base = self.sandbox_base().await.map_err(Error::Internal)?;
         let stored = self.write_record(&record, claim.as_ref(), fallback).await?;
         let started = self
-            .start(record.clone(), true)
+            .start(record.clone(), true, base)
             .map(|view| self.with_service(view));
         match &started {
             Ok(_) => {
@@ -551,12 +583,13 @@ impl Supervisor {
                 }
                 continue;
             }
+            let base = self.sandbox_base().await;
             let mut apps = self.apps.lock().unwrap();
             if self.closing.load(Ordering::SeqCst) {
                 return;
             }
             // Retried like a Node that failed to restart.
-            if !self.restore_node(&mut apps, &name) {
+            if !self.restore_node(&mut apps, &name, base) {
                 self.retry_start(name.clone(), apps[&name].created);
             }
         }
@@ -566,7 +599,12 @@ impl Supervisor {
     /// Starts the Nodes of the App its record names and tracks them. A
     /// `fresh` App starts from nothing; a restored one keeps its Nodes' data
     /// directories.
-    fn start(self: &Arc<Self>, record: Record, fresh: bool) -> Result<AppView, Error> {
+    fn start(
+        self: &Arc<Self>,
+        record: Record,
+        fresh: bool,
+        base: Option<BaseRuleset>,
+    ) -> Result<AppView, Error> {
         let name = record.app.name.clone();
         let mut apps = self.apps.lock().unwrap();
         self.refuse_while_closing()?;
@@ -581,7 +619,7 @@ impl Supervisor {
         }
         apps.insert(name.clone(), Entry::new(record));
         self.changed.notify_one();
-        match self.start_node(&mut apps, &name) {
+        match self.start_node(&mut apps, &name, Ok(base)) {
             Ok(()) => Ok(apps[&name].view()),
             Err(error) => {
                 apps.remove(&name);
@@ -590,17 +628,28 @@ impl Supervisor {
         }
     }
 
-    /// Starts the Node of an App tracked without one.
+    /// Starts the Node of an App tracked without one, confined by `base`
+    /// ([`Self::sandbox_base`]).
     fn start_node(
         self: &Arc<Self>,
         apps: &mut BTreeMap<String, Entry>,
         name: &str,
+        base: anyhow::Result<Option<BaseRuleset>>,
     ) -> Result<(), Error> {
         let entry = &apps[name];
         let port = entry.port;
         let node = Arc::new(
-            self.spawn_node(apps, &entry.app, entry.generation, 0, Placement::Keep(port))
-                .map_err(|error| start_failed(name, error))?,
+            base.and_then(|base| {
+                self.spawn_node(
+                    apps,
+                    &entry.app,
+                    entry.generation,
+                    0,
+                    Placement::Keep(port),
+                    base,
+                )
+            })
+            .map_err(|error| start_failed(name, error))?,
         );
         let entry = apps.get_mut(name).expect("tracked");
         entry.node = Some(node.clone());
@@ -623,8 +672,13 @@ impl Supervisor {
     /// Starts the Node of the restored App `name`, reporting either way. One
     /// that fails stays tracked without a Node, with the error in status;
     /// returns whether it started.
-    fn restore_node(self: &Arc<Self>, apps: &mut BTreeMap<String, Entry>, name: &str) -> bool {
-        let Err(error) = self.start_node(apps, name) else {
+    fn restore_node(
+        self: &Arc<Self>,
+        apps: &mut BTreeMap<String, Entry>,
+        name: &str,
+        base: anyhow::Result<Option<BaseRuleset>>,
+    ) -> bool {
+        let Err(error) = self.start_node(apps, name, base) else {
             println!("organismd: restored App {name}");
             return true;
         };
@@ -650,6 +704,7 @@ impl Supervisor {
                 if supervisor.registry.fence().is_cancelled() {
                     return;
                 }
+                let base = supervisor.sandbox_base().await;
                 let mut apps = supervisor.apps.lock().unwrap();
                 if supervisor.closing.load(Ordering::SeqCst) {
                     return;
@@ -662,7 +717,7 @@ impl Supervisor {
                 if !waiting {
                     return;
                 }
-                if supervisor.restore_node(&mut apps, &name) {
+                if supervisor.restore_node(&mut apps, &name, base) {
                     drop(apps);
                     supervisor.changed.notify_one();
                     supervisor.publish_services();
@@ -1536,6 +1591,7 @@ impl Supervisor {
                 let Some(supervisor) = weak.upgrade() else {
                     return;
                 };
+                let base = supervisor.sandbox_base().await;
                 let mut apps = supervisor.apps.lock().unwrap();
                 if !supervisor.holds(&apps, &app, &node) {
                     return;
@@ -1550,13 +1606,17 @@ impl Supervisor {
                     (false, false) => Placement::Keep(port),
                 };
                 let config = &apps[&app].app;
-                match supervisor.spawn_node(
-                    &apps,
-                    config,
-                    node.generation,
-                    node.restarts + 1,
-                    placement,
-                ) {
+                let spawned = base.and_then(|base| {
+                    supervisor.spawn_node(
+                        &apps,
+                        config,
+                        node.generation,
+                        node.restarts + 1,
+                        placement,
+                        base,
+                    )
+                });
+                match spawned {
                     Ok(replacement) => {
                         let message = match port_restarts {
                             0 if replacement.public == node.public => {
@@ -1648,7 +1708,9 @@ impl Supervisor {
 
     /// Starts a Node of the tracked App `app` at `generation`, with that
     /// config, the App's or a Roll's, and its share of the host, on its
-    /// generation's slot of the App's block as `placement` allows.
+    /// generation's slot of the App's block as `placement` allows, confined
+    /// by `base` with the Node's own rules added. A Node never starts
+    /// unconfined while the sandbox is on.
     fn spawn_node(
         &self,
         apps: &BTreeMap<String, Entry>,
@@ -1656,9 +1718,16 @@ impl Supervisor {
         generation: u64,
         restarts: u32,
         placement: Placement,
+        base: Option<BaseRuleset>,
     ) -> anyhow::Result<Node> {
         let node = generation.to_string();
         let (public, operator) = self.node_ports(apps, &app.name, generation, placement)?;
+        let data_dir = self.node_dir(&app.name, generation);
+        let sandbox = match (&self.sandbox, base) {
+            (None, _) => None,
+            (Some(_), Some(base)) => Some(base.for_node(&app.name, &data_dir, public.port())?),
+            (Some(_), None) => bail!("the sandbox has no ruleset for the Node"),
+        };
         let mut node = self.celld.spawn(NodeSpec {
             app: app.name.clone(),
             // Stable across restarts, so celld can reload cleanly, and unique
@@ -1668,8 +1737,9 @@ impl Supervisor {
             bucket: self.fleet_bucket(&app.name),
             public,
             operator,
-            data_dir: self.node_dir(&app.name, generation),
+            data_dir,
             env: self.node_env(apps, app)?,
+            sandbox,
             name: node,
         })?;
         node.restarts = restarts;
@@ -1989,6 +2059,7 @@ impl Entry {
                         remaining_ms: at.saturating_duration_since(Instant::now()).as_millis()
                             as u64,
                     }),
+                    sandboxed: node.sandboxed,
                     celld: None,
                 })
                 .collect(),
@@ -2140,7 +2211,7 @@ mod port_tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Supervisor::new(
-            Celld::new(&config, credentials).unwrap(),
+            Celld::new(&config, PathBuf::from("celld"), credentials).unwrap(),
             bucket.clone(),
             config.bucket.clone(),
             config.data_dir.clone(),
@@ -2260,7 +2331,7 @@ mod cleanup_tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Arc::new(Supervisor::new(
-            Celld::new(&config, credentials).unwrap(),
+            Celld::new(&config, PathBuf::from("celld"), credentials).unwrap(),
             bucket.clone(),
             config.bucket.clone(),
             config.data_dir.clone(),

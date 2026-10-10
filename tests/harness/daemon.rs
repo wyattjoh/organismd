@@ -68,6 +68,12 @@ pub struct DaemonConfig {
     pub tailscale: Option<Value>,
     /// The config's `public` section; unset leaves it out.
     pub public: Option<Value>,
+    /// `sandbox.mode`; unset takes [`super::sandbox_mode`].
+    pub sandbox: Option<String>,
+    /// `sandbox.readPaths`.
+    pub sandbox_read_paths: Vec<PathBuf>,
+    /// `sandbox.apiApps`.
+    pub sandbox_api_apps: Vec<String>,
     /// The data directory; unset gives each daemon a fresh one. Pin it
     /// across a restart to keep Node and tailnet state.
     pub data_dir: Option<PathBuf>,
@@ -95,6 +101,9 @@ impl Default for DaemonConfig {
             log_file: None,
             tailscale: None,
             public: None,
+            sandbox: None,
+            sandbox_read_paths: Vec::new(),
+            sandbox_api_apps: Vec::new(),
             data_dir: None,
         }
     }
@@ -286,6 +295,11 @@ impl Harness {
         if let Some(public) = &config.public {
             body["public"] = public.clone();
         }
+        body["sandbox"] = json!({
+            "mode": config.sandbox.clone().unwrap_or_else(super::sandbox_mode),
+            "readPaths": config.sandbox_read_paths,
+            "apiApps": config.sandbox_api_apps,
+        });
         let text = format!("// Written by the integration harness.\n{body:#}\n");
         std::fs::write(&path, text).expect("write the daemon config");
 

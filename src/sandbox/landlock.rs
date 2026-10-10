@@ -5,6 +5,10 @@
 //! Linux v7.2 (Landlock ABI 10), and cover what ABI 9 (Linux 7.1) offers;
 //! ABI 10's UDP rights and quiet rules are left out. Elsewhere than Linux
 //! every call fails with [`io::ErrorKind::Unsupported`].
+#![allow(
+    dead_code,
+    reason = "mirrors the whole UAPI header; the Node policy uses part of it"
+)]
 
 use std::fmt;
 use std::io;

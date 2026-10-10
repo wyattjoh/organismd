@@ -24,7 +24,8 @@ pub use celld::GatedCelld;
 pub use daemon::{Daemon, DaemonConfig, HttpResponse, http_get, try_http_get};
 #[allow(unused_imports)]
 pub use process::{
-    child_pids, process_alive, process_args, process_environ, process_state, signal,
+    child_pids, process_alive, process_args, process_environ, process_no_new_privs, process_state,
+    signal,
 };
 #[allow(unused_imports)]
 pub use proxy::Proxy;
@@ -198,6 +199,40 @@ pub fn wait_until<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> O
         }
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The kernel's Landlock ABI, when it has Landlock.
+pub fn landlock_abi() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        const LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+        const VERSION: libc::c_uint = 1;
+        // SAFETY: with a null attribute, a size of 0 and the version flag the
+        // call only reports the ABI.
+        let abi = unsafe {
+            libc::syscall(
+                LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                VERSION,
+            )
+        };
+        u32::try_from(abi).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// The `sandbox.mode` test daemons run with: `ORGANISM_TEST_SANDBOX` when
+/// set, else `landlock` on a kernel with Landlock ABI 9, else `none`.
+pub fn sandbox_mode() -> String {
+    if let Ok(mode) = std::env::var("ORGANISM_TEST_SANDBOX") {
+        return mode;
+    }
+    match landlock_abi() {
+        Some(abi) if abi >= 9 => "landlock".to_string(),
+        _ => "none".to_string(),
     }
 }
 

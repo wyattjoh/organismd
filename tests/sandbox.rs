@@ -1,0 +1,256 @@
+//! Nodes confined by the Landlock sandbox (ADR 0011): a Worker reaches what
+//! it needs, the secret broker and the outside world, but not another App's
+//! Nodes or organismd's TCP API, and a sandboxed App still Rolls and
+//! restarts. The tests need Landlock ABI 9 and skip, saying so, without it;
+//! `ORGANISM_REQUIRE_SANDBOX=1` makes a skip a failure.
+
+mod harness;
+
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::time::Duration;
+
+use age::secrecy::ExposeSecret as _;
+use harness::{
+    Daemon, DaemonConfig, Harness, counter, free_port, process_no_new_privs, signal, try_http_get,
+    wait_until,
+};
+use serde_json::{Value, json};
+
+const NODE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether this host can run the sandbox; says why a test skips when it
+/// can't, and fails it when `ORGANISM_REQUIRE_SANDBOX` is set.
+fn sandbox_available(test: &str) -> bool {
+    let abi = harness::landlock_abi();
+    if abi.is_some_and(|abi| abi >= 9) {
+        return true;
+    }
+    let why = match abi {
+        Some(abi) => format!("the kernel has Landlock ABI {abi}, older than 9"),
+        None => "the kernel has no Landlock".to_string(),
+    };
+    assert!(
+        std::env::var_os("ORGANISM_REQUIRE_SANDBOX").is_none(),
+        "{test}: the sandbox is required, but {why}"
+    );
+    println!("SKIPPED {test}: {why}");
+    false
+}
+
+fn sandboxed(harness: &Harness, bucket: &harness::TestBucket, config: DaemonConfig) -> Daemon {
+    harness.daemon_with(
+        bucket,
+        DaemonConfig {
+            sandbox: Some("landlock".to_string()),
+            ..config
+        },
+    )
+}
+
+/// A Worker that fetches the URL in its `url` query parameter and answers
+/// `reached <status>`, or `failed <error>` when the fetch fails.
+fn probe() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+export default {
+  async fetch(request) {
+    const url = new URL(request.url).searchParams.get("url");
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      return new Response(`reached ${response.status}`);
+    } catch (error) {
+      return new Response(`failed ${error}`);
+    }
+  },
+};
+"#,
+        },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+/// What App `app`'s probe answers when it fetches `url`.
+fn probe_from(daemon: &Daemon, app: &str, url: &str) -> String {
+    let encoded: String = url
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect();
+    let (status, body) = daemon.app_get(app, &format!("/?url={encoded}"));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    body
+}
+
+/// A plain HTTP server outside organismd, answering `outside` to every
+/// request, on a port outside `celld.portRange`.
+fn outside_listener() -> u16 {
+    let port = free_port();
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\noutside",
+            );
+        }
+    });
+    port
+}
+
+fn only_node(app: &Value) -> &Value {
+    let nodes = app["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{app}");
+    &nodes[0]
+}
+
+#[test]
+fn a_worker_reaches_the_broker_and_the_outside_but_no_other_app_or_the_api() {
+    if !sandbox_available("a_worker_reaches_the_broker_and_the_outside_but_no_other_app_or_the_api")
+    {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = sandboxed(
+        &harness,
+        &bucket,
+        DaemonConfig {
+            api_token: Some("token".to_string()),
+            // Only beta's Nodes may reach the API.
+            sandbox_api_apps: vec!["beta".to_string()],
+            secrets_identity: Some(
+                age::x25519::Identity::generate()
+                    .to_string()
+                    .expose_secret()
+                    .to_string(),
+            ),
+            ..DaemonConfig::default()
+        },
+    );
+    let a = daemon.create_app("alpha");
+    let b = daemon.create_app("beta");
+    daemon.commit_artifact("alpha", probe());
+    daemon.commit_artifact("beta", probe());
+    for app in [&a, &b] {
+        let node = only_node(app);
+        assert_eq!(node["sandboxed"], true, "{app}");
+        let pid = node["pid"].as_u64().unwrap() as u32;
+        assert_eq!(process_no_new_privs(pid), Some(true), "{app}");
+    }
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(status["sandbox"]["mode"], "landlock", "{status}");
+    assert!(status["sandbox"]["abi"].as_u64().unwrap() >= 9, "{status}");
+
+    // The outside world and the broker answer the Worker.
+    let outside = outside_listener();
+    let body = probe_from(&daemon, "alpha", &format!("http://127.0.0.1:{outside}/"));
+    assert_eq!(body, "reached 200");
+    let broker = daemon.broker.expect("the daemon brokers secrets");
+    let body = probe_from(
+        &daemon,
+        "alpha",
+        &format!("http://{broker}/apps/alpha/secrets"),
+    );
+    assert_eq!(body, "reached 401", "the broker answers, refusing no token");
+
+    // Another App's Node answers the test, but not the Worker, on either
+    // of its ports; nor does organismd's TCP API.
+    let beta_port = b["port"].as_u64().unwrap() as u16;
+    let response = try_http_get(
+        &format!("127.0.0.1:{beta_port}"),
+        "beta.test",
+        "/?url=http://127.0.0.1:1/",
+        Some(NODE_TIMEOUT),
+    )
+    .unwrap();
+    assert_eq!(response.status, 200, "beta's Node serves the test");
+    let remote = daemon.remote.expect("the daemon serves its TCP API");
+    for target in [
+        format!("http://127.0.0.1:{beta_port}/"),
+        format!("http://127.0.0.1:{}/", beta_port + 1),
+        format!("http://{remote}/status"),
+    ] {
+        let body = probe_from(&daemon, "alpha", &target);
+        assert!(body.starts_with("failed"), "{target}: {body}");
+    }
+    // An App `sandbox.apiApps` names reaches the API, which still wants
+    // its bearer token.
+    let body = probe_from(&daemon, "beta", &format!("http://{remote}/status"));
+    assert_eq!(body, "reached 401");
+}
+
+#[test]
+fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
+    if !sandbox_available("a_sandboxed_app_rolls_and_restarts_with_its_durable_objects") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = sandboxed(&harness, &bucket, DaemonConfig::default());
+    daemon.create_app("steady");
+    daemon.commit_artifact("steady", counter());
+    let count = |daemon: &Daemon| -> u64 {
+        let (status, body) = daemon.app_get("steady", "/?name=counter-0");
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        body.trim().parse().unwrap()
+    };
+    for expected in 1..=2 {
+        assert_eq!(count(&daemon), expected);
+    }
+
+    // A Roll hands the Durable Object to the next generation's Node, in
+    // the block's other slot and its own sandbox.
+    let (status, rolled) = daemon.request(
+        "PATCH",
+        "/apps/steady",
+        Some(json!({ "env": { "ROLLED": "yes" } })),
+    );
+    assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
+    let node = only_node(&rolled);
+    assert_eq!(node["generation"], 1, "{rolled}");
+    assert_eq!(node["sandboxed"], true, "{rolled}");
+    assert_eq!(count(&daemon), 3);
+
+    // A crash restart starts the Node again, confined, with its state.
+    let pid = node["pid"].as_u64().unwrap();
+    signal(pid as u32, libc::SIGKILL);
+    let restarted = wait_until("the Node to restart", NODE_TIMEOUT, || {
+        let (_, app) = daemon.request("GET", "/apps/steady", None);
+        let node = only_node(&app).clone();
+        (node["pid"] != pid && node["running"] == true && node["internalPort"].is_u64())
+            .then_some(node)
+    });
+    assert_eq!(restarted["sandboxed"], true, "{restarted}");
+    let restarted_pid = restarted["pid"].as_u64().unwrap() as u32;
+    assert_eq!(process_no_new_privs(restarted_pid), Some(true));
+    assert_eq!(count(&daemon), 4);
+}
+
+#[test]
+fn an_unconfined_organism_says_so() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            sandbox: Some("none".to_string()),
+            ..DaemonConfig::default()
+        },
+    );
+    let app = daemon.create_app("loose");
+    assert_eq!(only_node(&app)["sandboxed"], false, "{app}");
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(status["sandbox"], json!({ "mode": "none", "abi": null }));
+    let printed = daemon.organismctl(&["status"]);
+    let printed = String::from_utf8_lossy(&printed.stdout);
+    assert!(printed.contains("Sandbox: none (warning"), "{printed}");
+    assert!(daemon.logs().contains("sandbox.mode is \"none\""));
+}

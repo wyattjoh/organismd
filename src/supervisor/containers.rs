@@ -20,6 +20,12 @@ impl Supervisor {
         let Some(needed) = artifact.container_memory_mb() else {
             return Ok(());
         };
+        // A confined Node can't reach the container engine's socket.
+        if self.sandbox.is_some() {
+            return Err(Error::Conflict(format!(
+                "App {name}'s Worker declares containers, which Nodes can't run under sandbox.mode \"landlock\" yet; deploy it to an Organism with sandbox.mode \"none\""
+            )));
+        }
         let memory = {
             let apps = self.apps.lock().unwrap();
             let entry = apps.get(name).ok_or_else(|| not_found(name))?;

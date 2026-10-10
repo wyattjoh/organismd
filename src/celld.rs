@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,7 @@ use tokio::sync::watch;
 
 use crate::config::{Config, Credentials};
 use crate::log::{log_line, pass_through};
+use crate::sandbox::landlock::Ruleset;
 
 mod container_env;
 mod process_group;
@@ -170,7 +172,7 @@ pub fn check_operator_args(args: &[String]) -> Result<(), String> {
 
 /// Makes the child die with organismd and live in its own process group, so
 /// only organismd decides when it stops.
-fn supervise(command: &mut Command) {
+fn supervise(command: &mut Command, sandbox: Option<Ruleset>) {
     // A terminal's Ctrl-C reaches its whole foreground process group. A
     // child in its own group is stopped only by organismd, which picks the
     // path that suits it.
@@ -194,6 +196,15 @@ fn supervise(command: &mut Command) {
             Ok(())
         });
     }
+    // After the parent-death signal, so a Node organismd lost dies however
+    // it was confined. Never reached off Linux: organismd refuses to start
+    // with `sandbox.mode` `landlock` there.
+    if let Some(ruleset) = sandbox {
+        // SAFETY: the closure makes only syscalls and allocates nothing.
+        unsafe {
+            command.pre_exec(crate::sandbox::confinement(ruleset));
+        }
+    }
 }
 
 /// The [`INHERITED_ENV`] variables set in organismd's own environment, with
@@ -204,12 +215,28 @@ pub(crate) fn inherited_env() -> impl Iterator<Item = (&'static str, OsString)> 
         .filter_map(|key| Some((*key, std::env::var_os(key)?)))
 }
 
-/// `celld` with none of organismd's environment but [`INHERITED_ENV`]; the
-/// caller adds everything else explicitly.
-fn celld_command() -> Command {
-    let mut command = Command::new("celld");
+/// `program`, celld, with none of organismd's environment but
+/// [`INHERITED_ENV`]; the caller adds everything else explicitly.
+fn celld_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
     command.env_clear().envs(inherited_env());
     command
+}
+
+/// celld's absolute path, found on `PATH` with its symlinks resolved, so
+/// organismd checks, confines and runs that one binary.
+pub fn locate() -> anyhow::Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .map(|dir| dir.join("celld"))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+        })
+        .context("find celld on PATH; is celld installed?")?;
+    found
+        .canonicalize()
+        .with_context(|| format!("resolve celld at {}", found.display()))
 }
 
 /// A Node's memory limit, in MB: its share of the host's memory budget.
@@ -248,11 +275,28 @@ pub fn controlled_env(key: &str) -> bool {
 
 /// Refuses to run against any celld but the pinned release, because the
 /// operator HTTP API organismd relies on is alpha (ADR 0001).
-pub fn check_version(pinned: &str) -> anyhow::Result<()> {
-    let output = std::process::Command::new("celld")
-        .arg("version")
+pub async fn check_version(
+    program: &Path,
+    pinned: &str,
+    sandbox: Option<Ruleset>,
+) -> anyhow::Result<()> {
+    let mut command = celld_command(program);
+    command.arg("version").stdin(Stdio::null());
+    // Confined as a Node is, so a host where celld can't run in the sandbox
+    // refuses to start rather than failing every Node.
+    let confined = sandbox.is_some();
+    supervise(&mut command, sandbox);
+    let output = command
         .output()
-        .context("run `celld version`; is celld on PATH?")?;
+        .await
+        .with_context(|| format!("run `{} version`", program.display()))?;
+    if !output.status.success() && confined {
+        bail!(
+            "`celld version` failed in the sandbox ({}): {}; check `journalctl -k` for Landlock denials and add what celld needs to sandbox.readPaths, or set sandbox.mode to \"none\"",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
     if !output.status.success() {
         bail!(
             "`celld version` failed ({}): {}",
@@ -277,6 +321,8 @@ pub fn check_version(pinned: &str) -> anyhow::Result<()> {
 
 /// Spawns and stops Nodes for one Organism.
 pub struct Celld {
+    /// celld's absolute path ([`locate`]).
+    program: PathBuf,
     endpoint: Option<String>,
     region: String,
     credentials: Credentials,
@@ -303,10 +349,17 @@ pub struct NodeSpec {
     pub data_dir: PathBuf,
     /// The App's own environment for the Node, on top of what organism sets.
     pub env: Vec<(String, String)>,
+    /// The Node's Landlock ruleset, which it enforces on itself before it
+    /// execs celld; `None` runs it unconfined (`sandbox.mode` `none`).
+    pub sandbox: Option<Ruleset>,
 }
 
 impl Celld {
-    pub fn new(config: &Config, credentials: Credentials) -> anyhow::Result<Self> {
+    pub fn new(
+        config: &Config,
+        program: PathBuf,
+        credentials: Credentials,
+    ) -> anyhow::Result<Self> {
         let shutdown_ms = match std::env::var("CELLD_SHUTDOWN_TOTAL_MS") {
             Ok(value) => value
                 .parse()
@@ -314,6 +367,7 @@ impl Celld {
             Err(_) => DEFAULT_SHUTDOWN_TOTAL_MS,
         };
         Ok(Self {
+            program,
             endpoint: config.endpoint.clone(),
             region: config.region.clone(),
             credentials,
@@ -324,11 +378,16 @@ impl Celld {
         })
     }
 
+    /// celld's absolute path, which every celld process runs.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
     /// Runs `celld deploy --json` on the project in `project`, writing a new
     /// Deployment into the Fleet `bucket` (`<bucket>/<app>`), and returns its
     /// Version.
     pub async fn deploy(&self, project: &Path, bucket: &str) -> anyhow::Result<String> {
-        let mut command = celld_command();
+        let mut command = celld_command(&self.program);
         command.arg("deploy").arg(project).args([
             "--bucket",
             bucket,
@@ -345,7 +404,7 @@ impl Celld {
             .stdin(Stdio::null());
         // Its own process group, so a timeout or a cancelled Commit also
         // stops the engine CLI pulls and saves it runs.
-        supervise(&mut command);
+        supervise(&mut command, None);
         let output = process_group::output(command, self.deploy_timeout)
             .await
             .context("run celld deploy")?
@@ -379,7 +438,7 @@ impl Celld {
     /// output piped. The process leads its own process group and is killed
     /// if the returned child is dropped before it exits.
     pub fn operator(&self, bucket: &str, args: &[String]) -> anyhow::Result<Child> {
-        let mut command = celld_command();
+        let mut command = celld_command(&self.program);
         command
             .args(args)
             .envs(self.credentials.env())
@@ -399,7 +458,7 @@ impl Celld {
         if let Some(endpoint) = &self.endpoint {
             command.env("S3_ENDPOINT", endpoint);
         }
-        supervise(&mut command);
+        supervise(&mut command, None);
         command.spawn().context("start celld")
     }
 
@@ -409,11 +468,12 @@ impl Celld {
         }
         let watch_dir = spec.data_dir.join("watch");
         let asset_cache = spec.data_dir.join("assets");
-        for dir in [&watch_dir, &asset_cache] {
+        let tmp_dir = spec.data_dir.join("tmp");
+        for dir in [&watch_dir, &asset_cache, &tmp_dir] {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
 
-        let mut command = celld_command();
+        let mut command = celld_command(&self.program);
         let public = spec.public.to_string();
         let operator = spec.operator.to_string();
         command.args([
@@ -438,12 +498,18 @@ impl Celld {
             .env("CELLD_NODE", &spec.id)
             .env("CELLD_ASSET_CACHE_DIR", &asset_cache)
             .env("CELLD_SHUTDOWN_TOTAL_MS", self.shutdown_ms.to_string())
+            // The Node's own directory is its home and working directory,
+            // confined or not, so it writes nowhere else.
+            .env("HOME", &spec.data_dir)
+            .env("TMPDIR", &tmp_dir)
+            .current_dir(&spec.data_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // The Node is stopped only by organismd, which picks the
         // handoff-preserving path.
-        supervise(&mut command);
+        let sandboxed = spec.sandbox.is_some();
+        supervise(&mut command, spec.sandbox);
         let mut child = command.spawn().context("start celld")?;
         let pid = child.id().context("celld exited before it was tracked")?;
 
@@ -529,6 +595,7 @@ impl Celld {
             health_checks: AtomicU64::new(0),
             health: Mutex::new((0, false)),
             restart: Mutex::new(None),
+            sandboxed,
         })
     }
 }
@@ -547,6 +614,8 @@ pub struct Node {
     /// How many Nodes held this Node's place before it, since organismd
     /// last started or changed it on purpose.
     pub restarts: u32,
+    /// Whether the Node runs in its own Landlock domain.
+    pub sandboxed: bool,
     /// Set once organismd takes the Node out of service on purpose, so it
     /// is neither reported healthy nor restarted.
     retired: AtomicBool,

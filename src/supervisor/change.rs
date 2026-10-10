@@ -143,6 +143,7 @@ impl Supervisor {
         app: App,
         claim: Option<&Claim>,
     ) -> Result<(), Error> {
+        let base = self.sandbox_base().await;
         let (incoming, deployed) = {
             let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;
@@ -152,8 +153,10 @@ impl Supervisor {
             // The new Node takes the other slot of the App's block.
             let placement = Placement::Stay(entry.public_port());
             // A Roll a daemon crash cut short leaves its Node's data behind.
-            let spawned = remove_dir(&self.node_dir(name, generation))
-                .and_then(|()| self.spawn_node(&apps, &app, generation, 0, placement));
+            let spawned = base.and_then(|base| {
+                remove_dir(&self.node_dir(name, generation))?;
+                self.spawn_node(&apps, &app, generation, 0, placement, base)
+            });
             let entry = apps.get_mut(name).expect("live");
             let incoming = match spawned {
                 Ok(incoming) => Arc::new(incoming),

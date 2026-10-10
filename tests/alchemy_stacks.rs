@@ -117,6 +117,8 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
             // Public hostnames under `example.test`, for `public.test.ts`.
             public: tailscale.then(|| public.config(&["example.test"])),
             port_range: one_block.map(|block| (block, block + 3)),
+            // The console stack test's App reads the API from its Node.
+            sandbox_api_apps: vec!["console-live".to_string()],
             env: if tailscale {
                 vec![
                     (
