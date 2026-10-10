@@ -85,7 +85,8 @@ const ETC_READ: &[&str] = &[
 /// The TLS certificate locations among [`crate::celld::INHERITED_ENV`].
 const TLS_ENV: &[&str] = &["SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE"];
 
-/// What celld and V8 read about the machine.
+/// What celld, its allocator and V8 read about the machine. celld finds its
+/// cgroup's limits through `/proc/self`, which the child allows itself.
 const HOST_READ: &[&str] = &[
     "/proc/meminfo",
     "/proc/stat",
@@ -93,6 +94,8 @@ const HOST_READ: &[&str] = &[
     "/proc/sys/vm/overcommit_memory",
     "/sys/fs/cgroup",
     "/sys/devices/system/cpu",
+    // jemalloc's transparent huge page setting.
+    "/sys/kernel/mm/transparent_hugepage",
     "/dev/urandom",
     "/dev/random",
     "/dev/zero",
