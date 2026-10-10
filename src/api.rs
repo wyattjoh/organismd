@@ -414,15 +414,30 @@ async fn commit(
     Leased(claim): Leased,
     JsonBody(request): JsonBody<CommitRequest>,
 ) -> Response {
-    let committed = supervisor
-        .commit(
-            &name,
-            &request.artifacts,
-            &request.vars,
-            request.secrets.as_ref(),
-            claim,
-        )
-        .await;
+    // Its own task, so a caller that goes away can't leave a Commit between
+    // its deploys, with its App's Node starts held.
+    let committing = (supervisor.clone(), name.clone(), request.artifacts.clone());
+    let committed = tokio::spawn(async move {
+        let (supervisor, name, artifacts) = committing;
+        supervisor
+            .commit(
+                &name,
+                &artifacts,
+                &request.vars,
+                request.secrets.as_ref(),
+                claim,
+            )
+            .await
+    })
+    .await
+    .unwrap_or_else(|error| {
+        // A Commit that panicked between its deploys leaves its App's Node
+        // starts held; roll it back as a failed deploy would.
+        supervisor.roll_back_if_held(&name);
+        Err(supervisor::Error::Internal(anyhow::anyhow!(
+            "the Commit failed: {error}"
+        )))
+    });
     respond(committed.map(|committed| {
         json!({
             "app": name,

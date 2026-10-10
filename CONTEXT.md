@@ -87,7 +87,7 @@ The content-derived identifier of one Deployment, as celld derives it from the P
 _Avoid_: revision, tag, build number
 
 **Commit**:
-Turning Artifacts into a new Deployment of an App and making it the one the App serves.
+Turning Artifacts into a new Deployment of an App and making it the one the App serves. A Commit cut short between its first and last deploy is rolled back to the App's last good one before any Node of the App may start.
 _Avoid_: publish, promote, release, apply
 
 **Replacement**:

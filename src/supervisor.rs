@@ -31,7 +31,7 @@ use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::log_line;
 use crate::public::{AppPublicView, Public, Route};
-use crate::registry::{Record, Registry};
+use crate::registry::{Deployed, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
@@ -157,6 +157,25 @@ struct Entry {
     version: Option<String>,
     /// The Artifact that Commit deployed, when known.
     artifact: Option<String>,
+    /// How that Commit deployed it; see [`Record::deployed`].
+    deployed: Option<Deployed>,
+    /// `true` while no Node of the App may start: a Commit is between its
+    /// first and last deploy, or one cut short is not yet rolled back, so
+    /// the Fleet's selector may name a Co-hosted Worker, which a starting
+    /// Node would serve. Read and set under the `apps` lock; waiters
+    /// subscribe to learn when it clears.
+    held: watch::Sender<bool>,
+    /// Why rolling back the App's cut-short Commit failed; retried with the
+    /// cleanup backoff while its Node starts stay held.
+    rollback_error: Option<String>,
+    /// How often rolling back has failed since the hold began, and the root
+    /// cause last logged, so a retry logs only a changed cause or on
+    /// power-of-two attempts, as cleanup does.
+    rollback_failures: u64,
+    rollback_log_reason: Option<String>,
+    /// Invalidates a sleeping rollback retry once the selector names the
+    /// Primary Worker again.
+    rollback_generation: u64,
     /// The version of the App's Registry record as organismd last wrote it,
     /// which its next write must still find; `None` when unknown, such as
     /// after a restore or a failed write.
@@ -231,6 +250,10 @@ pub struct AppView {
     /// Why a restored App's Node could not start, while it is retried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_error: Option<String>,
+    /// Why rolling back a Commit cut short between its first and last
+    /// deploy failed; the App's Node starts are held while it is retried.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_error: Option<String>,
     /// The Version of the App's last Commit.
     pub version: Option<String>,
     /// The Artifact that Commit deployed; `null` when the Version was
@@ -475,6 +498,7 @@ impl Supervisor {
             managed_by: claim.as_ref().map(|claim| claim.managed_by.clone()),
             version: None,
             artifact: None,
+            deployed: None,
             created: self.next_created(),
             generation: 0,
             port,
@@ -543,9 +567,15 @@ impl Supervisor {
         records.retain(|record| !record.deleted);
         // A Commit interrupted after celld published its Deployment (a crash,
         // a lost lease, or a Registry write that failed) leaves the record
-        // behind what the App serves; the served Deployment wins.
+        // behind what the App serves; the served Deployment wins. One cut
+        // short between its first and last deploy left the selector on a
+        // Co-hosted Worker instead, so its App's Node starts only once it is
+        // rolled back.
+        let mut cut_short = HashSet::new();
         for record in records.iter_mut().filter(|record| !record.deleting) {
-            self.adopt_served_version(record).await;
+            if self.adopt_served_version(record).await {
+                cut_short.insert(record.app.name.clone());
+            }
         }
         // Every live App is tracked before any Node starts, so each Node's
         // share of the host counts every App.
@@ -553,6 +583,9 @@ impl Supervisor {
             let mut apps = self.apps.lock().unwrap();
             for record in &records {
                 let entry = Entry::new(record.clone());
+                if cut_short.contains(&record.app.name) {
+                    entry.held.send_replace(true);
+                }
                 apps.insert(record.app.name.clone(), entry);
             }
             // A budget lowered since they were created. Apps with limits
@@ -587,6 +620,13 @@ impl Supervisor {
             let mut apps = self.apps.lock().unwrap();
             if self.closing.load(Ordering::SeqCst) {
                 return;
+            }
+            if cut_short.contains(&name) {
+                eprintln!(
+                    "organismd: App {name}'s last Commit was cut short between its first and last deploy; rolling it back before its Node starts"
+                );
+                self.schedule_rollback(&mut apps, &name, true);
+                continue;
             }
             // Retried like a Node that failed to restart.
             if !self.restore_node(&mut apps, &name, base) {
@@ -709,10 +749,12 @@ impl Supervisor {
                 if supervisor.closing.load(Ordering::SeqCst) {
                     return;
                 }
+                // A held start is left to the release of the hold.
                 let waiting = apps.get(&name).is_some_and(|entry| {
                     entry.created == created
                         && entry.deletion == Deletion::Live
                         && entry.node.is_none()
+                        && held_starts(entry).is_none()
                 });
                 if !waiting {
                     return;
@@ -1588,69 +1630,100 @@ impl Supervisor {
                 drop(supervisor);
                 tokio::time::sleep(delay).await;
 
-                let Some(supervisor) = weak.upgrade() else {
-                    return;
-                };
-                let base = supervisor.sandbox_base().await;
-                let mut apps = supervisor.apps.lock().unwrap();
-                if !supervisor.holds(&apps, &app, &node) {
-                    return;
-                }
-                // The Node starts again as itself, in its own slot unless
-                // celld lost its port or something else holds it now, and
-                // never outside its block while a Roll runs.
-                let port = node.public.port();
-                let placement = match (rolls(&apps[&app]), node.lost_public_port()) {
-                    (true, _) => Placement::Stay(port),
-                    (false, true) => Placement::Move(port),
-                    (false, false) => Placement::Keep(port),
-                };
-                let config = &apps[&app].app;
-                let spawned = base.and_then(|base| {
-                    supervisor.spawn_node(
-                        &apps,
-                        config,
-                        node.generation,
-                        node.restarts + 1,
-                        placement,
-                        base,
-                    )
-                });
-                match spawned {
-                    Ok(replacement) => {
-                        let message = match port_restarts {
-                            0 if replacement.public == node.public => {
-                                format!("organism: restarted ({})", replacement.restarts)
-                            }
-                            0 => format!(
-                                "organism: restarted ({}) on public port {}, since {} was taken",
-                                replacement.restarts, replacement.public, node.public
-                            ),
-                            restart => format!(
-                                "organism: restarted on public port {} ({restart}/{PORT_COLLISION_RESTARTS})",
-                                replacement.public
-                            ),
-                        };
-                        log_line(false, &prefix, &message);
-                        let replacement = Arc::new(replacement);
-                        let moved = replacement.public != node.public;
-                        apps.get_mut(&app).expect("checked above").node = Some(replacement.clone());
-                        if moved {
-                            supervisor.record_port(&app);
+                // A start held for the App's Commit waits until the Commit
+                // finishes or rolls back, then goes ahead at once.
+                let mut announced = false;
+                loop {
+                    let Some(supervisor) = weak.upgrade() else {
+                        return;
+                    };
+                    let waiting = {
+                        let apps = supervisor.apps.lock().unwrap();
+                        if !supervisor.holds(&apps, &app, &node) {
+                            return;
                         }
-                        node = replacement;
-                        spawn_failed = false;
-                        supervisor.changed.notify_one();
+                        held_starts(&apps[&app])
+                    };
+                    if let Some(mut held) = waiting {
+                        if !std::mem::replace(&mut announced, true) {
+                            log_line(
+                                true,
+                                &prefix,
+                                "organism: restart held until the App's Commit finishes or is rolled back",
+                            );
+                            node.set_restart(None);
+                            supervisor.changed.notify_one();
+                        }
+                        drop(supervisor);
+                        // The App's removal drops the sender, which ends the
+                        // wait as well.
+                        let _ = held.wait_for(|held| !held).await;
+                        continue;
                     }
-                    Err(error) => {
-                        // Retried with the backoff, like a crash.
-                        let failure = format!("restart failed: {error:#}");
-                        log_line(true, &prefix, &format!("organism: {failure}"));
-                        node.set_restart(None);
-                        node.set_failure(failure);
-                        spawn_failed = true;
-                        supervisor.changed.notify_one();
+                    let base = supervisor.sandbox_base().await;
+                    let mut apps = supervisor.apps.lock().unwrap();
+                    // Held again since it was checked.
+                    if !supervisor.holds(&apps, &app, &node) || held_starts(&apps[&app]).is_some() {
+                        continue;
                     }
+                    // The Node starts again as itself, in its own slot unless
+                    // celld lost its port or something else holds it now, and
+                    // never outside its block while a Roll runs.
+                    let port = node.public.port();
+                    let placement = match (rolls(&apps[&app]), node.lost_public_port()) {
+                        (true, _) => Placement::Stay(port),
+                        (false, true) => Placement::Move(port),
+                        (false, false) => Placement::Keep(port),
+                    };
+                    let config = &apps[&app].app;
+                    let spawned = base.and_then(|base| {
+                        supervisor.spawn_node(
+                            &apps,
+                            config,
+                            node.generation,
+                            node.restarts + 1,
+                            placement,
+                            base,
+                        )
+                    });
+                    match spawned {
+                        Ok(replacement) => {
+                            let message = match port_restarts {
+                                0 if replacement.public == node.public => {
+                                    format!("organism: restarted ({})", replacement.restarts)
+                                }
+                                0 => format!(
+                                    "organism: restarted ({}) on public port {}, since {} was taken",
+                                    replacement.restarts, replacement.public, node.public
+                                ),
+                                restart => format!(
+                                    "organism: restarted on public port {} ({restart}/{PORT_COLLISION_RESTARTS})",
+                                    replacement.public
+                                ),
+                            };
+                            log_line(false, &prefix, &message);
+                            let replacement = Arc::new(replacement);
+                            let moved = replacement.public != node.public;
+                            apps.get_mut(&app).expect("checked above").node =
+                                Some(replacement.clone());
+                            if moved {
+                                supervisor.record_port(&app);
+                            }
+                            node = replacement;
+                            spawn_failed = false;
+                            supervisor.changed.notify_one();
+                        }
+                        Err(error) => {
+                            // Retried with the backoff, like a crash.
+                            let failure = format!("restart failed: {error:#}");
+                            log_line(true, &prefix, &format!("organism: {failure}"));
+                            node.set_restart(None);
+                            node.set_failure(failure);
+                            spawn_failed = true;
+                            supervisor.changed.notify_one();
+                        }
+                    }
+                    break;
                 }
             }
         });
@@ -1964,6 +2037,12 @@ impl Entry {
             port: record.port,
             version: record.version,
             artifact: record.artifact,
+            deployed: record.deployed,
+            held: watch::Sender::new(false),
+            rollback_error: None,
+            rollback_failures: 0,
+            rollback_log_reason: None,
+            rollback_generation: 0,
             stored: record.stored,
             commit: Arc::default(),
             operators: watch::Sender::new(false),
@@ -1995,6 +2074,7 @@ impl Entry {
             managed_by: self.managed_by.clone(),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
+            deployed: self.deployed.clone(),
             created: self.created,
             generation: self.generation,
             port: self.public_port(),
@@ -2034,6 +2114,7 @@ impl Entry {
             next_cleanup_retry,
             cleanup_retry_remaining_ms,
             start_error: self.start_error.clone(),
+            rollback_error: self.rollback_error.clone(),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             port: self.public_port(),
@@ -2077,6 +2158,12 @@ impl Entry {
             }),
         }
     }
+}
+
+/// A receiver that learns when the App's held Node starts are let go, while
+/// they are held.
+fn held_starts(entry: &Entry) -> Option<watch::Receiver<bool>> {
+    (*entry.held.borrow()).then(|| entry.held.subscribe())
 }
 
 /// The number `env`, a Node's environment, sets `key` to.

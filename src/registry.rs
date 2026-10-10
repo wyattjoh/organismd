@@ -9,8 +9,11 @@ use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use std::collections::BTreeMap;
+
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
+use crate::supervisor::{CommitSecrets, CommitWorker};
 
 /// `_` never appears in an App name, so no Prefix collides with this one.
 const APPS: &str = "_organism/apps";
@@ -31,6 +34,12 @@ pub struct Record {
     /// when the Version was adopted from what celld serves instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// How that Commit deployed `artifact` with its Co-hosted Workers, so a
+    /// later Commit cut short between its first and last deploy can be
+    /// rolled back to it; `None` beside an adopted Version, and in records
+    /// written before Co-hosted Workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployed: Option<Deployed>,
     /// Identifies this incarnation of the App across restarts, so work begun
     /// for an App that was since deleted and created again never applies to
     /// the new one.
@@ -61,6 +70,20 @@ pub struct Record {
     /// never stored.
     #[serde(skip)]
     pub stored: Option<UpdateVersion>,
+}
+
+/// What one Commit deployed: its Workers in deploy order, the Primary
+/// Worker's last, the vars it added to each, and the vars it put an App
+/// token in, if it issued one. The token itself is never kept; a rollback
+/// issues a fresh one.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Deployed {
+    pub workers: Vec<CommitWorker>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<CommitSecrets>,
 }
 
 impl Record {

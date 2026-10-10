@@ -228,6 +228,9 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
     if let Some(error) = &app.start_error {
         fields.push(["START ERROR".into(), error.clone()]);
     }
+    if let Some(error) = &app.rollback_error {
+        fields.push(["ROLLBACK ERROR".into(), error.clone()]);
+    }
     if app.deleting {
         if let Some(error) = &app.cleanup_error {
             fields.push(["CLEANUP ERROR".into(), error.clone()]);

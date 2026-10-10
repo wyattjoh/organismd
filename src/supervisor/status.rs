@@ -30,7 +30,8 @@ pub struct Status {
 pub struct AppStatus {
     #[serde(flatten)]
     pub app: AppView,
-    /// Whether the App has a Version and every one of its Nodes serves it.
+    /// Whether the App has a Version, every one of its Nodes serves it, and
+    /// no Commit cut short is left to roll back.
     pub converged: bool,
 }
 
@@ -76,6 +77,7 @@ impl Supervisor {
                     node.celld = Some(report);
                 }
                 let converged = app.version.is_some()
+                    && app.rollback_error.is_none()
                     && !app.nodes.is_empty()
                     && app.nodes.iter().all(|node| {
                         node.running

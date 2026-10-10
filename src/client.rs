@@ -66,6 +66,7 @@ struct App {
     cleanup_error: Option<String>,
     cleanup_retry_remaining_ms: Option<u64>,
     start_error: Option<String>,
+    rollback_error: Option<String>,
     version: Option<String>,
     port: u16,
     #[serde(default)]
@@ -490,6 +491,8 @@ fn node_errors(apps: &[App]) -> String {
         .flat_map(|app| {
             let start = (app.start_error.as_ref())
                 .map(|error| format!("{}: start failed: {error}\n", app.name));
+            let rollback = (app.rollback_error.as_ref())
+                .map(|error| format!("{}: rollback failed: {error}\n", app.name));
             let roll = app.roll.as_ref().map(|roll| match roll.state.as_str() {
                 "rolling" => {
                     let over = (roll.overcommit_mb)
@@ -506,6 +509,7 @@ fn node_errors(apps: &[App]) -> String {
             });
             start
                 .into_iter()
+                .chain(rollback)
                 .chain(roll)
                 .chain(app.nodes.iter().filter_map(move |node| {
                     let error = node.error.as_ref()?;
