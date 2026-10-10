@@ -13,6 +13,7 @@ mod celld;
 mod daemon;
 mod process;
 mod proxy;
+mod public;
 mod tailscale;
 mod workers;
 
@@ -27,6 +28,8 @@ pub use process::{
 };
 #[allow(unused_imports)]
 pub use proxy::Proxy;
+#[allow(unused_imports)]
+pub use public::{FakePublic, pingap_routes};
 #[allow(unused_imports)]
 pub use tailscale::{ACCESS_TOKEN, CLIENT_SECRET, FakeTailscaleApi, FakeTailscaled, which};
 #[allow(unused_imports)]

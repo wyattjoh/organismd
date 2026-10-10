@@ -16,8 +16,8 @@ use std::process::Command;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    ACCESS_TOKEN, CLIENT_SECRET, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness,
-    free_blocks, free_port,
+    ACCESS_TOKEN, CLIENT_SECRET, DaemonConfig, FakePublic, FakeTailscaleApi, FakeTailscaled,
+    Harness, free_blocks,
 };
 use serde_json::json;
 
@@ -99,9 +99,8 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
     let tailscaled = FakeTailscaled::new("1.102.4");
     let tailscale_api = FakeTailscaleApi::start();
     let runtime = tempfile::TempDir::new().expect("create tailscaled's runtime directory");
-    let tunnel_token = tempfile::NamedTempFile::new().expect("create the tunnel token file");
-    std::fs::write(tunnel_token.path(), "stack-test-tunnel-token")
-        .expect("write the tunnel token file");
+    // Fake Pingap and cloudflared, which the public endpoint runs.
+    let public = FakePublic::default();
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
@@ -116,17 +115,14 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
             log_file: Some(logs.path().to_path_buf()),
             tailscale: tailscale.then(|| json!({ "apiUrl": tailscale_api.url })),
             // Public hostnames under `example.test`, for `public.test.ts`.
-            public: tailscale.then(|| {
-                json!({
-                    "domains": ["example.test"],
-                    "tunnelTokenFile": tunnel_token.path(),
-                    "pingap": { "listen": format!("127.0.0.1:{}", free_port()) },
-                })
-            }),
+            public: tailscale.then(|| public.config(&["example.test"])),
             port_range: one_block.map(|block| (block, block + 3)),
             env: if tailscale {
                 vec![
-                    ("PATH".to_string(), tailscaled.path()),
+                    (
+                        "PATH".to_string(),
+                        format!("{}:{}", public.dir().display(), tailscaled.path()),
+                    ),
                     (
                         "XDG_RUNTIME_DIR".to_string(),
                         runtime.path().display().to_string(),

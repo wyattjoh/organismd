@@ -20,8 +20,8 @@ use crate::log::log_line;
 use crate::registry::Record;
 use crate::state::{self, Claim};
 
-/// How long a Roll waits for the App's service to proxy to the new Node
-/// before it stops the old one anyway.
+/// How long a Roll waits for the App's service and public route to proxy to
+/// the new Node before it stops the old one anyway.
 const SWAP_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_POLL: Duration = Duration::from_millis(250);
 
@@ -310,14 +310,30 @@ impl Supervisor {
     /// new one, handing its cells to the new Node, then deletes its data
     /// directory: its generation never starts again.
     async fn retire(&self, name: &str, old: &Node) {
-        if let Some(tailscale) = &self.tailscale
-            && !(tailscale.unserved(name, old.public.port(), SWAP_TIMEOUT)).await
-        {
+        let port = old.public.port();
+        let (served, routed) = tokio::join!(
+            async {
+                match &self.tailscale {
+                    Some(tailscale) => tailscale.unserved(name, port, SWAP_TIMEOUT).await,
+                    None => true,
+                }
+            },
+            async {
+                match &self.public {
+                    Some(public) => public.unserved(name, port, SWAP_TIMEOUT).await,
+                    None => true,
+                }
+            },
+        );
+        for (left, by) in [(served, "Serve"), (routed, "Pingap")] {
+            if left {
+                continue;
+            }
             log_line(
                 true,
                 &format!("[{name}/{}]", old.name),
                 &format!(
-                    "organism: Serve still proxied to public port {} after {}s; stopping the Node anyway",
+                    "organism: {by} still proxied to public port {} after {}s; stopping the Node anyway",
                     old.public,
                     SWAP_TIMEOUT.as_secs()
                 ),

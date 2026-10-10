@@ -24,12 +24,13 @@ use tokio::process::Child;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{App, AppPublic, ManagedBy};
+use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
-use crate::config::{BLOCK_PORTS, Budget, PortRange, PublicConfig};
+use crate::config::{BLOCK_PORTS, Budget, PortRange};
 use crate::lease;
 use crate::log::log_line;
+use crate::public::{AppPublicView, Public, Route};
 use crate::registry::{Record, Registry};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
@@ -118,7 +119,7 @@ pub struct Supervisor {
     /// organismd's tailnet node, when it runs one.
     tailscale: Option<Arc<Tailscaled>>,
     /// The config's `public` section, when Apps may have public hostnames.
-    public: Option<PublicConfig>,
+    public: Option<Arc<Public>>,
 }
 
 /// A tombstone remains delete-only after cleanup fails. If its write or
@@ -212,9 +213,10 @@ pub struct AppView {
     /// the service stands while the App is live on a tailnet node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<AppServiceView>,
-    /// The App's public endpoint settings, as it set them.
+    /// The App's public endpoint: its hostname and URL while the Organism
+    /// serves public endpoints, else the hostname the App sets, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub public: Option<AppPublic>,
+    pub public: Option<AppPublicView>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
@@ -388,17 +390,26 @@ impl Supervisor {
         self
     }
 
-    /// Lets Apps ask for a public hostname under `public`'s domains.
-    pub fn with_public(mut self, public: Option<PublicConfig>) -> Self {
+    /// Lets Apps ask for a public hostname under the endpoint's domains,
+    /// and routes each to its Node through it.
+    pub fn with_public(mut self, public: Option<Arc<Public>>) -> Self {
+        if let Some(public) = &public {
+            public.notify(self.changed.clone());
+        }
         self.public = public;
         self
     }
 
-    /// `view` with its live App's Tailscale Service, when there is one.
-    /// Called without the `apps` lock held.
+    /// `view` with its live App's Tailscale Service, when there is one, and
+    /// its effective public hostname. Called without the `apps` lock held.
     fn with_service(&self, mut view: AppView) -> AppView {
         if let Some(tailscale) = self.tailscale.as_ref().filter(|_| !view.deleting) {
             view.tailscale.get_or_insert_default().service = Some(tailscale.service(&view.name));
+        }
+        if let (Some(public), Some(own)) = (&self.public, &view.public) {
+            let hostname = (own.hostname.clone())
+                .unwrap_or_else(|| public.config().default_hostname(&view.name));
+            view.public = Some(AppPublicView::new(hostname));
         }
         view
     }
@@ -838,6 +849,7 @@ impl Supervisor {
     /// the App's Node it proxies to, and which Apps' deletes are running, so
     /// their services drain. Called without the `apps` lock held.
     pub(crate) fn publish_services(&self) {
+        self.publish_routes();
         let Some(tailscale) = &self.tailscale else {
             return;
         };
@@ -855,6 +867,28 @@ impl Supervisor {
             })
             .collect();
         tailscale.set_services(apps);
+    }
+
+    /// Tells the public endpoint which Apps are live with a public hostname,
+    /// so each, and only those, has a route to its Node, and which Apps'
+    /// deletes are running, whose routes drain. Called with every
+    /// [`Self::publish_services`], without the `apps` lock held.
+    fn publish_routes(&self) {
+        let Some(public) = &self.public else {
+            return;
+        };
+        let routes = (self.apps.lock().unwrap().values())
+            .filter(|entry| matches!(entry.deletion, Deletion::Live | Deletion::Active))
+            .filter_map(|entry| {
+                let route = Route {
+                    hostname: public.config().hostname(&entry.app)?,
+                    port: entry.public_port(),
+                    draining: entry.deletion == Deletion::Active,
+                };
+                Some((entry.app.name.clone(), route))
+            })
+            .collect();
+        public.set_routes(routes);
     }
 
     /// Refuses an App that sets Tailscale settings when the Organism has no
@@ -885,7 +919,7 @@ impl Supervisor {
         if app.public.is_none() {
             return Ok(());
         }
-        let Some(public) = &self.public else {
+        let Some(public) = self.public.as_ref().map(|public| public.config()) else {
             return Err(Error::Invalid(format!(
                 "public: public hostnames are not enabled on this Organism, so App {} can't have one",
                 app.name
@@ -1207,6 +1241,9 @@ impl Supervisor {
             // taking its service up; only the lease holder changes it.
             if let Some(tailscale) = &self.tailscale {
                 lease::guard(self.registry.fence(), tailscale.remove_service(name)).await?;
+            }
+            if let Some(public) = &self.public {
+                lease::guard(self.registry.fence(), public.remove_route(name)).await?;
             }
             anyhow::Ok(())
         };
@@ -1918,7 +1955,10 @@ impl Entry {
                 tags: Some(tailscale.tags.clone()),
                 service: None,
             }),
-            public: self.app.public.clone(),
+            public: (self.app.public.as_ref()).map(|public| AppPublicView {
+                hostname: public.hostname.clone(),
+                url: None,
+            }),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,

@@ -9,6 +9,7 @@ mod daemon;
 mod http;
 mod lease;
 mod log;
+mod public;
 mod registry;
 #[expect(dead_code, reason = "Node spawns use the sandbox from #24 on")]
 mod sandbox;

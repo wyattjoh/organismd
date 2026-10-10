@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::{AppView, Supervisor};
 use crate::celld::Node;
+use crate::public::PublicView;
 use crate::tailscale::TailscaleView;
 
 #[derive(Serialize)]
@@ -17,6 +18,8 @@ pub struct Status {
     pub apps: Vec<AppStatus>,
     /// organismd's tailnet node, read from `tailscaled` at request time.
     pub tailscale: TailscaleView,
+    /// The public endpoint, Pingap and `cloudflared`.
+    pub public: PublicView,
 }
 
 #[derive(Serialize)]
@@ -83,6 +86,10 @@ impl Supervisor {
             id: self.organism_id.clone(),
             apps,
             tailscale,
+            public: match &self.public {
+                Some(public) => public.view(),
+                None => PublicView::disabled(),
+            },
         }
     }
 }

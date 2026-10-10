@@ -390,8 +390,14 @@ impl PublicConfig {
         let public = app.public.as_ref()?;
         Some(match &public.hostname {
             Some(hostname) => hostname.clone(),
-            None => format!("{}.{}", app.name, self.domains[0]),
+            None => self.default_hostname(&app.name),
         })
+    }
+
+    /// The hostname of the App `name` when it names none: `<name>.<first
+    /// domain>`.
+    pub fn default_hostname(&self, name: &str) -> String {
+        format!("{name}.{}", self.domains[0])
     }
 
     /// Checks that `hostname`, a normalized DNS name, is exactly one label

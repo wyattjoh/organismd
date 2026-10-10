@@ -218,6 +218,13 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             fields.push(["SERVICE ERROR".into(), error.clone()]);
         }
     }
+    if let Some(public) = &app.public {
+        fields.push([
+            "PUBLIC HOSTNAME".into(),
+            super::optional(public.hostname.as_deref()),
+        ]);
+        fields.push(["PUBLIC URL".into(), super::optional(public.url.as_deref())]);
+    }
     if let Some(error) = &app.start_error {
         fields.push(["START ERROR".into(), error.clone()]);
     }

@@ -21,6 +21,8 @@ struct Status {
     apps: Vec<App>,
     #[serde(default)]
     tailscale: Option<Tailscale>,
+    #[serde(default)]
+    public: Option<Public>,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +51,8 @@ struct App {
     #[serde(default)]
     env: BTreeMap<String, String>,
     tailscale: Option<AppTailscale>,
+    #[serde(default)]
+    public: Option<AppPublic>,
     artifact: Option<String>,
     deleting: bool,
     cleanup_error: Option<String>,
@@ -60,6 +64,33 @@ struct App {
     converged: bool,
     nodes: Vec<Node>,
     roll: Option<Roll>,
+}
+
+/// An App's public endpoint.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppPublic {
+    hostname: Option<String>,
+    url: Option<String>,
+}
+
+/// The public endpoint's processes.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Public {
+    enabled: bool,
+    listen: Option<String>,
+    pingap: Option<PublicChild>,
+    cloudflared: Option<PublicChild>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicChild {
+    pid: Option<u32>,
+    restarts: u32,
+    error: Option<String>,
 }
 
 /// An App's Roll in progress, or the last one, should it have failed.
@@ -235,8 +266,14 @@ fn render(status: &Status) -> String {
         .filter(|tailscale| tailscale.enabled)
         .map(render_tailscale)
         .unwrap_or_default();
+    let public = status
+        .public
+        .as_ref()
+        .filter(|public| public.enabled)
+        .map(render_public)
+        .unwrap_or_default();
     if status.apps.is_empty() {
-        return ["No Apps.\n".to_string(), tailscale]
+        return ["No Apps.\n".to_string(), tailscale, public]
             .into_iter()
             .filter(|section| !section.is_empty())
             .collect::<Vec<_>>()
@@ -277,11 +314,59 @@ fn render(status: &Status) -> String {
         errors,
         cleanup,
         tailscale,
+        public,
     ]
     .into_iter()
     .filter(|section| !section.is_empty())
     .collect::<Vec<_>>()
     .join("\n")
+}
+
+/// The public endpoint: where Pingap listens, each process's pid (or that
+/// it isn't running) and restarts, then the latest errors.
+fn render_public(public: &Public) -> String {
+    let child = |name: &str, child: Option<&PublicChild>| {
+        let Some(child) = child else {
+            return format!("{name} unknown");
+        };
+        let mut part = match child.pid {
+            Some(pid) => format!("{name} pid {pid}"),
+            None => format!("{name} not running"),
+        };
+        if child.restarts > 0 {
+            part.push_str(&format!(", {} restarts", child.restarts));
+        }
+        part
+    };
+    let mut text = format!(
+        "Public: Pingap on {} ({}; {})\n",
+        public.listen.as_deref().unwrap_or("-"),
+        child("pingap", public.pingap.as_ref()),
+        child("cloudflared", public.cloudflared.as_ref()),
+    );
+    let errors = [
+        (
+            "pingap",
+            public
+                .pingap
+                .as_ref()
+                .and_then(|child| child.error.as_ref()),
+        ),
+        (
+            "cloudflared",
+            public
+                .cloudflared
+                .as_ref()
+                .and_then(|child| child.error.as_ref()),
+        ),
+        ("routes", public.error.as_ref()),
+    ];
+    for (what, error) in errors {
+        if let Some(error) = error {
+            text.push_str(&format!("  {what} error: {error}\n"));
+        }
+    }
+    text
 }
 
 /// organismd's tailnet node: its state, name, tags and tailnet, then its

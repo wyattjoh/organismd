@@ -19,6 +19,7 @@ use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
 use crate::config::{self, Config, Credentials};
 use crate::lease::Lease;
+use crate::public::{self, Public};
 use crate::registry::Registry;
 use crate::secrets::{self, Broker};
 use crate::state::Stacks;
@@ -67,6 +68,13 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         }
         None => None,
     };
+    let public = match &config.public {
+        Some(settings) => {
+            public::check(settings)?;
+            Some(Arc::new(Public::new(settings.clone(), &config.data_dir)))
+        }
+        None => None,
+    };
     let bucket = Bucket::new(&config, &credentials).context("configure the bucket client")?;
     let lease = Lease::acquire(
         bucket.clone(),
@@ -82,6 +90,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         bucket.fenced(lease.fence()),
         lease.clone(),
         tailscaled,
+        public,
         identity,
     )
     .await;
@@ -102,6 +111,7 @@ async fn serve(
     bucket: Bucket,
     lease: Arc<Lease>,
     tailscaled: Option<Arc<Tailscaled>>,
+    public: Option<Arc<Public>>,
     identity: Option<age::x25519::Identity>,
 ) -> anyhow::Result<()> {
     let fence = lease.fence();
@@ -158,28 +168,41 @@ async fn serve(
         .with_reserved_ports(reserved)
         .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
         .with_tailscale(tailscaled.clone())
-        .with_public(config.public.clone()),
+        .with_public(public.clone()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.
     // Its Apps' services proxy straight to their Nodes.
     if let Some(tailscaled) = &tailscaled {
         tailscaled.start();
     }
+    // Likewise only the lease holder runs the tunnel and its proxy.
+    if let Some(public) = &public {
+        public.start();
+    }
     let killer = tokio::spawn({
         let fence = fence.clone();
         let lease = lease.clone();
         let supervisor = supervisor.clone();
         let tailscaled = tailscaled.clone();
+        let public = public.clone();
         async move {
             fence.cancelled().await;
             if let Err(error) = lease.check() {
                 eprintln!("organismd: {error:#}; killing every Node");
             }
-            tokio::join!(supervisor.kill(), async {
-                if let Some(tailscaled) = &tailscaled {
-                    tailscaled.kill().await;
+            tokio::join!(
+                supervisor.kill(),
+                async {
+                    if let Some(tailscaled) = &tailscaled {
+                        tailscaled.kill().await;
+                    }
+                },
+                async {
+                    if let Some(public) = &public {
+                        public.kill().await;
+                    }
                 }
-            });
+            );
         }
     });
 
@@ -282,6 +305,13 @@ async fn serve(
             tailscaled.kill().await;
         } else {
             tailscaled.stop().await;
+        }
+    }
+    if let Some(public) = &public {
+        if fence.is_cancelled() {
+            public.kill().await;
+        } else {
+            public.stop().await;
         }
     }
     killer.abort();
