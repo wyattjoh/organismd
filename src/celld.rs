@@ -172,7 +172,7 @@ pub fn check_operator_args(args: &[String]) -> Result<(), String> {
 
 /// Makes the child die with organismd and live in its own process group, so
 /// only organismd decides when it stops.
-fn supervise(command: &mut Command, sandbox: Option<Ruleset>) {
+pub(crate) fn supervise(command: &mut Command, sandbox: Option<Ruleset>) {
     // A terminal's Ctrl-C reaches its whole foreground process group. A
     // child in its own group is stopped only by organismd, which picks the
     // path that suits it.

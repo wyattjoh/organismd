@@ -29,7 +29,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::celld::inherited_env;
+use crate::celld::{inherited_env, supervise};
 use crate::config::PublicConfig;
 use crate::daemon::check_owned_by_us;
 use crate::log::pass_through;
@@ -449,6 +449,11 @@ impl Public {
                     .arg(&self.config.tunnel_token_file);
             }
         }
+        // Dies with organismd even when it is SIGKILLed, so a Pingap left
+        // behind never holds `pingap.listen` against the next organismd or
+        // keeps serving a host that lost the lease. Unconfined: neither is
+        // an App's code.
+        supervise(&mut command, None);
         let mut child = command
             .spawn()
             .with_context(|| format!("start {}", kind.name()))?;
