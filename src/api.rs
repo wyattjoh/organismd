@@ -394,7 +394,12 @@ async fn missing_assets(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommitRequest {
-    artifact: String,
+    /// The Workers to deploy, in order, callees before callers; the Primary
+    /// Worker's last, but for the App's router, `{"artifact", "router":
+    /// true}`, after it. Each other is an Artifact id, or `{"artifact",
+    /// "script"}` with the script name the App's service bindings reach it
+    /// by.
+    artifacts: Vec<supervisor::CommitWorker>,
     /// Worker vars this Commit adds to the Artifact's own, such as an App
     /// token, which must not ride in a content-addressed Artifact.
     #[serde(default)]
@@ -411,19 +416,34 @@ async fn commit(
     Leased(claim): Leased,
     JsonBody(request): JsonBody<CommitRequest>,
 ) -> Response {
-    let committed = supervisor
-        .commit(
-            &name,
-            &request.artifact,
-            &request.vars,
-            request.secrets.as_ref(),
-            claim,
-        )
-        .await;
+    // Its own task, so a caller that goes away can't leave a Commit between
+    // its deploys, with its App's Node starts held.
+    let committing = (supervisor.clone(), name.clone(), request.artifacts.clone());
+    let committed = tokio::spawn(async move {
+        let (supervisor, name, artifacts) = committing;
+        supervisor
+            .commit(
+                &name,
+                &artifacts,
+                &request.vars,
+                request.secrets.as_ref(),
+                claim,
+            )
+            .await
+    })
+    .await
+    .unwrap_or_else(|error| {
+        // A Commit that panicked between its deploys leaves its App's Node
+        // starts held; roll it back as a failed deploy would.
+        supervisor.roll_back_if_held(&name);
+        Err(supervisor::Error::Internal(anyhow::anyhow!(
+            "the Commit failed: {error}"
+        )))
+    });
     respond(committed.map(|committed| {
         json!({
             "app": name,
-            "artifact": request.artifact,
+            "artifact": request.artifacts.last().map(|worker| &worker.artifact),
             "version": committed.version,
             "revokePending": committed.revoke_pending,
         })

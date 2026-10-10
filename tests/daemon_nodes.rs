@@ -484,7 +484,7 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
     let (status, body) = daemon.request(
         "POST",
         "/apps/alpha/commit",
-        Some(json!({ "artifact": artifact })),
+        Some(json!({ "artifacts": [artifact] })),
     );
     assert_eq!(status, 409, "{body}");
     let error = body["error"].as_str().unwrap();

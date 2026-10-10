@@ -3,28 +3,186 @@
 //! App's Prefix, then reload every Node until each serves the new Version.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Error, Supervisor, check_incarnation, not_found};
+use super::backoff::Backoff;
+use super::{
+    Deletion, Entry, Error, Supervisor, check_incarnation, cleanup_log_reason, held_starts,
+    not_found,
+};
+use crate::app::{self, ManagedBy};
 use crate::artifact::{self, Artifact};
+use crate::celld::Shutdown;
 use crate::lease;
 use crate::log::log_line;
-use crate::registry::Record;
+use crate::registry::{Deployed, Record};
 use crate::secrets;
 use crate::state::{self, Claim};
 
 /// A Commit's request for an App token: the vars the broker's URL and the
 /// token go in.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CommitSecrets {
     pub url_var: String,
     pub token_var: String,
+}
+
+/// The script an App's router deploys under, which no other Worker of the
+/// App may take.
+pub const ROUTER_SCRIPT: &str = "organism-router";
+
+/// One Worker of a Commit: its staged Artifact and the script name its
+/// App's service bindings reach it by, which is that Worker's own name in
+/// the stack. A bare Artifact id is a Worker no service binding reaches.
+/// `{"artifact", "router": true}`, last, is the App's router.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(from = "WorkerEntry", into = "WorkerEntry")]
+pub struct CommitWorker {
+    pub artifact: String,
+    pub script: Option<String>,
+    /// Whether it is the App's router, which deploys last under
+    /// [`ROUTER_SCRIPT`], so celld's selector ends on it and it dispatches
+    /// each request to one of the App's Workers.
+    pub router: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum WorkerEntry {
+    Id(String),
+    Named(NamedWorker),
+    Router(RouterWorker),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RouterWorker {
+    artifact: String,
+    router: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NamedWorker {
+    artifact: String,
+    script: String,
+}
+
+impl From<CommitWorker> for WorkerEntry {
+    fn from(worker: CommitWorker) -> Self {
+        match worker.script {
+            _ if worker.router => Self::Router(RouterWorker {
+                artifact: worker.artifact,
+                router: true,
+            }),
+            None => Self::Id(worker.artifact),
+            Some(script) => Self::Named(NamedWorker {
+                artifact: worker.artifact,
+                script,
+            }),
+        }
+    }
+}
+
+impl From<WorkerEntry> for CommitWorker {
+    fn from(entry: WorkerEntry) -> Self {
+        match entry {
+            WorkerEntry::Id(artifact) => Self {
+                artifact,
+                script: None,
+                router: false,
+            },
+            WorkerEntry::Named(NamedWorker { artifact, script }) => Self {
+                artifact,
+                script: Some(script),
+                router: false,
+            },
+            WorkerEntry::Router(RouterWorker { artifact, router }) => Self {
+                artifact,
+                script: None,
+                router,
+            },
+        }
+    }
+}
+
+/// The script each of `workers`, the App `name`'s Commit, deploys under:
+/// each Co-hosted Worker the one its App's service bindings reach it by, the
+/// Primary Worker the App's name, so its Prefix and the Durable Objects it
+/// keys by script name stay where they were whether or not a router follows,
+/// and the router, last when there is one, [`ROUTER_SCRIPT`].
+fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<&'a str>, Error> {
+    let (router, workers) = match workers.split_last() {
+        Some((last, workers)) if last.router => (true, workers),
+        _ => (false, workers),
+    };
+    let Some((primary, cohosted)) = workers.split_last() else {
+        return Err(Error::Invalid(
+            "artifacts: a Commit takes at least one Worker Artifact besides a router".to_string(),
+        ));
+    };
+    if let Some(index) = workers.iter().position(|worker| worker.router) {
+        return Err(Error::Invalid(format!(
+            "artifacts[{index}]: only the last Worker of a Commit can be the App's router"
+        )));
+    }
+    if router && name == ROUTER_SCRIPT {
+        return Err(Error::Invalid(format!(
+            "artifacts: App {name} is named like the script its router deploys under; choose another App name"
+        )));
+    }
+    let mut scripts = Vec::with_capacity(cohosted.len() + 2);
+    for (index, worker) in cohosted.iter().enumerate() {
+        let Some(script) = worker.script.as_deref() else {
+            return Err(Error::Invalid(format!(
+                "artifacts[{index}]: a Co-hosted Worker needs the script name its App's service bindings reach it by"
+            )));
+        };
+        let refused = |why: &str| Error::Invalid(format!("artifacts[{index}].script: {why}"));
+        if app::validate_name(script).is_err() {
+            return Err(refused(&format!(
+                "{script:?} is not a valid script name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit"
+            )));
+        }
+        if script == name {
+            return Err(refused(&format!(
+                "{script} is the App's name, which its Primary Worker deploys under"
+            )));
+        }
+        if script == ROUTER_SCRIPT {
+            return Err(refused(&format!(
+                "{script} is reserved for the App's router"
+            )));
+        }
+        if scripts.contains(&script) || primary.script.as_deref() == Some(script) {
+            return Err(refused(&format!(
+                "{script} names two Workers of this Commit"
+            )));
+        }
+        scripts.push(script);
+    }
+    scripts.push(name);
+    if router {
+        scripts.push(ROUTER_SCRIPT);
+    }
+    Ok(scripts)
+}
+
+/// The script the Commit of `workers` ends on, which the Fleet's selector
+/// names once it finishes: the router's, or else the App's name.
+fn served_script<'a>(name: &'a str, workers: &[CommitWorker]) -> &'a str {
+    match workers.last() {
+        Some(last) if last.router => ROUTER_SCRIPT,
+        _ => name,
+    }
 }
 
 /// A Commit's outcome.
@@ -42,6 +200,23 @@ pub struct CommittedConfig {
     pub artifact: Option<String>,
     /// The Artifact's own celld config, without the vars its Commit added.
     pub config: Option<serde_json::Map<String, Value>>,
+}
+
+/// What the Fleet's selector names.
+struct Selector {
+    version: String,
+    prefix: String,
+    /// The script celld deployed it as; older pointers omit it.
+    script: Option<String>,
+}
+
+impl Selector {
+    /// Whether it names a Worker a Commit of the App ends on, its router or
+    /// its Primary Worker, which deploys under the App's name, rather than a
+    /// Co-hosted Worker.
+    fn names_served(&self, name: &str) -> bool {
+        (self.script.as_deref()).is_none_or(|script| script == name || script == ROUTER_SCRIPT)
+    }
 }
 
 /// The Deployment celld serves for an App.
@@ -66,6 +241,17 @@ fn collect_tokens(value: &Value, tokens: &mut Vec<String>) {
             .for_each(|field| collect_tokens(field, tokens)),
         _ => {}
     }
+}
+
+/// `artifacts` with `vars` added to each one's own.
+fn with_vars(
+    artifacts: Vec<Artifact>,
+    vars: &BTreeMap<String, String>,
+) -> Result<Vec<Artifact>, Error> {
+    (artifacts.into_iter())
+        .map(|artifact| artifact.with_vars(vars))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Error::Invalid)
 }
 
 /// How long a Commit waits for every Node to serve the new Version. A first
@@ -93,9 +279,23 @@ impl Supervisor {
         Ok(id)
     }
 
-    /// Deploys the staged Artifact `id`, with `vars` added to its own, as the
-    /// App's new Deployment and returns its Version once every Node serves
-    /// it.
+    /// Deploys the staged Artifacts of `workers`, with `vars` added to each
+    /// one's own, as the App's new Deployment and returns its Version once
+    /// every Node serves it. `workers` is in deploy order, callees before
+    /// callers: every Co-hosted Worker, each under its own script name, then
+    /// the Primary Worker, under the App's name, and last the App's router,
+    /// when it has one, under [`ROUTER_SCRIPT`]. The Fleet's selector ends on
+    /// the last, which the App's Registry record names the Artifact of.
+    /// A service binding reaching the Primary Worker's own script name is
+    /// pointed at the App's name, and one reaching a script outside the
+    /// Commit is refused, since celld could load no Deployment for it.
+    ///
+    /// Between the first and last deploy of a Commit with more than one
+    /// Worker the selector names one the App doesn't serve, a Co-hosted
+    /// Worker or a routed App's Primary Worker, so no Node of the App starts
+    /// then ([`Self::hold_starts`]). Should a deploy fail meanwhile, the
+    /// App's last good Commit is deployed again before they may
+    /// ([`Self::roll_back`]), and the Commit fails with the deploy's error.
     ///
     /// With `secrets`, the Commit issues an App token for the Deployment and
     /// adds the broker's URL and the token as the vars it names. Once every
@@ -111,13 +311,14 @@ impl Supervisor {
     /// even if the lease is lost meanwhile: the Deployment is recorded as the
     /// App's and served, and the Commit answers 409.
     pub async fn commit(
-        &self,
+        self: &Arc<Self>,
         name: &str,
-        id: &str,
+        workers: &[CommitWorker],
         vars: &BTreeMap<String, String>,
         secrets: Option<&CommitSecrets>,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
+        worker_scripts(name, workers)?;
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
             (
                 entry.commit.clone(),
@@ -132,7 +333,10 @@ impl Supervisor {
         // this Commit waited. The App it checked keeps its managers, and no
         // delete finishes while this Commit holds its lock.
         let (current, waiting) = self.live_entry(name, |entry| {
-            let waiting = entry.node.is_none().then(|| entry.start_error.clone());
+            // Held starts leave the App without a Node until a Commit
+            // deploys its last Worker, which this one may.
+            let waiting = (entry.node.is_none() && held_starts(entry).is_none())
+                .then(|| entry.start_error.clone());
             (entry.created, waiting)
         })?;
         check_incarnation(name, created, current)?;
@@ -145,9 +349,8 @@ impl Supervisor {
             )));
         }
 
-        let artifact = self.load_artifact(id).await?;
-        self.check_container_memory(name, &artifact)?;
-        let mut vars = vars.clone();
+        let artifacts = self.load_workers(name, workers).await?;
+        let mut deployed_vars = vars.clone();
         if let Some(secrets) = secrets {
             for var in [&secrets.url_var, &secrets.token_var] {
                 if vars.contains_key(var) || secrets.url_var == secrets.token_var {
@@ -156,54 +359,67 @@ impl Supervisor {
                     )));
                 }
             }
-            let held = self.broker_lock(name).await?;
-            self.live_entry(name, |_| ())?;
-            // Checked under the broker lock, so no wait for it can outlast the
-            // lease. The token record's write is never abandoned midway, since
-            // it is unconditional and could land after a later issue's; it
-            // runs to its end under the lock, and a lease lost meanwhile takes
-            // the token back before the lock is let go.
-            claimed().await?;
-            let issued = self
-                .secrets
-                .issue(&held, name, true)
-                .await
-                .map_err(Error::Internal)?;
-            if let Err(refused) = claimed().await {
-                if let Err(error) = self.secrets.revoke(&held, name, &issued.id).await {
-                    log_line(
-                        true,
-                        &format!("[{name}]"),
-                        &format!(
-                            "organism: could not revoke the App token of a Commit that lost its Stack lease; the next Commit or cleanup does: {error:#}"
-                        ),
-                    );
-                }
-                return Err(refused);
-            }
-            let url = issued.url.ok_or_else(|| {
-                Error::Conflict("the secret broker has no URL to hand out".to_string())
-            })?;
-            vars.insert(secrets.url_var.clone(), url);
-            vars.insert(secrets.token_var.clone(), issued.token);
+            self.add_token(
+                name,
+                secrets,
+                &mut deployed_vars,
+                claim.as_ref(),
+                managed_by.as_ref(),
+            )
+            .await?;
         }
-        let artifact = artifact.with_vars(&vars).map_err(Error::Invalid)?;
-        let version = self
-            .deploy(name, &artifact, claim.as_ref())
+        // Every Worker of the Deployment carries the same vars, the App token
+        // among them, so the served Worker's manifest, which decides which
+        // tokens stay live, carries every token a Co-hosted Worker uses.
+        let artifacts = with_vars(artifacts, &deployed_vars)?;
+        // Each `celld deploy` also points the Fleet's selector at the Worker it
+        // deployed, so the one deployed last, the router or else the Primary
+        // Worker, is the one the App serves, and every other Worker is
+        // reached through its own named pointer.
+        let cohosted = workers.len() > 1;
+        if cohosted {
+            self.hold_starts(name).await?;
+            if let Err(error) = self.record_intent(name, served_script(name, workers)).await {
+                self.release_starts(name).await;
+                return Err(error);
+            }
+        }
+        let version = match self
+            .deploy_all(name, workers, &artifacts, claim.as_ref())
             .await
-            .map_err(|failure| failure.context(format!("Commit Artifact {id} to App {name}")))?;
+        {
+            Ok(version) => version,
+            Err(failure) => {
+                if cohosted {
+                    self.recover(name).await;
+                }
+                return Err(failure);
+            }
+        };
+        // The selector names the Worker the App serves again, so its Nodes may
+        // start, even one held for a rollback this Commit made needless.
+        self.release_starts(name).await;
 
         // The Deployment is the App's now, whether or not every Node adopts it.
         // A record that can't be written fails the Commit: the Deployment
         // is live regardless, so nothing is revoked, and a restarted daemon
         // adopts the Version celld serves.
+        let served = workers.last().expect("checked by worker_scripts");
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
-            entry.artifact = Some(id.to_string());
+            entry.artifact = Some(served.artifact.clone());
+            entry.deployed = Some(Deployed {
+                workers: workers.to_vec(),
+                vars: vars.clone(),
+                secrets: secrets.cloned(),
+            });
             entry.record()
         })?;
         self.changed.notify_one();
         let recorded = self.write_record(&record, None, record.clone()).await;
+        // celld's `POST /reload` always rebuilds the Deployment graph, even
+        // when the Primary Worker's Version is unchanged, so a Commit that
+        // changed only a Co-hosted Worker reaches every Node too.
         self.converge(name, &version).await?;
         self.changed.notify_one();
         recorded.map_err(|failure| {
@@ -228,13 +444,410 @@ impl Supervisor {
         })
     }
 
+    /// Loads the staged Artifacts of `workers`, a Commit's in deploy order,
+    /// pointing a service binding that reaches the Primary Worker's script
+    /// at the App's name, and refusing one that reaches a script the Commit
+    /// doesn't deploy.
+    async fn load_workers(
+        &self,
+        name: &str,
+        workers: &[CommitWorker],
+    ) -> Result<Vec<Artifact>, Error> {
+        let scripts = worker_scripts(name, workers)?;
+        let primary =
+            (workers.iter().rfind(|worker| !worker.router)).expect("checked by worker_scripts");
+        let mut artifacts = Vec::with_capacity(workers.len());
+        for worker in workers {
+            let artifact = self.load_artifact(&worker.artifact).await?;
+            self.check_container_memory(name, &artifact)?;
+            artifacts.push(match &primary.script {
+                Some(script) => artifact.retarget_services(script, name),
+                None => artifact,
+            });
+        }
+        // The router is no Worker a service binding may reach.
+        let reachable =
+            |target: &str| target == name || (target != ROUTER_SCRIPT && scripts.contains(&target));
+        for (script, artifact) in scripts.iter().zip(&artifacts) {
+            let outside =
+                (artifact.service_targets().into_iter()).find(|target| !reachable(target));
+            if let Some(target) = outside {
+                return Err(Error::Invalid(format!(
+                    "artifacts: Worker {script} has a service binding reaching {target}, which this Commit doesn't deploy"
+                )));
+            }
+        }
+        Ok(artifacts)
+    }
+
+    /// Issues the App a managed App token for a Deployment and adds the
+    /// broker's URL and the token to `vars` as `secrets` names them. With a
+    /// Stack lease, checked under the broker lock before and after the
+    /// issue.
+    async fn add_token(
+        &self,
+        name: &str,
+        secrets: &CommitSecrets,
+        vars: &mut BTreeMap<String, String>,
+        claim: Option<&Claim>,
+        managed_by: Option<&ManagedBy>,
+    ) -> Result<(), Error> {
+        let claimed = || state::check_for(claim, name, managed_by);
+        let held = self.broker_lock(name).await?;
+        self.live_entry(name, |_| ())?;
+        // Checked under the broker lock, so no wait for it can outlast the
+        // lease. The token record's write is never abandoned midway, since
+        // it is unconditional and could land after a later issue's; it
+        // runs to its end under the lock, and a lease lost meanwhile takes
+        // the token back before the lock is let go.
+        claimed().await?;
+        let issued = self
+            .secrets
+            .issue(&held, name, true)
+            .await
+            .map_err(Error::Internal)?;
+        if let Err(refused) = claimed().await {
+            if let Err(error) = self.secrets.revoke(&held, name, &issued.id).await {
+                log_line(
+                    true,
+                    &format!("[{name}]"),
+                    &format!(
+                        "organism: could not revoke the App token of a Commit that lost its Stack lease; the next Commit or cleanup does: {error:#}"
+                    ),
+                );
+            }
+            return Err(refused);
+        }
+        let url = issued.url.ok_or_else(|| {
+            Error::Conflict("the secret broker has no URL to hand out".to_string())
+        })?;
+        vars.insert(secrets.url_var.clone(), url);
+        vars.insert(secrets.token_var.clone(), issued.token);
+        Ok(())
+    }
+
+    /// Runs `celld deploy` for each of `workers` with its Artifact, in
+    /// order, each under the script [`worker_scripts`] names, and returns
+    /// the last one's Version. Stops at the first that fails, with an error
+    /// naming it.
+    async fn deploy_all(
+        &self,
+        name: &str,
+        workers: &[CommitWorker],
+        artifacts: &[Artifact],
+        claim: Option<&Claim>,
+    ) -> Result<String, Error> {
+        let scripts = worker_scripts(name, workers)?;
+        let mut version = String::new();
+        for ((worker, artifact), script) in workers.iter().zip(artifacts).zip(scripts) {
+            version = (self.deploy_as(name, script, artifact, claim).await).map_err(|failure| {
+                failure.context(format!(
+                    "Commit Artifact {} of Worker {script} to App {name}",
+                    worker.artifact
+                ))
+            })?;
+        }
+        Ok(version)
+    }
+
+    /// Records in the Registry that a Commit ending on `script` is under
+    /// way, when the App's last Commit ended on another, so a restore whose
+    /// daemon died before that Commit's last deploy finds the selector short
+    /// of it ([`Record::committing`]). Nothing is written otherwise: a
+    /// selector short of the last Commit's own script already shows it.
+    async fn record_intent(&self, name: &str, script: &str) -> Result<(), Error> {
+        let record = self.live_entry(name, |entry| {
+            let recorded =
+                (entry.deployed.as_ref()).map(|deployed| served_script(name, &deployed.workers));
+            (recorded != Some(script)).then(|| {
+                entry.committing = Some(script.to_string());
+                entry.record()
+            })
+        })?;
+        let Some(record) = record else {
+            return Ok(());
+        };
+        let written = self.write_record(&record, None, record.clone()).await;
+        written.map(|_| ()).map_err(|failure| {
+            failure.context(format!(
+                "record in the Registry that App {name}'s Commit is under way"
+            ))
+        })
+    }
+
+    /// Holds every Node start of the App until [`Self::release_starts`]:
+    /// a crash restart, a restore's retry, and a Roll all wait. A Node that
+    /// serves a Deployment never reads the selector again unless a forced
+    /// reload asks it to (its polling is off, `CELLD_DEPLOY_POLL_S`); one
+    /// that doesn't yet, still waiting for its first or starting, would read
+    /// it at any moment, so it is stopped here and started again once the
+    /// hold is let go. Runs under the App's Commit lock.
+    async fn hold_starts(&self, name: &str) -> Result<(), Error> {
+        let parked = self.live_entry(name, |entry| {
+            entry.held.send_replace(true);
+            let reading = (entry.node.as_ref())
+                .is_some_and(|node| node.running() && node.announced_operator().is_none());
+            let node = entry.node.take_if(|_| reading)?;
+            node.retire();
+            Some(node)
+        })?;
+        self.changed.notify_one();
+        if let Some(node) = parked {
+            log_line(
+                false,
+                &format!("[{name}/{}]", node.name),
+                "organism: stopping the Node, which serves no Deployment yet, until the Commit deploys its last Worker",
+            );
+            node.stop(Shutdown::Preserve).await;
+        }
+        Ok(())
+    }
+
+    /// Lets go of the App's held Node starts once the Fleet's selector names
+    /// the Worker it serves, its router or else its Primary Worker, and
+    /// starts its Node again if the hold stopped it. A Node that fails to
+    /// start is retried with the crash backoff.
+    pub(super) async fn release_starts(self: &Arc<Self>, name: &str) {
+        let created = {
+            let mut apps = self.apps.lock().unwrap();
+            let Some(entry) = apps.get_mut(name) else {
+                return;
+            };
+            let held = entry.held.send_replace(false);
+            entry.committing = None;
+            entry.rollback_error = None;
+            entry.rollback_failures = 0;
+            entry.rollback_log_reason = None;
+            entry.rollback_generation += 1;
+            let start = held && entry.node.is_none() && entry.deletion == Deletion::Live;
+            start.then_some(entry.created)
+        };
+        self.changed.notify_one();
+        let Some(created) = created else {
+            return;
+        };
+        // Built before the `apps` lock is taken again, as every spawn path's.
+        let base = self.sandbox_base().await;
+        let mut apps = self.apps.lock().unwrap();
+        // Started, held again, or gone meanwhile.
+        let waiting = apps.get(name).is_some_and(|entry| {
+            entry.created == created
+                && entry.deletion == Deletion::Live
+                && entry.node.is_none()
+                && held_starts(entry).is_none()
+        });
+        if !waiting || self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(error) = self.start_node(&mut apps, name, base) {
+            let message = error.message();
+            log_line(
+                true,
+                &format!("[{name}]"),
+                &format!("organism: could not start the Node after the Commit: {message}"),
+            );
+            apps.get_mut(name).expect("tracked").start_error = Some(message);
+            self.retry_start(name.to_string(), created);
+        }
+        drop(apps);
+        self.changed.notify_one();
+    }
+
+    /// After a deploy of a Commit with Co-hosted Workers failed: rolls the
+    /// App back, or, should that fail as well, reports why, keeps its Node
+    /// starts held, and retries with the cleanup backoff. Runs under the
+    /// App's Commit lock.
+    async fn recover(self: &Arc<Self>, name: &str) {
+        let Err(error) = self.roll_back(name).await else {
+            return;
+        };
+        self.rollback_failed(name, &error);
+        let mut apps = self.apps.lock().unwrap();
+        if apps.contains_key(name) {
+            self.schedule_rollback(&mut apps, name, false);
+        }
+    }
+
+    /// Records why rolling back failed, logging a changed root cause at
+    /// once and a repeated one on power-of-two attempts.
+    fn rollback_failed(&self, name: &str, error: &Error) {
+        let message = error.message();
+        let log = {
+            let mut apps = self.apps.lock().unwrap();
+            let Some(entry) = apps.get_mut(name) else {
+                return;
+            };
+            entry.rollback_failures += 1;
+            let reason = cleanup_log_reason(error);
+            let changed = entry.rollback_log_reason.as_deref() != Some(reason.as_str());
+            entry.rollback_log_reason = Some(reason);
+            entry.rollback_error = Some(message.clone());
+            changed || entry.rollback_failures.is_power_of_two()
+        };
+        if log {
+            log_line(
+                true,
+                &format!("[{name}]"),
+                &format!(
+                    "organism: could not roll back to the last good Commit; Node starts stay held until it does: {message}"
+                ),
+            );
+        }
+        self.changed.notify_one();
+    }
+
+    /// Rolls the App back, at once and then with the cleanup backoff, if its
+    /// Node starts are still held, as after a Commit whose task panicked.
+    pub fn roll_back_if_held(self: &Arc<Self>, name: &str) {
+        let mut apps = self.apps.lock().unwrap();
+        if apps
+            .get(name)
+            .is_some_and(|entry| held_starts(entry).is_some())
+        {
+            self.schedule_rollback(&mut apps, name, true);
+        }
+    }
+
+    /// Retries the rollback of the App `name` under its Commit lock with the
+    /// cleanup backoff (`immediate` makes the first attempt at once) until
+    /// it succeeds, the hold is let go by other means (a Commit that deploys
+    /// its last Worker), or the App is gone. Supersedes any retry
+    /// scheduled before. Called with the `apps` lock held.
+    pub(super) fn schedule_rollback(
+        self: &Arc<Self>,
+        apps: &mut BTreeMap<String, Entry>,
+        name: &str,
+        immediate: bool,
+    ) {
+        let entry = apps.get_mut(name).expect("tracked");
+        entry.rollback_generation += 1;
+        let (created, generation) = (entry.created, entry.rollback_generation);
+        let supervisor = Arc::downgrade(self);
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let mut backoff = Backoff::default();
+            let mut wait = !immediate;
+            loop {
+                if std::mem::replace(&mut wait, true) {
+                    tokio::time::sleep(backoff.delay(None, Duration::ZERO)).await;
+                }
+                let Some(supervisor) = supervisor.upgrade() else {
+                    return;
+                };
+                let current = |entry: &mut Entry| {
+                    (entry.created == created
+                        && entry.rollback_generation == generation
+                        && held_starts(entry).is_some())
+                    .then(|| entry.commit.clone())
+                };
+                if supervisor.registry.fence().is_cancelled()
+                    || supervisor.refuse_while_closing().is_err()
+                {
+                    return;
+                }
+                let Ok(Some(lock)) = supervisor.live_entry(&name, current) else {
+                    return;
+                };
+                let _committing = lock.lock().await;
+                if !matches!(supervisor.live_entry(&name, current), Ok(Some(_))) {
+                    return;
+                }
+                match supervisor.roll_back(&name).await {
+                    Ok(()) => return,
+                    Err(error) => supervisor.rollback_failed(&name, &error),
+                }
+            }
+        });
+    }
+
+    /// Deploys the App's last good Commit again, every Worker's Artifact as
+    /// that Commit deployed it, so the selector names its router or Primary Worker and
+    /// each Co-hosted Worker's named pointer its Artifact once more, then
+    /// lets go of the App's held Node starts and reloads its Nodes. A fresh
+    /// App token stands in for the one that Commit carried. Without a record
+    /// of that Commit, nothing is deployed, which is only enough when the
+    /// selector names no Co-hosted Worker. Runs under the App's Commit lock.
+    async fn roll_back(self: &Arc<Self>, name: &str) -> Result<(), Error> {
+        let deployed = self.live_entry(name, |entry| entry.deployed.clone())?;
+        let Some(deployed) = deployed else {
+            let selector = (self.read_selector(name).await).map_err(Error::Internal)?;
+            if selector.is_some_and(|selector| !selector.names_served(name)) {
+                return Err(Error::Conflict(format!(
+                    "App {name} has no recorded Commit to roll back to; its next Commit deploys the Worker it serves"
+                )));
+            }
+            self.release_starts(name).await;
+            let record = self.live_entry(name, |entry| entry.record())?;
+            if let Err(error) = self.write_record(&record, None, record.clone()).await {
+                log_line(
+                    true,
+                    &format!("[{name}]"),
+                    &format!(
+                        "organism: could not record that App {name}'s Commit ended: {}",
+                        error.message()
+                    ),
+                );
+            }
+            return Ok(());
+        };
+        let version = async {
+            let artifacts = self.load_workers(name, &deployed.workers).await?;
+            let mut vars = deployed.vars.clone();
+            if let Some(secrets) = &deployed.secrets {
+                self.add_token(name, secrets, &mut vars, None, None).await?;
+            }
+            let artifacts = with_vars(artifacts, &vars)?;
+            self.deploy_all(name, &deployed.workers, &artifacts, None)
+                .await
+        }
+        .await
+        .map_err(|failure| {
+            failure.context(format!("roll App {name} back to its last good Commit"))
+        })?;
+        let record = self.live_entry(name, |entry| {
+            entry.version = Some(version.clone());
+            entry.committing = None;
+            entry.record()
+        })?;
+        self.release_starts(name).await;
+        log_line(
+            false,
+            &format!("[{name}]"),
+            &format!("organism: rolled back to the last good Commit, Version {version}"),
+        );
+        if let Err(error) = self.write_record(&record, None, record.clone()).await {
+            log_line(
+                true,
+                &format!("[{name}]"),
+                &format!(
+                    "organism: could not record rolled-back Version {version} in the Registry: {}",
+                    error.message()
+                ),
+            );
+        }
+        if let Err(error) = self.converge(name, &version).await {
+            log_line(
+                true,
+                &format!("[{name}]"),
+                &format!("organism: {}", error.message()),
+            );
+        }
+        Ok(())
+    }
+
     /// Revokes the App tokens Commits issued for Deployments the App no
     /// longer serves, and returns how many it revoked. Runs under the App's
     /// Commit lock.
     pub async fn clean_up_tokens(&self, name: &str) -> Result<usize, Error> {
         let lock = self.live_entry(name, |entry| entry.commit.clone())?;
         let _committing = lock.lock().await;
-        self.live_entry(name, |_| ())?;
+        // The selector may name a Co-hosted Worker, which converging on it
+        // would have every Node serve.
+        if self.live_entry(name, |entry| held_starts(entry).is_some())? {
+            return Err(Error::Conflict(format!(
+                "App {name}'s last Commit is not rolled back yet; clean up its App tokens once it is"
+            )));
+        }
         // Refused the same way every other broker route is.
         self.require_broker()?;
         self.revoke_superseded_tokens(name).await
@@ -279,10 +892,9 @@ impl Supervisor {
         Error::Internal(error)
     }
 
-    /// The Deployment celld serves for the App, from `deploy/current.json`
-    /// in its Prefix, with the ids of the App tokens its manifest carries;
-    /// `None` when it serves none yet.
-    async fn served_deployment(&self, name: &str) -> anyhow::Result<Option<Served>> {
+    /// The Fleet's selector, celld's `deploy/current.json` in the App's
+    /// Prefix; `None` before any deploy.
+    async fn read_selector(&self, name: &str) -> anyhow::Result<Option<Selector>> {
         let Some(pointer) = self
             .bucket
             .get(&format!("{name}/deploy/current.json"))
@@ -297,6 +909,23 @@ impl Supervisor {
         else {
             anyhow::bail!("App {name}'s deploy pointer names no Version and prefix");
         };
+        Ok(Some(Selector {
+            version: version.to_string(),
+            prefix: prefix.to_string(),
+            script: pointer["script_name"].as_str().map(str::to_string),
+        }))
+    }
+
+    /// The Deployment celld serves for the App, from `deploy/current.json`
+    /// in its Prefix, with the ids of the App tokens its manifest carries;
+    /// `None` when it serves none yet.
+    async fn served_deployment(&self, name: &str) -> anyhow::Result<Option<Served>> {
+        let Some(Selector {
+            version, prefix, ..
+        }) = self.read_selector(name).await?
+        else {
+            return Ok(None);
+        };
         let manifest = self
             .bucket
             .get(&format!("{name}/{prefix}/manifest.json"))
@@ -306,25 +935,39 @@ impl Supervisor {
             .with_context(|| format!("read App {name}'s served manifest"))?;
         let mut tokens = Vec::new();
         collect_tokens(&manifest, &mut tokens);
-        Ok(Some(Served {
-            version: version.to_string(),
-            tokens,
-        }))
+        Ok(Some(Served { version, tokens }))
     }
 
     /// Sets `record`'s Version to the one celld serves, rewriting the record
     /// when they differ. A pointer that can't be read leaves it as it was.
-    pub(super) async fn adopt_served_version(&self, record: &mut Record) {
+    /// Returns whether the selector names another script than the one the
+    /// App's last Commit ended on, or the one a Commit under way would have
+    /// ([`Record::committing`]), as a Co-hosted Worker, or a routed App's
+    /// Primary Worker, left by a Commit cut short between its first and last
+    /// deploy, which is rolled back rather than adopted. Without a record of
+    /// either, only a Co-hosted Worker is.
+    pub(super) async fn adopt_served_version(&self, record: &mut Record) -> bool {
         let name = record.app.name.clone();
-        let served = match self.served_deployment(&name).await {
-            Ok(served) => served.map(|served| served.version),
+        let selector = match self.read_selector(&name).await {
+            Ok(selector) => selector,
             Err(error) => {
                 eprintln!("organismd: could not read the Deployment App {name} serves: {error:#}");
-                return;
+                return false;
             }
         };
+        let ends_on = (record.committing.as_deref()).or_else(|| {
+            (record.deployed.as_ref()).map(|deployed| served_script(&name, &deployed.workers))
+        });
+        let cut_short = |selector: &Selector| match (ends_on, selector.script.as_deref()) {
+            (Some(ends_on), Some(script)) => script != ends_on,
+            _ => !selector.names_served(&name),
+        };
+        if selector.as_ref().is_some_and(cut_short) {
+            return true;
+        }
+        let served = selector.map(|selector| selector.version);
         if served.is_none() || served == record.version {
-            return;
+            return false;
         }
         eprintln!(
             "organismd: App {name} serves Version {}, not its recorded {}; adopting it",
@@ -333,6 +976,7 @@ impl Supervisor {
         );
         record.version = served;
         record.artifact = None;
+        record.deployed = None;
         match self.registry.put(record, record.stored.clone()).await {
             Ok(stored) => record.stored = Some(stored),
             Err(error) => {
@@ -340,18 +984,21 @@ impl Supervisor {
                 eprintln!("organismd: could not record App {name}'s served Version: {error:#}");
             }
         }
+        false
     }
 
-    /// Materializes the Artifact into a project directory of its own, runs
-    /// `celld deploy` on it, and removes it again. celld deploy starts only
-    /// while the Commit's Stack lease, if it presented one, is live, and then
-    /// runs to its end whatever becomes of that lease: celld publishes Queue
-    /// consumer attachments before it moves either Deployment pointer, and a
-    /// deploy stopped in between would leave attachments no later deploy
-    /// cleans up. Only losing the Bucket lease kills it.
-    async fn deploy(
+    /// Materializes the Artifact as the script `script` of the App `name`'s
+    /// Fleet into a project directory of its own, runs `celld deploy` on it,
+    /// and removes it again. celld deploy starts only while the Commit's
+    /// Stack lease, if it presented one, is live, and then runs to its end
+    /// whatever becomes of that lease: celld publishes Queue consumer
+    /// attachments before it moves either Deployment pointer, and a deploy
+    /// stopped in between would leave attachments no later deploy cleans up.
+    /// Only losing the Bucket lease kills it.
+    async fn deploy_as(
         &self,
         name: &str,
+        script: &str,
         artifact: &Artifact,
         claim: Option<&Claim>,
     ) -> Result<String, Error> {
@@ -365,7 +1012,7 @@ impl Supervisor {
         };
         let project = project.await.map_err(Error::Internal)?;
         let deployed = async {
-            (artifact.materialize(name, project.path())).map_err(Error::Internal)?;
+            (artifact.materialize(script, project.path())).map_err(Error::Internal)?;
             (self.write_assets(artifact, project.path()).await).map_err(Error::Internal)?;
             state::check(claim).await?;
             let bucket = self.fleet_bucket(name);

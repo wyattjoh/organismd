@@ -180,7 +180,7 @@ fn commit(daemon: &Daemon, app: &str, artifact: &str) -> (u16, Value) {
     daemon.request(
         "POST",
         &format!("/apps/{app}/commit"),
-        Some(json!({ "artifact": artifact })),
+        Some(json!({ "artifacts": [artifact] })),
     )
 }
 

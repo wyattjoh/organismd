@@ -114,7 +114,7 @@ fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
                 &daemon,
                 "POST",
                 "/apps/shop/commit",
-                Some(json!({ "artifact": artifact })),
+                Some(json!({ "artifacts": [artifact] })),
             )
         });
         thread::sleep(Duration::from_millis(2500));
@@ -137,7 +137,7 @@ fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifact": artifact })),
+        Some(json!({ "artifacts": [artifact] })),
     );
     assert_eq!(status, 200, "operator commit: {body}\n{}", daemon.logs());
     assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
@@ -325,7 +325,7 @@ fn commit_with(lease: &Lease, daemon: &Daemon, artifact: &str) -> (u16, Value) {
         daemon,
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifact": artifact })),
+        Some(json!({ "artifacts": [artifact] })),
     )
 }
 
@@ -474,7 +474,7 @@ fn a_request_held_while_its_app_is_replaced_leaves_the_replacement_alone() {
                 &daemon,
                 "POST",
                 "/apps/shop/commit",
-                Some(json!({ "artifact": artifact })),
+                Some(json!({ "artifacts": [artifact] })),
             )
         });
         let delete = scope.spawn(|| dev.request(&daemon, "DELETE", "/apps/shop", None));
@@ -669,7 +669,7 @@ fn brokered_commit(lease: &Lease, daemon: &Daemon, artifact: &str) -> (u16, Valu
         "POST",
         "/apps/shop/commit",
         Some(json!({
-            "artifact": artifact,
+            "artifacts": [artifact],
             "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
         })),
     )

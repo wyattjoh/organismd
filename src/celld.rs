@@ -244,12 +244,23 @@ pub const MAX_RSS_ENV: &str = "CELLD_MAX_RSS_MB";
 /// A Node's placement weight: its share of the host's cells.
 pub const PLACEMENT_WEIGHT_ENV: &str = "CELLD_PLACEMENT_WEIGHT";
 
+/// How often, in seconds, a Node re-reads the Fleet's selector on its own
+/// (`CELLD_DEPLOY_POLL_S`): about a century, so it never does in practice.
+/// Between a Commit's first and last deploy the selector names a Co-hosted
+/// Worker, so a Node adopts a Deployment only when organismd's forced
+/// `POST /reload` asks it to. celld adds it to tokio's `Instant` for its
+/// pointer watcher's interval, which a far larger value would overflow.
+const DEPLOY_POLL_S: u64 = 100 * 365 * 24 * 60 * 60;
+const DEPLOY_POLL_ENV: &str = "CELLD_DEPLOY_POLL_S";
+
 /// Further settings organism sets on each Node itself: its resource share,
-/// its shutdown bound, which organismd's own stop grace follows, and the
-/// data directory and re-exec identity celld manages.
+/// its shutdown bound, which organismd's own stop grace follows, how often
+/// it polls the selector, and the data directory and re-exec identity celld
+/// manages.
 const NODE_ENV: &[&str] = &[
     MAX_RSS_ENV,
     PLACEMENT_WEIGHT_ENV,
+    DEPLOY_POLL_ENV,
     "CELLD_REEXEC_PROBE_SIGNING_KEY",
     "CELLD_SHUTDOWN_TOTAL_MS",
     "CELLD_TEST_DATA_DIR",
@@ -503,6 +514,7 @@ impl Celld {
             .env("HOME", &spec.data_dir)
             .env("TMPDIR", &tmp_dir)
             .current_dir(&spec.data_dir)
+            .env(DEPLOY_POLL_ENV, DEPLOY_POLL_S.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1153,6 +1165,20 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
     use super::*;
+
+    /// celld 0.6.0's pointer watcher (`start_pointer_watcher`) builds its
+    /// interval as `interval_at(Instant::now() + period, period)` and delays
+    /// missed ticks by another `period`; neither may overflow.
+    #[tokio::test]
+    async fn the_deploy_poll_interval_fits_celld_s_pointer_watcher() {
+        let period = Duration::from_secs(DEPLOY_POLL_S);
+        let now = tokio::time::Instant::now();
+        assert!(now.into_std().checked_add(period * 2).is_some());
+        let mut tick = tokio::time::interval_at(now + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let fired = tokio::time::timeout(Duration::from_millis(50), tick.tick()).await;
+        assert!(fired.is_err(), "the interval fired at once");
+    }
 
     /// Only run in a child of the peer-ownership test, never in a normal
     /// test process. The separate pid stands in for a listener that rebound

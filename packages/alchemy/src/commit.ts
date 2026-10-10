@@ -1,4 +1,4 @@
-// Committing an App's Worker together with its Brokered secrets (ADR 0005).
+// Committing an App's Workers together with their Brokered secrets (ADR 0005).
 // organismd stores the secrets, and each Commit of a Worker with secrets asks
 // organismd to issue its Deployment an App token, never the secrets
 // themselves. organismd records that token with the Version and revokes the
@@ -25,9 +25,14 @@ export class SecretBrokerError extends Data.TaggedError("SecretBrokerError")<{
  */
 export type Committed = {
   /**
-   * The Artifact the App last Committed.
+   * The Primary Worker's Artifact the App last Committed.
    */
   artifact: string | undefined;
+  /**
+   * Every Worker's Artifact the App last Committed, in Commit order, the
+   * Primary Worker's last. State written before Co-hosted Workers lacks it.
+   */
+  artifacts?: string[] | undefined;
   /**
    * The Version that Commit made.
    */
@@ -46,21 +51,47 @@ const isNoBroker = (error: Client.OrganismApiError) =>
   error.status === 409 && error.message.includes("secret broker");
 
 /**
- * Stores the Worker's secrets when they changed, Commits `artifact` when it
- * or the secrets changed, and otherwise retries a pending token cleanup.
+ * One Worker an App Commits: its staged Artifact, unknown while it waits on
+ * a Container's settings, and its script name; or, last, the App's router.
+ */
+export type WorkerArtifact =
+  | { artifact: string | undefined; script: string }
+  | { artifact: string; router: true };
+
+/**
+ * Whether `artifacts`, in Commit order, are what the App last Committed.
+ * State from before Co-hosted Workers records only the Primary Worker's.
+ */
+export const isCommitted = (
+  artifacts: readonly (string | undefined)[],
+  previous: Committed | undefined,
+) => {
+  const committed =
+    previous?.artifacts ?? (previous?.artifact === undefined ? [] : [previous.artifact]);
+  return (
+    artifacts.length === committed.length &&
+    artifacts.every((artifact, index) => artifact === committed[index])
+  );
+};
+
+/**
+ * Stores the Workers' secrets when they changed, Commits the Workers when
+ * an Artifact or the secrets changed, and otherwise retries a pending token
+ * cleanup.
  *
  * @param client - The organismd client.
  * @param name - The App's name.
- * @param want - The Artifact to serve and the Worker's secrets.
+ * @param want - The Workers to serve, in Commit order with the Primary
+ *   Worker last, and the App's secrets.
  * @param previous - What the App last Committed; `undefined` for a new App.
  * @param onFailedFirstCommit - Runs when the App's first Commit fails, such
  *   as deleting the App just created for it.
  * @returns What the App has Committed now.
  */
-export const commitWorker = Effect.fn("Organism.commitWorker")(function* (
+export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   client: Client.Client,
   name: string,
-  want: { artifact: string | undefined; secrets: Record<string, string> },
+  want: { workers: readonly WorkerArtifact[]; secrets: Record<string, string> },
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
 ) {
@@ -70,14 +101,22 @@ export const commitWorker = Effect.fn("Organism.commitWorker")(function* (
   }
   const unchanged: Committed = {
     artifact: previous?.artifact,
+    artifacts: previous?.artifacts,
     version: previous?.version,
     secrets: digest,
     revokePending: previous?.revokePending ?? false,
   };
-  if (want.artifact === undefined) {
+  const workers = want.workers.flatMap((worker) =>
+    worker.artifact === undefined ? [] : [{ ...worker, artifact: worker.artifact }],
+  );
+  const primary = workers.findLast((worker) => !("router" in worker));
+  // A Worker waiting on a Container's settings has no Artifact yet; Alchemy
+  // reconciles it, and then the App, again once it does.
+  if (primary === undefined || workers.length < want.workers.length) {
     return unchanged;
   }
-  if (want.artifact === previous?.artifact && digest === previous?.secrets) {
+  const artifacts = workers.map((worker) => worker.artifact);
+  if (previous !== undefined && isCommitted(artifacts, previous) && digest === previous.secrets) {
     if (!previous.revokePending) {
       return unchanged;
     }
@@ -94,7 +133,7 @@ export const commitWorker = Effect.fn("Organism.commitWorker")(function* (
   const result = yield* client
     .commit(
       name,
-      want.artifact,
+      workers,
       digest === undefined ? undefined : { urlVar: SECRETS_URL_VAR, tokenVar: SECRETS_TOKEN_VAR },
     )
     .pipe(
@@ -102,13 +141,14 @@ export const commitWorker = Effect.fn("Organism.commitWorker")(function* (
       Effect.catchIf(isNoBroker, () =>
         Effect.fail(
           new SecretBrokerError({
-            message: `Organism: App ${name}'s Worker has Brokered secrets, but organismd has no secret broker; set \`secrets.listen\` in its config, with its age identity in \`secrets.identityFile\` or the systemd credential organism-secrets-identity`,
+            message: `Organism: App ${name}'s Workers have Brokered secrets, but organismd has no secret broker; set \`secrets.listen\` in its config, with its age identity in \`secrets.identityFile\` or the systemd credential organism-secrets-identity`,
           }),
         ),
       ),
     );
   return {
-    artifact: want.artifact,
+    artifact: primary.artifact,
+    artifacts,
     version: result.version,
     secrets: digest,
     revokePending: result.revokePending,

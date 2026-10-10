@@ -39,6 +39,13 @@ pub struct App {
     /// Tailscale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<AppTailscale>,
+    /// The Service names of the App's Worker Services, `svc:<name>` each,
+    /// beside the App's own: a request to one reaches the Worker its router
+    /// sends that name to. Each is unique across the Organism's Apps and
+    /// their Worker Services; on an Organism without Tailscale they only
+    /// reserve the names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_services: Vec<String>,
     /// The App's public endpoint, through the Organism's Cloudflare Tunnel.
     /// Unset gives the App none; refused when the Organism has no `public`
     /// config.
@@ -93,6 +100,8 @@ pub struct Patch {
     /// `null` removes the App's public endpoint.
     #[serde(default, deserialize_with = "present")]
     pub public: Option<Option<AppPublic>>,
+    #[serde(default)]
+    pub worker_services: Option<Vec<String>>,
 }
 
 /// Tells a field set to `null` (`Some(None)`) from an absent one (`None`).
@@ -114,6 +123,7 @@ impl Patch {
             env: self.env.unwrap_or_else(|| app.env.clone()),
             tailscale: self.tailscale.unwrap_or_else(|| app.tailscale.clone()),
             public: self.public.unwrap_or_else(|| app.public.clone()),
+            worker_services: (self.worker_services).unwrap_or_else(|| app.worker_services.clone()),
             owner: app.owner.clone(),
         }
     }
@@ -155,7 +165,29 @@ impl App {
             *hostname = config::dns_name(hostname)
                 .ok_or_else(|| format!("public.hostname: {hostname:?} is not a valid DNS name"))?;
         }
+        for (index, label) in self.worker_services.iter().enumerate() {
+            let refused = |why: String| Err(format!("workerServices[{index}]: {why}"));
+            if validate_name(label).is_err() {
+                return refused(format!(
+                    "{label:?} is not a valid Service name; use 1 to {MAX_NAME_BYTES} lowercase letters, digits, or dashes, starting and ending with a letter or digit"
+                ));
+            }
+            if *label == self.name {
+                return refused(format!(
+                    "{label} is the App's own name, which its own Service already has"
+                ));
+            }
+            if self.worker_services[..index].contains(label) {
+                return refused(format!("{label} is listed twice"));
+            }
+        }
         Ok(self)
+    }
+
+    /// The labels of the App's Services, `svc:<label>` each: its own, then
+    /// its Worker Services'.
+    pub fn service_labels(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.worker_services.iter().map(String::as_str))
     }
 }
 
@@ -204,6 +236,7 @@ mod tests {
             env: BTreeMap::new(),
             tailscale: None,
             public: None,
+            worker_services: Vec::new(),
             owner: None,
         }
     }
@@ -373,5 +406,32 @@ mod tests {
         let json = r#"{"name":"shop","public":{}}"#;
         let app: App = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_string(&app).unwrap(), json);
+    }
+
+    #[test]
+    fn checks_worker_services() {
+        let named = |labels: &[&str]| App {
+            worker_services: labels.iter().map(|label| label.to_string()).collect(),
+            ..app("shop")
+        };
+        assert!(named(&["greeter", "admin"]).validated().is_ok());
+        for (labels, named_in_error) in [
+            (&["Greeter"][..], "\"Greeter\""),
+            (&["shop"], "own name"),
+            (&["greeter", "greeter"], "twice"),
+            (&["a_b"], "\"a_b\""),
+        ] {
+            let error = named(labels).validated().unwrap_err();
+            assert!(error.contains(named_in_error), "{labels:?}: {error}");
+        }
+        let patch: Patch = serde_json::from_str(r#"{ "workerServices": ["greeter"] }"#).unwrap();
+        let changed = patch.apply(&app("shop"));
+        assert_eq!(changed.worker_services, ["greeter"]);
+        assert_eq!(
+            changed.service_labels().collect::<Vec<_>>(),
+            ["shop", "greeter"]
+        );
+        let kept = serde_json::from_str::<Patch>("{}").unwrap().apply(&changed);
+        assert_eq!(kept.worker_services, ["greeter"]);
     }
 }

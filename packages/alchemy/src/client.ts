@@ -47,14 +47,18 @@ export type AppView = {
    * while the App is live on a tailnet node, the service's name, URL, state
    * and latest error.
    */
+  /**
+   * The Service names of the App's Worker Services.
+   */
+  workerServices?: string[] | undefined;
   tailscale?:
-    | {
+    | (ServiceView & {
         tags?: string[] | undefined;
-        service?: string | undefined;
-        url?: string | null | undefined;
-        state?: string | undefined;
-        error?: string | null | undefined;
-      }
+        /**
+         * Each Worker Service, as the App's own service is reported.
+         */
+        workerServices?: ServiceView[] | undefined;
+      })
     | undefined;
   /**
    * The App's public endpoint, absent when it has none: the hostname the App
@@ -67,6 +71,17 @@ export type AppView = {
         url?: string | undefined;
       }
     | undefined;
+};
+
+/**
+ * Where one of an App's Tailscale Services stands, while the App is live on
+ * a tailnet node.
+ */
+export type ServiceView = {
+  service?: string | undefined;
+  url?: string | null | undefined;
+  state?: string | undefined;
+  error?: string | null | undefined;
 };
 
 /**
@@ -103,13 +118,14 @@ export type Client = {
    */
   stageAsset: (sha256: string, body: Uint8Array) => Effect.Effect<void, OrganismApiError>;
   /**
-   * Commits a staged Artifact to the App. With `secrets`, organismd issues
-   * the Deployment an App token and adds the broker URL and token as the
-   * named vars.
+   * Commits the App's Workers' staged Artifacts, deployed in order, callees
+   * before callers, so the Primary Worker's comes last. With `secrets`,
+   * organismd issues the Deployment an App token and adds the broker URL and
+   * token as the named vars of every Worker.
    */
   commit: (
     name: string,
-    artifact: string,
+    workers: ReadonlyArray<CommitWorker>,
     secrets?: CommitSecrets,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
@@ -156,6 +172,17 @@ export type Client = {
  * token in.
  */
 export type CommitSecrets = { urlVar: string; tokenVar: string };
+
+/**
+ * One Worker of a Commit: its staged Artifact, and its script name, which
+ * the App's service bindings reach it by. organismd deploys the Primary
+ * Worker under the App's name and points bindings reaching its script name
+ * there. A router entry, last, deploys after it under organismd's reserved
+ * router script.
+ */
+export type CommitWorker =
+  | { artifact: string; script: string }
+  | { artifact: string; router: true };
 
 /**
  * A Commit's outcome.
@@ -420,11 +447,11 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, artifact, secrets) =>
+    commit: (name, workers, secrets) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
-        { artifact, ...(secrets === undefined ? {} : { secrets }) },
+        { artifacts: workers, ...(secrets === undefined ? {} : { secrets }) },
         { leased: true },
       ).pipe(
         Effect.map((response) => ({

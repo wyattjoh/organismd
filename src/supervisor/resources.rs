@@ -103,6 +103,7 @@ mod tests {
             env: Default::default(),
             tailscale: None,
             public: None,
+            worker_services: Vec::new(),
             owner: None,
         }
     }

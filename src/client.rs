@@ -61,11 +61,14 @@ struct App {
     tailscale: Option<AppTailscale>,
     #[serde(default)]
     public: Option<AppPublic>,
+    #[serde(default)]
+    worker_services: Vec<String>,
     artifact: Option<String>,
     deleting: bool,
     cleanup_error: Option<String>,
     cleanup_retry_remaining_ms: Option<u64>,
     start_error: Option<String>,
+    rollback_error: Option<String>,
     version: Option<String>,
     port: u16,
     #[serde(default)]
@@ -122,13 +125,24 @@ struct Service {
 }
 
 /// An App's Tailscale Service: the tags the App sets for it, and where it
-/// stands while the App is live on a tailnet node.
+/// and each of its Worker Services stand while the App is live on a tailnet
+/// node.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AppTailscale {
     #[serde(default)]
     tags: Option<Vec<String>>,
+    #[serde(default)]
+    worker_services: Vec<Service>,
     #[serde(flatten)]
     service: Option<Service>,
+}
+
+impl AppTailscale {
+    /// The App's own service, then its Worker Services'.
+    fn services(&self) -> impl Iterator<Item = &Service> {
+        self.service.iter().chain(&self.worker_services)
+    }
 }
 
 #[derive(Deserialize)]
@@ -430,12 +444,17 @@ fn render_tailscale(tailscale: &Tailscale) -> String {
     line
 }
 
-/// Each App's Tailscale Service, then the latest error of each that has
-/// one; nothing when no App has a service.
+/// Each App's Tailscale Services, its own then its Worker Services', then
+/// the latest error of each that has one; nothing when no App has a
+/// service.
 fn services(apps: &[App]) -> String {
     let services: Vec<(&App, &Service)> = apps
         .iter()
-        .filter_map(|app| Some((app, app.tailscale.as_ref()?.service.as_ref()?)))
+        .flat_map(|app| {
+            (app.tailscale.iter())
+                .flat_map(AppTailscale::services)
+                .map(move |service| (app, service))
+        })
         .collect();
     if services.is_empty() {
         return String::new();
@@ -490,6 +509,8 @@ fn node_errors(apps: &[App]) -> String {
         .flat_map(|app| {
             let start = (app.start_error.as_ref())
                 .map(|error| format!("{}: start failed: {error}\n", app.name));
+            let rollback = (app.rollback_error.as_ref())
+                .map(|error| format!("{}: rollback failed: {error}\n", app.name));
             let roll = app.roll.as_ref().map(|roll| match roll.state.as_str() {
                 "rolling" => {
                     let over = (roll.overcommit_mb)
@@ -506,6 +527,7 @@ fn node_errors(apps: &[App]) -> String {
             });
             start
                 .into_iter()
+                .chain(rollback)
                 .chain(roll)
                 .chain(app.nodes.iter().filter_map(move |node| {
                     let error = node.error.as_ref()?;

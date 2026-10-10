@@ -58,7 +58,7 @@ fn fetcher(daemon: &Daemon, label: &str) -> String {
 
 fn commit_request(artifact: &str) -> Value {
     json!({
-        "artifact": artifact,
+        "artifacts": [artifact],
         "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
     })
 }

@@ -420,7 +420,7 @@ impl Daemon {
         let (status, body) = self.request(
             "POST",
             &format!("/apps/{app}/commit"),
-            Some(json!({ "artifact": artifact })),
+            Some(json!({ "artifacts": [artifact] })),
         );
         assert_eq!(status, 200, "commit: {body}\n{}", self.logs());
         body

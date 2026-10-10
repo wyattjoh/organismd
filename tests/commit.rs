@@ -5,7 +5,7 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, Harness, greeter, http_get, signal, wait_until};
+use harness::{Daemon, Harness, counter, greeter, http_get, signal, try_http_get, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,6 +49,209 @@ fn a_committed_artifact_serves_on_its_node_port() {
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello v2".to_string()));
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], next.as_str());
+}
+
+/// A Co-hosted Worker answering fetches with its `GREETING` var, with a
+/// named entrypoint for RPC, and a `CALLER` binding back to the Primary
+/// Worker's script name `api`, which the Commit points at the App.
+fn cohosted_greeter(greeting: &str) -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+import { WorkerEntrypoint } from "cloudflare:workers";
+export class Named extends WorkerEntrypoint {
+  hello(name) { return `${this.env.GREETING}, ${name}`; }
+}
+export default {
+  fetch(request, env) {
+    if (new URL(request.url).pathname === "/back") {
+      return env.CALLER.fetch("http://api/leaf");
+    }
+    return new Response(env.GREETING);
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "vars": { "GREETING": greeting },
+            "services": [{ "binding": "CALLER", "service": "api" }],
+        },
+    })
+}
+
+/// A Primary Worker reaching the Co-hosted `greeter` by fetch, by RPC on its
+/// `Named` entrypoint, and back to itself through it.
+fn caller() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+export default {
+  async fetch(request, env) {
+    switch (new URL(request.url).pathname) {
+      case "/fetch": return env.GREETER.fetch("http://greeter/");
+      case "/rpc": return new Response(await env.NAMED.hello("api"));
+      case "/back": return env.GREETER.fetch("http://greeter/back");
+      default: return new Response("leaf");
+    }
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "services": [
+                { "binding": "GREETER", "service": "greeter" },
+                { "binding": "NAMED", "service": "greeter", "entrypoint": "Named" },
+            ],
+        },
+    })
+}
+
+#[test]
+fn a_primary_worker_reaches_its_cohosted_worker() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+
+    let api = daemon.stage(caller());
+    let commit_with = |greeting: &str| {
+        let greeter = daemon.stage(cohosted_greeter(greeting));
+        let artifacts = json!([
+            { "artifact": greeter, "script": "greeter" },
+            { "artifact": api, "script": "api" },
+        ]);
+        let (status, body) = daemon.request(
+            "POST",
+            "/apps/shop/commit",
+            Some(json!({ "artifacts": artifacts })),
+        );
+        assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+        assert_eq!(body["artifact"], api.as_str());
+    };
+    commit_with("hello");
+    assert_eq!(daemon.app_get("shop", "/"), (200, "leaf".to_string()));
+    assert_eq!(daemon.app_get("shop", "/fetch"), (200, "hello".to_string()));
+    assert_eq!(
+        daemon.app_get("shop", "/rpc"),
+        (200, "hello, api".to_string())
+    );
+    assert_eq!(daemon.app_get("shop", "/back"), (200, "leaf".to_string()));
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["artifact"], api.as_str());
+
+    // Only the Co-hosted Worker changes; the forced reload picks it up.
+    commit_with("howdy");
+    assert_eq!(daemon.app_get("shop", "/fetch"), (200, "howdy".to_string()));
+    assert_eq!(
+        daemon.app_get("shop", "/rpc"),
+        (200, "howdy, api".to_string())
+    );
+}
+
+/// A router sending a request whose Host starts with `greeter.` to the
+/// Worker `greeter`, and every other request to `api`, the Primary Worker's
+/// script name, which the Commit points at the App.
+fn router() -> Value {
+    json!({
+        "module": {
+            "name": "router.js",
+            "content": r#"
+export default {
+  fetch(request, env) {
+    const label = (request.headers.get("Host") ?? "").split(".")[0];
+    return (label === "greeter" ? env.GREETER : env.API).fetch(request);
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "services": [
+                { "binding": "GREETER", "service": "greeter" },
+                { "binding": "API", "service": "api" },
+            ],
+        },
+    })
+}
+
+#[test]
+fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let commit = |artifacts: Value| {
+        let request = json!({ "artifacts": artifacts });
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+        body
+    };
+    let count = || daemon.app_get("shop", "/?name=kept");
+
+    let api = daemon.stage(counter());
+    commit(json!([{ "artifact": api, "script": "api" }]));
+    assert_eq!(count(), (200, "1".to_string()));
+
+    // The router deploys last, so it serves the App, while the Primary
+    // Worker stays under the App's name and keeps its Durable Objects.
+    let greeter = daemon.stage(greeter("hello"));
+    let router = daemon.stage(router());
+    let body = commit(json!([
+        { "artifact": greeter, "script": "greeter" },
+        { "artifact": api, "script": "api" },
+        { "artifact": router, "router": true },
+    ]));
+    assert_eq!(body["artifact"], router.as_str());
+    assert_eq!(count(), (200, "2".to_string()));
+    let address = daemon.app_address("shop");
+    let response = try_http_get(&address, "greeter.example.test", "/", Some(NODE_TIMEOUT)).unwrap();
+    assert_eq!((response.status, response.body.as_str()), (200, "hello"));
+
+    // Without the router, the Primary Worker serves the App again.
+    commit(json!([{ "artifact": api, "script": "api" }]));
+    let response = try_http_get(
+        &address,
+        "greeter.example.test",
+        "/?name=kept",
+        Some(NODE_TIMEOUT),
+    )
+    .unwrap();
+    assert_eq!((response.status, response.body.as_str()), (200, "3"));
+
+    let named = |script: &str| json!({ "artifact": greeter, "script": script });
+    let routed = json!({ "artifact": router, "router": true });
+    for (artifacts, error) in [
+        (json!([routed]), "besides a router"),
+        (
+            json!([routed, named("api")]),
+            "artifacts[0]: only the last Worker of a Commit can be the App's router",
+        ),
+        (
+            json!([named("organism-router"), named("api"), routed]),
+            "organism-router is reserved for the App's router",
+        ),
+    ] {
+        let request = json!({ "artifacts": artifacts });
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 400, "{artifacts} -> {body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains(error), "{body}");
+    }
+    daemon.create_app("organism-router");
+    let request = json!({ "artifacts": [named("api"), routed] });
+    let (status, body) = daemon.request("POST", "/apps/organism-router/commit", Some(request));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("named like the script its router deploys under"),
+        "{body}"
+    );
 }
 
 #[test]
@@ -99,7 +302,7 @@ fn an_apps_config_is_its_committed_artifacts() {
     let (status, body) = first.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifact": new, "vars": { "ADDED": "by the Commit" } })),
+        Some(json!({ "artifacts": [new], "vars": { "ADDED": "by the Commit" } })),
     );
     assert_eq!(status, 200, "commit: {body}\n{}", first.logs());
     let version = body["version"].as_str().expect("the version is a string");
@@ -152,8 +355,46 @@ fn refuses_invalid_artifacts_and_commits() {
         ("/apps/shop/commit", "../../shop/deploy/current"),
         ("/apps/nope/commit", id.as_str()),
     ] {
-        let (status, body) = daemon.request("POST", path, Some(json!({ "artifact": artifact })));
+        let (status, body) = daemon.request("POST", path, Some(json!({ "artifacts": [artifact] })));
         assert_eq!(status, 404, "{path} {artifact} -> {body}");
+    }
+
+    // A Commit takes at least one Worker, and each Co-hosted Worker needs a
+    // script name of its own that no service binding reaches past.
+    let mut outside = greeter("x");
+    outside["config"]["services"] = json!([{ "binding": "OTHER", "service": "elsewhere" }]);
+    let outside = daemon.stage(outside);
+    let named = |script: &str| json!({ "artifact": id, "script": script });
+    for (artifacts, error) in [
+        (json!([]), "at least one Worker Artifact"),
+        (
+            json!([id, id]),
+            "artifacts[0]: a Co-hosted Worker needs the script name",
+        ),
+        (
+            json!([named("Greeter"), id]),
+            "\"Greeter\" is not a valid script name",
+        ),
+        (json!([named("shop"), id]), "shop is the App's name"),
+        (
+            json!([named("greeter"), named("greeter"), id]),
+            "greeter names two Workers",
+        ),
+        (
+            json!([named("greeter"), named("greeter")]),
+            "greeter names two Workers",
+        ),
+        (
+            json!([outside]),
+            "Worker shop has a service binding reaching elsewhere",
+        ),
+        (json!([{ "artifact": id, "script": "x", "extra": 1 }]), ""),
+    ] {
+        let request = json!({ "artifacts": artifacts });
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 400, "{artifacts} -> {body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains(error), "{body}");
     }
 
     // A config celld refuses fails the Commit with celld's reason.
@@ -163,7 +404,7 @@ fn refuses_invalid_artifacts_and_commits() {
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifact": refused })),
+        Some(json!({ "artifacts": [refused] })),
     );
     assert_eq!(status, 500, "{body}");
     assert!(
@@ -247,7 +488,7 @@ fn deleting_an_app_waits_for_its_commit() {
             daemon.request(
                 "POST",
                 "/apps/race/commit",
-                Some(json!({ "artifact": artifact })),
+                Some(json!({ "artifacts": [artifact] })),
             )
         });
         // Delete once the Commit has begun its deploy.

@@ -5,7 +5,7 @@ import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
-import { refuseUnsupported } from "../../src/checks.ts";
+import { appWorkersOf, isRoutedWorker, refuseUnsupported } from "../../src/checks.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
 
@@ -137,10 +137,21 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
   const helper = resource(helperOf({}));
   const jobs = resource({ Type: "Cloudflare.Queues.Queue", id: "Jobs", Props: {} });
   const nameOf = (worker: object) => new Output.PropExpr(Output.of(worker as any), "workerName");
-  const app = (id: string, worker: object): Declared => ({
+  // An App as `Organism.App` declares it, with the Co-hosted Workers it
+  // found then.
+  const app = (id: string, worker: object, cohosted: object[] = []): Declared => ({
     Type: "Organism.App",
     id,
-    Props: { worker },
+    Props: { worker, cohosted },
+  });
+  const bindsTo = (worker: object, name = (worker as { FQN: string }).FQN) => ({
+    sid: name,
+    data: { bindings: [{ type: "service", name, service: nameOf(worker) }] },
+  });
+  const workerOf = (id: string, Props: Record<string, unknown> = {}): Declared => ({
+    Type: "Cloudflare.Worker",
+    id,
+    Props: { main: `./${id}.ts`, ...Props },
   });
   const consumer = (id: string, Props: Record<string, unknown>): Declared => ({
     Type: "Cloudflare.Queues.Consumer",
@@ -148,18 +159,280 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     Props: { queueId: new Output.PropExpr(Output.of(jobs as any), "queueId"), ...Props },
   });
 
-  test("refuses a service binding to another Worker", async () => {
-    const binds = {
-      Api: [
-        {
-          sid: "Helper",
-          data: { bindings: [{ type: "service", name: "Helper", service: nameOf(helper) }] },
-        },
-      ],
-    };
-    expect(await sweep([worker({}), helperOf({}), app("Shop", api)], binds)).toContain(
-      "Worker Api: service binding Helper reaches another Worker, but Co-hosted Workers are not supported on an Organism in v1",
+  test("allows a service binding to another Worker of the stack", async () => {
+    expect(
+      await sweep([worker({}), helperOf({}), app("Shop", api, [helper])], {
+        Api: [bindsTo(helper)],
+      }),
+    ).toBeUndefined();
+    // A literal naming a Worker whose `name` pins it reaches it too.
+    expect(
+      await sweep([worker({}), helperOf({ name: "helper" }), app("Shop", api, [helper])], {
+        Api: [
+          {
+            sid: "Helper",
+            data: { bindings: [{ type: "service", name: "Helper", service: "helper" }] },
+          },
+        ],
+      }),
+    ).toBeUndefined();
+  });
+
+  test("refuses a service binding to a Worker outside the stack, naming it", async () => {
+    expect(
+      await sweep([worker({}), app("Shop", api)], {
+        Api: [
+          {
+            sid: "Other",
+            data: { bindings: [{ type: "service", name: "Other", service: "elsewhere" }] },
+          },
+        ],
+      }),
+    ).toContain(
+      'Worker Api: service binding Other reaches "elsewhere", which is no Worker in this stack',
     );
+  });
+
+  test("orders an App's Workers callees before callers, cutting a cycle", () => {
+    const [b, c] = [resource(workerOf("B")), resource(workerOf("C"))];
+    const stack = {
+      resources: Object.fromEntries([api, b, c].map((r) => [r.FQN, r])),
+      bindings: {
+        Api: [bindsTo(b), bindsTo(c)],
+        B: [bindsTo(c)],
+        C: [bindsTo(api)],
+      },
+    };
+    expect(appWorkersOf(stack, "Api")).toEqual(["C", "B", "Api"]);
+  });
+
+  test("refuses a Worker reachable from two Apps' Primary Workers", async () => {
+    expect(
+      await sweep([worker({}), helperOf({}), app("Shop", api, [helper]), app("Admin", helper)], {
+        Api: [bindsTo(helper)],
+      }),
+    ).toContain(
+      "Worker Helper is reached from the Primary Workers of both App Shop and App Admin, but one Worker belongs to one App",
+    );
+  });
+
+  test("refuses an App declared before the bindings that reach its Co-hosted Workers", async () => {
+    expect(
+      await sweep([worker({}), helperOf({}), app("Shop", api)], { Api: [bindsTo(helper)] }),
+    ).toContain(
+      "App Shop: its Primary Worker reaches Workers Helper through service bindings, but the App was declared when it reached none",
+    );
+  });
+
+  test("allows crons on any Worker of an App with more than one, which its router fires", async () => {
+    const cases: [Record<string, unknown>, Record<string, unknown>, Record<string, unknown[]>][] = [
+      [{}, { crons: ["* * * * *"] }, {}],
+      [{}, {}, { Helper: [{ sid: "Cron", data: { crons: ["* * * * *"] } }] }],
+      [{ crons: ["* * * * *"] }, { crons: ["* * * * *"] }, {}],
+    ];
+    for (const [apiProps, props, binds] of cases) {
+      expect(
+        await sweep([worker(apiProps), helperOf(props), app("Shop", api, [helper])], {
+          Api: [bindsTo(helper)],
+          ...binds,
+        }),
+      ).toBeUndefined();
+    }
+  });
+
+  test("tells a routed App's Workers from a single-Worker App's", () => {
+    const admin = resource(workerOf("Admin"));
+    const stack = {
+      resources: Object.fromEntries(
+        [
+          api,
+          helper,
+          admin,
+          resource(app("Shop", api, [helper])),
+          resource(app("Back", admin)),
+        ].map((r) => [r.FQN, r]),
+      ),
+      bindings: { Api: [bindsTo(helper)] },
+    };
+    expect(isRoutedWorker(stack, "Api")).toBe(true);
+    expect(isRoutedWorker(stack, "Helper")).toBe(true);
+    expect(isRoutedWorker(stack, "Admin")).toBe(false);
+  });
+
+  test("refuses an export or service binding taking the reserved scheduled entrypoint", async () => {
+    expect(await sweep([worker({ exports: { __OrganismScheduled: {} } })])).toContain(
+      "Worker Api: export __OrganismScheduled takes a name organism reserves",
+    );
+    expect(
+      await sweep([worker({}), helperOf({}), app("Shop", api, [helper])], {
+        Api: [
+          {
+            sid: "Helper",
+            data: {
+              bindings: [
+                {
+                  type: "service",
+                  name: "Helper",
+                  service: nameOf(helper),
+                  entrypoint: "__OrganismScheduled",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ).toContain(
+      "Worker Api: service binding Helper reaches the entrypoint __OrganismScheduled, which organism reserves",
+    );
+  });
+
+  // An App declared as `app` does, with its Worker Services and a pinned name.
+  const appWith = (
+    id: string,
+    worker: object,
+    cohosted: object[],
+    Props: Record<string, unknown>,
+  ): Declared => ({ Type: "Organism.App", id, Props: { worker, cohosted, ...Props } });
+
+  test("allows Worker Services naming an App's Workers", async () => {
+    expect(
+      await sweep(
+        [
+          worker({}),
+          helperOf({}),
+          appWith("Shop", api, [helper], { workerServices: { greeter: helper, api } }),
+        ],
+        { Api: [bindsTo(helper)] },
+      ),
+    ).toBeUndefined();
+  });
+
+  test("refuses a Worker Service that is invalid, taken, or names no Worker of its App", async () => {
+    const other = resource(workerOf("Other"));
+    const cases: [Declared[], string][] = [
+      [
+        [appWith("Shop", api, [helper], { workerServices: { Greeter: helper } })],
+        'App Shop: Worker Service "Greeter" is not a valid Service name',
+      ],
+      [
+        [
+          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
+          appWith("Back", other, [], { name: "greeter" }),
+        ],
+        "App Shop: Worker Service greeter is also App Back's name",
+      ],
+      [
+        [
+          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
+          appWith("Back", other, [], { workerServices: { greeter: other } }),
+        ],
+        "App Back: Worker Service greeter is also a Worker Service of App Shop",
+      ],
+      [
+        [
+          appWith("Shop", api, [helper], { workerServices: { other } }),
+          appWith("Back", other, [], {}),
+        ],
+        "App Shop: Worker Service other names Worker Other, which isn't one of the App's Workers",
+      ],
+      [
+        [
+          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
+          appWith("Back", other, [], {
+            workerServices: { "test-shop-unit-0123456789abcdef": other },
+          }),
+        ],
+        "App Back: Worker Service test-shop-unit-0123456789abcdef starts like the name generated for App Shop",
+      ],
+      [
+        [appWith("Shop", api, [helper], { name: "organism-router" })],
+        "App Shop has more than one Worker, so its router deploys under the script organism-router",
+      ],
+    ];
+    for (const [apps, refusal] of cases) {
+      expect(
+        await sweep([worker({}), helperOf({}), workerOf("Other"), ...apps], {
+          Api: [bindsTo(helper)],
+        }),
+      ).toContain(refusal);
+    }
+    expect(
+      await sweep([worker({}), helperOf({ name: "organism-router" }), app("Shop", api, [helper])], {
+        Api: [bindsTo(helper)],
+      }),
+    ).toContain("App Shop: Worker Helper is named organism-router");
+    // A single-Worker App gets no router, so the name is free.
+    expect(await sweep([worker({ name: "organism-router" }), app("Shop", api)])).toBeUndefined();
+  });
+
+  // A Durable Object binding of class `className`, hosted by the Worker its
+  // `scriptName` names, if any.
+  const counter = (scriptName?: unknown, className = "Counter") => ({
+    sid: className,
+    data: {
+      bindings: [{ type: "durable_object_namespace", name: className, className, scriptName }],
+    },
+  });
+
+  test("refuses a Durable Object of a Worker whose name this plan creates", async () => {
+    const refusal = await sweep(
+      [worker({}), helperOf({}), app("Shop", api), app("Admin", helper)],
+      {
+        Api: [counter(nameOf(helper))],
+        Helper: [counter()],
+      },
+    );
+    expect(refusal).toContain(
+      "Worker Api: Durable Object binding Counter reaches class Counter on another Worker (Helper)",
+    );
+    expect(refusal).toContain(
+      "expose RPC methods on Helper that use it and call them through `bindWorker`",
+    );
+    expect(
+      await sweep([worker({}), helperOf({ name: "helper" }), app("Shop", api)], {
+        Api: [counter("helper")],
+      }),
+    ).toContain("Durable Object binding Counter reaches class Counter on another Worker (Helper)");
+  });
+
+  test("allows a Durable Object bound through its own Worker", async () => {
+    expect(
+      await sweep([worker({}), app("Shop", api)], { Api: [counter(nameOf(api)), counter()] }),
+    ).toBeUndefined();
+  });
+
+  test("refuses two of an App's Workers hosting one Durable Object class", async () => {
+    const binds = {
+      Api: [counter(), bindsTo(helper)],
+      Helper: [counter(nameOf(helper))],
+    };
+    const refusal = await sweep([worker({}), helperOf({}), app("Shop", api, [helper])], binds);
+    expect(refusal).toContain(
+      "App Shop: Workers Helper and Api both host Durable Object class Counter",
+    );
+    expect(refusal).toContain("call them through `bindWorker`");
+  });
+
+  test("refuses a Durable Object class hosted by a Worker two hops from the Primary Worker", async () => {
+    const [b, c] = [resource(workerOf("B")), resource(workerOf("C"))];
+    const refusal = await sweep(
+      [worker({}), workerOf("B"), workerOf("C"), app("Shop", api, [c, b])],
+      {
+        Api: [counter(), bindsTo(b)],
+        B: [bindsTo(c)],
+        C: [counter()],
+      },
+    );
+    expect(refusal).toContain("App Shop: Workers C and Api both host Durable Object class Counter");
+  });
+
+  test("allows two Apps' Workers hosting one Durable Object class", async () => {
+    expect(
+      await sweep([worker({}), helperOf({}), app("Shop", api), app("Admin", helper)], {
+        Api: [counter()],
+        Helper: [counter()],
+      }),
+    ).toBeUndefined();
   });
 
   test("allows crons on a Primary Worker", async () => {

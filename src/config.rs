@@ -1001,6 +1001,7 @@ mod tests {
             placement_weight: None,
             env: Default::default(),
             tailscale: None,
+            worker_services: Vec::new(),
             public: Some(crate::app::AppPublic {
                 hostname: hostname.map(str::to_string),
             }),

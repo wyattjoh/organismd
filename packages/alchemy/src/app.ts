@@ -1,27 +1,40 @@
 // `Organism.App`: the organism-only settings of one App (resources, env,
-// Tailscale Service tags, public endpoint) and the Worker it serves. Create and update apply the
-// configuration, then Commit the Worker's Artifact; delete removes the App
+// Tailscale Service tags, public endpoint, Worker Services) and the Workers it
+// serves: its Primary Worker and the Co-hosted Workers it binds, behind a
+// generated router when there is more than one. Create and update apply the
+// configuration, then Commit the Workers' Artifacts; delete removes the App
 // and its Prefix (ADR 0007).
 import type * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
+import type { PropsInput } from "alchemy/Input";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import { Stack } from "alchemy/Stack";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { APP_TYPE, refuseUnsupported, refuseUnsupportedIfDeclared } from "./checks.ts";
+import {
+  APP_TYPE,
+  appWorkersOf,
+  primaryWorkerOf,
+  refuseUnsupported,
+  refuseUnsupportedIfDeclared,
+  UnsupportedWorkerError,
+} from "./checks.ts";
 import * as Client from "./client.ts";
-import { commitWorker } from "./commit.ts";
+import { commitWorkers, isCommitted } from "./commit.ts";
 import { secretsDigest } from "./env.ts";
 import { defaultScriptName } from "./name.ts";
+import { ROUTER_SCRIPT, type Routes, routerArtifact } from "./router.ts";
 
 /**
  * The props of an {@link App}.
  */
 export type AppProps = {
   /**
-   * The App's Primary Worker.
+   * The App's Primary Worker. Every Worker of the stack it reaches through
+   * service bindings, transitively, is Committed with it as a Co-hosted
+   * Worker.
    */
   worker: Cloudflare.Worker;
   /**
@@ -62,6 +75,22 @@ export type AppProps = {
     hostname?: string;
   };
   /**
+   * The App's Worker Services, by Service name: each of the App's Workers
+   * named here gets a Service name of its own, as each Cloudflare Worker has
+   * its own URL. On an Organism with Tailscale each is a Tailscale Service,
+   * `svc:<name>`, beside the App's own, carrying the App's service tags;
+   * without one, the name only routes. A request whose Host starts with the
+   * name (`<name>.<tailnet>.ts.net`) reaches its Worker; every other request
+   * reaches the Primary Worker. Each name is unique across the Organism's
+   * Apps and their Worker Services.
+   *
+   * @example
+   * ```ts
+   * yield* Organism.App("Shop", { worker: api, workerServices: { greeter } });
+   * ```
+   */
+  workerServices?: Record<string, Cloudflare.Worker>;
+  /**
    * Pins the App's name, which is also its Prefix. By default the name is
    * Alchemy's full physical name including the instance ID, so a Replacement
    * gets a fresh Prefix. A pinned name that a live App already has is
@@ -91,9 +120,24 @@ export type AppAttributes = {
    */
   public: AppPublic | undefined;
   /**
-   * The Artifact the App last Committed.
+   * The Service names of the App's Worker Services, if it has any.
+   */
+  workerServices?: string[] | undefined;
+  /**
+   * The router the App last Committed, when it has more than one Worker: its
+   * Artifact and a digest of what was staged.
+   */
+  router?: { artifact: string; digest: string } | undefined;
+  /**
+   * The Primary Worker's Artifact the App last Committed.
    */
   artifact: string | undefined;
+  /**
+   * Every Worker's Artifact the App last Committed, Co-hosted Workers
+   * first, callees before callers, then the Primary Worker's, and last its
+   * router's, if it has one.
+   */
+  artifacts?: string[] | undefined;
   /**
    * The Version the App serves.
    */
@@ -109,9 +153,9 @@ export type AppAttributes = {
   revokePending: boolean;
   /**
    * The App's Tailscale Service as organismd last reported it, on an
-   * Organism with Tailscale.
+   * Organism with Tailscale, with its Worker Services'.
    */
-  tailscale: AppService | undefined;
+  tailscale: (AppService & { workerServices?: AppService[] }) | undefined;
   /**
    * The public port of the App's Node on loopback, for an external ingress
    * to follow, as of the last deploy; a Roll moves it, so read the current
@@ -153,11 +197,11 @@ export type AppPublicEndpoint = {
 };
 
 /**
- * An App's Tailscale Service, as organismd reports it.
+ * One of an App's Tailscale Services, as organismd reports it.
  */
 export type AppService = {
   /**
-   * `svc:<app name>`.
+   * `svc:<app name>`, or `svc:<name>` for a Worker Service.
    */
   service: string;
   /**
@@ -176,12 +220,33 @@ export type AppService = {
 };
 
 /**
- * An App an Organism runs: one Node, one Prefix, and its Tailscale Service.
+ * The props an App's resource records: its {@link AppProps} and the
+ * Co-hosted Workers `Organism.App` found for it, which it Commits in this
+ * order, callees before callers.
  */
-export type App = Resource<typeof APP_TYPE, AppProps, AppAttributes, never, Cloudflare.Providers>;
+type AppResourceProps = AppProps & { cohosted?: Cloudflare.Worker[] };
 
 /**
- * Declares an App serving `worker`.
+ * An App an Organism runs: one Node, one Prefix, and its Tailscale Service.
+ */
+export type App = Resource<
+  typeof APP_TYPE,
+  AppResourceProps,
+  AppAttributes,
+  never,
+  Cloudflare.Providers
+>;
+
+/**
+ * The App resource itself, which its providers register for.
+ */
+export const AppResource = Resource<App>(APP_TYPE);
+
+/**
+ * Declares an App serving `worker` as its Primary Worker, with every Worker
+ * of the stack it reaches through service bindings (`bindWorker`, or a
+ * Worker in `env`), transitively, as its Co-hosted Workers. Those bindings
+ * are read as the App is declared, so declare it after its Workers.
  *
  * @example
  * ```ts
@@ -189,7 +254,18 @@ export type App = Resource<typeof APP_TYPE, AppProps, AppAttributes, never, Clou
  * const app = yield* Organism.App("Shop", { worker: api });
  * ```
  */
-export const App = Resource<App>(APP_TYPE);
+export const App = (id: string, props: PropsInput<AppProps>) =>
+  Effect.gen(function* () {
+    const stack = yield* Stack;
+    const primary = primaryWorkerOf({ Props: props });
+    const cohosted =
+      primary === undefined
+        ? []
+        : appWorkersOf(stack, primary)
+            .slice(0, -1)
+            .map((fqn) => stack.resources[fqn] as unknown as Cloudflare.Worker);
+    return yield* AppResource(id, { ...props, cohosted } as PropsInput<AppResourceProps>);
+  });
 
 /**
  * The App's configuration was refused, such as a pinned name a live App
@@ -204,26 +280,46 @@ type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
 };
 
 /**
- * The resolved props: the Worker reference arrives as its attributes.
+ * The resolved props: each Worker reference arrives as its attributes.
  */
-type Resolved = Omit<AppProps, "worker"> & { worker: WorkerAttributes };
+type Resolved = Omit<AppProps, "worker" | "workerServices"> & {
+  worker: WorkerAttributes;
+  workerServices?: Record<string, WorkerAttributes>;
+  cohosted?: WorkerAttributes[];
+};
+
+const oneServiceOf = (view: Client.ServiceView | undefined): AppService | undefined =>
+  view?.service === undefined || view.state === undefined
+    ? undefined
+    : {
+        service: view.service,
+        url: view.url ?? undefined,
+        state: view.state,
+        error: view.error ?? undefined,
+      };
 
 /**
- * The App's service from organismd's view of it, or `undefined` on an
- * Organism without Tailscale.
+ * The App's service, with its Worker Services' when it has any, from
+ * organismd's view of it, or `undefined` on an Organism without Tailscale.
  */
-export const serviceOf = (view: Client.AppView | undefined): AppService | undefined => {
-  const tailscale = view?.tailscale;
-  if (tailscale?.service === undefined || tailscale.state === undefined) {
+export const serviceOf = (
+  view: Client.AppView | undefined,
+): AppAttributes["tailscale"] | undefined => {
+  const service = oneServiceOf(view?.tailscale);
+  if (service === undefined) {
     return undefined;
   }
-  return {
-    service: tailscale.service,
-    url: tailscale.url ?? undefined,
-    state: tailscale.state,
-    error: tailscale.error ?? undefined,
-  };
+  const workerServices = (view?.tailscale?.workerServices ?? []).flatMap(
+    (worker) => oneServiceOf(worker) ?? [],
+  );
+  return workerServices.length === 0 ? service : { ...service, workerServices };
 };
+
+/**
+ * Each of the App's services: its own, then its Worker Services'.
+ */
+const servicesOf = (service: AppAttributes["tailscale"]) =>
+  service === undefined ? [] : [service, ...(service.workerServices ?? [])];
 
 /**
  * The App's URL: its service's on an Organism with Tailscale, else its
@@ -282,12 +378,20 @@ const SERVICE_POLL_MS = 500;
  */
 const UNSETTLED = new Set(["defining", "awaitingApproval"]);
 
+/**
+ * A list, or `undefined` for an empty one, so an App without Worker
+ * Services keeps the configuration it had before them.
+ */
+const listOrUndefined = (list: string[] | undefined) =>
+  list === undefined || list.length === 0 ? undefined : list;
+
 const configOf = (props: Resolved) => ({
   memoryMb: props.memoryMb,
   placementWeight: props.placementWeight,
   env: props.env ?? {},
   tailscaleTags: props.tailscale?.tags,
   public: props.public === undefined ? undefined : { hostname: props.public.hostname },
+  workerServices: listOrUndefined(Object.keys(props.workerServices ?? {})),
 });
 
 type Config = ReturnType<typeof configOf>;
@@ -317,6 +421,7 @@ export const createBody = (name: string, owner: string, config: Config) => ({
   ...(Object.keys(config.env).length === 0 ? {} : { env: config.env }),
   ...(config.tailscaleTags === undefined ? {} : { tailscale: { tags: config.tailscaleTags } }),
   ...(config.public === undefined ? {} : { public: publicField(config.public) }),
+  ...(config.workerServices === undefined ? {} : { workerServices: config.workerServices }),
 });
 
 /**
@@ -331,6 +436,7 @@ export const updateBody = (config: Config) => ({
   tailscale: config.tailscaleTags === undefined ? null : { tags: config.tailscaleTags },
   // null removes the public endpoint.
   public: publicField(config.public),
+  workerServices: config.workerServices ?? [],
 });
 
 const configOfAttributes = (attributes: AppAttributes): Config => ({
@@ -339,21 +445,94 @@ const configOfAttributes = (attributes: AppAttributes): Config => ({
   env: attributes.env,
   tailscaleTags: attributes.tailscaleTags,
   public: attributes.public,
+  workerServices: listOrUndefined(attributes.workerServices),
 });
 
-const artifactOf = (props: Resolved) => props.worker.hash?.bundle;
+/**
+ * The App's Workers in Commit order: its Co-hosted Workers, callees before
+ * callers, then its Primary Worker.
+ */
+const workersOf = (props: Resolved) => [...(props.cohosted ?? []), props.worker];
 
 /**
- * The Worker's Brokered secrets (ADR 0005), which its provider hands over as
- * a `Redacted` attribute.
+ * Each Worker's Artifact and script name, in Commit order.
  */
-const secretsOf = (props: Resolved): Record<string, string> => {
-  const secrets = props.worker.secrets;
-  if (Redacted.isRedacted(secrets)) {
-    return Redacted.value(secrets) as Record<string, string>;
+const workerArtifactsOf = (props: Resolved) =>
+  workersOf(props).map((worker) => ({ artifact: worker.hash?.bundle, script: worker.workerName }));
+
+/**
+ * Where the App's router sends requests and which crons it fires on which
+ * Worker, or `undefined` for an App with one Worker, which needs no router.
+ */
+export const routesOf = (props: Resolved): Routes | undefined =>
+  (props.cohosted ?? []).length === 0
+    ? undefined
+    : {
+        primary: props.worker.workerName,
+        workerServices: Object.fromEntries(
+          Object.entries(props.workerServices ?? {}).map(([name, worker]) => [
+            name,
+            worker.workerName,
+          ]),
+        ),
+        crons: Object.fromEntries(
+          workersOf(props)
+            .filter((worker) => (worker.crons ?? []).length > 0)
+            .map((worker) => [worker.workerName, worker.crons ?? []]),
+        ),
+      };
+
+/**
+ * Why the App can't be routed as resolved, or `undefined` when it can: no
+ * Worker of a routed App may take the router's script, nor may the App its
+ * name, and each Worker Service must name one of the App's Workers.
+ */
+const routedRefusal = (name: string, props: Resolved) => {
+  const scripts = workersOf(props).map((worker) => worker.workerName);
+  for (const [service, worker] of Object.entries(props.workerServices ?? {})) {
+    if (service === name) {
+      return `Organism: App ${name}'s Worker Service ${service} is the App's own name, whose Tailscale Service, svc:${name}, is the App's; choose another name`;
+    }
+    if (!scripts.includes(worker.workerName)) {
+      return `Organism: App ${name}'s Worker Service ${service} names Worker ${worker.workerName}, which isn't one of the App's Workers; name its Primary Worker or a Worker it binds`;
+    }
   }
-  return {};
+  if (routesOf(props) === undefined) {
+    return undefined;
+  }
+  if (name === ROUTER_SCRIPT || scripts.includes(ROUTER_SCRIPT)) {
+    return `Organism: App ${name} has more than one Worker, so its router deploys under the script ${ROUTER_SCRIPT}, which neither the App nor one of its Workers may be named; rename it`;
+  }
+  return undefined;
 };
+
+/**
+ * The App's Brokered secrets (ADR 0005): every one of its Workers', which
+ * each Worker's provider hands over as a `Redacted` attribute. organismd
+ * keeps one set per App, and each Worker reads only the names it declares,
+ * so two Workers may share a name only with the same value.
+ */
+const secretsOf = (props: Resolved) =>
+  Effect.gen(function* () {
+    const secrets: Record<string, string> = {};
+    const setBy: Record<string, string> = {};
+    for (const worker of workersOf(props)) {
+      const own = Redacted.isRedacted(worker.secrets)
+        ? (Redacted.value(worker.secrets) as Record<string, string>)
+        : {};
+      for (const [secret, value] of Object.entries(own)) {
+        const other = setBy[secret];
+        if (other !== undefined && secrets[secret] !== value) {
+          return yield* new UnsupportedWorkerError({
+            message: `Organism: Workers ${other} and ${worker.workerName} give the secret ${secret} different values, but an App's Workers share one set of Brokered secrets; give them one value or different names`,
+          });
+        }
+        secrets[secret] = value;
+        setBy[secret] = worker.workerName;
+      }
+    }
+    return secrets;
+  });
 
 /**
  * The name of a new App: the pinned one, or the normalized physical name.
@@ -384,6 +563,7 @@ const configOfView = (view: Client.AppView): Config => ({
   // Once organismd reports the effective hostname, an adopted App asking for
   // the default reads as pinning it, which only costs one extra update.
   public: view.public === undefined ? undefined : { hostname: view.public.hostname ?? undefined },
+  workerServices: listOrUndefined(view.workerServices),
 });
 
 /**
@@ -401,6 +581,8 @@ const attributesOfView = (view: Client.AppView): AppAttributes => {
     publicHostname: endpoint.hostname,
     publicUrl: endpoint.url,
     artifact: undefined,
+    artifacts: undefined,
+    router: undefined,
     version: view.version ?? undefined,
     // Unknown too, so the next reconcile stores the secrets again.
     secrets: undefined,
@@ -415,7 +597,7 @@ const attributesOfView = (view: Client.AppView): AppAttributes => {
  */
 export const AppLive = () =>
   Provider.effect(
-    App,
+    AppResource,
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
 
@@ -464,8 +646,8 @@ export const AppLive = () =>
       });
 
       /**
-       * The App's service once organismd knows its URL and it is neither
-       * `defining` nor `awaitingApproval`, or as it stands after
+       * The App's services once organismd knows their URLs and none is
+       * `defining` or `awaitingApproval`, or as they stand after
        * {@link SERVICE_SETTLE_MS}, with its Node's port as of then. A
        * service that never serves doesn't fail the deploy. The App's public
        * endpoint comes from the same view.
@@ -473,13 +655,11 @@ export const AppLive = () =>
       const settledService = Effect.fn(function* (name: string) {
         let view = yield* client.getApp(name);
         let service = serviceOf(view);
-        for (
-          let waited = 0;
-          service !== undefined &&
-          (service.url === undefined || UNSETTLED.has(service.state)) &&
-          waited < SERVICE_SETTLE_MS;
-          waited += SERVICE_POLL_MS
-        ) {
+        const unsettled = () =>
+          servicesOf(service).some(
+            (service) => service.url === undefined || UNSETTLED.has(service.state),
+          );
+        for (let waited = 0; unsettled() && waited < SERVICE_SETTLE_MS; waited += SERVICE_POLL_MS) {
           yield* Effect.sleep(SERVICE_POLL_MS);
           view = yield* client.getApp(name);
           service = serviceOf(view);
@@ -507,7 +687,7 @@ export const AppLive = () =>
           return view === undefined ? undefined : attributesOfView(view);
         }),
         diff: ({ olds, news, output }) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             if (output === undefined) {
               return undefined;
             }
@@ -523,9 +703,23 @@ export const AppLive = () =>
               return { action: "update" } as const;
             }
             const props = news as unknown as Resolved;
+            const routes = routesOf(props);
+            // The router is staged only by a reconcile; it is unchanged when
+            // its digest is.
+            const router =
+              routes === undefined
+                ? output.router === undefined
+                : routerArtifact(routes).digest === output.router?.digest;
             return sameConfig(configOf(props), configOfAttributes(output)) &&
-              artifactOf(props) === output.artifact &&
-              secretsDigest(secretsOf(props)) === output.secrets &&
+              router &&
+              isCommitted(
+                [
+                  ...workerArtifactsOf(props).map((worker) => worker.artifact),
+                  ...(routes === undefined ? [] : [output.router?.artifact]),
+                ],
+                output,
+              ) &&
+              secretsDigest(yield* secretsOf(props)) === output.secrets &&
               !output.revokePending
               ? ({ action: "noop" } as const)
               : ({ action: "update" } as const);
@@ -533,6 +727,10 @@ export const AppLive = () =>
         reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, output }) {
           const props = news as unknown as Resolved;
           const name = output?.name ?? (yield* nameOf(id, instanceId, props));
+          const refusal = routedRefusal(name, props);
+          if (refusal !== undefined) {
+            return yield* new UnsupportedWorkerError({ message: refusal });
+          }
           const config = configOf(props);
           // What organismd holds now: nothing for a create, else the last
           // configuration applied.
@@ -540,31 +738,63 @@ export const AppLive = () =>
             output === undefined
               ? yield* createOrAdopt(id, fqn, instanceId, name, config)
               : { created: false, current: configOfAttributes(output) };
-          if (current !== undefined && !sameConfig(config, current)) {
-            yield* client.updateApp(name, updateBody(config));
+          // Worker Services the App drops go before the Commit, which may
+          // drop the router reaching them, and ones it adds after it, once
+          // that router is deployed, so no Service routes to the wrong Worker.
+          const kept = (current?.workerServices ?? []).filter((service) =>
+            config.workerServices?.includes(service),
+          );
+          const before = { ...config, workerServices: listOrUndefined(kept) };
+          if (current !== undefined && !sameConfig(before, current)) {
+            yield* client.updateApp(name, { ...updateBody(config), workerServices: kept });
           }
 
+          // The router is staged each reconcile, which costs nothing when its
+          // content-addressed Artifact is already there.
+          const routes = routesOf(props);
+          const built = routes === undefined ? undefined : routerArtifact(routes);
+          const router =
+            built === undefined
+              ? undefined
+              : { artifact: yield* client.stage(built.artifact), digest: built.digest };
+
           // Brokered secrets and the App tokens that fetch them (ADR 0005)
-          // follow the Commit; see `commit.ts`.
-          const committed = yield* commitWorker(
+          // follow the Commit, which carries every Worker of the App; see
+          // `commit.ts`.
+          const committed = yield* commitWorkers(
             client,
             name,
-            { artifact: artifactOf(props), secrets: secretsOf(props) },
+            {
+              workers: [
+                ...workerArtifactsOf(props),
+                ...(router === undefined
+                  ? []
+                  : [{ artifact: router.artifact, router: true as const }]),
+              ],
+              secrets: yield* secretsOf(props),
+            },
             output,
             // A first Commit that fails leaves no App behind, so a retry can
             // create it again under the same name.
             created ? client.deleteApp(name).pipe(Effect.ignore) : Effect.void,
           );
 
+          if (current !== undefined && !sameConfig(before, config)) {
+            yield* client.updateApp(name, { workerServices: config.workerServices ?? [] });
+          }
+
           const { service: tailscale, port, endpoint } = yield* settledService(name);
-          const notice = serviceNotice(id, tailscale);
-          if (notice !== undefined) {
-            yield* Effect.logWarning(notice);
+          for (const service of servicesOf(tailscale)) {
+            const notice = serviceNotice(id, service);
+            if (notice !== undefined) {
+              yield* Effect.logWarning(notice);
+            }
           }
           const attributes: AppAttributes = {
             name,
             ...config,
             ...committed,
+            router,
             tailscale,
             port,
             url: urlOf(tailscale, port),
@@ -585,7 +815,7 @@ export const AppLive = () =>
  * reports the local Worker's URL.
  */
 export const AppLocal = () =>
-  Provider.succeed(App, {
+  Provider.succeed(AppResource, {
     reconcile: Effect.fn(function* ({ id, instanceId, news }) {
       const props = news as unknown as Resolved;
       const config = configOf(props);
@@ -593,6 +823,8 @@ export const AppLocal = () =>
         name: yield* nameOf(id, instanceId, props),
         ...config,
         artifact: undefined,
+        artifacts: undefined,
+        router: undefined,
         version: undefined,
         secrets: undefined,
         revokePending: false,

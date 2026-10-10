@@ -128,6 +128,26 @@ describe("bindingConfig", () => {
     expect(pendingContainers(rows)).toEqual([]);
   });
 
+  test("translates service bindings, with or without an entrypoint", () => {
+    const bound = [
+      row("Greeter", { type: "service", name: "Greeter", service: "greeter" }),
+      row("Named", {
+        type: "service",
+        name: "Named",
+        service: "greeter",
+        entrypoint: "Named",
+        props: undefined,
+      }),
+    ];
+    expect(refusal(bound)).toBeUndefined();
+    expect(bindingConfig(bound, "shop")).toEqual({
+      services: [
+        { binding: "Greeter", service: "greeter" },
+        { binding: "Named", service: "greeter", entrypoint: "Named" },
+      ],
+    });
+  });
+
   test("is empty for a Worker without bindings", () => {
     expect(bindingConfig([], "shop")).toEqual({});
     expect(bindingConfig([{ sid: "Cron", data: { crons: ["* * * * *"] } }], "shop")).toEqual({});
@@ -152,9 +172,9 @@ describe("refusalOf", () => {
       "binding Ai has type `ai`",
     ],
     [
-      "a service binding",
-      [row("Api", { type: "service", name: "Api", service: "api" })],
-      "service binding Api reaches another Worker, but Co-hosted Workers are not supported on an Organism in v1",
+      "entrypoint props on a service binding",
+      [row("Api", { type: "service", name: "Api", service: "api", props: { tenant: "a" } })],
+      "service binding Api passes `props` to its entrypoint",
     ],
     [
       "an R2 jurisdiction",
@@ -183,7 +203,7 @@ describe("refusalOf", () => {
           scriptName: "other",
         }),
       ],
-      "Durable Object binding Counter reaches class Counter on another Worker (other)",
+      "Durable Object binding Counter reaches class Counter on another Worker (other), which an Organism does not support; expose RPC methods on other that use it and call them through `bindWorker`",
     ],
     [
       "a container on a class the Worker doesn't host",
