@@ -99,7 +99,7 @@ fn an_apps_config_is_its_committed_artifacts() {
     let (status, body) = first.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifact": new, "vars": { "ADDED": "by the Commit" } })),
+        Some(json!({ "artifacts": [new], "vars": { "ADDED": "by the Commit" } })),
     );
     assert_eq!(status, 200, "commit: {body}\n{}", first.logs());
     let version = body["version"].as_str().expect("the version is a string");
@@ -152,8 +152,22 @@ fn refuses_invalid_artifacts_and_commits() {
         ("/apps/shop/commit", "../../shop/deploy/current"),
         ("/apps/nope/commit", id.as_str()),
     ] {
-        let (status, body) = daemon.request("POST", path, Some(json!({ "artifact": artifact })));
+        let (status, body) = daemon.request("POST", path, Some(json!({ "artifacts": [artifact] })));
         assert_eq!(status, 404, "{path} {artifact} -> {body}");
+    }
+
+    // Until Co-hosted Workers are supported, a Commit takes exactly one.
+    for artifacts in [json!([]), json!([id, id])] {
+        let request = json!({ "artifacts": artifacts });
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 400, "{artifacts} -> {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("exactly one Worker Artifact"),
+            "{body}"
+        );
     }
 
     // A config celld refuses fails the Commit with celld's reason.
@@ -163,7 +177,7 @@ fn refuses_invalid_artifacts_and_commits() {
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifact": refused })),
+        Some(json!({ "artifacts": [refused] })),
     );
     assert_eq!(status, 500, "{body}");
     assert!(
@@ -247,7 +261,7 @@ fn deleting_an_app_waits_for_its_commit() {
             daemon.request(
                 "POST",
                 "/apps/race/commit",
-                Some(json!({ "artifact": artifact })),
+                Some(json!({ "artifacts": [artifact] })),
             )
         });
         // Delete once the Commit has begun its deploy.

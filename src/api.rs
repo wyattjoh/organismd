@@ -394,7 +394,8 @@ async fn missing_assets(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommitRequest {
-    artifact: String,
+    /// The Worker Artifacts to deploy, in order; the Primary Worker's last.
+    artifacts: Vec<String>,
     /// Worker vars this Commit adds to the Artifact's own, such as an App
     /// token, which must not ride in a content-addressed Artifact.
     #[serde(default)]
@@ -414,7 +415,7 @@ async fn commit(
     let committed = supervisor
         .commit(
             &name,
-            &request.artifact,
+            &request.artifacts,
             &request.vars,
             request.secrets.as_ref(),
             claim,
@@ -423,7 +424,7 @@ async fn commit(
     respond(committed.map(|committed| {
         json!({
             "app": name,
-            "artifact": request.artifact,
+            "artifact": request.artifacts.last(),
             "version": committed.version,
             "revokePending": committed.revoke_pending,
         })

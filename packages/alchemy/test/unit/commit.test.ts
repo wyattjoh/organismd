@@ -11,7 +11,7 @@ import { type Committed, commitWorker } from "../../src/commit.ts";
 type Outcome = "ok" | "revoke-failed" | "failed" | "no-broker";
 
 const fakeOrganism = () => {
-  const commits: { artifact: string; secrets: CommitSecrets | undefined }[] = [];
+  const commits: { artifacts: ReadonlyArray<string>; secrets: CommitSecrets | undefined }[] = [];
   const commitOutcomes: Outcome[] = [];
   const cleanupOutcomes: ("ok" | "failed")[] = [];
   let cleanups = 0;
@@ -21,9 +21,9 @@ const fakeOrganism = () => {
 
   const client = {
     putSecrets: () => Effect.void,
-    commit: (_name: string, artifact: string, secrets?: CommitSecrets) =>
+    commit: (_name: string, artifacts: ReadonlyArray<string>, secrets?: CommitSecrets) =>
       Effect.suspend(() => {
-        commits.push({ artifact, secrets });
+        commits.push({ artifacts, secrets });
         const outcome = commitOutcomes.shift() ?? "ok";
         if (outcome === "failed") return Effect.fail(failure(500));
         if (outcome === "no-broker") {
@@ -68,6 +68,12 @@ const succeeded = (exit: Exit.Exit<Committed, unknown>) => {
 };
 
 describe("commitWorker", () => {
+  test("Commits a single Worker's Artifact as a list of one", async () => {
+    const organism = fakeOrganism();
+    succeeded(await deploy(organism, undefined, {}));
+    expect(organism.commits.map((commit) => commit.artifacts)).toEqual([["a1"]]);
+  });
+
   test("asks organismd for an App token only when the Worker has secrets", async () => {
     const organism = fakeOrganism();
     const first = succeeded(await deploy(organism, undefined, { API_KEY: "one" }));

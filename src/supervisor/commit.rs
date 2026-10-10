@@ -93,9 +93,12 @@ impl Supervisor {
         Ok(id)
     }
 
-    /// Deploys the staged Artifact `id`, with `vars` added to its own, as the
-    /// App's new Deployment and returns its Version once every Node serves
-    /// it.
+    /// Deploys the staged Worker Artifacts `ids`, with `vars` added to each
+    /// one's own, as the App's new Deployment and returns its Version once
+    /// every Node serves it. `ids` is in deploy order, callees before
+    /// callers, so the Primary Worker's Artifact comes last and the App's
+    /// Registry record names it. Until Co-hosted Workers are supported it is
+    /// the only one.
     ///
     /// With `secrets`, the Commit issues an App token for the Deployment and
     /// adds the broker's URL and the token as the vars it names. Once every
@@ -113,11 +116,17 @@ impl Supervisor {
     pub async fn commit(
         &self,
         name: &str,
-        id: &str,
+        ids: &[String],
         vars: &BTreeMap<String, String>,
         secrets: Option<&CommitSecrets>,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
+        let Some(primary) = ids.last().filter(|_| ids.len() == 1) else {
+            return Err(Error::Invalid(format!(
+                "artifacts: a Commit takes exactly one Worker Artifact, not {}; Co-hosted Workers are not supported yet",
+                ids.len()
+            )));
+        };
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
             (
                 entry.commit.clone(),
@@ -145,8 +154,12 @@ impl Supervisor {
             )));
         }
 
-        let artifact = self.load_artifact(id).await?;
-        self.check_container_memory(name, &artifact)?;
+        let mut artifacts = Vec::with_capacity(ids.len());
+        for id in ids {
+            let artifact = self.load_artifact(id).await?;
+            self.check_container_memory(name, &artifact)?;
+            artifacts.push(artifact);
+        }
         let mut vars = vars.clone();
         if let Some(secrets) = secrets {
             for var in [&secrets.url_var, &secrets.token_var] {
@@ -187,11 +200,21 @@ impl Supervisor {
             vars.insert(secrets.url_var.clone(), url);
             vars.insert(secrets.token_var.clone(), issued.token);
         }
-        let artifact = artifact.with_vars(&vars).map_err(Error::Invalid)?;
-        let version = self
-            .deploy(name, &artifact, claim.as_ref())
-            .await
-            .map_err(|failure| failure.context(format!("Commit Artifact {id} to App {name}")))?;
+        let artifacts = (artifacts.into_iter())
+            .map(|artifact| artifact.with_vars(&vars))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Error::Invalid)?;
+        // Each `celld deploy` points the Fleet at the Worker it deployed, so
+        // the Primary Worker's, deployed last, is the one the App serves.
+        let mut version = String::new();
+        for (id, artifact) in ids.iter().zip(&artifacts) {
+            version = self
+                .deploy(name, artifact, claim.as_ref())
+                .await
+                .map_err(|failure| {
+                    failure.context(format!("Commit Artifact {id} to App {name}"))
+                })?;
+        }
 
         // The Deployment is the App's now, whether or not every Node adopts it.
         // A record that can't be written fails the Commit: the Deployment
@@ -199,7 +222,7 @@ impl Supervisor {
         // adopts the Version celld serves.
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
-            entry.artifact = Some(id.to_string());
+            entry.artifact = Some(primary.clone());
             entry.record()
         })?;
         self.changed.notify_one();

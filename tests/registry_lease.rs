@@ -882,7 +882,7 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, token: &str, arti
         (
             "POST",
             "/apps/shop/commit",
-            Some(json!({ "artifact": artifact })),
+            Some(json!({ "artifacts": [artifact] })),
         ),
         (
             "PUT",

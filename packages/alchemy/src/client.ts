@@ -103,13 +103,14 @@ export type Client = {
    */
   stageAsset: (sha256: string, body: Uint8Array) => Effect.Effect<void, OrganismApiError>;
   /**
-   * Commits a staged Artifact to the App. With `secrets`, organismd issues
-   * the Deployment an App token and adds the broker URL and token as the
-   * named vars.
+   * Commits staged Worker Artifacts to the App, deployed in order, so the
+   * Primary Worker's comes last; for now there is exactly one. With
+   * `secrets`, organismd issues the Deployment an App token and adds the
+   * broker URL and token as the named vars.
    */
   commit: (
     name: string,
-    artifact: string,
+    artifacts: ReadonlyArray<string>,
     secrets?: CommitSecrets,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
@@ -420,11 +421,11 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, artifact, secrets) =>
+    commit: (name, artifacts, secrets) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
-        { artifact, ...(secrets === undefined ? {} : { secrets }) },
+        { artifacts, ...(secrets === undefined ? {} : { secrets }) },
         { leased: true },
       ).pipe(
         Effect.map((response) => ({

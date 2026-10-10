@@ -94,7 +94,8 @@ export const commitWorker = Effect.fn("Organism.commitWorker")(function* (
   const result = yield* client
     .commit(
       name,
-      want.artifact,
+      // A single-Worker App's Commit is a list of one.
+      [want.artifact],
       digest === undefined ? undefined : { urlVar: SECRETS_URL_VAR, tokenVar: SECRETS_TOKEN_VAR },
     )
     .pipe(
