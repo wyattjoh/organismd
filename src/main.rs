@@ -10,6 +10,8 @@ mod http;
 mod lease;
 mod log;
 mod registry;
+#[expect(dead_code, reason = "the Landlock policy that uses it comes next")]
+mod sandbox;
 mod secrets;
 mod state;
 mod supervisor;
