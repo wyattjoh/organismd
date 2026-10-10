@@ -12,6 +12,7 @@ test("the live Worker and Durable Object bundle into one celld-compatible module
       wrap: true,
       compatibility: compatibility({ date: "2026-09-01" }, false),
       crons: [],
+      scheduled: false,
       stack: { name: "ConsoleTest", stage: "unit" },
       output: undefined,
     }),
