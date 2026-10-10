@@ -14,7 +14,8 @@ use std::process::Command;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    ACCESS_TOKEN, CLIENT_SECRET, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness, free_port,
+    ACCESS_TOKEN, CLIENT_SECRET, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness,
+    free_blocks,
 };
 use serde_json::json;
 
@@ -25,16 +26,16 @@ const TOKEN: &str = "stack-test-token";
 const PLAIN_STACK_TESTS: &[&str] = &["test/stack/plain.test.ts", "test/stack/console.test.ts"];
 
 /// The files the third pass runs against an Organism without Tailscale whose
-/// `celld.portRange` holds one port, so an App's first Node takes it and
-/// every Roll fails.
-const ONE_PORT_STACK_TESTS: &[&str] = &["test/stack/roll.test.ts"];
+/// `celld.portRange` holds one port block whose slot B something else holds,
+/// so an App's first Node takes slot A and every Roll fails.
+const ONE_BLOCK_STACK_TESTS: &[&str] = &["test/stack/roll.test.ts"];
 
 /// The kind of Organism a pass runs its files against.
 #[derive(Clone, Copy, PartialEq)]
 enum Organism {
     Tailnet,
     Plain,
-    OnePort,
+    OneBlock,
 }
 
 #[test]
@@ -68,15 +69,15 @@ fn alchemy_stacks_deploy_through_organismd() {
             .collect()
     };
     let plain = named(PLAIN_STACK_TESTS);
-    let one_port = named(ONE_PORT_STACK_TESTS);
+    let one_block = named(ONE_BLOCK_STACK_TESTS);
 
     let harness = Harness::start();
     run_stack_tests(&harness, &package, &tests, Organism::Tailnet);
     if !plain.is_empty() {
         run_stack_tests(&harness, &package, &plain, Organism::Plain);
     }
-    if !one_port.is_empty() {
-        run_stack_tests(&harness, &package, &one_port, Organism::OnePort);
+    if !one_block.is_empty() {
+        run_stack_tests(&harness, &package, &one_block, Organism::OneBlock);
     }
 }
 
@@ -84,7 +85,11 @@ fn alchemy_stacks_deploy_through_organismd() {
 /// names and runs `tests` against it.
 fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism: Organism) {
     let tailscale = organism == Organism::Tailnet;
-    let one_port = (organism == Organism::OnePort).then(free_port);
+    let one_block = (organism == Organism::OneBlock).then(|| free_blocks(1));
+    // Held for the whole pass, so every Roll finds its Node's slot taken.
+    let _slot_b = one_block.map(|block| {
+        std::net::TcpListener::bind(("127.0.0.1", block + 2)).expect("hold the block's slot B")
+    });
     let bucket = harness.bucket();
     // The container stack tests read organismd's log to tell the host's
     // known fence failure from a real one.
@@ -105,7 +110,7 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
             ),
             log_file: Some(logs.path().to_path_buf()),
             tailscale: tailscale.then(|| json!({ "apiUrl": tailscale_api.url })),
-            port_range: one_port.map(|port| (port, port)),
+            port_range: one_block.map(|block| (block, block + 3)),
             env: if tailscale {
                 vec![
                     ("PATH".to_string(), tailscaled.path()),
@@ -150,14 +155,14 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
     } else {
         command.env("ORGANISM_TEST_TAILSCALE", "off");
     }
-    if let Some(port) = one_port {
-        command.env("ORGANISM_TEST_ONE_PORT", port.to_string());
+    if let Some(block) = one_block {
+        command.env("ORGANISM_TEST_ONE_BLOCK", block.to_string());
     }
     let status = command.status().expect("run bun test");
     let kind = match organism {
         Organism::Tailnet => "with Tailscale",
         Organism::Plain => "without Tailscale",
-        Organism::OnePort => "with one port",
+        Organism::OneBlock => "with one port block",
     };
     assert!(
         status.success(),

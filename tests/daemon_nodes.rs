@@ -6,8 +6,8 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use harness::{
-    CELLD_VERSION, DaemonConfig, GatedCelld, Harness, TestBucket, process_alive, signal,
-    try_http_get, wait_until,
+    CELLD_VERSION, DaemonConfig, GatedCelld, Harness, TestBucket, free_blocks, process_alive,
+    signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -355,32 +355,19 @@ fn a_restart_whose_port_was_taken_moves_to_a_new_one() {
     assert!(get_body(node["publicPort"].as_u64().unwrap() as u16).contains("hello from celld"));
 }
 
-/// Two adjacent loopback ports nothing is bound to, above organismd's
+/// Two blocks of loopback ports nothing is bound to, above organismd's
 /// default `celld.portRange` and below Linux's ephemeral range, so neither
-/// another test's Nodes nor a client socket takes them.
-fn free_pair() -> (u16, u16) {
-    let seed = u64::from(std::process::id())
-        ^ u64::from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos(),
-        );
-    (0..2700)
-        .map(|step| 30000 + ((seed + step) % 2700) as u16)
-        .find(|first| {
-            TcpListener::bind(("127.0.0.1", *first)).is_ok()
-                && TcpListener::bind(("127.0.0.1", first + 1)).is_ok()
-        })
-        .map(|first| (first, first + 1))
-        .expect("two free adjacent ports in 30000-32700")
+/// another test's Nodes nor a client socket takes them: room for two Apps.
+fn two_blocks() -> (u16, u16) {
+    let first = free_blocks(2);
+    (first, first + 7)
 }
 
 #[test]
 fn an_exhausted_port_range_fails_only_the_node_that_needs_a_port() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let (first, last) = free_pair();
+    let (first, last) = two_blocks();
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
@@ -392,10 +379,11 @@ fn an_exhausted_port_range_fails_only_the_node_that_needs_a_port() {
     let stuck = only_node(&daemon.create_app("stuck")).clone();
     let mut ports = [&kept, &stuck].map(|node| node["publicPort"].as_u64().unwrap() as u16);
     ports.sort();
-    assert_eq!(ports, [first, last]);
+    // Each App's first Node takes slot A of its own block.
+    assert_eq!(ports, [first, first + 4]);
 
-    // A third App finds no port left, and isn't created.
-    let range = format!("celld.portRange {first}-{last} has no free port");
+    // A third App finds no block left, and isn't created.
+    let range = format!("celld.portRange {first}-{last} has no free port block");
     let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "third" })));
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains(&range), "{body}");
@@ -444,7 +432,7 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let data = tempfile::TempDir::new().unwrap();
-    let (first, last) = free_pair();
+    let (first, last) = two_blocks();
     let config = || DaemonConfig {
         data_dir: Some(data.path().to_path_buf()),
         port_range: Some((first, last)),
@@ -462,10 +450,10 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
     daemon.stop();
 
     // Something else holds alpha's port while organismd is down, and beta
-    // holds the range's only other one.
+    // holds the range's only other block.
     let squatter = TcpListener::bind(("127.0.0.1", stuck as u16)).unwrap();
     let daemon = harness.daemon_with(&bucket, config());
-    let range = format!("celld.portRange {first}-{last} has no free port");
+    let range = format!("celld.portRange {first}-{last} has no free port block");
     let app = wait_until("alpha to report its start error", NODE_TIMEOUT, || {
         let (status, app) = daemon.request("GET", "/apps/alpha", None);
         (status == 200 && (app["startError"].as_str()).is_some_and(|error| error.contains(&range)))

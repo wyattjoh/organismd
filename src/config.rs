@@ -118,7 +118,8 @@ pub struct CelldConfig {
     /// stops that Node and keeps the old one.
     #[serde(default = "default_roll_timeout_seconds")]
     pub roll_timeout_seconds: u64,
-    /// The loopback ports every Node's public port comes from. Keep it out
+    /// The loopback ports every Node's ports come from, a block of
+    /// `BLOCK_PORTS` for each App. Keep it out
     /// of the kernel's ephemeral range (`net.ipv4.ip_local_port_range`):
     /// an outgoing connection's source port could otherwise take a Node's
     /// port while it is down, and its Tailscale Service would then proxy to
@@ -145,20 +146,43 @@ impl Default for PortRange {
     }
 }
 
+/// How many ports an App's block holds: a public and an operator port for
+/// each of the two Nodes a Roll runs side by side.
+pub const BLOCK_PORTS: u16 = 4;
+
 impl PortRange {
     pub fn contains(&self, port: u16) -> bool {
         (self.first..=self.last).contains(&port)
     }
 
-    /// Every port in the range once, starting at `start` (when the range
-    /// holds it) and wrapping around past `last` to `first`.
-    pub fn starting_at(&self, start: u16) -> impl Iterator<Item = u16> {
-        let start = if self.contains(start) {
-            start
-        } else {
-            self.first
-        };
-        (start..=self.last).chain(self.first..start)
+    /// How many whole blocks the range holds. Blocks start at `first` and
+    /// every `BLOCK_PORTS` ports after it; ports past the last whole one go
+    /// unused.
+    fn block_count(&self) -> u32 {
+        (u32::from(self.last) + 1).saturating_sub(u32::from(self.first)) / u32::from(BLOCK_PORTS)
+    }
+
+    /// The first port of the block at `index`.
+    fn block_at(&self, index: u32) -> u16 {
+        (u32::from(self.first) + index * u32::from(BLOCK_PORTS)) as u16
+    }
+
+    /// The block holding `port`, when the range has a whole one there.
+    pub fn block_of(&self, port: u16) -> Option<u16> {
+        let index = u32::from(port.checked_sub(self.first)? / BLOCK_PORTS);
+        (index < self.block_count()).then(|| self.block_at(index))
+    }
+
+    /// Every block in the range once, starting at the one holding `start`
+    /// (when the range has it) and wrapping around past the last to the
+    /// first.
+    pub fn blocks_from(&self, start: u16) -> impl Iterator<Item = u16> + use<> {
+        let range = *self;
+        let count = range.block_count();
+        let at = range.block_of(start).map_or(0, |block| {
+            u32::from(block - range.first) / u32::from(BLOCK_PORTS)
+        });
+        (0..count).map(move |step| range.block_at((at + step) % count))
     }
 }
 
@@ -308,6 +332,21 @@ pub struct Budget {
 }
 
 impl Config {
+    /// The port of `endpoint` when it is on this host's loopback, such as a
+    /// local MinIO, which no Node's port may take.
+    pub fn loopback_endpoint_port(&self) -> Option<u16> {
+        let url = reqwest::Url::parse(self.endpoint.as_deref()?).ok()?;
+        let host = url
+            .host_str()?
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        loopback.then(|| url.port_or_known_default()).flatten()
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("read config {}", path.display()))?;
@@ -375,6 +414,11 @@ impl Config {
         if ports.first == 0 || ports.first > ports.last {
             bail!(
                 "celld.portRange: must name ports first through last, with 0 < first <= last; got {ports}"
+            );
+        }
+        if ports.block_count() == 0 {
+            bail!(
+                "celld.portRange: must hold at least {BLOCK_PORTS} ports, one App's block; got {ports}"
             );
         }
         let listeners = [
@@ -729,17 +773,22 @@ mod tests {
                 )
                 .replace("\"budget\"", &format!("{extra}\"budget\""))
         };
-        let config = Config::parse(&with(r#"{ "first": 40000, "last": 40000 }"#, "")).unwrap();
+        let config = Config::parse(&with(r#"{ "first": 40000, "last": 40003 }"#, "")).unwrap();
         assert_eq!(
             config.celld.port_range,
             PortRange {
                 first: 40000,
-                last: 40000
+                last: 40003
             }
         );
         for (range, extra, message) in [
             (r#"{ "first": 0, "last": 10 }"#, "", "0 < first <= last"),
             (r#"{ "first": 30, "last": 20 }"#, "", "0 < first <= last"),
+            (
+                r#"{ "first": 40000, "last": 40002 }"#,
+                "",
+                "at least 4 ports",
+            ),
             (
                 r#"{ "first": 7000, "last": 7999 }"#,
                 r#""api": { "listen": "127.0.0.1:7000" }, "#,
@@ -766,15 +815,28 @@ mod tests {
     }
 
     #[test]
-    fn walks_a_port_range_from_any_port() {
+    fn splits_a_port_range_into_blocks() {
+        // Three whole blocks; 22 and 23 go unused.
         let range = PortRange {
             first: 10,
-            last: 13,
+            last: 23,
         };
-        let walk = |start| range.starting_at(start).collect::<Vec<_>>();
-        assert_eq!(walk(12), [12, 13, 10, 11]);
-        assert_eq!(walk(10), [10, 11, 12, 13]);
-        assert_eq!(walk(13), [13, 10, 11, 12]);
-        assert_eq!(walk(99), [10, 11, 12, 13]);
+        let walk = |start| range.blocks_from(start).collect::<Vec<_>>();
+        assert_eq!(walk(10), [10, 14, 18]);
+        assert_eq!(walk(17), [14, 18, 10]);
+        assert_eq!(walk(21), [18, 10, 14]);
+        assert_eq!(walk(22), [10, 14, 18]);
+        assert_eq!(walk(9), [10, 14, 18]);
+        assert_eq!(range.block_of(10), Some(10));
+        assert_eq!(range.block_of(13), Some(10));
+        assert_eq!(range.block_of(20), Some(18));
+        assert_eq!(range.block_of(22), None);
+        assert_eq!(range.block_of(9), None);
+        let full = PortRange {
+            first: 65532,
+            last: 65535,
+        };
+        assert_eq!(full.blocks_from(65535).collect::<Vec<_>>(), [65532]);
+        assert_eq!(full.block_of(65535), Some(65532));
     }
 }

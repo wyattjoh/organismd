@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, counter, free_port, signal, try_http_get, wait_until,
+    Daemon, DaemonConfig, Harness, counter, free_blocks, signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -196,13 +196,16 @@ fn a_roll_hands_the_apps_durable_objects_to_a_node_of_the_next_generation() {
 }
 
 #[test]
-fn a_roll_that_finds_no_port_keeps_the_old_node_and_config() {
+fn a_roll_whose_slot_is_taken_keeps_the_old_node_and_config() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let port = free_port();
+    let port = free_blocks(1);
+    // Something else holds the block's slot B, which the next generation's
+    // Node needs.
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", port + 2)).unwrap();
     let data = tempfile::TempDir::new().unwrap();
     let config = || DaemonConfig {
-        port_range: Some((port, port)),
+        port_range: Some((port, port + 3)),
         data_dir: Some(data.path().to_path_buf()),
         ..DaemonConfig::default()
     };
@@ -210,9 +213,11 @@ fn a_roll_that_finds_no_port_keeps_the_old_node_and_config() {
     let app = daemon.create_app("stubborn");
     let first = pids(&app)[0];
 
-    // The App's Node holds the range's only port, so the next generation
-    // has none: the change isn't applied, the old Node keeps running its
-    // config, and the failure shows in the answer and in status.
+    // The App's Node holds slot A of the range's only block, and the next
+    // generation's slot is taken: the change isn't applied, the old Node
+    // keeps running its config, and the failure shows in the answer and in
+    // status.
+    let taken = format!("public port {} or operator port {}", port + 2, port + 3);
     let (status, body) = daemon.request(
         "PATCH",
         "/apps/stubborn",
@@ -223,7 +228,7 @@ fn a_roll_that_finds_no_port_keeps_the_old_node_and_config() {
     assert!(
         error.contains("Roll to Node 1 failed")
             && error.contains("not applied")
-            && error.contains("celld.portRange"),
+            && error.contains(&taken),
         "{error}"
     );
     let (_, status) = daemon.request("GET", "/status", None);
@@ -236,7 +241,7 @@ fn a_roll_that_finds_no_port_keeps_the_old_node_and_config() {
     assert!(
         app["roll"]["error"]
             .as_str()
-            .is_some_and(|error| error.contains("celld.portRange")),
+            .is_some_and(|error| error.contains(&taken)),
         "{app}"
     );
     assert_eq!(app["env"], json!({}), "{app}");

@@ -213,6 +213,21 @@ pub fn free_port() -> u16 {
         .expect("a free port in 30000-32700")
 }
 
+/// The first of `blocks` whole blocks of free ports in 30000-32700, an App's
+/// four each, for a `celld.portRange` of exactly that many.
+pub fn free_blocks(blocks: u16) -> u16 {
+    let ports = 4 * blocks;
+    let seed = u64::from(free_port());
+    let starts = 2700 / u64::from(ports);
+    (0..starts)
+        .map(|step| 30000 + ((seed + step) % starts) as u16 * ports)
+        .find(|first| {
+            (0..ports)
+                .all(|offset| std::net::TcpListener::bind(("127.0.0.1", first + offset)).is_ok())
+        })
+        .expect("free port blocks in 30000-32700")
+}
+
 /// celld's output without the timestamped warnings its allocator logs on
 /// macOS, where jemalloc can't run a background thread.
 pub fn without_allocator_warning(output: &[u8]) -> String {

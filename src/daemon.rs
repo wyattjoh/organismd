@@ -121,6 +121,12 @@ async fn serve(
         None => None,
     };
     let secrets = Arc::new(Broker::new(bucket.clone(), identity, origin));
+    // As bound, so a kernel-picked port counts too.
+    let reserved = (remote.iter().map(|(listener, _)| listener))
+        .chain(&broker_listener)
+        .map(|listener| listener.local_addr().map(|address| address.port()))
+        .chain(config.loopback_endpoint_port().map(Ok))
+        .collect::<std::io::Result<Vec<_>>>()?;
     let supervisor = Arc::new(
         Supervisor::new(
             celld,
@@ -133,6 +139,7 @@ async fn serve(
         )
         .with_organism_id(config.organism_id())
         .with_port_range(config.celld.port_range)
+        .with_reserved_ports(reserved)
         .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
         .with_tailscale(tailscaled.clone()),
     );

@@ -699,12 +699,6 @@ impl Node {
         *self.restart.lock().unwrap()
     }
 
-    /// The operator port reserved for this Node, including before celld
-    /// binds it. Other Nodes must not be assigned this port meanwhile.
-    pub fn operator_port(&self) -> u16 {
-        self.operator.port()
-    }
-
     /// The daemon-selected operator listener, reported once celld serves
     /// its first Deployment.
     pub fn announced_operator(&self) -> Option<SocketAddr> {

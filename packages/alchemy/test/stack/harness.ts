@@ -44,10 +44,11 @@ const env = {
 export const tailscaleEnabled = process.env.ORGANISM_TEST_TAILSCALE !== "off";
 
 /**
- * The one port in the Organism's `celld.portRange`, when the runner's third
- * pass gives it only one (`ORGANISM_TEST_ONE_PORT`), so every Roll fails.
+ * The first port of the one block in the Organism's `celld.portRange`, when
+ * the runner's third pass gives it only one and holds its slot B
+ * (`ORGANISM_TEST_ONE_BLOCK`), so every Roll fails.
  */
-export const onePort = process.env.ORGANISM_TEST_ONE_PORT;
+export const oneBlock = process.env.ORGANISM_TEST_ONE_BLOCK;
 
 const tailscaleEnv = () => ({
   tailscaleApi: required("ORGANISM_TEST_TAILSCALE_API"),

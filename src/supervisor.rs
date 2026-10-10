@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
-use crate::config::{Budget, PortRange};
+use crate::config::{BLOCK_PORTS, Budget, PortRange};
 use crate::lease;
 use crate::log::log_line;
 use crate::registry::{Record, Registry};
@@ -86,8 +86,10 @@ pub struct Supervisor {
     organism_id: String,
     data_dir: PathBuf,
     budget: Budget,
-    /// Where every Node's public port comes from.
+    /// Where every App's block of ports comes from.
     port_range: PortRange,
+    /// Ports no App's block may hold.
+    reserved: Vec<u16>,
     /// How long a Roll waits for the App's new Node to serve.
     roll_timeout: Duration,
     registry: Registry,
@@ -328,6 +330,7 @@ impl Supervisor {
             data_dir,
             budget,
             port_range: PortRange::default(),
+            reserved: Vec::new(),
             roll_timeout: Duration::from_secs(120),
             registry,
             secrets,
@@ -344,9 +347,16 @@ impl Supervisor {
         }
     }
 
-    /// Picks every Node's public port from `range`.
+    /// Picks every App's block of ports from `range`.
     pub fn with_port_range(mut self, range: PortRange) -> Self {
         self.port_range = range;
+        self
+    }
+
+    /// Never gives an App a block holding one of `ports`, organismd's own
+    /// listeners and its loopback storage endpoint.
+    pub fn with_reserved_ports(mut self, ports: Vec<u16>) -> Self {
+        self.reserved = ports;
         self
     }
 
@@ -396,15 +406,15 @@ impl Supervisor {
         self.check_tailscale(&app)?;
         let _changing = self.changing.lock().await;
         self.refuse_while_closing()?;
-        // The Node's public port is picked before the record is written, so
-        // the record names it from the start.
+        // The App's block of ports is picked before the record is written,
+        // so the record names it, by its first Node's public port, from the
+        // start.
         let port = {
             let apps = self.apps.lock().unwrap();
             conflict(&apps, &app.name)?;
             self.check_budget(&apps, &app)?;
-            self.pick_public_port(&allocated_ports(&apps), None)
+            self.new_block(&apps, &app.name)
                 .map_err(|error| start_failed(&app.name, error))?
-                .port()
         };
         let name = app.name.clone();
         let record = Record {
@@ -565,7 +575,7 @@ impl Supervisor {
         let entry = &apps[name];
         let port = entry.port;
         let node = Arc::new(
-            self.spawn_node(apps, &entry.app, entry.generation, 0, Some(port))
+            self.spawn_node(apps, &entry.app, entry.generation, 0, Placement::Keep(port))
                 .map_err(|error| start_failed(name, error))?,
         );
         let entry = apps.get_mut(name).expect("tracked");
@@ -1378,8 +1388,9 @@ impl Supervisor {
     /// Restarts each Node that exits without organismd stopping it, after a
     /// backoff that follows its exit status. celld binds its public port as
     /// it starts, so a process outside organismd can take the port while the
-    /// Node is down; a Node that lost its port moves to a new one at once,
-    /// up to a small cap.
+    /// Node is down; a Node that lost its port moves the App to a new block
+    /// at once, up to a small cap. While the App Rolls, its two Nodes share
+    /// its block, so a Node restarts only in its own slot, with the backoff.
     fn supervise(self: &Arc<Self>, app: String, node: Arc<Node>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -1396,12 +1407,17 @@ impl Supervisor {
                 let Some(supervisor) = weak.upgrade() else {
                     return;
                 };
-                if !supervisor.holds(&supervisor.apps.lock().unwrap(), &app, &node) {
-                    return;
-                }
+                let rolling = {
+                    let apps = supervisor.apps.lock().unwrap();
+                    if !supervisor.holds(&apps, &app, &node) {
+                        return;
+                    }
+                    rolls(&apps[&app])
+                };
                 let prefix = format!("[{app}/{}]", node.name);
-                // A Node that lost its public port moves to a new one at once.
-                let moving = !spawn_failed && node.lost_public_port();
+                // A Node that lost its public port moves to a new block at
+                // once, unless a Roll holds the App to its block.
+                let moving = !spawn_failed && !rolling && node.lost_public_port();
                 port_restarts = if moving { port_restarts + 1 } else { 0 };
                 if port_restarts > PORT_COLLISION_RESTARTS {
                     let failure = node.failure().unwrap_or_default();
@@ -1438,12 +1454,23 @@ impl Supervisor {
                 if !supervisor.holds(&apps, &app, &node) {
                     return;
                 }
-                // The Node starts again as itself, on its own port unless
-                // celld lost it or something else holds it now.
-                let keep = (!node.lost_public_port()).then(|| node.public.port());
+                // The Node starts again as itself, in its own slot unless
+                // celld lost its port or something else holds it now, and
+                // never outside its block while a Roll runs.
+                let port = node.public.port();
+                let placement = match (rolls(&apps[&app]), node.lost_public_port()) {
+                    (true, _) => Placement::Stay(port),
+                    (false, true) => Placement::Move(port),
+                    (false, false) => Placement::Keep(port),
+                };
                 let config = &apps[&app].app;
-                match supervisor.spawn_node(&apps, config, node.generation, node.restarts + 1, keep)
-                {
+                match supervisor.spawn_node(
+                    &apps,
+                    config,
+                    node.generation,
+                    node.restarts + 1,
+                    placement,
+                ) {
                     Ok(replacement) => {
                         let message = match port_restarts {
                             0 if replacement.public == node.public => {
@@ -1534,25 +1561,18 @@ impl Supervisor {
     }
 
     /// Starts a Node of the tracked App `app` at `generation`, with that
-    /// config, the App's or a Roll's, and its share of the host. A Node that
-    /// starts again as itself passes the public port it held in `keep`, and
-    /// keeps it unless something else took it meanwhile.
+    /// config, the App's or a Roll's, and its share of the host, on its
+    /// generation's slot of the App's block as `placement` allows.
     fn spawn_node(
         &self,
         apps: &BTreeMap<String, Entry>,
         app: &App,
         generation: u64,
         restarts: u32,
-        keep: Option<u16>,
+        placement: Placement,
     ) -> anyhow::Result<Node> {
         let node = generation.to_string();
-        let mut ports = allocated_ports(apps);
-        if let Some(port) = keep {
-            ports.remove(&port);
-        }
-        let public = self.pick_public_port(&ports, keep)?;
-        ports.insert(public.port());
-        let operator = free_loopback_port(&ports)?;
+        let (public, operator) = self.node_ports(apps, &app.name, generation, placement)?;
         let mut node = self.celld.spawn(NodeSpec {
             app: app.name.clone(),
             // Stable across restarts, so celld can reload cleanly, and unique
@@ -1570,36 +1590,89 @@ impl Supervisor {
         Ok(node)
     }
 
-    /// A public port for a Node from `celld.portRange`: `keep` while it is
-    /// in the range, no other Node holds it and nothing else is bound to it,
-    /// else the next free port after it, or after a random one for a Node
-    /// with no port to keep, so daemons sharing a host rarely pick alike.
-    fn pick_public_port(
+    /// The public and operator ports of App `app`'s Node of `generation`:
+    /// its slot of the block `placement` names, while the range still holds
+    /// that block, no other App's Node or record holds it, no reserved port
+    /// is in it, and nothing else is bound to the slot's ports. Else, as
+    /// `placement` allows, its slot of the next free block after it.
+    fn node_ports(
         &self,
-        allocated: &HashSet<u16>,
-        keep: Option<u16>,
-    ) -> anyhow::Result<SocketAddr> {
-        let range = self.port_range;
-        if let Some(public) = keep
-            .filter(|port| range.contains(*port))
-            .and_then(|port| free_port(port, allocated))
-        {
-            return Ok(public);
+        apps: &BTreeMap<String, Entry>,
+        app: &str,
+        generation: u64,
+        placement: Placement,
+    ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
+        let taken = self.allocated_blocks(apps, app);
+        let (Placement::Keep(port) | Placement::Stay(port) | Placement::Move(port)) = placement;
+        let block = self.port_range.block_of(port);
+        let kept = block
+            .filter(|_| !matches!(placement, Placement::Move(_)))
+            .filter(|block| self.usable(*block, &taken))
+            .and_then(|block| free_slot(slot(block, generation)));
+        if let Some(ports) = kept {
+            return Ok(ports);
         }
-        let start = match keep {
-            Some(port) => port.wrapping_add(1),
-            None => {
-                let bytes = crate::token::random::<2>()?;
-                let span = u32::from(range.last - range.first) + 1;
-                let offset = u32::from(u16::from_ne_bytes(bytes)) % span;
-                range.first + offset as u16
-            }
-        };
-        range
-            .starting_at(start)
-            .filter(|port| Some(*port) != keep)
-            .find_map(|port| free_port(port, allocated))
-            .ok_or_else(|| PortsExhausted(range).into())
+        if let Placement::Stay(_) = placement {
+            return Err(SlotTaken(block.map_or(port, |block| slot(block, generation))).into());
+        }
+        let after = block.map_or(port, |block| block.wrapping_add(BLOCK_PORTS));
+        let public = slot(self.free_block(&taken, after, block)?, generation);
+        Ok((loopback(public), loopback(public + 1)))
+    }
+
+    /// The first port of a free block for the new App `app`, after a random
+    /// port of the range, so daemons sharing a host rarely pick alike.
+    fn new_block(&self, apps: &BTreeMap<String, Entry>, app: &str) -> anyhow::Result<u16> {
+        let range = self.port_range;
+        let bytes = crate::token::random::<2>()?;
+        let span = u32::from(range.last - range.first) + 1;
+        let offset = u32::from(u16::from_ne_bytes(bytes)) % span;
+        self.free_block(
+            &self.allocated_blocks(apps, app),
+            range.first + offset as u16,
+            None,
+        )
+    }
+
+    /// The first usable block from the one holding `start` on, other than
+    /// `skip`, none of whose ports anything is bound to.
+    fn free_block(
+        &self,
+        taken: &HashSet<u16>,
+        start: u16,
+        skip: Option<u16>,
+    ) -> anyhow::Result<u16> {
+        self.port_range
+            .blocks_from(start)
+            .filter(|block| Some(*block) != skip && self.usable(*block, taken))
+            .find(|block| (0..BLOCK_PORTS).all(|offset| bindable(block + offset)))
+            .ok_or_else(|| PortsExhausted(self.port_range).into())
+    }
+
+    /// Whether `block` is free of other Apps and of reserved ports.
+    fn usable(&self, block: u16, taken: &HashSet<u16>) -> bool {
+        !taken.contains(&block)
+            && !(self.reserved.iter()).any(|port| self.port_range.block_of(*port) == Some(block))
+    }
+
+    /// The block of every App but `except`: each one its Nodes hold,
+    /// including the Nodes of an App being deleted, until its entry is gone,
+    /// and the one each live App's Registry record names, so a Node not
+    /// started yet, during a restore or while its start is retried, keeps
+    /// its block.
+    fn allocated_blocks(&self, apps: &BTreeMap<String, Entry>, except: &str) -> HashSet<u16> {
+        apps.iter()
+            .filter(|(name, _)| name.as_str() != except)
+            .flat_map(|(_, entry)| {
+                let recorded = (entry.deletion == Deletion::Live).then_some(entry.port);
+                entry
+                    .nodes()
+                    .map(|node| node.public.port())
+                    .chain(recorded)
+                    .collect::<Vec<_>>()
+            })
+            .filter_map(|port| self.port_range.block_of(port))
+            .collect()
     }
 
     /// The environment a Node of `app` starts with: the App's own, its share
@@ -1852,23 +1925,34 @@ fn env_setting(env: &[(String, String)], key: &str) -> Option<u64> {
         .and_then(|(_, value)| value.parse().ok())
 }
 
-/// Every port a Node holds, including the Nodes of an App being deleted,
-/// until its entry is gone, and the public port each live App's Registry
-/// record names, so a Node not started yet, during a restore or while its
-/// start is retried, keeps its port.
-fn allocated_ports(apps: &BTreeMap<String, Entry>) -> HashSet<u16> {
-    apps.values()
-        .flat_map(|entry| {
-            let recorded = (entry.deletion == Deletion::Live).then_some(entry.port);
-            entry
-                .nodes()
-                .flat_map(|node| [node.public.port(), node.operator_port()])
-                .chain(recorded)
-        })
-        .collect()
+/// Where in its App's block a Node starts, named by a port in that block.
+#[derive(Clone, Copy)]
+enum Placement {
+    /// Its generation's slot of the block, else that slot of the next free
+    /// block: a Node starting, or starting again as itself.
+    Keep(u16),
+    /// Its generation's slot of the block, or the start fails: a Roll's
+    /// Node, and a restart while a Roll runs, as both Nodes share the block.
+    Stay(u16),
+    /// Its generation's slot of the next free block after it: a Node whose
+    /// celld lost its public port.
+    Move(u16),
 }
 
-/// `celld.portRange` has no port left for a Node.
+/// The public port of the Node of `generation` in an App's `block`: slot A,
+/// the block's first port, for an even generation, and slot B, its third,
+/// for an odd one, so a Roll's two Nodes never share one. Its operator port
+/// is the next.
+fn slot(block: u16, generation: u64) -> u16 {
+    block + if generation % 2 == 0 { 0 } else { 2 }
+}
+
+/// Whether an App runs a Roll, whose Node shares its block.
+fn rolls(entry: &Entry) -> bool {
+    (entry.roll.as_ref()).is_some_and(|roll| roll.node.is_some())
+}
+
+/// `celld.portRange` has no block left for an App.
 #[derive(Debug)]
 struct PortsExhausted(PortRange);
 
@@ -1876,7 +1960,7 @@ impl std::fmt::Display for PortsExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "celld.portRange {} has no free port: other Nodes hold or other processes bind every one",
+            "celld.portRange {} has no free port block: other Apps hold or other processes bind every one",
             self.0
         )
     }
@@ -1884,45 +1968,53 @@ impl std::fmt::Display for PortsExhausted {
 
 impl std::error::Error for PortsExhausted {}
 
+/// The slot of the App's block a Node must start in, whose public port this
+/// is, is taken.
+#[derive(Debug)]
+struct SlotTaken(u16);
+
+impl std::fmt::Display for SlotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "public port {} or operator port {}, the Node's slot of the App's port block, is taken",
+            self.0,
+            self.0.wrapping_add(1)
+        )
+    }
+}
+
+impl std::error::Error for SlotTaken {}
+
 /// A Node of App `name` that could not start: a conflict when the port
-/// range is exhausted, which the operator resolves, else an internal error.
+/// range is exhausted or the Node's slot is taken, which the operator
+/// resolves, else an internal error.
 fn start_failed(name: &str, error: anyhow::Error) -> Error {
-    match error.downcast_ref::<PortsExhausted>() {
-        Some(exhausted) => Error::Conflict(format!("App {name}: {exhausted}")),
+    if let Some(exhausted) = error.downcast_ref::<PortsExhausted>() {
+        return Error::Conflict(format!("App {name}: {exhausted}"));
+    }
+    match error.downcast_ref::<SlotTaken>() {
+        Some(taken) => Error::Conflict(format!("App {name}: {taken}")),
         None => Error::Internal(error),
     }
 }
 
-/// How many ports the kernel may offer that another Node already holds.
-const PORT_ATTEMPTS: usize = 64;
-
-/// A loopback port from the kernel's ephemeral range, for a Node's operator
-/// listener, that is free now and not allocated to any Node listener. Only
-/// public ports come from `celld.portRange`: an operator port lasts only as
-/// long as its Node process. organismd picks ports before celld binds them,
-/// so it must not hand the same port out twice meanwhile. A process outside
-/// organismd can still take a port first; supervision handles the Node's
-/// bind failure.
-fn free_loopback_port(allocated: &HashSet<u16>) -> anyhow::Result<SocketAddr> {
-    for _ in 0..PORT_ATTEMPTS {
-        let listener =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("pick a loopback port")?;
-        let address = listener.local_addr()?;
-        if !allocated.contains(&address.port()) {
-            return Ok(address);
-        }
-    }
-    anyhow::bail!("found no free loopback port after {PORT_ATTEMPTS} attempts")
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-/// The loopback `port` if no Node holds it and nothing else is bound to it
-/// now.
-fn free_port(port: u16, allocated: &HashSet<u16>) -> Option<SocketAddr> {
-    if allocated.contains(&port) {
-        return None;
-    }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok()?;
-    listener.local_addr().ok()
+/// Whether nothing is bound to the loopback `port` now. organismd picks
+/// ports before celld binds them; a process outside organismd can still
+/// take one first, and supervision handles the Node's bind failure.
+fn bindable(port: u16) -> bool {
+    TcpListener::bind(loopback(port)).is_ok()
+}
+
+/// The public port `public` and the operator port after it, when nothing is
+/// bound to either.
+fn free_slot(public: u16) -> Option<(SocketAddr, SocketAddr)> {
+    let operator = public.checked_add(1)?;
+    (bindable(public) && bindable(operator)).then(|| (loopback(public), loopback(operator)))
 }
 
 fn remove_dir(dir: &std::path::Path) -> anyhow::Result<()> {
@@ -1931,6 +2023,130 @@ fn remove_dir(dir: &std::path::Path) -> anyhow::Result<()> {
             Err(error).with_context(|| format!("remove {}", dir.display()))
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    /// A Supervisor whose `celld.portRange` is three blocks of free ports,
+    /// below the kernel's ephemeral range so no other test's socket takes
+    /// one meanwhile.
+    fn supervisor() -> (Supervisor, u16) {
+        let seed = crate::token::random::<2>().map(u16::from_ne_bytes).unwrap();
+        let first = (0..225)
+            .map(|step| 30000 + (seed.wrapping_add(step) % 225) * 3 * BLOCK_PORTS)
+            .find(|first| (0..3 * BLOCK_PORTS).all(|offset| bindable(first + offset)))
+            .expect("twelve free consecutive ports");
+        let config = crate::config::Config::parse(
+            r#"{"bucket":"test-ports","endpoint":"http://127.0.0.1:1","celld":{"version":"test"},"budget":{"memoryMb":2048,"placementWeight":64}}"#,
+        )
+        .unwrap();
+        let credentials = crate::config::Credentials {
+            access_key_id: "test".to_string(),
+            secret_access_key: "test".to_string(),
+            session_token: None,
+        };
+        let bucket = Bucket::new(&config, &credentials).unwrap();
+        let supervisor = Supervisor::new(
+            Celld::new(&config, credentials).unwrap(),
+            bucket.clone(),
+            config.bucket.clone(),
+            config.data_dir.clone(),
+            config.budget.clone(),
+            Registry::new(bucket.clone()),
+            Arc::new(Broker::new(bucket, None, None)),
+        )
+        .with_port_range(PortRange {
+            first,
+            last: first + 3 * BLOCK_PORTS - 1,
+        });
+        (supervisor, first)
+    }
+
+    /// The Apps, each tracked with the public port its record names.
+    fn apps(ports: &[(&str, u16)]) -> BTreeMap<String, Entry> {
+        (ports.iter())
+            .map(|(name, port)| {
+                let record: Record = serde_json::from_value(serde_json::json!({
+                    "app": { "name": name },
+                    "created": 1,
+                    "generation": 0,
+                    "port": port
+                }))
+                .unwrap();
+                (name.to_string(), Entry::new(record))
+            })
+            .collect()
+    }
+
+    fn public(result: anyhow::Result<(SocketAddr, SocketAddr)>) -> u16 {
+        let (public, operator) = result.unwrap();
+        assert_eq!(operator.port(), public.port() + 1);
+        public.port()
+    }
+
+    #[test]
+    fn generations_alternate_between_a_blocks_slots() {
+        assert_eq!(slot(100, 0), 100);
+        assert_eq!(slot(100, 1), 102);
+        assert_eq!(slot(100, 2), 100);
+    }
+
+    #[test]
+    fn a_node_keeps_its_slot_of_its_apps_block() {
+        let (supervisor, first) = supervisor();
+        let block = first + BLOCK_PORTS;
+        let apps = apps(&[("shop", block)]);
+        for generation in [0, 1] {
+            for placement in [Placement::Keep(block + 1), Placement::Stay(block + 3)] {
+                let port = public(supervisor.node_ports(&apps, "shop", generation, placement));
+                assert_eq!(port, slot(block, generation));
+            }
+        }
+    }
+
+    #[test]
+    fn a_taken_slot_moves_the_app_to_the_next_free_block_unless_it_must_stay() {
+        let (supervisor, first) = supervisor();
+        let apps = apps(&[("shop", first), ("other", first + BLOCK_PORTS)]);
+        let _squatter = TcpListener::bind(loopback(first + 3)).unwrap();
+        let port = public(supervisor.node_ports(&apps, "shop", 1, Placement::Keep(first)));
+        assert_eq!(port, slot(first + 2 * BLOCK_PORTS, 1));
+        let error = supervisor
+            .node_ports(&apps, "shop", 1, Placement::Stay(first))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "public port {} or operator port {}, the Node's slot of the App's port block, is taken",
+                first + 2,
+                first + 3
+            )
+        );
+        // Slot A is free, but a Node that lost its port leaves the block.
+        let port = public(supervisor.node_ports(&apps, "shop", 0, Placement::Move(first)));
+        assert_eq!(port, first + 2 * BLOCK_PORTS);
+    }
+
+    #[test]
+    fn no_block_holds_another_apps_ports_or_a_reserved_port() {
+        let (supervisor, first) = supervisor();
+        let supervisor = supervisor.with_reserved_ports(vec![first + 2 * BLOCK_PORTS + 3]);
+        // Any port of a block holds it.
+        let apps = apps(&[("one", first + 2), ("two", first + BLOCK_PORTS)]);
+        let error = supervisor.new_block(&apps, "shop").unwrap_err();
+        assert!(
+            error.to_string().contains("has no free port block"),
+            "{error}"
+        );
+        let error = supervisor
+            .node_ports(&apps, "shop", 0, Placement::Keep(first + 2 * BLOCK_PORTS))
+            .unwrap_err();
+        assert!(error.downcast_ref::<PortsExhausted>().is_some(), "{error}");
+        let freed = apps.into_iter().filter(|(name, _)| name != "one").collect();
+        assert_eq!(supervisor.new_block(&freed, "shop").unwrap(), first);
     }
 }
 

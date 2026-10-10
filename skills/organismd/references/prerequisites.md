@@ -43,7 +43,7 @@ A minimal `organism.jsonc` for the currently pinned celld:
 
 Choose the bucket, addresses, budget, and celld version for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and `ORGANISM_API_TOKEN` in the daemon's environment, never in this file.
 
-Nodes take their loopback ports from `celld.portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`), clear of `api.listen` and `secrets.listen`, and large enough for one port per App.
+Nodes take their loopback ports from `celld.portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`), clear of `api.listen` and `secrets.listen`, and large enough for one block of four ports per App.
 
 Start from the checkout inside `devenv shell`:
 

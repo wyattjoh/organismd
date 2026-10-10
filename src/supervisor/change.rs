@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 
 use super::{
-    AppView, Error, Roll, Supervisor, check_incarnation, env_setting, live_in, live_in_mut,
-    remove_dir, start_failed,
+    AppView, Error, Placement, Roll, Supervisor, check_incarnation, env_setting, live_in,
+    live_in_mut, remove_dir, start_failed,
 };
 use crate::app::{App, Patch};
 use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown};
@@ -148,9 +148,11 @@ impl Supervisor {
             let entry = live_in(&apps, name)?;
             let generation = entry.generation + 1;
             let deployed = entry.version.is_some();
+            // The new Node takes the other slot of the App's block.
+            let placement = Placement::Stay(entry.public_port());
             // A Roll a daemon crash cut short leaves its Node's data behind.
             let spawned = remove_dir(&self.node_dir(name, generation))
-                .and_then(|()| self.spawn_node(&apps, &app, generation, 0, None));
+                .and_then(|()| self.spawn_node(&apps, &app, generation, 0, placement));
             let entry = apps.get_mut(name).expect("live");
             let incoming = match spawned {
                 Ok(incoming) => Arc::new(incoming),
