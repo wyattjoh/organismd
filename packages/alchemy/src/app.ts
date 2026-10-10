@@ -1,5 +1,5 @@
 // `Organism.App`: the organism-only settings of one App (resources, env,
-// Tailscale Service tags) and the Worker it serves. Create and update apply the
+// Tailscale Service tags, public endpoint) and the Worker it serves. Create and update apply the
 // configuration, then Commit the Worker's Artifact; delete removes the App
 // and its Prefix (ADR 0007).
 import type * as Cloudflare from "alchemy/Cloudflare";
@@ -50,6 +50,18 @@ export type AppProps = {
     tags?: string[];
   };
   /**
+   * The App's public endpoint, served through the Organism's Cloudflare
+   * Tunnel. Setting it on an Organism without a `public` config section is
+   * refused.
+   */
+  public?: {
+    /**
+     * The App's public hostname, exactly one label under one of the
+     * Organism's `public.domains`. Unset means `<app name>.<first domain>`.
+     */
+    hostname?: string;
+  };
+  /**
    * Pins the App's name, which is also its Prefix. By default the name is
    * Alchemy's full physical name including the instance ID, so a Replacement
    * gets a fresh Prefix. A pinned name that a live App already has is
@@ -74,6 +86,10 @@ export type AppAttributes = {
    * the App sets any.
    */
   tailscaleTags: string[] | undefined;
+  /**
+   * The App's own public endpoint setting, if it has one.
+   */
+  public: AppPublic | undefined;
   /**
    * The Artifact the App last Committed.
    */
@@ -106,6 +122,33 @@ export type AppAttributes = {
    * The service's `https://` URL on an Organism with Tailscale, else
    * `http://127.0.0.1:<port>` as of the last deploy.
    */
+  url: string | undefined;
+  /**
+   * The App's public hostname as organismd last reported it, when it has a
+   * public endpoint and organismd reports the hostname.
+   */
+  publicHostname: string | undefined;
+  /**
+   * `https://<publicHostname>`, as organismd last reported it.
+   */
+  publicUrl: string | undefined;
+};
+
+/**
+ * An App's own public endpoint setting.
+ */
+export type AppPublic = {
+  /**
+   * The hostname the App asks for; unset asks for organismd's default.
+   */
+  hostname: string | undefined;
+};
+
+/**
+ * An App's public endpoint, as organismd reports it.
+ */
+export type AppPublicEndpoint = {
+  hostname: string | undefined;
   url: string | undefined;
 };
 
@@ -194,6 +237,19 @@ export const urlOf = (service: AppService | undefined, port: number | undefined)
 };
 
 /**
+ * The App's public endpoint from organismd's view of it. organismd reports
+ * the effective `hostname` and `url` once it serves public endpoints; until
+ * then the view echoes only the App's own setting, so an App that asks for
+ * the default hostname reads both as `undefined` here rather than this
+ * provider guessing organismd's default.
+ */
+export const publicEndpointOf = (view: Client.AppView | undefined): AppPublicEndpoint => {
+  const hostname = view?.public?.hostname ?? undefined;
+  const url = view?.public?.url ?? (hostname === undefined ? undefined : `https://${hostname}`);
+  return { hostname, url };
+};
+
+/**
  * Why a deploy should mention the App's service, or `undefined` while it
  * serves or is still being defined.
  */
@@ -231,17 +287,58 @@ const configOf = (props: Resolved) => ({
   placementWeight: props.placementWeight,
   env: props.env ?? {},
   tailscaleTags: props.tailscale?.tags,
+  public: props.public === undefined ? undefined : { hostname: props.public.hostname },
 });
 
 type Config = ReturnType<typeof configOf>;
 
 const sameConfig = (a: Config, b: Config) => JSON.stringify(a) === JSON.stringify(b);
 
+/**
+ * The App's `public` field as organismd takes it: `{}` asks for the default
+ * hostname, and `null` (in an update) removes the endpoint.
+ */
+const publicField = (setting: AppPublic | undefined) => {
+  if (setting === undefined) {
+    return null;
+  }
+  return setting.hostname === undefined ? {} : { hostname: setting.hostname };
+};
+
+/**
+ * The body of the `POST /apps` that creates the App `name` with `config`.
+ * organismd refuses fields it doesn't know, so unset settings are left out.
+ */
+export const createBody = (name: string, owner: string, config: Config) => ({
+  name,
+  owner,
+  ...(config.memoryMb === undefined ? {} : { memoryMb: config.memoryMb }),
+  ...(config.placementWeight === undefined ? {} : { placementWeight: config.placementWeight }),
+  ...(Object.keys(config.env).length === 0 ? {} : { env: config.env }),
+  ...(config.tailscaleTags === undefined ? {} : { tailscale: { tags: config.tailscaleTags } }),
+  ...(config.public === undefined ? {} : { public: publicField(config.public) }),
+});
+
+/**
+ * The body of the `PATCH /apps/{name}` that applies `config` to an App.
+ */
+export const updateBody = (config: Config) => ({
+  // null clears a limit an earlier deploy set.
+  memoryMb: config.memoryMb ?? null,
+  placementWeight: config.placementWeight ?? null,
+  env: config.env,
+  // null returns the service to the daemon's default tags.
+  tailscale: config.tailscaleTags === undefined ? null : { tags: config.tailscaleTags },
+  // null removes the public endpoint.
+  public: publicField(config.public),
+});
+
 const configOfAttributes = (attributes: AppAttributes): Config => ({
   memoryMb: attributes.memoryMb,
   placementWeight: attributes.placementWeight,
   env: attributes.env,
   tailscaleTags: attributes.tailscaleTags,
+  public: attributes.public,
 });
 
 const artifactOf = (props: Resolved) => props.worker.hash?.bundle;
@@ -284,6 +381,9 @@ const configOfView = (view: Client.AppView): Config => ({
   placementWeight: view.placementWeight ?? undefined,
   env: view.env ?? {},
   tailscaleTags: view.tailscale?.tags,
+  // Once organismd reports the effective hostname, an adopted App asking for
+  // the default reads as pinning it, which only costs one extra update.
+  public: view.public === undefined ? undefined : { hostname: view.public.hostname ?? undefined },
 });
 
 /**
@@ -293,10 +393,13 @@ const configOfView = (view: Client.AppView): Config => ({
 const attributesOfView = (view: Client.AppView): AppAttributes => {
   const config = configOfView(view);
   const tailscale = serviceOf(view);
+  const endpoint = publicEndpointOf(view);
   return {
     name: view.name,
     ...config,
     tailscale,
+    publicHostname: endpoint.hostname,
+    publicUrl: endpoint.url,
     artifact: undefined,
     version: view.version ?? undefined,
     // Unknown too, so the next reconcile stores the secrets again.
@@ -340,46 +443,32 @@ export const AppLive = () =>
         config: Config,
       ) {
         const owner = yield* ownerOf(fqn, instanceId);
-        return yield* client
-          .createApp({
-            name,
-            owner,
-            // organismd refuses fields it doesn't know, so unset settings
-            // are left out.
-            ...(config.memoryMb === undefined ? {} : { memoryMb: config.memoryMb }),
-            ...(config.placementWeight === undefined
-              ? {}
-              : { placementWeight: config.placementWeight }),
-            ...(Object.keys(config.env).length === 0 ? {} : { env: config.env }),
-            ...(config.tailscaleTags === undefined
-              ? {}
-              : { tailscale: { tags: config.tailscaleTags } }),
-          })
-          .pipe(
-            Effect.as({ created: true, current: undefined as Config | undefined }),
-            Effect.catchIf(
-              (error) => error.status === 409,
-              (error) =>
-                owned(name, fqn, instanceId).pipe(
-                  Effect.flatMap((view) =>
-                    view === undefined
-                      ? Effect.fail(
-                          new AppConflictError({
-                            message: `Organism: App ${id} can't use the name ${name}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
-                          }),
-                        )
-                      : Effect.succeed({ created: false, current: configOfView(view) }),
-                  ),
+        return yield* client.createApp(createBody(name, owner, config)).pipe(
+          Effect.as({ created: true, current: undefined as Config | undefined }),
+          Effect.catchIf(
+            (error) => error.status === 409,
+            (error) =>
+              owned(name, fqn, instanceId).pipe(
+                Effect.flatMap((view) =>
+                  view === undefined
+                    ? Effect.fail(
+                        new AppConflictError({
+                          message: `Organism: App ${id} can't use the name ${name}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
+                        }),
+                      )
+                    : Effect.succeed({ created: false, current: configOfView(view) }),
                 ),
-            ),
-          );
+              ),
+          ),
+        );
       });
 
       /**
        * The App's service once organismd knows its URL and it is neither
        * `defining` nor `awaitingApproval`, or as it stands after
        * {@link SERVICE_SETTLE_MS}, with its Node's port as of then. A
-       * service that never serves doesn't fail the deploy.
+       * service that never serves doesn't fail the deploy. The App's public
+       * endpoint comes from the same view.
        */
       const settledService = Effect.fn(function* (name: string) {
         let view = yield* client.getApp(name);
@@ -395,7 +484,7 @@ export const AppLive = () =>
           view = yield* client.getApp(name);
           service = serviceOf(view);
         }
-        return { service, port: view?.port };
+        return { service, port: view?.port, endpoint: publicEndpointOf(view) };
       });
 
       return {
@@ -452,14 +541,7 @@ export const AppLive = () =>
               ? yield* createOrAdopt(id, fqn, instanceId, name, config)
               : { created: false, current: configOfAttributes(output) };
           if (current !== undefined && !sameConfig(config, current)) {
-            yield* client.updateApp(name, {
-              // null clears a limit an earlier deploy set.
-              memoryMb: config.memoryMb ?? null,
-              placementWeight: config.placementWeight ?? null,
-              env: config.env,
-              // null returns the service to the daemon's default tags.
-              tailscale: config.tailscaleTags === undefined ? null : { tags: config.tailscaleTags },
-            });
+            yield* client.updateApp(name, updateBody(config));
           }
 
           // Brokered secrets and the App tokens that fetch them (ADR 0005)
@@ -474,7 +556,7 @@ export const AppLive = () =>
             created ? client.deleteApp(name).pipe(Effect.ignore) : Effect.void,
           );
 
-          const { service: tailscale, port } = yield* settledService(name);
+          const { service: tailscale, port, endpoint } = yield* settledService(name);
           const notice = serviceNotice(id, tailscale);
           if (notice !== undefined) {
             yield* Effect.logWarning(notice);
@@ -486,6 +568,8 @@ export const AppLive = () =>
             tailscale,
             port,
             url: urlOf(tailscale, port),
+            publicHostname: endpoint.hostname,
+            publicUrl: endpoint.url,
           };
           return attributes;
         }),
@@ -515,6 +599,8 @@ export const AppLocal = () =>
         tailscale: undefined,
         port: undefined,
         url: props.worker.url,
+        publicHostname: undefined,
+        publicUrl: undefined,
       };
       return attributes;
     }),

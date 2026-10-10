@@ -4,6 +4,8 @@
 //! destroys real stacks on isolated stages. The daemon brokers secrets, so
 //! Workers with `Redacted` env values deploy, and joins a fake tailnet, so
 //! Apps get Tailscale Services the tests can read from the fake Tailscale API.
+//! It also has a `public` section for `example.test`, so Apps may ask for
+//! public hostnames.
 //! A second pass runs a few files against an organismd without Tailscale,
 //! and a third runs the failed-Roll file against one with a single port.
 
@@ -15,7 +17,7 @@ use std::process::Command;
 use age::secrecy::ExposeSecret as _;
 use harness::{
     ACCESS_TOKEN, CLIENT_SECRET, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness,
-    free_blocks,
+    free_blocks, free_port,
 };
 use serde_json::json;
 
@@ -97,6 +99,9 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
     let tailscaled = FakeTailscaled::new("1.102.4");
     let tailscale_api = FakeTailscaleApi::start();
     let runtime = tempfile::TempDir::new().expect("create tailscaled's runtime directory");
+    let tunnel_token = tempfile::NamedTempFile::new().expect("create the tunnel token file");
+    std::fs::write(tunnel_token.path(), "stack-test-tunnel-token")
+        .expect("write the tunnel token file");
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
@@ -110,6 +115,14 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
             ),
             log_file: Some(logs.path().to_path_buf()),
             tailscale: tailscale.then(|| json!({ "apiUrl": tailscale_api.url })),
+            // Public hostnames under `example.test`, for `public.test.ts`.
+            public: tailscale.then(|| {
+                json!({
+                    "domains": ["example.test"],
+                    "tunnelTokenFile": tunnel_token.path(),
+                    "pingap": { "listen": format!("127.0.0.1:{}", free_port()) },
+                })
+            }),
             port_range: one_block.map(|block| (block, block + 3)),
             env: if tailscale {
                 vec![

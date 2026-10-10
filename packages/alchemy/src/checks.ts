@@ -581,11 +581,41 @@ const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
 const TAG = /^tag:[A-Za-z][A-Za-z0-9-]*$/;
 
 /**
- * Why organismd would refuse an App's props, or `undefined` when it
- * wouldn't: each of its service's `tailscale.tags` must be a `tag:name`, and
- * a list must name at least one.
+ * A DNS name as organismd checks it: dot-separated labels of 1 to 63
+ * letters, digits and inner hyphens, at most 253 characters in all, with an
+ * optional trailing dot.
  */
-export const appPropsRefusal = (props: Record<string, unknown>): string | undefined => {
+const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const MAX_DNS_NAME = 253;
+
+const isDnsName = (name: string) => {
+  const bare = name.endsWith(".") ? name.slice(0, -1) : name;
+  return bare.length <= MAX_DNS_NAME && bare.split(".").every((label) => DNS_LABEL.test(label));
+};
+
+/**
+ * Why organismd would refuse an App's `public.hostname`, or `undefined`
+ * when it wouldn't for its form. Whether it is one label under one of the
+ * Organism's `public.domains` only organismd knows.
+ */
+const publicHostnameRefusal = (props: Record<string, unknown>): string | undefined => {
+  const endpoint = props.public;
+  const hostname =
+    typeof endpoint === "object" && endpoint !== null
+      ? (endpoint as { hostname?: unknown }).hostname
+      : undefined;
+  if (hostname === undefined || hostname === UNRESOLVED) {
+    return undefined;
+  }
+  return typeof hostname === "string" && isDnsName(hostname)
+    ? undefined
+    : `\`public.hostname\`: ${JSON.stringify(hostname)} is not a valid DNS name`;
+};
+
+/**
+ * Why organismd would refuse an App's `tailscale.tags`, or `undefined`.
+ */
+const tailscaleTagsRefusal = (props: Record<string, unknown>): string | undefined => {
   const tailscale = props.tailscale;
   const tags =
     typeof tailscale === "object" && tailscale !== null
@@ -605,6 +635,14 @@ export const appPropsRefusal = (props: Record<string, unknown>): string | undefi
     ? undefined
     : `\`tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
 };
+
+/**
+ * Why organismd would refuse an App's props, or `undefined` when it
+ * wouldn't: each of its service's `tailscale.tags` must be a `tag:name`, a
+ * list must name at least one, and its `public.hostname` must be a DNS name.
+ */
+export const appPropsRefusal = (props: Record<string, unknown>): string | undefined =>
+  tailscaleTagsRefusal(props) ?? publicHostnameRefusal(props);
 
 /**
  * `refusal` prefixed with `label`, which names what it refuses, or
@@ -668,8 +706,8 @@ const unsupportedResource = (refusal: string) =>
 /**
  * Fails on the first Organism resource in the stack that an Organism can't
  * deploy: a Worker's props or binding data, a Queue Consumer, a Container's
- * props or an App too small for its containers, an App's service tags, or
- * a data resource's props or pinned name. Values waiting on another
+ * props or an App too small for its containers, an App's service tags or
+ * public hostname, or a data resource's props or pinned name. Values waiting on another
  * resource's output are skipped; the resource's own checks see them once
  * they are resolved.
  */

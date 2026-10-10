@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { serviceNotice, serviceOf, urlOf } from "../../src/app.ts";
+import {
+  createBody,
+  publicEndpointOf,
+  serviceNotice,
+  serviceOf,
+  updateBody,
+  urlOf,
+} from "../../src/app.ts";
 
 const view = (tailscale?: Record<string, unknown>) => ({
   name: "shop",
@@ -65,5 +72,56 @@ describe("a deploy's notice about the service", () => {
     expect(serviceNotice("Shop", serving)).toBeUndefined();
     expect(serviceNotice("Shop", { ...serving, state: "defining" })).toBeUndefined();
     expect(serviceNotice("Shop", undefined)).toBeUndefined();
+  });
+});
+
+describe("an App's public endpoint", () => {
+  const config = (setting?: { hostname: string | undefined }) => ({
+    memoryMb: undefined,
+    placementWeight: undefined,
+    env: {},
+    tailscaleTags: undefined,
+    public: setting,
+  });
+
+  test("is left out of a create without one", () => {
+    expect(createBody("shop", "owner", config())).toEqual({ name: "shop", owner: "owner" });
+  });
+
+  test("is sent on create when set", () => {
+    expect(createBody("shop", "owner", config({ hostname: undefined })).public).toEqual({});
+    expect(createBody("shop", "owner", config({ hostname: "shop.example.com" })).public).toEqual({
+      hostname: "shop.example.com",
+    });
+  });
+
+  test("is set or changed by an update, and cleared with null once removed", () => {
+    expect(updateBody(config({ hostname: "store.example.com" })).public).toEqual({
+      hostname: "store.example.com",
+    });
+    expect(updateBody(config({ hostname: undefined })).public).toEqual({});
+    expect(updateBody(config()).public).toBeNull();
+  });
+
+  test("reads the hostname and URL organismd reports", () => {
+    expect(publicEndpointOf(view())).toEqual({ hostname: undefined, url: undefined });
+    expect(publicEndpointOf(undefined)).toEqual({ hostname: undefined, url: undefined });
+    expect(publicEndpointOf({ ...view(), public: { hostname: "shop.example.com" } })).toEqual({
+      hostname: "shop.example.com",
+      url: "https://shop.example.com",
+    });
+    expect(
+      publicEndpointOf({
+        ...view(),
+        public: { hostname: "shop.example.com", url: "https://shop.example.com" },
+      }),
+    ).toEqual({ hostname: "shop.example.com", url: "https://shop.example.com" });
+  });
+
+  test("leaves a default hostname to organismd until it reports one", () => {
+    expect(publicEndpointOf({ ...view(), public: {} })).toEqual({
+      hostname: undefined,
+      url: undefined,
+    });
   });
 });

@@ -433,3 +433,52 @@ describe("refuseUnsupported for an App's service tags", () => {
     ).toContain('"bad" is not a tag');
   });
 });
+
+describe("refuseUnsupported for an App's public hostname", () => {
+  const shop = (Props: Record<string, unknown>): Declared => ({
+    Type: "Organism.App",
+    id: "Shop",
+    Props: { worker: pending, ...Props },
+  });
+
+  test("allows a DNS name, or no hostname", async () => {
+    expect(await sweep([shop({ public: {} })])).toBeUndefined();
+    for (const hostname of ["shop.example.com", "Store.Example.com.", "a-1.b"]) {
+      expect(await sweep([shop({ public: { hostname } })])).toBeUndefined();
+    }
+  });
+
+  test("refuses a hostname that isn't a DNS name, naming it", async () => {
+    const long = `${Array.from({ length: 4 }, () => "a".repeat(63)).join(".")}.com`;
+    for (const hostname of [
+      "",
+      ".",
+      "a..b",
+      "-a.b",
+      "a-.b",
+      "a_b.c",
+      "a b.c",
+      "a".repeat(64),
+      long,
+    ]) {
+      expect(await sweep([shop({ public: { hostname } })])).toContain(
+        `App Shop: \`public.hostname\`: ${JSON.stringify(hostname)} is not a valid DNS name`,
+      );
+    }
+    expect(await sweep([shop({ public: { hostname: 1 } })])).toContain(
+      "`public.hostname`: 1 is not a valid DNS name",
+    );
+  });
+
+  test("checks a hostname from an expression, and skips one waiting on another resource", async () => {
+    expect(await sweep([shop({ public: { hostname: pending } })])).toBeUndefined();
+    expect(await sweep([shop({ public: pending })])).toBeUndefined();
+    expect(
+      await sweep([
+        shop({
+          public: { hostname: Output.literal("ok.example.com").pipe(Output.map(() => "a_b")) },
+        }),
+      ]),
+    ).toContain('"a_b" is not a valid DNS name');
+  });
+});

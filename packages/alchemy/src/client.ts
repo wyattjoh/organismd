@@ -56,6 +56,17 @@ export type AppView = {
         error?: string | null | undefined;
       }
     | undefined;
+  /**
+   * The App's public endpoint, absent when it has none: the hostname the App
+   * sets, if any, and, once organismd reports them, the effective hostname
+   * and its `https://` URL.
+   */
+  public?:
+    | {
+        hostname?: string | undefined;
+        url?: string | undefined;
+      }
+    | undefined;
 };
 
 /**
