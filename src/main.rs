@@ -10,7 +10,7 @@ mod http;
 mod lease;
 mod log;
 mod registry;
-#[expect(dead_code, reason = "the Landlock policy that uses it comes next")]
+#[expect(dead_code, reason = "Node spawns use the sandbox from #24 on")]
 mod sandbox;
 mod secrets;
 mod state;
