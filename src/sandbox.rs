@@ -321,15 +321,12 @@ pub fn node_ports(range: PortRange, public: u16) -> anyhow::Result<[(u16, u64); 
             range.first
         )
     };
-    if !range.contains(public) {
+    let block = range.block_of(public).ok_or_else(invalid)?;
+    let offset = public - block;
+    if offset % 2 != 0 {
         return Err(invalid());
     }
-    let offset = public - range.first;
-    let block = public - offset % 4;
-    if offset % 2 != 0 || u32::from(block) + 3 > u32::from(range.last) {
-        return Err(invalid());
-    }
-    let slot = offset % 4 / 2;
+    let slot = offset / 2;
     Ok(std::array::from_fn(|i| {
         let i = i as u16;
         let access = if i / 2 == slot {
