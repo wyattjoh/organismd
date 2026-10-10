@@ -39,6 +39,10 @@ pub struct Config {
     /// `tailscaled` and joins no tailnet.
     #[serde(default)]
     pub tailscale: Option<TailscaleConfig>,
+    /// Apps' public hostnames, served through Cloudflare Tunnel and Pingap;
+    /// unset means no App may ask for one.
+    #[serde(default)]
+    pub public: Option<PublicConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -328,6 +332,107 @@ pub fn valid_tag(tag: &str) -> bool {
     })
 }
 
+/// Public hostnames for Apps: Cloudflare Tunnel carries each request to
+/// Pingap on `pingap.listen`, which routes it by `Host` to its App's Node.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicConfig {
+    /// The DNS domains an App's public hostname is one label under. The
+    /// first gives each App that names no hostname `<app>.<domain>`.
+    pub domains: Vec<String>,
+    /// The file holding the Cloudflare Tunnel's token, so the token never
+    /// sits in the config file.
+    pub tunnel_token_file: PathBuf,
+    pub pingap: PingapConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PingapConfig {
+    /// The loopback address Pingap listens on, which the tunnel proxies to.
+    pub listen: SocketAddr,
+}
+
+impl PublicConfig {
+    /// Validates the section and normalizes its domains: lowercased,
+    /// without a trailing dot, each once.
+    fn validate(&mut self) -> anyhow::Result<()> {
+        if self.domains.is_empty() {
+            bail!("public.domains: must name at least one domain");
+        }
+        let mut domains = Vec::with_capacity(self.domains.len());
+        for domain in &self.domains {
+            let Some(normal) = dns_name(domain).filter(|name| name.contains('.')) else {
+                bail!(
+                    "public.domains: {domain:?} is not a domain; use a DNS name of at least two labels, such as example.com"
+                );
+            };
+            if !domains.contains(&normal) {
+                domains.push(normal);
+            }
+        }
+        self.domains = domains;
+        if self.tunnel_token_file.as_os_str().is_empty() {
+            bail!("public.tunnelTokenFile: must not be empty");
+        }
+        let listen = self.pingap.listen;
+        if !listen.ip().is_loopback() || listen.port() == 0 {
+            bail!(
+                "public.pingap.listen: must be a loopback address with a fixed port, which only the tunnel on this host reaches; got {listen}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The public hostname `app` asks for: its own, else `<app>.<first
+    /// domain>`. `None` when the App has no public endpoint.
+    pub fn hostname(&self, app: &crate::app::App) -> Option<String> {
+        let public = app.public.as_ref()?;
+        Some(match &public.hostname {
+            Some(hostname) => hostname.clone(),
+            None => format!("{}.{}", app.name, self.domains[0]),
+        })
+    }
+
+    /// Checks that `hostname`, a normalized DNS name, is exactly one label
+    /// under one of the domains, which their wildcard DNS records and
+    /// certificates cover.
+    pub fn check_hostname(&self, hostname: &str) -> Result<(), String> {
+        let under = |domain: &String| {
+            hostname
+                .split_once('.')
+                .is_some_and(|(_, parent)| parent == domain)
+        };
+        if hostname.len() <= MAX_DNS_NAME && self.domains.iter().any(under) {
+            return Ok(());
+        }
+        Err(format!(
+            "public.hostname: {hostname} is not one label under a public domain of this Organism ({})",
+            self.domains.join(", ")
+        ))
+    }
+}
+
+/// The longest DNS name, without its trailing dot.
+const MAX_DNS_NAME: usize = 253;
+
+/// `name` as a normalized DNS name (lowercased, without a trailing dot),
+/// when it is one: dot-separated labels of 1 to 63 letters, digits and
+/// inner hyphens, at most 253 characters in all.
+pub fn dns_name(name: &str) -> Option<String> {
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    };
+    (name.len() <= MAX_DNS_NAME && name.split('.').all(label)).then_some(name)
+}
+
 /// The share of the host every Node together may use.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -362,7 +467,7 @@ impl Config {
         let value: serde_json::Value =
             jsonc_parser::parse_to_serde_value(text, &Default::default())
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let config: Self = serde_path_to_error::deserialize(value).map_err(|error| {
+        let mut config: Self = serde_path_to_error::deserialize(value).map_err(|error| {
             let path = error.path().to_string();
             if path == "." {
                 anyhow::anyhow!("{}", error.inner())
@@ -386,7 +491,7 @@ impl Config {
         crate::token::hex(&Sha256::digest(bucket.as_bytes())[..16])
     }
 
-    fn validate(&self) -> anyhow::Result<()> {
+    fn validate(&mut self) -> anyhow::Result<()> {
         if self.bucket.is_empty() || self.bucket.contains('/') {
             bail!("bucket: must be a bucket name without a prefix");
         }
@@ -426,16 +531,34 @@ impl Config {
                 "celld.portRange: must hold at least {BLOCK_PORTS} ports, one App's block; got {ports}"
             );
         }
-        let listeners = [
+        let listeners: Vec<(&str, SocketAddr)> = [
             ("api.listen", self.api.listen),
             ("secrets.listen", self.secrets.as_ref().map(|s| s.listen)),
-        ];
-        for (field, listen) in listeners {
-            if let Some(listen) = listen
-                && ports.contains(listen.port())
-            {
+            (
+                "public.pingap.listen",
+                self.public.as_ref().map(|p| p.pingap.listen),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, listen)| Some((field, listen?)))
+        .collect();
+        for (i, &(field, listen)) in listeners.iter().enumerate() {
+            if ports.contains(listen.port()) {
                 bail!(
                     "celld.portRange: {ports} overlaps {field} ({listen}); Node ports must not collide with organismd's own listeners"
+                );
+            }
+            // Port 0 picks a free port, so it never collides.
+            let collides = |&&(_, other): &&(&str, SocketAddr)| {
+                listen.port() != 0
+                    && other.port() == listen.port()
+                    && (other.ip() == listen.ip()
+                        || other.ip().is_unspecified()
+                        || listen.ip().is_unspecified())
+            };
+            if let Some((other_field, other)) = listeners[..i].iter().find(collides) {
+                bail!(
+                    "{field}: {listen} collides with {other_field} ({other}); each of organismd's listeners needs its own address"
                 );
             }
         }
@@ -447,6 +570,9 @@ impl Config {
                     "tailscale.apiService: the API Service proxies to api.listen, which is not set"
                 );
             }
+        }
+        if let Some(public) = &mut self.public {
+            public.validate()?;
         }
         if self.budget.memory_mb == 0 {
             bail!("budget.memoryMb: must be greater than 0");
@@ -750,6 +876,153 @@ mod tests {
         let tailscale = Config::parse(&listening).unwrap().tailscale.unwrap();
         assert_eq!(tailscale.api_service.as_deref(), Some("organism-api"));
         assert_eq!(tailscale.api_service_tags.unwrap(), ["tag:api"]);
+    }
+
+    #[test]
+    fn checks_the_public_settings() {
+        let with = |public: &str, extra: &str| {
+            VALID.replace(
+                "\"budget\"",
+                &format!("\"public\": {public}, {extra}\"budget\""),
+            )
+        };
+        let public = |domains: &str, listen: &str| {
+            format!(
+                r#"{{ "domains": {domains}, "tunnelTokenFile": "/run/tunnel-token", "pingap": {{ "listen": "{listen}" }} }}"#
+            )
+        };
+        assert!(Config::parse(VALID).unwrap().public.is_none());
+        let config = Config::parse(&with(
+            &public(
+                r#"["Apps.Example.com.", "example.net", "apps.example.com"]"#,
+                "127.0.0.1:8080",
+            ),
+            "",
+        ))
+        .unwrap();
+        let section = config.public.unwrap();
+        assert_eq!(section.domains, ["apps.example.com", "example.net"]);
+        assert_eq!(section.tunnel_token_file, Path::new("/run/tunnel-token"));
+        assert_eq!(section.pingap.listen.port(), 8080);
+        for (public, extra, message) in [
+            (public("[]", "127.0.0.1:8080"), "", "public.domains: "),
+            (public(r#"["com"]"#, "127.0.0.1:8080"), "", "public.domains: "),
+            (public(r#"["exa_mple.com"]"#, "127.0.0.1:8080"), "", "public.domains: "),
+            (public(r#"["-a.example.com"]"#, "127.0.0.1:8080"), "", "public.domains: "),
+            (public(r#"["a..example.com"]"#, "127.0.0.1:8080"), "", "public.domains: "),
+            (public(r#"["example.com"]"#, "0.0.0.0:8080"), "", "public.pingap.listen: "),
+            (public(r#"["example.com"]"#, "192.0.2.1:8080"), "", "public.pingap.listen: "),
+            (public(r#"["example.com"]"#, "127.0.0.1:0"), "", "public.pingap.listen: "),
+            (
+                public(r#"["example.com"]"#, "127.0.0.1:20000"),
+                "",
+                "celld.portRange: 20000-29999 overlaps public.pingap.listen",
+            ),
+            (
+                public(r#"["example.com"]"#, "127.0.0.1:7000"),
+                r#""api": { "listen": "0.0.0.0:7000" }, "#,
+                "public.pingap.listen: 127.0.0.1:7000 collides with api.listen",
+            ),
+            (
+                public(r#"["example.com"]"#, "127.0.0.1:7443"),
+                r#""secrets": { "listen": "127.0.0.1:7443" }, "#,
+                "public.pingap.listen: 127.0.0.1:7443 collides with secrets.listen",
+            ),
+            (
+                r#"{ "domains": ["example.com"], "tunnelTokenFile": "", "pingap": { "listen": "127.0.0.1:8080" } }"#.to_string(),
+                "",
+                "public.tunnelTokenFile: ",
+            ),
+            (
+                r#"{ "domains": ["example.com"], "pingap": { "listen": "127.0.0.1:8080" } }"#.to_string(),
+                "",
+                "missing field `tunnelTokenFile`",
+            ),
+        ] {
+            let error = Config::parse(&with(&public, extra)).unwrap_err().to_string();
+            assert!(error.contains(message), "{public} {extra}: {error}");
+        }
+        // Another loopback address may share the port.
+        Config::parse(&with(
+            &public(r#"["example.com"]"#, "127.0.0.1:7000"),
+            r#""api": { "listen": "127.0.0.2:7000" }, "#,
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn checks_public_hostnames() {
+        let config = Config::parse(&VALID.replace(
+            "\"budget\"",
+            r#""public": { "domains": ["example.com", "apps.example.net"], "tunnelTokenFile": "token", "pingap": { "listen": "127.0.0.1:8080" } }, "budget""#,
+        ))
+        .unwrap();
+        let public = config.public.unwrap();
+        let app = |name: &str, hostname: Option<&str>| crate::app::App {
+            name: name.to_string(),
+            owner: None,
+            memory_mb: None,
+            placement_weight: None,
+            env: Default::default(),
+            tailscale: None,
+            public: Some(crate::app::AppPublic {
+                hostname: hostname.map(str::to_string),
+            }),
+        };
+        assert_eq!(
+            public.hostname(&app("shop", None)).as_deref(),
+            Some("shop.example.com")
+        );
+        assert_eq!(
+            public
+                .hostname(&app("shop", Some("store.apps.example.net")))
+                .as_deref(),
+            Some("store.apps.example.net")
+        );
+        assert_eq!(
+            public.hostname(&crate::app::App {
+                public: None,
+                ..app("shop", None)
+            }),
+            None
+        );
+        for hostname in ["shop.example.com", "a.apps.example.net"] {
+            assert_eq!(public.check_hostname(hostname), Ok(()), "{hostname}");
+        }
+        for hostname in [
+            "example.com",
+            "apps.example.net",
+            "a.b.example.com",
+            "shop.example.org",
+            "shopexample.com",
+            "x.example.net",
+        ] {
+            let error = public.check_hostname(hostname).unwrap_err();
+            assert!(error.starts_with("public.hostname: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn normalizes_dns_names() {
+        assert_eq!(
+            dns_name("Shop.Example.COM.").as_deref(),
+            Some("shop.example.com")
+        );
+        assert_eq!(dns_name("a-1.b").as_deref(), Some("a-1.b"));
+        let long = format!("{}.com", vec!["a".repeat(63); 4].join("."));
+        for name in [
+            "",
+            ".",
+            "a..b",
+            "-a.b",
+            "a-.b",
+            "a_b.c",
+            "a b.c",
+            &"a".repeat(64),
+            &long,
+        ] {
+            assert_eq!(dns_name(name), None, "{name}");
+        }
     }
 
     #[test]

@@ -102,6 +102,7 @@ impl Supervisor {
                 .validated()
                 .map_err(Error::Invalid)?;
             self.check_tailscale(&app)?;
+            self.check_public(&apps, &app)?;
             self.check_budget(&apps, &app)?;
             if let Some(node) = &entry.node {
                 let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;

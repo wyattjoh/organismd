@@ -66,6 +66,8 @@ pub struct DaemonConfig {
     pub log_file: Option<PathBuf>,
     /// The config's `tailscale` section; unset leaves it out.
     pub tailscale: Option<Value>,
+    /// The config's `public` section; unset leaves it out.
+    pub public: Option<Value>,
     /// The data directory; unset gives each daemon a fresh one. Pin it
     /// across a restart to keep Node and tailnet state.
     pub data_dir: Option<PathBuf>,
@@ -92,6 +94,7 @@ impl Default for DaemonConfig {
             port_range: None,
             log_file: None,
             tailscale: None,
+            public: None,
             data_dir: None,
         }
     }
@@ -279,6 +282,9 @@ impl Harness {
         }
         if let Some(tailscale) = &config.tailscale {
             body["tailscale"] = tailscale.clone();
+        }
+        if let Some(public) = &config.public {
+            body["public"] = public.clone();
         }
         let text = format!("// Written by the integration harness.\n{body:#}\n");
         std::fs::write(&path, text).expect("write the daemon config");

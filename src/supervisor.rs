@@ -24,10 +24,10 @@ use tokio::process::Child;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{App, ManagedBy};
+use crate::app::{App, AppPublic, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
-use crate::config::{BLOCK_PORTS, Budget, PortRange};
+use crate::config::{BLOCK_PORTS, Budget, PortRange, PublicConfig};
 use crate::lease;
 use crate::log::log_line;
 use crate::registry::{Record, Registry};
@@ -117,6 +117,8 @@ pub struct Supervisor {
     created: AtomicU64,
     /// organismd's tailnet node, when it runs one.
     tailscale: Option<Arc<Tailscaled>>,
+    /// The config's `public` section, when Apps may have public hostnames.
+    public: Option<PublicConfig>,
 }
 
 /// A tombstone remains delete-only after cleanup fails. If its write or
@@ -210,6 +212,9 @@ pub struct AppView {
     /// the service stands while the App is live on a tailnet node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<AppServiceView>,
+    /// The App's public endpoint settings, as it set them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public: Option<AppPublic>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
@@ -344,6 +349,7 @@ impl Supervisor {
             cleanup_stop: CancellationToken::new(),
             created: AtomicU64::new(0),
             tailscale: None,
+            public: None,
         }
     }
 
@@ -382,6 +388,12 @@ impl Supervisor {
         self
     }
 
+    /// Lets Apps ask for a public hostname under `public`'s domains.
+    pub fn with_public(mut self, public: Option<PublicConfig>) -> Self {
+        self.public = public;
+        self
+    }
+
     /// `view` with its live App's Tailscale Service, when there is one.
     /// Called without the `apps` lock held.
     fn with_service(&self, mut view: AppView) -> AppView {
@@ -412,6 +424,7 @@ impl Supervisor {
         let port = {
             let apps = self.apps.lock().unwrap();
             conflict(&apps, &app.name)?;
+            self.check_public(&apps, &app)?;
             self.check_budget(&apps, &app)?;
             self.new_block(&apps, &app.name)
                 .map_err(|error| start_failed(&app.name, error))?
@@ -861,6 +874,42 @@ impl Supervisor {
             )));
         }
         Ok(())
+    }
+
+    /// Refuses an App that asks for a public hostname when the Organism has
+    /// no `public` config (400), whose hostname is not one label under one
+    /// of its domains (400), or that another App holds (409). An App holds
+    /// its hostname while it is live and while its delete runs, as its Node
+    /// drains then; a delete that failed over to retries has stopped it.
+    fn check_public(&self, apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Error> {
+        if app.public.is_none() {
+            return Ok(());
+        }
+        let Some(public) = &self.public else {
+            return Err(Error::Invalid(format!(
+                "public: public hostnames are not enabled on this Organism, so App {} can't have one",
+                app.name
+            )));
+        };
+        let hostname = public.hostname(app).unwrap_or_default();
+        public.check_hostname(&hostname).map_err(Error::Invalid)?;
+        let holder = apps.values().find(|entry| {
+            entry.app.name != app.name
+                && matches!(entry.deletion, Deletion::Live | Deletion::Active)
+                && public.hostname(&entry.app).as_deref() == Some(hostname.as_str())
+        });
+        let Some(holder) = holder else {
+            return Ok(());
+        };
+        let deleting = if holder.deletion == Deletion::Live {
+            ""
+        } else {
+            ", which is still being deleted"
+        };
+        Err(Error::Conflict(format!(
+            "public.hostname: {hostname} is the public hostname of App {}{deleting}",
+            holder.app.name
+        )))
     }
 
     /// Every running Node of every App.
@@ -1869,6 +1918,7 @@ impl Entry {
                 tags: Some(tailscale.tags.clone()),
                 service: None,
             }),
+            public: self.app.public.clone(),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,

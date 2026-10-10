@@ -39,6 +39,21 @@ pub struct App {
     /// Tailscale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<AppTailscale>,
+    /// The App's public endpoint, through the Organism's Cloudflare Tunnel.
+    /// Unset gives the App none; refused when the Organism has no `public`
+    /// config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<AppPublic>,
+}
+
+/// An App's public endpoint settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppPublic {
+    /// The App's public hostname, one label under one of the Organism's
+    /// `public.domains`. Unset means `<app>.<first domain>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 /// An App's own Tailscale Service settings.
@@ -75,6 +90,9 @@ pub struct Patch {
     /// `null` returns the App's service to the daemon's default tags.
     #[serde(default, deserialize_with = "present")]
     pub tailscale: Option<Option<AppTailscale>>,
+    /// `null` removes the App's public endpoint.
+    #[serde(default, deserialize_with = "present")]
+    pub public: Option<Option<AppPublic>>,
 }
 
 /// Tells a field set to `null` (`Some(None)`) from an absent one (`None`).
@@ -95,13 +113,16 @@ impl Patch {
             placement_weight: self.placement_weight.unwrap_or(app.placement_weight),
             env: self.env.unwrap_or_else(|| app.env.clone()),
             tailscale: self.tailscale.unwrap_or_else(|| app.tailscale.clone()),
+            public: self.public.unwrap_or_else(|| app.public.clone()),
             owner: app.owner.clone(),
         }
     }
 }
 
 impl App {
-    /// Validates the App and deduplicates its service tags.
+    /// Validates the App, deduplicates its service tags and normalizes its
+    /// public hostname. Whether the hostname is under one of the
+    /// Organism's domains is the supervisor's to check.
     pub fn validated(mut self) -> Result<Self, String> {
         validate_name(&self.name)?;
         if self
@@ -129,6 +150,10 @@ impl App {
                 }
             }
             tailscale.tags = tags;
+        }
+        if let Some(hostname) = self.public.as_mut().and_then(|p| p.hostname.as_mut()) {
+            *hostname = config::dns_name(hostname)
+                .ok_or_else(|| format!("public.hostname: {hostname:?} is not a valid DNS name"))?;
         }
         Ok(self)
     }
@@ -178,6 +203,7 @@ mod tests {
             placement_weight: None,
             env: BTreeMap::new(),
             tailscale: None,
+            public: None,
             owner: None,
         }
     }
@@ -289,5 +315,63 @@ mod tests {
             .unwrap()
             .apply(&tagged);
         assert_eq!(cleared.tailscale, None);
+    }
+
+    #[test]
+    fn normalizes_the_public_hostname() {
+        let public = |hostname: &str| App {
+            public: Some(AppPublic {
+                hostname: Some(hostname.to_string()),
+            }),
+            ..app("shop")
+        };
+        let app = public("Store.Example.com.").validated().unwrap();
+        assert_eq!(
+            app.public.unwrap().hostname.as_deref(),
+            Some("store.example.com")
+        );
+        for hostname in [
+            "",
+            "store..example.com",
+            "store_1.example.com",
+            "-a.example.com",
+        ] {
+            let error = public(hostname).validated().unwrap_err();
+            assert!(error.starts_with("public.hostname: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_patch_sets_and_clears_the_public_endpoint() {
+        let base = app("shop");
+        let patch: Patch =
+            serde_json::from_str(r#"{ "public": { "hostname": "store.example.com" } }"#).unwrap();
+        let public = patch.apply(&base);
+        assert_eq!(
+            public.public.as_ref().unwrap().hostname.as_deref(),
+            Some("store.example.com")
+        );
+        let kept = serde_json::from_str::<Patch>("{}").unwrap().apply(&public);
+        assert_eq!(kept.public, public.public);
+        let defaulted = serde_json::from_str::<Patch>(r#"{ "public": {} }"#)
+            .unwrap()
+            .apply(&public);
+        assert_eq!(defaulted.public, Some(AppPublic::default()));
+        let cleared = serde_json::from_str::<Patch>(r#"{ "public": null }"#)
+            .unwrap()
+            .apply(&public);
+        assert_eq!(cleared.public, None);
+        assert!(serde_json::from_str::<Patch>(r#"{ "public": { "host": "a.b" } }"#).is_err());
+    }
+
+    #[test]
+    fn a_record_without_public_round_trips_unchanged() {
+        let json = r#"{"name":"shop","memoryMb":256}"#;
+        let app: App = serde_json::from_str(json).unwrap();
+        assert_eq!(app.public, None);
+        assert_eq!(serde_json::to_string(&app).unwrap(), json);
+        let json = r#"{"name":"shop","public":{}}"#;
+        let app: App = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&app).unwrap(), json);
     }
 }

@@ -157,7 +157,8 @@ async fn serve(
         .with_port_range(config.celld.port_range)
         .with_reserved_ports(reserved)
         .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
-        .with_tailscale(tailscaled.clone()),
+        .with_tailscale(tailscaled.clone())
+        .with_public(config.public.clone()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.
     // Its Apps' services proxy straight to their Nodes.

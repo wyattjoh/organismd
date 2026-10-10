@@ -102,6 +102,7 @@ mod tests {
             placement_weight: weight,
             env: Default::default(),
             tailscale: None,
+            public: None,
             owner: None,
         }
     }
