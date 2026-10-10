@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 const NODE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether this host can run the sandbox; says why a test skips when it
-/// can't, and fails it when `ORGANISM_REQUIRE_SANDBOX` is set.
+/// can't, and fails it when `ORGANISM_REQUIRE_SANDBOX` is `1`.
 fn sandbox_available(test: &str) -> bool {
     let abi = harness::landlock_abi();
     if abi.is_some_and(|abi| abi >= 9) {
@@ -31,7 +31,7 @@ fn sandbox_available(test: &str) -> bool {
         None => "the kernel has no Landlock".to_string(),
     };
     assert!(
-        std::env::var_os("ORGANISM_REQUIRE_SANDBOX").is_none(),
+        std::env::var("ORGANISM_REQUIRE_SANDBOX").as_deref() != Ok("1"),
         "{test}: the sandbox is required, but {why}"
     );
     println!("SKIPPED {test}: {why}");

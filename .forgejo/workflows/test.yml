@@ -47,6 +47,18 @@ jobs:
           key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
 
+      # The harness runs every daemon under the Landlock Node sandbox only
+      # where the kernel (and the job's seccomp profile) allows Landlock ABI
+      # 9; this says which this runner did, without building anything.
+      - name: Report the Landlock ABI
+        run: |
+          # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
+          perl -e 'my $abi = syscall(444, 0, 0, 1);
+            my $line = $abi < 0 ? "unavailable ($!); tests run with sandbox.mode none"
+              : $abi < 9 ? "ABI $abi, below 9; tests run with sandbox.mode none"
+              : "ABI $abi; tests run sandboxed";
+            print STDOUT "Landlock: $line\n";'
+
       # Run the shard directly against MinIO instead of through `devenv test`,
       # which would repeat the checks in every shard.
       - name: Test ${{ matrix.shard }}
@@ -57,6 +69,9 @@ jobs:
           ORGANISM_TEST_MEMORY_MB: "16384"
           # Avoid competing daemons within a job.
           RUST_TEST_THREADS: "1"
+          # Set the repository variable to 1 once a runner allows Landlock,
+          # so `tests/sandbox.rs` fails rather than skips without it.
+          ORGANISM_REQUIRE_SANDBOX: ${{ vars.ORGANISM_REQUIRE_SANDBOX }}
         run: |
           # Build the shell first: on a cold store that alone outlasts the
           # timeout on starting MinIO.
