@@ -1,0 +1,45 @@
+---
+paths:
+  - "src/sandbox.rs"
+  - "src/sandbox/**"
+  - "src/celld.rs"
+  - "src/daemon.rs"
+  - "src/supervisor.rs"
+  - "src/supervisor/change.rs"
+  - "src/supervisor/containers.rs"
+  - "src/config.rs"
+  - "tests/sandbox.rs"
+  - "tests/harness/mod.rs"
+  - "tests/harness/daemon.rs"
+---
+
+# Sandbox
+
+Keep every Node in its own Landlock domain whenever `sandbox.mode` is `landlock`, the default. A Node keeps organismd's uid, so its domain is all that stands between a compromised Worker and organismd's credentials, other Apps' data and Nodes, and the TCP API. Read ADR 0011 (`docs/adr/0011-landlock-node-sandbox-and-public-endpoint.md`) before changing what a Node may reach.
+
+`src/sandbox.rs` plans and builds the rulesets; `src/sandbox/landlock.rs` is the only module that makes Landlock syscalls (raw `libc::syscall` 444-446, no crate, following the UAPI header of Linux 7.2/ABI 10 but using only what ABI 9 offers; every call is `Unsupported` off Linux). Keep the planning pure (`connect_ports`, `node_ports`, `path_plan`, `resolve`, `check_data_dir`) and unit-tested, and the syscalls in `Sandbox::prepare`, `BaseRuleset::for_node` and `sandbox::confinement`.
+
+- **Never unconfined.** While the sandbox is on, a Node starts confined or not at all: `Supervisor::spawn_node` takes a `BaseRuleset` and bails (`the sandbox has no ruleset for the Node`) without one, and any error in building or enforcing the ruleset fails the start. `sandbox.mode` `none` is the only way to run Nodes unconfined; organismd then logs a warning, and `organismctl status` prints `Sandbox: none (warning: …)`.
+- **Startup refusals** happen in `daemon::run` before the Bucket lease (see [Daemon](daemon.md) for the whole order): `celld::locate` resolves celld to its realpath once, and that path is both confined and run; under `landlock`, `check_sandbox` refuses no Landlock ABI 9 (`sandbox::check_abi`, with distinct messages for non-Linux, ENOSYS and EOPNOTSUPP, each pointing at `sandbox.mode` `none`), a `celld.portRange` overlapping `net.ipv4.ip_local_port_range` (`check_ephemeral`), a grant that holds `dataDir` or lies in it (`check_data_dir`), and a grant that holds one of organismd's credentials: its config, the secrets identity, the tunnel token or the API socket (`Sandbox::check_private`). It then runs `celld version` confined under a full Node ruleset (empty App name, `<dataDir>/sandbox-check`, slot A of the range's first block), and a failure names `journalctl -k` and `sandbox.readPaths`.
+- **Bound ports.** `daemon::serve` builds the `Sandbox` again with the API and broker ports as bound (a kernel-picked port is denied too) and hands it to `Supervisor::with_sandbox` with the `SandboxView` (`mode`, `abi`) status reports.
+- **One ruleset per Node.** Rules only accumulate, so a ruleset never serves two Nodes: `Sandbox::prepare` builds a fresh `BaseRuleset` for each start (resolving symlinks anew, so a moved resolver config is followed), and `BaseRuleset::for_node` consumes it. Building takes tens of thousands of syscalls (about 25 ms, on `spawn_blocking`), so every spawn path (create, restore, `retry_start`, a supervised restart, a Roll) calls `Supervisor::sandbox_base` before it takes the `apps` lock and passes the result into `spawn_node`.
+- **Grants.** `HANDLED` handles every filesystem right, TCP bind and connect, and the signal and abstract-UNIX-socket scopes; everything else under `dataDir` is denied by omission. Every Node may connect to every TCP port except `celld.portRange` and the TCP API's (the broker's port must lie outside both; a loopback bucket endpoint's port is allowed even inside them), read and execute celld and `LIBRARIES`, read `ETC_READ`, the TLS paths `SSL_CERT_FILE`/`SSL_CERT_DIR`/`NIX_SSL_CERT_FILE` name, `HOST_READ` (a few `/proc`, `/sys` and `/dev` entries), and `sandbox.readPaths`, read and write `/dev/null`, and resolve the nscd and systemd-resolved sockets. `for_node` adds the Node's data directory (`NODE_DIR`: everything but execute, device creation and device ioctls; it creates the directory and its `tmp/`), connect on its App's whole block (so a Roll's two Nodes reach each other), bind on its own slot's two ports (`node_ports` refuses a port that isn't a slot's public port), and connect to the TCP API only when `sandbox.apiApps` names the App. A grant on a file keeps only `FILE_ACCESS`; a missing path is skipped. Add a host path to `HOST_READ` or `ETC_READ` only for what celld itself needs on every host; leave host-specific needs to `sandbox.readPaths`.
+- **`pre_exec` order** (`celld::supervise`, which also puts the child in its own process group): `PR_SET_PDEATHSIG` SIGKILL, then the `getppid` check, then `sandbox::confinement`: add `/proc/self` (read, so celld finds its cgroup limits), set `PR_SET_NO_NEW_PRIVS`, and `landlock_restrict_self` with `RESTRICT_SELF_LOG_NEW_EXEC_ON`, so denials after the exec reach the kernel's audit log. The closures make only syscalls and allocate nothing. Keep the parent-death signal first, so a Node organismd lost dies however it was confined. The ruleset's descriptor is close-on-exec and dropped after spawn.
+- **Who is confined.** Only Nodes (`Celld::spawn`) and the startup `celld version` take a ruleset; `celld deploy` and operator commands run unconfined, from the cleared environment every celld process gets ([Secrets](secrets.md)). Every Node, confined or not, gets `HOME` and its working directory set to its data directory and `TMPDIR` to its `tmp/`.
+- **`sandbox.apiApps`** lives in the daemon config only, so no App grants itself the API; the console's App is the expected entry, since its Worker reads `/events` (see [Console](console.md)).
+- **Containers** are refused (409) at Commit under `landlock`, naming `sandbox.mode`, because a confined Node can't reach the engine's socket (`Supervisor::check_container_memory`; see [Containers](containers.md)).
+- **Status.** `GET /status` reports `sandbox: {mode, abi}` and each Node `sandboxed`; organismd logs the mode and ABI as it starts.
+
+## Tests
+
+`tests/sandbox.rs` runs a probe Worker that fetches a URL it is given and reports what happened: it reaches the secret broker and a harness listener outside `celld.portRange`, but neither another App's public or operator port nor the TCP API; Nodes report `sandboxed` and run with `NoNewPrivs: 1` (`process_no_new_privs`); an App `sandbox.apiApps` names reaches the API while others don't; and a sandboxed App Rolls and crash-restarts with its Durable Object state. Each test first calls `sandbox_available`, which prints `SKIPPED <test>: …` and passes on a kernel without Landlock ABI 9 (`harness::landlock_abi`), unless `ORGANISM_REQUIRE_SANDBOX` is exactly `1`, which turns that skip into a failure. Every other test runs under `harness::sandbox_mode()` (see [Integration Tests](integration-tests.md)), so on a Landlock host the whole suite is sandboxed. Pass `DaemonConfig::sandbox`, `sandbox_read_paths` and `sandbox_api_apps` for the config section:
+
+```rust
+let daemon = harness.daemon_with(&bucket, DaemonConfig {
+    sandbox: Some("landlock".into()),
+    sandbox_api_apps: vec!["console".into()],
+    ..DaemonConfig::default()
+});
+```
+
+To read a denial on a Linux host, run `journalctl -k` (or the audit log) right after it: `RESTRICT_SELF_LOG_NEW_EXEC_ON` logs each denied access with the path or port.

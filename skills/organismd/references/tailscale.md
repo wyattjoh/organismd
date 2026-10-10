@@ -47,5 +47,6 @@ None of these fails a deploy. `alchemy deploy` waits up to 30 seconds for approv
 
 ## Hazards
 
-- **Without its service, an App is reachable only on its Node's loopback port.** If Tailscale is later removed from the config, the App still runs, but only an operator's own ingress pointed at that port, and following it after each Roll, reaches it.
+- **Without its service, an App is reachable only on its Node's loopback port**, or at its public hostname when it sets `public`. If Tailscale is later removed from the config, the App still runs, but only an operator's own ingress pointed at that port, and following it after each Roll, or its public route, reaches it.
+- **A Roll briefly runs two Nodes.** The Service, and a public App's route, move to the new Node before the old one hands off; a request at the instant of the swap can get a 503.
 - **Lost node state leaves a stale device.** Losing `<dataDir>/tailscale` makes the next start join as a new device whose hostname gains a `-N` suffix; the old, offline device stays in the tailnet until the operator removes it in the admin console, since the client has no `devices:core` scope.

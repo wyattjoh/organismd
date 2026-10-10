@@ -167,9 +167,9 @@ port; the operator's external ingress follows it after each Roll.
   connection drops when celld exits.
 - The API listener closes before a clean stop drains the Nodes, so the API
   Service answers 502 during the drain.
-- Tailscale Services are limited to 10 per user unless sales raises it
-  ([GA announcement](https://tailscale.com/blog/services-ga)). Each App and the
-  API Service use one.
+- Each App and the API Service is a Service of its own, so its name,
+  certificate, tags and grants are its own, and Serve routes each by its own
+  name to one backend.
 - Open Tailscale issue [#19666](https://github.com/tailscale/tailscale/issues/19666):
   a Service host that rejoins with a new node identity can stay unreachable. Keep
   the Tailnet node's state in the data directory.

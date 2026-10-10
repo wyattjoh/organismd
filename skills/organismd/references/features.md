@@ -39,6 +39,8 @@ Run the Alchemy plan after adapting bindings. Do not reinterpret unsupported Clo
 
 The provider always builds the Worker into exactly one JavaScript module plus optional wasm, including dynamic imports. Split JavaScript chunks and `bundle: false` are refused. Fix the source/build configuration rather than uploading chunks manually.
 
+A Worker under the default sandbox can't connect to any port in the daemon's `celld.portRange` or to its TCP API's port, on any host; only Apps the daemon's `sandbox.apiApps` names reach the API. UDP and other outbound TCP are unaffected.
+
 Worker routes, domains, Access rules, tail consumers, Workflows, Python Workers, and Vite/source-mode Worker props are not supported. An existing framework application needs an actual compatible Worker entry and prebuilt assets; the provider is not a Cloudflare API emulator or a generic Node.js application host.
 
 For an exact refusal, inspect `packages/alchemy/src/checks.ts`, `bindings.ts`, and the failing plan's message in the organismd checkout. Keep valid options narrow rather than removing capability checks or assuming the full Cloudflare feature set.
@@ -49,4 +51,4 @@ Containers still deploy through a Worker/App, with a stock `Cloudflare.Container
 
 The organismd host needs a reachable rootful Docker or Podman engine and registry credentials for private images. Supply an already-built image reference the host can pull; local Dockerfiles, local images/file paths, Effect-program image builds, and Cloudflare's container registry are refused. Prefer an immutable digest. Confirm publishing an image separately if required; deployment instructions do not grant registry-write permission.
 
-Engine settings live in the daemon's global `containers` config, not `App.env`. Size the Node's memory for its containers and celld headroom, and allow time for image pull/save/upload within `celld.deployTimeoutSeconds`. Inspect the checkout's `packages/alchemy/src/containers.ts`, `.claude/rules/containers.md`, and `packages/alchemy/test/stack/containers.test.ts` before proposing container-specific settings.
+An Organism whose Nodes run under the default Landlock sandbox (`GET /status` reports `sandbox.mode` `landlock`) refuses a container Commit with 409; container Apps need an Organism with `sandbox.mode` `none`, which is the operator's decision. Engine settings live in the daemon's global `containers` config, not `App.env`. Size the Node's memory for its containers and celld headroom, and allow time for image pull/save/upload within `celld.deployTimeoutSeconds`. Inspect the checkout's `packages/alchemy/src/containers.ts`, `.claude/rules/containers.md`, and `packages/alchemy/test/stack/containers.test.ts` before proposing container-specific settings.

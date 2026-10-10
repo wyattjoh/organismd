@@ -48,6 +48,18 @@ _Avoid_: config, catalog, inventory
 Replacing an App's Node with a new one because the App's configuration changed, keeping the old Node serving until the new one is healthy. A Commit changes what a Node serves without a Roll.
 _Avoid_: restart, redeploy, rollout
 
+**Port block**:
+The four loopback ports an App owns, holding the two Slots its Nodes run in.
+_Avoid_: port range, port pair, allocation
+
+**Slot**:
+One half of a Port block, a public and an operator port; a Roll's new Node takes the Slot its old Node doesn't hold.
+_Avoid_: side, lane, color
+
+**Sandbox**:
+The Landlock domain each Node runs in, which confines it to its own data directory, its App's Port block and what every Node needs.
+_Avoid_: jail, container, isolation (for this specifically)
+
 ### Code and deployments
 
 **Worker**:
@@ -125,3 +137,17 @@ _Avoid_: tailnet Host, MagicDNS name, Host
 **API Service**:
 The optional Tailscale Service, named in organismd's configuration, that exposes the Organism API over HTTPS. It carries only the API, never App requests.
 _Avoid_: control Service, API endpoint
+
+### Public endpoint
+
+**Public endpoint**:
+The Cloudflare Tunnel and Pingap proxy organismd runs, only while it holds the Bucket lease, to serve Apps on the public internet.
+_Avoid_: ingress, gateway, Funnel
+
+**Public hostname**:
+The DNS name under one of the Organism's public domains at which an App that opts in is reachable through the Public endpoint, by default `<app name>.<first domain>`.
+_Avoid_: custom domain, public URL, Host
+
+**Route**:
+The Public endpoint's mapping of one App's Public hostname to its Node, which follows the Node across Rolls and goes away only once a deleted App's Node has stopped.
+_Avoid_: rule, vhost, location

@@ -5,4 +5,5 @@ A celld Fleet runs exactly one application, and celld has no multi-tenancy. KV, 
 ## Consequences
 
 - The same KV, D1, Queue or R2 resource bound from two Apps holds two independent datasets.
+- Shared credentials are the widest gap left by the Landlock Node sandbox ([ADR 0011](0011-landlock-node-sandbox-and-public-endpoint.md)): a Worker that escapes V8 still holds them and can rewrite another App's Deployment in the bucket. Per-App S3 credentials are its follow-up.
 - The daemon must split the host's resources explicitly. Otherwise every celld process assumes it owns the whole machine: 80% of memory, placement weight equal to the CPU count.

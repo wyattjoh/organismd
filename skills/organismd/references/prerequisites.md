@@ -25,7 +25,7 @@ A live Organism deployment does not need Cloudflare credentials. `alchemy dev` i
 
 ## Start organismd only when needed
 
-The daemon uses Linux-only process APIs; use a Linux host for it. A deployment client can run elsewhere. In the organismd checkout, the `devenv shell` supplies the pinned Rust tools and unmodified celld binary. Check the checkout's README and `nix/celld.nix` for the current celld version; the config's `celld.version` must match the executable.
+The daemon uses Linux-only process APIs; use a Linux host for it. By default it runs every Node in a Landlock sandbox and refuses to start without Landlock ABI 9 (Linux 7.1 or newer); on an older kernel the operator must set `"sandbox": { "mode": "none" }`, which runs Nodes unconfined. Confirm that choice with the user rather than making it for them. A deployment client can run elsewhere. In the organismd checkout, the `devenv shell` supplies the pinned Rust tools and unmodified celld binary. Check the checkout's README and `nix/celld.nix` for the current celld version; the config's `celld.version` must match the executable.
 
 Provision an existing bucket with read, write, list, delete, and conditional-write permissions. Safe destructive cleanup requires strongly consistent, lexically ordered LIST results after writes and deletes. AWS S3 general-purpose buckets satisfy this; the local MinIO service is for tests and is not a celld-qualified production backend. An arbitrary S3-compatible endpoint is not automatically suitable.
 
@@ -43,7 +43,7 @@ A minimal `organism.jsonc` for the currently pinned celld:
 
 Choose the bucket, addresses, budget, and celld version for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and `ORGANISM_API_TOKEN` in the daemon's environment, never in this file.
 
-Nodes take their loopback ports from `celld.portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`), clear of `api.listen` and `secrets.listen`, and large enough for one block of four ports per App.
+Nodes take their loopback ports from `celld.portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`; the sandbox refuses an overlap), clear of `api.listen` and `secrets.listen`, and large enough for one block of four ports per App. Under the sandbox no Worker can connect to a port in the range, or to the TCP API's port, on any host, so keep it narrow and clear of ports Workers fetch from.
 
 Start from the checkout inside `devenv shell`:
 
@@ -53,7 +53,13 @@ cargo run -- daemon --config organism.jsonc
 
 This is a long-running process: use a managed/background session, and bound the readiness check. Check `GET /status` on the authenticated TCP listener before continuing. A Unix socket is enabled independently for local `organismctl` commands; `api.listen` is what makes remote Alchemy deployments possible.
 
-The TCP API serves plain HTTP. Keep it on a trusted network or protect it with an appropriate TLS front end; bearer authentication is not transport encryption. Without Tailscale, each App answers only on its Node's loopback port; DNS, public HTTPS, and an ingress that follows the port after each Roll are the operator's to provide.
+The TCP API serves plain HTTP. Keep it on a trusted network or protect it with an appropriate TLS front end; bearer authentication is not transport encryption. Without Tailscale or a `public` section, each App answers only on its Node's loopback port; DNS, public HTTPS, and an ingress that follows the port after each Roll are the operator's to provide.
+
+The config's `sandbox` section also takes `readPaths` (more paths every Node may read, for a host whose celld needs one) and `apiApps` (the Apps whose Workers may connect to the TCP API, such as the console). When a Worker fails on a denied path or port, read the denial with `journalctl -k` on the daemon host.
+
+## Public hostnames
+
+An App can be served on the public internet only when the daemon config has a `public` section (`domains`, `tunnelTokenFile`, `pingap.listen`). organismd then runs `cloudflared` and Pingap itself, but the operator sets up the rest once: `pingap` 0.15 or newer and `cloudflared` 2025.4.0 or newer on `PATH`; a remotely-managed Cloudflare Tunnel whose ingress sends `*.<domain>` to `http://<pingap.listen>` with a final `http_status:404` catch-all; a proxied wildcard DNS record per domain; and the tunnel token in a file of organismd's user with mode 0600. The checkout's README section "Serve Apps publicly" is authoritative. Confirm these with the user before relying on a public URL; deploying a `public` App to an Organism without the section is refused.
 
 ## Source pointers
 
@@ -62,7 +68,7 @@ When working in the organismd checkout, consult:
 - `README.md`: operator setup and canonical deployment example.
 - `CONTEXT.md`: App, Prefix, Artifact, Commit, and lease vocabulary.
 - `packages/alchemy/src/app.ts`, `providers.ts`, and `state.ts`: App settings, provider mode, and Stack lease behavior.
-- `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0003-alchemy-provider-swap.md`, and `0007-destroy-deletes-prefix.md`: isolation, deployment boundary, and data lifecycle.
+- `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0003-alchemy-provider-swap.md`, `0007-destroy-deletes-prefix.md`, and `0011-landlock-node-sandbox-and-public-endpoint.md`: isolation, deployment boundary, data lifecycle, and the Node sandbox and public endpoint.
 
 One App owns one Fleet and Prefix. A resource with the same name bound by two Apps holds independent datasets; all Apps still share the bucket's credentials, so this is not an IAM security boundary.
 
