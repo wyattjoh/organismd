@@ -2,7 +2,7 @@
 
 Run several [celld](https://github.com/denoland/celld) applications side by side on one host. organismctl supervises their processes, divides the host's resources between them, confines each one to a Landlock sandbox, and puts each one behind its own Tailscale Service or a loopback port of its own, and, if it opts in, a public hostname through Cloudflare Tunnel. Deploy Workers through [Alchemy](https://alchemy.run/) without managing a separate celld Fleet, bucket layout, or listener for each application.
 
-This repository contains **organismd** (the daemon), **organismctl** (its command-line client), and a local Alchemy provider package in [`packages/alchemy`](packages/alchemy). The provider package is private and is not published.
+This repository contains **organismd** (the daemon), **organismctl** (its command-line client), and a local Alchemy provider package in [`packages/alchemy`](packages/alchemy). The provider package is prepared for distribution as Bun-only TypeScript source through the private Forgejo npm registry.
 
 ## How it works
 
@@ -183,6 +183,12 @@ All App commands accept `--socket PATH` (or `ORGANISM_SOCKET`) and `--timeout-se
 Operator updates and deletion do not edit Alchemy state. For an App managed by Alchemy, change or destroy its Stack for lasting desired-state changes.
 
 ## Deploy an App
+
+### Provider distribution
+
+`@wyattjoh/organism-alchemy` publishes TypeScript source for Bun consumers, including `src/runtime.ts`, which the Worker builder resolves relative to its own module. The package pins its Alchemy and Effect dependencies; consumers must keep their Effect overrides aligned. Configure the `@wyattjoh` scope to use `https://git.trex-neon.ts.net/api/packages/wyattjoh/npm/` and supply a package-read credential for private installs. Do not commit registry credentials.
+
+Before publishing a new version, run the package checks and `bun pm pack --dry-run` from `packages/alchemy`, then have the operator run `bun publish` with a package-write credential supplied through their package-manager configuration. `publishConfig.registry` targets Forgejo rather than public npm. Increment the package version for each release; never overwrite a published version. Publishing and a clean authenticated install must succeed before a consumer switches from its local provider link to the registry version.
 
 Stacks use stock `Cloudflare.Worker` resources with `Organism.providers()` and pair the Worker with an `Organism.App`. `Organism.state()` keeps the stack's state in the Organism's bucket. This example assumes `alchemy.run.ts` and `worker.ts` are in `packages/alchemy/`, where the local provider and Alchemy dependencies are available (change the import path if you integrate the package into another project):
 
