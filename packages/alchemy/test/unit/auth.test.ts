@@ -258,7 +258,7 @@ describe("Organism profiles", () => {
       const snapshots: unknown[] = [];
       await runtime(organism.watch((snapshot) => Effect.sync(() => snapshots.push(snapshot))));
       expect(snapshots).toEqual([{ id: "console-organism" }]);
-      expect(await runtime(organism.config("missing"))).toBeUndefined();
+      expect(await runtime(organism.workers("missing"))).toBeUndefined();
     } finally {
       server.stop(true);
     }
