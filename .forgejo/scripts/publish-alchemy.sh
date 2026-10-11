@@ -29,14 +29,16 @@ case "$status" in
     ;;
 esac
 
-# Bun reads the package's .npmrc. Never replace an operator's existing config.
-if [ -e .npmrc ] || [ -L .npmrc ]; then
-  echo "Refusing to replace an existing packages/alchemy/.npmrc." >&2
+# Bun reads .npmrc from the workspace root (packages/), never from the
+# package directory. Never replace an operator's existing config.
+npmrc=../.npmrc
+if [ -e "$npmrc" ] || [ -L "$npmrc" ]; then
+  echo "Refusing to replace an existing packages/.npmrc." >&2
   exit 1
 fi
 umask 077
-trap 'rm -f .npmrc' EXIT
+trap 'rm -f "$npmrc"' EXIT
 printf '%s\n' \
   "@wyattjoh:registry=$registry" \
-  '//git.trex-neon.ts.net/api/packages/wyattjoh/npm/:_authToken=${NPM_TOKEN}' > .npmrc
+  '//git.trex-neon.ts.net/api/packages/wyattjoh/npm/:_authToken=${NPM_TOKEN}' > "$npmrc"
 bun publish

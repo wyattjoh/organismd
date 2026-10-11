@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script="$(pwd)/.forgejo/scripts/publish-alchemy.sh"
+# The script under test sits beside this one, so the workflow can check a
+# release tag's package with the workflow commit's publication scripts.
+script="$(cd "$(dirname "$0")" && pwd)/publish-alchemy.sh"
 real_bun=$(command -v bun)
 fixture=$(mktemp -d)
 # Only the known, generated fixture files are removed.
-trap 'rm -f "$fixture/packages/alchemy/.npmrc" "$fixture/packages/alchemy/package.json" "$fixture/published"; rmdir "$fixture/packages/alchemy" "$fixture/packages" "$fixture"' EXIT
+trap 'rm -f "$fixture/packages/.npmrc" "$fixture/packages/alchemy/package.json" "$fixture/published"; rmdir "$fixture/packages/alchemy" "$fixture/packages" "$fixture"' EXIT
 mkdir -p "$fixture/packages/alchemy"
 cp packages/alchemy/package.json "$fixture/packages/alchemy/package.json"
 export real_bun fixture
@@ -19,9 +21,11 @@ curl() {
 }
 bun() {
   if [ "$1" != publish ]; then "$real_bun" "$@"; return; fi
-  test -f .npmrc
-  grep -Fq '_authToken=${NPM_TOKEN}' .npmrc
-  if grep -Fq "$NPM_TOKEN" .npmrc; then
+  # Bun reads the workspace root's .npmrc, not the package's.
+  test ! -e .npmrc
+  test -f ../.npmrc
+  grep -Fq '_authToken=${NPM_TOKEN}' ../.npmrc
+  if grep -Fq "$NPM_TOKEN" ../.npmrc; then
     echo 'credential was written literally' >&2
     return 1
   fi
@@ -37,7 +41,7 @@ run_case() {
   (cd "$fixture"; bash "$script") || actual=$?
   test "$actual" = "$expected"
   if [ "$published" = yes ]; then test -f "$fixture/published"; else test ! -f "$fixture/published"; fi
-  test ! -e "$fixture/packages/alchemy/.npmrc"
+  test ! -e "$fixture/packages/.npmrc"
 }
 
 run_case 200 0 no
@@ -54,11 +58,11 @@ unset PUBLISH_FAILURE
 export RELEASE_TAG=organism-alchemy-v999.0.0
 run_case 404 1 no
 export RELEASE_TAG="organism-alchemy-v$version"
-printf '%s\n' operator-config > "$fixture/packages/alchemy/.npmrc"
+printf '%s\n' operator-config > "$fixture/packages/.npmrc"
 export REGISTRY_STATUS=404
 if (cd "$fixture"; bash "$script"); then
   echo 'existing npmrc must not be replaced' >&2
   exit 1
 fi
-test "$(< "$fixture/packages/alchemy/.npmrc")" = operator-config
+test "$(< "$fixture/packages/.npmrc")" = operator-config
 echo 'Alchemy publication skip, retry, error, tag, and credential guards passed'
