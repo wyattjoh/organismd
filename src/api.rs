@@ -336,15 +336,30 @@ async fn app_workers(
 ) -> Response {
     let committed = supervisor.committed_workers(&name).await;
     respond(committed.map(|committed| {
-        let workers: Vec<Value> = (committed.workers.into_iter())
-            .map(|(worker, config)| {
-                let mut view = json!(worker);
-                view["config"] = config.into();
-                view
-            })
-            .collect();
-        json!({ "app": name, "version": committed.version, "workers": workers })
+        AppWorkers {
+            app: name,
+            version: committed.version,
+            workers: (committed.workers.into_iter())
+                .map(|(view, config)| CommittedWorker { view, config })
+                .collect(),
+        }
     }))
+}
+
+/// `GET /apps/{name}/workers`'s body.
+#[derive(Serialize)]
+struct AppWorkers {
+    app: String,
+    version: Option<String>,
+    workers: Vec<CommittedWorker>,
+}
+
+/// One Worker of [`AppWorkers`]: its view and its Artifact's config.
+#[derive(Serialize)]
+struct CommittedWorker {
+    #[serde(flatten)]
+    view: supervisor::WorkerView,
+    config: serde_json::Map<String, Value>,
 }
 
 async fn update_app(

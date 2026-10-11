@@ -114,22 +114,50 @@ impl From<WorkerEntry> for CommitWorker {
     }
 }
 
-/// The script each of `workers`, the App `name`'s Commit, deploys under:
-/// each Co-hosted Worker the one its App's service bindings reach it by, the
-/// Primary Worker the App's name, so its Prefix and the Durable Objects it
-/// keys by script name stay where they were whether or not a router follows,
-/// and the router, last when there is one, [`ROUTER_SCRIPT`].
+/// Where each of `workers`, the App `name`'s Commit in deploy order,
+/// deploys and the part it plays: the router, last when it carries the
+/// router flag, under [`ROUTER_SCRIPT`]; the Primary Worker, the last other
+/// one, under the App's name, so its Prefix and the Durable Objects it keys
+/// by script name stay where they were whether or not a router follows; and
+/// every other Worker Co-hosted, under the script its App's service bindings
+/// reach it by. [`worker_scripts`] checks a Commit takes this shape.
+fn layout<'a>(
+    name: &'a str,
+    workers: &'a [CommitWorker],
+) -> impl Iterator<Item = (WorkerRole, &'a str)> + 'a {
+    let router = (workers.len().checked_sub(1)).filter(|&last| workers[last].router);
+    let primary = workers.iter().rposition(|worker| !worker.router);
+    (workers.iter().enumerate()).map(move |(index, worker)| {
+        if Some(index) == router {
+            (WorkerRole::Router, ROUTER_SCRIPT)
+        } else if Some(index) == primary {
+            (WorkerRole::Primary, name)
+        } else {
+            // A Co-hosted Worker always names its script; see
+            // `worker_scripts`.
+            (
+                WorkerRole::Cohosted,
+                worker.script.as_deref().unwrap_or_default(),
+            )
+        }
+    })
+}
+
+/// Checks `workers`, the App `name`'s Commit, and returns the script each
+/// deploys under, as [`layout`] places them: a Commit has a Primary Worker,
+/// a router only last, and a distinct, valid script for each Co-hosted
+/// Worker.
 fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<&'a str>, Error> {
-    let (router, workers) = match workers.split_last() {
-        Some((last, workers)) if last.router => (true, workers),
+    let (router, routed) = match workers.split_last() {
+        Some((last, routed)) if last.router => (true, routed),
         _ => (false, workers),
     };
-    let Some((primary, cohosted)) = workers.split_last() else {
+    let Some((primary, cohosted)) = routed.split_last() else {
         return Err(Error::Invalid(
             "artifacts: a Commit takes at least one Worker Artifact besides a router".to_string(),
         ));
     };
-    if let Some(index) = workers.iter().position(|worker| worker.router) {
+    if let Some(index) = routed.iter().position(|worker| worker.router) {
         return Err(Error::Invalid(format!(
             "artifacts[{index}]: only the last Worker of a Commit can be the App's router"
         )));
@@ -139,7 +167,7 @@ fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<
             "artifacts: App {name} is named like the script its router deploys under; choose another App name"
         )));
     }
-    let mut scripts = Vec::with_capacity(cohosted.len() + 2);
+    let mut seen = Vec::with_capacity(cohosted.len());
     for (index, worker) in cohosted.iter().enumerate() {
         let Some(script) = worker.script.as_deref() else {
             return Err(Error::Invalid(format!(
@@ -162,18 +190,14 @@ fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<
                 "{script} is reserved for the App's router"
             )));
         }
-        if scripts.contains(&script) || primary.script.as_deref() == Some(script) {
+        if seen.contains(&script) || primary.script.as_deref() == Some(script) {
             return Err(refused(&format!(
                 "{script} names two Workers of this Commit"
             )));
         }
-        scripts.push(script);
+        seen.push(script);
     }
-    scripts.push(name);
-    if router {
-        scripts.push(ROUTER_SCRIPT);
-    }
-    Ok(scripts)
+    Ok(layout(name, workers).map(|(_, script)| script).collect())
 }
 
 /// The script the Commit of `workers` ends on, which the Fleet's selector
@@ -229,32 +253,15 @@ pub struct WorkerView {
 }
 
 /// The Workers of `workers`, the App `name`'s Commit in deploy order, each
-/// with its role and the script it deployed under (and the Primary Worker's
-/// own as its alias): the router last when it
-/// carries the router flag, the Primary Worker the last other one, as
-/// [`worker_scripts`] decides, and every other Worker Co-hosted.
+/// with the role and script [`layout`] gives it, and the Primary Worker's
+/// own script as its alias.
 pub fn worker_views(name: &str, workers: &[CommitWorker]) -> Vec<WorkerView> {
-    let primary = workers.iter().rposition(|worker| !worker.router);
-    let last = workers.len().checked_sub(1);
-    (workers.iter().enumerate())
-        .map(|(index, worker)| {
-            let (role, script, alias) = if worker.router && Some(index) == last {
-                (WorkerRole::Router, ROUTER_SCRIPT.to_string(), None)
-            } else if Some(index) == primary {
-                let alias = (worker.script.clone()).filter(|script| script != name);
-                (WorkerRole::Primary, name.to_string(), alias)
-            } else {
-                // A Co-hosted Worker always names its script; see
-                // `worker_scripts`.
-                let script = worker.script.clone().unwrap_or_default();
-                (WorkerRole::Cohosted, script, None)
-            };
-            WorkerView {
-                role,
-                script,
-                alias,
-                artifact: worker.artifact.clone(),
-            }
+    (layout(name, workers).zip(workers))
+        .map(|((role, script), worker)| WorkerView {
+            role,
+            script: script.to_string(),
+            alias: (worker.script.clone()).filter(|own| role == WorkerRole::Primary && own != name),
+            artifact: worker.artifact.clone(),
         })
         .collect()
 }
@@ -519,8 +526,9 @@ impl Supervisor {
         workers: &[CommitWorker],
     ) -> Result<Vec<Artifact>, Error> {
         let scripts = worker_scripts(name, workers)?;
-        let primary =
-            (workers.iter().rfind(|worker| !worker.router)).expect("checked by worker_scripts");
+        let primary = (layout(name, workers).zip(workers))
+            .find_map(|((role, _), worker)| (role == WorkerRole::Primary).then_some(worker))
+            .expect("checked by worker_scripts");
         let mut artifacts = Vec::with_capacity(workers.len());
         for worker in workers {
             let artifact = self.load_artifact(&worker.artifact).await?;
