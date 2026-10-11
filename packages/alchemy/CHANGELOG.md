@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.2.1...organism-alchemy-v0.3.0) (2026-10-11)
+
+
+### Features
+
+* **alchemy:** allow worker_loader bindings ([cdd5b46](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/cdd5b46df096de63879af0ea2e134c3bf33fd4f4))
+* **alchemy:** allow worker_loader bindings ([857635d](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/857635dec3c51437c3e9e12b81f30209ba5fe882))
+
 ## [0.2.1](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.2.0...organism-alchemy-v0.2.1) (2026-10-11)
 
 
