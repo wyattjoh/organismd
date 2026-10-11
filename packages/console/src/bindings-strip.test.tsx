@@ -1,0 +1,171 @@
+import { expect, test } from "bun:test";
+import * as Effect from "effect/Effect";
+import { renderToStaticMarkup } from "react-dom/server";
+import { publicAppWorkers, publicStatus } from "./api.ts";
+import { BindingsStrip } from "./bindings-strip.tsx";
+import { fixtureCommittedWorkers, fixtureStatus } from "./fixture.ts";
+
+// Renders the strip for a fixture App as a viewer receives it.
+const render = (name: string) => {
+  const app = Effect.runSync(publicStatus(fixtureStatus)).apps.find((app) => app.name === name);
+  const committed = fixtureCommittedWorkers(name);
+  if (app === undefined || committed === undefined) throw new Error(`no fixture App ${name}`);
+  const data = Effect.runSync(publicAppWorkers(committed));
+  return renderToStaticMarkup(
+    <BindingsStrip
+      app={app}
+      config={{ isPending: false, isError: false, data, error: undefined }}
+    />,
+  );
+};
+
+const decode = (text: string) =>
+  text
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&amp;", "&");
+
+// Every visible text run, in document order.
+const texts = (markup: string) =>
+  markup
+    .split(/<[^>]+>/)
+    .map((text) => decode(text).trim())
+    .filter((text) => text !== "");
+
+// The visible text of each labelled region, by its accessible name. Regions
+// are siblings, so each runs until the next one starts.
+const regions = (markup: string) => {
+  const parts = markup.split(/<section aria-label="([^"]*)"/);
+  const found: Record<string, string[]> = {};
+  for (let i = 1; i < parts.length; i += 2) {
+    const rest = parts[i + 1]!;
+    found[decode(parts[i]!)] = texts(rest.slice(rest.indexOf(">") + 1));
+  }
+  return found;
+};
+
+test("a single-Worker App renders its triggers, Worker and bindings as before", () => {
+  const markup = render("blog-91be");
+  expect(texts(markup)).toEqual([
+    "Crons",
+    "1",
+    "Queues",
+    "0",
+    "Worker",
+    "3 Nodes",
+    "Deployment",
+    "Version",
+    "v5c88b014",
+    "Converged",
+    "Yes",
+    "Nodes · 3/3 healthy",
+    "blog-91be-0",
+    "3d 0h · 180 MiB",
+    "blog-91be-1",
+    "3d 1h · 221 MiB",
+    "blog-91be-2",
+    "3d 2h · 262 MiB",
+    "Bindings",
+    "7",
+    "D1 database",
+    "DB",
+    "blog-posts",
+    "R2 bucket",
+    "MEDIA",
+    "blog-media",
+    "KV namespace",
+    "CACHE",
+    "blog-render-cache",
+    "Assets",
+    "ASSETS",
+    "static assets",
+    "Environment",
+    "SITE_URL",
+    "var",
+    "FEATURES",
+    "JSON",
+    "WEBMENTION_TOKEN",
+    "brokered secret",
+  ]);
+  expect(regions(markup)).toEqual({});
+});
+
+test("a routed App renders one card per Worker, holding that Worker's own bindings", () => {
+  const cards = regions(render("store-4b7e"));
+  expect(Object.keys(cards)).toEqual([
+    "Worker organism-router",
+    "Worker store-4b7e",
+    "Worker store-api",
+    "Worker store-email",
+  ]);
+  expect(cards["Worker organism-router"]).toEqual([
+    "organism-router",
+    "Router",
+    "Infrastructure",
+    "0",
+    "No bindings",
+  ]);
+  expect(cards["Worker store-4b7e"]).toEqual([
+    "store-4b7e",
+    "Primary Worker",
+    "5",
+    "KV namespace",
+    "SESSIONS",
+    "store-sessions",
+    "Queue producer",
+    "MAIL",
+    "store-mail",
+    "Assets",
+    "ASSETS",
+    "static assets",
+    "Environment",
+    "PUBLIC_URL",
+    "var",
+    "FLAGS",
+    "JSON",
+  ]);
+  expect(cards["Worker store-api"]).toEqual([
+    "store-api",
+    "Co-hosted Worker",
+    "4",
+    "D1 database",
+    "DB",
+    "store",
+    "KV namespace",
+    "PRICES",
+    "store-prices",
+    "Durable Object",
+    "CHECKOUT",
+    "Checkout",
+    "Environment",
+    "STRIPE_SECRET_KEY",
+    "brokered secret",
+  ]);
+  expect(cards["Worker store-email"]).toEqual([
+    "store-email",
+    "Co-hosted Worker",
+    "3",
+    "R2 bucket",
+    "TEMPLATES",
+    "store-email-templates",
+    "Environment",
+    "FROM_ADDRESS",
+    "var",
+    "SMTP_PASSWORD",
+    "brokered secret",
+  ]);
+});
+
+test("a multi-Worker App committed without a router shows every Worker", () => {
+  const markup = render("jobs-2d9c");
+  const cards = regions(markup);
+  expect(Object.keys(cards)).toEqual(["Worker jobs-2d9c", "Worker jobs-runner"]);
+  expect(cards["Worker jobs-2d9c"]?.slice(0, 2)).toEqual(["jobs-2d9c", "Primary Worker"]);
+  expect(cards["Worker jobs-runner"]).toContain("jobs");
+  expect(cards["Worker jobs-runner"]).not.toContain("jobs-state");
+  // Until crons move onto their Workers, the App's triggers stay together.
+  expect(texts(markup).slice(0, 4)).toEqual(["Crons", "1", "Queues", "1"]);
+  expect(texts(markup)).toContain("Fleet");
+});

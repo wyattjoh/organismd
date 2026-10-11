@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import * as Schema from "effect/Schema";
 import { createFeed, type Viewer } from "./feed.ts";
-import { fixtureCommittedConfig, fixtureStatus } from "./fixture.ts";
+import { fixtureCommittedWorkers, fixtureStatus } from "./fixture.ts";
 import { ServerMessage } from "./messages.ts";
 
 const harness = () => {
@@ -11,7 +11,7 @@ const harness = () => {
   let emit: ((raw: unknown) => Promise<void>) | undefined;
   let signal: AbortSignal | undefined;
   let watches = 0;
-  let config = fixtureCommittedConfig;
+  let workers = fixtureCommittedWorkers;
   const feed = createFeed(
     {
       watch: (callback, active) => {
@@ -22,9 +22,9 @@ const harness = () => {
           active.addEventListener("abort", () => resolve(), { once: true }),
         );
       },
-      config: async (app) => {
+      workers: async (app) => {
         configs.push(app);
-        return config(app);
+        return workers(app);
       },
     },
     (promise) => work.push(promise),
@@ -41,8 +41,8 @@ const harness = () => {
       if (emit === undefined) throw new Error("not watching");
       await emit(raw);
     },
-    setConfig: (next: typeof config) => {
-      config = next;
+    setWorkers: (next: typeof workers) => {
+      workers = next;
     },
     get watches() {
       return watches;
@@ -57,7 +57,34 @@ const harness = () => {
   };
 };
 
-test("one stream broadcasts redacted status and configs, refreshing only changed Versions", async () => {
+const decodeSnapshot = (message: string) => {
+  const decoded = Schema.decodeUnknownSync(ServerMessage)(JSON.parse(message));
+  if (decoded.type !== "snapshot") throw new Error("expected snapshot");
+  return decoded;
+};
+
+// The fixture with `script`, a Worker of the App `name`, moved to
+// `artifact`, both in the status the stream reports and in the Workers
+// organismd answers.
+const replaceArtifact = (name: string, script: string, artifact: string) => {
+  const swap = <T extends { script: string; artifact: string }>(workers: readonly T[]) =>
+    workers.map((worker) => (worker.script === script ? { ...worker, artifact } : worker));
+  return {
+    status: {
+      ...fixtureStatus,
+      apps: fixtureStatus.apps.map((app) =>
+        app.name === name ? { ...app, workers: swap(app.workers) } : app,
+      ),
+    },
+    workers: (app: string) => {
+      const committed = fixtureCommittedWorkers(app);
+      if (app !== name || committed === undefined) return committed;
+      return { ...committed, workers: swap(committed.workers) };
+    },
+  };
+};
+
+test("one stream broadcasts redacted status and every Worker's config", async () => {
   const h = harness();
   const second: string[] = [];
   const viewer = { send: (message: string) => second.push(message), close: () => {} };
@@ -66,39 +93,100 @@ test("one stream broadcasts redacted status and configs, refreshing only changed
     await h.emit(fixtureStatus);
     expect(h.watches).toBe(1);
     expect(second).toEqual(h.messages);
-    const message = Schema.decodeUnknownSync(ServerMessage)(JSON.parse(h.messages[0]!));
-    expect(message.type).toBe("snapshot");
-    if (message.type !== "snapshot") throw new Error("expected snapshot");
+    const message = decodeSnapshot(h.messages[0]!);
     expect(message.status.apps.length).toBe(fixtureStatus.apps.length);
     for (const app of message.status.apps) {
       expect(app).not.toHaveProperty("env");
       expect(app).not.toHaveProperty("owner");
       expect(app).not.toHaveProperty("managedBy");
     }
-    for (const value of Object.values(message.configs)) {
-      if (value !== null) expect(Array.isArray(value.vars)).toBe(true);
-    }
-    const reads = h.configs.length;
-    await h.emit(fixtureStatus);
-    expect(h.configs).toHaveLength(reads);
-    const app = fixtureStatus.apps.find((app) => app.version !== null)!;
-    h.setConfig((name) => {
-      const committed = fixtureCommittedConfig(name);
-      return name === app.name && committed !== undefined
-        ? { ...committed, version: "new-version" }
-        : committed;
-    });
-    await h.emit({
-      ...fixtureStatus,
-      apps: fixtureStatus.apps.map((value) =>
-        value.name === app.name ? { ...value, version: "new-version" } : value,
-      ),
-    });
-    expect(h.configs).toHaveLength(reads + 1);
+    expect(message.status.apps.find((app) => app.name === "store-4b7e")?.workers).toEqual([
+      { role: "cohosted", script: "store-api", artifact: "a7a7a7a70b0b0b0b" },
+      { role: "cohosted", script: "store-email", artifact: "e3e3e3e34f4f4f4f" },
+      { role: "primary", script: "store-4b7e", artifact: "b5b5b5b56c6c6c6c" },
+      { role: "router", script: "organism-router", artifact: "f00df00d12121212" },
+    ]);
+    const store = message.configs["store-4b7e"];
+    expect(store?.workers.map((worker) => [worker.role, worker.script])).toEqual([
+      ["cohosted", "store-api"],
+      ["cohosted", "store-email"],
+      ["primary", "store-4b7e"],
+      ["router", "organism-router"],
+    ]);
+    expect(store?.workers[1]?.config.r2).toEqual([
+      { binding: "TEMPLATES", resource: "store-email-templates" },
+    ]);
+    expect(message.configs["blog-91be"]?.workers.map((worker) => worker.role)).toEqual(["primary"]);
+    expect(message.configs["scratch-e2b9"]).toBeNull();
     await h.emit({ ...fixtureStatus, apps: [] });
     expect(JSON.parse(h.messages.at(-1)!).configs).toEqual({});
   } finally {
     h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+test("an unchanged Worker list is never refetched, even when its Version changes", async () => {
+  const h = harness();
+  try {
+    await h.emit(fixtureStatus);
+    const reads = h.configs.length;
+    await h.emit(fixtureStatus);
+    expect(h.configs).toHaveLength(reads);
+    await h.emit({
+      ...fixtureStatus,
+      apps: fixtureStatus.apps.map((app) =>
+        app.name === "store-4b7e" ? { ...app, version: "v0e0e0e0e" } : app,
+      ),
+    });
+    expect(h.configs).toHaveLength(reads);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("a change to only a Co-hosted Worker's Artifact refetches its App", async () => {
+  const h = harness();
+  try {
+    await h.emit(fixtureStatus);
+    const reads = h.configs.length;
+    const changed = replaceArtifact("store-4b7e", "store-email", "e4e4e4e45f5f5f5f");
+    h.setWorkers(changed.workers);
+    await h.emit(changed.status);
+    expect(h.configs.slice(reads)).toEqual(["store-4b7e"]);
+    const store = decodeSnapshot(h.messages.at(-1)!).configs["store-4b7e"];
+    expect(store?.workers.find((worker) => worker.script === "store-email")?.artifact).toBe(
+      "e4e4e4e45f5f5f5f",
+    );
+  } finally {
+    await h.stop();
+  }
+});
+
+test("secrets and reserved vars stay redacted on every Worker", async () => {
+  const h = harness();
+  try {
+    await h.emit(fixtureStatus);
+    const frame = h.messages.at(-1)!;
+    const store = decodeSnapshot(frame).configs["store-4b7e"]!.workers;
+    expect(store.map(({ config }) => config.vars)).toEqual([
+      [],
+      ["FROM_ADDRESS"],
+      ["PUBLIC_URL"],
+      [],
+    ]);
+    expect(store.map(({ config }) => config.json)).toEqual([[], [], ["FLAGS"], []]);
+    expect(store.map(({ config }) => config.secrets)).toEqual([
+      ["STRIPE_SECRET_KEY"],
+      ["SMTP_PASSWORD"],
+      [],
+      [],
+    ]);
+    // No Worker's var values, the router's routes among them, reach viewers.
+    for (const value of ["orders@store.example", "https://store.example", "beta", "scheduled"]) {
+      expect(frame).not.toContain(value);
+    }
+  } finally {
     await h.stop();
   }
 });
@@ -136,12 +224,9 @@ test("a broken viewer cannot prevent delivery to peers", async () => {
   }
 });
 
-test("config collection rejects overtaken Versions instead of publishing mixed snapshots", async () => {
+test("config collection rejects a Worker list that changed instead of publishing mixed snapshots", async () => {
   const h = harness();
-  h.setConfig((name) => {
-    const config = fixtureCommittedConfig(name);
-    return config === undefined ? undefined : { ...config, version: "different" };
-  });
+  h.setWorkers(replaceArtifact("store-4b7e", "store-api", "0a0a0a0a1b1b1b1b").workers);
   try {
     await expect(h.emit(fixtureStatus)).rejects.toThrow("App changed");
     expect(h.messages).toEqual([]);
@@ -153,14 +238,14 @@ test("config collection rejects overtaken Versions instead of publishing mixed s
 test("deleting Apps remain visible even after their Artifacts are removed", async () => {
   const h = harness();
   const app = fixtureStatus.apps.find((app) => app.version !== null && !app.deleting)!;
-  h.setConfig(() => {
+  h.setWorkers(() => {
     throw new Error("Artifact was deleted");
   });
   try {
     await h.emit({ ...fixtureStatus, apps: [{ ...app, deleting: true }] });
     expect(h.configs).toEqual([]);
     expect(JSON.parse(h.messages.at(-1)!).configs[app.name]).toBeNull();
-    h.setConfig(fixtureCommittedConfig);
+    h.setWorkers(fixtureCommittedWorkers);
     await h.emit({ ...fixtureStatus, apps: [app] });
     expect(h.configs).toEqual([app.name]);
   } finally {
@@ -184,7 +269,7 @@ test("upstream reconnects resynchronize viewers instead of replaying stale snaps
           signal.addEventListener("abort", () => resolve(), { once: true }),
         );
       },
-      config: async (app) => fixtureCommittedConfig(app),
+      workers: async (app) => fixtureCommittedWorkers(app),
     },
     (promise) => work.push(promise),
     () => {},
@@ -220,7 +305,7 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
       watch: async () => {
         throw new Error("http://private-daemon token=secret");
       },
-      config: async () => undefined,
+      workers: async () => undefined,
     },
     (promise) => {
       work = promise;

@@ -43,6 +43,32 @@ export const NodeView = Schema.Struct({
 });
 
 /**
+ * The part a Worker plays in its App's last Commit: the Primary Worker,
+ * deployed under the App's name, a Co-hosted Worker, or the generated
+ * router (`organism-router`).
+ */
+export const WorkerRole = Schema.Literals(["primary", "cohosted", "router"]);
+
+/**
+ * Decoded type of {@link WorkerRole}.
+ */
+export type WorkerRole = typeof WorkerRole.Type;
+
+/**
+ * One Worker of an App's last Commit, as the App's view lists it.
+ */
+export const WorkerView = Schema.Struct({
+  role: WorkerRole,
+  script: Schema.String,
+  artifact: Schema.String,
+});
+
+/**
+ * Decoded type of {@link WorkerView}.
+ */
+export type WorkerView = typeof WorkerView.Type;
+
+/**
  * One App as the public console shows it.
  */
 export const AppStatus = Schema.Struct({
@@ -54,6 +80,7 @@ export const AppStatus = Schema.Struct({
   nextCleanupRetry: Schema.NullOr(Schema.Number),
   cleanupRetryRemainingMs: Schema.NullOr(Schema.Number),
   version: Schema.NullOr(Schema.String),
+  workers: Schema.Array(WorkerView),
   nodes: Schema.Array(NodeView),
   converged: Schema.Boolean,
 });

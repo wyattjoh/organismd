@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { AppConfig } from "./config.ts";
+import { AppWorkers } from "./config.ts";
 import { Status } from "./status.ts";
 
 /**
@@ -8,7 +8,7 @@ import { Status } from "./status.ts";
 export const Snapshot = Schema.Struct({
   type: Schema.Literal("snapshot"),
   status: Status,
-  configs: Schema.Record(Schema.String, Schema.NullOr(AppConfig)),
+  configs: Schema.Record(Schema.String, Schema.NullOr(AppWorkers)),
 });
 
 /**

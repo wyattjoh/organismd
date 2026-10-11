@@ -1,6 +1,8 @@
 // The App's committed config as a Cloudflare-style strip over the App
-// detail's Overview: what invokes the Worker on the left, the Worker in
-// the middle, its bindings on the right, wired with measured SVG elbows.
+// detail's Overview: what invokes the App on the left, its Fleet in the
+// middle, and on the right its bindings, or for a multi-Worker App one card
+// per Worker holding that Worker's own bindings, wired with measured SVG
+// elbows.
 import {
   Archive,
   ArrowRight,
@@ -16,10 +18,10 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { AppConfig } from "./config.ts";
-import { configNotice, useAppConfig } from "./data.ts";
+import type { AppConfig, AppWorkers, WorkerConfig } from "./config.ts";
+import { configNotice, type DataState } from "./data.ts";
 import { bytes, duration, version } from "./format.ts";
-import { appHealth, healthyNodes, nodeHealth, type AppStatus } from "./status.ts";
+import { appHealth, healthyNodes, nodeHealth, type AppStatus, type WorkerRole } from "./status.ts";
 import { cn, ConvergedTag, HEALTH, NODE_HEALTH, StatusDot, Tag } from "./ui/ui.tsx";
 
 // workflow-editor's accents, one per kind of binding.
@@ -78,6 +80,51 @@ const sectionsOf = (config: AppConfig): Section[] => {
     },
   ];
   return sections.filter((section) => section.rows.length > 0);
+};
+
+const bindingCount = (sections: Section[]) => sections.reduce((n, s) => n + s.rows.length, 0);
+
+const ROLE_LABEL = {
+  primary: "Primary Worker",
+  cohosted: "Co-hosted Worker",
+  router: "Router",
+} satisfies Record<WorkerRole, string>;
+
+// Requests reach the router first, then the Primary Worker, and Co-hosted
+// Workers only through them; the cards read in that order.
+const ROLE_ORDER = { router: 0, primary: 1, cohosted: 2 } satisfies Record<WorkerRole, number>;
+
+// The wire key of a Worker's card. Script names are unique within a Commit,
+// so edges between Workers can name their ends by script.
+const workerWire = (script: string) => `worker:${script}`;
+
+// One Worker of a multi-Worker App as its card draws it.
+type WorkerCard = {
+  wire: string;
+  role: WorkerRole;
+  script: string;
+  sections: Section[];
+};
+
+const workerCardsOf = (workers: readonly WorkerConfig[]): WorkerCard[] =>
+  workers
+    .map(({ role, script, config }) => ({
+      wire: workerWire(script),
+      role,
+      script,
+      sections: sectionsOf(config),
+    }))
+    .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role]);
+
+// What invokes the App, gathered from every Worker so a routed App's crons
+// show once. Each kind of trigger lists unique entries in deploy order.
+const triggersOf = (workers: readonly WorkerConfig[]) => {
+  const configs = workers.map((worker) => worker.config);
+  const crons = [...new Set(configs.flatMap((config) => config.crons))];
+  const consumers = configs
+    .flatMap((config) => config.consumers)
+    .filter((consumer, index, all) => all.findIndex((c) => c.queue === consumer.queue) === index);
+  return { crons, consumers };
 };
 
 // An elbow from (x1, y1) to (x2, y2) turning at the gap's midpoint.
@@ -242,13 +289,13 @@ const Fact = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const WorkerTitle = ({ app }: { app: AppStatus }) => {
+const WorkerTitle = ({ app, label }: { app: AppStatus; label: string }) => {
   const health = HEALTH[appHealth(app)];
   const worker = KINDS.worker;
   return (
     <>
       <worker.Icon className="size-4" style={{ color: worker.accent }} />
-      <span className="text-[14px] font-[550] text-white/90">Worker</span>
+      <span className="text-[14px] font-[550] text-white/90">{label}</span>
       <Tag tone="neutral">
         {app.nodes.length} {app.nodes.length === 1 ? "Node" : "Nodes"}
       </Tag>
@@ -271,13 +318,14 @@ const Deployment = ({ app }: { app: AppStatus }) => (
   </div>
 );
 
-// The Worker, shared by every Node of the App, listing its Nodes as rows.
-const FleetCard = ({ app }: { app: AppStatus }) => {
+// The App's Fleet, shared by every Worker of the App, listing its Nodes as
+// rows. A single-Worker App calls it the Worker.
+const FleetCard = ({ app, label }: { app: AppStatus; label: string }) => {
   const healthy = healthyNodes(app);
   return (
     <div className={cn(CARD, "flex w-[300px] shrink-0 flex-col overflow-hidden")}>
       <div data-wire="worker" className="flex h-12 shrink-0 items-center gap-2 px-4">
-        <WorkerTitle app={app} />
+        <WorkerTitle app={app} label={label} />
       </div>
       <div className="flex flex-col divide-y divide-black/40 border-t border-black/40">
         <Deployment app={app} />
@@ -306,28 +354,85 @@ const FleetCard = ({ app }: { app: AppStatus }) => {
   );
 };
 
+const BindingSections = ({ sections }: { sections: Section[] }) => (
+  <div className="flex flex-col divide-y divide-black/40">
+    {sections.map((section) => (
+      <BindingRows key={section.kind} section={section} />
+    ))}
+  </div>
+);
+
+// One Worker of a multi-Worker App, with its own bindings. The router is the
+// generated infrastructure in front of the App's own Workers.
+const WorkerPanel = ({
+  card,
+  open,
+  onToggle,
+}: {
+  card: WorkerCard;
+  open: boolean;
+  onToggle: () => void;
+}) => {
+  const worker = KINDS.worker;
+  return (
+    <section aria-label={`Worker ${card.script}`}>
+      <Panel
+        wire={card.wire}
+        header={
+          <>
+            <worker.Icon className="size-4 shrink-0" style={{ color: worker.accent }} />
+            <span className="truncate font-mono text-[13px]">{card.script}</span>
+            <span className="shrink-0 text-[13px] font-normal text-white/40">
+              {ROLE_LABEL[card.role]}
+            </span>
+            {card.role === "router" && <Tag tone="neutral">Infrastructure</Tag>}
+          </>
+        }
+        count={bindingCount(card.sections)}
+        open={open}
+        onToggle={onToggle}
+      >
+        {card.sections.length > 0 ? (
+          <BindingSections sections={card.sections} />
+        ) : (
+          <Empty>No bindings</Empty>
+        )}
+      </Panel>
+    </section>
+  );
+};
+
 /**
- * The App's triggers, Worker and bindings as one wired strip.
+ * The App's triggers, Fleet and bindings as one wired strip: a single-Worker
+ * App's bindings in one panel, a multi-Worker App's in one card per Worker.
+ *
+ * @param app - The App as the live status reports it.
+ * @param config - Its Workers' public configs from the same snapshot.
  */
-export const BindingsStrip = ({ app }: { app: AppStatus }) => {
-  const query = useAppConfig(app.name, app.version);
-  const config = query.data;
+export const BindingsStrip = ({
+  app,
+  config,
+}: {
+  app: AppStatus;
+  config: DataState<AppWorkers | null>;
+}) => {
+  const workers = config.data?.workers ?? [];
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  // Triggers start collapsed, Bindings open.
-  const isOpen = (key: string) => open[key] ?? key === "bindings";
+  // Triggers start collapsed, bindings and Worker cards open.
+  const isOpen = (key: string) => open[key] ?? (key === "bindings" || key.startsWith("worker:"));
   const toggle = (key: string) => setOpen((prev) => ({ ...prev, [key]: !isOpen(key) }));
 
-  const sections = config ? sectionsOf(config) : [];
+  const { crons, consumers } = triggersOf(workers);
   const triggers = [
     {
       key: "crons",
       label: "Crons",
-      rows: (config?.crons ?? []).map((cron) => <TriggerRow key={cron} Icon={Clock} name={cron} />),
+      rows: crons.map((cron) => <TriggerRow key={cron} Icon={Clock} name={cron} />),
     },
     {
       key: "queues",
       label: "Queues",
-      rows: (config?.consumers ?? []).map((consumer) => (
+      rows: consumers.map((consumer) => (
         <TriggerRow
           key={consumer.queue}
           Icon={Inbox}
@@ -337,12 +442,16 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
       )),
     },
   ];
+  // A multi-Worker App draws each Worker as its own card; a single-Worker
+  // App keeps one Bindings panel, as the Fleet card is its Worker.
+  const cards = workers.length > 1 ? workerCardsOf(workers) : undefined;
+  const sections = workers.length === 1 ? sectionsOf(workers[0]!.config) : [];
   const edges = [
     ...triggers.map(({ key }) => [key, "worker"] as const),
-    ["worker", "bindings"] as const,
+    ...(cards ?? [{ wire: "bindings" }]).map(({ wire }) => ["worker", wire] as const),
   ];
 
-  const notice = configNotice(query, {
+  const notice = configNotice(config, {
     loading: "Loading config…",
     failed: "Couldn't read config",
     none: "No Version committed, so there are no bindings to show.",
@@ -372,26 +481,31 @@ export const BindingsStrip = ({ app }: { app: AppStatus }) => {
             </Panel>
           ))}
         </div>
-        <FleetCard app={app} />
+        <FleetCard app={app} label={cards ? "Fleet" : "Worker"} />
         <div className="flex w-[340px] shrink-0 flex-col gap-3">
           {notice && (
             <Panel wire="bindings" header="Bindings" count={0} open onToggle={() => {}}>
               <Empty>{notice.text}</Empty>
             </Panel>
           )}
-          {!notice && (
+          {!notice &&
+            cards?.map((card) => (
+              <WorkerPanel
+                key={card.wire}
+                card={card}
+                open={isOpen(card.wire)}
+                onToggle={() => toggle(card.wire)}
+              />
+            ))}
+          {!notice && !cards && (
             <Panel
               wire="bindings"
               header="Bindings"
-              count={sections.reduce((n, s) => n + s.rows.length, 0)}
+              count={bindingCount(sections)}
               open={isOpen("bindings")}
               onToggle={() => toggle("bindings")}
             >
-              <div className="flex flex-col divide-y divide-black/40">
-                {sections.map((section) => (
-                  <BindingRows key={section.kind} section={section} />
-                ))}
-              </div>
+              <BindingSections sections={sections} />
             </Panel>
           )}
         </div>

@@ -294,7 +294,7 @@ const JsonPanel = ({ label, value }: { label: string; value: unknown }) => (
 );
 
 const AppJson = ({ app }: { app: AppStatus }) => {
-  const config = useAppConfig(app.name, app.version);
+  const config = useAppConfig(app);
   const notice = configNotice(config, {
     loading: "Loading committed config…",
     failed: "Couldn't read committed config",
@@ -321,32 +321,35 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
   </div>
 );
 
-const AppOverview = ({ app }: { app: AppStatus }) => (
-  <div className="flex flex-col gap-5">
-    {app.cleanupError && (
-      <div className="rounded-[12px] bg-err/5 px-5 py-4 shadow-frame">
-        <div className="flex items-center gap-2 text-[14px] text-err">
-          <TriangleAlert className="size-4" /> Cleanup failed, retrying in{" "}
-          {duration((app.cleanupRetryRemainingMs ?? 0) / 1000)}
+const AppOverview = ({ app }: { app: AppStatus }) => {
+  const config = useAppConfig(app);
+  return (
+    <div className="flex flex-col gap-5">
+      {app.cleanupError && (
+        <div className="rounded-[12px] bg-err/5 px-5 py-4 shadow-frame">
+          <div className="flex items-center gap-2 text-[14px] text-err">
+            <TriangleAlert className="size-4" /> Cleanup failed, retrying in{" "}
+            {duration((app.cleanupRetryRemainingMs ?? 0) / 1000)}
+          </div>
+          <pre className="mt-2 font-mono text-[12px] whitespace-pre-wrap text-white/60">
+            {app.cleanupError}
+          </pre>
         </div>
-        <pre className="mt-2 font-mono text-[12px] whitespace-pre-wrap text-white/60">
-          {app.cleanupError}
-        </pre>
+      )}
+      <BindingsStrip app={app} config={config} />
+      <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
+        <Row label="Version">
+          <span className="font-mono text-[13px]">{version(app.version)}</span>
+        </Row>
+        <Row label="Converged">
+          <ConvergedTag converged={app.converged} />
+        </Row>
+        <Row label="Memory per Node">{app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}</Row>
+        <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
       </div>
-    )}
-    <BindingsStrip app={app} />
-    <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
-      <Row label="Version">
-        <span className="font-mono text-[13px]">{version(app.version)}</span>
-      </Row>
-      <Row label="Converged">
-        <ConvergedTag converged={app.converged} />
-      </Row>
-      <Row label="Memory per Node">{app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}</Row>
-      <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
     </div>
-  </div>
-);
+  );
+};
 
 const NodeCard = ({ node }: { node: NodeView }) => {
   const health = NODE_HEALTH[nodeHealth(node)];

@@ -1,8 +1,9 @@
 // The public shape of an App's committed config: what organismd's
-// `GET /apps/{name}/config` returns from the App's last Commit's Artifact,
-// projected so var and secret values never leave the Worker. The public view
-// carries their names only.
+// `GET /apps/{name}/workers` returns from each Worker's Artifact of the App's
+// last Commit, projected so var and secret values never leave the Worker. The
+// public view carries their names only.
 import * as Schema from "effect/Schema";
+import { WorkerRole } from "./status.ts";
 
 /**
  * A KV, D1 or R2 binding: the name the Worker reads and the resource it names.
@@ -68,21 +69,59 @@ export const AppConfig = Schema.Struct({
 export type AppConfig = typeof AppConfig.Type;
 
 /**
- * organismd's `GET /apps/{name}/config` body. `artifact` and `config` are
- * `null` before the App's first Commit, or once it adopted a Version celld
- * served without one.
+ * One Worker of an App's last Commit with what the console may show of its
+ * config.
  */
-export const CommittedConfig = Schema.Struct({
-  app: Schema.String,
-  version: Schema.NullOr(Schema.String),
-  artifact: Schema.NullOr(Schema.String),
-  config: Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown)),
+export const WorkerConfig = Schema.Struct({
+  role: WorkerRole,
+  script: Schema.String,
+  artifact: Schema.String,
+  config: AppConfig,
 });
 
 /**
- * Decoded type of {@link CommittedConfig}.
+ * Decoded type of {@link WorkerConfig}.
  */
-export type CommittedConfig = typeof CommittedConfig.Type;
+export type WorkerConfig = typeof WorkerConfig.Type;
+
+/**
+ * What the console may show of every Worker of an App's last Commit, in
+ * deploy order. A single-Worker App has one, its Primary Worker.
+ */
+export const AppWorkers = Schema.Struct({
+  app: Schema.String,
+  version: Schema.String,
+  workers: Schema.Array(WorkerConfig),
+});
+
+/**
+ * Decoded type of {@link AppWorkers}.
+ */
+export type AppWorkers = typeof AppWorkers.Type;
+
+/**
+ * organismd's `GET /apps/{name}/workers` body: every Worker of the App's
+ * last Commit in deploy order, each with its Artifact's raw `config`.
+ * `workers` is empty before the App's first Commit, or once it adopted a
+ * Version celld served without one.
+ */
+export const CommittedWorkers = Schema.Struct({
+  app: Schema.String,
+  version: Schema.NullOr(Schema.String),
+  workers: Schema.Array(
+    Schema.Struct({
+      role: WorkerRole,
+      script: Schema.String,
+      artifact: Schema.String,
+      config: Schema.Record(Schema.String, Schema.Unknown),
+    }),
+  ),
+});
+
+/**
+ * Decoded type of {@link CommittedWorkers}.
+ */
+export type CommittedWorkers = typeof CommittedWorkers.Type;
 
 const RESERVED_PREFIX = "__ORGANISM_";
 const JSON_VAR_PREFIX = `${RESERVED_PREFIX}JSON_`;
