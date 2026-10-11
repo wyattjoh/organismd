@@ -1,8 +1,8 @@
 // The App's committed config as a Cloudflare-style strip over the App
 // detail's Overview: what invokes the App on the left, its Fleet in the
 // middle, and on the right its bindings, or for a multi-Worker App one card
-// per Worker holding that Worker's own bindings, wired with measured SVG
-// elbows.
+// per Worker holding that Worker's own triggers and bindings, wired with
+// measured SVG elbows, and queue brackets between Worker cards.
 import {
   Archive,
   ArrowRight,
@@ -83,6 +83,8 @@ const sectionsOf = (config: AppConfig): Section[] => {
 };
 
 const bindingCount = (sections: Section[]) => sections.reduce((n, s) => n + s.rows.length, 0);
+const triggerCount = (triggers: TriggerSection[]) =>
+  triggers.reduce((n, t) => n + t.rows.length, 0);
 
 const ROLE_LABEL = {
   primary: "Primary Worker",
@@ -98,34 +100,101 @@ const ROLE_ORDER = { router: 0, primary: 1, cohosted: 2 } satisfies Record<Worke
 // so edges between Workers can name their ends by script.
 const workerWire = (script: string) => `worker:${script}`;
 
+type Trigger = { Icon: LucideIcon; name: string; note?: string | undefined };
+type TriggerSection = { label: string; rows: Trigger[] };
+
 // One Worker of a multi-Worker App as its card draws it.
 type WorkerCard = {
   wire: string;
   role: WorkerRole;
   script: string;
+  triggers: TriggerSection[];
   sections: Section[];
 };
 
-const workerCardsOf = (workers: readonly WorkerConfig[]): WorkerCard[] =>
+// An asynchronous path between two Workers of an App: one produces onto a
+// queue the other consumes.
+type QueueEdge = { from: string; to: string; queue: string };
+
+// Every producer→consumer pair of the same queue on different Workers, in
+// deploy order of the producers.
+const queueEdgesOf = (workers: readonly WorkerConfig[]): QueueEdge[] =>
+  workers.flatMap((producer) =>
+    producer.config.producers.flatMap(({ resource: queue }) =>
+      workers
+        .filter(
+          (consumer) =>
+            consumer.script !== producer.script &&
+            consumer.config.consumers.some((c) => c.queue === queue),
+        )
+        .map((consumer) => ({ from: producer.script, to: consumer.script, queue })),
+    ),
+  );
+
+const joinNotes = (notes: (string | undefined)[]) =>
+  notes.filter((note) => note !== undefined).join(" · ") || undefined;
+
+// What invokes one Worker: the crons its own config declares and the queues
+// it consumes, each naming the Workers producing onto it. The router's crons
+// combine every Worker's, each already drawn on the Worker declaring it.
+const workerTriggersOf = (
+  { role, script, config }: WorkerConfig,
+  edges: readonly QueueEdge[],
+): TriggerSection[] => {
+  const crons = role === "router" ? [] : config.crons;
+  const sections = [
+    { label: "Crons", rows: crons.map((name) => ({ Icon: Clock, name })) },
+    {
+      label: "Queue consumer",
+      rows: config.consumers.map((consumer) => {
+        const producers = edges
+          .filter((edge) => edge.to === script && edge.queue === consumer.queue)
+          .map((edge) => edge.from);
+        return {
+          Icon: Inbox,
+          name: consumer.queue,
+          note: joinNotes([
+            producers.length > 0 ? `from ${producers.join(", ")}` : undefined,
+            consumer.dead_letter_queue && `dead letters → ${consumer.dead_letter_queue}`,
+          ]),
+        };
+      }),
+    },
+  ];
+  return sections.filter((section) => section.rows.length > 0);
+};
+
+// A Worker's bindings, its queue producers naming the Workers consuming them.
+const workerSectionsOf = (
+  { script, config }: WorkerConfig,
+  edges: readonly QueueEdge[],
+): Section[] =>
+  sectionsOf(config).map((section) => {
+    if (section.kind !== "queue") return section;
+    return {
+      ...section,
+      rows: section.rows.map((row) => {
+        const consumers = edges
+          .filter((edge) => edge.from === script && edge.queue === row.target)
+          .map((edge) => edge.to);
+        return consumers.length > 0 ? { ...row, note: `to ${consumers.join(", ")}` } : row;
+      }),
+    };
+  });
+
+const workerCardsOf = (
+  workers: readonly WorkerConfig[],
+  edges: readonly QueueEdge[],
+): WorkerCard[] =>
   workers
-    .map(({ role, script, config }) => ({
-      wire: workerWire(script),
-      role,
-      script,
-      sections: sectionsOf(config),
+    .map((worker) => ({
+      wire: workerWire(worker.script),
+      role: worker.role,
+      script: worker.script,
+      triggers: workerTriggersOf(worker, edges),
+      sections: workerSectionsOf(worker, edges),
     }))
     .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role]);
-
-// What invokes the App, gathered from every Worker so a routed App's crons
-// show once. Each kind of trigger lists unique entries in deploy order.
-const triggersOf = (workers: readonly WorkerConfig[]) => {
-  const configs = workers.map((worker) => worker.config);
-  const crons = [...new Set(configs.flatMap((config) => config.crons))];
-  const consumers = configs
-    .flatMap((config) => config.consumers)
-    .filter((consumer, index, all) => all.findIndex((c) => c.queue === consumer.queue) === index);
-  return { crons, consumers };
-};
 
 // An elbow from (x1, y1) to (x2, y2) turning at the gap's midpoint.
 const elbow = (x1: number, y1: number, x2: number, y2: number) => {
@@ -136,11 +205,36 @@ const elbow = (x1: number, y1: number, x2: number, y2: number) => {
   return `M ${x1} ${y1} H ${mx - r} Q ${mx} ${y1} ${mx} ${y1 + dir * r} V ${y2 - dir * r} Q ${mx} ${y2} ${mx + r} ${y2} H ${x2}`;
 };
 
-// Draws each edge between the `data-wire` elements it names, re-measured on
-// every render and resize.
-const Wires = ({ edges }: { edges: readonly (readonly [string, string])[] }) => {
+// A bracket out of the right of (x, y1), `out` wide, back into (x, y2): an
+// edge between two cards stacked in one column.
+const bracket = (x: number, y1: number, y2: number, out: number) => {
+  const xo = x + out;
+  const r = Math.min(8, Math.abs(y2 - y1) / 2, out / 2);
+  const dir = Math.sign(y2 - y1) || 1;
+  return `M ${x} ${y1} H ${xo - r} Q ${xo} ${y1} ${xo} ${y1 + dir * r} V ${y2 - dir * r} Q ${xo} ${y2} ${xo - r} ${y2} H ${x + 3}`;
+};
+
+// An edge between two cards of one column, labelled beside its bracket.
+type Loop = { from: string; to: string; label: string };
+
+type WirePath = { d: string; label?: { text: string; x: number; y: number } | undefined };
+
+// How far each successive bracket reaches past the column.
+const LOOP_OUT = 18;
+const LOOP_STEP = 16;
+
+// Draws each edge between the `data-wire` elements it names, and each loop
+// as a labelled bracket on their right, re-measured on every render and
+// resize.
+const Wires = ({
+  edges,
+  loops = [],
+}: {
+  edges: readonly (readonly [string, string])[];
+  loops?: readonly Loop[] | undefined;
+}) => {
   const svg = useRef<SVGSVGElement>(null);
-  const [paths, setPaths] = useState<string[]>([]);
+  const [paths, setPaths] = useState<WirePath[]>([]);
   const marker = useId();
   useLayoutEffect(() => {
     // Our SVG ref is attached before this effect; the parent's ref isn't yet.
@@ -149,20 +243,35 @@ const Wires = ({ edges }: { edges: readonly (readonly [string, string])[] }) => 
     const measure = () => {
       const base = el.getBoundingClientRect();
       const at = (key: string) => el.querySelector(`[data-wire="${key}"]`)?.getBoundingClientRect();
-      const next = edges.flatMap(([from, to]) => {
+      const elbows = edges.flatMap(([from, to]): WirePath[] => {
         const a = at(from);
         const b = at(to);
         if (!a || !b) return [];
         return [
-          elbow(
-            a.right - base.left,
-            a.top + a.height / 2 - base.top,
-            b.left - base.left - 3,
-            b.top + b.height / 2 - base.top,
-          ),
+          {
+            d: elbow(
+              a.right - base.left,
+              a.top + a.height / 2 - base.top,
+              b.left - base.left - 3,
+              b.top + b.height / 2 - base.top,
+            ),
+          },
         ];
       });
-      setPaths((prev) => (prev.join() === next.join() ? prev : next));
+      const brackets = loops.flatMap(({ from, to, label }, i): WirePath[] => {
+        const a = at(from);
+        const b = at(to);
+        if (!a || !b) return [];
+        const x = Math.max(a.right, b.right) - base.left;
+        const y1 = a.top + a.height / 2 - base.top;
+        const y2 = b.top + b.height / 2 - base.top;
+        const out = LOOP_OUT + i * LOOP_STEP;
+        return [
+          { d: bracket(x, y1, y2, out), label: { text: label, x: x + out + 4, y: (y1 + y2) / 2 } },
+        ];
+      });
+      const next = [...elbows, ...brackets];
+      setPaths((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -189,15 +298,27 @@ const Wires = ({ edges }: { edges: readonly (readonly [string, string])[] }) => 
           <path d="M1 1 L6 4 L1 7" fill="none" stroke="rgb(255 255 255 / 0.35)" strokeWidth="1.5" />
         </marker>
       </defs>
-      {paths.map((d, i) => (
-        <path
-          key={i}
-          d={d}
-          fill="none"
-          stroke="rgb(255 255 255 / 0.35)"
-          strokeWidth="1.5"
-          markerEnd={`url(#${marker})`}
-        />
+      {paths.map(({ d, label }, i) => (
+        <g key={i}>
+          <path
+            d={d}
+            fill="none"
+            stroke="rgb(255 255 255 / 0.35)"
+            strokeWidth="1.5"
+            markerEnd={`url(#${marker})`}
+          />
+          {label && (
+            <text
+              x={label.x}
+              y={label.y}
+              transform={`rotate(90 ${label.x} ${label.y})`}
+              textAnchor="middle"
+              className="fill-white/40 font-mono text-[11px]"
+            >
+              {label.text}
+            </text>
+          )}
+        </g>
       ))}
     </svg>
   );
@@ -249,7 +370,7 @@ const Empty = ({ children }: { children: ReactNode }) => (
   <p className="px-4 py-3 text-[13px] text-white/40">{children}</p>
 );
 
-const TriggerRow = ({ Icon, name, note }: { Icon: LucideIcon; name: string; note?: string }) => (
+const TriggerRow = ({ Icon, name, note }: Trigger) => (
   <div className="flex flex-col gap-0.5 px-4 py-2.5 font-mono text-[12px]">
     <span className="flex items-center gap-2 text-white/90">
       <Icon className="size-3.5 shrink-0 text-white/40" />
@@ -354,8 +475,22 @@ const FleetCard = ({ app, label }: { app: AppStatus; label: string }) => {
   );
 };
 
-const BindingSections = ({ sections }: { sections: Section[] }) => (
+const BindingSections = ({
+  triggers = [],
+  sections,
+}: {
+  triggers?: TriggerSection[] | undefined;
+  sections: Section[];
+}) => (
   <div className="flex flex-col divide-y divide-black/40">
+    {triggers.map((trigger) => (
+      <div key={trigger.label} className="flex flex-col py-1">
+        <span className="px-4 pt-2 text-[13px] text-white/40">{trigger.label}</span>
+        {trigger.rows.map((row) => (
+          <TriggerRow key={row.name} {...row} />
+        ))}
+      </div>
+    ))}
     {sections.map((section) => (
       <BindingRows key={section.kind} section={section} />
     ))}
@@ -388,12 +523,12 @@ const WorkerPanel = ({
             {card.role === "router" && <Tag tone="neutral">Infrastructure</Tag>}
           </>
         }
-        count={bindingCount(card.sections)}
+        count={triggerCount(card.triggers) + bindingCount(card.sections)}
         open={open}
         onToggle={onToggle}
       >
-        {card.sections.length > 0 ? (
-          <BindingSections sections={card.sections} />
+        {card.triggers.length + card.sections.length > 0 ? (
+          <BindingSections triggers={card.triggers} sections={card.sections} />
         ) : (
           <Empty>No bindings</Empty>
         )}
@@ -422,30 +557,41 @@ export const BindingsStrip = ({
   const isOpen = (key: string) => open[key] ?? (key === "bindings" || key.startsWith("worker:"));
   const toggle = (key: string) => setOpen((prev) => ({ ...prev, [key]: !isOpen(key) }));
 
-  const { crons, consumers } = triggersOf(workers);
-  const triggers = [
-    {
-      key: "crons",
-      label: "Crons",
-      rows: crons.map((cron) => <TriggerRow key={cron} Icon={Clock} name={cron} />),
-    },
-    {
-      key: "queues",
-      label: "Queues",
-      rows: consumers.map((consumer) => (
-        <TriggerRow
-          key={consumer.queue}
-          Icon={Inbox}
-          name={consumer.queue}
-          note={consumer.dead_letter_queue && `dead letters → ${consumer.dead_letter_queue}`}
-        />
-      )),
-    },
-  ];
-  // A multi-Worker App draws each Worker as its own card; a single-Worker
-  // App keeps one Bindings panel, as the Fleet card is its Worker.
-  const cards = workers.length > 1 ? workerCardsOf(workers) : undefined;
-  const sections = workers.length === 1 ? sectionsOf(workers[0]!.config) : [];
+  // A multi-Worker App draws each Worker as its own card, holding its own
+  // triggers; a single-Worker App keeps one Bindings panel, as the Fleet card
+  // is its Worker, and its triggers in a column of their own.
+  const queueEdges = workers.length > 1 ? queueEdgesOf(workers) : [];
+  const cards = workers.length > 1 ? workerCardsOf(workers, queueEdges) : undefined;
+  const loops = queueEdges.map(({ from, to, queue }) => ({
+    from: workerWire(from),
+    to: workerWire(to),
+    label: queue,
+  }));
+  const single = workers.length === 1 ? workers[0]!.config : undefined;
+  const sections = single ? sectionsOf(single) : [];
+  const triggers = cards
+    ? []
+    : [
+        {
+          key: "crons",
+          label: "Crons",
+          rows: (single?.crons ?? []).map((cron) => (
+            <TriggerRow key={cron} Icon={Clock} name={cron} />
+          )),
+        },
+        {
+          key: "queues",
+          label: "Queues",
+          rows: (single?.consumers ?? []).map((consumer) => (
+            <TriggerRow
+              key={consumer.queue}
+              Icon={Inbox}
+              name={consumer.queue}
+              note={consumer.dead_letter_queue && `dead letters → ${consumer.dead_letter_queue}`}
+            />
+          )),
+        },
+      ];
   const edges = [
     ...triggers.map(({ key }) => [key, "worker"] as const),
     ...(cards ?? [{ wire: "bindings" }]).map(({ wire }) => ["worker", wire] as const),
@@ -465,22 +611,28 @@ export const BindingsStrip = ({
       }}
       className="overflow-x-auto rounded-[12px] bg-canvas p-6 shadow-frame"
     >
-      <div className="relative mx-auto flex w-max items-start gap-[72px]">
-        <Wires edges={edges} />
-        <div className="flex w-[260px] shrink-0 flex-col gap-3">
-          {triggers.map(({ key, label, rows }) => (
-            <Panel
-              key={key}
-              wire={key}
-              header={label}
-              count={rows.length}
-              open={isOpen(key)}
-              onToggle={() => toggle(key)}
-            >
-              {rows.length > 0 ? rows : <Empty>None</Empty>}
-            </Panel>
-          ))}
-        </div>
+      <div
+        // Room on the right for the brackets between Worker cards and their labels.
+        style={{ paddingRight: loops.length > 0 ? LOOP_OUT + loops.length * LOOP_STEP : 0 }}
+        className="relative mx-auto flex w-max items-start gap-[72px]"
+      >
+        <Wires edges={edges} loops={loops} />
+        {triggers.length > 0 && (
+          <div className="flex w-[260px] shrink-0 flex-col gap-3">
+            {triggers.map(({ key, label, rows }) => (
+              <Panel
+                key={key}
+                wire={key}
+                header={label}
+                count={rows.length}
+                open={isOpen(key)}
+                onToggle={() => toggle(key)}
+              >
+                {rows.length > 0 ? rows : <Empty>None</Empty>}
+              </Panel>
+            ))}
+          </div>
+        )}
         <FleetCard app={app} label={cards ? "Fleet" : "Worker"} />
         <div className="flex w-[340px] shrink-0 flex-col gap-3">
           {notice && (

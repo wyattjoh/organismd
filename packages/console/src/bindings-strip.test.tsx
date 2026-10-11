@@ -110,13 +110,16 @@ test("a routed App renders one card per Worker, holding that Worker's own bindin
   expect(cards["Worker store-4b7e"]).toEqual([
     "store-4b7e",
     "Primary Worker",
-    "5",
+    "6",
+    "Crons",
+    "*/5 * * * *",
     "KV namespace",
     "SESSIONS",
     "store-sessions",
     "Queue producer",
     "MAIL",
     "store-mail",
+    "to store-email",
     "Assets",
     "ASSETS",
     "static assets",
@@ -146,7 +149,12 @@ test("a routed App renders one card per Worker, holding that Worker's own bindin
   expect(cards["Worker store-email"]).toEqual([
     "store-email",
     "Co-hosted Worker",
-    "3",
+    "5",
+    "Crons",
+    "0 9 * * *",
+    "Queue consumer",
+    "store-mail",
+    "from store-4b7e · dead letters → store-mail-dlq",
     "R2 bucket",
     "TEMPLATES",
     "store-email-templates",
@@ -158,6 +166,51 @@ test("a routed App renders one card per Worker, holding that Worker's own bindin
   ]);
 });
 
+test("a routed App draws each cron on the Worker that declares it, never on the router", () => {
+  const markup = render("store-4b7e");
+  const cards = regions(markup);
+  expect(cards["Worker store-4b7e"]?.slice(0, 6)).toEqual([
+    "store-4b7e",
+    "Primary Worker",
+    "6",
+    "Crons",
+    "*/5 * * * *",
+    "KV namespace",
+  ]);
+  expect(cards["Worker store-email"]?.slice(0, 5)).toEqual([
+    "store-email",
+    "Co-hosted Worker",
+    "5",
+    "Crons",
+    "0 9 * * *",
+  ]);
+  expect(cards["Worker organism-router"]).not.toContain("Crons");
+  // Each cron shows once, on its Worker; the App has no trigger column.
+  expect(texts(markup).filter((text) => text === "*/5 * * * *")).toHaveLength(1);
+  expect(texts(markup).filter((text) => text === "0 9 * * *")).toHaveLength(1);
+  expect(texts(markup)[0]).toBe("Fleet");
+});
+
+test("a routed App connects a queue's producer to its consumer on another Worker", () => {
+  const cards = regions(render("store-4b7e"));
+  const producer = cards["Worker store-4b7e"]!;
+  const at = producer.indexOf("Queue producer");
+  expect(producer.slice(at, at + 4)).toEqual([
+    "Queue producer",
+    "MAIL",
+    "store-mail",
+    "to store-email",
+  ]);
+  const consumer = cards["Worker store-email"]!;
+  const from = consumer.indexOf("Queue consumer");
+  expect(consumer.slice(from, from + 3)).toEqual([
+    "Queue consumer",
+    "store-mail",
+    "from store-4b7e · dead letters → store-mail-dlq",
+  ]);
+  expect(cards["Worker store-api"]).not.toContain("Queue consumer");
+});
+
 test("a multi-Worker App committed without a router shows every Worker", () => {
   const markup = render("jobs-2d9c");
   const cards = regions(markup);
@@ -165,7 +218,13 @@ test("a multi-Worker App committed without a router shows every Worker", () => {
   expect(cards["Worker jobs-2d9c"]?.slice(0, 2)).toEqual(["jobs-2d9c", "Primary Worker"]);
   expect(cards["Worker jobs-runner"]).toContain("jobs");
   expect(cards["Worker jobs-runner"]).not.toContain("jobs-state");
-  // Until crons move onto their Workers, the App's triggers stay together.
-  expect(texts(markup).slice(0, 4)).toEqual(["Crons", "1", "Queues", "1"]);
-  expect(texts(markup)).toContain("Fleet");
+  expect(cards["Worker jobs-2d9c"]?.slice(3, 5)).toEqual(["Crons", "*/1 * * * *"]);
+  expect(cards["Worker jobs-runner"]).not.toContain("Crons");
+  expect(cards["Worker jobs-runner"]?.slice(3, 6)).toEqual([
+    "Queue consumer",
+    "jobs-pending",
+    "from jobs-2d9c",
+  ]);
+  expect(cards["Worker jobs-2d9c"]).toContain("to jobs-runner");
+  expect(texts(markup)[0]).toBe("Fleet");
 });
