@@ -402,6 +402,7 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
                 {
                     "role": "primary",
                     "script": "shop",
+                    "alias": "api",
                     "artifact": api,
                     "config": staged_config(&api_artifact),
                 },
@@ -418,7 +419,7 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
     // The App's view lists them, without configs.
     let listed = json!([
         { "role": "cohosted", "script": "greeter", "artifact": greeter },
-        { "role": "primary", "script": "shop", "artifact": api },
+        { "role": "primary", "script": "shop", "alias": "api", "artifact": api },
         { "role": "router", "script": "organism-router", "artifact": router },
     ]);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
@@ -498,6 +499,7 @@ fn an_apps_workers_follow_its_last_commit() {
                     {
                         "role": "primary",
                         "script": "shop",
+                        "alias": "api",
                         "artifact": api,
                         "config": staged_config(&api_artifact),
                     },
@@ -505,7 +507,7 @@ fn an_apps_workers_follow_its_last_commit() {
             }),
             json!([
                 { "role": "cohosted", "script": "greeter", "artifact": cohosted },
-                { "role": "primary", "script": "shop", "artifact": api },
+                { "role": "primary", "script": "shop", "alias": "api", "artifact": api },
             ])
         )
     );

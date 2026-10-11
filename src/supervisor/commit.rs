@@ -220,11 +220,17 @@ pub struct WorkerView {
     pub role: WorkerRole,
     /// The script the Worker deployed under.
     pub script: String,
+    /// The Primary Worker's own script, which its stored Artifacts' service
+    /// bindings still name it by, when it differs from the App's name, under
+    /// which it deployed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     pub artifact: String,
 }
 
 /// The Workers of `workers`, the App `name`'s Commit in deploy order, each
-/// with its role and the script it deployed under: the router last when it
+/// with its role and the script it deployed under (and the Primary Worker's
+/// own as its alias): the router last when it
 /// carries the router flag, the Primary Worker the last other one, as
 /// [`worker_scripts`] decides, and every other Worker Co-hosted.
 pub fn worker_views(name: &str, workers: &[CommitWorker]) -> Vec<WorkerView> {
@@ -232,19 +238,21 @@ pub fn worker_views(name: &str, workers: &[CommitWorker]) -> Vec<WorkerView> {
     let last = workers.len().checked_sub(1);
     (workers.iter().enumerate())
         .map(|(index, worker)| {
-            let (role, script) = if worker.router && Some(index) == last {
-                (WorkerRole::Router, ROUTER_SCRIPT.to_string())
+            let (role, script, alias) = if worker.router && Some(index) == last {
+                (WorkerRole::Router, ROUTER_SCRIPT.to_string(), None)
             } else if Some(index) == primary {
-                (WorkerRole::Primary, name.to_string())
+                let alias = (worker.script.clone()).filter(|script| script != name);
+                (WorkerRole::Primary, name.to_string(), alias)
             } else {
                 // A Co-hosted Worker always names its script; see
                 // `worker_scripts`.
                 let script = worker.script.clone().unwrap_or_default();
-                (WorkerRole::Cohosted, script)
+                (WorkerRole::Cohosted, script, None)
             };
             WorkerView {
                 role,
                 script,
+                alias,
                 artifact: worker.artifact.clone(),
             }
         })

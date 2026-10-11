@@ -328,8 +328,8 @@ async fn app_config(
 }
 
 /// Every Worker of the App's last Commit, in deploy order, with its role,
-/// the script it deployed under, its Artifact and that Artifact's config as
-/// stored.
+/// the script it deployed under (and the Primary Worker's own as `alias`),
+/// its Artifact and that Artifact's config as stored.
 async fn app_workers(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
@@ -338,12 +338,9 @@ async fn app_workers(
     respond(committed.map(|committed| {
         let workers: Vec<Value> = (committed.workers.into_iter())
             .map(|(worker, config)| {
-                json!({
-                    "role": worker.role,
-                    "script": worker.script,
-                    "artifact": worker.artifact,
-                    "config": config,
-                })
+                let mut view = json!(worker);
+                view["config"] = config.into();
+                view
             })
             .collect();
         json!({ "app": name, "version": committed.version, "workers": workers })
