@@ -114,22 +114,50 @@ impl From<WorkerEntry> for CommitWorker {
     }
 }
 
-/// The script each of `workers`, the App `name`'s Commit, deploys under:
-/// each Co-hosted Worker the one its App's service bindings reach it by, the
-/// Primary Worker the App's name, so its Prefix and the Durable Objects it
-/// keys by script name stay where they were whether or not a router follows,
-/// and the router, last when there is one, [`ROUTER_SCRIPT`].
+/// Where each of `workers`, the App `name`'s Commit in deploy order,
+/// deploys and the part it plays: the router, last when it carries the
+/// router flag, under [`ROUTER_SCRIPT`]; the Primary Worker, the last other
+/// one, under the App's name, so its Prefix and the Durable Objects it keys
+/// by script name stay where they were whether or not a router follows; and
+/// every other Worker Co-hosted, under the script its App's service bindings
+/// reach it by. [`worker_scripts`] checks a Commit takes this shape.
+fn layout<'a>(
+    name: &'a str,
+    workers: &'a [CommitWorker],
+) -> impl Iterator<Item = (WorkerRole, &'a str)> + 'a {
+    let router = (workers.len().checked_sub(1)).filter(|&last| workers[last].router);
+    let primary = workers.iter().rposition(|worker| !worker.router);
+    (workers.iter().enumerate()).map(move |(index, worker)| {
+        if Some(index) == router {
+            (WorkerRole::Router, ROUTER_SCRIPT)
+        } else if Some(index) == primary {
+            (WorkerRole::Primary, name)
+        } else {
+            // A Co-hosted Worker always names its script; see
+            // `worker_scripts`.
+            (
+                WorkerRole::Cohosted,
+                worker.script.as_deref().unwrap_or_default(),
+            )
+        }
+    })
+}
+
+/// Checks `workers`, the App `name`'s Commit, and returns the script each
+/// deploys under, as [`layout`] places them: a Commit has a Primary Worker,
+/// a router only last, and a distinct, valid script for each Co-hosted
+/// Worker.
 fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<&'a str>, Error> {
-    let (router, workers) = match workers.split_last() {
-        Some((last, workers)) if last.router => (true, workers),
+    let (router, routed) = match workers.split_last() {
+        Some((last, routed)) if last.router => (true, routed),
         _ => (false, workers),
     };
-    let Some((primary, cohosted)) = workers.split_last() else {
+    let Some((primary, cohosted)) = routed.split_last() else {
         return Err(Error::Invalid(
             "artifacts: a Commit takes at least one Worker Artifact besides a router".to_string(),
         ));
     };
-    if let Some(index) = workers.iter().position(|worker| worker.router) {
+    if let Some(index) = routed.iter().position(|worker| worker.router) {
         return Err(Error::Invalid(format!(
             "artifacts[{index}]: only the last Worker of a Commit can be the App's router"
         )));
@@ -139,7 +167,7 @@ fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<
             "artifacts: App {name} is named like the script its router deploys under; choose another App name"
         )));
     }
-    let mut scripts = Vec::with_capacity(cohosted.len() + 2);
+    let mut seen = Vec::with_capacity(cohosted.len());
     for (index, worker) in cohosted.iter().enumerate() {
         let Some(script) = worker.script.as_deref() else {
             return Err(Error::Invalid(format!(
@@ -162,18 +190,14 @@ fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<
                 "{script} is reserved for the App's router"
             )));
         }
-        if scripts.contains(&script) || primary.script.as_deref() == Some(script) {
+        if seen.contains(&script) || primary.script.as_deref() == Some(script) {
             return Err(refused(&format!(
                 "{script} names two Workers of this Commit"
             )));
         }
-        scripts.push(script);
+        seen.push(script);
     }
-    scripts.push(name);
-    if router {
-        scripts.push(ROUTER_SCRIPT);
-    }
-    Ok(scripts)
+    Ok(layout(name, workers).map(|(_, script)| script).collect())
 }
 
 /// The script the Commit of `workers` ends on, which the Fleet's selector
@@ -200,6 +224,54 @@ pub struct CommittedConfig {
     pub artifact: Option<String>,
     /// The Artifact's own celld config, without the vars its Commit added.
     pub config: Option<serde_json::Map<String, Value>>,
+}
+
+/// The part a Worker plays in its App's last Commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerRole {
+    /// The last Worker that isn't the router, deployed under the App's name.
+    Primary,
+    /// Any other Worker, deployed under its own script name.
+    Cohosted,
+    /// The App's router, last, deployed under [`ROUTER_SCRIPT`].
+    Router,
+}
+
+/// One Worker of an App's last Commit, as the App's view lists it.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkerView {
+    pub role: WorkerRole,
+    /// The script the Worker deployed under.
+    pub script: String,
+    /// The Primary Worker's own script, which its stored Artifacts' service
+    /// bindings still name it by, when it differs from the App's name, under
+    /// which it deployed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub artifact: String,
+}
+
+/// The Workers of `workers`, the App `name`'s Commit in deploy order, each
+/// with the role and script [`layout`] gives it, and the Primary Worker's
+/// own script as its alias.
+pub fn worker_views(name: &str, workers: &[CommitWorker]) -> Vec<WorkerView> {
+    (layout(name, workers).zip(workers))
+        .map(|((role, script), worker)| WorkerView {
+            role,
+            script: script.to_string(),
+            alias: (worker.script.clone()).filter(|own| role == WorkerRole::Primary && own != name),
+            artifact: worker.artifact.clone(),
+        })
+        .collect()
+}
+
+/// The Workers an App's last Commit deployed, each with its staged config.
+pub struct CommittedWorkers {
+    pub version: Option<String>,
+    /// In deploy order; empty before any Commit, when the Version was
+    /// adopted from celld, or for a record from before Co-hosted Workers.
+    pub workers: Vec<(WorkerView, serde_json::Map<String, Value>)>,
 }
 
 /// What the Fleet's selector names.
@@ -454,8 +526,9 @@ impl Supervisor {
         workers: &[CommitWorker],
     ) -> Result<Vec<Artifact>, Error> {
         let scripts = worker_scripts(name, workers)?;
-        let primary =
-            (workers.iter().rfind(|worker| !worker.router)).expect("checked by worker_scripts");
+        let primary = (layout(name, workers).zip(workers))
+            .find_map(|((role, _), worker)| (role == WorkerRole::Primary).then_some(worker))
+            .expect("checked by worker_scripts");
         let mut artifacts = Vec::with_capacity(workers.len());
         for worker in workers {
             let artifact = self.load_artifact(&worker.artifact).await?;
@@ -1049,20 +1122,47 @@ impl Supervisor {
                 config: None,
             });
         };
-        let config = match self.load_artifact(&id).await {
-            Ok(staged) => staged.config,
-            Err(Error::NotFound(why)) => {
-                return Err(Error::Internal(anyhow!(
-                    "App {name} recorded Artifact {id}, but {why}"
-                )));
-            }
-            Err(failure) => return Err(failure),
-        };
+        let config = self.recorded_config(name, &id).await?;
         Ok(CommittedConfig {
             version,
             artifact: Some(id),
             config: Some(config),
         })
+    }
+
+    /// Every Worker the App's last Commit deployed, in deploy order, each
+    /// with its staged Artifact's config exactly as stored: not retargeted,
+    /// and without the vars that Commit added.
+    pub async fn committed_workers(&self, name: &str) -> Result<CommittedWorkers, Error> {
+        let (version, views) = self
+            .apps
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|entry| (entry.version.clone(), entry.worker_views()))
+            .ok_or_else(|| not_found(name))?;
+        let mut workers = Vec::with_capacity(views.len());
+        for view in views {
+            let config = self.recorded_config(name, &view.artifact).await?;
+            workers.push((view, config));
+        }
+        Ok(CommittedWorkers { version, workers })
+    }
+
+    /// The config of `id`, an Artifact the App `name`'s record names, which
+    /// must still be staged.
+    async fn recorded_config(
+        &self,
+        name: &str,
+        id: &str,
+    ) -> Result<serde_json::Map<String, Value>, Error> {
+        match self.load_artifact(id).await {
+            Ok(staged) => Ok(staged.config),
+            Err(Error::NotFound(why)) => Err(Error::Internal(anyhow!(
+                "App {name} recorded Artifact {id}, but {why}"
+            ))),
+            Err(failure) => Err(failure),
+        }
     }
 
     async fn load_artifact(&self, id: &str) -> Result<Artifact, Error> {

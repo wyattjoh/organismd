@@ -3,8 +3,8 @@ import react from "@vitejs/plugin-react";
 import * as Effect from "effect/Effect";
 import { defineConfig, type Plugin } from "vite";
 import { WebSocketServer } from "ws";
-import { publicAppConfig, publicStatus, snapshotFrame } from "./src/api.ts";
-import { fixtureCommittedConfig, fixtureStatus } from "./src/fixture.ts";
+import { publicAppWorkers, publicStatus, snapshotFrame } from "./src/api.ts";
+import { fixtureCommittedWorkers, fixtureStatus } from "./src/fixture.ts";
 
 /**
  * Serves the production WebSocket protocol from fixtures during vite dev,
@@ -20,10 +20,10 @@ const fixtureFeed = (): Plugin => ({
         status,
         Object.fromEntries(
           status.apps.map((app) => {
-            const committed = fixtureCommittedConfig(app.name);
+            const committed = fixtureCommittedWorkers(app.name);
             return [
               app.name,
-              committed === undefined ? null : Effect.runSync(publicAppConfig(committed)),
+              committed === undefined ? null : Effect.runSync(publicAppWorkers(committed)),
             ];
           }),
         ),

@@ -22,7 +22,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
@@ -55,6 +55,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
         )
         .route("/apps/{name}/commit", post(commit))
         .route("/apps/{name}/config", get(app_config))
+        .route("/apps/{name}/workers", get(app_workers))
         .route("/apps/{name}/celld", post(run_celld))
         .route(
             "/artifacts",
@@ -324,6 +325,41 @@ async fn app_config(
             "config": committed.config,
         })
     }))
+}
+
+/// Every Worker of the App's last Commit, in deploy order, with its role,
+/// the script it deployed under (and the Primary Worker's own as `alias`),
+/// its Artifact and that Artifact's config as stored.
+async fn app_workers(
+    State(supervisor): State<Arc<Supervisor>>,
+    Path(name): Path<String>,
+) -> Response {
+    let committed = supervisor.committed_workers(&name).await;
+    respond(committed.map(|committed| {
+        AppWorkers {
+            app: name,
+            version: committed.version,
+            workers: (committed.workers.into_iter())
+                .map(|(view, config)| CommittedWorker { view, config })
+                .collect(),
+        }
+    }))
+}
+
+/// `GET /apps/{name}/workers`'s body.
+#[derive(Serialize)]
+struct AppWorkers {
+    app: String,
+    version: Option<String>,
+    workers: Vec<CommittedWorker>,
+}
+
+/// One Worker of [`AppWorkers`]: its view and its Artifact's config.
+#[derive(Serialize)]
+struct CommittedWorker {
+    #[serde(flatten)]
+    view: supervisor::WorkerView,
+    config: serde_json::Map<String, Value>,
 }
 
 async fn update_app(

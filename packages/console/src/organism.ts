@@ -8,10 +8,10 @@ import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
-import { CommittedConfig } from "./config.ts";
+import { CommittedWorkers } from "./config.ts";
 
 /**
- * A client for organismd's `GET /events` and `GET /apps/{name}/config`.
+ * A client for organismd's `GET /events` and `GET /apps/{name}/workers`.
  */
 export const Organism = Effect.sync(() => {
   // Resolve at request time from the Worker's explicit env bindings, not
@@ -44,13 +44,16 @@ export const Organism = Effect.sync(() => {
           ),
         );
       }).pipe(Effect.scoped),
-    /** An App's committed config, or `undefined` when no such App exists. */
-    config: (name: string) =>
+    /**
+     * Every Worker of an App's last Commit with its config, or `undefined`
+     * when no such App exists.
+     */
+    workers: (name: string) =>
       Effect.gen(function* () {
-        const response = yield* (yield* client).get(`/apps/${encodeURIComponent(name)}/config`);
+        const response = yield* (yield* client).get(`/apps/${encodeURIComponent(name)}/workers`);
         if (response.status === 404) return undefined;
         const ok = yield* HttpClientResponse.filterStatusOk(response);
-        return yield* Schema.decodeUnknownEffect(CommittedConfig)(yield* ok.json);
+        return yield* Schema.decodeUnknownEffect(CommittedWorkers)(yield* ok.json);
       }).pipe(Effect.timeout("10 seconds")),
   };
 });

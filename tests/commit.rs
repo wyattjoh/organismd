@@ -5,7 +5,11 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, Harness, counter, greeter, http_get, signal, try_http_get, wait_until};
+use age::secrecy::ExposeSecret as _;
+use harness::{
+    Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, signal, try_http_get,
+    wait_until,
+};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -326,6 +330,218 @@ fn an_apps_config_is_its_committed_artifacts() {
     assert_eq!(body["version"], version, "{body}");
     assert_eq!(body["artifact"], new.as_str(), "{body}");
     assert_eq!(body["config"]["vars"]["GREETING"], "hello v2");
+}
+
+/// A daemon with a secrets broker, so a Commit can issue its Deployment an
+/// App token.
+fn brokered(harness: &Harness, bucket: &TestBucket) -> Daemon {
+    let identity = age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string();
+    harness.daemon_with(
+        bucket,
+        DaemonConfig {
+            secrets_identity: Some(identity),
+            ..DaemonConfig::default()
+        },
+    )
+}
+
+/// An Artifact's config as it was staged.
+fn staged_config(artifact: &Value) -> Value {
+    artifact["config"].clone()
+}
+
+#[test]
+fn a_routed_apps_workers_are_its_committed_artifacts() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = brokered(&harness, &bucket);
+    daemon.create_app("shop");
+
+    let greeter_artifact = cohosted_greeter("hello");
+    let api_artifact = caller();
+    let router_artifact = router();
+    let greeter = daemon.stage(greeter_artifact.clone());
+    let api = daemon.stage(api_artifact.clone());
+    let router = daemon.stage(router_artifact.clone());
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "artifacts": [
+                { "artifact": greeter, "script": "greeter" },
+                { "artifact": api, "script": "api" },
+                { "artifact": router, "router": true },
+            ],
+            "vars": { "ADDED": "by the Commit" },
+            "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
+        })),
+    );
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    let version = body["version"].as_str().expect("the version is a string");
+
+    // Every Worker, in deploy order, with its config exactly as staged: no
+    // vars the Commit added, no App token, and service bindings not
+    // retargeted at the App.
+    let (status, body) = daemon.request("GET", "/apps/shop/workers", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "app": "shop",
+            "version": version,
+            "workers": [
+                {
+                    "role": "cohosted",
+                    "script": "greeter",
+                    "artifact": greeter,
+                    "config": staged_config(&greeter_artifact),
+                },
+                {
+                    "role": "primary",
+                    "script": "shop",
+                    "alias": "api",
+                    "artifact": api,
+                    "config": staged_config(&api_artifact),
+                },
+                {
+                    "role": "router",
+                    "script": "organism-router",
+                    "artifact": router,
+                    "config": staged_config(&router_artifact),
+                },
+            ],
+        })
+    );
+
+    // The App's view lists them, without configs.
+    let listed = json!([
+        { "role": "cohosted", "script": "greeter", "artifact": greeter },
+        { "role": "primary", "script": "shop", "alias": "api", "artifact": api },
+        { "role": "router", "script": "organism-router", "artifact": router },
+    ]);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["workers"], listed, "{app}");
+    let (_, status) = daemon.request("GET", "/status", None);
+    let shop = (status["apps"].as_array().unwrap().iter())
+        .find(|app| app["name"] == "shop")
+        .expect("status lists the App");
+    assert_eq!(shop["workers"], listed, "{status}");
+
+    // The config endpoint still answers with the Artifact deployed last.
+    let (status, body) = daemon.request("GET", "/apps/shop/config", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "app": "shop",
+            "version": version,
+            "artifact": router,
+            "config": staged_config(&router_artifact),
+        })
+    );
+}
+
+#[test]
+fn an_apps_workers_follow_its_last_commit() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = harness.daemon(&bucket);
+    first.create_app("shop");
+    let workers = |daemon: &Daemon| {
+        let (status, body) = daemon.request("GET", "/apps/shop/workers", None);
+        assert_eq!(status, 200, "{body}");
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        (body, app["workers"].clone())
+    };
+
+    let (status, body) = first.request("GET", "/apps/missing/workers", None);
+    assert_eq!(status, 404, "{body}");
+    // Nothing is recorded before the first Commit.
+    assert_eq!(
+        workers(&first),
+        (
+            json!({ "app": "shop", "version": null, "workers": [] }),
+            json!([])
+        )
+    );
+
+    // Without a router, the Primary Worker is last.
+    let greeter_artifact = cohosted_greeter("hello");
+    let api_artifact = caller();
+    let cohosted = first.stage(greeter_artifact.clone());
+    let api = first.stage(api_artifact.clone());
+    let (status, body) = first.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({ "artifacts": [
+            { "artifact": cohosted, "script": "greeter" },
+            { "artifact": api, "script": "api" },
+        ] })),
+    );
+    assert_eq!(status, 200, "commit: {body}\n{}", first.logs());
+    let version = body["version"].as_str().unwrap().to_string();
+    assert_eq!(
+        workers(&first),
+        (
+            json!({
+                "app": "shop",
+                "version": version,
+                "workers": [
+                    {
+                        "role": "cohosted",
+                        "script": "greeter",
+                        "artifact": cohosted,
+                        "config": staged_config(&greeter_artifact),
+                    },
+                    {
+                        "role": "primary",
+                        "script": "shop",
+                        "alias": "api",
+                        "artifact": api,
+                        "config": staged_config(&api_artifact),
+                    },
+                ],
+            }),
+            json!([
+                { "role": "cohosted", "script": "greeter", "artifact": cohosted },
+                { "role": "primary", "script": "shop", "alias": "api", "artifact": api },
+            ])
+        )
+    );
+
+    // A single Worker, sent as a bare Artifact id, is the Primary Worker.
+    let single_artifact = greeter("single");
+    let single = first.stage(single_artifact.clone());
+    let version = commit(&first, "shop", &single);
+    assert_eq!(
+        workers(&first),
+        (
+            json!({
+                "app": "shop",
+                "version": version,
+                "workers": [{
+                    "role": "primary",
+                    "script": "shop",
+                    "artifact": single,
+                    "config": staged_config(&single_artifact),
+                }],
+            }),
+            json!([{ "role": "primary", "script": "shop", "artifact": single }])
+        )
+    );
+    first.stop();
+
+    // A Version adopted from celld has no recorded Workers.
+    harness.celld_deploy(&bucket, "shop", json!({}));
+    let second = harness.daemon(&bucket);
+    let (body, listed) = workers(&second);
+    assert_ne!(body["version"], version.as_str(), "{body}");
+    assert!(body["version"].is_string(), "{body}");
+    assert_eq!(body["workers"], json!([]), "{body}");
+    assert_eq!(listed, json!([]));
 }
 
 #[test]

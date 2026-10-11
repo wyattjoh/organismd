@@ -27,8 +27,8 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
                 .pipe(Effect.provide(context)),
               { signal },
             ),
-          config: (app, signal) =>
-            Effect.runPromise(organism.config(app).pipe(Effect.provide(context)), { signal }),
+          workers: (app, signal) =>
+            Effect.runPromise(organism.workers(app).pipe(Effect.provide(context)), { signal }),
         },
         (work) => state.raw.waitUntil(work),
         (error) => console.error("Console event stream failed", error),

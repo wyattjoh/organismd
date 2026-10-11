@@ -93,7 +93,7 @@ test(
       for (const client of [first, second]) {
         const message = await client.next((message) => message.type === "snapshot");
         if (message.type !== "snapshot") throw new Error("expected snapshot");
-        expect(message.configs[name]?.durableObjects).toContainEqual({
+        expect(message.workers[name]?.workers[0]?.config.durableObjects).toContainEqual({
           name: "ConsoleLive",
           class_name: "ConsoleLive",
         });

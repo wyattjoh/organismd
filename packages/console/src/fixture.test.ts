@@ -3,8 +3,10 @@ import * as Schema from "effect/Schema";
 import { createServer } from "vite";
 import { ServerMessage } from "./messages.ts";
 
+type ServerMessage = typeof ServerMessage.Type;
+
 const receive = (socket: WebSocket) =>
-  new Promise<unknown>((resolve, reject) => {
+  new Promise<ServerMessage>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error("fixture WebSocket timed out")), 5_000);
     socket.onmessage = (event) => {
       clearTimeout(timeout);
@@ -30,11 +32,19 @@ test("vite fixtures speak the production snapshot protocol over WebSockets", asy
       throw new Error("no dev server");
     socket = new WebSocket(`ws://127.0.0.1:${address.port}/api/live`);
     const message = await receive(socket);
-    expect(message).toMatchObject({
-      type: "snapshot",
-      status: { apps: expect.any(Array) },
-      configs: expect.any(Object),
-    });
+    // Decoding already validated the frame against the message schema.
+    if (message.type !== "snapshot") throw new Error("expected snapshot");
+    const { workers } = message;
+    expect(workers["store-4b7e"]?.workers.map((worker) => worker.role)).toEqual([
+      "cohosted",
+      "cohosted",
+      "primary",
+      "router",
+    ]);
+    expect(workers["jobs-2d9c"]?.workers.map((worker) => worker.role)).toEqual([
+      "cohosted",
+      "primary",
+    ]);
     const serialized = JSON.stringify(message);
     expect(serialized).not.toContain('"managedBy"');
     expect(serialized).not.toContain('"owner"');

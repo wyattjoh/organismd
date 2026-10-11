@@ -1,14 +1,16 @@
 import * as Schema from "effect/Schema";
-import { AppConfig } from "./config.ts";
+import { AppWorkers } from "./config.ts";
 import { Status } from "./status.ts";
 
 /**
- * A complete public snapshot, replacing all previous status and configs.
+ * A complete public snapshot, replacing all previous status and Workers:
+ * `workers` holds each App's public Workers by App name, or `null` when it
+ * has none committed.
  */
 export const Snapshot = Schema.Struct({
   type: Schema.Literal("snapshot"),
   status: Status,
-  configs: Schema.Record(Schema.String, Schema.NullOr(AppConfig)),
+  workers: Schema.Record(Schema.String, Schema.NullOr(AppWorkers)),
 });
 
 /**

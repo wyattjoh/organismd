@@ -1,8 +1,9 @@
 // The public shape of an App's committed config: what organismd's
-// `GET /apps/{name}/config` returns from the App's last Commit's Artifact,
-// projected so var and secret values never leave the Worker. The public view
-// carries their names only.
+// `GET /apps/{name}/workers` returns from each Worker's Artifact of the App's
+// last Commit, projected so var and secret values never leave the Worker. The
+// public view carries their names only.
 import * as Schema from "effect/Schema";
+import { WorkerView } from "./status.ts";
 
 /**
  * A KV, D1 or R2 binding: the name the Worker reads and the resource it names.
@@ -41,6 +42,16 @@ export const ContainerEntry = Schema.Struct({
 });
 
 /**
+ * A service binding: the name the Worker reads, the script it reaches and,
+ * when it calls a named export, that entrypoint.
+ */
+export const ServiceBinding = Schema.Struct({
+  binding: Schema.String,
+  service: Schema.String,
+  entrypoint: Schema.optionalKey(Schema.String),
+});
+
+/**
  * What the console may show of an App's committed config.
  */
 export const AppConfig = Schema.Struct({
@@ -53,6 +64,7 @@ export const AppConfig = Schema.Struct({
   producers: Schema.Array(DataBinding),
   consumers: Schema.Array(QueueConsumer),
   durableObjects: Schema.Array(DurableObjectBinding),
+  services: Schema.Array(ServiceBinding),
   containers: Schema.Array(ContainerEntry),
   migrations: Schema.Array(Schema.String),
   crons: Schema.Array(Schema.String),
@@ -68,23 +80,61 @@ export const AppConfig = Schema.Struct({
 export type AppConfig = typeof AppConfig.Type;
 
 /**
- * organismd's `GET /apps/{name}/config` body. `artifact` and `config` are
- * `null` before the App's first Commit, or once it adopted a Version celld
- * served without one.
+ * One Worker of an App's last Commit with what the console may show of its
+ * config.
  */
-export const CommittedConfig = Schema.Struct({
-  app: Schema.String,
-  version: Schema.NullOr(Schema.String),
-  artifact: Schema.NullOr(Schema.String),
-  config: Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown)),
+export const WorkerConfig = Schema.Struct({
+  ...WorkerView.fields,
+  config: AppConfig,
 });
 
 /**
- * Decoded type of {@link CommittedConfig}.
+ * Decoded type of {@link WorkerConfig}.
  */
-export type CommittedConfig = typeof CommittedConfig.Type;
+export type WorkerConfig = typeof WorkerConfig.Type;
 
-const RESERVED_PREFIX = "__ORGANISM_";
+/**
+ * What the console may show of every Worker of an App's last Commit, in
+ * deploy order. A single-Worker App has one, its Primary Worker.
+ */
+export const AppWorkers = Schema.Struct({
+  app: Schema.String,
+  version: Schema.String,
+  workers: Schema.Array(WorkerConfig),
+});
+
+/**
+ * Decoded type of {@link AppWorkers}.
+ */
+export type AppWorkers = typeof AppWorkers.Type;
+
+/**
+ * organismd's `GET /apps/{name}/workers` body: every Worker of the App's
+ * last Commit in deploy order, each with its Artifact's raw `config`.
+ * `workers` is empty before the App's first Commit, or once it adopted a
+ * Version celld served without one.
+ */
+export const CommittedWorkers = Schema.Struct({
+  app: Schema.String,
+  version: Schema.NullOr(Schema.String),
+  workers: Schema.Array(
+    Schema.Struct({
+      ...WorkerConfig.fields,
+      config: Schema.Record(Schema.String, Schema.Unknown),
+    }),
+  ),
+});
+
+/**
+ * Decoded type of {@link CommittedWorkers}.
+ */
+export type CommittedWorkers = typeof CommittedWorkers.Type;
+
+/**
+ * The prefix of every var and binding name organism reserves for itself,
+ * which the console never shows as the App's own.
+ */
+export const RESERVED_PREFIX = "__ORGANISM_";
 const JSON_VAR_PREFIX = `${RESERVED_PREFIX}JSON_`;
 const SECRET_NAMES_VAR = `${RESERVED_PREFIX}SECRET_NAMES`;
 
@@ -121,6 +171,11 @@ export const publicConfig = (
     })),
     consumers: config.queues?.consumers ?? [],
     durableObjects: config.durable_objects?.bindings ?? [],
+    services: (config.services ?? []).map((e: Raw) => ({
+      binding: e.binding,
+      service: e.service,
+      ...(e.entrypoint === undefined ? {} : { entrypoint: e.entrypoint }),
+    })),
     containers: config.containers ?? [],
     migrations: (config.migrations ?? []).map((m: Raw) => m.tag),
     crons: config.triggers?.crons ?? [],
