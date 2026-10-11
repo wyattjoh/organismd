@@ -148,6 +148,12 @@ describe("bindingConfig", () => {
     });
   });
 
+  test("translates a Dynamic Worker loader into its binding name alone", () => {
+    const bound = [row("Loader", { type: "worker_loader", name: "LOADER" })];
+    expect(refusal(bound)).toBeUndefined();
+    expect(bindingConfig(bound, "shop")).toEqual({ worker_loaders: [{ binding: "LOADER" }] });
+  });
+
   test("is empty for a Worker without bindings", () => {
     expect(bindingConfig([], "shop")).toEqual({});
     expect(bindingConfig([{ sid: "Cron", data: { crons: ["* * * * *"] } }], "shop")).toEqual({});

@@ -117,6 +117,25 @@ describe("a Worker using the stock data bindings", () => {
 });
 
 test(
+  "loads a Dynamic Worker through a Worker Loader binding",
+  async () => {
+    const loader = stack({
+      "alchemy.run.ts": stackSource({
+        workerProps: "env: { LOADER: Cloudflare.Workers.WorkerLoader() },",
+      }),
+      "worker.ts": fixture("loader-worker.ts"),
+    });
+    try {
+      expectSuccess("alchemy deploy", await loader.deploy());
+      expect(await serve(loader.stage, "/")).toEqual({ status: 200, body: "sum 5050" });
+    } finally {
+      await loader.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test(
   "warns when one data resource is bound from more than one App",
   async () => {
     const secondWorker = bindingsWorker.replace('"Api"', '"AdminApi"');

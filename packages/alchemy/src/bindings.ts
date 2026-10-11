@@ -237,6 +237,7 @@ export const refusalOf = (
     }
     if (
       type !== "service" &&
+      type !== "worker_loader" &&
       !DATA_BINDING_TYPES.has(type) &&
       !ENV_BINDING_TYPES.has(type) &&
       type !== "durable_object_namespace"
@@ -325,6 +326,10 @@ const celldEntry = (item: Item): Record<string, unknown> => {
         service: item.service,
         ...(item.entrypoint === undefined ? {} : { entrypoint: item.entrypoint }),
       };
+    // A Dynamic Worker loader runs the code it loads in-process, in an
+    // isolate of its own with no bindings but the ones the loader passes.
+    case "worker_loader":
+      return { binding: item.name };
     default:
       return Object.fromEntries(
         Object.entries(item).filter(([key]) => !ALCHEMY_ONLY_KEYS.has(key)),
@@ -373,7 +378,7 @@ const containerEntries = (rows: readonly BindingRow[]) => {
 /**
  * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
  * databases, R2 buckets, Queue producers and consumers, service bindings to
- * the App's other Workers, and the
+ * the App's other Workers, Dynamic Worker loaders, and the
  * Durable Object namespaces it hosts, each of whose classes a migration
  * creates as SQLite-backed, and the containers those classes run. Assumes {@link refusalOf} found nothing and every
  * value is resolved.
@@ -412,6 +417,7 @@ export const bindingConfig = (
     queues,
     durable_objects: durableObjects.length > 0 ? { bindings: durableObjects } : undefined,
     services: entries("service"),
+    worker_loaders: entries("worker_loader"),
     containers: containerEntries(rows),
     // celld keeps no migration history of its own, so each class gets the
     // step that creates it, every time.

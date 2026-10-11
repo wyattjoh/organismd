@@ -32,6 +32,10 @@ Use stock Alchemy Workers bindings for KV, D1, R2, Queue producers/consumers, an
 - Durable Object classes must be hosted by the Worker binding them. Cross-Worker classes (`Counter.from(WorkerA)`), two Workers of one App hosting the same class, and class renames/deletes/transfers are refused.
 - Keep the application's scheduled handlers and stock cron declarations on any Worker. In an App with more than one Worker, the generated router declares every Worker's crons and runs each on every Worker declaring it, two Workers with one expression both; a Worker can't export or bind an entrypoint named `__OrganismScheduled`, which organism reserves for this.
 
+## Dynamic Workers
+
+Bind a Worker Loader with `LOADER: Cloudflare.Workers.WorkerLoader()` in `Cloudflare.Worker`'s `env`; the provider emits it as a celld `worker_loaders` entry. `env.LOADER.get(id, getCode)` and `env.LOADER.load(code)` compile the code into a separate V8 isolate in the same process as the loader, on the same Node. The loaded Worker has no bindings of its own (no data bindings, vars, secrets or loader): it reaches only the `env` its `WorkerCode` passes, and capability calls run back in the loader's isolate. The isolate is not a kernel boundary.
+
 ## Service bindings and Co-hosted Workers
 
 A Worker bound from the Primary Worker, with `Cloudflare.Workers.bindWorker(Greeter)`, `Cloudflare.Workers.Fetch`, or a Worker in an async Worker's `env` (`GREETER: greeter`, or `Cloudflare.WorkerEntrypoint(greeter, "Named")` for a named `WorkerEntrypoint`), deploys into the same App as a Co-hosted Worker, transitively. Fetch and RPC work as on Cloudflare; only plain data crosses an RPC call (no stubs, functions, `RpcTarget` or streams), and entrypoint `props` are refused. Co-hosted Workers share the App's Node, Prefix, data bindings and Brokered secrets: a KV, D1, R2 or Queue bound from two of its Workers is one dataset, and two Workers may share a secret name only with one value.
