@@ -6,7 +6,7 @@ mod change;
 mod commit;
 mod containers;
 mod events;
-pub use commit::{CommitSecrets, CommitWorker};
+pub use commit::{CommitSecrets, CommitWorker, WorkerView};
 mod resources;
 mod status;
 
@@ -264,6 +264,9 @@ pub struct AppView {
     /// The Artifact that Commit deployed; `null` when the Version was
     /// adopted from celld, so organismd can't say.
     pub artifact: Option<String>,
+    /// Every Worker of the App's last Commit, in deploy order, without
+    /// configs; empty when nothing is recorded, as for an adopted Version.
+    pub workers: Vec<WorkerView>,
     /// The public port of the App's Node, which its Tailscale Service
     /// proxies to on loopback and an external ingress follows.
     pub port: u16,
@@ -2131,6 +2134,13 @@ impl Entry {
         }
     }
 
+    /// The Workers its last Commit deployed, as recorded in `deployed`.
+    fn worker_views(&self) -> Vec<WorkerView> {
+        (self.deployed.as_ref())
+            .map(|deployed| commit::worker_views(&self.app.name, &deployed.workers))
+            .unwrap_or_default()
+    }
+
     fn view(&self) -> AppView {
         let (next_cleanup_retry, cleanup_retry_remaining_ms) = self
             .next_cleanup_retry
@@ -2164,6 +2174,7 @@ impl Entry {
             rollback_error: self.rollback_error.clone(),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
+            workers: self.worker_views(),
             port: self.public_port(),
             nodes: self
                 .nodes()

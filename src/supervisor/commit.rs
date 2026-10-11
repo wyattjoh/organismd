@@ -202,6 +202,63 @@ pub struct CommittedConfig {
     pub config: Option<serde_json::Map<String, Value>>,
 }
 
+/// The part a Worker plays in its App's last Commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerRole {
+    /// The last Worker that isn't the router, deployed under the App's name.
+    Primary,
+    /// Any other Worker, deployed under its own script name.
+    Cohosted,
+    /// The App's router, last, deployed under [`ROUTER_SCRIPT`].
+    Router,
+}
+
+/// One Worker of an App's last Commit, as the App's view lists it.
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkerView {
+    pub role: WorkerRole,
+    /// The script the Worker deployed under.
+    pub script: String,
+    pub artifact: String,
+}
+
+/// The Workers of `workers`, the App `name`'s Commit in deploy order, each
+/// with its role and the script it deployed under: the router last when it
+/// carries the router flag, the Primary Worker the last other one, as
+/// [`worker_scripts`] decides, and every other Worker Co-hosted.
+pub fn worker_views(name: &str, workers: &[CommitWorker]) -> Vec<WorkerView> {
+    let primary = workers.iter().rposition(|worker| !worker.router);
+    let last = workers.len().checked_sub(1);
+    (workers.iter().enumerate())
+        .map(|(index, worker)| {
+            let (role, script) = if worker.router && Some(index) == last {
+                (WorkerRole::Router, ROUTER_SCRIPT.to_string())
+            } else if Some(index) == primary {
+                (WorkerRole::Primary, name.to_string())
+            } else {
+                // A Co-hosted Worker always names its script; see
+                // `worker_scripts`.
+                let script = worker.script.clone().unwrap_or_default();
+                (WorkerRole::Cohosted, script)
+            };
+            WorkerView {
+                role,
+                script,
+                artifact: worker.artifact.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The Workers an App's last Commit deployed, each with its staged config.
+pub struct CommittedWorkers {
+    pub version: Option<String>,
+    /// In deploy order; empty before any Commit, when the Version was
+    /// adopted from celld, or for a record from before Co-hosted Workers.
+    pub workers: Vec<(WorkerView, serde_json::Map<String, Value>)>,
+}
+
 /// What the Fleet's selector names.
 struct Selector {
     version: String,
@@ -1049,20 +1106,47 @@ impl Supervisor {
                 config: None,
             });
         };
-        let config = match self.load_artifact(&id).await {
-            Ok(staged) => staged.config,
-            Err(Error::NotFound(why)) => {
-                return Err(Error::Internal(anyhow!(
-                    "App {name} recorded Artifact {id}, but {why}"
-                )));
-            }
-            Err(failure) => return Err(failure),
-        };
+        let config = self.recorded_config(name, &id).await?;
         Ok(CommittedConfig {
             version,
             artifact: Some(id),
             config: Some(config),
         })
+    }
+
+    /// Every Worker the App's last Commit deployed, in deploy order, each
+    /// with its staged Artifact's config exactly as stored: not retargeted,
+    /// and without the vars that Commit added.
+    pub async fn committed_workers(&self, name: &str) -> Result<CommittedWorkers, Error> {
+        let (version, views) = self
+            .apps
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|entry| (entry.version.clone(), entry.worker_views()))
+            .ok_or_else(|| not_found(name))?;
+        let mut workers = Vec::with_capacity(views.len());
+        for view in views {
+            let config = self.recorded_config(name, &view.artifact).await?;
+            workers.push((view, config));
+        }
+        Ok(CommittedWorkers { version, workers })
+    }
+
+    /// The config of `id`, an Artifact the App `name`'s record names, which
+    /// must still be staged.
+    async fn recorded_config(
+        &self,
+        name: &str,
+        id: &str,
+    ) -> Result<serde_json::Map<String, Value>, Error> {
+        match self.load_artifact(id).await {
+            Ok(staged) => Ok(staged.config),
+            Err(Error::NotFound(why)) => Err(Error::Internal(anyhow!(
+                "App {name} recorded Artifact {id}, but {why}"
+            ))),
+            Err(failure) => Err(failure),
+        }
     }
 
     async fn load_artifact(&self, id: &str) -> Result<Artifact, Error> {
