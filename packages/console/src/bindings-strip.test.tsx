@@ -14,7 +14,7 @@ const render = (name: string) => {
   return renderToStaticMarkup(
     <BindingsStrip
       app={app}
-      config={{ isPending: false, isError: false, data, error: undefined }}
+      workers={{ isPending: false, isError: false, data, error: undefined }}
     />,
   );
 };
@@ -105,7 +105,7 @@ test("a routed App renders one card per Worker, holding that Worker's own bindin
     "Router",
     "Infrastructure",
     "2",
-    "Routes",
+    "Worker Services",
     "Primary Worker",
     "store-4b7e",
     "Worker Service",
@@ -262,19 +262,19 @@ test("a routed App labels each service binding between its Workers, with its ent
   ]);
 });
 
-test("a routed App's router routes to the Primary Worker and its Worker Services, as infrastructure", () => {
+test("a routed App's router sends requests to the Primary Worker and its Worker Services, as infrastructure", () => {
   const markup = render("store-4b7e");
   const router = regions(markup)["Worker organism-router"];
   expect(router?.slice(0, 4)).toEqual(["organism-router", "Router", "Infrastructure", "2"]);
   // The router names the Primary Worker by its own script, its alias.
-  expect(section(router, "Routes", 4)).toEqual([
-    "Routes",
+  expect(section(router, "Worker Services", 4)).toEqual([
+    "Worker Services",
     "Primary Worker",
     "store-4b7e",
     "Worker Service",
     "store-api",
   ]);
-  // A Co-hosted Worker reached only by another Worker has no route, and the
+  // A Co-hosted Worker reached only by another Worker has no Worker Service, and the
   // router's reserved bindings are never shown as the App's own.
   expect(router).not.toContain("store-email");
   expect(router).not.toContain("Service binding");

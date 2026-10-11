@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import { publicAppWorkers, publicStatus, snapshotFrame } from "./api.ts";
 import type { CommittedWorkers } from "./config.ts";
-import type { AppStatus } from "./status.ts";
+import { sameArtifacts, workerArtifacts, type AppStatus } from "./status.ts";
 import type { FeedError, Snapshot } from "./messages.ts";
 
 /**
@@ -27,29 +27,24 @@ const failure = JSON.stringify({
 
 // An App's public Workers, kept until its Worker list or deleting state
 // changes.
-type CachedConfig = {
+type CachedWorkers = {
   key: string;
-  config: Snapshot["configs"][string];
+  workers: Snapshot["workers"][string];
 };
 
 // What an App's public Workers depend on: its Workers' Artifacts in deploy
 // order, and whether it is deleting. Its Version can't tell, since a Commit
 // changing only a Co-hosted Worker may leave the served Version unchanged.
-const cacheKey = (app: AppStatus) =>
-  JSON.stringify([app.workers.map((worker) => worker.artifact), app.deleting]);
+const cacheKey = (app: AppStatus) => JSON.stringify([workerArtifacts(app.workers), app.deleting]);
 
 // Whether organismd answered the Workers this status snapshot lists.
 const sameWorkers = (committed: CommittedWorkers, app: AppStatus) =>
   committed.app === app.name &&
-  committed.workers.length === app.workers.length &&
-  committed.workers.every((worker, index) => {
-    const listed = app.workers[index];
-    return (
-      worker.artifact === listed?.artifact &&
-      worker.script === listed.script &&
-      worker.role === listed.role
-    );
-  });
+  sameArtifacts(committed.workers, app.workers) &&
+  committed.workers.every(
+    (worker, index) =>
+      worker.script === app.workers[index]?.script && worker.role === app.workers[index]?.role,
+  );
 
 /**
  * Fans one upstream event connection out to every viewer. Retains only
@@ -64,7 +59,7 @@ export const createFeed = (
 ) => {
   const viewers = new Set<Viewer>();
   let latest: string | undefined;
-  let configs = new Map<string, CachedConfig>();
+  let cache = new Map<string, CachedWorkers>();
   let controller: AbortController | undefined;
 
   const remove = (viewer: Viewer) => {
@@ -73,7 +68,7 @@ export const createFeed = (
     controller?.abort();
     controller = undefined;
     latest = undefined;
-    configs.clear();
+    cache.clear();
   };
 
   const send = (viewer: Viewer, message: string) => {
@@ -99,10 +94,10 @@ export const createFeed = (
       try {
         await source.watch(async (raw) => {
           const status = await Effect.runPromise(publicStatus(raw), { signal: active.signal });
-          const next = new Map<string, CachedConfig>();
+          const next = new Map<string, CachedWorkers>();
           for (const app of status.apps) {
             const key = cacheKey(app);
-            const cached = configs.get(app.name);
+            const cached = cache.get(app.name);
             if (cached?.key === key) {
               next.set(app.name, cached);
               continue;
@@ -111,20 +106,23 @@ export const createFeed = (
             const committed = live ? await source.workers(app.name, active.signal) : undefined;
             // A Commit or delete may have overtaken this status snapshot.
             // Reconnect for a current snapshot instead of caching mismatched data.
+            // This deliberately compares the Worker list, not the Version: the
+            // frame's `version` comes from the `/workers` body itself, and a
+            // Commit changing only a Co-hosted Worker may keep the Version.
             if (live && (committed === undefined || !sameWorkers(committed, app))) {
               throw new Error("App changed while collecting its config");
             }
-            const config =
+            const workers =
               committed === undefined
                 ? null
                 : await Effect.runPromise(publicAppWorkers(committed), { signal: active.signal });
-            next.set(app.name, { key, config });
+            next.set(app.name, { key, workers });
           }
           if (active.signal.aborted) return;
-          configs = next;
+          cache = next;
           latest = snapshotFrame(
             status,
-            Object.fromEntries([...next].map(([app, value]) => [app, value.config])),
+            Object.fromEntries([...next].map(([app, value]) => [app, value.workers])),
           );
           broadcast(latest);
           retry = 1_000;
@@ -135,7 +133,7 @@ export const createFeed = (
         logError(error);
         latest = undefined;
         // An upstream restart may reuse a Worker list but have different state.
-        configs.clear();
+        cache.clear();
         broadcast(failure);
       }
       if (active.signal.aborted) return;

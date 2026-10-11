@@ -3,7 +3,7 @@
 // last Commit, projected so var and secret values never leave the Worker. The
 // public view carries their names only.
 import * as Schema from "effect/Schema";
-import { WorkerRole, WorkerView } from "./status.ts";
+import { WorkerView } from "./status.ts";
 
 /**
  * A KV, D1 or R2 binding: the name the Worker reads and the resource it names.
@@ -84,10 +84,7 @@ export type AppConfig = typeof AppConfig.Type;
  * config.
  */
 export const WorkerConfig = Schema.Struct({
-  role: WorkerRole,
-  script: Schema.String,
-  alias: WorkerView.fields.alias,
-  artifact: Schema.String,
+  ...WorkerView.fields,
   config: AppConfig,
 });
 
@@ -122,10 +119,7 @@ export const CommittedWorkers = Schema.Struct({
   version: Schema.NullOr(Schema.String),
   workers: Schema.Array(
     Schema.Struct({
-      role: WorkerRole,
-      script: Schema.String,
-      alias: WorkerView.fields.alias,
-      artifact: Schema.String,
+      ...WorkerConfig.fields,
       config: Schema.Record(Schema.String, Schema.Unknown),
     }),
   ),
@@ -136,7 +130,11 @@ export const CommittedWorkers = Schema.Struct({
  */
 export type CommittedWorkers = typeof CommittedWorkers.Type;
 
-const RESERVED_PREFIX = "__ORGANISM_";
+/**
+ * The prefix of every var and binding name organism reserves for itself,
+ * which the console never shows as the App's own.
+ */
+export const RESERVED_PREFIX = "__ORGANISM_";
 const JSON_VAR_PREFIX = `${RESERVED_PREFIX}JSON_`;
 const SECRET_NAMES_VAR = `${RESERVED_PREFIX}SECRET_NAMES`;
 

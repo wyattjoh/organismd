@@ -74,6 +74,32 @@ export const WorkerView = Schema.Struct({
 export type WorkerView = typeof WorkerView.Type;
 
 /**
+ * The Artifact ids of an App's Workers, in deploy order: what tells one
+ * Commit's Workers from another's, since a Commit changing only a Co-hosted
+ * Worker may leave the App's Version unchanged.
+ *
+ * @param workers - Workers in deploy order.
+ * @returns Their Artifact ids.
+ */
+export const workerArtifacts = (workers: readonly Pick<WorkerView, "artifact">[]): string[] =>
+  workers.map((worker) => worker.artifact);
+
+/**
+ * Whether two lists of an App's Workers hold the same Artifacts in the same
+ * deploy order, so they come from the same Commit.
+ *
+ * @param workers - One list of Workers.
+ * @param listed - The other, such as the App's status view lists.
+ * @returns Whether their Artifacts match.
+ */
+export const sameArtifacts = (
+  workers: readonly Pick<WorkerView, "artifact">[],
+  listed: readonly Pick<WorkerView, "artifact">[],
+): boolean =>
+  workers.length === listed.length &&
+  workers.every((worker, index) => worker.artifact === listed[index]?.artifact);
+
+/**
  * One App as the public console shows it.
  */
 export const AppStatus = Schema.Struct({

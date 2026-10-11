@@ -28,7 +28,7 @@ import {
   Tag,
 } from "./ui/ui.tsx";
 import { BindingsStrip } from "./bindings-strip.tsx";
-import { configNotice, useAppConfig, useStatus } from "./data.ts";
+import { configNotice, useAppWorkers, useStatus } from "./data.ts";
 
 type Section = "overview" | "apps";
 
@@ -294,8 +294,8 @@ const JsonPanel = ({ label, value }: { label: string; value: unknown }) => (
 );
 
 const AppJson = ({ app }: { app: AppStatus }) => {
-  const config = useAppConfig(app);
-  const notice = configNotice(config, {
+  const workers = useAppWorkers(app);
+  const notice = configNotice(workers, {
     loading: "Loading committed config…",
     failed: "Couldn't read committed config",
     none: "No committed config for this App.",
@@ -308,7 +308,7 @@ const AppJson = ({ app }: { app: AppStatus }) => {
           {notice.text}
         </p>
       ) : (
-        <JsonPanel label="Committed config" value={config.data} />
+        <JsonPanel label="Committed config" value={workers.data} />
       )}
     </div>
   );
@@ -322,7 +322,7 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
 );
 
 const AppOverview = ({ app }: { app: AppStatus }) => {
-  const config = useAppConfig(app);
+  const workers = useAppWorkers(app);
   return (
     <div className="flex flex-col gap-5">
       {app.cleanupError && (
@@ -336,7 +336,7 @@ const AppOverview = ({ app }: { app: AppStatus }) => {
           </pre>
         </div>
       )}
-      <BindingsStrip app={app} config={config} />
+      <BindingsStrip app={app} workers={workers} />
       <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
         <Row label="Version">
           <span className="font-mono text-[13px]">{version(app.version)}</span>

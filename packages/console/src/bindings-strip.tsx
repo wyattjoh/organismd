@@ -18,7 +18,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { AppConfig, AppWorkers, WorkerConfig } from "./config.ts";
+import { RESERVED_PREFIX, type AppConfig, type AppWorkers, type WorkerConfig } from "./config.ts";
 import { configNotice, type DataState } from "./data.ts";
 import { bytes, duration, version } from "./format.ts";
 import { appHealth, healthyNodes, nodeHealth, type AppStatus, type WorkerRole } from "./status.ts";
@@ -97,11 +97,16 @@ const ROLE_LABEL = {
 // Workers only through them; the cards read in that order.
 const ROLE_ORDER = { router: 0, primary: 1, cohosted: 2 } satisfies Record<WorkerRole, number>;
 
+// The router is generated infrastructure rather than one of the App's own
+// Workers: requests reach it first, its crons combine every Worker's, and
+// its reserved service bindings are its Worker Services.
+const isRouter = ({ role }: { role: WorkerRole }) => role === "router";
+
 // The wire key of a Worker's card. Script names are unique within a Commit,
 // so edges between Workers can name their ends by script.
 const workerWire = (script: string) => `worker:${script}`;
 
-type Trigger = { Icon: LucideIcon; name: string; note?: string | undefined };
+type Trigger = { Icon: LucideIcon; name: string; note: string | undefined };
 type TriggerSection = { label: string; rows: Trigger[] };
 
 // One Worker of a multi-Worker App as its card draws it.
@@ -136,91 +141,101 @@ const joinNotes = (notes: (string | undefined)[]) =>
   notes.filter((note) => note !== undefined).join(" · ") || undefined;
 
 // What invokes one Worker: the crons its own config declares and the queues
-// it consumes, each naming the Workers producing onto it. The router's crons
-// combine every Worker's, each already drawn on the Worker declaring it.
-const workerTriggersOf = (
-  { role, script, config }: WorkerConfig,
-  edges: readonly QueueEdge[],
-): TriggerSection[] => {
-  const crons = role === "router" ? [] : config.crons;
-  const sections = [
-    { label: "Crons", rows: crons.map((name) => ({ Icon: Clock, name })) },
-    {
-      label: "Queue consumer",
-      rows: config.consumers.map((consumer) => {
-        const producers = edges
-          .filter((edge) => edge.to === script && edge.queue === consumer.queue)
-          .map((edge) => edge.from);
-        return {
-          Icon: Inbox,
-          name: consumer.queue,
-          note: joinNotes([
-            producers.length > 0 ? `from ${producers.join(", ")}` : undefined,
-            consumer.dead_letter_queue && `dead letters → ${consumer.dead_letter_queue}`,
-          ]),
-        };
-      }),
-    },
-  ];
-  return sections.filter((section) => section.rows.length > 0);
+// it consumes, each naming the Workers producing onto it (none for a
+// single-Worker App). The router's crons combine every Worker's, each
+// already drawn on the Worker declaring it.
+const triggersOf = (worker: WorkerConfig, edges: readonly QueueEdge[]) => ({
+  crons: (isRouter(worker) ? [] : worker.config.crons).map((name): Trigger => ({
+    Icon: Clock,
+    name,
+    note: undefined,
+  })),
+  queues: worker.config.consumers.map((consumer): Trigger => {
+    const producers = edges
+      .filter((edge) => edge.to === worker.script && edge.queue === consumer.queue)
+      .map((edge) => edge.from);
+    return {
+      Icon: Inbox,
+      name: consumer.queue,
+      note: joinNotes([
+        producers.length > 0 ? `from ${producers.join(", ")}` : undefined,
+        consumer.dead_letter_queue && `dead letters → ${consumer.dead_letter_queue}`,
+      ]),
+    };
+  }),
+});
+
+// A Worker card's trigger sections, leaving out those it has none of.
+const workerTriggersOf = (worker: WorkerConfig, edges: readonly QueueEdge[]): TriggerSection[] => {
+  const { crons, queues } = triggersOf(worker, edges);
+  return [
+    { label: "Crons", rows: crons },
+    { label: "Queue consumer", rows: queues },
+  ].filter((section) => section.rows.length > 0);
 };
 
-const RESERVED_PREFIX = "__ORGANISM_";
-// The router's binding to the Primary Worker or a Worker Service target.
-const ROUTE_PREFIX = `${RESERVED_PREFIX}WORKER_`;
+// The router's binding to the Primary Worker or a Worker Service's Worker.
+const WORKER_SERVICE_PREFIX = `${RESERVED_PREFIX}WORKER_`;
 
 // A synchronous path from one Worker of an App to another: a service binding,
-// or one of the router's routes. `to` is the Worker it reaches, if any.
+// or the router's binding to the Primary Worker or a Worker Service's
+// Worker. `to` is the Worker it reaches, if any.
 type ServiceEdge = {
   from: string;
   to: WorkerConfig | undefined;
-  route: boolean;
+  workerService: boolean;
   binding: string;
   service: string;
   entrypoint: string | undefined;
 };
 
 // Every Worker's service bindings to the App's Workers and the router's
-// routes, in deploy order. A target is the Primary Worker when it names the
-// App, the Primary's deployed script or its own (stored configs still name
-// it so), else the Co-hosted Worker of that script, else unresolved. The
-// router's other reserved bindings, and any Worker's, aren't edges.
+// Worker Services, in deploy order. A target is the Primary Worker when it
+// names the App, the Primary's deployed script or its own (stored configs
+// still name it so), else the Co-hosted Worker of that script, else
+// unresolved. The router's other reserved bindings, and any Worker's, aren't
+// edges.
 const serviceEdgesOf = (app: string, workers: readonly WorkerConfig[]): ServiceEdge[] => {
   const resolve = (service: string) =>
     workers.find(
       (w) => w.role === "primary" && (service === app || [w.script, w.alias].includes(service)),
     ) ?? workers.find((w) => w.role === "cohosted" && w.script === service);
-  return workers.flatMap(({ role, script, config }) =>
-    config.services
+  return workers.flatMap((worker) => {
+    const workerService = isRouter(worker);
+    return worker.config.services
       .filter(({ binding }) =>
-        role === "router" ? binding.startsWith(ROUTE_PREFIX) : !binding.startsWith(RESERVED_PREFIX),
+        workerService
+          ? binding.startsWith(WORKER_SERVICE_PREFIX)
+          : !binding.startsWith(RESERVED_PREFIX),
       )
       .map(({ binding, service, entrypoint }) => ({
-        from: script,
+        from: worker.script,
         to: resolve(service),
-        route: role === "router",
+        workerService,
         binding,
         service,
         entrypoint,
-      })),
-  );
+      }));
+  });
 };
 
 const UNRESOLVED = "no such Worker";
 
-// A Worker's service bindings, or the router's routes, as a section of rows
-// naming the Worker each reaches.
-const serviceSectionOf = (
-  { role, script }: WorkerConfig,
-  edges: readonly ServiceEdge[],
-): Section => {
-  const own = edges.filter((edge) => edge.from === script);
-  if (role === "router") {
+// What the router's edge to `to` serves: the Primary Worker, which gets
+// every request no Worker Service claims, or a Worker Service.
+const workerServiceName = (to: WorkerConfig | undefined) =>
+  to?.role === "primary" ? ROLE_LABEL.primary : "Worker Service";
+
+// A Worker's service bindings, or the router's Worker Services, as a section
+// of rows naming the Worker each reaches.
+const serviceSectionOf = (worker: WorkerConfig, edges: readonly ServiceEdge[]): Section => {
+  const own = edges.filter((edge) => edge.from === worker.script);
+  if (isRouter(worker)) {
     return {
       kind: "worker",
-      label: "Routes",
+      label: "Worker Services",
       rows: own.map(({ to, service }) => ({
-        name: to?.role === "primary" ? ROLE_LABEL.primary : "Worker Service",
+        name: workerServiceName(to),
         target: to?.script ?? service,
         note: to ? undefined : UNRESOLVED,
       })),
@@ -297,7 +312,7 @@ const bracket = (x: number, y1: number, y2: number, out: number) => {
 // without `to` reaches no card, and ends in a stub out of `from`.
 type Loop = { from: string; to: string | undefined; label: string };
 
-type WirePath = { d: string; label?: { text: string; x: number; y: number } | undefined };
+type WirePath = { d: string; label: { text: string; x: number; y: number } | undefined };
 
 // How far each successive bracket reaches past the column.
 const LOOP_OUT = 18;
@@ -308,10 +323,10 @@ const LOOP_STEP = 16;
 // resize.
 const Wires = ({
   edges,
-  loops = [],
+  loops,
 }: {
   edges: readonly (readonly [string, string])[];
-  loops?: readonly Loop[] | undefined;
+  loops: readonly Loop[];
 }) => {
   const svg = useRef<SVGSVGElement>(null);
   const [paths, setPaths] = useState<WirePath[]>([]);
@@ -335,6 +350,7 @@ const Wires = ({
               b.left - base.left - 3,
               b.top + b.height / 2 - base.top,
             ),
+            label: undefined,
           },
         ];
       });
@@ -566,10 +582,10 @@ const FleetCard = ({ app, label }: { app: AppStatus; label: string }) => {
 };
 
 const BindingSections = ({
-  triggers = [],
+  triggers,
   sections,
 }: {
-  triggers?: TriggerSection[] | undefined;
+  triggers: TriggerSection[];
   sections: Section[];
 }) => (
   <div className="flex flex-col divide-y divide-black/40">
@@ -610,7 +626,7 @@ const WorkerPanel = ({
             <span className="shrink-0 text-[13px] font-normal text-white/40">
               {ROLE_LABEL[card.role]}
             </span>
-            {card.role === "router" && <Tag tone="neutral">Infrastructure</Tag>}
+            {isRouter(card) && <Tag tone="neutral">Infrastructure</Tag>}
           </>
         }
         count={triggerCount(card.triggers) + bindingCount(card.sections)}
@@ -632,16 +648,16 @@ const WorkerPanel = ({
  * App's bindings in one panel, a multi-Worker App's in one card per Worker.
  *
  * @param app - The App as the live status reports it.
- * @param config - Its Workers' public configs from the same snapshot.
+ * @param workers - Its Workers with their public configs, from the same snapshot.
  */
 export const BindingsStrip = ({
   app,
-  config,
+  workers: committed,
 }: {
   app: AppStatus;
-  config: DataState<AppWorkers | null>;
+  workers: DataState<AppWorkers | null>;
 }) => {
-  const workers = config.data?.workers ?? [];
+  const workers = committed.data?.workers ?? [];
   const [open, setOpen] = useState<Record<string, boolean>>({});
   // Triggers start collapsed, bindings and Worker cards open.
   const isOpen = (key: string) => open[key] ?? (key === "bindings" || key.startsWith("worker:"));
@@ -652,7 +668,7 @@ export const BindingsStrip = ({
   // is its Worker, and its triggers in a column of their own.
   const multi = workers.length > 1;
   const queueEdges = multi ? queueEdgesOf(workers) : [];
-  const serviceEdges = multi ? serviceEdgesOf(config.data?.app ?? app.name, workers) : [];
+  const serviceEdges = multi ? serviceEdgesOf(committed.data?.app ?? app.name, workers) : [];
   const cards = multi ? workerCardsOf(workers, queueEdges, serviceEdges) : undefined;
   const loops: Loop[] = [
     ...queueEdges.map(({ from, to, queue }) => ({
@@ -660,47 +676,33 @@ export const BindingsStrip = ({
       to: workerWire(to),
       label: queue,
     })),
-    ...serviceEdges.map(({ from, to, route, binding, entrypoint }) => ({
+    ...serviceEdges.map(({ from, to, workerService, binding, entrypoint }) => ({
       from: workerWire(from),
       to: to && workerWire(to.script),
-      label: route ? "route" : [binding, entrypoint].filter(Boolean).join(" · "),
+      label: workerService
+        ? workerServiceName(to)
+        : [binding, entrypoint].filter(Boolean).join(" · "),
     })),
   ];
   // Requests reach a routed App's router, else its Primary Worker; every
-  // other Worker only through the edges between them.
-  const entry = cards?.find((card) => card.role === "router") ??
-    cards?.find((card) => card.role === "primary") ?? { wire: "bindings" };
-  const single = workers.length === 1 ? workers[0]!.config : undefined;
-  const sections = single ? sectionsOf(single) : [];
+  // other Worker only through the edges between them. The cards read in
+  // that order, so the first is the one requests reach.
+  const entry = cards?.[0] ?? { wire: "bindings" };
+  const single = multi ? undefined : workers.at(0);
+  const sections = single ? sectionsOf(single.config) : [];
+  const singleTriggers = single ? triggersOf(single, []) : { crons: [], queues: [] };
   const triggers = cards
     ? []
     : [
-        {
-          key: "crons",
-          label: "Crons",
-          rows: (single?.crons ?? []).map((cron) => (
-            <TriggerRow key={cron} Icon={Clock} name={cron} />
-          )),
-        },
-        {
-          key: "queues",
-          label: "Queues",
-          rows: (single?.consumers ?? []).map((consumer) => (
-            <TriggerRow
-              key={consumer.queue}
-              Icon={Inbox}
-              name={consumer.queue}
-              note={consumer.dead_letter_queue && `dead letters → ${consumer.dead_letter_queue}`}
-            />
-          )),
-        },
+        { key: "crons", label: "Crons", rows: singleTriggers.crons },
+        { key: "queues", label: "Queues", rows: singleTriggers.queues },
       ];
   const edges = [
     ...triggers.map(({ key }) => [key, "worker"] as const),
     ["worker", entry.wire] as const,
   ];
 
-  const notice = configNotice(config, {
+  const notice = configNotice(committed, {
     loading: "Loading config…",
     failed: "Couldn't read config",
     none: "No Version committed, so there are no bindings to show.",
@@ -731,7 +733,11 @@ export const BindingsStrip = ({
                 open={isOpen(key)}
                 onToggle={() => toggle(key)}
               >
-                {rows.length > 0 ? rows : <Empty>None</Empty>}
+                {rows.length > 0 ? (
+                  rows.map((row) => <TriggerRow key={row.name} {...row} />)
+                ) : (
+                  <Empty>None</Empty>
+                )}
               </Panel>
             ))}
           </div>
@@ -760,7 +766,7 @@ export const BindingsStrip = ({
               open={isOpen("bindings")}
               onToggle={() => toggle("bindings")}
             >
-              <BindingSections sections={sections} />
+              <BindingSections triggers={[]} sections={sections} />
             </Panel>
           )}
         </div>

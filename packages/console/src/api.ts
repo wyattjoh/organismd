@@ -35,5 +35,5 @@ export const publicAppWorkers = ({ app, version, workers }: CommittedWorkers) =>
  * Serializes the snapshot frame viewers receive: public status and each
  * App's public Workers, keyed by App name.
  */
-export const snapshotFrame = (status: Snapshot["status"], configs: Snapshot["configs"]): string =>
-  JSON.stringify({ type: "snapshot", status, configs } satisfies Snapshot);
+export const snapshotFrame = (status: Snapshot["status"], workers: Snapshot["workers"]): string =>
+  JSON.stringify({ type: "snapshot", status, workers } satisfies Snapshot);

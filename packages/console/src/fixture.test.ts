@@ -34,14 +34,14 @@ test("vite fixtures speak the production snapshot protocol over WebSockets", asy
     const message = await receive(socket);
     // Decoding already validated the frame against the message schema.
     if (message.type !== "snapshot") throw new Error("expected snapshot");
-    const { configs } = message;
-    expect(configs["store-4b7e"]?.workers.map((worker) => worker.role)).toEqual([
+    const { workers } = message;
+    expect(workers["store-4b7e"]?.workers.map((worker) => worker.role)).toEqual([
       "cohosted",
       "cohosted",
       "primary",
       "router",
     ]);
-    expect(configs["jobs-2d9c"]?.workers.map((worker) => worker.role)).toEqual([
+    expect(workers["jobs-2d9c"]?.workers.map((worker) => worker.role)).toEqual([
       "cohosted",
       "primary",
     ]);

@@ -45,7 +45,7 @@ const SECRETS = "__ORGANISM_SECRET_NAMES";
 type RawWorker = {
   role: WorkerRole;
   script: string;
-  alias?: string;
+  alias: string | undefined;
   artifact: string;
   config: Record<string, unknown>;
 };
@@ -186,13 +186,14 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
   ...Object.fromEntries(
     Object.entries(singleWorkerConfigs).map(([name, { artifact, config }]) => [
       name,
-      [{ role: "primary", script: name, artifact, config }],
+      [{ role: "primary", script: name, alias: undefined, artifact, config }],
     ]),
   ),
   "store-4b7e": [
     {
       role: "cohosted",
       script: "store-api",
+      alias: undefined,
       artifact: "a7a7a7a70b0b0b0b",
       config: {
         d1_databases: [{ binding: "DB", database_name: "store" }],
@@ -206,6 +207,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
     {
       role: "cohosted",
       script: "store-email",
+      alias: undefined,
       artifact: "e3e3e3e34f4f4f4f",
       config: {
         r2_buckets: [{ binding: "TEMPLATES", bucket_name: "store-email-templates" }],
@@ -235,6 +237,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
     {
       role: "router",
       script: "organism-router",
+      alias: undefined,
       artifact: "f00df00d12121212",
       config: {
         services: [
@@ -270,6 +273,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
     {
       role: "cohosted",
       script: "jobs-runner",
+      alias: undefined,
       artifact: "1a1a1a1a2b2b2b2b",
       config: {
         d1_databases: [{ binding: "DB", database_name: "jobs" }],

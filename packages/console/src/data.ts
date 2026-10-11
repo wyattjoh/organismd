@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { createConnection } from "./connection.ts";
 import type { AppWorkers } from "./config.ts";
-import type { AppStatus, Status } from "./status.ts";
+import { sameArtifacts, type AppStatus, type Status } from "./status.ts";
 
 const connection = createConnection(() => {
   const url = new URL("/api/live", window.location.href);
@@ -43,15 +43,12 @@ export const useStatus = (): DataState<Status> & { dataUpdatedAt: number; connec
  * snapshot as status, while it matches the Workers `app` lists. No HTTP
  * fetch occurs.
  */
-export const useAppConfig = (app: AppStatus): DataState<AppWorkers | null> => {
+export const useAppWorkers = (app: AppStatus): DataState<AppWorkers | null> => {
   const state = useConnection();
-  const config = state.snapshot?.configs[app.name];
+  const workers = state.snapshot?.workers[app.name];
   const current =
-    config === null ||
-    (config !== undefined &&
-      config.workers.length === app.workers.length &&
-      config.workers.every((worker, index) => worker.artifact === app.workers[index]?.artifact))
-      ? config
+    workers === null || (workers !== undefined && sameArtifacts(workers.workers, app.workers))
+      ? workers
       : undefined;
   return dataState(current, state.error);
 };
@@ -62,11 +59,11 @@ export const useAppConfig = (app: AppStatus): DataState<AppWorkers | null> => {
  * config to draw.
  */
 export const configNotice = (
-  config: DataState<AppWorkers | null>,
+  workers: DataState<AppWorkers | null>,
   wording: { loading: string; failed: string; none: string },
 ): { text: string; failed: boolean } | undefined => {
-  if (config.isPending) return { text: wording.loading, failed: false };
-  if (config.isError) return { text: `${wording.failed}: ${String(config.error)}`, failed: true };
-  if (config.data === null) return { text: wording.none, failed: false };
+  if (workers.isPending) return { text: wording.loading, failed: false };
+  if (workers.isError) return { text: `${wording.failed}: ${String(workers.error)}`, failed: true };
+  if (workers.data === null) return { text: wording.none, failed: false };
   return undefined;
 };
