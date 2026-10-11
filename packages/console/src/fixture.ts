@@ -45,6 +45,7 @@ const SECRETS = "__ORGANISM_SECRET_NAMES";
 type RawWorker = {
   role: WorkerRole;
   script: string;
+  alias?: string;
   artifact: string;
   config: Record<string, unknown>;
 };
@@ -220,6 +221,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
     {
       role: "primary",
       script: "store-4b7e",
+      alias: "store-web",
       artifact: "b5b5b5b56c6c6c6c",
       config: {
         assets: { binding: "ASSETS" },
@@ -272,12 +274,18 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       config: {
         d1_databases: [{ binding: "DB", database_name: "jobs" }],
         queues: { consumers: [{ queue: "jobs-pending", max_batch_size: 5, max_retries: 10 }] },
+        // The Primary Worker by its own script, and a Worker no Commit deploys.
+        services: [
+          { binding: "JOBS", service: "jobs-api" },
+          { binding: "NOTIFY", service: "jobs-notifier" },
+        ],
         vars: { [SECRETS]: '["RUNNER_TOKEN"]' },
       },
     },
     {
       role: "primary",
       script: "jobs-2d9c",
+      alias: "jobs-api",
       artifact: "3c3c3c3c4d4d4d4d",
       config: {
         kv_namespaces: [{ binding: "STATE", id: "jobs-state" }],
@@ -301,9 +309,10 @@ const app = (name: string, overrides: Record<string, unknown>) => ({
   cleanupRetryRemainingMs: null,
   version: "v7f3a91c2",
   artifact: fixtureWorkers[name]?.at(-1)?.artifact ?? null,
-  workers: (fixtureWorkers[name] ?? []).map(({ role, script, artifact }) => ({
+  workers: (fixtureWorkers[name] ?? []).map(({ role, script, alias, artifact }) => ({
     role,
     script,
+    ...(alias === undefined ? {} : { alias }),
     artifact,
   })),
   converged: true,

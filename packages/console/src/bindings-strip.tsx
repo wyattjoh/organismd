@@ -36,7 +36,8 @@ const KINDS = {
   env: { accent: "#a99fc8", Icon: Variable },
 } satisfies Record<string, { accent: string; Icon: LucideIcon }>;
 
-type Kind = Exclude<keyof typeof KINDS, "worker">;
+// A section of Worker kind lists edges to other Workers of the App.
+type Kind = keyof typeof KINDS;
 
 type Row = { name: string; target: string; note?: string | undefined };
 type Section = { kind: Kind; label: string; rows: Row[] };
@@ -164,27 +165,105 @@ const workerTriggersOf = (
   return sections.filter((section) => section.rows.length > 0);
 };
 
-// A Worker's bindings, its queue producers naming the Workers consuming them.
-const workerSectionsOf = (
-  { script, config }: WorkerConfig,
-  edges: readonly QueueEdge[],
-): Section[] =>
-  sectionsOf(config).map((section) => {
-    if (section.kind !== "queue") return section;
+const RESERVED_PREFIX = "__ORGANISM_";
+// The router's binding to the Primary Worker or a Worker Service target.
+const ROUTE_PREFIX = `${RESERVED_PREFIX}WORKER_`;
+
+// A synchronous path from one Worker of an App to another: a service binding,
+// or one of the router's routes. `to` is the Worker it reaches, if any.
+type ServiceEdge = {
+  from: string;
+  to: WorkerConfig | undefined;
+  route: boolean;
+  binding: string;
+  service: string;
+  entrypoint: string | undefined;
+};
+
+// Every Worker's service bindings to the App's Workers and the router's
+// routes, in deploy order. A target is the Primary Worker when it names the
+// App, the Primary's deployed script or its own (stored configs still name
+// it so), else the Co-hosted Worker of that script, else unresolved. The
+// router's other reserved bindings, and any Worker's, aren't edges.
+const serviceEdgesOf = (app: string, workers: readonly WorkerConfig[]): ServiceEdge[] => {
+  const resolve = (service: string) =>
+    workers.find(
+      (w) => w.role === "primary" && (service === app || [w.script, w.alias].includes(service)),
+    ) ?? workers.find((w) => w.role === "cohosted" && w.script === service);
+  return workers.flatMap(({ role, script, config }) =>
+    config.services
+      .filter(({ binding }) =>
+        role === "router" ? binding.startsWith(ROUTE_PREFIX) : !binding.startsWith(RESERVED_PREFIX),
+      )
+      .map(({ binding, service, entrypoint }) => ({
+        from: script,
+        to: resolve(service),
+        route: role === "router",
+        binding,
+        service,
+        entrypoint,
+      })),
+  );
+};
+
+const UNRESOLVED = "no such Worker";
+
+// A Worker's service bindings, or the router's routes, as a section of rows
+// naming the Worker each reaches.
+const serviceSectionOf = (
+  { role, script }: WorkerConfig,
+  edges: readonly ServiceEdge[],
+): Section => {
+  const own = edges.filter((edge) => edge.from === script);
+  if (role === "router") {
     return {
-      ...section,
-      rows: section.rows.map((row) => {
-        const consumers = edges
-          .filter((edge) => edge.from === script && edge.queue === row.target)
-          .map((edge) => edge.to);
-        return consumers.length > 0 ? { ...row, note: `to ${consumers.join(", ")}` } : row;
-      }),
+      kind: "worker",
+      label: "Routes",
+      rows: own.map(({ to, service }) => ({
+        name: to?.role === "primary" ? ROLE_LABEL.primary : "Worker Service",
+        target: to?.script ?? service,
+        note: to ? undefined : UNRESOLVED,
+      })),
     };
-  });
+  }
+  return {
+    kind: "worker",
+    label: "Service binding",
+    rows: own.map(({ to, binding, service, entrypoint }) => ({
+      name: binding,
+      target: to?.script ?? service,
+      note: joinNotes([entrypoint && `entrypoint ${entrypoint}`, to ? undefined : UNRESOLVED]),
+    })),
+  };
+};
+
+// A Worker's bindings, its queue producers naming the Workers consuming them,
+// then its service bindings to the App's Workers.
+const workerSectionsOf = (
+  worker: WorkerConfig,
+  edges: readonly QueueEdge[],
+  services: readonly ServiceEdge[],
+): Section[] =>
+  [
+    ...sectionsOf(worker.config).map((section) => {
+      if (section.kind !== "queue") return section;
+      return {
+        ...section,
+        rows: section.rows.map((row) => {
+          const consumers = edges
+            .filter((edge) => edge.from === worker.script && edge.queue === row.target)
+            .map((edge) => edge.to);
+          return consumers.length > 0 ? { ...row, note: `to ${consumers.join(", ")}` } : row;
+        }),
+      };
+    }),
+    serviceSectionOf(worker, services),
+  ].filter((section) => section.rows.length > 0);
 
 const workerCardsOf = (
   workers: readonly WorkerConfig[],
   edges: readonly QueueEdge[],
+  services: readonly ServiceEdge[],
 ): WorkerCard[] =>
   workers
     .map((worker) => ({
@@ -192,7 +271,7 @@ const workerCardsOf = (
       role: worker.role,
       script: worker.script,
       triggers: workerTriggersOf(worker, edges),
-      sections: workerSectionsOf(worker, edges),
+      sections: workerSectionsOf(worker, edges, services),
     }))
     .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role]);
 
@@ -214,8 +293,9 @@ const bracket = (x: number, y1: number, y2: number, out: number) => {
   return `M ${x} ${y1} H ${xo - r} Q ${xo} ${y1} ${xo} ${y1 + dir * r} V ${y2 - dir * r} Q ${xo} ${y2} ${xo - r} ${y2} H ${x + 3}`;
 };
 
-// An edge between two cards of one column, labelled beside its bracket.
-type Loop = { from: string; to: string; label: string };
+// An edge between two cards of one column, labelled beside its bracket. One
+// without `to` reaches no card, and ends in a stub out of `from`.
+type Loop = { from: string; to: string | undefined; label: string };
 
 type WirePath = { d: string; label?: { text: string; x: number; y: number } | undefined };
 
@@ -260,12 +340,19 @@ const Wires = ({
       });
       const brackets = loops.flatMap(({ from, to, label }, i): WirePath[] => {
         const a = at(from);
-        const b = at(to);
-        if (!a || !b) return [];
-        const x = Math.max(a.right, b.right) - base.left;
-        const y1 = a.top + a.height / 2 - base.top;
-        const y2 = b.top + b.height / 2 - base.top;
+        if (!a) return [];
         const out = LOOP_OUT + i * LOOP_STEP;
+        const y1 = a.top + a.height / 2 - base.top;
+        if (to === undefined) {
+          const x = a.right - base.left;
+          return [
+            { d: `M ${x} ${y1} H ${x + out}`, label: { text: label, x: x + out + 4, y: y1 } },
+          ];
+        }
+        const b = at(to);
+        if (!b) return [];
+        const x = Math.max(a.right, b.right) - base.left;
+        const y2 = b.top + b.height / 2 - base.top;
         return [
           { d: bracket(x, y1, y2, out), label: { text: label, x: x + out + 4, y: (y1 + y2) / 2 } },
         ];
@@ -386,7 +473,10 @@ const BindingRows = ({ section }: { section: Section }) => {
     <div className="flex flex-col gap-2 px-4 py-3">
       <span className="text-[13px] text-white/40">{section.label}</span>
       {section.rows.map((row) => (
-        <div key={row.name} className="flex flex-col gap-0.5 font-mono text-[12px]">
+        <div
+          key={`${row.name}:${row.target}`}
+          className="flex flex-col gap-0.5 font-mono text-[12px]"
+        >
           <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3">
             <span className="truncate text-white/90">{row.name}</span>
             <ArrowRight className="size-3.5 text-white/30" />
@@ -492,7 +582,7 @@ const BindingSections = ({
       </div>
     ))}
     {sections.map((section) => (
-      <BindingRows key={section.kind} section={section} />
+      <BindingRows key={section.label} section={section} />
     ))}
   </div>
 );
@@ -560,13 +650,26 @@ export const BindingsStrip = ({
   // A multi-Worker App draws each Worker as its own card, holding its own
   // triggers; a single-Worker App keeps one Bindings panel, as the Fleet card
   // is its Worker, and its triggers in a column of their own.
-  const queueEdges = workers.length > 1 ? queueEdgesOf(workers) : [];
-  const cards = workers.length > 1 ? workerCardsOf(workers, queueEdges) : undefined;
-  const loops = queueEdges.map(({ from, to, queue }) => ({
-    from: workerWire(from),
-    to: workerWire(to),
-    label: queue,
-  }));
+  const multi = workers.length > 1;
+  const queueEdges = multi ? queueEdgesOf(workers) : [];
+  const serviceEdges = multi ? serviceEdgesOf(config.data?.app ?? app.name, workers) : [];
+  const cards = multi ? workerCardsOf(workers, queueEdges, serviceEdges) : undefined;
+  const loops: Loop[] = [
+    ...queueEdges.map(({ from, to, queue }) => ({
+      from: workerWire(from),
+      to: workerWire(to),
+      label: queue,
+    })),
+    ...serviceEdges.map(({ from, to, route, binding, entrypoint }) => ({
+      from: workerWire(from),
+      to: to && workerWire(to.script),
+      label: route ? "route" : [binding, entrypoint].filter(Boolean).join(" · "),
+    })),
+  ];
+  // Requests reach a routed App's router, else its Primary Worker; every
+  // other Worker only through the edges between them.
+  const entry = cards?.find((card) => card.role === "router") ??
+    cards?.find((card) => card.role === "primary") ?? { wire: "bindings" };
   const single = workers.length === 1 ? workers[0]!.config : undefined;
   const sections = single ? sectionsOf(single) : [];
   const triggers = cards
@@ -594,7 +697,7 @@ export const BindingsStrip = ({
       ];
   const edges = [
     ...triggers.map(({ key }) => [key, "worker"] as const),
-    ...(cards ?? [{ wire: "bindings" }]).map(({ wire }) => ["worker", wire] as const),
+    ["worker", entry.wire] as const,
   ];
 
   const notice = configNotice(config, {

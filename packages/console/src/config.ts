@@ -3,7 +3,7 @@
 // last Commit, projected so var and secret values never leave the Worker. The
 // public view carries their names only.
 import * as Schema from "effect/Schema";
-import { WorkerRole } from "./status.ts";
+import { WorkerRole, WorkerView } from "./status.ts";
 
 /**
  * A KV, D1 or R2 binding: the name the Worker reads and the resource it names.
@@ -42,6 +42,16 @@ export const ContainerEntry = Schema.Struct({
 });
 
 /**
+ * A service binding: the name the Worker reads, the script it reaches and,
+ * when it calls a named export, that entrypoint.
+ */
+export const ServiceBinding = Schema.Struct({
+  binding: Schema.String,
+  service: Schema.String,
+  entrypoint: Schema.optionalKey(Schema.String),
+});
+
+/**
  * What the console may show of an App's committed config.
  */
 export const AppConfig = Schema.Struct({
@@ -54,6 +64,7 @@ export const AppConfig = Schema.Struct({
   producers: Schema.Array(DataBinding),
   consumers: Schema.Array(QueueConsumer),
   durableObjects: Schema.Array(DurableObjectBinding),
+  services: Schema.Array(ServiceBinding),
   containers: Schema.Array(ContainerEntry),
   migrations: Schema.Array(Schema.String),
   crons: Schema.Array(Schema.String),
@@ -75,6 +86,7 @@ export type AppConfig = typeof AppConfig.Type;
 export const WorkerConfig = Schema.Struct({
   role: WorkerRole,
   script: Schema.String,
+  alias: WorkerView.fields.alias,
   artifact: Schema.String,
   config: AppConfig,
 });
@@ -112,6 +124,7 @@ export const CommittedWorkers = Schema.Struct({
     Schema.Struct({
       role: WorkerRole,
       script: Schema.String,
+      alias: WorkerView.fields.alias,
       artifact: Schema.String,
       config: Schema.Record(Schema.String, Schema.Unknown),
     }),
@@ -160,6 +173,11 @@ export const publicConfig = (
     })),
     consumers: config.queues?.consumers ?? [],
     durableObjects: config.durable_objects?.bindings ?? [],
+    services: (config.services ?? []).map((e: Raw) => ({
+      binding: e.binding,
+      service: e.service,
+      ...(e.entrypoint === undefined ? {} : { entrypoint: e.entrypoint }),
+    })),
     containers: config.containers ?? [],
     migrations: (config.migrations ?? []).map((m: Raw) => m.tag),
     crons: config.triggers?.crons ?? [],

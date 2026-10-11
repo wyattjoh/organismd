@@ -22,9 +22,10 @@ export const publicAppWorkers = ({ app, version, workers }: CommittedWorkers) =>
     : Schema.encodeEffect(AppWorkers)({
         app,
         version,
-        workers: workers.map(({ role, script, artifact, config }) => ({
+        workers: workers.map(({ role, script, alias, artifact, config }) => ({
           role,
           script,
+          ...(alias === undefined ? {} : { alias }),
           artifact,
           config: publicConfig(app, version, artifact, config),
         })),

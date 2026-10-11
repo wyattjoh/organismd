@@ -60,6 +60,11 @@ export type WorkerRole = typeof WorkerRole.Type;
 export const WorkerView = Schema.Struct({
   role: WorkerRole,
   script: Schema.String,
+  /**
+   * The Primary Worker's own script, which stored service bindings still
+   * name it by, when it differs from the App's name it deployed under.
+   */
+  alias: Schema.optionalKey(Schema.String),
   artifact: Schema.String,
 });
 
