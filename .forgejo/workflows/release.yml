@@ -80,6 +80,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.release.outputs.tag }}
+      # Publication tooling comes from this run's commit, so a rerun or a
+      # dispatch on main can publish an existing release with fixed scripts.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tooling
+          sparse-checkout: .forgejo/scripts
       - uses: ./.forgejo/actions/devenv
         with:
           agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
@@ -87,7 +94,7 @@ jobs:
         run: |
           devenv shell -- bash -euo pipefail -c '
             bun install --cwd packages --frozen-lockfile
-            bash .forgejo/scripts/publish-alchemy-test.sh
+            bash .release-tooling/.forgejo/scripts/publish-alchemy-test.sh
             bun run --cwd packages/alchemy format:check
             bun run --cwd packages/alchemy lint
             bun run --cwd packages/alchemy typecheck
@@ -99,4 +106,4 @@ jobs:
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           RELEASE_TAG: ${{ needs.release.outputs.tag }}
-        run: devenv shell -- bash .forgejo/scripts/publish-alchemy.sh
+        run: devenv shell -- bash .release-tooling/.forgejo/scripts/publish-alchemy.sh
