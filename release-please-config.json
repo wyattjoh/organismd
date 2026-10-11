@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "0a69668ef241fb854b4888d24361d8c83716365a",
+  "packages": {
+    "packages/alchemy": {
+      "release-type": "node",
+      "component": "organism-alchemy",
+      "include-component-in-tag": true,
+      "include-v-in-tag": true,
+      "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
+      "changelog-type": "default"
+    }
+  }
+}

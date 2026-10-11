@@ -1,0 +1,102 @@
+name: Release Alchemy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Serialize versioning and publication; never cancel an in-flight publish.
+concurrency:
+  group: release-alchemy
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    env:
+      RELEASE_PLEASE_COMMIT: 480a80641ce50ec51d95c31f4f07af9bce4c998a
+      RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build the immutable Forgejo release-please fork
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_PLEASE_TOKEN"
+          fork="$RUNNER_TEMP/release-please"
+          git init "$fork"
+          cd "$fork"
+          git remote add origin https://git.trex-neon.ts.net/wyattjoh/release-please.git
+          git -c http.extraheader="Authorization: token $RELEASE_PLEASE_TOKEN" \
+            fetch --depth 1 origin "$RELEASE_PLEASE_COMMIT"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$RELEASE_PLEASE_COMMIT"
+          npm ci
+          npm run compile
+      - name: Create releases and update the release PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          cli="$RUNNER_TEMP/release-please/build/src/bin/release-please.js"
+          args=(--scm=forgejo --forgejo-url=https://git.trex-neon.ts.net
+            --repo-url=wyattjoh/organismd --target-branch=main
+            --token="$RELEASE_PLEASE_TOKEN")
+          # Release first so a merged pending PR cannot block the next PR.
+          node "$cli" github-release "${args[@]}"
+          node "$cli" release-pr "${args[@]}"
+      - name: Select the released package tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./.release-please-manifest.json")["packages/alchemy"]')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="organism-alchemy-v$version"
+          # Also find an existing release on reruns after a failed publish.
+          status=0
+          git ls-remote --exit-code origin "refs/tags/$tag" > /dev/null || status=$?
+          case "$status" in
+            0) echo "tag=$tag" >> "$GITHUB_OUTPUT" ;;
+            2) echo "No release tag for $version yet; nothing to publish." ;;
+            *) exit "$status" ;;
+          esac
+
+  publish:
+    needs: [release]
+    if: needs.release.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # Never publish main's potentially newer source under a released version.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: ./.forgejo/actions/devenv
+        with:
+          agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
+      - name: Check and pack the released package
+        run: |
+          devenv shell -- bash -euo pipefail -c '
+            bun install --cwd packages --frozen-lockfile
+            bash .forgejo/scripts/publish-alchemy-test.sh
+            bun run --cwd packages/alchemy format:check
+            bun run --cwd packages/alchemy lint
+            bun run --cwd packages/alchemy typecheck
+            timeout 5m bun run --cwd packages/alchemy test
+            cd packages/alchemy
+            bun pm pack --dry-run
+          '
+      - name: Publish the missing registry version
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+        run: devenv shell -- bash .forgejo/scripts/publish-alchemy.sh

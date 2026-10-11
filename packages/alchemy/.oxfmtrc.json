@@ -3,5 +3,5 @@
   "useTabs": false,
   "tabWidth": 2,
   "printWidth": 100,
-  "ignorePatterns": [".alchemy", ".stacks"]
+  "ignorePatterns": [".alchemy", ".stacks", "CHANGELOG.md"]
 }
