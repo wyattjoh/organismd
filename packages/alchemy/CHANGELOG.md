@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.3.0...organism-alchemy-v0.4.0) (2026-10-11)
+
+
+### Features
+
+* show every Worker of a multi-Worker App ([e9fc1a7](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/e9fc1a7a11beb53591e442b7000bbce0d094a0cc))
+
 ## [0.3.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.2.1...organism-alchemy-v0.3.0) (2026-10-11)
 
 
