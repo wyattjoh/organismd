@@ -57,6 +57,11 @@ export type OwnApp = {
    */
   service?: AppService | undefined;
   /**
+   * The Worker's public hostnames (`domain`), and their URLs, absent when it
+   * has none.
+   */
+  public?: { hostnames: string[]; urls: string[] } | undefined;
+  /**
    * The Worker's Artifact, as its App last Committed it.
    */
   artifact: string | undefined;
@@ -102,6 +107,10 @@ export type Member = {
   artifact: string | undefined;
   secrets: Record<string, string>;
   workersDev: boolean;
+  /**
+   * Its public hostnames ({@link hostnamesOf}).
+   */
+  hostnames: string[];
   crons: readonly string[];
   /**
    * What its `organism` attribute recorded, if it has one.
@@ -117,6 +126,48 @@ export const workersDevOf = (props: Pick<Cloudflare.WorkerProps, "workersDev">) 
   typeof props.workersDev === "object"
     ? props.workersDev.enabled !== false
     : props.workersDev !== false;
+
+/**
+ * The Worker's public hostnames: Cloudflare's `domain` name, then its
+ * aliases, each normalized as organismd normalizes it (lowercased, without a
+ * trailing dot) and listed once.
+ */
+export const hostnamesOf = (domain: Cloudflare.WorkerProps["domain"]): string[] => {
+  if (domain === undefined || domain === null) {
+    return [];
+  }
+  const named = typeof domain === "string" ? [domain] : [domain.name, ...(domain.aliases ?? [])];
+  return [...new Set(named.map((hostname) => hostname.toLowerCase().replace(/\.$/, "")))];
+};
+
+/**
+ * Why the Organism `status` describes can't serve `hostnames`, or
+ * `undefined` when it can: each must be exactly one label under one of its
+ * public domains, which their wildcard DNS records and certificates cover.
+ */
+export const hostnamesRefusal = (
+  hostnames: readonly string[],
+  status: Pick<Client.Status, "public">,
+): string | undefined => {
+  if (hostnames.length === 0) {
+    return undefined;
+  }
+  const domains = status.public?.enabled === true ? status.public.domains : [];
+  if (domains.length === 0) {
+    return "`domain` needs the Organism's public endpoint, which it doesn't run; remove `domain` or configure organismd's `public` section";
+  }
+  // organismd's domains have at least two labels, so a hostname without a
+  // dot, which this reads as its own parent, is under none of them.
+  const outside = hostnames.find(
+    (hostname) => !domains.includes(hostname.slice(hostname.indexOf(".") + 1)),
+  );
+  return outside === undefined
+    ? undefined
+    : `\`domain\`: ${outside} is not one label under a public domain of this Organism (${domains.join(", ")})`;
+};
+
+const sameHostnames = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((hostname, index) => hostname === b[index]);
 
 /**
  * Whether the Worker last Committed its App.
@@ -135,12 +186,13 @@ const committed = (own: OwnApp | undefined) => own !== undefined && (own.commits
  * @param commits - Whether it Commits its App now.
  */
 export const ownAppChanged = (
-  props: Pick<Cloudflare.WorkerProps, "workersDev">,
+  props: Pick<Cloudflare.WorkerProps, "workersDev" | "domain">,
   previous: OwnApp | undefined,
   commits: boolean,
 ) =>
   previous === undefined ||
   previous.workersDev !== workersDevOf(props) ||
+  !sameHostnames(previous.public?.hostnames ?? [], hostnamesOf(props.domain)) ||
   (commits && (!committed(previous) || previous.revokePending));
 
 /**
@@ -199,14 +251,37 @@ export const memberSecrets = (secrets: unknown): Record<string, string> =>
   Redacted.isRedacted(secrets) ? (Redacted.value(secrets) as Record<string, string>) : {};
 
 /**
- * The Worker's own Service in the App's view, its `url` and its `urls`: the
- * Service's URL, then the Node's loopback URL.
+ * The Worker's own Service in the App's view; its public endpoint for
+ * `hostnames`, with their URLs as the view reports them, else
+ * `https://<hostname>`; its `url` and `urls`: every public URL, then the
+ * Service's URL, then the Node's loopback URL; and its stock `domain`.
  */
-const exposureIn = (view: Client.AppView | undefined, script: string) => {
-  const service = oneServiceOf(view?.workers?.find((own) => own.script === script)?.service);
+const exposureIn = (
+  view: Client.AppView | undefined,
+  script: string,
+  hostnames: readonly string[],
+) => {
+  const own = view?.workers?.find((worker) => worker.script === script);
+  const service = oneServiceOf(own?.service);
+  const endpoint =
+    hostnames.length === 0
+      ? undefined
+      : {
+          hostnames: [...hostnames],
+          urls: own?.public?.urls ?? hostnames.map((hostname) => `https://${hostname}`),
+        };
   const loopback = view?.port === undefined ? undefined : `http://127.0.0.1:${view.port}`;
-  const urls = [service?.url, loopback].filter((url) => url !== undefined);
-  return { service, url: urls[0], urls };
+  const urls = [...(endpoint?.urls ?? []), service?.url, loopback].filter(
+    (url) => url !== undefined,
+  );
+  const [name, ...aliases] = hostnames;
+  return {
+    service,
+    endpoint,
+    url: urls[0],
+    urls,
+    domain: name === undefined ? undefined : { name, aliases, redirects: [] },
+  };
 };
 
 /**
@@ -225,17 +300,26 @@ export const recordedAppOf = (members: readonly Member[]) =>
  * @param worker - The member, with what the component's other members
  *   recorded.
  * @param previous - Its `organism` attribute from its last deploy.
- * @returns Its new `organism` attribute, `url` and `urls`.
+ * @returns Its new `organism` attribute, `url`, `urls` and `domain`.
  */
 export const deployMember = Effect.fn("Organism.deployMember")(function* (
   client: Client.Client,
-  worker: { script: string; artifact: string | undefined; workersDev: boolean },
+  worker: {
+    script: string;
+    artifact: string | undefined;
+    workersDev: boolean;
+    hostnames: string[];
+  },
   others: readonly Member[],
   previous: OwnApp | undefined,
 ) {
   const app = previous?.app ?? recordedAppOf(others);
   const view = app === undefined ? undefined : yield* client.getApp(app);
-  const { service, url, urls } = exposureIn(view, worker.script);
+  const { service, endpoint, url, urls, domain } = exposureIn(
+    view,
+    worker.script,
+    worker.hostnames,
+  );
   const own: OwnApp = {
     app,
     anchor: previous?.anchor ?? false,
@@ -243,19 +327,20 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
     version: view?.version ?? undefined,
     port: view?.port,
     service,
+    public: endpoint,
     artifact: worker.artifact,
     workersDev: worker.workersDev,
     secrets: undefined,
     revokePending: false,
   };
-  return { organism: own, url, urls };
+  return { organism: own, url, urls, domain };
 });
 
 /**
  * Deploys a component as its own App from its root: creates the App under
  * the anchor's script name unless a member already records one, then Commits
  * every member under its own script with its own Service when `workersDev`
- * is on, the anchor's script as the default, behind a router when there is
+ * is on and its public hostnames from `domain`, the anchor's script as the default, behind a router when there is
  * more than one, and reads the root's Service and Node port back once every
  * Service settled.
  *
@@ -264,7 +349,8 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
  *   a member.
  * @param others - The component's other members, in Commit order.
  * @param previous - The root's `organism` attribute from its last deploy.
- * @returns The root's new `organism` attribute, its `url` and its `urls`.
+ * @returns The root's new `organism` attribute, its `url`, `urls` and
+ *   `domain`.
  */
 export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   client: Client.Client,
@@ -288,18 +374,18 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     artifact: member.artifact,
     script: member.script,
     service: member.workersDev ? {} : null,
-    public: null,
+    public: member.hostnames.length === 0 ? null : { hostnames: member.hostnames },
   }));
   const exposure = JSON.stringify({
     defaultScript,
-    services: members.map((member) => [member.script, member.workersDev]),
+    services: members.map((member) => [member.script, member.workersDev, member.hostnames]),
   });
   const previousExposure =
     previous?.exposure ??
     (committed(previous)
       ? JSON.stringify({
           defaultScript: self.script,
-          services: [[self.script, previous?.workersDev]],
+          services: [[self.script, previous?.workersDev, previous?.public?.hostnames ?? []]],
         })
       : undefined);
   // The router is staged each reconcile, which costs nothing when its
@@ -340,17 +426,21 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     created ? client.deleteApp(app).pipe(Effect.ignore) : Effect.void,
   );
   const view = yield* settledView(client, app, (view) =>
-    members.flatMap((member) => exposureIn(view, member.script).service ?? []),
+    members.flatMap((member) => exposureIn(view, member.script, []).service ?? []),
   );
   for (const member of members) {
-    const notice = serviceNotice(member.id, exposureIn(view, member.script).service);
+    const notice = serviceNotice(member.id, exposureIn(view, member.script, []).service);
     if (notice !== undefined) {
       yield* Effect.logWarning(notice);
     }
   }
-  const { service, url, urls } = exposureIn(view, self.script);
   // A member still waiting on a Container's settings Committed nothing.
   const pending = members.some((member) => member.artifact === undefined);
+  const { service, endpoint, url, urls, domain } = exposureIn(
+    view,
+    self.script,
+    pending ? (previous?.public?.hostnames ?? []) : self.hostnames,
+  );
   const own: OwnApp = {
     app,
     anchor,
@@ -358,6 +448,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     version: result.version,
     port: view?.port,
     service,
+    public: endpoint,
     artifact: result.artifact,
     workersDev: pending ? previous?.workersDev : self.workersDev,
     secrets: result.secrets,
@@ -365,5 +456,5 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     artifacts: result.artifacts,
     exposure: pending ? previous?.exposure : exposure,
   };
-  return { organism: own, url, urls };
+  return { organism: own, url, urls, domain };
 });

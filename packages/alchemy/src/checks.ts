@@ -68,7 +68,6 @@ const UNSUPPORTED_WORKER_PROPS = [
   "namespace",
   "version",
   "preview",
-  "domain",
   "routes",
   "access",
   "tailConsumers",
@@ -152,6 +151,50 @@ const assetsRefusal = (assets: unknown): string | undefined => {
 };
 
 /**
+ * The keys of a Worker's `domain` an Organism can't honor: it serves each
+ * hostname from its own Public endpoint, so there are no zones, redirect
+ * rules or previews.
+ */
+const UNSUPPORTED_DOMAIN_KEYS = ["redirects", "zone", "zoneId", "zoneName"] as const;
+
+/**
+ * Why `hostname`, from the Worker prop `prop`, isn't a DNS name, or
+ * `undefined` when it is or isn't known yet.
+ */
+const hostnameRefusal = (prop: string, hostname: unknown) =>
+  hostname === UNRESOLVED || (typeof hostname === "string" && isDnsName(hostname))
+    ? undefined
+    : `\`${prop}\`: ${JSON.stringify(hostname)} is not a valid DNS name`;
+
+/**
+ * Why an Organism can't serve the Worker's `domain` as given, or `undefined`
+ * when it can. Whether each hostname is one label under one of the
+ * Organism's `public.domains` only `GET /status` tells.
+ */
+const domainRefusal = (domain: unknown): string | undefined => {
+  if (domain === UNRESOLVED || domain === undefined || domain === null) {
+    return undefined;
+  }
+  if (typeof domain !== "object") {
+    return hostnameRefusal("domain", domain);
+  }
+  const config = domain as Record<string, unknown>;
+  const key =
+    UNSUPPORTED_DOMAIN_KEYS.find((key) => isSet(config[key])) ??
+    (config.previews === true ? "previews" : undefined);
+  if (key !== undefined) {
+    return `\`domain.${key}\` is not supported by an Organism`;
+  }
+  const aliases = config.aliases;
+  return (
+    hostnameRefusal("domain.name", config.name) ??
+    (Array.isArray(aliases)
+      ? aliases.map((alias) => hostnameRefusal("domain.aliases", alias)).find(Boolean)
+      : undefined)
+  );
+};
+
+/**
  * Why an Organism can't deploy a Worker with these props, or `undefined`
  * when it can. A value that is {@link UNRESOLVED} is skipped.
  *
@@ -174,9 +217,16 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
       return "Python Workers are not supported";
     }
   }
-  const assets = assetsRefusal(props.assets);
-  if (assets !== undefined) {
-    return assets;
+  const refusal = assetsRefusal(props.assets) ?? domainRefusal(props.domain);
+  if (refusal !== undefined) {
+    return refusal;
+  }
+  if (
+    typeof props.workersDev === "object" &&
+    (props.workersDev as unknown) !== UNRESOLVED &&
+    props.workersDev.previewsEnabled === true
+  ) {
+    return "`workersDev.previewsEnabled` is not supported by an Organism";
   }
   // Besides its Durable Object classes, an Effect-native Worker exports its
   // own handlers as `default`.
@@ -1103,6 +1153,11 @@ const workerRefusal = Effect.fn(function* (
   const rows = (yield* resolveKnown(stack.bindings[fqn] ?? [])) as BindingRow[];
   return (
     workerPropsRefusal(props as Cloudflare.WorkerProps) ??
+    // Only a Worker its component deploys as its own App gets its own
+    // exposure in its App's Commit; an `Organism.App` has `public.hostname`.
+    (isSet(props.domain) && componentOf(stack, fqn)?.committer === undefined
+      ? "`domain` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one joined to several roots; use the App's `public.hostname`"
+      : undefined) ??
     containerClassRefusal(stack, fqn) ??
     crossWorkerClassRefusal(stack, fqn) ??
     serviceTargetRefusal(stack, fqn) ??

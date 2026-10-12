@@ -887,3 +887,78 @@ describe("refuseUnsupported for an App's public hostname", () => {
     ).toContain('"a_b" is not a valid DNS name');
   });
 });
+
+describe("refuseUnsupported for a Worker's domain", () => {
+  test("allows a hostname, or one with aliases, on a lone Worker", async () => {
+    expect(await sweep([worker({ domain: "shop.example.test" })])).toBeUndefined();
+    expect(
+      await sweep([
+        worker({ domain: { name: "shop.example.test", aliases: ["www.example.test"] } }),
+      ]),
+    ).toBeUndefined();
+    expect(await sweep([worker({ domain: { name: "shop.example.test", redirects: [] } })])).toBe(
+      undefined,
+    );
+    expect(await sweep([worker({ workersDev: { enabled: true, previewsEnabled: false } })])).toBe(
+      undefined,
+    );
+  });
+
+  test("refuses what an Organism can't serve, naming the Worker and prop", async () => {
+    for (const [domain, prop] of [
+      [{ name: "shop.example.test", redirects: ["old.example.test"] }, "domain.redirects"],
+      [{ name: "shop.example.test", zoneId: "z" }, "domain.zoneId"],
+      [{ name: "shop.example.test", zoneName: "example.test" }, "domain.zoneName"],
+      [{ name: "shop.example.test", zone: "example.test" }, "domain.zone"],
+      [{ name: "shop.example.test", previews: true }, "domain.previews"],
+    ] as const) {
+      expect(await sweep([worker({ domain })])).toContain(
+        `Worker Api: \`${prop}\` is not supported by an Organism`,
+      );
+    }
+    expect(await sweep([worker({ workersDev: { previewsEnabled: true } })])).toContain(
+      "Worker Api: `workersDev.previewsEnabled` is not supported by an Organism",
+    );
+  });
+
+  test("refuses a hostname that isn't a DNS name, naming it", async () => {
+    expect(await sweep([worker({ domain: "a_b.example.test" })])).toContain(
+      'Worker Api: `domain`: "a_b.example.test" is not a valid DNS name',
+    );
+    expect(
+      await sweep([worker({ domain: { name: "shop.example.test", aliases: ["a b"] } })]),
+    ).toContain('Worker Api: `domain.aliases`: "a b" is not a valid DNS name');
+  });
+
+  test("refuses a domain on a Worker an Organism.App serves", async () => {
+    const api = resource(worker({ domain: "shop.example.test" }));
+    expect(
+      await sweep([
+        worker({ domain: "shop.example.test" }),
+        {
+          Type: "Organism.App",
+          id: "Shop",
+          Props: { worker: api, cohosted: [] },
+        },
+      ]),
+    ).toContain("Worker Api: `domain` is supported only on a Worker that is its own App");
+  });
+
+  test("allows a domain on any Worker of a component", async () => {
+    const helper = resource({ Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } });
+    const service = new Output.PropExpr(Output.of(helper as any), "workerName");
+    expect(
+      await sweep(
+        [
+          worker({}),
+          {
+            Type: "Cloudflare.Worker",
+            id: "Helper",
+            Props: { main: "./h.ts", domain: "h.example.test" },
+          },
+        ],
+        { Api: [{ sid: "Helper", data: { bindings: [{ type: "service", name: "H", service }] } }] },
+      ),
+    ).toBeUndefined();
+  });
+});

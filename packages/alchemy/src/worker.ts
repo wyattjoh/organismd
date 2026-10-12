@@ -53,6 +53,8 @@ import { envConfig, envRefusal, needsWrapper, withSecrets, workerEnv } from "./e
 import {
   deployComponent,
   deployMember,
+  hostnamesOf,
+  hostnamesRefusal,
   type Member,
   memberSecrets,
   type OwnApp,
@@ -302,6 +304,7 @@ const othersOf = Effect.fn(function* (component: Component, fqn: string, root: b
       artifact: attributes.hash?.bundle,
       secrets: memberSecrets(attributes.secrets),
       workersDev: attributes.organism?.workersDev ?? true,
+      hostnames: attributes.organism?.public?.hostnames ?? [],
       crons: attributes.crons ?? [],
       own: attributes.organism,
     });
@@ -478,6 +481,18 @@ export const WorkerLive = () =>
     Cloudflare.Worker,
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
+      // Read once per command, and only by a Worker with a `domain`.
+      const status = yield* Effect.cached(client.status());
+      /**
+       * Refuses a `domain` the Organism can't serve: one without its public
+       * endpoint, or a hostname that isn't one label under its domains.
+       */
+      const validateHostnames = Effect.fn(function* (fqn: string, props: Props) {
+        const hostnames = hostnamesOf(props.domain);
+        if (hostnames.length > 0) {
+          yield* refuseIf(fqn, hostnamesRefusal(hostnames, yield* status));
+        }
+      });
       return {
         stables: ["workerId", "workerName", "accountId"],
         // For a create the engine calls `read` instead of `diff`, so the
@@ -496,6 +511,7 @@ export const WorkerLive = () =>
           const rows = (stack.bindings[fqn] ?? []) as BindingRow[];
           const script = yield* scriptName(id, instanceId, props, output);
           yield* validate(fqn, props, rows, script, classesOf(output));
+          yield* validateHostnames(fqn, props);
           const built = yield* build(fqn, props, rows);
           const site = props.assets === undefined ? undefined : yield* readSiteAssets(props.assets);
           yield* validateImages(
@@ -521,6 +537,7 @@ export const WorkerLive = () =>
           const props = news as Props;
           const script = yield* knownScriptName(id, instanceId, props, output);
           yield* validate(fqn, props, rows, script, classesOf(output));
+          yield* validateHostnames(fqn, props);
           // A Container whose settings aren't known yet changes the Worker
           // once they are.
           if (!isResolved(newBindings) || pendingContainers(rows).length > 0) {
@@ -564,6 +581,7 @@ export const WorkerLive = () =>
           // The plan checked these already; nothing unsupported is staged
           // even if a binding changed after planning.
           yield* validate(fqn, props, rows, name, classesOf(output));
+          yield* validateHostnames(fqn, props);
           const secrets = workerEnv(props.env, rows).secrets;
           const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
           if (consumers === undefined) {
@@ -617,6 +635,7 @@ export const WorkerLive = () =>
                     artifact,
                     secrets,
                     workersDev: workersDevOf(props),
+                    hostnames: hostnamesOf(props.domain),
                     crons: attributes.crons ?? [],
                     own: ownAppOf(output),
                   },
@@ -626,7 +645,12 @@ export const WorkerLive = () =>
               )
             : yield* deployMember(
                 client,
-                { script: name, artifact, workersDev: workersDevOf(props) },
+                {
+                  script: name,
+                  artifact,
+                  workersDev: workersDevOf(props),
+                  hostnames: hostnamesOf(props.domain),
+                },
                 others,
                 ownAppOf(output),
               );
