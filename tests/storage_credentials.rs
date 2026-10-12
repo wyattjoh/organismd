@@ -177,6 +177,33 @@ fn a_restarted_daemon_reuses_the_stored_key() {
 }
 
 #[test]
+fn a_replacement_gets_a_key_of_its_own() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, prefix_mode());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let (access, secret, _) = node_key(&daemon, "shop");
+
+    // Alchemy's Replacement creates the App anew under another name.
+    daemon.create_app("shop-next");
+    let (replacement, _, _) = node_key(&daemon, "shop-next");
+    assert_ne!(replacement, access);
+
+    // An App deleted and created again under its name is a new incarnation,
+    // which never gets the old one's key back.
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
+    daemon.create_app("shop");
+    let (_, recreated, _) = node_key(&daemon, "shop");
+    assert_ne!(recreated, secret);
+    assert!(
+        !bucket.allows(&access, &secret, KeyAccess::List, "shop"),
+        "the deleted incarnation's key still works"
+    );
+}
+
+#[test]
 fn an_app_whose_key_fails_the_probe_is_not_created() {
     let harness = Harness::start();
     let bucket = harness.bucket();
