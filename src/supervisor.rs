@@ -139,8 +139,11 @@ enum Deletion {
 
 struct Entry {
     app: App,
-    /// The stack and stage that manage the App, if a create named them.
+    /// The stack and stage that manage the App, if a create or a takeover
+    /// named them.
     managed_by: Option<ManagedBy>,
+    /// Whom the App's last takeover took it from.
+    previous_owner: Option<String>,
     /// The App's one Node, once started.
     node: Option<Arc<Node>>,
     /// The App's Roll in progress, or the last one, should it have failed.
@@ -230,6 +233,9 @@ pub struct AppView {
     /// Whoever created the App, as its create named them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Whom the App's last takeover took it from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_owner: Option<String>,
     /// The stack and stage whose Stack lease a leased change must present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_by: Option<ManagedBy>,
@@ -530,6 +536,7 @@ impl Supervisor {
         let record = Record {
             app,
             managed_by: claim.as_ref().map(|claim| claim.managed_by.clone()),
+            previous_owner: None,
             version: None,
             artifact: None,
             deployed: None,
@@ -2105,6 +2112,7 @@ impl Entry {
         Self {
             app: record.app,
             managed_by: record.managed_by,
+            previous_owner: record.previous_owner,
             node: None,
             roll: None,
             start_error: None,
@@ -2155,6 +2163,7 @@ impl Entry {
         Record {
             app: self.app.clone(),
             managed_by: self.managed_by.clone(),
+            previous_owner: self.previous_owner.clone(),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             deployed: self.deployed.clone(),
@@ -2188,6 +2197,7 @@ impl Entry {
         AppView {
             name: self.app.name.clone(),
             owner: self.app.owner.clone(),
+            previous_owner: self.previous_owner.clone(),
             managed_by: self.managed_by.clone(),
             memory_mb: self.app.memory_mb,
             placement_weight: self.app.placement_weight,

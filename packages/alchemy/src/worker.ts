@@ -59,6 +59,7 @@ import {
   memberSecrets,
   type OwnApp,
   ownAppChanged,
+  refuseForeignApp,
   workersDevOf,
 } from "./component.ts";
 import { defaultScriptName } from "./name.ts";
@@ -277,6 +278,22 @@ const recorded = Effect.fn(function* (fqn: string) {
 const ownComponentOf = Effect.fn(function* (fqn: string) {
   const component = componentOf(yield* Stack, fqn);
   return component?.committer === undefined ? undefined : component;
+});
+
+/**
+ * Refuses, as {@link refuseForeignApp} does, to let the Worker create
+ * its App under `script` when it is its component's root and someone else
+ * owns an App of that name.
+ */
+const refuseForeignAppOf = Effect.fn(function* (
+  client: Client.Client,
+  worker: { id: string; fqn: string; instanceId: string },
+  script: string,
+) {
+  if ((yield* ownComponentOf(worker.fqn))?.committer !== worker.fqn) {
+    return;
+  }
+  yield* refuseForeignApp(client, worker, script);
 });
 
 /**
@@ -524,7 +541,10 @@ export const WorkerLive = () =>
         // For a create the engine calls `read` instead of `diff`, so the
         // plan-time checks and build happen here too, against the bindings
         // the stack has registered so far. There is no cloud script to
-        // adopt, so it always reports whatever state already exists. A
+        // adopt, so it always reports whatever state already exists; an App
+        // someone else owns under the name a component's root would create
+        // is refused here unless the deploy adopts, and the root's
+        // reconcile then takes the App over. A
         // destroy recovering an interrupted create also calls `read`; the
         // Worker isn't declared then, and there is nothing to check.
         read: Effect.fn(function* ({ id, fqn, instanceId, olds, output }) {
@@ -545,6 +565,9 @@ export const WorkerLive = () =>
             (site === undefined ? built : withAssets(built, site)).artifact,
             rows,
           );
+          if (script !== undefined && ownAppOf(output) === undefined) {
+            yield* refuseForeignAppOf(client, { id, fqn, instanceId }, script);
+          }
           return output;
         }),
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
@@ -587,6 +610,9 @@ export const WorkerLive = () =>
           );
           yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
+          if (ownAppOf(output) === undefined) {
+            yield* refuseForeignAppOf(client, { id, fqn, instanceId }, script);
+          }
           const component = yield* ownComponentOf(fqn);
           const ownApp =
             component !== undefined &&

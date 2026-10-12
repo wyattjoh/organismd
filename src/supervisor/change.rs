@@ -93,37 +93,62 @@ impl Supervisor {
             check_incarnation(name, created, entry.created)?;
             (entry.managed_by.clone(), entry.record())
         };
-        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
+        let takeover = takeover_of(name, &patch, fallback.app.owner.as_deref(), claim.as_ref())?;
+        // A takeover moves the App to the stack and stage whose lease it
+        // presents, whichever managed it before.
+        match (&takeover, &claim) {
+            (Some(_), Some(claim)) => claim.check().await?,
+            _ => state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?,
+        }
         let record = {
             let apps = self.apps.lock().unwrap();
             let entry = live_in(&apps, name)?;
-            let app = patch
-                .apply(&entry.app)
-                .validated()
-                .map_err(Error::Invalid)?;
-            self.check_tailscale(&app)?;
-            self.check_public(&apps, &app)?;
-            service_conflict(&apps, &app)?;
-            self.check_budget(&apps, &app)?;
-            if let Some(node) = &entry.node {
-                let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;
-                let exact = Limits {
-                    memory: app.memory_mb != entry.app.memory_mb || app.memory_mb.is_some(),
-                    weight: app.placement_weight != entry.app.placement_weight
-                        || app.placement_weight.is_some(),
-                };
-                if outdated(node, &wanted, exact) {
-                    return Ok(Some(app));
+            match (takeover, &claim) {
+                // It changes nothing the Node runs, so it never Rolls.
+                (Some(owner), Some(claim)) => {
+                    let app = App {
+                        owner: Some(owner),
+                        ..entry.app.clone()
+                    };
+                    Record {
+                        app: app.validated().map_err(Error::Invalid)?,
+                        managed_by: Some(claim.managed_by.clone()),
+                        previous_owner: entry.app.owner.clone(),
+                        ..entry.record()
+                    }
                 }
-            }
-            Record {
-                app,
-                ..entry.record()
+                _ => {
+                    let app = patch
+                        .apply(&entry.app)
+                        .validated()
+                        .map_err(Error::Invalid)?;
+                    self.check_tailscale(&app)?;
+                    self.check_public(&apps, &app)?;
+                    service_conflict(&apps, &app)?;
+                    self.check_budget(&apps, &app)?;
+                    if let Some(node) = &entry.node {
+                        let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;
+                        let exact = Limits {
+                            memory: app.memory_mb != entry.app.memory_mb || app.memory_mb.is_some(),
+                            weight: app.placement_weight != entry.app.placement_weight
+                                || app.placement_weight.is_some(),
+                        };
+                        if outdated(node, &wanted, exact) {
+                            return Ok(Some(app));
+                        }
+                    }
+                    Record {
+                        app,
+                        ..entry.record()
+                    }
+                }
             }
         };
         self.write_record(&record, claim.as_ref(), fallback).await?;
         self.live_entry(name, |entry| {
             entry.app = record.app;
+            entry.managed_by = record.managed_by;
+            entry.previous_owner = record.previous_owner;
             // The Node runs the App's config, whatever a failed Roll said
             // about an earlier one.
             entry.roll = None;
@@ -390,6 +415,43 @@ impl Supervisor {
             );
         }
     }
+}
+
+/// The owner `patch` takes App `name`, owned by `owner`, over for, or
+/// `None` when it leaves the owner as it is. A changed owner needs `adopt`,
+/// and a takeover needs the Stack lease of the deploy taking it and no
+/// other change, so it never Rolls.
+fn takeover_of(
+    name: &str,
+    patch: &Patch,
+    owner: Option<&str>,
+    claim: Option<&Claim>,
+) -> Result<Option<String>, Error> {
+    let Some(wanted) = (patch.owner.as_deref()).filter(|wanted| Some(*wanted) != owner) else {
+        if patch.adopt && patch.owner.is_none() {
+            return Err(Error::Invalid(format!(
+                "adopt: names no owner to take App {name} over for"
+            )));
+        }
+        return Ok(None);
+    };
+    if !patch.adopt {
+        return Err(Error::Conflict(format!(
+            "App {name} is owned by {}, not {wanted}; take it over with `adopt: true` (`alchemy deploy --adopt`)",
+            owner.unwrap_or("no one")
+        )));
+    }
+    if claim.is_none() {
+        return Err(Error::Invalid(format!(
+            "adopt: taking App {name} over needs the Stack lease of the deploy taking it"
+        )));
+    }
+    if patch.changes_settings() {
+        return Err(Error::Invalid(format!(
+            "adopt: a takeover of App {name} changes only its owner; send other changes in another PATCH"
+        )));
+    }
+    Ok(Some(wanted.to_string()))
 }
 
 /// A failed Roll's error: the change isn't recorded, and the App's Node
