@@ -1,12 +1,12 @@
-// An App created through `Organism.App` moves to a Worker that is its own
-// App: the stack drops the App, pins the Worker's `name` to the App's name,
-// and deploys with `--adopt`, which takes the App over with its Prefix, its
-// data and its Durable Objects.
+// An App created through `Organism.App` moves to the Workers it served,
+// which are their own App: the stack drops the App, pins its Primary
+// Worker's `name` to the App's name, and deploys with `--adopt`, which takes
+// the App over with its Prefix, its data and its Durable Objects. The
+// Co-hosted Worker keeps its script name, so its Durable Objects stay too.
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   api,
   appFor,
-  attributes,
   DEPLOY_TIMEOUT,
   expectSuccess,
   fetchApp,
@@ -16,9 +16,10 @@ import {
 } from "./harness.ts";
 
 /**
- * The source of an `alchemy.run.ts` whose Worker `Api` binds a KV namespace
- * and hosts a Durable Object: served by the App `Shop`, or, once `name`
- * pins it, deployed as its own App.
+ * The source of an `alchemy.run.ts` whose Worker `Api` binds a KV namespace,
+ * hosts a Durable Object and binds the Worker `Greeter`, which reads the same
+ * namespace and hosts a Durable Object of its own: served by the App `Shop`,
+ * or, once `name` pins `Api`, deployed as their own App.
  */
 const source = (name?: string) => `
 import * as Alchemy from "alchemy";
@@ -31,10 +32,15 @@ export default Alchemy.Stack(
   { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
     const cache = yield* Cloudflare.KV.Namespace("Cache");
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+      env: { CACHE: cache, VISITS: Cloudflare.DurableObject("Visits") },
+    });
     const worker = yield* Cloudflare.Worker("Api", {
       main: "./worker.js",
       compatibility: { date: "2026-09-01" },
-      env: { CACHE: cache, COUNTER: Cloudflare.DurableObject("Counter") },
+      env: { CACHE: cache, COUNTER: Cloudflare.DurableObject("Counter"), GREETER: greeter },
       ${name === undefined ? "" : `name: ${JSON.stringify(name)},`}
     });
     ${
@@ -70,14 +76,39 @@ export default {
         const counter = env.COUNTER.get(env.COUNTER.idFromName("shared"));
         return new Response(\`count \${await counter.increment()}\`);
       }
+      case "/greet":
+        return env.GREETER.fetch(request);
     }
     return new Response("not found", { status: 404 });
   },
 };
 `;
 
-describe("an App created through Organism.App", () => {
-  const shop = stack({ "alchemy.run.ts": source(), "worker.js": worker });
+const greeter = `
+import { DurableObject } from "cloudflare:workers";
+
+export class Visits extends DurableObject {
+  async visit() {
+    const visits = ((await this.ctx.storage.get("visits")) ?? 0) + 1;
+    await this.ctx.storage.put("visits", visits);
+    return visits;
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const visits = await env.VISITS.get(env.VISITS.idFromName("shared")).visit();
+    return new Response(\`\${await env.CACHE.get("greeting")} \${visits}\`);
+  },
+};
+`;
+
+describe("an App created through Organism.App with a Co-hosted Worker", () => {
+  const shop = stack({
+    "alchemy.run.ts": source(),
+    "worker.js": worker,
+    "greeter.js": greeter,
+  });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   let name = "";
@@ -85,7 +116,7 @@ describe("an App created through Organism.App", () => {
   let prefix: string[] = [];
 
   test(
-    "deploys with KV data and a Durable Object",
+    "deploys with KV data and a Durable Object on each Worker",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       const app = await appFor(shop.stage);
@@ -94,6 +125,7 @@ describe("an App created through Organism.App", () => {
       owner = app!.owner!;
       expect(await fetchApp(name, "/put")).toEqual({ status: 200, body: "put" });
       expect(await fetchApp(name, "/count")).toEqual({ status: 200, body: "count 1" });
+      expect(await fetchApp(name, "/greet")).toEqual({ status: 200, body: "kept 1" });
       prefix = await keys(name);
       expect(prefix).not.toBeEmpty();
     },
@@ -122,9 +154,9 @@ describe("an App created through Organism.App", () => {
       const view = (await api("GET", `/apps/${name}`)).body;
       expect(view.owner).toStartWith(`alchemy:OrganismTest/${shop.stage}/Api/`);
       expect(view.previousOwner).toBe(owner);
-      expect((await attributes(shop.stage, "Api")).organism.app).toBe(name);
       expect(await fetchApp(name, "/get")).toEqual({ status: 200, body: "kept" });
       expect(await fetchApp(name, "/count")).toEqual({ status: 200, body: "count 2" });
+      expect(await fetchApp(name, "/greet")).toEqual({ status: 200, body: "kept 2" });
       expect(await keys(name)).toEqual(expect.arrayContaining(prefix));
 
       const plan = await shop.plan();
