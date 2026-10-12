@@ -982,6 +982,17 @@ describe("refuseUnsupported for a Website's source", () => {
     ).toBeUndefined();
   });
 
+  test("allows an Astro Website, whose source provider names its entry", async () => {
+    expect(
+      await sweep([
+        worker({
+          main: undefined,
+          source: { provider: "@alchemy.run/frontend-frameworks/astro/source", options: {} },
+        }),
+      ]),
+    ).toBeUndefined();
+  });
+
   test("refuses a source provider an Organism doesn't build, naming it", async () => {
     expect(
       await sweep([

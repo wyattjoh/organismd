@@ -1,0 +1,12 @@
+---
+// Counts this visitor's requests in Astro's session, which the Website's
+// auto-provisioned KV namespace backs.
+const visits = ((await Astro.session?.get("visits")) ?? 0) + 1;
+Astro.session?.set("visits", visits);
+---
+
+<html>
+  <body>
+    <h1>Visits: {visits}</h1>
+  </body>
+</html>
