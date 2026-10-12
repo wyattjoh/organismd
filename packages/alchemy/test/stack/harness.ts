@@ -37,6 +37,13 @@ const env = {
 };
 
 /**
+ * The host memory budget (MB) the Organism under test splits between Apps,
+ * as `Harness::memory_budget_mb` sets it: 2048 locally, more in CI, where
+ * celld measures the whole job cgroup against a Node's share.
+ */
+export const memoryBudgetMb = Number(process.env.ORGANISM_TEST_MEMORY_MB ?? 2048);
+
+/**
  * Whether the Organism under test runs a (fake) tailnet node. The runner
  * runs some files a second time against an Organism without Tailscale, with
  * `ORGANISM_TEST_TAILSCALE=off` and no fake Tailscale API.
