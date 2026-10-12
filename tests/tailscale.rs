@@ -1205,6 +1205,147 @@ fn each_worker_service_reaches_its_own_worker_through_the_apps_node() {
     }
 }
 
+/// One Worker of a Commit of `workers`, with its own Service when
+/// `service` is set.
+fn exposed(artifact: &str, script: &str, service: Value) -> Value {
+    json!({ "artifact": artifact, "script": script, "service": service, "public": null })
+}
+
+#[test]
+fn each_worker_with_a_service_gets_its_own_and_unnamed_hosts_reach_the_default_script() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    deploy(&daemon, "blog");
+    daemon.create_app("shop");
+
+    let greeter = daemon.stage(worker("greeter"));
+    let api_worker = daemon.stage(worker("api"));
+    let router = daemon.stage(router());
+    let commit = |app: &str, workers: Value| {
+        let request = json!({ "workers": workers, "defaultScript": "api" });
+        daemon.request("POST", &format!("/apps/{app}/commit"), Some(request))
+    };
+    let (status, body) = commit(
+        "shop",
+        json!([
+            exposed(&greeter, "greeter", json!({ "tags": ["tag:greeter"] })),
+            exposed(&api_worker, "api", json!({})),
+            { "artifact": router, "router": true },
+        ]),
+    );
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+
+    // Each Worker with a Service gets its own, with its own tags, reaching
+    // it through the App's one Node; the App's old Service goes, and
+    // blog's, committed the old way, stays.
+    wait_advertised(&fake, &["svc:api", "svc:blog", "svc:greeter"]);
+    assert_eq!(service_tags(&api, "svc:greeter"), json!(["tag:greeter"]));
+    assert_eq!(service_tags(&api, "svc:api"), json!(["tag:organism-svc"]));
+    let serve = serve_port(data.path());
+    for label in ["greeter", "api"] {
+        let (status, body, _) = through_serve(serve, label);
+        assert_eq!(
+            (status, body),
+            (200, format!("{label} {label}.{SUFFIX}")),
+            "{label}"
+        );
+    }
+    let organism = organism_id(&daemon);
+    assert_eq!(
+        api.service("svc:greeter").unwrap()["comment"],
+        format!("organismd: Organism {organism}, App shop, Worker Service greeter")
+    );
+    // A Host naming no Worker reaches the default script.
+    let other = try_http_get(
+        &daemon.app_address("shop"),
+        "other.test",
+        "/",
+        Some(JOIN_TIMEOUT),
+    );
+    assert_eq!(other.unwrap().body, "api other.test");
+
+    // The App's view reports each Worker's Service.
+    let shop = wait_until("greeter's Service to serve", JOIN_TIMEOUT, || {
+        let (_, shop) = daemon.request("GET", "/apps/shop", None);
+        (shop["workers"][0]["service"]["state"] == "serving").then_some(shop)
+    });
+    assert_eq!(shop["defaultScript"], "api", "{shop}");
+    let service = &shop["workers"][0]["service"];
+    assert_eq!(service["service"], "svc:greeter", "{shop}");
+    assert_eq!(service["url"], format!("https://greeter.{SUFFIX}"));
+    assert_eq!(service["tags"], json!(["tag:greeter"]));
+    assert_eq!(shop["workers"][1]["service"]["service"], "svc:api");
+    assert!(shop["workers"][2].get("service").is_none(), "{shop}");
+
+    // A Service name is unique across the Organism's Apps and Services,
+    // and its tags are checked as an App's are.
+    for (app, workers, code, error) in [
+        (
+            "blog",
+            json!([exposed(&api_worker, "api", json!({}))]),
+            409,
+            "svc:api, which is already App shop's",
+        ),
+        (
+            "shop",
+            json!([exposed(&api_worker, "blog", json!({})), { "artifact": router, "router": true }]),
+            400,
+            "defaultScript: api names no Worker",
+        ),
+        (
+            "shop",
+            json!([
+                exposed(&greeter, "greeter", Value::Null),
+                exposed(&greeter, "blog", json!({})),
+                exposed(&api_worker, "api", json!({})),
+                { "artifact": router, "router": true },
+            ]),
+            409,
+            "svc:blog, which is already App blog's",
+        ),
+        (
+            "shop",
+            json!([exposed(&api_worker, "api", json!({ "tags": ["api"] }))]),
+            400,
+            "workers[0].service.tags: ",
+        ),
+    ] {
+        let (status, body) = commit(app, workers.clone());
+        assert_eq!(status, code, "{workers} -> {body}");
+        let message = body["error"].as_str().unwrap_or_default();
+        assert!(message.contains(error), "{workers} -> {body}");
+    }
+    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "greeter" })));
+    assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("svc:greeter"), "{body}");
+
+    // A Worker that drops its Service has it deleted; deleting the App
+    // deletes the rest.
+    let (status, body) = commit(
+        "shop",
+        json!([
+            exposed(&greeter, "greeter", Value::Null),
+            exposed(&api_worker, "api", json!({})),
+            { "artifact": router, "router": true },
+        ]),
+    );
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    wait_advertised(&fake, &["svc:api", "svc:blog"]);
+    wait_until("the dropped Service's deletion", JOIN_TIMEOUT, || {
+        api.service("svc:greeter").is_none().then_some(())
+    });
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert_eq!(advertised(&fake), ["svc:blog"]);
+    assert!(api.service("svc:api").is_none());
+}
+
 /// The tags `service` was last defined with.
 fn service_tags(api: &FakeTailscaleApi, service: &str) -> Value {
     api.service(service)

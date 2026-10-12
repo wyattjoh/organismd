@@ -258,6 +258,112 @@ fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
     );
 }
 
+/// One Worker of a Commit in the per-Worker shape, exposed nowhere.
+fn member(artifact: &str, script: &str) -> Value {
+    json!({ "artifact": artifact, "script": script, "service": null, "public": null })
+}
+
+#[test]
+fn each_worker_deploys_under_its_own_script_and_unnamed_hosts_reach_the_default_script() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let commit = |request: Value| {
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
+        assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+        body
+    };
+    let count = |host: &str| {
+        let address = daemon.app_address("shop");
+        let response = try_http_get(&address, host, "/?name=kept", Some(NODE_TIMEOUT)).unwrap();
+        (response.status, response.body)
+    };
+
+    // The router's `API` binding reaches the Worker `api` by its own
+    // script, which also serves every Host naming no Worker.
+    let api = daemon.stage(counter());
+    let greeter = daemon.stage(greeter("hello"));
+    let router = daemon.stage(router());
+    let body = commit(json!({
+        "workers": [
+            member(&greeter, "greeter"),
+            member(&api, "api"),
+            { "artifact": router, "router": true },
+        ],
+        "defaultScript": "api",
+    }));
+    assert_eq!(body["artifact"], router.as_str());
+    assert_eq!(count("greeter.example.test"), (200, "hello".to_string()));
+    assert_eq!(count("other.example.test"), (200, "1".to_string()));
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["defaultScript"], "api", "{app}");
+    let scripts: Vec<&str> = (app["workers"].as_array().unwrap().iter())
+        .map(|worker| worker["script"].as_str().unwrap())
+        .collect();
+    assert_eq!(scripts, ["greeter", "api", "organism-router"], "{app}");
+
+    // Without a router the default script serves every Host, and its
+    // Durable Objects stay keyed by its own script.
+    commit(json!({ "workers": [member(&api, "api")], "defaultScript": "api" }));
+    assert_eq!(count("greeter.example.test"), (200, "2".to_string()));
+
+    // The old shape still deploys under the App's name.
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["workers"][0]["script"], "api", "{app}");
+    commit(json!({ "artifacts": [{ "artifact": api, "script": "api" }] }));
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["workers"][0]["script"], "shop", "{app}");
+    assert!(app.get("defaultScript").is_none(), "{app}");
+
+    let routed = json!({ "artifact": router, "router": true });
+    for (request, error) in [
+        (
+            json!({ "workers": [member(&api, "api")], "defaultScript": "web" }),
+            "defaultScript: web names no Worker of this Commit",
+        ),
+        (
+            json!({
+                "workers": [member(&api, "api"), member(&greeter, "greeter")],
+                "defaultScript": "api",
+            }),
+            "defaultScript: api must be the last Worker of a Commit without a router",
+        ),
+        (
+            json!({
+                "workers": [member(&api, "api"), member(&greeter, "api"), routed],
+                "defaultScript": "api",
+            }),
+            "workers[1].script: api names two Workers",
+        ),
+        (
+            json!({ "workers": [{ "artifact": api }], "defaultScript": "api" }),
+            "workers[0]",
+        ),
+        (
+            json!({ "workers": [member(&api, "api")] }),
+            "defaultScript: a Commit of workers names its default script",
+        ),
+        (
+            json!({ "workers": [member(&api, "api")], "artifacts": [api], "defaultScript": "api" }),
+            "either artifacts or workers",
+        ),
+        (
+            json!({ "artifacts": [api], "defaultScript": "api" }),
+            "defaultScript: only a Commit of workers",
+        ),
+        (
+            json!({ "artifacts": [{ "artifact": api, "script": "api", "service": {} }] }),
+            "artifacts[0]: only a Commit of workers",
+        ),
+    ] {
+        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request.clone()));
+        assert_eq!(status, 400, "{request} -> {body}");
+        let message = body["error"].as_str().unwrap_or_default();
+        assert!(message.contains(error), "{request} -> {body}");
+    }
+}
+
 #[test]
 fn a_restored_app_serves_on_the_same_port() {
     let harness = Harness::start();
