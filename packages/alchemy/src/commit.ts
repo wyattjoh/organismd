@@ -25,12 +25,13 @@ export class SecretBrokerError extends Data.TaggedError("SecretBrokerError")<{
  */
 export type Committed = {
   /**
-   * The Primary Worker's Artifact the App last Committed.
+   * The Artifact of the last Worker the App last Committed before its
+   * router.
    */
   artifact: string | undefined;
   /**
-   * Every Worker's Artifact the App last Committed, in Commit order, the
-   * Primary Worker's last. State written before Co-hosted Workers lacks it.
+   * Every Worker's Artifact the App last Committed, in Commit order. State
+   * written before Apps had more than one Worker lacks it.
    */
   artifacts?: string[] | undefined;
   /**
@@ -52,11 +53,10 @@ const isNoBroker = (error: Client.OrganismApiError) =>
 
 /**
  * One Worker an App Commits: its staged Artifact, unknown while it waits on
- * a Container's settings, its script name and, in a Commit with a
- * `defaultScript`, its exposure; or, last, the App's router.
+ * a Container's settings, its script name and its exposure; or, last, the
+ * App's router.
  */
 export type WorkerArtifact =
-  | { artifact: string | undefined; script: string }
   | {
       artifact: string | undefined;
       script: string;
@@ -67,7 +67,7 @@ export type WorkerArtifact =
 
 /**
  * Whether `artifacts`, in Commit order, are what the App last Committed.
- * State from before Co-hosted Workers records only the Primary Worker's.
+ * State from before Apps had more than one Worker records only the one.
  */
 export const isCommitted = (
   artifacts: readonly (string | undefined)[],
@@ -88,11 +88,11 @@ export const isCommitted = (
  *
  * @param client - The organismd client.
  * @param name - The App's name.
- * @param want - The Workers to serve, in Commit order with the Primary
- *   Worker last, and the App's secrets; with `defaultScript`, each Worker
- *   deploys under its own script with its exposure, and `exposureChanged` says
- *   whether that exposure differs from the last Commit's, which Commits
- *   again even when no Artifact changed.
+ * @param want - The Workers to serve, in Commit order, callees before
+ *   callers, the App's secrets, and its `defaultScript`, which Hosts naming
+ *   no Worker reach; each Worker deploys under its own script with its
+ *   exposure, and `exposureChanged` says whether that exposure differs from
+ *   the last Commit's, which Commits again even when no Artifact changed.
  * @param previous - What the App last Committed; `undefined` for a new App.
  * @param onFailedFirstCommit - Runs when the App's first Commit fails, such
  *   as deleting the App just created for it.
@@ -104,8 +104,8 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   want: {
     workers: readonly WorkerArtifact[];
     secrets: Record<string, string>;
-    defaultScript?: string | undefined;
-    exposureChanged?: boolean | undefined;
+    defaultScript: string;
+    exposureChanged: boolean;
   },
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
@@ -124,10 +124,10 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   const workers = want.workers.flatMap((worker) =>
     worker.artifact === undefined ? [] : [{ ...worker, artifact: worker.artifact }],
   );
-  const primary = workers.findLast((worker) => !("router" in worker));
+  const last = workers.findLast((worker) => !("router" in worker));
   // A Worker waiting on a Container's settings has no Artifact yet; Alchemy
   // reconciles it, and then the App, again once it does.
-  if (primary === undefined || workers.length < want.workers.length) {
+  if (last === undefined || workers.length < want.workers.length) {
     return unchanged;
   }
   const artifacts = workers.map((worker) => worker.artifact);
@@ -135,7 +135,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
     previous !== undefined &&
     isCommitted(artifacts, previous) &&
     digest === previous.secrets &&
-    want.exposureChanged !== true
+    !want.exposureChanged
   ) {
     if (!previous.revokePending) {
       return unchanged;
@@ -168,7 +168,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
       ),
     );
   return {
-    artifact: primary.artifact,
+    artifact: last.artifact,
     artifacts,
     version: result.version,
     secrets: digest,

@@ -58,11 +58,8 @@ struct App {
     placement_weight: Option<u64>,
     #[serde(default)]
     env: BTreeMap<String, String>,
-    tailscale: Option<AppTailscale>,
     #[serde(default)]
-    public: Option<AppPublic>,
-    #[serde(default)]
-    worker_services: Vec<String>,
+    workers: Vec<Worker>,
     artifact: Option<String>,
     deleting: bool,
     cleanup_error: Option<String>,
@@ -77,12 +74,35 @@ struct App {
     roll: Option<Roll>,
 }
 
-/// An App's public endpoint.
+/// One Worker of an App's last Commit, and where it is exposed.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AppPublic {
-    hostname: Option<String>,
-    url: Option<String>,
+struct Worker {
+    script: String,
+    #[serde(default)]
+    service: Option<WorkerService>,
+    #[serde(default)]
+    public: Option<WorkerPublic>,
+}
+
+/// A Worker's own Tailscale Service: the tags it sets, and where it stands
+/// while the App is live on a tailnet node.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerService {
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(flatten)]
+    service: Option<Service>,
+}
+
+/// A Worker's public hostnames and their URLs.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerPublic {
+    hostnames: Vec<String>,
+    #[serde(default)]
+    urls: Vec<String>,
 }
 
 /// The public endpoint's processes.
@@ -124,24 +144,11 @@ struct Service {
     error: Option<String>,
 }
 
-/// An App's Tailscale Service: the tags the App sets for it, and where it
-/// and each of its Worker Services stand while the App is live on a tailnet
-/// node.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AppTailscale {
-    #[serde(default)]
-    tags: Option<Vec<String>>,
-    #[serde(default)]
-    worker_services: Vec<Service>,
-    #[serde(flatten)]
-    service: Option<Service>,
-}
-
-impl AppTailscale {
-    /// The App's own service, then its Worker Services'.
+impl App {
+    /// Where each of its Workers' Tailscale Services stands, in deploy
+    /// order.
     fn services(&self) -> impl Iterator<Item = &Service> {
-        self.service.iter().chain(&self.worker_services)
+        (self.workers.iter()).filter_map(|worker| worker.service.as_ref()?.service.as_ref())
     }
 }
 
@@ -444,17 +451,12 @@ fn render_tailscale(tailscale: &Tailscale) -> String {
     line
 }
 
-/// Each App's Tailscale Services, its own then its Worker Services', then
-/// the latest error of each that has one; nothing when no App has a
-/// service.
+/// Each App's Tailscale Services, one per Worker that has one, then the
+/// latest error of each that has one; nothing when no App has a service.
 fn services(apps: &[App]) -> String {
     let services: Vec<(&App, &Service)> = apps
         .iter()
-        .flat_map(|app| {
-            (app.tailscale.iter())
-                .flat_map(AppTailscale::services)
-                .map(move |service| (app, service))
-        })
+        .flat_map(|app| app.services().map(move |service| (app, service)))
         .collect();
     if services.is_empty() {
         return String::new();

@@ -63,19 +63,27 @@ _Avoid_: jail, container, isolation (for this specifically)
 ### Code and deployments
 
 **Worker**:
-The Workers-style script code an App runs, as authored in an Alchemy stack.
+The Workers-style script code an App runs, as authored in an Alchemy stack, and the unit a stack deploys. It deploys under its own script name.
 _Avoid_: script, function, service
 
-**Primary Worker**:
-The Worker an App names as its own, which gets every request no Worker Service claims. A Commit deploys it after its Co-hosted Workers, under the App's name, and last unless the App has a Router; in a single-Worker App celld fires its crons, and in a routed App the Router does.
-_Avoid_: main worker, entry worker
+**Component**:
+The Workers of a stack joined by service bindings, in either direction and transitively, which deploy together as one App. A lone Worker is a component of one.
+_Avoid_: group, cluster, bundle
 
-**Co-hosted Worker**:
-A Worker committed into an App alongside its Primary Worker because the Primary Worker binds it through a service binding, directly or through other Co-hosted Workers. It shares the App's Node, Prefix and data, deploys under its own name before the Primary Worker, and is reached through service bindings, or through a Worker Service of its own. One Worker belongs to one App.
-_Avoid_: sidecar, secondary worker, dependency
+**Member**:
+A Worker of an App. It shares the App's Node, Prefix and data with the other members, and belongs to exactly one App, which it never leaves for another while deployed.
+_Avoid_: Co-hosted Worker, sidecar, dependency
+
+**Root**:
+A member no other member binds. A root reconciles after every member it reaches, so a root Commits its App; when an App has several, the roots a deploy reconciles meet and the last to arrive Commits for all.
+_Avoid_: entry worker, top-level worker
+
+**Anchor Worker**:
+The member an App is named after: its single root, or else the root whose logical ID sorts first. Its script is the App's name and the Commit's default script, which gets every request no other Worker's Host names; in a single-Worker App celld fires its crons, and in a routed App the Router does.
+_Avoid_: Primary Worker, main worker, entry worker
 
 **Router**:
-The Worker the Alchemy provider generates for an App with more than one Worker, deployed last under the reserved script `organism-router` so celld's Fleet-wide selector ends on it. It sends each request whose Host names a Worker Service to that Service's Worker, and every other request to the Primary Worker. It declares every Worker's crons, which celld fires only for the script it serves, and runs each on every Worker declaring it through the reserved scheduled entrypoint of that Worker's Entry wrapper.
+The Worker the Alchemy provider generates for an App with more than one Worker, deployed last under the reserved script `organism-router` so celld's Fleet-wide selector ends on it. It sends each request whose Host names a Worker Service to that Service's Worker, and every other request to the anchor Worker. It declares every Worker's crons, which celld fires only for the script it serves, and runs each on every Worker declaring it through the reserved scheduled entrypoint of that Worker's Entry wrapper.
 _Avoid_: gateway, proxy, dispatcher
 
 **Artifact**:
@@ -87,15 +95,15 @@ celld's immutable, versioned copy of an App's Workers inside its Prefix.
 _Avoid_: release, rollout, publish
 
 **Version**:
-The content-derived identifier of one Deployment, as celld derives it from the Worker deployed last alone: the Router, else the Primary Worker. A Commit that changes only another Worker keeps the App's Version, since each Node reports, and organismd converges on and adopts, that last Worker's.
+The content-derived identifier of one Deployment, as celld derives it from the Worker deployed last alone: the Router, else the anchor Worker. A Commit that changes only another member, such as a callee, keeps the App's Version, since each Node reports, and organismd converges on and adopts, that last Worker's.
 _Avoid_: revision, tag, build number
 
 **Commit**:
-Turning Artifacts into a new Deployment of an App and making it the one the App serves. A Commit cut short between its first and last deploy is rolled back to the App's last good one before any Node of the App may start.
+Turning every member's Artifact into a new Deployment of an App, each under its own script with its own exposure, and making it the one the App serves. A Commit cut short between its first and last deploy is rolled back to the App's last good one before any Node of the App may start.
 _Avoid_: publish, promote, release, apply
 
 **Replacement**:
-Alchemy recreating an App under a new name, which gives it a fresh, empty Prefix.
+Alchemy recreating an App under a new name, which gives it a fresh, empty Prefix. An App's name is fixed once deployed, so a stack no longer replaces one.
 _Avoid_: redeploy, recreate, migration
 
 ### Secrets and configuration
@@ -131,15 +139,15 @@ A single-use, pre-authorized key carrying the node's tags, minted from the Clien
 _Avoid_: join token, login key
 
 **Service**:
-One of an App's Tailscale Services: its own, `svc:<app name>`, and one per Worker Service, `svc:<worker service name>`. organismd defines each, serves it from the Tailnet node by proxying directly to the App's one Node, and advertises it, in that order; its comment is organismd's ownership marker naming the Organism and App, and the Worker Service for one. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes all of them; a clean stop only drains them.
+The Tailscale Service of one Worker Service, `svc:<script>`. organismd defines each, serves it from the Tailnet node by proxying directly to the App's one Node, and advertises it, in that order; its comment is organismd's ownership marker naming the Organism and App, and the Worker Service unless its script is the App's name. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes all of them; a clean stop only drains them.
 _Avoid_: VIP service, tailnet App, endpoint
 
 **Worker Service**:
-A name an App gives one of its Workers, as each Cloudflare Worker has its own URL: a Service of its own on an Organism with Tailscale, and on any Organism a Host the App's Router sends to that Worker. Unique across the Organism's App names and Worker Services.
+A Worker's own name on the network, its script name, as each Cloudflare Worker has its own URL: every Worker has one unless its `workersDev` is off. It is a Service of its own on an Organism with Tailscale, and on any Organism a Host the App's Router sends to that Worker. Unique across the Organism's App names and Worker Services.
 _Avoid_: Worker route, subdomain, alias
 
 **Service name**:
-`<app name>.<MagicDNS suffix>`, or `<worker service name>.<MagicDNS suffix>`, the HTTPS address clients use to reach an App, or one of its Workers, through its Service. A Replacement gets a new one for the App's own.
+`<script>.<MagicDNS suffix>`, the HTTPS address clients use to reach a Worker through its Service.
 _Avoid_: tailnet Host, MagicDNS name, Host
 
 **API Service**:
@@ -153,9 +161,9 @@ The Cloudflare Tunnel and Pingap proxy organismd runs, only while it holds the B
 _Avoid_: ingress, gateway, Funnel
 
 **Public hostname**:
-The DNS name under one of the Organism's public domains at which an App that opts in is reachable through the Public endpoint, by default `<app name>.<first domain>`.
+A DNS name, exactly one label under one of the Organism's public domains, at which a Worker is reachable through the Public endpoint, given by its `domain` and its aliases.
 _Avoid_: custom domain, public URL, Host
 
 **Route**:
-The Public endpoint's mapping of one App's Public hostname to its Node, which follows the Node across Rolls and goes away only once a deleted App's Node has stopped.
+The Public endpoint's mapping of one Public hostname to its App's Node, which follows the Node across Rolls and goes away only once a deleted App's Node has stopped.
 _Avoid_: rule, vhost, location

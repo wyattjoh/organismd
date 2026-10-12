@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, greeter, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, greeter, only_worker, wait_until};
 use serde_json::{Value, json};
 
 const STAGE: &str = "/state/stacks/shop/stages";
@@ -114,7 +114,7 @@ fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
                 &daemon,
                 "POST",
                 "/apps/shop/commit",
-                Some(json!({ "artifacts": [artifact] })),
+                Some(only_worker("shop", &artifact)),
             )
         });
         thread::sleep(Duration::from_millis(2500));
@@ -137,7 +137,7 @@ fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifacts": [artifact] })),
+        Some(only_worker("shop", &artifact)),
     );
     assert_eq!(status, 200, "operator commit: {body}\n{}", daemon.logs());
     assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
@@ -418,7 +418,7 @@ fn commit_with(lease: &Lease, daemon: &Daemon, artifact: &str) -> (u16, Value) {
         daemon,
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifacts": [artifact] })),
+        Some(only_worker("shop", artifact)),
     )
 }
 
@@ -567,7 +567,7 @@ fn a_request_held_while_its_app_is_replaced_leaves_the_replacement_alone() {
                 &daemon,
                 "POST",
                 "/apps/shop/commit",
-                Some(json!({ "artifacts": [artifact] })),
+                Some(only_worker("shop", &artifact)),
             )
         });
         let delete = scope.spawn(|| dev.request(&daemon, "DELETE", "/apps/shop", None));
@@ -761,10 +761,11 @@ fn brokered_commit(lease: &Lease, daemon: &Daemon, artifact: &str) -> (u16, Valu
         daemon,
         "POST",
         "/apps/shop/commit",
-        Some(json!({
-            "artifacts": [artifact],
-            "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
-        })),
+        Some({
+            let mut commit = only_worker("shop", artifact);
+            commit["secrets"] = json!({ "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" });
+            commit
+        }),
     )
 }
 

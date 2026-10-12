@@ -171,7 +171,8 @@ impl Artifact {
     }
 
     /// The Artifact with every service binding that reaches the script
-    /// `from` reaching `to` instead.
+    /// `from` reaching `to` instead, for a legacy record's rollback
+    /// (REGISTRY-COMPAT (ADR 0013)).
     pub fn retarget_services(mut self, from: &str, to: &str) -> Self {
         let services = self
             .config

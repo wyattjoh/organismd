@@ -95,7 +95,7 @@ export type WorkerConfig = typeof WorkerConfig.Type;
 
 /**
  * What the console may show of every Worker of an App's last Commit, in
- * deploy order. A single-Worker App has one, its Primary Worker.
+ * deploy order. A single-Worker App has one, its anchor.
  */
 export const AppWorkers = Schema.Struct({
   app: Schema.String,

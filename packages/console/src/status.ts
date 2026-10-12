@@ -43,11 +43,11 @@ export const NodeView = Schema.Struct({
 });
 
 /**
- * The part a Worker plays in its App's last Commit: the Primary Worker,
- * deployed under the App's name, a Co-hosted Worker, or the generated
- * router (`organism-router`).
+ * The part a Worker plays in its App's last Commit: its anchor, which Hosts
+ * naming no Worker reach, another member, or the generated router
+ * (`organism-router`).
  */
-export const WorkerRole = Schema.Literals(["primary", "cohosted", "router"]);
+export const WorkerRole = Schema.Literals(["anchor", "member", "router"]);
 
 /**
  * Decoded type of {@link WorkerRole}.
@@ -60,11 +60,6 @@ export type WorkerRole = typeof WorkerRole.Type;
 export const WorkerView = Schema.Struct({
   role: WorkerRole,
   script: Schema.String,
-  /**
-   * The Primary Worker's own script, which stored service bindings still
-   * name it by, when it differs from the App's name it deployed under.
-   */
-  alias: Schema.optionalKey(Schema.String),
   artifact: Schema.String,
 });
 
@@ -75,8 +70,8 @@ export type WorkerView = typeof WorkerView.Type;
 
 /**
  * The Artifact ids of an App's Workers, in deploy order: what tells one
- * Commit's Workers from another's, since a Commit changing only a Co-hosted
- * Worker may leave the App's Version unchanged.
+ * Commit's Workers from another's, since a Commit changing only a member
+ * other than the anchor may leave the App's Version unchanged.
  *
  * @param workers - Workers in deploy order.
  * @returns Their Artifact ids.

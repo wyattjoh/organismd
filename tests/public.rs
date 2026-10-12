@@ -1,8 +1,9 @@
-//! An App may ask for a public hostname under the Organism's `public`
-//! domains, which Cloudflare Tunnel and Pingap serve. These tests cover the
-//! setting through the API (when it is allowed, which hostnames an App may
-//! take, and how a change sets and clears it) and, against fake `pingap`
-//! and `cloudflared`, the routes organismd keeps and the children it runs.
+//! Each Worker of an App's Commit may name public hostnames under the
+//! Organism's `public` domains, which Cloudflare Tunnel and Pingap serve.
+//! These tests cover them through the API (when they are allowed, which
+//! hostnames a Worker may take, and how a Commit sets and drops them) and,
+//! against fake `pingap` and `cloudflared`, the routes organismd keeps and
+//! the children it runs.
 
 mod harness;
 
@@ -37,28 +38,7 @@ fn a_public_hostname_needs_the_public_config() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    refused(
-        &daemon,
-        "POST",
-        "/apps",
-        json!({ "name": "shop", "public": {} }),
-        400,
-        "public hostnames are not enabled",
-    );
-    let shop = daemon.create_app("shop");
-    assert!(shop.get("public").is_none(), "{shop}");
-    refused(
-        &daemon,
-        "PATCH",
-        "/apps/shop",
-        json!({ "public": { "hostname": "shop.example.com" } }),
-        400,
-        "public hostnames are not enabled",
-    );
-    // Clearing what isn't set needs no config.
-    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "public": null })));
-    assert_eq!(status, 200, "{body}");
-    // Nor may a Worker have one.
+    daemon.create_app("shop");
     let web = daemon.stage(harness::greeter("web"));
     refused(
         &daemon,
@@ -82,8 +62,25 @@ fn member(artifact: &str, script: &str, hostnames: &[&str]) -> Value {
         "artifact": artifact,
         "script": script,
         "service": null,
-        "public": { "hostnames": hostnames },
+        "public": (!hostnames.is_empty()).then(|| json!({ "hostnames": hostnames })),
     })
+}
+
+/// Creates the App `app` and Commits it one Worker, under the App's name,
+/// with `hostnames` as its public hostnames, and returns its view.
+fn public_app(daemon: &Daemon, app: &str, hostnames: &[&str]) -> Value {
+    daemon.create_app(app);
+    publish(daemon, app, hostnames)
+}
+
+/// Commits the App `app` one Worker, under the App's name, with
+/// `hostnames` as its public hostnames, and returns its view.
+fn publish(daemon: &Daemon, app: &str, hostnames: &[&str]) -> Value {
+    let artifact = daemon.stage(harness::greeter(app));
+    let request = json!({ "workers": [member(&artifact, app, hostnames)], "defaultScript": app });
+    let (status, body) = daemon.request("POST", &format!("/apps/{app}/commit"), Some(request));
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    daemon.request("GET", &format!("/apps/{app}"), None).1
 }
 
 #[test]
@@ -99,7 +96,7 @@ fn each_worker_takes_public_hostnames_no_other_app_holds() {
         "{status}"
     );
 
-    let blog = daemon.create_app_with(json!({ "name": "blog", "public": {} }));
+    let blog = public_app(&daemon, "blog", &["blog.example.com"]);
     let shop = daemon.create_app("shop");
     let api = daemon.stage(harness::greeter("api"));
     let web = daemon.stage(harness::greeter("web"));
@@ -156,13 +153,18 @@ fn each_worker_takes_public_hostnames_no_other_app_holds() {
         assert_eq!(status, code, "{hostnames:?}: {body}");
         assert!(body.to_string().contains(says), "{hostnames:?}: {body}");
     }
+    daemon.create_app("store");
+    let store = daemon.stage(harness::greeter("store"));
     refused(
         &daemon,
         "POST",
-        "/apps",
-        json!({ "name": "store", "public": { "hostname": "www.example.com" } }),
+        "/apps/store/commit",
+        json!({
+            "workers": [member(&store, "store", &["www.example.com"])],
+            "defaultScript": "store",
+        }),
         409,
-        "www.example.com is the public hostname of App shop",
+        "www.example.com is a public hostname of App shop",
     );
 
     // A hostname a Commit drops loses its route.
@@ -178,102 +180,44 @@ fn each_worker_takes_public_hostnames_no_other_app_holds() {
 }
 
 #[test]
-fn an_app_takes_a_public_hostname_no_other_app_holds() {
+fn a_dropped_hostname_is_free_and_the_registry_keeps_each_workers() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let fakes = FakePublic::default();
     let mut daemon = harness.daemon_with(&bucket, public(&fakes));
+    let hostnames = |view: &Value| view["workers"][0]["public"]["hostnames"].clone();
 
-    // Without a hostname, the App asks for <app>.<first domain>.
-    let shop = daemon.create_app_with(json!({ "name": "shop", "public": {} }));
-    assert_eq!(shop["public"], endpoint("shop.example.com"), "{shop}");
-
-    // Another App can't take it, nor a hostname outside the domains.
+    public_app(&daemon, "shop", &["shop.example.com"]);
+    daemon.create_app("store");
+    let store = daemon.stage(harness::greeter("store"));
+    let taking = json!({
+        "workers": [member(&store, "store", &["shop.example.com"])],
+        "defaultScript": "store",
+    });
     refused(
         &daemon,
         "POST",
-        "/apps",
-        json!({ "name": "store", "public": { "hostname": "shop.example.com" } }),
+        "/apps/store/commit",
+        taking.clone(),
         409,
-        "shop.example.com is the public hostname of App shop",
+        "shop.example.com is a public hostname of App shop",
     );
-    for hostname in [
-        "store.example.org",
-        "example.com",
-        "a.store.example.com",
-        "store_1.example.com",
-    ] {
-        refused(
-            &daemon,
-            "POST",
-            "/apps",
-            json!({ "name": "store", "public": { "hostname": hostname } }),
-            400,
-            "public.hostname: ",
-        );
-    }
-    let store = daemon.create_app_with(
-        json!({ "name": "store", "public": { "hostname": "Store.Apps.Example.net." } }),
-    );
-    assert_eq!(store["public"], endpoint("store.apps.example.net"));
 
-    // A change is checked the same way, and leaves the App as it was when
-    // refused.
-    refused(
-        &daemon,
-        "PATCH",
-        "/apps/store",
-        json!({ "public": { "hostname": "shop.example.com" } }),
-        409,
-        "is the public hostname of App shop",
-    );
-    refused(
-        &daemon,
-        "PATCH",
-        "/apps/store",
-        json!({ "public": { "hostname": "store.example.org" } }),
-        400,
-        "public.hostname: ",
-    );
-    let (_, store) = daemon.request("GET", "/apps/store", None);
-    assert_eq!(store["public"], endpoint("store.apps.example.net"));
-    let (status, store) = daemon.request(
-        "PATCH",
-        "/apps/store",
-        Some(json!({ "public": { "hostname": "store.example.com" } })),
-    );
-    assert_eq!(status, 200, "{store}");
-    assert_eq!(store["public"], endpoint("store.example.com"));
-    // A change that leaves it out keeps it.
-    let (status, store) = daemon.request("PATCH", "/apps/store", Some(json!({ "env": {} })));
-    assert_eq!(status, 200, "{store}");
-    assert_eq!(store["public"], endpoint("store.example.com"));
+    // Once shop's Commit drops it, its hostname is free.
+    let shop = publish(&daemon, "shop", &[]);
+    assert!(shop["workers"][0].get("public").is_none(), "{shop}");
+    let (status, body) = daemon.request("POST", "/apps/store/commit", Some(taking));
+    assert_eq!(status, 200, "{body}");
 
-    // Once shop drops its public endpoint, its hostname is free.
-    let (status, shop) = daemon.request("PATCH", "/apps/shop", Some(json!({ "public": null })));
-    assert_eq!(status, 200, "{shop}");
-    assert!(shop.get("public").is_none(), "{shop}");
-    let (status, store) = daemon.request(
-        "PATCH",
-        "/apps/store",
-        Some(json!({ "public": { "hostname": "shop.example.com" } })),
-    );
-    assert_eq!(status, 200, "{store}");
-
-    // The Registry keeps each App's setting across a restart.
+    // The Registry keeps each Worker's hostnames across a restart.
     daemon.stop();
     let daemon = harness.daemon_with(&bucket, public(&fakes));
     daemon.wait_for_log("restored App shop", RESTORE_TIMEOUT);
     daemon.wait_for_log("restored App store", RESTORE_TIMEOUT);
     let (_, store) = daemon.request("GET", "/apps/store", None);
-    assert_eq!(store["public"], endpoint("shop.example.com"));
+    assert_eq!(hostnames(&store), json!(["shop.example.com"]), "{store}");
     let (_, shop) = daemon.request("GET", "/apps/shop", None);
-    assert!(shop.get("public").is_none(), "{shop}");
-}
-
-/// An App's public endpoint as its view reports it.
-fn endpoint(hostname: &str) -> Value {
-    json!({ "hostname": hostname, "url": format!("https://{hostname}") })
+    assert!(shop["workers"][0].get("public").is_none(), "{shop}");
 }
 
 /// Waits until Pingap's config routes exactly `routes`, host to address.
@@ -322,22 +266,15 @@ fn pingap_routes_each_public_app_to_its_node() {
         "{started}"
     );
 
-    // A public App gets a route; another App doesn't.
-    let shop = daemon.create_app_with(json!({ "name": "shop", "public": {} }));
+    // A public Worker's App gets a route; another App doesn't.
+    let shop = public_app(&daemon, "shop", &["shop.example.com"]);
     daemon.create_app("private");
     routed(&daemon, &[("shop.example.com", port(&shop))]);
 
     // A changed hostname moves the route; a Roll moves it to the new Node.
-    let (status, shop) = daemon.request(
-        "PATCH",
-        "/apps/shop",
-        Some(json!({ "public": { "hostname": "store.example.com" } })),
-    );
-    assert_eq!(status, 200, "{shop}");
-    routed(&daemon, &[("store.example.com", port(&shop))]);
-    daemon.commit_artifact("shop", harness::greeter("hello"));
-    // Creating `private` shrank shop's share, so its PATCH may have Rolled.
+    publish(&daemon, "shop", &["store.example.com"]);
     let (_, shop) = daemon.request("GET", "/apps/shop", None);
+    routed(&daemon, &[("store.example.com", port(&shop))]);
     let old = shop["nodes"][0]["generation"].as_u64().unwrap();
     let (status, rolled) = daemon.request(
         "PATCH",
@@ -366,8 +303,8 @@ fn pingap_routes_each_public_app_to_its_node() {
         .unwrap_or_else(|| panic!("{logs}"));
     assert!(served < handoff, "{logs}");
 
-    // A daemon restart serves the routes again; dropping the setting, or
-    // deleting the App, drops its route.
+    // A daemon restart serves the routes again; a Commit dropping the
+    // hostname, or deleting the App, drops its route.
     daemon.stop();
     assert!(fakes.running("pingap").is_none() && fakes.running("cloudflared").is_none());
     assert!(fakes.log("pingap").contains(&format!("stop {pingap}")));
@@ -375,11 +312,8 @@ fn pingap_routes_each_public_app_to_its_node() {
     let daemon = harness.daemon_with(&bucket, config());
     daemon.wait_for_log("restored App shop", RESTORE_TIMEOUT);
     routed(&daemon, &[("store.example.com", port(&rolled))]);
-    daemon.create_app_with(
-        json!({ "name": "blog", "public": { "hostname": "blog.apps.example.net" } }),
-    );
-    let (status, _) = daemon.request("PATCH", "/apps/shop", Some(json!({ "public": null })));
-    assert_eq!(status, 200);
+    public_app(&daemon, "blog", &["blog.apps.example.net"]);
+    publish(&daemon, "shop", &[]);
     let (_, blog) = daemon.request("GET", "/apps/blog", None);
     routed(&daemon, &[("blog.apps.example.net", port(&blog))]);
     let (status, body) = daemon.request("DELETE", "/apps/blog", None);

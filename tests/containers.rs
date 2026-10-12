@@ -7,7 +7,7 @@ mod harness;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use harness::{Daemon, DaemonConfig, Harness, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, only_worker, wait_until};
 use serde_json::{Value, json};
 
 const IMAGE: &str = "docker.io/library/busybox:1.37";
@@ -180,7 +180,7 @@ fn commit(daemon: &Daemon, app: &str, artifact: &str) -> (u16, Value) {
     daemon.request(
         "POST",
         &format!("/apps/{app}/commit"),
-        Some(json!({ "artifacts": [artifact] })),
+        Some(only_worker(app, artifact)),
     )
 }
 

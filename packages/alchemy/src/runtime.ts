@@ -77,7 +77,7 @@ const fetchSecrets = async (raw: Env): Promise<Record<string, string>> => {
   const token = raw[SECRETS_TOKEN_VAR];
   if (typeof url !== "string" || typeof token !== "string") {
     throw new Error(
-      "Organism: this Worker has Brokered secrets but no secret broker URL or App token; deploy it through its Organism.App",
+      "Organism: this Worker has Brokered secrets but no secret broker URL or App token; deploy it through `Organism.providers()`",
     );
   }
   const response = await fetch(url, { headers: { authorization: `Bearer ${token}` } });

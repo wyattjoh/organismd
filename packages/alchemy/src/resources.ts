@@ -14,14 +14,11 @@ import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type { BindingRow } from "./bindings.ts";
 import {
-  APP_TYPE,
-  appWorkersOf,
   componentsOf,
   D1_CHECK,
   type DataCheck,
   dataRefusal,
   KV_CHECK,
-  primaryWorkerOf,
   QUEUE_CHECK,
   R2_CHECK,
   refuseUnsupported,
@@ -65,9 +62,8 @@ type Spec<Props, Attributes> = {
 };
 
 /**
- * Warns when the resource is bound from Workers of more than one App: an
- * `Organism.App`'s Primary or Co-hosted Workers, or the Workers of one
- * component, named by its anchor. Each App resolves the name inside its own
+ * Warns when the resource is bound from Workers of more than one App, the
+ * Workers of one component, named by its anchor. Each App resolves the name inside its own
  * Prefix, so those Apps don't share the data.
  */
 const warnShared = Effect.fn(function* (id: string, kind: string, binding: string) {
@@ -85,19 +81,10 @@ const warnShared = Effect.fn(function* (id: string, kind: string, binding: strin
       )
       .map(([fqn]) => fqn),
   );
-  const apps = [
-    ...Object.values(stack.resources)
-      .filter((resource) => {
-        const primary = resource.Type === APP_TYPE ? primaryWorkerOf(resource) : undefined;
-        return (
-          primary !== undefined && appWorkersOf(stack, primary).some((fqn) => binders.has(fqn))
-        );
-      })
-      .map((resource) => resource.FQN),
-    ...componentsOf(stack)
-      .filter((component) => component.workers.some((fqn) => binders.has(fqn)))
-      .map((component) => component.anchor ?? component.workers[0]),
-  ].sort();
+  const apps = componentsOf(stack)
+    .filter((component) => component.workers.some((fqn) => binders.has(fqn)))
+    .map((component) => component.anchor ?? component.workers[0])
+    .sort();
   if (apps.length > 1) {
     yield* Effect.logWarning(
       `Organism: ${kind} ${id} is bound from more than one App (${apps.join(", ")}); each App keeps its own copy in its own Prefix, so they don't share data`,

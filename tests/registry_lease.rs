@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, TestBucket, process_alive, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, TestBucket, only_worker, process_alive, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -882,7 +882,7 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, token: &str, arti
         (
             "POST",
             "/apps/shop/commit",
-            Some(json!({ "artifacts": [artifact] })),
+            Some(only_worker("shop", artifact)),
         ),
         (
             "PUT",

@@ -9,8 +9,8 @@ import * as Provider from "alchemy/Provider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { AppLive, AppLocal, AppResource } from "./app.ts";
 import { OrganismAuth } from "./auth.ts";
+import { LegacyAppLive, LegacyAppLocal, LegacyAppResource } from "./legacy.ts";
 import {
   BucketLive,
   ConsumerLive,
@@ -60,8 +60,8 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
 );
 
 /**
- * Providers that deploy a stack's `Cloudflare.Worker` and `Organism.App`
- * resources to an Organism, with identity-only providers for the KV
+ * Providers that deploy a stack's `Cloudflare.Worker` resources, and the
+ * Websites built on them, to an Organism, with identity-only providers for the KV
  * namespaces, D1 databases, Queues, Queue Consumers, R2 buckets, and
  * Containers its Workers use. Swap them in for `Cloudflare.providers()`.
  *
@@ -80,7 +80,6 @@ export const providers = () =>
     Cloudflare.Providers,
     Provider.collection([
       Cloudflare.Worker,
-      AppResource,
       Cloudflare.KV.Namespace,
       Cloudflare.D1.Database,
       Cloudflare.Queues.Queue,
@@ -89,6 +88,8 @@ export const providers = () =>
       // The Container's resource registers through its platform, as in
       // Alchemy's own collection.
       Cloudflare.ContainerPlatform,
+      // Only for the state rows the removed `Organism.App` left.
+      LegacyAppResource,
     ]),
   ).pipe(
     Layer.provide(
@@ -121,9 +122,9 @@ export const providers = () =>
           live: () => ContainerLive(),
           local: () => stockLocal(Cloudflare.Container, Cloudflare.ContainerProvider()),
         }),
-        ProviderLayer.dual(AppResource, {
-          live: () => AppLive(),
-          local: () => AppLocal(),
+        ProviderLayer.dual(LegacyAppResource, {
+          live: () => LegacyAppLive(),
+          local: () => LegacyAppLocal(),
         }),
       ),
     ),

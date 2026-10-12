@@ -1,4 +1,4 @@
-// Script names: an App's name doubles as its Prefix and its Primary Worker's
+// Script names: an App's name doubles as its Prefix and its anchor Worker's
 // script name, so it follows celld's script-name rules.
 import { createPhysicalName } from "alchemy/PhysicalName";
 import * as Effect from "effect/Effect";

@@ -36,14 +36,14 @@ test("vite fixtures speak the production snapshot protocol over WebSockets", asy
     if (message.type !== "snapshot") throw new Error("expected snapshot");
     const { workers } = message;
     expect(workers["store-4b7e"]?.workers.map((worker) => worker.role)).toEqual([
-      "cohosted",
-      "cohosted",
-      "primary",
+      "member",
+      "member",
+      "anchor",
       "router",
     ]);
     expect(workers["jobs-2d9c"]?.workers.map((worker) => worker.role)).toEqual([
-      "cohosted",
-      "primary",
+      "member",
+      "anchor",
     ]);
     const serialized = JSON.stringify(message);
     expect(serialized).not.toContain('"managedBy"');

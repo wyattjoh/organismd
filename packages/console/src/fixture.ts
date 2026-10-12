@@ -45,7 +45,6 @@ const SECRETS = "__ORGANISM_SECRET_NAMES";
 type RawWorker = {
   role: WorkerRole;
   script: string;
-  alias: string | undefined;
   artifact: string;
   config: Record<string, unknown>;
 };
@@ -179,21 +178,20 @@ const ROUTES = "__ORGANISM_ROUTES";
 /**
  * Every committed App's Workers in deploy order, as organismd's
  * `GET /apps/{name}/workers` lists them: each single-Worker App as its
- * Primary Worker, plus a routed multi-Worker App (Co-hosted Workers, the
- * Primary Worker, then `organism-router`) and one committed without a router.
+ * anchor, plus a routed multi-Worker App (its members, the anchor, then
+ * `organism-router`) and one committed without a router.
  */
 const fixtureWorkers: Record<string, RawWorker[]> = {
   ...Object.fromEntries(
     Object.entries(singleWorkerConfigs).map(([name, { artifact, config }]) => [
       name,
-      [{ role: "primary", script: name, alias: undefined, artifact, config }],
+      [{ role: "anchor", script: name, artifact, config }],
     ]),
   ),
   "store-4b7e": [
     {
-      role: "cohosted",
+      role: "member",
       script: "store-api",
-      alias: undefined,
       artifact: "a7a7a7a70b0b0b0b",
       config: {
         d1_databases: [{ binding: "DB", database_name: "store" }],
@@ -205,9 +203,8 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       },
     },
     {
-      role: "cohosted",
+      role: "member",
       script: "store-email",
-      alias: undefined,
       artifact: "e3e3e3e34f4f4f4f",
       config: {
         r2_buckets: [{ binding: "TEMPLATES", bucket_name: "store-email-templates" }],
@@ -221,9 +218,8 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       },
     },
     {
-      role: "primary",
+      role: "anchor",
       script: "store-4b7e",
-      alias: "store-web",
       artifact: "b5b5b5b56c6c6c6c",
       config: {
         assets: { binding: "ASSETS" },
@@ -237,11 +233,10 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
     {
       role: "router",
       script: "organism-router",
-      alias: undefined,
       artifact: "f00df00d12121212",
       config: {
         services: [
-          { binding: "__ORGANISM_WORKER_0", service: "store-web" },
+          { binding: "__ORGANISM_WORKER_0", service: "store-4b7e" },
           { binding: "__ORGANISM_WORKER_1", service: "store-api" },
           {
             binding: "__ORGANISM_SCHEDULED_0",
@@ -250,7 +245,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
           },
           {
             binding: "__ORGANISM_SCHEDULED_1",
-            service: "store-web",
+            service: "store-4b7e",
             entrypoint: "__OrganismScheduled",
           },
         ],
@@ -258,10 +253,10 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
           [ROUTES]: JSON.stringify({
             primary: "__ORGANISM_WORKER_0",
             services: { api: "__ORGANISM_WORKER_1" },
-            crons: { "*/5 * * * *": ["store-web"], "0 9 * * *": ["store-email"] },
+            crons: { "*/5 * * * *": ["store-4b7e"], "0 9 * * *": ["store-email"] },
             scheduled: {
               "store-email": "__ORGANISM_SCHEDULED_0",
-              "store-web": "__ORGANISM_SCHEDULED_1",
+              "store-4b7e": "__ORGANISM_SCHEDULED_1",
             },
           }),
         },
@@ -271,25 +266,23 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
   ],
   "jobs-2d9c": [
     {
-      role: "cohosted",
+      role: "member",
       script: "jobs-runner",
-      alias: undefined,
       artifact: "1a1a1a1a2b2b2b2b",
       config: {
         d1_databases: [{ binding: "DB", database_name: "jobs" }],
         queues: { consumers: [{ queue: "jobs-pending", max_batch_size: 5, max_retries: 10 }] },
-        // The Primary Worker by its own script, and a Worker no Commit deploys.
+        // The anchor, and a Worker no Commit deploys.
         services: [
-          { binding: "JOBS", service: "jobs-api" },
+          { binding: "JOBS", service: "jobs-2d9c" },
           { binding: "NOTIFY", service: "jobs-notifier" },
         ],
         vars: { [SECRETS]: '["RUNNER_TOKEN"]' },
       },
     },
     {
-      role: "primary",
+      role: "anchor",
       script: "jobs-2d9c",
-      alias: "jobs-api",
       artifact: "3c3c3c3c4d4d4d4d",
       config: {
         kv_namespaces: [{ binding: "STATE", id: "jobs-state" }],
@@ -313,10 +306,9 @@ const app = (name: string, overrides: Record<string, unknown>) => ({
   cleanupRetryRemainingMs: null,
   version: "v7f3a91c2",
   artifact: fixtureWorkers[name]?.at(-1)?.artifact ?? null,
-  workers: (fixtureWorkers[name] ?? []).map(({ role, script, alias, artifact }) => ({
+  workers: (fixtureWorkers[name] ?? []).map(({ role, script, artifact }) => ({
     role,
     script,
-    ...(alias === undefined ? {} : { alias }),
     artifact,
   })),
   converged: true,

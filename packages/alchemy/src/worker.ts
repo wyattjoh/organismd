@@ -1,7 +1,7 @@
 // The Organism provider for Alchemy's stock `Cloudflare.Worker` type (ADR
 // 0003): it builds the Worker into one module (ADR 0004) and stages it as an
-// Artifact. Its App Commits it: an `Organism.App`, or the App its component
-// of Workers joined by service bindings is, which the component's roots
+// Artifact. Its App Commits it: the App its component of Workers joined by
+// service bindings is, which the component's roots
 // create and Commit, meeting when there are several (`coordinator.ts`), and
 // its last member deletes (`component.ts`). The Artifact also
 // carries the Worker's Queue Consumers, which celld attaches when the Worker
@@ -372,12 +372,12 @@ const recorded = Effect.fn(function* (fqn: string) {
 });
 
 /**
- * The component of the Worker `fqn` when it deploys as its own App: one no
- * `Organism.App` serves, with roots that Commit it.
+ * The component of the Worker `fqn` when it deploys as its own App: one
+ * with roots that Commit it.
  */
 const ownComponentOf = Effect.fn(function* (fqn: string) {
   const component = componentOf(yield* Stack, fqn);
-  return component === undefined || component.committers.length === 0 ? undefined : component;
+  return component.committers.length === 0 ? undefined : component;
 });
 
 /**

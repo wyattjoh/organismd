@@ -64,7 +64,7 @@ export default Alchemy.Stack(
 });
 
 /**
- * A stack whose Primary Worker consumes `Jobs` and a dead-letter queue
+ * A stack whose Worker consumes `Jobs` and a dead-letter queue
  * `Dlq` through explicit Consumer resources. The Worker never names `Dlq`,
  * so only the Consumers depend on it. `dlqProps` are `Dlq`'s props, and
  * `dlqConsumer` leaves its Consumer out when `false`.

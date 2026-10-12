@@ -106,27 +106,6 @@ pub struct ChildView {
     pub error: Option<String>,
 }
 
-/// An App's public endpoint in its view.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppPublicView {
-    /// The App's hostname: the one it sets, else the default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    /// `https://<hostname>`, while the Organism serves public endpoints.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-}
-
-impl AppPublicView {
-    pub fn new(hostname: String) -> Self {
-        Self {
-            url: Some(format!("https://{hostname}")),
-            hostname: Some(hostname),
-        }
-    }
-}
-
 /// Which child a [`ChildView`] belongs to.
 #[derive(Clone, Copy)]
 enum Kind {

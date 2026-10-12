@@ -101,22 +101,22 @@ test("one stream broadcasts redacted status and every Worker's config", async ()
       expect(app).not.toHaveProperty("managedBy");
     }
     expect(message.status.apps.find((app) => app.name === "store-4b7e")?.workers).toEqual([
-      { role: "cohosted", script: "store-api", artifact: "a7a7a7a70b0b0b0b" },
-      { role: "cohosted", script: "store-email", artifact: "e3e3e3e34f4f4f4f" },
-      { role: "primary", script: "store-4b7e", alias: "store-web", artifact: "b5b5b5b56c6c6c6c" },
+      { role: "member", script: "store-api", artifact: "a7a7a7a70b0b0b0b" },
+      { role: "member", script: "store-email", artifact: "e3e3e3e34f4f4f4f" },
+      { role: "anchor", script: "store-4b7e", artifact: "b5b5b5b56c6c6c6c" },
       { role: "router", script: "organism-router", artifact: "f00df00d12121212" },
     ]);
     const store = message.workers["store-4b7e"];
     expect(store?.workers.map((worker) => [worker.role, worker.script])).toEqual([
-      ["cohosted", "store-api"],
-      ["cohosted", "store-email"],
-      ["primary", "store-4b7e"],
+      ["member", "store-api"],
+      ["member", "store-email"],
+      ["anchor", "store-4b7e"],
       ["router", "organism-router"],
     ]);
     expect(store?.workers[1]?.config.r2).toEqual([
       { binding: "TEMPLATES", resource: "store-email-templates" },
     ]);
-    expect(message.workers["blog-91be"]?.workers.map((worker) => worker.role)).toEqual(["primary"]);
+    expect(message.workers["blog-91be"]?.workers.map((worker) => worker.role)).toEqual(["anchor"]);
     expect(message.workers["scratch-e2b9"]).toBeNull();
     await h.emit({ ...fixtureStatus, apps: [] });
     expect(JSON.parse(h.messages.at(-1)!).workers).toEqual({});
@@ -126,26 +126,24 @@ test("one stream broadcasts redacted status and every Worker's config", async ()
   }
 });
 
-test("every Worker's service bindings, and the Primary Worker's alias, reach viewers", async () => {
+test("every Worker's service bindings reach viewers", async () => {
   const h = harness();
   try {
     await h.emit(fixtureStatus);
     const message = decodeSnapshot(h.messages.at(-1)!);
     const listed = message.status.apps.find((app) => app.name === "store-4b7e")?.workers;
-    expect(listed?.find((worker) => worker.role === "primary")).toEqual({
-      role: "primary",
+    expect(listed?.find((worker) => worker.role === "anchor")).toEqual({
+      role: "anchor",
       script: "store-4b7e",
-      alias: "store-web",
       artifact: "b5b5b5b56c6c6c6c",
     });
     const store = message.workers["store-4b7e"]!.workers;
-    expect(store.find((worker) => worker.role === "primary")?.alias).toBe("store-web");
     expect(store.map(({ config }) => config.services)).toEqual([
       [{ binding: "EMAIL", service: "store-email", entrypoint: "Receipts" }],
       [],
       [{ binding: "API", service: "store-api" }],
       [
-        { binding: "__ORGANISM_WORKER_0", service: "store-web" },
+        { binding: "__ORGANISM_WORKER_0", service: "store-4b7e" },
         { binding: "__ORGANISM_WORKER_1", service: "store-api" },
         {
           binding: "__ORGANISM_SCHEDULED_0",
@@ -154,13 +152,11 @@ test("every Worker's service bindings, and the Primary Worker's alias, reach vie
         },
         {
           binding: "__ORGANISM_SCHEDULED_1",
-          service: "store-web",
+          service: "store-4b7e",
           entrypoint: "__OrganismScheduled",
         },
       ],
     ]);
-    // A Worker without an alias carries none.
-    expect(store.find((worker) => worker.role === "router")).not.toHaveProperty("alias");
   } finally {
     await h.stop();
   }
@@ -185,7 +181,7 @@ test("an unchanged Worker list is never refetched, even when its Version changes
   }
 });
 
-test("a change to only a Co-hosted Worker's Artifact refetches its App", async () => {
+test("a change to only a member's Artifact refetches its App", async () => {
   const h = harness();
   try {
     await h.emit(fixtureStatus);

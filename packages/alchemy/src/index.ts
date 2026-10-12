@@ -1,4 +1,4 @@
-export { App, type AppAttributes, AppConflictError, type AppProps } from "./app.ts";
+export { AppConflictError } from "./app.ts";
 export {
   credentials,
   type OrganismCredentials,

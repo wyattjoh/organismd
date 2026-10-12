@@ -42,7 +42,7 @@ import {
   neededMemoryMb,
 } from "./containers.ts";
 import { envRefusal, workerEnv } from "./env.ts";
-import { MAX_SCRIPT_NAME, isScriptName, normalizeScriptName } from "./name.ts";
+import { isScriptName } from "./name.ts";
 import { ROUTER_SCRIPT } from "./router.ts";
 import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 import {
@@ -450,21 +450,6 @@ const propsOf = (resource: { Props?: unknown }) =>
   (resource.Props ?? {}) as Record<string, unknown>;
 
 /**
- * The resource type of an `Organism.App`.
- */
-export const APP_TYPE = "Organism.App";
-
-/**
- * The FQN of the Primary Worker a declared App serves, or `undefined` when
- * its `worker` isn't a declared Worker.
- *
- * @param app - The App's declared resource.
- * @returns The Worker's FQN.
- */
-export const primaryWorkerOf = (app: { Props?: unknown }) =>
-  (propsOf(app).worker as { FQN?: string } | undefined)?.FQN;
-
-/**
  * The FQN of the Worker in the stack that `value` names: a Worker's
  * `workerName` output (or an expression over it), or a literal naming a
  * Worker whose `name` prop pins it.
@@ -502,25 +487,11 @@ export const consumersOf = (stack: Declared, fqn: string) =>
   );
 
 /**
- * The FQNs of the Workers an App in the stack serves as its Primary Worker.
- */
-const primariesOf = (stack: Declared) =>
-  new Set(
-    Object.values(stack.resources)
-      .filter((resource) => resource.Type === APP_TYPE)
-      .map(primaryWorkerOf)
-      .filter((fqn) => fqn !== undefined),
-  );
-
-/**
  * Why a stack's Queue Consumers can't be deployed, or `undefined` when they
  * can: each must name a Worker its component deploys, whose own Artifact
- * carries the consumer, or one an `Organism.App` serves as its Primary
- * Worker, since only a Primary Worker's consumers are deployed there; and no
- * two may consume one queue, because celld delivers a queue to one consumer.
+ * carries the consumer; and no two may consume one queue, because celld delivers a queue to one consumer.
  */
 const consumersRefusal = Effect.fn(function* (stack: Declared) {
-  const primaries = primariesOf(stack);
   const consumed = new Map<string, string>();
   for (const resource of Object.values(stack.resources)) {
     if (resource.Type !== Cloudflare.Queues.Consumer.Type) {
@@ -531,12 +502,8 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
     if (worker === undefined) {
       return `Queue Consumer ${resource.FQN}: \`scriptName\` must be the \`workerName\` of a Worker in this stack`;
     }
-    const component = componentOf(stack, worker);
-    if (component !== undefined && component.committers.length === 0) {
+    if (componentOf(stack, worker).committers.length === 0) {
       return `Queue Consumer ${resource.FQN}: Worker ${worker} is joined through service bindings to Workers no root reaches, whose App organism doesn't deploy yet; bind them from a Worker no other binds`;
-    }
-    if (component === undefined && !primaries.has(worker)) {
-      return `Queue Consumer ${resource.FQN}: Worker ${worker} is no App's Primary Worker, and only a Primary Worker's consumers are deployed; pass it as an \`Organism.App\`'s \`worker\``;
     }
     const queueId = yield* resolveKnown(declared.queueId);
     const queue =
@@ -626,16 +593,16 @@ const serviceEdgesOf = (stack: Declared, fqn: string): Edge[] =>
   });
 
 /**
- * The FQNs of the Workers an App runs, in Commit order: every Worker of the
- * stack its Primary Worker reaches through service bindings, transitively,
- * each after the Workers it binds (callees before callers; a cycle is cut
- * where it closes), and the Primary Worker last.
+ * The FQNs of the Workers a root reaches, in Commit order: every Worker of
+ * the stack `root` reaches through service bindings, transitively, each
+ * after the Workers it binds (callees before callers; a cycle is cut where
+ * it closes), and `root` last.
  *
  * @param stack - The stack's declared resources.
- * @param primary - The Primary Worker's FQN.
- * @returns The Workers' FQNs, the Primary Worker's last.
+ * @param root - The reaching Worker's FQN.
+ * @returns The Workers' FQNs, `root`'s last.
  */
-export const appWorkersOf = (stack: Declared, primary: string) => {
+export const reachedWorkersOf = (stack: Declared, root: string) => {
   const visited = new Set<string>();
   const ordered: string[] = [];
   const visit = (fqn: string) => {
@@ -646,7 +613,7 @@ export const appWorkersOf = (stack: Declared, primary: string) => {
     boundWorkersOf(stack, fqn).forEach(visit);
     ordered.push(fqn);
   };
-  visit(primary);
+  visit(root);
   return ordered;
 };
 
@@ -682,27 +649,14 @@ export type Component = {
 };
 
 /**
- * The FQNs of the Workers an `Organism.App` of the stack serves.
- */
-const appClaimedOf = (stack: Declared) =>
-  new Set(
-    Object.values(stack.resources).flatMap((resource) => {
-      const primary = resource.Type === APP_TYPE ? primaryWorkerOf(resource) : undefined;
-      return typeof primary === "string" ? appWorkersOf(stack, primary) : [];
-    }),
-  );
-
-/**
  * The component of the Worker `fqn`: every Worker of the stack it is joined
- * to through service bindings in either direction, transitively. A component
- * one of whose Workers an `Organism.App` serves is that App's to deploy.
+ * to through service bindings in either direction, transitively.
  *
  * @param stack - The stack's declared resources.
  * @param fqn - A Worker's FQN.
- * @returns The component, or `undefined` when an App serves one of its
- *   Workers.
+ * @returns The component.
  */
-export const componentOf = (stack: Declared, fqn: string): Component | undefined => {
+export const componentOf = (stack: Declared, fqn: string): Component => {
   const workers = Object.values(stack.resources).filter(
     (resource) => resource.Type === Cloudflare.Worker.Type,
   );
@@ -720,17 +674,13 @@ export const componentOf = (stack: Declared, fqn: string): Component | undefined
       }
     }
   }
-  const claimed = appClaimedOf(stack);
-  if ([...joined].some((member) => claimed.has(member))) {
-    return undefined;
-  }
   const byLogicalId = [...joined].sort((a, b) =>
     (stack.resources[a]?.LogicalId ?? a).localeCompare(stack.resources[b]?.LogicalId ?? b),
   );
   const roots = byLogicalId.filter((member) =>
     [...joined].every((caller) => !(callees.get(caller) ?? []).includes(member)),
   );
-  const reached = [...new Set(roots.flatMap((root) => appWorkersOf(stack, root)))];
+  const reached = [...new Set(roots.flatMap((root) => reachedWorkersOf(stack, root)))];
   const committers = roots.length > 0 && reached.length === joined.size ? roots : [];
   return {
     workers: committers.length === 0 ? byLogicalId : reached,
@@ -741,8 +691,7 @@ export const componentOf = (stack: Declared, fqn: string): Component | undefined
 };
 
 /**
- * Every component of the stack's Workers that no `Organism.App` serves, each
- * once.
+ * Every component of the stack's Workers, each once.
  *
  * @param stack - The stack's declared resources.
  * @returns The components.
@@ -755,10 +704,8 @@ export const componentsOf = (stack: Declared) => {
       continue;
     }
     const component = componentOf(stack, resource.FQN);
-    component?.workers.forEach((fqn) => seen.add(fqn));
-    if (component !== undefined) {
-      components.push(component);
-    }
+    component.workers.forEach((fqn) => seen.add(fqn));
+    components.push(component);
   }
   return components;
 };
@@ -1014,148 +961,22 @@ const serviceTargetRefusal = (stack: Declared, fqn: string) => {
 };
 
 /**
- * The FQNs of the Co-hosted Workers an App's resource recorded when it was
- * declared.
- */
-const declaredCohostedOf = (app: { Props?: unknown }) =>
-  ((propsOf(app).cohosted as { FQN?: string }[] | undefined) ?? []).map((worker) => worker.FQN);
-
-/**
- * Whether the Worker `fqn` belongs to an App with more than one Worker, an
- * `Organism.App`'s or its component's, so that App's router, not celld, fires
- * its crons.
+ * Whether the Worker `fqn` belongs to an App with more than one Worker, so
+ * that App's router, not celld, fires its crons.
  *
  * @param stack - The stack's declared resources.
  * @param fqn - The Worker's FQN.
  * @returns Whether the Worker is one of a routed App's.
  */
 export const isRoutedWorker = (stack: Declared, fqn: string) =>
-  (componentOf(stack, fqn)?.workers.length ?? 0) > 1 ||
-  Object.values(stack.resources).some((app) => {
-    const primary = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
-    if (typeof primary !== "string") {
-      return false;
-    }
-    const workers = appWorkersOf(stack, primary);
-    return workers.length > 1 && workers.includes(fqn);
-  });
+  componentOf(stack, fqn).workers.length > 1;
 
 /**
- * Why an App's Workers can't be Committed together, or `undefined` when
- * they can: one Worker belongs to one App, so a Worker reachable from two
- * Apps' Primary Workers is refused; the App must have been declared after
- * the bindings that reach its Co-hosted Workers, or it wouldn't Commit them.
+ * Why the stack's routers can't be deployed, or `undefined` when they can:
+ * a component with more than one Worker, which a router serves, can't have
+ * a Worker pinned to the router's script name.
  */
-const appWorkersRefusal = (stack: Declared) => {
-  const owners = new Map<string, string>();
-  for (const app of Object.values(stack.resources)) {
-    const primary = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
-    if (typeof primary !== "string") {
-      continue;
-    }
-    const workers = appWorkersOf(stack, primary);
-    for (const fqn of workers) {
-      const other = owners.get(fqn);
-      if (other !== undefined) {
-        return `Worker ${fqn} is reached from the Primary Workers of both App ${other} and App ${app.FQN}, but one Worker belongs to one App; give each App its own Worker`;
-      }
-      owners.set(fqn, app.FQN);
-    }
-    const cohosted = workers.slice(0, -1);
-    const declared = declaredCohostedOf(app);
-    if (cohosted.join("\0") !== declared.join("\0")) {
-      return `App ${app.FQN}: its Primary Worker reaches ${cohosted.length === 0 ? "no other Worker" : `Workers ${cohosted.join(", ")}`} through service bindings, but the App was declared when it reached ${declared.length === 0 ? "none" : declared.join(", ")}; declare \`Organism.App\` after its Workers and their bindings`;
-    }
-  }
-  return undefined;
-};
-
-/**
- * The App `app`'s Worker Services as declared: each Service name with the
- * FQN of the Worker it names, `undefined` for a value that is no declared
- * Worker.
- */
-const declaredWorkerServicesOf = (app: { Props?: unknown }) => {
-  const declared = propsOf(app).workerServices;
-  return typeof declared === "object" && declared !== null
-    ? Object.entries(declared).map(
-        ([name, worker]) => [name, (worker as { FQN?: string } | undefined)?.FQN] as const,
-      )
-    : [];
-};
-
-/**
- * A stack's declared resources, with the stack's name and stage.
- */
-type Staged = Declared & { name: string; stage: string };
-
-/**
- * How Alchemy's physical name of the resource `logicalId` starts, before its
- * instance suffix, normalized as `defaultScriptName` does: a name that
- * doesn't start so can't be that resource's default name. A name too long
- * for a script keeps only the head that Alchemy's 8-character hash and
- * 16-character suffix leave room for.
- */
-const defaultNameStart = (stack: Staged, logicalId: string) => {
-  const prefix = `${stack.name}-${logicalId}-${stack.stage}-`.toLowerCase();
-  const kept =
-    prefix.length + 16 > MAX_SCRIPT_NAME ? prefix.slice(0, MAX_SCRIPT_NAME - 24) : prefix;
-  return normalizeScriptName(kept);
-};
-
-/**
- * Why the stack's Apps' Worker Services and routers can't be deployed, or
- * `undefined` when they can: each Service name must be a valid name, unique
- * across the Apps' names and Worker Services, and name one of its
- * App's Workers; and an App with more than one Worker, which a router
- * serves, can't be pinned to the router's script name or have a Worker
- * pinned to it. An App without a pinned name gets a generated one, whose
- * instance suffix isn't known until it is created, so a Service name that
- * starts like it is refused.
- */
-const workerServicesRefusal = (stack: Staged) => {
-  const taken = new Map<string, string>();
-  const generated: [start: string, app: string][] = [];
-  const apps = Object.values(stack.resources).filter((resource) => resource.Type === APP_TYPE);
-  for (const app of apps) {
-    const pinned = propsOf(app).name;
-    if (typeof pinned === "string") {
-      taken.set(pinned, `App ${app.FQN}'s name`);
-    } else if (pinned === undefined) {
-      generated.push([defaultNameStart(stack, app.LogicalId), app.FQN]);
-    }
-  }
-  for (const app of apps) {
-    const primary = primaryWorkerOf(app);
-    const workers = typeof primary === "string" ? appWorkersOf(stack, primary) : [];
-    for (const [name, fqn] of declaredWorkerServicesOf(app)) {
-      if (!isScriptName(name)) {
-        return `App ${app.FQN}: Worker Service ${JSON.stringify(name)} is not a valid Service name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`;
-      }
-      const other = taken.get(name);
-      if (other !== undefined) {
-        return `App ${app.FQN}: Worker Service ${name} is also ${other}, but each names one Tailscale Service, svc:${name}; choose another name`;
-      }
-      const like = generated.find(([start]) => start !== "" && name.startsWith(start));
-      if (like !== undefined) {
-        return `App ${app.FQN}: Worker Service ${name} starts like the name generated for App ${like[1]}, which it could equal, but each names one Tailscale Service; choose another name or pin the App's \`name\``;
-      }
-      taken.set(name, `a Worker Service of App ${app.FQN}`);
-      if (fqn === undefined || (workers.length > 0 && !workers.includes(fqn))) {
-        return `App ${app.FQN}: Worker Service ${name} names ${fqn === undefined ? "something that isn't a Worker" : `Worker ${fqn}`}, which isn't one of the App's Workers; name its Primary Worker or a Worker it binds`;
-      }
-    }
-    if (workers.length < 2) {
-      continue;
-    }
-    if (propsOf(app).name === ROUTER_SCRIPT) {
-      return `App ${app.FQN} has more than one Worker, so its router deploys under the script ${ROUTER_SCRIPT}, which the App can't be named; pin another name`;
-    }
-    const named = workers.find((fqn) => propsOf(stack.resources[fqn] ?? {}).name === ROUTER_SCRIPT);
-    if (named !== undefined) {
-      return `App ${app.FQN}: Worker ${named} is named ${ROUTER_SCRIPT}, which the App's router deploys under, since the App has more than one Worker; rename the Worker`;
-    }
-  }
+const routerNameRefusal = (stack: Declared) => {
   for (const component of componentsOf(stack)) {
     const named = component.workers.find(
       (fqn) => propsOf(stack.resources[fqn] ?? {}).name === ROUTER_SCRIPT,
@@ -1181,23 +1002,6 @@ const sharedClassRefusal = (stack: Declared) => {
         const other = hosts.get(className);
         if (other !== undefined) {
           return `${componentLabel(component)}: Workers ${other} and ${fqn} both host Durable Object class ${className}, and celld runs one class of a name per App; host it on one Worker, expose RPC methods on it that use the class, and call them through \`bindWorker\``;
-        }
-        hosts.set(className, fqn);
-      }
-    }
-  }
-  for (const app of Object.values(stack.resources)) {
-    // A `worker` that is another resource's output isn't a declared Worker.
-    const primary = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
-    if (typeof primary !== "string") {
-      continue;
-    }
-    const hosts = new Map<string, string>();
-    for (const fqn of appWorkersOf(stack, primary)) {
-      for (const className of declaredClassesOf(stack, fqn)) {
-        const other = hosts.get(className);
-        if (other !== undefined) {
-          return `App ${app.FQN}: Workers ${other} and ${fqn} both host Durable Object class ${className}, and celld runs one class of a name per App; host it on one Worker, expose RPC methods on it that use the class, and call them through \`bindWorker\``;
         }
         hosts.set(className, fqn);
       }
@@ -1324,25 +1128,14 @@ const containerClassRefusal = (stack: Declared, fqn: string) => {
 /**
  * Why an App's Nodes can't run its Workers' containers, or `undefined` when
  * they can or its memory isn't set: a Node counts each running container's
- * instance-type memory against its own limit, so an explicit memory (an
- * `Organism.App`'s `memoryMb`, or a component member's `organism.memoryMb`)
- * must hold the largest instance type plus celld itself, as organismd checks
- * at Commit. An App on an automatic share is checked by organismd alone,
- * since only it knows the share.
+ * instance-type memory against its own limit, so an explicit memory (a
+ * component member's `organism.memoryMb`) must hold the largest instance
+ * type plus celld itself, as organismd checks at Commit. An App on an
+ * automatic share is checked by organismd alone, since only it knows the
+ * share.
  */
 const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
-  const apps: Array<{ label: string; setting: string; memoryMb: unknown; workers: string[] }> = [];
-  for (const app of Object.values(stack.resources)) {
-    const worker = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
-    if (worker !== undefined) {
-      apps.push({
-        label: `App ${app.FQN}`,
-        setting: "memoryMb",
-        memoryMb: yield* resolveKnown(propsOf(app).memoryMb),
-        workers: [worker],
-      });
-    }
-  }
+  const apps: Array<{ label: string; memoryMb: unknown; workers: string[] }> = [];
   for (const component of componentsOf(stack)) {
     let memoryMb: unknown;
     for (const fqn of component.workers) {
@@ -1353,16 +1146,14 @@ const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
     }
     apps.push({
       label: componentLabel(component),
-      setting: "organism.memoryMb",
       memoryMb,
       workers: component.workers,
     });
   }
-  for (const { label, setting, memoryMb, workers } of apps) {
+  for (const { label, memoryMb, workers } of apps) {
     if (typeof memoryMb !== "number") {
       continue;
     }
-    const shown = setting === "memoryMb" ? "" : ` (\`${setting}\`)`;
     for (const { resource: container } of workers.flatMap((fqn) => containersOf(stack, fqn))) {
       const instanceType = yield* resolveKnown(propsOf(container).instanceType);
       if (instanceType === UNRESOLVED) {
@@ -1370,7 +1161,7 @@ const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
       }
       const needed = neededMemoryMb(instanceType as string | undefined);
       if (needed !== undefined && memoryMb < needed) {
-        return `${label}: its Node has ${memoryMb} MB of memory${shown}, but Container ${container.LogicalId}'s instance type ${String(instanceType ?? "lite")} needs ${needed} MB: the instance type's memory plus ${NODE_HEADROOM_MB} MB for celld itself; raise \`${setting}\` or pick a smaller \`instanceType\``;
+        return `${label}: its Node has ${memoryMb} MB of memory (\`organism.memoryMb\`), but Container ${container.LogicalId}'s instance type ${String(instanceType ?? "lite")} needs ${needed} MB: the instance type's memory plus ${NODE_HEADROOM_MB} MB for celld itself; raise \`organism.memoryMb\` or pick a smaller \`instanceType\``;
       }
     }
   }
@@ -1397,30 +1188,11 @@ const isDnsName = (name: string) => {
 };
 
 /**
- * Why organismd would refuse an App's `public.hostname`, or `undefined`
- * when it wouldn't for its form. Whether it is one label under one of the
- * Organism's `public.domains` only organismd knows.
+ * Why organismd would refuse a Worker's `organism.tailscale.tags`, or
+ * `undefined`.
  */
-const publicHostnameRefusal = (props: Record<string, unknown>): string | undefined => {
-  const endpoint = props.public;
-  const hostname =
-    typeof endpoint === "object" && endpoint !== null
-      ? (endpoint as { hostname?: unknown }).hostname
-      : undefined;
-  if (hostname === undefined || hostname === UNRESOLVED) {
-    return undefined;
-  }
-  return typeof hostname === "string" && isDnsName(hostname)
-    ? undefined
-    : `\`public.hostname\`: ${JSON.stringify(hostname)} is not a valid DNS name`;
-};
-
-/**
- * Why organismd would refuse an App's `tailscale.tags`, or `undefined`.
- * `prefix` names where the `tailscale` key is.
- */
-const tailscaleTagsRefusal = (props: Record<string, unknown>, prefix = ""): string | undefined => {
-  const tailscale = props.tailscale;
+const tailscaleTagsRefusal = (options: Record<string, unknown>): string | undefined => {
+  const tailscale = options.tailscale;
   const tags =
     typeof tailscale === "object" && tailscale !== null
       ? (tailscale as { tags?: unknown }).tags
@@ -1429,15 +1201,15 @@ const tailscaleTagsRefusal = (props: Record<string, unknown>, prefix = ""): stri
     return undefined;
   }
   if (!Array.isArray(tags)) {
-    return `\`${prefix}tailscale.tags\` must be a list of tags`;
+    return `\`organism.tailscale.tags\` must be a list of tags`;
   }
   if (tags.length === 0) {
-    return `\`${prefix}tailscale.tags\` must name at least one tag`;
+    return `\`organism.tailscale.tags\` must name at least one tag`;
   }
   const bad = tags.find((tag) => tag !== UNRESOLVED && (typeof tag !== "string" || !TAG.test(tag)));
   return bad === undefined
     ? undefined
-    : `\`${prefix}tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
+    : `\`organism.tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
 };
 
 /**
@@ -1459,7 +1231,7 @@ const organismOptionsRefusal = (props: Cloudflare.WorkerProps): string | undefin
   if (unknown !== undefined) {
     return `\`organism.${unknown}\` is not a setting; use ${OPTION_KEYS.slice(0, -1).join(", ")} or ${OPTION_KEYS.at(-1)}`;
   }
-  const refusal = tailscaleTagsRefusal(options as Record<string, unknown>, "organism.");
+  const refusal = tailscaleTagsRefusal(options as Record<string, unknown>);
   if (refusal !== undefined) {
     return refusal;
   }
@@ -1470,14 +1242,6 @@ const organismOptionsRefusal = (props: Cloudflare.WorkerProps): string | undefin
     ? "`organism.tailscale.tags` tags the Worker's own Tailscale Service, which `workersDev: false` leaves it without"
     : undefined;
 };
-
-/**
- * Why organismd would refuse an App's props, or `undefined` when it
- * wouldn't: each of its service's `tailscale.tags` must be a `tag:name`, a
- * list must name at least one, and its `public.hostname` must be a DNS name.
- */
-export const appPropsRefusal = (props: Record<string, unknown>): string | undefined =>
-  tailscaleTagsRefusal(props) ?? publicHostnameRefusal(props);
 
 /**
  * `refusal` prefixed with `label`, which names what it refuses, or
@@ -1498,20 +1262,18 @@ const workerRefusal = Effect.fn(function* (
 ) {
   const rows = (yield* resolveKnown(stack.bindings[fqn] ?? [])) as BindingRow[];
   const selfUrls = selfUrlNames(rows);
+  // A component no root reaches isn't deployed, so neither its App's
+  // settings nor its Workers' exposure apply.
+  const undeployed = componentOf(stack, fqn).committers.length === 0;
+  const notDeployed = (what: string) =>
+    `${what} is supported only on a Worker whose App organism deploys, but service bindings join this one to Workers no root reaches; bind them from a Worker no other binds`;
   return (
     workerPropsRefusal(props as Cloudflare.WorkerProps) ??
     organismOptionsRefusal(props as Cloudflare.WorkerProps) ??
-    (isSet(props.organism) && (componentOf(stack, fqn)?.committers.length ?? 0) === 0
-      ? "`organism` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one no root reaches; set the App's own props"
-      : undefined) ??
-    // Only a Worker its component deploys as its own App gets its own
-    // exposure in its App's Commit, and so its own URL; an `Organism.App`
-    // has `public.hostname`.
-    (isSet(props.domain) && (componentOf(stack, fqn)?.committers.length ?? 0) === 0
-      ? "`domain` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one no root reaches; use the App's `public.hostname`"
-      : undefined) ??
-    (selfUrls.length > 0 && (componentOf(stack, fqn)?.committers.length ?? 0) === 0
-      ? `\`Worker.URL\` (${selfUrls.join(", ")}) is supported only on a Worker that is its own App, not one an \`Organism.App\` serves or one no root reaches`
+    (isSet(props.organism) && undeployed ? notDeployed("`organism`") : undefined) ??
+    (isSet(props.domain) && undeployed ? notDeployed("`domain`") : undefined) ??
+    (selfUrls.length > 0 && undeployed
+      ? notDeployed(`\`Worker.URL\` (${selfUrls.join(", ")})`)
       : undefined) ??
     selfUrlPropsRefusal(selfUrls, props as Cloudflare.WorkerProps) ??
     containerClassRefusal(stack, fqn) ??
@@ -1527,17 +1289,13 @@ const workerRefusal = Effect.fn(function* (
 });
 
 /**
- * Why an Organism can't deploy an App, a Container or a data resource with
- * these props, naming it, or `undefined` when it can or the resource is none
- * of those.
+ * Why an Organism can't deploy a Container or a data resource with these
+ * props, naming it, or `undefined` when it can or the resource is neither.
  */
 const resourceRefusal = (
   resource: Declared["resources"][string],
   props: Record<string, unknown>,
 ): string | undefined => {
-  if (resource.Type === APP_TYPE) {
-    return labelled(`App ${resource.FQN}`, appPropsRefusal(props));
-  }
   if (resource.Type === CONTAINER_TYPE) {
     return labelled(`Container ${resource.LogicalId}`, containerRefusal(props as ContainerProps));
   }
@@ -1558,22 +1316,19 @@ const unsupportedResource = (refusal: string) =>
 /**
  * Fails on the first Organism resource in the stack that an Organism can't
  * deploy: a Worker's props or binding data, a service binding reaching no
- * Worker of the stack, a Queue Consumer, a Worker two Apps reach, an App
- * declared before its Co-hosted Workers' bindings, a Worker Service name that is invalid, taken or
- * names no Worker of its App, a routed App or Worker taking the router's
- * script name, two of an App's or a component's Workers hosting one Durable
- * Object class, a component Worker taking the router's script name, a Container's
- * props or an App too small for its containers, an App's service tags or
- * public hostname, or a data resource's props or pinned name. Values waiting on another
- * resource's output are skipped; the resource's own checks see them once
- * they are resolved.
+ * Worker of the stack, a Queue Consumer, a routed component's Worker taking
+ * the router's script name, two of a component's Workers hosting one
+ * Durable Object class or disagreeing on an App-wide setting, a plan moving
+ * a deployed Worker between Apps, a Container's props or an App too small
+ * for its containers, or a data resource's props or pinned name. Values
+ * waiting on another resource's output are skipped; the resource's own
+ * checks see them once they are resolved.
  */
 export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
   const stackRefusal =
     (yield* consumersRefusal(stack)) ??
-    appWorkersRefusal(stack) ??
-    workerServicesRefusal(stack) ??
+    routerNameRefusal(stack) ??
     sharedClassRefusal(stack) ??
     (yield* appSettingsSweep(stack)) ??
     regroupingRefusal(stack, yield* recordedWorkersOf(stack)) ??
