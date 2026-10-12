@@ -11,6 +11,7 @@
 import { AdoptPolicy } from "alchemy/AdoptPolicy";
 import { AlchemyContext } from "alchemy/AlchemyContext";
 import type * as Cloudflare from "alchemy/Cloudflare";
+import type * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -29,12 +30,21 @@ import { UnsupportedWorkerError } from "./checks.ts";
 import type * as Client from "./client.ts";
 import { type Committed, commitWorkers } from "./commit.ts";
 import { routerArtifact } from "./router.ts";
+import {
+  type AppSettings,
+  appSettingsOf,
+  appSettingsRefusal,
+  type OrganismWorkerOptions,
+  settingsBody,
+  settingsChanged,
+} from "./settings.ts";
 import { hostnamesOf, workersDevOf } from "./url.ts";
 
 /**
- * The `organism` attribute of a Worker that is a member of its own App.
+ * What a Worker deployed to an Organism as a member of its own App reports
+ * of it, which {@link attributesOf} reads.
  */
-export type OwnApp = {
+export type OrganismAttributes = {
   /**
    * The App's name, which is also its Prefix: its anchor's script name when
    * the App was created. A member that reconciled before its App was named
@@ -47,17 +57,13 @@ export type OwnApp = {
    */
   anchor: boolean;
   /**
-   * Whether this Worker Commits its App. State from before components lacks
-   * it, and there the anchor Committed.
-   */
-  commits?: boolean | undefined;
-  /**
-   * The App's Version after its last Commit, as this Worker last saw it.
+   * The App's Version after its last Commit, as this Worker last saw it:
+   * a member that doesn't Commit its App reads it before the Commit.
    */
   version: string | undefined;
   /**
    * The public port of the App's Node on loopback, as this Worker last saw
-   * it.
+   * it. A Roll can move it.
    */
   port: number | undefined;
   /**
@@ -74,10 +80,27 @@ export type OwnApp = {
    * The Worker's Artifact, as its App last Committed it.
    */
   artifact: string | undefined;
+};
+
+/**
+ * The `organism` attribute of a Worker that is a member of its own App: what
+ * it reports, and what its next deploy compares.
+ */
+export type OwnApp = OrganismAttributes & {
+  /**
+   * Whether this Worker Commits its App. State from before components lacks
+   * it, and there the anchor Committed.
+   */
+  commits?: boolean | undefined;
   /**
    * Whether the Worker has its own Service (`workersDev`).
    */
   workersDev: boolean | undefined;
+  /**
+   * The Worker's `organism` settings as it last deployed them, absent when
+   * it set none.
+   */
+  options?: OrganismWorkerOptions | undefined;
   /**
    * For the Worker that Commits: a digest of the App's Brokered secrets last
    * stored with organismd, if any.
@@ -107,6 +130,18 @@ export type OwnApp = {
 };
 
 /**
+ * The Worker's `organism` attribute, which Alchemy's `Cloudflare.Worker` type
+ * doesn't declare: what an Organism reports of the App the Worker is a
+ * member of, such as `attributesOf(worker).app`. It is `undefined` for a
+ * Worker an `Organism.App` serves.
+ *
+ * @param worker - A Worker or Website the stack declares.
+ * @returns The attribute, as an Output.
+ */
+export const attributesOf = (worker: Cloudflare.Worker) =>
+  (worker as unknown as { organism: Output.ObjectExpr<OrganismAttributes, never> }).organism;
+
+/**
  * One member of a component as its root Commits it: the attributes Alchemy
  * recorded for it, or, for the root, those it is reconciling.
  */
@@ -128,6 +163,10 @@ export type Member = {
    */
   hostnames: string[];
   crons: readonly string[];
+  /**
+   * Its `organism` settings.
+   */
+  options: OrganismWorkerOptions | undefined;
   /**
    * What its `organism` attribute recorded, if it has one.
    */
@@ -182,13 +221,14 @@ const committed = (own: OwnApp | undefined) => own !== undefined && (own.commits
  * @param commits - Whether it Commits its App now.
  */
 export const ownAppChanged = (
-  props: Pick<Cloudflare.WorkerProps, "workersDev" | "domain">,
+  props: Pick<Cloudflare.WorkerProps, "workersDev" | "domain" | "organism">,
   previous: OwnApp | undefined,
   commits: boolean,
 ) =>
   previous === undefined ||
   previous.workersDev !== workersDevOf(props) ||
   !sameHostnames(previous.public?.hostnames ?? [], hostnamesOf(props.domain)) ||
+  JSON.stringify(previous.options) !== JSON.stringify(props.organism) ||
   (commits && (!committed(previous) || previous.revokePending));
 
 /**
@@ -207,16 +247,30 @@ const committedOf = (own: OwnApp | undefined): Committed | undefined =>
       };
 
 /**
- * An App with every setting left to organismd.
+ * An App's create config with its members' App-wide settings, and its
+ * exposure left to its Commits.
  */
-const DEFAULT_CONFIG: Config = {
-  memoryMb: undefined,
-  placementWeight: undefined,
-  env: {},
+const configOf = (settings: AppSettings): Config => ({
+  memoryMb: settings.memoryMb,
+  placementWeight: settings.placementWeight,
+  env: settings.nodeEnv,
   tailscaleTags: undefined,
   public: undefined,
   workerServices: undefined,
-};
+});
+
+/**
+ * The App's settings from every member's `organism` settings, refusing two
+ * that disagree.
+ */
+const settingsOf = Effect.fn(function* (members: readonly Member[]) {
+  const declaring = members.map((member) => ({ id: member.id, options: member.options }));
+  const refusal = appSettingsRefusal(declaring);
+  if (refusal !== undefined) {
+    return yield* new UnsupportedWorkerError({ message: `Organism: ${refusal}` });
+  }
+  return appSettingsOf(declaring);
+});
 
 /**
  * The App's Brokered secrets (ADR 0005): every member's. organismd keeps one
@@ -281,6 +335,20 @@ const exposureIn = (
 };
 
 /**
+ * The tags a member gives its own Service, if any.
+ */
+const tagsOf = (member: Member) => member.options?.tailscale?.tags;
+
+/**
+ * A member's Service in its App's Commit: its own tags, else the daemon's
+ * default `serviceTags`.
+ */
+const serviceOf = (member: Member) => {
+  const tags = tagsOf(member);
+  return tags === undefined ? {} : { tags };
+};
+
+/**
  * The name of the App the members of a component already belong to, if any
  * recorded one.
  */
@@ -305,6 +373,7 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
     artifact: string | undefined;
     workersDev: boolean;
     hostnames: string[];
+    options: OrganismWorkerOptions | undefined;
   },
   others: readonly Member[],
   previous: OwnApp | undefined,
@@ -326,6 +395,7 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
     public: endpoint,
     artifact: worker.artifact,
     workersDev: worker.workersDev,
+    options: worker.options,
     secrets: undefined,
     revokePending: false,
   };
@@ -388,9 +458,10 @@ const createOwnApp = Effect.fn(function* (
   client: Client.Client,
   worker: { id: string; fqn: string; instanceId: string },
   app: string,
+  settings: AppSettings,
 ) {
   const owner = yield* ownerOf(worker.fqn, worker.instanceId);
-  return yield* client.createApp(createBody(app, owner, DEFAULT_CONFIG)).pipe(
+  return yield* client.createApp(createBody(app, owner, configOf(settings))).pipe(
     Effect.as(true),
     Effect.catchIf(
       (error) => error.status === 409,
@@ -419,11 +490,13 @@ const createOwnApp = Effect.fn(function* (
 
 /**
  * Deploys a component as its own App from its root: creates the App under
- * the anchor's script name unless a member already records one, then Commits
- * every member under its own script with its own Service when `workersDev`
- * is on and its public hostnames from `domain`, the anchor's script as the default, behind a router when there is
- * more than one, and reads the root's Service and Node port back once every
- * Service settled.
+ * the anchor's script name unless a member already records one, with the
+ * App-wide settings its members' `organism` keys give (or updates an
+ * existing App's to them), then Commits every member under its own script
+ * with its own Service, tagged as its `organism.tailscale.tags` say, when
+ * `workersDev` is on and its public hostnames from `domain`, the anchor's
+ * script as the default, behind a router when there is more than one, and
+ * reads the root's Service and Node port back once every Service settled.
  *
  * @param client - The organismd client.
  * @param root - The root's logical ID, FQN and instance ID, and the root as
@@ -443,14 +516,22 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   const members = [...others, self];
   const recorded = previous?.app ?? recordedAppOf(others);
   const app = recorded ?? self.script;
+  const settings = yield* settingsOf(members);
   const created =
     recorded === undefined
       ? yield* createOwnApp(
           client,
           { id: self.id, fqn: root.fqn, instanceId: root.instanceId },
           app,
+          settings,
         )
       : false;
+  // Settings change in place, before the Commit, which organismd checks
+  // against the Node's memory.
+  const current = created ? undefined : yield* client.getApp(app);
+  if (current !== undefined && settingsChanged(settings, current)) {
+    yield* client.updateApp(app, settingsBody(settings));
+  }
   // The anchor stays the anchor while it is a member; once it is removed,
   // the root takes its place, and the Hosts naming no Worker with it.
   const anchored = others.find((member) => member.own?.anchor === true);
@@ -459,12 +540,18 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   const workers = members.map((member) => ({
     artifact: member.artifact,
     script: member.script,
-    service: member.workersDev ? {} : null,
+    service: member.workersDev ? serviceOf(member) : null,
     public: member.hostnames.length === 0 ? null : { hostnames: member.hostnames },
   }));
   const exposure = JSON.stringify({
     defaultScript,
-    services: members.map((member) => [member.script, member.workersDev, member.hostnames]),
+    services: members.map((member) => [
+      member.script,
+      member.workersDev,
+      member.hostnames,
+      // Left out without tags, as state from before them records it.
+      ...(tagsOf(member) === undefined ? [] : [tagsOf(member)]),
+    ]),
   });
   const previousExposure =
     previous?.exposure ??
@@ -537,6 +624,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     public: endpoint,
     artifact: result.artifact,
     workersDev: pending ? previous?.workersDev : self.workersDev,
+    options: self.options,
     secrets: result.secrets,
     revokePending: result.revokePending,
     artifacts: result.artifacts,
