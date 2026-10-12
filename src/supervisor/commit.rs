@@ -968,8 +968,8 @@ impl Supervisor {
     /// The Fleet's selector, celld's `deploy/current.json` in the App's
     /// Prefix; `None` before any deploy.
     async fn read_selector(&self, name: &str) -> anyhow::Result<Option<Selector>> {
-        let Some(pointer) = self
-            .bucket
+        let Some(pointer) = (self.celld.credentials())
+            .prefix_bucket(name, &self.bucket)?
             .get(&format!("{name}/deploy/current.json"))
             .await?
         else {
@@ -999,8 +999,8 @@ impl Supervisor {
         else {
             return Ok(None);
         };
-        let manifest = self
-            .bucket
+        let manifest = (self.celld.credentials())
+            .prefix_bucket(name, &self.bucket)?
             .get(&format!("{name}/{prefix}/manifest.json"))
             .await?
             .with_context(|| format!("App {name}'s served Deployment has no manifest"))?;

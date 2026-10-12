@@ -4,10 +4,12 @@
 //! only its Prefix, and revokes them; [`AppCredentials`] keeps them,
 //! encrypted to the secrets identity, beside the App's Brokered secrets, so
 //! a restart or a new lease holder reuses them. organismd itself keeps its
-//! own.
+//! own. In `bucketPerApp` mode an App's Prefix lives in a bucket of its own
+//! ([`AppCredentials::bucket`]), which its delete empties and removes.
 
 mod aws;
 mod minio;
+mod r2;
 mod seaweedfs;
 
 use std::collections::HashMap;
@@ -46,6 +48,16 @@ pub trait CredentialBackend: Send + Sync {
     /// leaving the others working; Ok when they are already gone.
     async fn revoke_key(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
         anyhow::bail!("this store can't revoke one of an App's storage credentials")
+    }
+    /// The bucket App `app`'s Prefix lives in, when it isn't organismd's
+    /// own.
+    fn bucket(&self, _app: &str) -> Option<String> {
+        None
+    }
+    /// Removes the bucket [`CredentialBackend::bucket`] names, which
+    /// organismd has emptied; Ok when there is none.
+    async fn remove_bucket(&self, _app: &str) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -113,7 +125,8 @@ impl MinioPrefix {
 
 /// The name of what a backend issues App `app`: `organism-<16 hex>` from
 /// the Organism's id and the App's name, so a restarted daemon finds it
-/// again and two Organisms sharing a store never collide.
+/// again and two Organisms sharing a store never collide. A valid S3 and
+/// R2 bucket name.
 fn issued_name(config: &Config, app: &str) -> String {
     let id = format!("{}\n{app}", config.organism_id());
     format!(
@@ -162,6 +175,73 @@ impl CredentialBackend for MinioPrefix {
     }
 }
 
+/// `bucketPerApp` on R2: a bucket per App, holding the App's Prefix, and a
+/// Cloudflare API token allowed only that bucket's objects, both named by
+/// [`issued_name`]. R2 tokens can't be confined to a prefix, so this is how
+/// R2 isolates Apps.
+struct R2Buckets {
+    api: r2::Api,
+    config: Config,
+}
+
+impl R2Buckets {
+    /// organismd's config, but naming App `app`'s bucket.
+    fn app_config(&self, app: &str) -> Config {
+        Config {
+            bucket: issued_name(&self.config, app),
+            ..self.config.clone()
+        }
+    }
+}
+
+/// How many times, a second apart, the R2 probe tries the App's bucket
+/// again, since a new token can take a moment to reach R2.
+const R2_PROBE_RETRIES: u32 = 10;
+
+#[async_trait]
+impl CredentialBackend for R2Buckets {
+    async fn issue(&self, app: &str) -> anyhow::Result<Credentials> {
+        let name = issued_name(&self.config, app);
+        self.api.create_bucket(&name).await?;
+        self.revoke(app).await?;
+        self.api.create_token(&name, &name).await
+    }
+
+    /// Inside the App's bucket the credentials must reach its Prefix; in
+    /// organismd's bucket they must reach nothing.
+    async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let own = crate::bucket::store(&self.app_config(app), credentials)?;
+        let mut attempt = 0;
+        while let Err(error) = probe_inside(&own, app).await {
+            if attempt == R2_PROBE_RETRIES {
+                return Err(error);
+            }
+            attempt += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        let organism = crate::bucket::store(&self.config, credentials)?;
+        probe_outside(&organism, app).await
+    }
+
+    async fn revoke(&self, app: &str) -> anyhow::Result<()> {
+        let name = issued_name(&self.config, app);
+        for id in self.api.tokens_named(&name).await? {
+            self.api.delete_token(&id).await?;
+        }
+        Ok(())
+    }
+
+    fn bucket(&self, app: &str) -> Option<String> {
+        Some(issued_name(&self.config, app))
+    }
+
+    async fn remove_bucket(&self, app: &str) -> anyhow::Result<()> {
+        self.api
+            .delete_bucket(&issued_name(&self.config, app))
+            .await
+    }
+}
+
 /// The policy that confines a key to `<bucket>/<app>/`: object reads,
 /// writes, deletes and multipart aborts under it, and listings only of it
 /// (PRO-272's spike, which found celld needs no more and SeaweedFS refuses
@@ -194,6 +274,9 @@ pub fn prefix_policy(bucket: &str, app: &str) -> serde_json::Value {
 /// process needs them, and revoked when the App is deleted.
 pub struct AppCredentials {
     backend: Box<dyn CredentialBackend>,
+    /// organismd's config and its own credentials, with which it reaches an
+    /// App's own bucket.
+    config: Config,
     /// organismd's own, which an App switched from `shared` keeps when its
     /// new credentials fail ([`AppCredentials::migrate`]).
     own: Credentials,
@@ -229,6 +312,8 @@ impl AppCredentials {
                 backend: None,
                 admin_access_key_id: None,
                 admin_secret_key_file: None,
+                account_id: None,
+                api_token_file: None,
             });
         let backend: Box<dyn CredentialBackend> = match (settings.mode, settings.backend) {
             (StorageMode::Prefix, Some(StorageBackend::Minio)) => {
@@ -247,6 +332,17 @@ impl AppCredentials {
             (StorageMode::Prefix, Some(StorageBackend::Seaweedfs)) => Box::new(
                 seaweedfs::Prefix::new(config, admin_credentials(&settings, own)?)?,
             ),
+            (StorageMode::BucketPerApp, Some(StorageBackend::R2)) => {
+                let (Some(account), Some(file)) = (&settings.account_id, &settings.api_token_file)
+                else {
+                    anyhow::bail!("storageCredentials: r2 needs accountId and apiTokenFile");
+                };
+                let token = read_private(file, "storageCredentials.apiTokenFile")?;
+                Box::new(R2Buckets {
+                    api: r2::Api::new(r2::API, account, &token)?,
+                    config: config.clone(),
+                })
+            }
             (StorageMode::Shared, _) => Box::new(Shared {
                 credentials: own.clone(),
             }),
@@ -258,13 +354,14 @@ impl AppCredentials {
             StorageMode::Shared => None,
             _ => Some(Vault {
                 identity: identity
-                    .context("storageCredentials: prefix mode needs the secrets section, whose identity encrypts each App's credentials")?
+                    .context("storageCredentials: issued credentials need the secrets section, whose identity encrypts them")?
                     .clone(),
                 bucket: None,
             }),
         };
         Ok(Self {
             backend,
+            config: config.clone(),
             own: own.clone(),
             vault,
             issued: std::sync::Mutex::default(),
@@ -349,6 +446,39 @@ impl AppCredentials {
         }
         (self.issued.lock().unwrap()).insert(app.to_string(), (created, credentials.clone()));
         Ok(credentials)
+    }
+
+    /// The bucket App `app`'s Prefix lives in, when it isn't organismd's
+    /// own: in `bucketPerApp` mode, the App's.
+    pub fn bucket(&self, app: &str) -> Option<String> {
+        self.backend.bucket(app)
+    }
+
+    /// The bucket App `app`'s Prefix lives in, as organismd reaches it with
+    /// its own credentials, its writes fenced as `own`'s are: `own`, unless
+    /// the App has a bucket of its own.
+    pub fn prefix_bucket(&self, app: &str, own: &Bucket) -> anyhow::Result<Bucket> {
+        let Some(bucket) = self.bucket(app) else {
+            return Ok(own.clone());
+        };
+        let config = Config {
+            bucket,
+            ..self.config.clone()
+        };
+        Ok(Bucket::new(&config, &self.own)?.fenced(own.fence().clone()))
+    }
+
+    /// Empties and removes App `app`'s own bucket, once its Prefix is
+    /// deleted; Ok when it has none.
+    pub async fn remove_bucket(&self, app: &str, own: &Bucket) -> anyhow::Result<()> {
+        let Some(bucket) = self.bucket(app) else {
+            return Ok(());
+        };
+        // The App's credentials reach the whole bucket, so it may hold more
+        // than the Prefix.
+        (self.prefix_bucket(app, own)?.delete_all().await)
+            .with_context(|| format!("empty App {app}'s bucket {bucket}"))?;
+        self.backend.remove_bucket(app).await
     }
 
     /// App `app`'s credentials, if this process holds them.
@@ -520,18 +650,24 @@ fn admin_credentials(
     ) else {
         return Ok(own.clone());
     };
-    let what = format!("storageCredentials.adminSecretKeyFile {}", file.display());
+    Ok(Credentials {
+        access_key_id: id.clone(),
+        secret_access_key: read_private(file, "storageCredentials.adminSecretKeyFile")?,
+        session_token: None,
+    })
+}
+
+/// The secret in `file`, which must be owned by organismd's uid and
+/// readable by no one else; `setting` names it in errors.
+fn read_private(file: &std::path::Path, setting: &str) -> anyhow::Result<String> {
+    let what = format!("{setting} {}", file.display());
     crate::public::check_private_file(file, &what)?;
     let secret = std::fs::read_to_string(file).with_context(|| format!("read {what}"))?;
     let secret = secret.trim();
     if secret.is_empty() {
-        anyhow::bail!("{what} is empty; it must hold the admin identity's secret key");
+        anyhow::bail!("{what} is empty; it must hold a secret");
     }
-    Ok(Credentials {
-        access_key_id: id.clone(),
-        secret_access_key: secret.to_string(),
-        session_token: None,
-    })
+    Ok(secret.to_string())
 }
 
 /// The key, inside and outside the Prefix, a probe writes.
@@ -543,6 +679,13 @@ const PROBE_KEY: &str = "organism-credentials-probe";
 /// and they list neither the whole bucket, a sibling Prefix nor
 /// organismd's state. A write outside that lands is deleted again.
 pub async fn probe(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> {
+    probe_inside(store, app).await?;
+    probe_outside(store, app).await
+}
+
+/// The first half of [`probe`]: inside the Prefix `app`, the credentials
+/// `store` holds write, read, list and delete.
+async fn probe_inside(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> {
     let inside = Path::from(format!("{app}/{PROBE_KEY}"));
     let payload = || PutPayload::from_static(b"probe");
     let step = |what: &str| format!("App {app}'s credentials can't {what} inside its Prefix");
@@ -562,7 +705,13 @@ pub async fn probe(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> {
         .delete(&inside)
         .await
         .map_err(|error| anyhow::anyhow!("{}: {error}", step("delete")))?;
+    Ok(())
+}
 
+/// The second half of [`probe`]: outside the Prefix `app`, the credentials
+/// `store` holds write nothing and list nothing.
+async fn probe_outside(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> {
+    let payload = || PutPayload::from_static(b"probe");
     // An App name is lowercase letters, digits and dashes, so `<app>_`
     // shares the Prefix's leading characters without being any App's.
     let sibling = format!("{app}_");
@@ -793,6 +942,92 @@ mod tests {
         assert!(error.contains("can't write inside its Prefix"), "{error}");
     }
 
+    #[tokio::test]
+    async fn credentials_reaching_their_own_bucket_but_not_organismds_pass() {
+        // bucketPerApp: the App's bucket is wide open to them, organismd's
+        // refuses them everything.
+        probe_inside(&InMemory::new(), "shop").await.unwrap();
+        probe_outside(&Confined::new("nothing/"), "shop")
+            .await
+            .unwrap();
+        let error = probe_outside(&InMemory::new(), "shop").await.unwrap_err();
+        assert!(error.to_string().contains("_organism/"), "{error}");
+    }
+
+    fn r2_config() -> Config {
+        Config::parse(
+            r#"{
+                "bucket": "organism",
+                "endpoint": "https://acct.r2.cloudflarestorage.com",
+                "region": "auto",
+                "celld": { "version": "0.6.0" },
+                "budget": { "memoryMb": 4096, "placementWeight": 8 },
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bucket_per_app_issues_a_bucket_and_a_token_reaching_only_it() {
+        use r2::tests::{cloudflare, failed, ok};
+
+        let config = r2_config();
+        let name = issued_name(&config, "shop");
+        let listed = |id: &str| {
+            (
+                200,
+                json!({ "success": true, "errors": [], "messages": [], "result": [{ "id": id, "name": name }, { "id": "other", "name": "deploy" }], "result_info": { "page": 1, "per_page": 50, "total_pages": 1 } }),
+            )
+        };
+        let (api, received) = cloudflare(vec![
+            // issue: the bucket, the earlier token gone, a new one.
+            failed(
+                409,
+                10004,
+                "The bucket you tried to create already exists, and you own it.",
+            ),
+            listed("old"),
+            ok(json!({ "id": "old" })),
+            ok(json!({ "id": "new", "name": name, "value": "cf-token-value" })),
+            // revoke: every token of that name.
+            listed("new"),
+            ok(json!({ "id": "new" })),
+            // remove_bucket.
+            ok(json!({})),
+        ])
+        .await;
+        let backend = R2Buckets { api, config };
+
+        assert_eq!(backend.bucket("shop").as_deref(), Some(name.as_str()));
+        assert_ne!(backend.bucket("shop"), backend.bucket("shop-2"));
+        let credentials = backend.issue("shop").await.unwrap();
+        assert_eq!(credentials.access_key_id, "new");
+        backend.revoke("shop").await.unwrap();
+        backend.remove_bucket("shop").await.unwrap();
+
+        let received = received.lock().unwrap();
+        let requests: Vec<_> = received.iter().map(|r| r.request.as_str()).collect();
+        assert_eq!(
+            requests,
+            [
+                "POST /client/v4/accounts/acct/r2/buckets",
+                "GET /client/v4/accounts/acct/tokens?page=1&per_page=50",
+                "DELETE /client/v4/accounts/acct/tokens/old",
+                "POST /client/v4/accounts/acct/tokens",
+                "GET /client/v4/accounts/acct/tokens?page=1&per_page=50",
+                "DELETE /client/v4/accounts/acct/tokens/new",
+                &format!("DELETE /client/v4/accounts/acct/r2/buckets/{name}"),
+            ]
+        );
+        assert_eq!(received[0].body, json!({ "name": name }));
+        let resource = format!("com.cloudflare.edge.r2.bucket.acct_default_{name}");
+        assert_eq!(received[3].body["name"], json!(name));
+        assert_eq!(
+            received[3].body["policies"][0]["resources"],
+            json!({ resource: "*" })
+        );
+    }
+
     #[test]
     fn bucket_per_app_is_refused_while_apps_keep_their_data_in_prefixes() {
         let apps = ["shop".to_string(), "shop-2".to_string()];
@@ -825,6 +1060,8 @@ mod tests {
             backend: Some(StorageBackend::Minio),
             admin_access_key_id: id.map(str::to_string),
             admin_secret_key_file: id.map(|_| file.clone()),
+            account_id: None,
+            api_token_file: None,
         };
         let unset = admin_credentials(&settings(None), &own).unwrap();
         assert_eq!(unset.access_key_id, "organismd");

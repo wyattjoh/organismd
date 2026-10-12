@@ -71,6 +71,14 @@ pub struct StorageCredentialsConfig {
     /// uid and readable by no one else.
     #[serde(default)]
     pub admin_secret_key_file: Option<PathBuf>,
+    /// The Cloudflare account whose API the `r2` backend creates each
+    /// App's bucket and token through.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// A file holding the Cloudflare API token the `r2` backend calls with,
+    /// owned by organismd's uid and readable by no one else.
+    #[serde(default)]
+    pub api_token_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -81,7 +89,8 @@ pub enum StorageMode {
     Shared,
     /// Each App holds credentials that reach only its own Prefix.
     Prefix,
-    /// Each App gets a bucket of its own; not supported yet.
+    /// Each App gets a bucket of its own and credentials that reach only
+    /// it, for stores that can't confine a key to a Prefix.
     BucketPerApp,
 }
 
@@ -94,13 +103,19 @@ pub enum StorageBackend {
     Aws,
     /// SeaweedFS's embedded IAM API: a user with an inline policy per App.
     Seaweedfs,
+    /// Cloudflare's API: an R2 bucket and a token scoped to it per App.
+    R2,
 }
 
 impl StorageCredentialsConfig {
     fn validate(&self, endpoint: Option<&str>) -> anyhow::Result<()> {
         match (self.mode, self.backend) {
+            (StorageMode::BucketPerApp, Some(StorageBackend::R2)) => {}
             (StorageMode::BucketPerApp, _) => bail!(
-                "storageCredentials.mode: bucketPerApp is not supported yet; use prefix or shared"
+                "storageCredentials.backend: bucketPerApp needs the backend that creates each App's bucket, \"r2\""
+            ),
+            (StorageMode::Prefix, Some(StorageBackend::R2)) => bail!(
+                "storageCredentials.backend: r2 can't confine a key to a Prefix; use mode bucketPerApp"
             ),
             (StorageMode::Prefix, None) => bail!(
                 "storageCredentials.backend: prefix mode needs the backend that issues each App's credentials, such as \"minio\""
@@ -115,6 +130,30 @@ impl StorageCredentialsConfig {
                 "storageCredentials.backend: seaweedfs needs endpoint, the SeaweedFS S3 gateway whose embedded IAM API issues credentials"
             ),
             _ => {}
+        }
+        let r2 = self.backend == Some(StorageBackend::R2);
+        match (&self.account_id, &self.api_token_file) {
+            (None, _) if r2 => bail!(
+                "storageCredentials.accountId: r2 needs the Cloudflare account its buckets and tokens belong to"
+            ),
+            (_, None) if r2 => bail!(
+                "storageCredentials.apiTokenFile: r2 needs a file holding the Cloudflare API token that creates each App's bucket and token"
+            ),
+            (Some(id), _) if id.trim().is_empty() => {
+                bail!("storageCredentials.accountId: must not be empty")
+            }
+            (Some(_), _) if !r2 => {
+                bail!("storageCredentials.accountId: only the r2 backend takes it")
+            }
+            (_, Some(_)) if !r2 => {
+                bail!("storageCredentials.apiTokenFile: only the r2 backend takes it")
+            }
+            _ => {}
+        }
+        if r2 && self.admin_access_key_id.is_some() {
+            bail!(
+                "storageCredentials.adminAccessKeyId: r2 issues with apiTokenFile, not an S3 admin key"
+            );
         }
         match (&self.admin_access_key_id, &self.admin_secret_key_file) {
             (Some(_), None) => {
@@ -697,7 +736,10 @@ impl Config {
             storage.validate(self.endpoint.as_deref())?;
             if storage.mode != StorageMode::Shared && self.secrets.is_none() {
                 bail!(
-                    "storageCredentials.mode: prefix needs the secrets section, whose identity encrypts each App's credentials in the bucket"
+                    "storageCredentials.mode: {} needs the secrets section, whose identity encrypts each App's credentials in the bucket",
+                    serde_json::to_string(&storage.mode)
+                        .unwrap_or_default()
+                        .trim_matches('"')
                 );
             }
         }
@@ -1214,10 +1256,47 @@ mod tests {
             prefix.admin_secret_key_file.as_deref(),
             Some(Path::new("/run/admin-secret"))
         );
+        let r2 = Config::parse(&with(
+            r#"{ "mode": "bucketPerApp", "backend": "r2", "accountId": "acct", "apiTokenFile": "/run/cf-token" }"#,
+        ))
+        .unwrap()
+        .storage_credentials
+        .unwrap();
+        assert_eq!(r2.mode, StorageMode::BucketPerApp);
+        assert_eq!(r2.backend, Some(StorageBackend::R2));
+        assert_eq!(r2.account_id.as_deref(), Some("acct"));
+        assert_eq!(
+            r2.api_token_file.as_deref(),
+            Some(Path::new("/run/cf-token"))
+        );
         for (section, message) in [
             (
                 r#"{ "mode": "bucketPerApp", "backend": "minio" }"#,
-                "storageCredentials.mode: bucketPerApp",
+                "storageCredentials.backend: bucketPerApp",
+            ),
+            (
+                r#"{ "mode": "bucketPerApp" }"#,
+                "storageCredentials.backend: ",
+            ),
+            (
+                r#"{ "mode": "prefix", "backend": "r2", "accountId": "acct", "apiTokenFile": "/run/t" }"#,
+                "storageCredentials.backend: r2",
+            ),
+            (
+                r#"{ "mode": "bucketPerApp", "backend": "r2", "apiTokenFile": "/run/t" }"#,
+                "storageCredentials.accountId: ",
+            ),
+            (
+                r#"{ "mode": "bucketPerApp", "backend": "r2", "accountId": "acct" }"#,
+                "storageCredentials.apiTokenFile: ",
+            ),
+            (
+                r#"{ "mode": "prefix", "backend": "minio", "accountId": "acct" }"#,
+                "storageCredentials.accountId: ",
+            ),
+            (
+                r#"{ "mode": "bucketPerApp", "backend": "r2", "accountId": "acct", "apiTokenFile": "/run/t", "adminAccessKeyId": "a", "adminSecretKeyFile": "/run/s" }"#,
+                "storageCredentials.adminAccessKeyId: ",
             ),
             (r#"{ "mode": "prefix" }"#, "storageCredentials.backend: "),
             (

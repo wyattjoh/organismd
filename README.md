@@ -70,8 +70,8 @@ By default every App's Nodes, `celld deploy` and celld operator commands hold or
 
 ```jsonc
 "storageCredentials": {
-  "mode": "prefix", // or "shared", the default; "bucketPerApp" is not supported yet
-  "backend": "minio", // or "aws" or "seaweedfs"
+  "mode": "prefix", // or "shared", the default, or "bucketPerApp" (below)
+  "backend": "minio", // or "aws" or "seaweedfs"; "r2" with "bucketPerApp"
   // Optional: the admin identity that issues them. Unset, organismd uses its
   // own AWS_* credentials. The secret lives only in a 0600 file.
   "adminAccessKeyId": "organism-admin",
@@ -118,6 +118,21 @@ On AWS S3, set `"backend": "aws"` (no `endpoint` needed). For each App organismd
 `iam:PutUserPolicy` lets whoever holds the admin identity give those users any policy, so keep it confined to the `/organism/` path and out of every Node's reach (organismd never hands it to a celld process).
 
 On SeaweedFS, set `"backend": "seaweedfs"` and point `endpoint` at the S3 gateway. organismd issues each App's key through the embedded IAM API on the S3 port: it deletes any earlier user of that name, then creates the user (`organism-<16 hex>`, as on MinIO), puts the same policy on it as the inline policy `organism-prefix`, and creates its access key; deleting the App deletes the policy and the user with its keys. SeaweedFS must be 4.32 or newer (older releases either refuse listing inside the Prefix or let the key list the whole bucket, so the probe fails every create), and the gateway must run with `-s3.iam.readOnly=false` (`weed s3` or `weed server -s3`; the default `true` refuses every IAM write). The admin identity needs the `Admin` action in the gateway's `-s3.config`. To move an existing Organism over, check the version with `weed version`, upgrade if needed, add the flag, restart SeaweedFS, set `storageCredentials`, and restart organismd.
+
+Cloudflare R2 can't confine a key to a prefix, so on R2 use `bucketPerApp`, which gives each App a bucket of its own and an API token that reaches only that bucket's objects:
+
+```jsonc
+"storageCredentials": {
+  "mode": "bucketPerApp",
+  "backend": "r2",
+  "accountId": "<your Cloudflare account id>",
+  // A 0600 file holding a Cloudflare API token with "Workers R2 Storage
+  // Write" and "Account API Tokens Write" on the account.
+  "apiTokenFile": "/run/secrets/organism-cloudflare-api-token"
+}
+```
+
+organismd's own `AWS_*` credentials (an R2 token's S3 credentials, with `endpoint` `https://<account id>.r2.cloudflarestorage.com` and `region` `auto`) must reach every bucket of the account, since organismd reads and deletes each App's bucket. Each App's bucket and token are named `organism-<16 hex>`; the App's Prefix lives in it under the App's name, and `_organism/` stays in organismd's bucket. The key is proved as in `prefix` mode: inside its bucket it must reach the Prefix, and in organismd's bucket it must be refused. Deleting an App empties and deletes its bucket, then deletes its token. Use `bucketPerApp` only for a new Organism: switching one that has Apps would strand their data in organismd's bucket.
 
 ## Join a tailnet
 
