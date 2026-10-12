@@ -202,6 +202,52 @@ export const fetchApp = async (name: string, route = "/") => {
 };
 
 /**
+ * Sends `GET /` to App `name`'s Node with `Host: hostname`, as Pingap
+ * forwards a request for one of its public hostnames.
+ */
+export const fetchHost = async (name: string, hostname: string) => {
+  const response = await fetch(`http://${await nodeAddress(name)}/`, {
+    headers: { host: hostname },
+  });
+  return { status: response.status, body: await response.text() };
+};
+
+/**
+ * The routes the (fake) Pingap's config holds, public hostname to upstream
+ * address, as `pingap_routes` in the Rust harness reads them; empty on an
+ * Organism without the public endpoint.
+ */
+export const pingapRoutes = (): Record<string, string> => {
+  const dir = process.env.ORGANISM_TEST_PINGAP_DIR;
+  if (!dir) {
+    return {};
+  }
+  const read = (file: string) => {
+    try {
+      return readFileSync(path.join(dir, file), "utf8");
+    } catch {
+      return "";
+    }
+  };
+  const field = (text: string, key: string) =>
+    text
+      .split("\n")
+      .find((line) => line.startsWith(`${key} = `))
+      ?.split(" = ")[1]
+      ?.replace(/^[["]+|[\]"]+$/g, "");
+  const listed = field(read("servers/public.toml"), "locations");
+  const routes: Record<string, string> = {};
+  for (const name of listed?.split(", ").map((name) => name.replaceAll('"', "")) ?? []) {
+    const host = field(read(`locations/${name}.toml`), "host");
+    const addrs = field(read(`upstreams/${name}.toml`), "addrs");
+    if (name !== "" && host !== undefined && addrs !== undefined) {
+      routes[host] = addrs;
+    }
+  }
+  return routes;
+};
+
+/**
  * Sends `GET route` to the one App the test stack's resource `id` (default
  * `Shop`) has in `stage`.
  */
