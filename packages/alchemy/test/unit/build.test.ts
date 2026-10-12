@@ -176,6 +176,59 @@ describe("buildWorker", () => {
     );
   });
 
+  test("refuses an ordinary Worker re-exporting the scheduled entrypoint's name", async () => {
+    const exit = await Effect.runPromiseExit(
+      buildWorker(input({ fqn: "Reexported", main: fixture("reserved-reexport-worker.ts") })),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(String(exit)).toContain(
+      "Worker Reexported exports __OrganismScheduled, a name organism reserves",
+    );
+  });
+
+  test(
+    "names the chunk a split output would deploy",
+    async () => {
+      const exit = await Effect.runPromiseExit(
+        buildWorker(input({ fqn: "SplitNamed", output: { codeSplitting: true } })),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(String(exit)).toMatch(/lazy[^,)]*\.js/);
+    },
+    BUILD_TIMEOUT,
+  );
+
+  test(
+    "takes an Effect-native Worker's Durable Object classes and SQL migrations from Alchemy's entry",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "EffectExports",
+            main: fixture("effect-worker.ts"),
+            external: false,
+            compatibility: compatibility({ date: "2026-09-01" }, false),
+            exports: {
+              Counter: { kind: "durableObject", constructor: Effect.void } as any,
+              "alchemy:sql-migrations:unit": {
+                kind: "sqlMigrations",
+                snapshot: {
+                  _tag: "Cloudflare.SqlMigrations",
+                  table: "organism_unit_migrations",
+                  records: [],
+                },
+              } as any,
+            },
+          }),
+        ),
+      );
+      const module = built.artifact.module.content;
+      expect(module).toContain("organism_unit_migrations");
+      expect(module).toMatch(/export\s*\{[^}]*\bCounter\b/);
+    },
+    BUILD_TIMEOUT,
+  );
+
   test("the digest follows the content", async () => {
     const a = await Effect.runPromise(buildWorker(input({ fqn: "A" })));
     const b = await Effect.runPromise(buildWorker(input({ fqn: "B" })));
