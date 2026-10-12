@@ -317,6 +317,66 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       ).toBeUndefined();
     });
 
+    test("refuses two Workers of one component setting an App-wide setting differently", async () => {
+      expect(
+        await sweep(
+          [worker({ organism: { memoryMb: 512 } }), helperOf({ organism: { memoryMb: 256 } })],
+          {
+            Api: [bindsTo(helper)],
+          },
+        ),
+      ).toContain(
+        "App of Worker Api: Workers Helper and Api set `organism.memoryMb` to 256 and 512, but the Workers of one App share its Node",
+      );
+      // One member's setting is the App's, and two separate Apps each keep
+      // their own.
+      expect(
+        await sweep([worker({}), helperOf({ organism: { memoryMb: 256 } })], {
+          Api: [bindsTo(helper)],
+        }),
+      ).toBeUndefined();
+      expect(
+        await sweep([
+          worker({ organism: { memoryMb: 512 } }),
+          helperOf({ organism: { memoryMb: 256 } }),
+        ]),
+      ).toBeUndefined();
+      // A value waiting on another resource is checked once it is known.
+      expect(
+        await sweep(
+          [worker({ organism: { memoryMb: 512 } }), helperOf({ organism: { memoryMb: pending } })],
+          {
+            Api: [bindsTo(helper)],
+          },
+        ),
+      ).toBeUndefined();
+    });
+
+    test("refuses an `organism` key it doesn't know or tags it can't apply", async () => {
+      expect(await sweep([worker({ organism: { memoryMB: 512 } })])).toContain(
+        "Worker Api: `organism.memoryMB` is not a setting; use memoryMb, placementWeight, nodeEnv or tailscale",
+      );
+      expect(await sweep([worker({ organism: { tailscale: { tags: ["web"] } } })])).toContain(
+        'Worker Api: `organism.tailscale.tags`: "web" is not a tag; use the form tag:name',
+      );
+      expect(
+        await sweep([
+          worker({ workersDev: false, organism: { tailscale: { tags: ["tag:web"] } } }),
+        ]),
+      ).toContain(
+        "Worker Api: `organism.tailscale.tags` tags the Worker's own Tailscale Service, which `workersDev: false` leaves it without",
+      );
+      expect(
+        await sweep([worker({ organism: { memoryMb: 512, tailscale: { tags: ["tag:web"] } } })]),
+      ).toBeUndefined();
+    });
+
+    test("refuses `organism` on a Worker an `Organism.App` serves", async () => {
+      expect(await sweep([worker({ organism: { memoryMb: 512 } }), app("Shop", api)])).toContain(
+        "Worker Api: `organism` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one no root reaches; set the App's own props",
+      );
+    });
+
     test("allows Consumers of any Worker its component deploys", async () => {
       expect(
         await sweep([worker({}), consumer("Jobs1", { scriptName: nameOf(api) })]),
@@ -1004,6 +1064,29 @@ describe("refuseUnsupported for a Worker's domain", () => {
             Type: "Cloudflare.Worker",
             id: "Admin",
             Props: { main: "./a.ts", domain: "admin.example.test" },
+          },
+          { Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } },
+        ],
+        { Api: [binding], Admin: [binding] },
+      ),
+    ).toBeUndefined();
+  });
+
+  test("allows `organism` settings on each of two roots sharing a callee", async () => {
+    const helper = resource({ Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } });
+    const service = new Output.PropExpr(Output.of(helper as any), "workerName");
+    const binding = {
+      sid: "Helper",
+      data: { bindings: [{ type: "service", name: "H", service }] },
+    };
+    expect(
+      await sweep(
+        [
+          worker({ organism: { memoryMb: 512 } }),
+          {
+            Type: "Cloudflare.Worker",
+            id: "Admin",
+            Props: { main: "./a.ts", organism: { memoryMb: 512 } },
           },
           { Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } },
         ],

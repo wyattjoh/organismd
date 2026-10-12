@@ -18,8 +18,8 @@ import {
 
 /**
  * The source of an `alchemy.run.ts` declaring a Worker `Greeter` that the
- * Workers `Api` and `Web` both bind as `GREETER`, and, with `mailer`, a
- * Worker `Mailer` that only Web binds.
+ * Workers `Api` and `Web` (with `organism.placementWeight` 2) both bind as
+ * `GREETER`, and, with `mailer`, a Worker `Mailer` that only Web binds.
  */
 const source = ({ mailer }: { mailer: boolean }) => `
 import * as Alchemy from "alchemy";
@@ -51,6 +51,8 @@ export default Alchemy.Stack(
     const web = yield* Cloudflare.Worker("Web", {
       main: "./web.js",
       compatibility: { date: "2026-09-01" },
+      // An App-wide setting on a root that need not Commit.
+      organism: { placementWeight: 2 },
       env: { GREETER: greeter${mailer ? ", MAILER: mailer" : ""} },
     });
     return { api: api.url, web: web.url };
@@ -116,6 +118,7 @@ describe("two roots sharing a callee", () => {
       expect((await api("GET", `/apps/${greeter}`)).status).toBe(404);
       const app = await view();
       expect(app.defaultScript).toBe(name);
+      expect(app.placementWeight).toBe(2);
       expect(app.workers.map((worker: any) => worker.script)).toEqual([
         greeter,
         name,
