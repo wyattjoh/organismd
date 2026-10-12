@@ -34,8 +34,11 @@ import {
   type Built,
   buildWorker,
   compatibility,
+  plannedBuild,
+  sourceInputHash,
   withAssets,
   withConfig,
+  withSource,
 } from "./build.ts";
 import {
   componentOf,
@@ -69,7 +72,7 @@ import {
 } from "./component.ts";
 import { defaultScriptName } from "./name.ts";
 import { tagsRefusal } from "./settings.ts";
-import { selfUrlNames, selfUrlOf, selfUrlRefusal, withoutSelfUrls } from "./url.ts";
+import { selfUrlNames, selfUrlOf, selfUrlRefusal, withoutEnvEffects } from "./url.ts";
 
 /**
  * The Worker's attributes, with the Brokered secrets its App stores with
@@ -179,27 +182,54 @@ const cronsOf = (props: Props, bindings: readonly BindingRow[]) => [
   ]),
 ];
 
+/**
+ * The env a Vite Website's build sees: its `VITE_`-prefixed plain vars and
+ * secrets, each `Worker.URL` already its URL, which Alchemy's Vite source
+ * inlines into the client bundle, as on Cloudflare.
+ */
+const viteEnvOf = (env: ReturnType<typeof workerEnv>) =>
+  Object.fromEntries(
+    Object.entries({ ...env.plain, ...env.secrets }).filter(([name]) => name.startsWith("VITE_")),
+  );
+
 // A plan builds each Worker to validate it and an apply builds it again; both
 // run in one process, so the second reuses the first's output.
 const builds = new Map<string, Built>();
 
-const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly BindingRow[]) {
+/**
+ * Builds the Worker, its `Worker.URL` bindings holding `selfUrl`. A Vite
+ * Website's digest covers its source's input digest in place of its module
+ * and assets, so with `planned` it isn't built at all: a plan compares that
+ * digest first and builds only a Website that changed.
+ */
+const build = Effect.fn(function* (
+  fqn: string,
+  props: Props,
+  bindings: readonly BindingRow[],
+  selfUrl: string | undefined,
+  planned = false,
+) {
   const stack = yield* Stack;
-  const external = props.isExternal === true;
+  const external = props.isExternal === true || props.vite !== undefined;
   const crons = cronsOf(props, bindings);
+  const routed = isRoutedWorker(stack, fqn);
+  const env = workerEnv(props.env, bindings, selfUrl);
   const input: BuildInput = {
     fqn,
-    main: props.main as string,
+    main: props.main,
+    vite: props.vite,
+    env: props.vite === undefined ? undefined : viteEnvOf(env),
     external,
     // An ordinary Worker exports the classes it binds; an Effect-native
     // Worker's come from the entry Alchemy generates for its `exports`.
     durableObjects: external ? hostedClasses(bindings, undefined) : [],
-    wrap: needsWrapper(workerEnv(props.env, bindings)),
+    wrap: needsWrapper(env),
     compatibility: compatibility(props.compatibility, external),
     crons,
     // A Worker of an App with more than one has its crons fired by the
     // App's router (ADR 0012).
-    scheduled: crons.length > 0 && isRoutedWorker(stack, fqn),
+    scheduled: crons.length > 0 && routed,
+    assetsFirst: routed && (props.assets !== undefined || props.vite !== undefined),
     stack: { name: stack.name, stage: stack.stage },
     output: props.build?.output,
     exports: external ? undefined : props.exports,
@@ -217,14 +247,49 @@ const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly
     ]),
     build: { ...input.build, input: { ...input.build?.input, plugins: undefined } },
   });
+  // A Vite Website's module and assets follow from its source's input and
+  // these settings, its `assets` config among them. The input is hashed
+  // after a build, which may write into the project (TanStack Start's route
+  // tree), so the next plan finds it as the build left it.
+  const sourceDigest = Effect.fn(function* () {
+    const inputHash = yield* sourceInputHash(input);
+    return inputHash === undefined
+      ? undefined
+      : createHash("sha256")
+          .update(JSON.stringify([inputHash, key, props.assets]))
+          .digest("hex");
+  });
+  if (planned && input.vite !== undefined) {
+    const source = yield* sourceDigest();
+    return source === undefined ? plannedBuild(input) : withSource(plannedBuild(input), source);
+  }
   const cached = builds.get(key);
   if (cached !== undefined) {
     return cached;
   }
   const built = yield* buildWorker(input);
-  builds.set(key, built);
-  return built;
+  const source = yield* sourceDigest();
+  const result = source === undefined ? built : withSource(built, source);
+  builds.set(key, result);
+  return result;
 });
+
+/**
+ * The Worker's static assets: the client assets its source built, read with
+ * its `assets` config, for a Vite Website, else its `assets` prop. A Vite
+ * Website planned without building has none yet.
+ */
+const siteOf = (props: Props, built: Built) =>
+  props.vite !== undefined
+    ? built.assets === undefined
+      ? Effect.succeed(undefined)
+      : readSiteAssets({
+          ...(typeof props.assets === "object" ? props.assets : {}),
+          directory: built.assets,
+        })
+    : props.assets === undefined
+      ? Effect.succeed(undefined)
+      : readSiteAssets(props.assets);
 
 /**
  * The Worker's script name: the pinned one, the one it already has, or the
@@ -446,7 +511,8 @@ export const consumersWithin = (fqn: string, script: string, within: Duration.In
  * The Worker built with its translated bindings, Queue Consumers, env
  * vars (each `Worker.URL` holding `selfUrl`), and static assets, which are
  * read afresh each time. Its digest covers its secrets too, which the
- * Artifact leaves out.
+ * Artifact leaves out. With `planned`, a Vite Website isn't built (see
+ * {@link build}).
  */
 const buildWithBindings = Effect.fn(function* (
   fqn: string,
@@ -455,14 +521,14 @@ const buildWithBindings = Effect.fn(function* (
   script: string | undefined,
   consumers: readonly Record<string, unknown>[],
   selfUrl: string | undefined,
+  planned = false,
 ) {
   const env = workerEnv(props.env, rows, selfUrl);
-  const configured = withConfig(yield* build(fqn, props, rows), {
+  const configured = withConfig(yield* build(fqn, props, rows, selfUrl, planned), {
     ...bindingConfig(rows, script, consumers),
     ...envConfig(env),
   });
-  const site: SiteAssets | undefined =
-    props.assets === undefined ? undefined : yield* readSiteAssets(props.assets);
+  const site: SiteAssets | undefined = yield* siteOf(props, configured);
   const built = site === undefined ? configured : withAssets(configured, site);
   return { ...withSecrets(built, env.secrets), site };
 });
@@ -741,8 +807,13 @@ export const WorkerLive = () =>
           const script = yield* scriptName(id, instanceId, props, output);
           yield* validate(fqn, props, rows, script, classesOf(output));
           yield* validateUrls(fqn, props, rows);
-          const built = yield* build(fqn, props, rows);
-          const site = props.assets === undefined ? undefined : yield* readSiteAssets(props.assets);
+          const built = yield* build(
+            fqn,
+            props,
+            rows,
+            script === undefined ? undefined : yield* selfUrlFor(props, rows, script),
+          );
+          const site = yield* siteOf(props, built);
           yield* validateImages(
             fqn,
             (site === undefined ? built : withAssets(built, site)).artifact,
@@ -757,9 +828,9 @@ export const WorkerLive = () =>
           unchanged.delete(fqn);
           yield* refuseUnsupported();
           const rows = newBindings as BindingRow[];
-          // A `Worker.URL` in `env` is an Effect the plan never resolves; its
-          // binding data carries it.
-          if (!isResolved(withoutSelfUrls(news as Props))) {
+          // A `Worker.URL` or a resource in `env` is an Effect the plan never
+          // resolves; its binding data carries it.
+          if (!isResolved(withoutEnvEffects(news as Props))) {
             yield* refuseIf(
               fqn,
               refusalOf(rows, {
@@ -784,14 +855,17 @@ export const WorkerLive = () =>
           if (consumers === undefined) {
             return UPDATE;
           }
-          const built = yield* buildWithBindings(
-            fqn,
-            props,
-            rows,
-            script,
-            consumers,
-            yield* selfUrlFor(props, rows, script),
-          );
+          const selfUrl = yield* selfUrlFor(props, rows, script);
+          // An unchanged Vite Website plans no build; a changed one builds,
+          // so a build an Organism can't deploy fails the plan.
+          const planned =
+            props.vite === undefined
+              ? undefined
+              : yield* buildWithBindings(fqn, props, rows, script, consumers, selfUrl, true);
+          const built =
+            planned !== undefined && planned.digest === output?.hash?.input
+              ? planned
+              : yield* buildWithBindings(fqn, props, rows, script, consumers, selfUrl);
           yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
           if (ownAppOf(output) === undefined) {

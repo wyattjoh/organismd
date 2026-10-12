@@ -72,8 +72,6 @@ export class UnsupportedResourceError extends Data.TaggedError("UnsupportedResou
  */
 const UNSUPPORTED_WORKER_PROPS = [
   "script",
-  "vite",
-  "source",
   "namespace",
   "version",
   "preview",
@@ -83,6 +81,13 @@ const UNSUPPORTED_WORKER_PROPS = [
   "streamingTailConsumers",
   "rules",
 ] as const satisfies (keyof Cloudflare.WorkerProps)[];
+
+/**
+ * The `source` providers (Alchemy's Website kinds beyond Vite) an Organism
+ * builds; every other one is refused, naming it. Each joins this list once a
+ * stack test deploys it.
+ */
+const SUPPORTED_SOURCE_PROVIDERS: readonly string[] = [];
 
 /**
  * Resolves `value` as far as it can be without any other resource's output:
@@ -218,7 +223,15 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
   if (props.bundle === false) {
     return "`bundle: false` is not supported; an Organism always builds the Worker";
   }
-  if ((props.main as unknown) !== UNRESOLVED) {
+  const provider = (props.source as { provider?: unknown } | undefined)?.provider;
+  if (
+    isSet(props.source) &&
+    (provider as unknown) !== UNRESOLVED &&
+    !SUPPORTED_SOURCE_PROVIDERS.includes(provider as string)
+  ) {
+    return `source provider ${String(provider)} is not supported by an Organism`;
+  }
+  if ((props.main as unknown) !== UNRESOLVED && !isSet(props.vite)) {
     if (typeof props.main !== "string") {
       return "`main` is required";
     }

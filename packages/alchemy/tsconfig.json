@@ -12,5 +12,5 @@
     "lib": ["esnext"]
   },
   "include": ["src", "test"],
-  "exclude": ["test/stack/fixtures"]
+  "exclude": ["test/stack/fixtures", "test/unit/fixtures/vite-site"]
 }

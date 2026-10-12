@@ -3,10 +3,12 @@
 // (`Cloudflare.Workers.resolveSource`), with organism's rolldown plugins
 // merged into its `build` options, and a thin second pass wraps that output
 // in a generated entry for the Entry wrapper, the celld fixes and the
-// reserved scheduled entrypoint.
+// reserved scheduled entrypoint. A Vite source's server output is several
+// files, so its second pass is a full one: it collapses them into one module
+// and applies the env view and the reserved-export check there.
 
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
@@ -36,9 +38,18 @@ export type BuildInput = {
   fqn: string;
   /**
    * The user's entry module: a path relative to the working directory, or a
-   * `file:` URL.
+   * `file:` URL. A Vite Website has none; its `vite` options name the entry.
    */
-  main: string;
+  main: string | undefined;
+  /**
+   * A Vite Website's `vite` options, built through Alchemy's Vite source.
+   */
+  vite?: ViteOptions | undefined;
+  /**
+   * The env a Vite source sees at build time, which inlines its `VITE_`
+   * values into the client bundle, each `Worker.URL` already its URL.
+   */
+  env?: Record<string, unknown> | undefined;
   /**
    * `true` for an ordinary module Worker, `false` for an Effect-native one.
    */
@@ -60,6 +71,12 @@ export type BuildInput = {
    */
   wrap: boolean;
   compatibility: { date: string; flags: string[] };
+  /**
+   * Whether the Worker serves its static assets ahead of its code itself:
+   * one with assets in a routed App, which the router reaches by service
+   * binding, where celld serves no assets.
+   */
+  assetsFirst?: boolean | undefined;
   /**
    * Cron triggers, deployed as celld's `triggers.crons`.
    */
@@ -94,6 +111,16 @@ export type Built = {
    * config does.
    */
   digest: string;
+  /**
+   * The directory of the client assets the Worker's source built, for a
+   * source that owns its assets, such as Vite.
+   */
+  assets?: string | undefined;
+  /**
+   * The digest {@link withSource} gave a Worker whose source's input decides
+   * its module and assets, which its digest covers in their place.
+   */
+  source?: string | undefined;
 };
 
 /**
@@ -162,6 +189,11 @@ const moduleName = (output: string) => path.basename(output);
 type WorkerBuildOptions = NonNullable<Cloudflare.WorkerProps["build"]>;
 
 /**
+ * A Vite Website's `vite` options, as Alchemy's Worker props type them.
+ */
+export type ViteOptions = NonNullable<Cloudflare.WorkerProps["vite"]>;
+
+/**
  * Alchemy's Worker bridge builds Effect's Node terminal, which subscribes to
  * `process.stdin` events. workerd's stdin is an event emitter; celld's is a
  * plain `{ fd, isTTY }` with no event methods, so the bridge would fail on
@@ -208,6 +240,49 @@ const RPC_VISIBLE = `const rpcVisible = (Base) => class extends Base {
 };`;
 
 /**
+ * celld's `Response.clone()` throws for a streaming body that wasn't read
+ * yet, where workerd tees it (as celld's own `Request.clone()` does). React
+ * Router's RSC handler clones its stream response, so every page would fail.
+ * A Vite Website's clone of such a response therefore tees the body, keeping
+ * one branch and handing the other to the copy.
+ */
+const RESPONSE_CLONE = `const clone = Response.prototype.clone;
+Response.prototype.clone = function () {
+  if (this._bodyBytes === null && this.body !== null && !this.bodyUsed) {
+    const [kept, copied] = this.body.tee();
+    this.body = kept;
+    const copy = new Response(copied, { status: this.status, statusText: this.statusText, headers: this.headers });
+    copy.type = this.type;
+    return copy;
+  }
+  return clone.call(this);
+};`;
+
+/**
+ * celld serves a Worker's static assets ahead of its code only for the
+ * script it serves, and in a routed App that is the router (ADR 0012), which
+ * reaches each Worker by service binding. Such a Worker therefore serves a
+ * `GET` or `HEAD` its assets match itself, as Cloudflare would before
+ * running it, and runs its own `fetch` for everything else.
+ */
+const ASSETS_FIRST = `const assetsFirst = (handler) => {
+  const serve = async (env, request, next) => {
+    if (env?.ASSETS === undefined || (request.method !== "GET" && request.method !== "HEAD")) {
+      return next();
+    }
+    const asset = await env.ASSETS.fetch(request);
+    return asset.status === 404 ? next() : asset;
+  };
+  return typeof handler === "function"
+    ? class extends handler {
+        fetch(request) {
+          return serve(this.env, request, () => super.fetch(request));
+        }
+      }
+    : { ...handler, fetch: (request, env, ctx) => serve(env, request, () => handler.fetch(request, env, ctx)) };
+};`;
+
+/**
  * The specifier both passes import the Entry wrapper's runtime by. The
  * source build leaves it external and the second pass bundles it, so the
  * `cloudflare:workers` env view and the wrapper share one copy, and with it
@@ -223,6 +298,12 @@ const RUNTIME_PATH = fileURLToPath(new URL("./runtime.ts", import.meta.url));
 const STDIN_SHIM_ID = "\0organism:stdin-shim";
 
 /**
+ * The module holding {@link RESPONSE_CLONE}, which a Vite Website's second
+ * pass imports first.
+ */
+const RESPONSE_CLONE_ID = "\0organism:response-clone";
+
+/**
  * The second pass's generated entry over the source build's entry module
  * `source`. It passes an ordinary Worker straight through and adjusts an
  * Effect-native one, which Alchemy's own entry bridges, for where celld
@@ -230,7 +311,8 @@ const STDIN_SHIM_ID = "\0organism:stdin-shim";
  * also gets the Entry wrapper (ADR 0005) around its default export and each
  * Durable Object class of `classes`, and a Worker whose crons its App's
  * router fires exports the reserved scheduled entrypoint over its default
- * export.
+ * export. A Worker of a routed App serves its static assets ahead of its
+ * code itself, since the router reaches it by service binding.
  */
 const entrySource = (input: BuildInput, source: string, classes: readonly string[]) => {
   const main = JSON.stringify(source);
@@ -243,7 +325,10 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
     runtimeImports.length > 0
       ? [`import { ${runtimeImports.join(", ")} } from ${JSON.stringify(RUNTIME_ID)};`]
       : [];
-  const wrapped = (expression: string) => (input.wrap ? `wrapWorker(${expression})` : expression);
+  const withAssets = (expression: string) =>
+    input.assetsFirst === true ? `assetsFirst(${expression})` : expression;
+  const wrapped = (expression: string) =>
+    withAssets(input.wrap ? `wrapWorker(${expression})` : expression);
   const wrappedClass = (expression: string, name: string) =>
     input.wrap ? `wrapDurableObject(${expression}, ${JSON.stringify(name)})` : expression;
   // The default export, and the scheduled entrypoint over it.
@@ -255,16 +340,19 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
           `export const ${SCHEDULED_ENTRYPOINT} = scheduledEntrypoint(WorkerEntrypoint, handler);`,
         ]
       : [`export default ${wrapped(expression)};`];
-  if (input.external && !input.wrap && !input.scheduled) {
+  const vite = input.vite !== undefined;
+  if (input.external && !input.wrap && !input.scheduled && !vite && input.assetsFirst !== true) {
     return `export * from ${main};\nexport { default } from ${main};\n`;
   }
   return [
     ...(effect ? [`import ${JSON.stringify(STDIN_SHIM_ID)};`] : []),
+    ...(vite ? [`import ${JSON.stringify(RESPONSE_CLONE_ID)};`] : []),
     ...(input.scheduled ? [`import { WorkerEntrypoint } from "cloudflare:workers";`] : []),
     ...wrapperImport,
     `import * as user from ${main};`,
     `export * from ${main};`,
     ...(effect ? [RPC_VISIBLE] : []),
+    ...(input.assetsFirst === true ? [ASSETS_FIRST] : []),
     ...defaultExport(effect ? "rpcVisible(user.default)" : "user.default"),
     ...(effect && classes.length > 0 ? [NOT_THENABLE] : []),
     ...classes.map((name) =>
@@ -362,6 +450,56 @@ const secondPass = (source: string): rolldown.Plugin => ({
   load: (id) => (id === STDIN_SHIM_ID ? STDIN_SHIM : null),
 });
 
+const isRelative = (id: string) => id.startsWith("./") || id.startsWith("../");
+
+/**
+ * A Vite source's second pass, which collapses its server output into one
+ * module: the generated entry, the Entry wrapper's runtime and every file of
+ * the output a relative import reaches (the entry's sibling chunks, and
+ * another environment's beside them) are bundled, wasm stays external beside
+ * the module under its file name, and every other specifier the Vite build
+ * left external (`cloudflare:` and `node:` modules) stays external.
+ */
+const viteSecondPass: rolldown.Plugin = {
+  name: "organism:vite-second-pass",
+  resolveId: (id, importer) =>
+    id === RUNTIME_ID
+      ? RUNTIME_PATH
+      : id === RESPONSE_CLONE_ID
+        ? id
+        : importer === undefined || importer === RUNTIME_PATH || path.isAbsolute(id)
+          ? null
+          : isRelative(id)
+            ? /\.wasm(\?|$)/.test(id)
+              ? { id: `./${path.basename(id.replace(/\?.*$/, ""))}`, external: true }
+              : null
+            : // Node's built-in modules have no side effects, so one imported
+              // only for them (React's `import "node:module"`, which celld
+              // has no stub for) is dropped.
+              { id, external: true, moduleSideEffects: !id.startsWith("node:") },
+  load: (id) => (id === RESPONSE_CLONE_ID ? RESPONSE_CLONE : null),
+};
+
+/**
+ * Refuses, as {@link entryExports} does in a source build, a Vite source's
+ * entry module `source` exporting the name of the reserved scheduled
+ * entrypoint.
+ */
+const sourceExports = (fqn: string, source: string): rolldown.Plugin => ({
+  name: "organism:source-exports",
+  buildEnd(error) {
+    const names = error === undefined ? this.getModuleInfo(source)?.exports : undefined;
+    if (names === undefined) {
+      return;
+    }
+    if (names.includes(SCHEDULED_ENTRYPOINT)) {
+      this.error(
+        `Worker ${fqn} exports ${SCHEDULED_ENTRYPOINT}, a name organism reserves for the entrypoint its App's router fires crons through; rename the export`,
+      );
+    }
+  },
+});
+
 /**
  * The source build's `build` options: the Worker's own, with organism's
  * rolldown plugins ahead of its plugins (and of Alchemy's Cloudflare ones),
@@ -425,39 +563,50 @@ const buildFailed = (fqn: string) => (error: { message: string }) =>
   new WorkerBuildError({ message: `Organism: building Worker ${fqn} failed: ${error.message}` });
 
 /**
- * Builds the Worker's source through Alchemy's SourceProvider into `dir`,
- * with organism's plugins merged into its `build` options, and returns the
- * output and the names its entry exports.
+ * The Worker's source, as Alchemy's SourceProvider resolves it, with the
+ * context its `hash` and `build` take. A `main` Worker's `build` options get
+ * organism's plugins and output into `dir`, and its entry's exports land in
+ * `exports`. A Vite Website's root is its real path, since Vite fails to load
+ * its config under a symbolic link (such as macOS's `/tmp`).
  */
-const buildSource = (input: BuildInput, dir: string) =>
+const sourceOf = (input: BuildInput, dir: string, exports: string[]) =>
   Effect.gen(function* () {
-    const exports: string[] = [];
-    const props = {
-      main: input.main,
-      isExternal: input.external,
-      exports: input.exports,
-      build: sourceBuildOptions(input, dir, exports),
-    } as Cloudflare.WorkerProps;
+    const props = (
+      input.vite === undefined
+        ? {
+            main: input.main,
+            isExternal: input.external,
+            exports: input.exports,
+            build: sourceBuildOptions(input, dir, exports),
+          }
+        : {
+            isExternal: true,
+            vite: { ...input.vite, rootDir: realpathSync(path.resolve(input.vite.rootDir ?? ".")) },
+            env: input.env,
+          }
+    ) as Cloudflare.WorkerProps;
     const source = yield* Cloudflare.Workers.resolveSource(props);
-    const built = yield* source.build(
-      Cloudflare.Workers.makeSourceContext({
-        id: input.fqn,
-        fqn: input.fqn,
-        workerName: input.fqn,
-        props,
-        compatibility: input.compatibility,
-        stack: input.stack,
-      }),
-    );
-    if (built.bundle === undefined) {
-      return yield* new WorkerBuildError({
-        message: `Organism: Worker ${input.fqn} built no server module`,
-      });
-    }
-    return { bundle: built.bundle, exports };
-  }).pipe(
+    const context = Cloudflare.Workers.makeSourceContext({
+      id: input.fqn,
+      fqn: input.fqn,
+      workerName: input.fqn,
+      props,
+      compatibility: input.compatibility,
+      stack: input.stack,
+    });
+    return { source, context };
+  });
+
+/**
+ * Runs `effect`, which uses the Worker's source, with the services
+ * Alchemy's SourceProvider needs, failing as a {@link WorkerBuildError}.
+ */
+const withSourceServices = <A, E, R>(input: BuildInput, effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
     Effect.mapError((error) =>
-      error instanceof WorkerBuildError ? error : buildFailed(input.fqn)(error),
+      error instanceof WorkerBuildError
+        ? error
+        : buildFailed(input.fqn)(error as unknown as { message: string }),
     ),
     Effect.scoped,
     Effect.provideService(Artifacts.Artifacts, Artifacts.makeScopedArtifacts(new Map(), input.fqn)),
@@ -465,11 +614,71 @@ const buildSource = (input: BuildInput, dir: string) =>
   );
 
 /**
+ * Builds the Worker's source through Alchemy's SourceProvider into `dir`,
+ * with organism's plugins merged into a `main` Worker's `build` options, and
+ * returns the output, the names its entry exports and the client assets a
+ * source owns.
+ */
+const buildSource = (input: BuildInput, dir: string) =>
+  withSourceServices(
+    input,
+    Effect.gen(function* () {
+      const exports: string[] = [];
+      const { source, context } = yield* sourceOf(input, dir, exports);
+      const built = yield* source.build(context);
+      if (built.bundle === undefined) {
+        return yield* new WorkerBuildError({
+          message: `Organism: Worker ${input.fqn} built no server module`,
+        });
+      }
+      return {
+        bundle: built.bundle,
+        exports,
+        assets: source.ownsAssets ? built.assets?.directory : undefined,
+      };
+    }),
+  );
+
+/**
+ * The digest of a Vite Website's input as Alchemy's Vite source hashes it,
+ * without building, or `undefined` for any other Worker, whose source only
+ * a build tells.
+ *
+ * @param input - The Worker to hash.
+ * @returns An Effect producing the source's input digest.
+ */
+export const sourceInputHash = Effect.fn("Organism.sourceInputHash")(function* (input: BuildInput) {
+  if (input.vite === undefined) {
+    return undefined;
+  }
+  return yield* withSourceServices(
+    input,
+    Effect.gen(function* () {
+      const { source, context } = yield* sourceOf(input, "", []);
+      return (yield* source.hash(context, undefined)).input;
+    }),
+  );
+});
+
+/**
+ * Writes a Vite source's server output under `dir` at its own paths, so the
+ * relative imports between its files, across environments too, resolve.
+ */
+const writeServerOutput = (output: Bundle.BundleOutput, dir: string) => {
+  for (const file of output.files) {
+    const target = path.join(dir, file.path);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, file.content);
+  }
+};
+
+/**
  * Builds the Worker into one JavaScript module plus wasm and returns it as an
  * Artifact. Its source builds through Alchemy's SourceProvider, and a second
- * pass wraps that output in the generated entry. Fails when the output splits
- * into several chunks or carries any other file, because celld's `no_bundle`
- * deploy takes exactly one module.
+ * pass wraps that output in the generated entry; a Vite source's server
+ * output, its entry first, collapses into that module there. Fails when the
+ * output splits into several chunks or carries any other file, because
+ * celld's `no_bundle` deploy takes exactly one module.
  *
  * @param input - The Worker to build.
  * @returns An Effect producing the built Artifact and its digest.
@@ -482,8 +691,20 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
 
+  const vite = input.vite !== undefined;
   const built = yield* buildSource(input, sourceDir);
-  const { module: sourceModule, wasm } = yield* singleModule(input.fqn, built.bundle);
+  // A Vite source's output is its entry first, then the chunks and files
+  // (such as server CSS) beside it; only the second pass's output is held to
+  // one module.
+  const { module: sourceModule, wasm } = vite
+    ? {
+        module: built.bundle.files[0],
+        wasm: built.bundle.files.filter((file) => file.path.endsWith(".wasm")),
+      }
+    : yield* singleModule(input.fqn, built.bundle);
+  if (vite) {
+    writeServerOutput(built.bundle, sourceDir);
+  }
   const source = path.join(sourceDir, sourceModule.path);
   // An Effect-native Worker's Durable Object classes are the ones Alchemy's
   // entry exports beside its bridged default export.
@@ -497,7 +718,16 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
     {
       input: entry,
       cwd: process.cwd(),
-      plugins: [secondPass(source)],
+      // The Vite build already chose its modules for a Worker; a `require`
+      // it left stays one rather than becoming an import of `node:module`.
+      ...(vite ? { platform: "neutral" as const } : {}),
+      plugins: vite
+        ? [
+            ...(input.wrap ? [workersEnvView] : []),
+            viteSecondPass,
+            sourceExports(input.fqn, source),
+          ]
+        : [secondPass(source)],
       checks: { unresolvedImport: false, ineffectiveDynamicImport: false },
     },
     {
@@ -505,6 +735,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
       minify: input.output?.minify ?? true,
       keepNames: input.output?.keepNames ?? true,
       codeSplitting: false,
+      sourcemap: false,
       entryFileNames: input.output?.entryFileNames,
       dir: outDir,
     },
@@ -517,20 +748,68 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
   const artifact: Artifact = {
     module: { name: moduleName(module.path), content: text(module.content) },
     wasm: wasm.map((file) => ({
-      name: file.path,
+      name: vite ? path.basename(file.path) : file.path,
       content: base64(file.content),
     })),
-    config: {
-      compatibility_date: input.compatibility.date,
-      compatibility_flags: input.compatibility.flags,
-      ...(input.crons.length > 0 && !input.scheduled ? { triggers: { crons: input.crons } } : {}),
-    },
+    config: celldConfig(input),
   };
-  return { artifact, digest: digestOf(artifact) } satisfies Built;
+  return { artifact, digest: digestOf(artifact), assets: built.assets } satisfies Built;
 });
 
-const digestOf = (artifact: Artifact) =>
-  createHash("sha256").update(JSON.stringify(artifact)).digest("hex");
+/**
+ * The celld config every build of the Worker starts from.
+ */
+const celldConfig = (input: BuildInput) => ({
+  compatibility_date: input.compatibility.date,
+  compatibility_flags: input.compatibility.flags,
+  ...(input.crons.length > 0 && !input.scheduled ? { triggers: { crons: input.crons } } : {}),
+});
+
+/**
+ * A digest of the Artifact, or, for a Worker whose source's input digest
+ * `source` decides its module and assets, of `source` and the Artifact's
+ * config without its assets, which a plan knows without building.
+ */
+const digestOf = (artifact: Artifact, source?: string) =>
+  createHash("sha256")
+    .update(
+      JSON.stringify(
+        source === undefined ? artifact : [source, { ...artifact.config, assets: undefined }],
+      ),
+    )
+    .digest("hex");
+
+/**
+ * The built Worker whose module and assets the digest `source` decides: a
+ * Vite Website's, from its source's input digest and the settings it builds
+ * with. Its digest then stays the same until `source` or its config changes.
+ *
+ * @param built - A built Worker, or one {@link plannedBuild} stands in for.
+ * @param source - A digest of everything the source build reads.
+ * @returns The Worker with its new digest.
+ */
+export const withSource = (built: Built, source: string): Built => ({
+  ...built,
+  source,
+  digest: digestOf(built.artifact, source),
+});
+
+/**
+ * What a plan knows of a Worker's build without running it: its celld
+ * config, with neither module nor assets. With {@link withSource} its digest
+ * is the one a build of the same source gives.
+ *
+ * @param input - The Worker to plan.
+ * @returns A Built with an empty module.
+ */
+export const plannedBuild = (input: BuildInput): Built => {
+  const artifact: Artifact = {
+    module: { name: plannedModuleName(input.output) ?? "entry.js", content: "" },
+    wasm: [],
+    config: celldConfig(input),
+  };
+  return { artifact, digest: digestOf(artifact) };
+};
 
 /**
  * The built Worker with `config` added to its Artifact's celld config, such
@@ -545,7 +824,7 @@ export const withConfig = (built: Built, config: Record<string, unknown>): Built
     ...built.artifact,
     config: { ...built.artifact.config, ...config },
   };
-  return { artifact, digest: digestOf(artifact) };
+  return { ...built, artifact, digest: digestOf(artifact, built.source) };
 };
 
 /**
@@ -565,5 +844,5 @@ export const withAssets = (
     config: { ...built.artifact.config, assets: assets.config },
     assets: assets.files,
   };
-  return { artifact, digest: digestOf(artifact) };
+  return { ...built, artifact, digest: digestOf(artifact, built.source) };
 };

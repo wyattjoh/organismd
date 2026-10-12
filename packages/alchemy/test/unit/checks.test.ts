@@ -975,6 +975,27 @@ describe("refuseUnsupported for an App's public hostname", () => {
   });
 });
 
+describe("refuseUnsupported for a Website's source", () => {
+  test("allows a Vite Website, which has no main", async () => {
+    expect(
+      await sweep([worker({ main: undefined, vite: { rootDir: ".", viteEnvironments: {} } })]),
+    ).toBeUndefined();
+  });
+
+  test("refuses a source provider an Organism doesn't build, naming it", async () => {
+    expect(
+      await sweep([
+        worker({
+          main: undefined,
+          source: { provider: "@alchemy.run/frontend-frameworks/nuxt/source", options: {} },
+        }),
+      ]),
+    ).toContain(
+      "Worker Api: source provider @alchemy.run/frontend-frameworks/nuxt/source is not supported by an Organism",
+    );
+  });
+});
+
 describe("refuseUnsupported for a Worker's domain", () => {
   test("allows a hostname, or one with aliases, on a lone Worker", async () => {
     expect(await sweep([worker({ domain: "shop.example.test" })])).toBeUndefined();
