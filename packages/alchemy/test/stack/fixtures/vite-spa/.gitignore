@@ -1,0 +1,3 @@
+dist
+# The stack harness keeps the CLI's HOME, and with it Bun's cache, in the stack.
+home

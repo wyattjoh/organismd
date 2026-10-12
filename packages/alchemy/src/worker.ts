@@ -30,6 +30,7 @@ import {
   refusalOf,
 } from "./bindings.ts";
 import {
+  assetOnlyDeploy,
   type BuildInput,
   type Built,
   buildWorker,
@@ -192,6 +193,14 @@ const viteEnvOf = (env: ReturnType<typeof workerEnv>) =>
     Object.entries({ ...env.plain, ...env.secrets }).filter(([name]) => name.startsWith("VITE_")),
   );
 
+/**
+ * Whether the Worker's `assets` config runs its code ahead of its assets.
+ */
+const runWorkerFirstOf = (props: Props) => {
+  const runWorkerFirst = typeof props.assets === "object" ? props.assets.runWorkerFirst : undefined;
+  return runWorkerFirst !== undefined && runWorkerFirst !== false;
+};
+
 // A plan builds each Worker to validate it and an apply builds it again; both
 // run in one process, so the second reuses the first's output.
 const builds = new Map<string, Built>();
@@ -230,6 +239,7 @@ const build = Effect.fn(function* (
     // App's router (ADR 0012).
     scheduled: crons.length > 0 && routed,
     assetsFirst: routed && (props.assets !== undefined || props.vite !== undefined),
+    runWorkerFirst: runWorkerFirstOf(props),
     stack: { name: stack.name, stage: stack.stage },
     output: props.build?.output,
     exports: external ? undefined : props.exports,
@@ -530,7 +540,7 @@ const buildWithBindings = Effect.fn(function* (
   });
   const site: SiteAssets | undefined = yield* siteOf(props, configured);
   const built = site === undefined ? configured : withAssets(configured, site);
-  return { ...withSecrets(built, env.secrets), site };
+  return { ...(yield* assetOnlyDeploy(fqn, withSecrets(built, env.secrets))), site };
 });
 
 /**

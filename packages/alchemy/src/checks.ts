@@ -232,10 +232,20 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
     return `source provider ${String(provider)} is not supported by an Organism`;
   }
   if ((props.main as unknown) !== UNRESOLVED && !isSet(props.vite)) {
-    if (typeof props.main !== "string") {
-      return "`main` is required";
+    // A Worker with assets and no `main` serves only its assets.
+    if (typeof props.main !== "string" && isSet(props.assets)) {
+      const assets = props.assets as unknown;
+      const runWorkerFirst =
+        typeof assets === "object" && assets !== null
+          ? (assets as Cloudflare.AssetsConfig).runWorkerFirst
+          : undefined;
+      if (isSet(runWorkerFirst) && runWorkerFirst !== false) {
+        return "`assets.runWorkerFirst` is not supported on an asset-only Worker, which runs no code";
+      }
+    } else if (typeof props.main !== "string" && (props.assets as unknown) !== UNRESOLVED) {
+      return "`main` is required, or `assets` for an asset-only Worker";
     }
-    if (props.main.endsWith(".py")) {
+    if (props.main?.endsWith(".py")) {
       return "Python Workers are not supported";
     }
   }

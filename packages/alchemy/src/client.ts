@@ -286,9 +286,11 @@ export type HeldLease = { stack: string; stage: string; token: string };
  * A built Worker in the shape `POST /artifacts` takes: one JavaScript module,
  * wasm modules as base64, celld `wrangler.json` keys, and the manifest of
  * the static assets `config.assets` serves, whose bodies are staged first.
+ * An asset-only Worker has no module, and celld serves it as an asset-only
+ * project.
  */
 export type Artifact = {
-  module: { name: string; content: string };
+  module?: { name: string; content: string } | undefined;
   wasm: { name: string; content: string }[];
   config: Record<string, unknown>;
   assets?: AssetEntry[];

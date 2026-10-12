@@ -975,6 +975,37 @@ describe("refuseUnsupported for an App's public hostname", () => {
   });
 });
 
+describe("refuseUnsupported for an asset-only Worker", () => {
+  test("allows a Worker with assets and no main", async () => {
+    expect(
+      await sweep([
+        worker({
+          main: undefined,
+          assets: { directory: pending, notFoundHandling: "single-page-application" },
+        }),
+      ]),
+    ).toBeUndefined();
+  });
+
+  test("refuses a Worker with neither main nor assets", async () => {
+    expect(await sweep([worker({ main: undefined })])).toContain(
+      "Worker Api: `main` is required, or `assets` for an asset-only Worker",
+    );
+  });
+
+  test("refuses `run_worker_first` on a Worker with no main, at plan time", async () => {
+    for (const runWorkerFirst of [true, ["/api/*"]]) {
+      expect(
+        await sweep([
+          worker({ main: undefined, assets: { directory: "./public", runWorkerFirst } }),
+        ]),
+      ).toContain(
+        "Worker Api: `assets.runWorkerFirst` is not supported on an asset-only Worker, which runs no code",
+      );
+    }
+  });
+});
+
 describe("refuseUnsupported for a Website's source", () => {
   test("allows a Vite Website, which has no main", async () => {
     expect(

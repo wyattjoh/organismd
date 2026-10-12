@@ -115,7 +115,7 @@ const ASSETS_DIRECTORY = "assets";
  * @returns The project-relative paths.
  */
 export const materializedFiles = (artifact: Artifact): string[] => [
-  artifact.module.name,
+  ...(artifact.module === undefined ? [] : [artifact.module.name]),
   ...artifact.wasm.map((wasm) => wasm.name),
   CONFIG_FILE,
   ...(artifact.assets ?? []).map((asset) => assetFile(asset.path)),
