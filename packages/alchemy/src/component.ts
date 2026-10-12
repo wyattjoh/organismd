@@ -2,10 +2,12 @@
 // bindings, a component (`componentOf` in `checks.ts`), are one App, as a
 // Cloudflare Worker and the Workers it binds share one account. The App is
 // named once, after its anchor's script name, and keeps that name, which
-// every member records. Each member's provider stages its Artifact; the
+// every member records. Each member's provider stages its Artifact; a
 // component's root, which reconciles after every Worker it binds, creates
 // the App and Commits every member at once, each under its own script with
-// its own exposure, behind a router when there is more than one. A member
+// its own exposure, behind a router when there is more than one. With
+// several roots, those a deploy reconciles meet and one Commits for all
+// (`coordinator.ts`). A member
 // removed from the stack is left out of the next Commit; the last member's
 // delete deletes the App (`worker.ts`).
 import { AdoptPolicy } from "alchemy/AdoptPolicy";
@@ -489,39 +491,100 @@ const createOwnApp = Effect.fn(function* (
 });
 
 /**
- * Deploys a component as its own App from its root: creates the App under
- * the anchor's script name unless a member already records one, with the
- * App-wide settings its members' `organism` keys give (or updates an
- * existing App's to them), then Commits every member under its own script
- * with its own Service, tagged as its `organism.tailscale.tags` say, when
- * `workersDev` is on and its public hostnames from `domain`, the anchor's
- * script as the default, behind a router when there is more than one, and
- * reads the root's Service and Node port back once every Service settled.
+ * A root of a component Committing its App: its FQN and instance ID, and
+ * its `organism` attribute from its last deploy.
+ */
+export type Root = { fqn: string; instanceId: string; previous: OwnApp | undefined };
+
+/**
+ * A root's attributes after its App's Commit.
+ */
+export type Deployed = {
+  organism: OwnApp;
+  url: string | undefined;
+  urls: string[];
+  domain: { name: string; aliases: string[]; redirects: never[] } | undefined;
+};
+
+/**
+ * The exposure `own` last Committed, the default script and each Worker's
+ * Service and hostnames; state from before components records none, and
+ * then its Worker `script` alone was Committed.
+ */
+const exposureOf = (own: OwnApp | undefined, script: string) =>
+  own?.exposure ??
+  (committed(own)
+    ? JSON.stringify({
+        defaultScript: script,
+        services: [[script, own?.workersDev, own?.public?.hostnames ?? []]],
+      })
+    : undefined);
+
+/**
+ * What the App last Committed, from what its roots recorded. A root its
+ * last Commits left out records an older Commit, so when the roots disagree
+ * the App is Committed and its secrets stored again rather than trusting
+ * any one of them; a pending token cleanup any of them records is retried.
+ */
+const committedOfRoots = (roots: readonly (OwnApp | undefined)[]): Committed | undefined => {
+  const [first, ...rest] = roots.flatMap((own) => committedOf(own) ?? []);
+  if (first === undefined) {
+    return undefined;
+  }
+  const same = (key: (committed: Committed) => unknown) =>
+    rest.every((other) => JSON.stringify(key(other)) === JSON.stringify(key(first)));
+  return {
+    ...first,
+    artifacts: same((committed) => committed.artifacts) ? first.artifacts : [],
+    secrets: same((committed) => committed.secrets) ? first.secrets : "unknown",
+    revokePending: [first, ...rest].some((committed) => committed.revokePending),
+  };
+};
+
+/**
+ * Deploys a component as its own App from the roots Committing it now:
+ * creates the App under the anchor's script name unless a member already
+ * records one, with the App-wide settings its members' `organism` keys give
+ * (or updates an existing App's to them), then Commits every member under
+ * its own script with its own Service, tagged as its
+ * `organism.tailscale.tags` say, when `workersDev` is on and its public
+ * hostnames from `domain`, the anchor's script as the default, behind a
+ * router when there is more than one, and reads each root's Service and
+ * Node port back once every Service settled.
  *
  * @param client - The organismd client.
- * @param root - The root's logical ID, FQN and instance ID, and the root as
- *   a member.
- * @param others - The component's other members, in Commit order.
- * @param previous - The root's `organism` attribute from its last deploy.
- * @returns The root's new `organism` attribute, its `url`, `urls` and
- *   `domain`.
+ * @param component - The component's anchor and roots, by FQN.
+ * @param members - Every member, in Commit order: the roots Committing with
+ *   what they staged now, the others as Alchemy recorded them.
+ * @param committing - The roots Committing now.
+ * @returns Each Committing root's new `organism` attribute, `url`, `urls`
+ *   and `domain`, by FQN.
  */
 export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   client: Client.Client,
-  root: { fqn: string; instanceId: string; member: Member },
-  others: readonly Member[],
-  previous: OwnApp | undefined,
+  component: { anchor: string | undefined; roots: readonly string[] },
+  members: readonly Member[],
+  committing: readonly Root[],
 ) {
-  const self = root.member;
-  const members = [...others, self];
-  const recorded = previous?.app ?? recordedAppOf(others);
-  const app = recorded ?? self.script;
+  const memberOf = (fqn: string | undefined) => members.find((member) => member.fqn === fqn);
+  const rootOf = (fqn: string | undefined) => committing.find((root) => root.fqn === fqn);
+  const recorded =
+    committing.find((root) => root.previous?.app !== undefined)?.previous?.app ??
+    recordedAppOf(members);
+  // The anchor stays the anchor while it is a member; once it is removed,
+  // the root whose logical ID sorts first takes its place, and the Hosts
+  // naming no Worker with it.
+  const anchor =
+    members.find((member) => member.own?.anchor === true) ?? memberOf(component.anchor)!;
+  const app = recorded ?? anchor.script;
+  // The anchor owns the App it names; it Commits on a first deploy.
+  const owner = rootOf(anchor.fqn) ?? committing[0]!;
   const settings = yield* settingsOf(members);
   const created =
     recorded === undefined
       ? yield* createOwnApp(
           client,
-          { id: self.id, fqn: root.fqn, instanceId: root.instanceId },
+          { id: memberOf(owner.fqn)!.id, fqn: owner.fqn, instanceId: owner.instanceId },
           app,
           settings,
         )
@@ -532,11 +595,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   if (current !== undefined && settingsChanged(settings, current)) {
     yield* client.updateApp(app, settingsBody(settings));
   }
-  // The anchor stays the anchor while it is a member; once it is removed,
-  // the root takes its place, and the Hosts naming no Worker with it.
-  const anchored = others.find((member) => member.own?.anchor === true);
-  const anchor = anchored === undefined;
-  const defaultScript = anchored?.script ?? self.script;
+  const defaultScript = anchor.script;
   const workers = members.map((member) => ({
     artifact: member.artifact,
     script: member.script,
@@ -553,14 +612,10 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       ...(tagsOf(member) === undefined ? [] : [tagsOf(member)]),
     ]),
   });
-  const previousExposure =
-    previous?.exposure ??
-    (committed(previous)
-      ? JSON.stringify({
-          defaultScript: self.script,
-          services: [[self.script, previous?.workersDev, previous?.public?.hostnames ?? []]],
-        })
-      : undefined);
+  const roots = component.roots.map((fqn) => rootOf(fqn)?.previous ?? memberOf(fqn)?.own);
+  const previousExposures = new Set(
+    component.roots.flatMap((fqn, index) => exposureOf(roots[index], memberOf(fqn)!.script) ?? []),
+  );
   // The router is staged each reconcile, which costs nothing when its
   // content-addressed Artifact is already there.
   const router =
@@ -591,9 +646,11 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       ],
       secrets: yield* secretsOf(members),
       defaultScript,
-      exposureChanged: previousExposure !== undefined && previousExposure !== exposure,
+      exposureChanged:
+        previousExposures.size > 1 ||
+        (previousExposures.size === 1 && !previousExposures.has(exposure)),
     },
-    committedOf(previous),
+    committedOfRoots(roots),
     // A first Commit that fails leaves no App behind, so a retry can create
     // it again under the same name.
     created ? client.deleteApp(app).pipe(Effect.ignore) : Effect.void,
@@ -609,27 +666,39 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   }
   // A member still waiting on a Container's settings Committed nothing.
   const pending = members.some((member) => member.artifact === undefined);
-  const { service, endpoint, url, urls, domain } = exposureIn(
-    view,
-    self.script,
-    pending ? (previous?.public?.hostnames ?? []) : self.hostnames,
+  return new Map(
+    committing.map(({ fqn, previous }): [string, Deployed] => {
+      const self = memberOf(fqn)!;
+      const { service, endpoint, url, urls, domain } = exposureIn(
+        view,
+        self.script,
+        pending ? (previous?.public?.hostnames ?? []) : self.hostnames,
+      );
+      return [
+        fqn,
+        {
+          organism: {
+            app,
+            anchor: fqn === anchor.fqn,
+            commits: true,
+            version: result.version,
+            port: view?.port,
+            service,
+            public: endpoint,
+            artifact: pending ? previous?.artifact : self.artifact,
+            workersDev: pending ? previous?.workersDev : self.workersDev,
+            options: self.options,
+            secrets: result.secrets,
+            revokePending: result.revokePending,
+            artifacts: result.artifacts,
+            exposure: pending ? previous?.exposure : exposure,
+            members: members.map((member) => member.fqn),
+          },
+          url,
+          urls,
+          domain,
+        },
+      ];
+    }),
   );
-  const own: OwnApp = {
-    app,
-    anchor,
-    commits: true,
-    version: result.version,
-    port: view?.port,
-    service,
-    public: endpoint,
-    artifact: result.artifact,
-    workersDev: pending ? previous?.workersDev : self.workersDev,
-    options: self.options,
-    secrets: result.secrets,
-    revokePending: result.revokePending,
-    artifacts: result.artifacts,
-    exposure: pending ? previous?.exposure : exposure,
-    members: members.map((member) => member.fqn),
-  };
-  return { organism: own, url, urls, domain };
 });
