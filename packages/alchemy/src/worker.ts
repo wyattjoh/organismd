@@ -1,8 +1,9 @@
 // The Organism provider for Alchemy's stock `Cloudflare.Worker` type (ADR
 // 0003): it builds the Worker into one module (ADR 0004) and stages it as an
 // Artifact. Its App Commits it: an `Organism.App`, or the App its component
-// of Workers joined by service bindings is, which the component's root
-// creates and Commits and its anchor deletes (`component.ts`). The Artifact also
+// of Workers joined by service bindings is, which the component's roots
+// create and Commit, meeting when there are several (`coordinator.ts`), and
+// its last member deletes (`component.ts`). The Artifact also
 // carries the Worker's Queue Consumers, which celld attaches when the Worker
 // is deployed, and the manifest of its static assets, whose bodies are
 // staged first.
@@ -37,7 +38,6 @@ import {
   withConfig,
 } from "./build.ts";
 import {
-  type Component,
   componentOf,
   consumersOf,
   containersOf,
@@ -50,9 +50,11 @@ import {
   workerPropsRefusal,
 } from "./checks.ts";
 import * as Client from "./client.ts";
+import { makeCoordinator } from "./coordinator.ts";
 import { decodeSettings, imageRefusal, materializedFiles } from "./containers.ts";
 import { envConfig, envRefusal, needsWrapper, withSecrets, workerEnv } from "./env.ts";
 import {
+  type Deployed,
   deployComponent,
   deployMember,
   hostnamesOf,
@@ -62,6 +64,7 @@ import {
   type OwnApp,
   ownAppChanged,
   refuseForeignApp,
+  type Root,
   workersDevOf,
 } from "./component.ts";
 import { defaultScriptName } from "./name.ts";
@@ -282,16 +285,16 @@ const recorded = Effect.fn(function* (fqn: string) {
 
 /**
  * The component of the Worker `fqn` when it deploys as its own App: one no
- * `Organism.App` serves, with a root that Commits it.
+ * `Organism.App` serves, with roots that Commit it.
  */
 const ownComponentOf = Effect.fn(function* (fqn: string) {
   const component = componentOf(yield* Stack, fqn);
-  return component?.committer === undefined ? undefined : component;
+  return component === undefined || component.committers.length === 0 ? undefined : component;
 });
 
 /**
  * Refuses, as {@link refuseForeignApp} does, to let the Worker create
- * its App under `script` when it is its component's root and someone else
+ * its App under `script` when it is its component's anchor and someone else
  * owns an App of that name.
  */
 const refuseForeignAppOf = Effect.fn(function* (
@@ -299,34 +302,34 @@ const refuseForeignAppOf = Effect.fn(function* (
   worker: { id: string; fqn: string; instanceId: string },
   script: string,
 ) {
-  if ((yield* ownComponentOf(worker.fqn))?.committer !== worker.fqn) {
+  if ((yield* ownComponentOf(worker.fqn))?.anchor !== worker.fqn) {
     return;
   }
   yield* refuseForeignApp(client, worker, script);
 });
 
 /**
- * The component's members other than `fqn`, in Commit order, as Alchemy
- * recorded them. The root reconciles after every member it binds, so each
- * has its record; one that has none was bound by a name alone, which
- * orders nothing, and is refused.
+ * The members `fqns` of a component, in that order, as Alchemy recorded
+ * them. Each root reconciles after every member it binds, so a member a
+ * root Commits has its record; one that has none was bound by a name
+ * alone, which orders nothing, and is refused for the Worker `committer`
+ * Committing it, else left out.
  */
-const othersOf = Effect.fn(function* (
-  component: Component,
-  fqn: string,
-  root: boolean,
+const recordedMembers = Effect.fn(function* (
+  fqns: readonly string[],
   apps: ReadonlyMap<string, string>,
+  committer: string | undefined,
 ) {
   const stack = yield* Stack;
   const others: Member[] = [];
-  for (const member of component.workers.filter((worker) => worker !== fqn)) {
+  for (const member of fqns) {
     const attributes = (yield* recorded(member)) as WorkerAttributes | undefined;
     if (attributes === undefined) {
-      if (!root) {
+      if (committer === undefined) {
         continue;
       }
       return yield* refuse(
-        fqn,
+        committer,
         `Worker ${member}, which service bindings join to it in one App, hasn't been deployed before it, though this Worker Commits that App; bind that Worker by its own value or output, not a name, so it deploys first`,
       );
     }
@@ -351,6 +354,13 @@ const othersOf = Effect.fn(function* (
  */
 const QUEUE_WAIT = Duration.minutes(2);
 const QUEUE_POLL = Duration.millis(250);
+
+/**
+ * How long a root of a component with several waits for the other roots
+ * this deploy reconciles to stage before giving up on its App's Commit.
+ * It covers their builds and their own waits, such as for Queues.
+ */
+const ROOTS_WAIT = Duration.minutes(5);
 
 /**
  * The current identity of the Queue `fqn`, as the Queue provider gives it
@@ -525,6 +535,11 @@ export const WorkerLive = () =>
       const deleting = new Set<string>();
       const handedOn = new Map<string, string>();
       const deletedApps = new Set<string>();
+      // For the roots of a component with several: those this command's plan
+      // leaves unchanged, which won't reconcile, and their meeting, keyed by
+      // the component's anchor.
+      const unchanged = new Set<string>();
+      const roots = makeCoordinator<{ member: Member; root: Root }, Map<string, Deployed>>();
       /**
        * Refuses a `domain` the Organism can't serve, one without its public
        * endpoint or a hostname that isn't one label under its domains, and
@@ -557,13 +572,151 @@ export const WorkerLive = () =>
           ? undefined
           : selfUrlOf(props, script, yield* status);
       });
+      /**
+       * Builds and stages the Worker; a member of its own App then records
+       * it, and its roots Commit the App.
+       */
+      const reconcile = Effect.fn(function* ({
+        id,
+        fqn,
+        instanceId,
+        news,
+        bindings,
+        output,
+      }: {
+        id: string;
+        fqn: string;
+        instanceId: string;
+        news: unknown;
+        bindings: unknown;
+        output: WorkerAttributes | undefined;
+      }) {
+        const props = news as Props;
+        const rows = bindings as BindingRow[];
+        const name = yield* knownScriptName(id, instanceId, props, output);
+        // The plan checked these already; nothing unsupported is staged
+        // even if a binding changed after planning.
+        yield* validate(fqn, props, rows, name, classesOf(output));
+        yield* validateUrls(fqn, props, rows);
+        const secrets = workerEnv(props.env, rows).secrets;
+        const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
+        if (consumers === undefined) {
+          return yield* refuse(
+            fqn,
+            `the Queues its Queue Consumers name were not all known within ${Duration.format(QUEUE_WAIT)}`,
+          );
+        }
+        const built = yield* buildWithBindings(
+          fqn,
+          props,
+          rows,
+          name,
+          consumers,
+          yield* selfUrlFor(props, rows, name),
+        );
+        yield* validateImages(fqn, built.artifact, rows);
+        // A Container precreated while its settings waited on another
+        // resource carries none yet. Nothing is staged for it; Alchemy
+        // reconciles the Worker again once the Container's are known, and
+        // until then the App has no new Artifact to Commit.
+        const pending = pendingContainers(rows).length > 0;
+        if (!pending && built.site !== undefined) {
+          yield* stageAssets(client, built.site);
+        }
+        const artifact = pending ? undefined : yield* client.stage(built.artifact);
+        const attributes = attributesOf(name, rows, yield* client.organismId(), {
+          tags: props.tags,
+          crons: cronsOf(props, rows),
+          hash:
+            artifact === undefined
+              ? undefined
+              : {
+                  assets: assetsHash(built),
+                  bundle: artifact,
+                  input: built.digest,
+                  additionalWorkspaces: undefined,
+                },
+          // The App hands these to organismd's secret broker; they never
+          // reach the Artifact.
+          secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
+        });
+        const component = yield* ownComponentOf(fqn);
+        if (component === undefined) {
+          return attributes;
+        }
+        // The App each member is in, as recorded before this deploy
+        // removes any Worker, which may be the only one naming it.
+        const apps = recordedAppsOf(yield* readRecordedWorkers(yield* Stack));
+        const previous = namedApp(ownAppOf(output), apps.get(fqn));
+        if (!component.committers.includes(fqn)) {
+          const others = yield* recordedMembers(
+            component.workers.filter((worker) => worker !== fqn),
+            apps,
+            undefined,
+          );
+          const own = yield* deployMember(
+            client,
+            {
+              script: name,
+              artifact,
+              workersDev: workersDevOf(props),
+              hostnames: hostnamesOf(props.domain),
+            },
+            others,
+            previous,
+          );
+          return { ...attributes, ...own };
+        }
+        const member: Member = {
+          id,
+          fqn,
+          script: name,
+          artifact,
+          secrets,
+          workersDev: workersDevOf(props),
+          hostnames: hostnamesOf(props.domain),
+          crons: attributes.crons ?? [],
+          own: previous,
+        };
+        // Every root this deploy reconciles meets the others; the last to
+        // arrive Commits the App with what each staged, and the rest of the
+        // members as Alchemy recorded them.
+        const deployed = yield* roots.meet(
+          component.anchor!,
+          fqn,
+          { member, root: { fqn, instanceId, previous } },
+          component.committers.filter((root) => root === fqn || !unchanged.has(root)),
+          ROOTS_WAIT,
+          (arrived) =>
+            Effect.gen(function* () {
+              const recorded = yield* recordedMembers(
+                component.workers.filter((worker) => !arrived.has(worker)),
+                recordedAppsOf(yield* readRecordedWorkers(yield* Stack)),
+                fqn,
+              );
+              const members = component.workers.flatMap(
+                (worker) =>
+                  arrived.get(worker)?.member ??
+                  recorded.find((other) => other.fqn === worker) ??
+                  [],
+              );
+              return yield* deployComponent(
+                client,
+                component,
+                members,
+                [...arrived.values()].map((arrival) => arrival.root),
+              );
+            }),
+        );
+        return { ...attributes, ...deployed.get(fqn)! };
+      });
       return {
         stables: ["workerId", "workerName", "accountId"],
         // For a create the engine calls `read` instead of `diff`, so the
         // plan-time checks and build happen here too, against the bindings
         // the stack has registered so far. There is no cloud script to
         // adopt, so it always reports whatever state already exists; an App
-        // someone else owns under the name a component's root would create
+        // someone else owns under the name a component's anchor would create
         // is refused here unless the deploy adopts, and the root's
         // reconcile then takes the App over. A
         // destroy recovering an interrupted create also calls `read`; the
@@ -592,6 +745,7 @@ export const WorkerLive = () =>
           return output;
         }),
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
+          unchanged.delete(fqn);
           yield* refuseUnsupported();
           const rows = newBindings as BindingRow[];
           // A `Worker.URL` in `env` is an Effect the plan never resolves; its
@@ -637,10 +791,16 @@ export const WorkerLive = () =>
           const component = yield* ownComponentOf(fqn);
           const ownApp =
             component !== undefined &&
-            ownAppChanged(props, ownAppOf(output), component.committer === fqn);
-          return built.digest === output?.hash?.input && !renamed && !ownApp
-            ? ({ action: "noop" } as const)
-            : UPDATE;
+            ownAppChanged(props, ownAppOf(output), component.committers.includes(fqn));
+          if (built.digest === output?.hash?.input && !renamed && !ownApp) {
+            // A Worker whose last deploy didn't finish reconciles all the
+            // same.
+            if ((yield* recorded(fqn)) !== undefined) {
+              unchanged.add(fqn);
+            }
+            return { action: "noop" } as const;
+          }
+          return UPDATE;
         }),
         // A Container bound to one of the Worker's classes reads the
         // Worker's `durableObjectNamespaces` while the Worker reads the
@@ -656,100 +816,19 @@ export const WorkerLive = () =>
             secrets: undefined,
           });
         }),
-        reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, bindings, output }) {
-          const props = news as Props;
-          const rows = bindings as BindingRow[];
-          const name = yield* knownScriptName(id, instanceId, props, output);
-          // The plan checked these already; nothing unsupported is staged
-          // even if a binding changed after planning.
-          yield* validate(fqn, props, rows, name, classesOf(output));
-          yield* validateUrls(fqn, props, rows);
-          const secrets = workerEnv(props.env, rows).secrets;
-          const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
-          if (consumers === undefined) {
-            return yield* refuse(
-              fqn,
-              `the Queues its Queue Consumers name were not all known within ${Duration.format(QUEUE_WAIT)}`,
-            );
-          }
-          const built = yield* buildWithBindings(
-            fqn,
-            props,
-            rows,
-            name,
-            consumers,
-            yield* selfUrlFor(props, rows, name),
-          );
-          yield* validateImages(fqn, built.artifact, rows);
-          // A Container precreated while its settings waited on another
-          // resource carries none yet. Nothing is staged for it; Alchemy
-          // reconciles the Worker again once the Container's are known, and
-          // until then the App has no new Artifact to Commit.
-          const pending = pendingContainers(rows).length > 0;
-          if (!pending && built.site !== undefined) {
-            yield* stageAssets(client, built.site);
-          }
-          const artifact = pending ? undefined : yield* client.stage(built.artifact);
-          const attributes = attributesOf(name, rows, yield* client.organismId(), {
-            tags: props.tags,
-            crons: cronsOf(props, rows),
-            hash:
-              artifact === undefined
-                ? undefined
-                : {
-                    assets: assetsHash(built),
-                    bundle: artifact,
-                    input: built.digest,
-                    additionalWorkspaces: undefined,
-                  },
-            // The App hands these to organismd's secret broker; they never
-            // reach the Artifact.
-            secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
-          });
-          const component = yield* ownComponentOf(fqn);
-          if (component === undefined) {
-            return attributes;
-          }
-          const root = component.committer === fqn;
-          // The App each member is in, as recorded before this deploy
-          // removes any Worker, which may be the only one naming it.
-          const apps = recordedAppsOf(yield* readRecordedWorkers(yield* Stack));
-          const previous = namedApp(ownAppOf(output), apps.get(fqn));
-          const others = yield* othersOf(component, fqn, root, apps);
-          const own = root
-            ? yield* deployComponent(
-                client,
-                {
-                  fqn,
-                  instanceId,
-                  member: {
-                    id,
-                    fqn,
-                    script: name,
-                    artifact,
-                    secrets,
-                    workersDev: workersDevOf(props),
-                    hostnames: hostnamesOf(props.domain),
-                    crons: attributes.crons ?? [],
-                    own: previous,
-                  },
-                },
-                others,
-                previous,
-              )
-            : yield* deployMember(
-                client,
-                {
-                  script: name,
-                  artifact,
-                  workersDev: workersDevOf(props),
-                  hostnames: hostnamesOf(props.domain),
-                },
-                others,
-                previous,
-              );
-          return { ...attributes, ...own };
-        }),
+        reconcile: ({ id, fqn, instanceId, news, bindings, output }) =>
+          reconcile({ id, fqn, instanceId, news, bindings, output }).pipe(
+            // A failed member of a component with several roots ends their
+            // meeting, so none waits for a Commit that can't happen.
+            Effect.tapError(() =>
+              Effect.gen(function* () {
+                const component = yield* ownComponentOf(fqn);
+                if (component !== undefined && component.committers.length > 1) {
+                  yield* roots.abandon(component.anchor!, fqn);
+                }
+              }),
+            ),
+          ),
         // Staged Artifacts are content-addressed and shared, so nothing else
         // is deleted; an App's delete removes the Deployment. A member of its
         // own App leaves it at the App's next Commit, which no longer

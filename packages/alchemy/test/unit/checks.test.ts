@@ -224,7 +224,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         workers: ["Api"],
         roots: ["Api"],
         anchor: "Api",
-        committer: "Api",
+        committers: ["Api"],
       });
     });
 
@@ -237,23 +237,35 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         workers: ["C", "B", "Api"],
         roots: ["Api"],
         anchor: "Api",
-        committer: "Api",
+        committers: ["Api"],
       };
       // Every member finds the same component.
       expect(componentOf(stack, "Api")).toEqual(expected);
       expect(componentOf(stack, "C")).toEqual(expected);
     });
 
-    test("anchors two roots sharing a callee on the first by logical ID, with no committer yet", () => {
+    test("anchors two roots sharing a callee on the first by logical ID, both Committing", () => {
       const stack = declare([workerOf("D"), workerOf("Api"), workerOf("C")], {
         D: [bindsTo(c)],
         Api: [bindsTo(c)],
       });
-      expect(componentOf(stack, "C")).toMatchObject({
+      expect(componentOf(stack, "C")).toEqual({
+        workers: ["C", "Api", "D"],
         roots: ["Api", "D"],
         anchor: "Api",
-        committer: undefined,
+        committers: ["Api", "D"],
       });
+    });
+
+    test("has no committer when a cycle hangs off the roots' reach", () => {
+      // Api binds C; D and B bind each other, and D binds C: no root reaches
+      // D or B.
+      const stack = declare([workerOf("Api"), workerOf("B"), workerOf("C"), workerOf("D")], {
+        Api: [bindsTo(c)],
+        B: [bindsTo(d)],
+        D: [bindsTo(b), bindsTo(c)],
+      });
+      expect(componentOf(stack, "C")).toMatchObject({ roots: ["Api"], committers: [] });
     });
 
     test("has no anchor for a cycle with no root", () => {
@@ -261,7 +273,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       expect(componentOf(stack, "C")).toMatchObject({
         roots: [],
         anchor: undefined,
-        committer: undefined,
+        committers: [],
       });
     });
 
@@ -590,7 +602,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         { Api: [bindsTo(helper)] },
       ),
     ).toContain("Queue Consumer Jobs1: Worker Helper is no App's Primary Worker");
-    // Two roots sharing a callee are not deployed yet.
+    // Two roots sharing a callee deploy it.
     expect(
       await sweep(
         [
@@ -601,7 +613,16 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         ],
         { Api: [bindsTo(helper)], Admin: [bindsTo(helper)] },
       ),
-    ).toContain("Queue Consumer Jobs1: Worker Helper is joined to more than one root");
+    ).toBeUndefined();
+    // A cycle with no root isn't deployed yet.
+    expect(
+      await sweep([worker({}), helperOf({}), consumer("Jobs1", { scriptName: nameOf(helper) })], {
+        Api: [bindsTo(helper)],
+        Helper: [bindsTo(api)],
+      }),
+    ).toContain(
+      "Queue Consumer Jobs1: Worker Helper is joined through service bindings to Workers no root reaches",
+    );
   });
 
   test("refuses two Consumers of one queue", async () => {
@@ -964,6 +985,29 @@ describe("refuseUnsupported for a Worker's domain", () => {
           },
         ],
         { Api: [{ sid: "Helper", data: { bindings: [{ type: "service", name: "H", service }] } }] },
+      ),
+    ).toBeUndefined();
+  });
+
+  test("allows a domain on each of two roots sharing a callee", async () => {
+    const helper = resource({ Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } });
+    const service = new Output.PropExpr(Output.of(helper as any), "workerName");
+    const binding = {
+      sid: "Helper",
+      data: { bindings: [{ type: "service", name: "H", service }] },
+    };
+    expect(
+      await sweep(
+        [
+          worker({ domain: "shop.example.test" }),
+          {
+            Type: "Cloudflare.Worker",
+            id: "Admin",
+            Props: { main: "./a.ts", domain: "admin.example.test" },
+          },
+          { Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } },
+        ],
+        { Api: [binding], Admin: [binding] },
       ),
     ).toBeUndefined();
   });
