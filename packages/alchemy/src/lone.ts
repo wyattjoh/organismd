@@ -15,6 +15,7 @@ import {
 } from "./app.ts";
 import type * as Client from "./client.ts";
 import { type Committed, commitWorkers } from "./commit.ts";
+import { hostnamesOf, workersDevOf } from "./url.ts";
 
 /**
  * The `organism` attribute of a Worker that is its own App.
@@ -66,27 +67,7 @@ export type OwnApp = {
   revokePending: boolean;
 };
 
-/**
- * Whether the Worker has its own Service: Cloudflare's `workersDev`, on
- * unless set to `false` or `{ enabled: false }`.
- */
-export const workersDevOf = (props: Pick<Cloudflare.WorkerProps, "workersDev">) =>
-  typeof props.workersDev === "object"
-    ? props.workersDev.enabled !== false
-    : props.workersDev !== false;
-
-/**
- * The Worker's public hostnames: Cloudflare's `domain` name, then its
- * aliases, each normalized as organismd normalizes it (lowercased, without a
- * trailing dot) and listed once.
- */
-export const hostnamesOf = (domain: Cloudflare.WorkerProps["domain"]): string[] => {
-  if (domain === undefined || domain === null) {
-    return [];
-  }
-  const named = typeof domain === "string" ? [domain] : [domain.name, ...(domain.aliases ?? [])];
-  return [...new Set(named.map((hostname) => hostname.toLowerCase().replace(/\.$/, "")))];
-};
+export { hostnamesOf, workersDevOf };
 
 /**
  * Why the Organism `status` describes can't serve `hostnames`, or

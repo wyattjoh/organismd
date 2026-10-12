@@ -43,6 +43,7 @@ import { envRefusal, workerEnv } from "./env.ts";
 import { MAX_SCRIPT_NAME, isScriptName, normalizeScriptName } from "./name.ts";
 import { ROUTER_SCRIPT } from "./router.ts";
 import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
+import { selfUrlNames, selfUrlPropsRefusal } from "./url.ts";
 
 /**
  * A Worker that uses something an Organism can't deploy.
@@ -1025,13 +1026,19 @@ const workerRefusal = Effect.fn(function* (
   props: Record<string, unknown>,
 ) {
   const rows = (yield* resolveKnown(stack.bindings[fqn] ?? [])) as BindingRow[];
+  const selfUrls = selfUrlNames(rows);
   return (
     workerPropsRefusal(props as Cloudflare.WorkerProps) ??
     // Until binding components give every Worker its own exposure in its
-    // App's Commit, only a Worker that is its own App carries hostnames.
+    // App's Commit, only a Worker that is its own App carries hostnames or
+    // knows its own URL.
     (isSet(props.domain) && !isLoneWorker(stack, fqn)
       ? "`domain` is supported only on a Worker that is its own App; use the App's `public.hostname`"
       : undefined) ??
+    (selfUrls.length > 0 && !isLoneWorker(stack, fqn)
+      ? `\`Worker.URL\` (${selfUrls.join(", ")}) is supported only on a Worker that is its own App`
+      : undefined) ??
+    selfUrlPropsRefusal(selfUrls, props as Cloudflare.WorkerProps) ??
     containerClassRefusal(stack, fqn) ??
     crossWorkerClassRefusal(stack, fqn) ??
     serviceTargetRefusal(stack, fqn) ??

@@ -238,6 +238,9 @@ export const refusalOf = (
     if (
       type !== "service" &&
       type !== "worker_loader" &&
+      // `Worker.URL`, lowered into a plain var holding the Worker's own URL
+      // (`url.ts`).
+      type !== "self_url" &&
       !DATA_BINDING_TYPES.has(type) &&
       !ENV_BINDING_TYPES.has(type) &&
       type !== "durable_object_namespace"
