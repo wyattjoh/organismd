@@ -10,12 +10,17 @@ import {
   fetchApp,
   fixtureFiles,
   nodeAddress,
+  object,
   stack,
 } from "./harness.ts";
 
-describe("an Astro Website with sessions", () => {
-  const site = stack({
-    ...fixtureFiles("astro-ssr"),
+/**
+ * A stack deploying the Astro project in the fixture directory as the
+ * Website `Website`.
+ */
+const astroStack = (fixture: string) =>
+  stack({
+    ...fixtureFiles(fixture),
     "alchemy.run.ts": `
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "alchemy/Cloudflare";
@@ -34,6 +39,9 @@ export default Alchemy.Stack(
 );
 `,
   });
+
+describe("an Astro Website with sessions", () => {
+  const site = astroStack("astro-ssr");
   afterAll(() => site.dispose(), DEPLOY_TIMEOUT);
 
   let app = "";
@@ -58,6 +66,50 @@ export default Alchemy.Stack(
       const asset = await fetchApp(app, "/hello.txt");
       expect(asset.status).toBe(200);
       expect(asset.body).toBe("a static file\n");
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "plans no change when nothing changed",
+    async () => {
+      const plan = await site.plan();
+      expectSuccess("alchemy plan", plan);
+      expect(plan.output).toContain("Plan: no changes");
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("a static Astro Website", () => {
+  const site = astroStack("astro-static");
+  afterAll(() => site.dispose(), DEPLOY_TIMEOUT);
+
+  let app = "";
+
+  test(
+    "serves its prerendered pages and public files",
+    async () => {
+      expectSuccess("alchemy deploy", await site.deploy());
+      const attrs = await attributes(site.stage, "Website");
+      app = attrs.organism.app;
+      // Astro's Cloudflare adapter emits its server entry even for
+      // `output: "static"`, and the provider binds its session namespace,
+      // so the site deploys through the Website path, not as an asset-only
+      // Worker: its Artifact carries the collapsed module beside its assets.
+      const artifact = await object(`_organism/artifacts/${attrs.organism.artifact}.json`);
+      expect(artifact.module.name).toBe("entry.js");
+      expect(artifact.config.assets).toEqual({ binding: "ASSETS" });
+      expect(await fetchApp(app, "/")).toEqual({
+        status: 200,
+        body: "<!DOCTYPE html><html><body><h1>A static page</h1></body></html>",
+      });
+      expect(await fetchApp(app, "/docs/")).toEqual({
+        status: 200,
+        body: "<!DOCTYPE html><html><body><h1>A nested page</h1></body></html>",
+      });
+      expect(await fetchApp(app, "/hello.txt")).toEqual({ status: 200, body: "a static file\n" });
+      expect((await fetchApp(app, "/missing")).status).toBe(404);
     },
     DEPLOY_TIMEOUT,
   );
