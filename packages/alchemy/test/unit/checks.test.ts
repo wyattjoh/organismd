@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { BunServices } from "@effect/platform-bun";
 import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
+import { inMemoryState } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
@@ -19,11 +20,16 @@ const pending = new Output.PropExpr(Output.of(cache as any), "namespaceId");
 /**
  * The sweep's refusal for a stack of `declared` resources, or `undefined`.
  */
-const sweep = async (declared: Declared[], bindings: Record<string, unknown[]> = {}) => {
+const sweep = async (
+  declared: Declared[],
+  bindings: Record<string, unknown[]> = {},
+  recorded: Record<string, unknown> = {},
+) => {
   const resources = Object.fromEntries([cache, ...declared.map(resource)].map((r) => [r.FQN, r]));
   const exit = await Effect.runPromiseExit(
     refuseUnsupported().pipe(
       Effect.provide(BunServices.layer),
+      Effect.provide(inMemoryState({ Test: { unit: recorded as any } })),
       Effect.provideService(Stack, {
         name: "Test",
         stage: "unit",
@@ -958,6 +964,165 @@ describe("refuseUnsupported for a Worker's domain", () => {
           },
         ],
         { Api: [{ sid: "Helper", data: { bindings: [{ type: "service", name: "H", service }] } }] },
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe("refuseUnsupported for Workers moving between Apps", () => {
+  const workerOf = (id: string): Declared => ({
+    Type: "Cloudflare.Worker",
+    id,
+    Props: { main: `./${id}.ts` },
+  });
+  const declaredBinding = (name: string, target: string) => ({
+    sid: name,
+    data: {
+      bindings: [
+        {
+          type: "service",
+          name,
+          service: new Output.PropExpr(Output.of(resource(workerOf(target)) as any), "workerName"),
+        },
+      ],
+    },
+  });
+  /**
+   * A Worker as a deploy recorded it: its script is its ID in lowercase, it
+   * binds `binds` (binding name to Worker ID), and `organism` is its
+   * `organism` attribute.
+   */
+  const deployed = (
+    id: string,
+    organism: Record<string, unknown>,
+    binds: Record<string, string> = {},
+  ) => ({
+    [id]: {
+      resourceType: "Cloudflare.Worker",
+      fqn: id,
+      logicalId: id,
+      instanceId: `${id}-instance`,
+      providerVersion: 0,
+      status: "created",
+      downstream: [],
+      bindings: Object.entries(binds).map(([name, target]) => ({
+        sid: name,
+        data: { bindings: [{ type: "service", name, service: target.toLowerCase() }] },
+      })),
+      props: {},
+      attr: { workerName: id.toLowerCase(), organism },
+    },
+  });
+
+  test("refuses a new binding joining two deployed Apps, naming the Workers and binding", async () => {
+    const refusal = await sweep(
+      [workerOf("Api"), workerOf("Mail")],
+      { Api: [declaredBinding("MAIL", "Mail")] },
+      {
+        ...deployed("Api", { app: "api", anchor: true, commits: true }),
+        ...deployed("Mail", { app: "mail", anchor: true, commits: true }),
+      },
+    );
+    expect(refusal).toContain("Workers Api and Mail");
+    expect(refusal).toContain("Apps api and mail");
+    expect(refusal).toContain("binding MAIL of Worker Api");
+  });
+
+  test("finds the App of a member that recorded none through the Worker that Commits it", async () => {
+    // Greeter was deployed with Api's App before that App had a name, so
+    // only Api's record says which App Greeter is in.
+    const refusal = await sweep(
+      [workerOf("Api"), workerOf("Greeter"), workerOf("Mail")],
+      {
+        Api: [declaredBinding("GREETER", "Greeter")],
+        Mail: [declaredBinding("GREETER", "Greeter")],
+      },
+      {
+        ...deployed(
+          "Api",
+          { app: "api", anchor: true, commits: true, members: ["Greeter", "Api"] },
+          { GREETER: "Greeter" },
+        ),
+        ...deployed("Greeter", { app: undefined, anchor: false, commits: false }),
+        ...deployed("Mail", { app: "mail", anchor: true, commits: true }),
+      },
+    );
+    expect(refusal).toContain("Apps api and mail");
+    expect(refusal).toContain("binding GREETER of Worker Mail");
+  });
+
+  test("refuses a removed binding splitting a deployed App, naming the Workers and binding", async () => {
+    const refusal = await sweep(
+      [workerOf("Api"), workerOf("Greeter")],
+      {},
+      {
+        ...deployed(
+          "Api",
+          { app: "api", anchor: true, commits: true, members: ["Greeter", "Api"] },
+          { GREETER: "Greeter" },
+        ),
+        ...deployed("Greeter", { app: "api", anchor: false, commits: false }),
+      },
+    );
+    expect(refusal).toContain("App api");
+    expect(refusal).toContain("Workers Api and Greeter");
+    expect(refusal).toContain("binding GREETER of Worker Api");
+  });
+
+  test("refuses removing the only Worker joining others of a deployed App, naming it", async () => {
+    const refusal = await sweep(
+      [workerOf("Api"), workerOf("Greeter")],
+      {},
+      {
+        ...deployed(
+          "Front",
+          { app: "front", anchor: true, commits: true, members: ["Api", "Greeter", "Front"] },
+          { API: "Api", GREETER: "Greeter" },
+        ),
+        ...deployed("Api", { app: "front", anchor: false, commits: false }),
+        ...deployed("Greeter", { app: "front", anchor: false, commits: false }),
+      },
+    );
+    expect(refusal).toContain("App front");
+    expect(refusal).toContain("Workers Api and Greeter");
+    expect(refusal).toContain("removing Worker Front");
+  });
+
+  test("allows removing a leaf or the anchor, and a new Worker joining a deployed App", async () => {
+    const front = deployed(
+      "Front",
+      { app: "front", anchor: true, commits: true, members: ["Api", "Leaf", "Front"] },
+      { API: "Api", LEAF: "Leaf" },
+    );
+    const members = {
+      ...deployed("Api", { app: "front", anchor: false, commits: false }),
+      ...deployed("Leaf", { app: undefined, anchor: false, commits: false }),
+    };
+    // Leaf goes; Front and Api stay joined.
+    expect(
+      await sweep(
+        [workerOf("Front"), workerOf("Api")],
+        { Front: [declaredBinding("API", "Api")] },
+        { ...front, ...members },
+      ),
+    ).toBeUndefined();
+    // The anchor goes; Api and Leaf stay joined through Api.
+    expect(
+      await sweep(
+        [workerOf("Api"), workerOf("Leaf")],
+        { Api: [declaredBinding("LEAF", "Leaf")] },
+        { ...front, ...members },
+      ),
+    ).toBeUndefined();
+    // A new caller joins the App.
+    expect(
+      await sweep(
+        [workerOf("Front"), workerOf("Api"), workerOf("Leaf"), workerOf("Admin")],
+        {
+          Front: [declaredBinding("API", "Api"), declaredBinding("LEAF", "Leaf")],
+          Admin: [declaredBinding("FRONT", "Front")],
+        },
+        { ...front, ...members },
       ),
     ).toBeUndefined();
   });

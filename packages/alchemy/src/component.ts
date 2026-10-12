@@ -5,7 +5,9 @@
 // every member records. Each member's provider stages its Artifact; the
 // component's root, which reconciles after every Worker it binds, creates
 // the App and Commits every member at once, each under its own script with
-// its own exposure, behind a router when there is more than one.
+// its own exposure, behind a router when there is more than one. A member
+// removed from the stack is left out of the next Commit; the last member's
+// delete deletes the App (`worker.ts`).
 import type * as Cloudflare from "alchemy/Cloudflare";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
@@ -34,7 +36,7 @@ export type OwnApp = {
   app: string | undefined;
   /**
    * Whether this Worker is its App's anchor: its script answers Hosts naming
-   * no Worker, and its destroy deletes the App.
+   * no Worker. Once the anchor is removed, the root that Commits the App is.
    */
   anchor: boolean;
   /**
@@ -89,6 +91,12 @@ export type OwnApp = {
    * default script and each Worker's Service.
    */
   exposure?: string | undefined;
+  /**
+   * For the Worker that Commits: the FQNs of the Workers the App last
+   * Committed, in Commit order, so a member that recorded no App name is
+   * known to be in it.
+   */
+  members?: string[] | undefined;
 };
 
 /**
@@ -100,6 +108,7 @@ export type Member = {
    * The Worker's logical ID, as messages name it.
    */
   id: string;
+  fqn: string;
   script: string;
   /**
    * Its staged Artifact, unknown while it waits on a Container's settings.
@@ -366,10 +375,11 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     recorded === undefined
       ? yield* createOrAdopt(client, self.id, root.fqn, root.instanceId, app, DEFAULT_CONFIG)
       : { created: false };
-  const anchor = recorded === undefined || previous?.anchor === true;
-  const defaultScript = anchor
-    ? self.script
-    : (others.find((member) => member.own?.anchor === true)?.script ?? self.script);
+  // The anchor stays the anchor while it is a member; once it is removed,
+  // the root takes its place, and the Hosts naming no Worker with it.
+  const anchored = others.find((member) => member.own?.anchor === true);
+  const anchor = anchored === undefined;
+  const defaultScript = anchored?.script ?? self.script;
   const workers = members.map((member) => ({
     artifact: member.artifact,
     script: member.script,
@@ -455,6 +465,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     revokePending: result.revokePending,
     artifacts: result.artifacts,
     exposure: pending ? previous?.exposure : exposure,
+    members: members.map((member) => member.fqn),
   };
   return { organism: own, url, urls, domain };
 });
