@@ -1,0 +1,96 @@
+import { describe, expect, test } from "bun:test";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import { appSettingsOf, appSettingsRefusal, tagsRefusal } from "../../src/settings.ts";
+import * as Organism from "../../src/index.ts";
+
+describe("the `organism` key on Worker props", () => {
+  // Type-checked by `tsc`; never run.
+  const declare = () => {
+    Cloudflare.Worker("Api", {
+      main: "./api.ts",
+      organism: {
+        memoryMb: 512,
+        placementWeight: 2,
+        nodeEnv: { RUST_LOG: "info" },
+        tailscale: { tags: ["tag:web"] },
+      },
+    });
+    Cloudflare.Website.Vite("Site", { organism: { memoryMb: 512 } });
+    // @ts-expect-error a typo in a setting's name
+    Cloudflare.Worker("Api", { main: "./api.ts", organism: { memoryMB: 512 } });
+    // @ts-expect-error a typo in a nested setting's name
+    Cloudflare.Worker("Api", { main: "./api.ts", organism: { tailscale: { tag: ["tag:web"] } } });
+    return Effect.gen(function* () {
+      const worker = yield* Cloudflare.Worker("Api", { main: "./api.ts" });
+      const app: Organism.OrganismAttributes["app"] = undefined;
+      return [Organism.attributesOf(worker).app, Organism.attributesOf(worker).service, app];
+    });
+  };
+
+  test("type-checks on Workers and Websites", () => {
+    expect(declare).toBeFunction();
+  });
+});
+
+describe("appSettingsOf", () => {
+  test("takes each App-wide setting from whichever member sets it", () => {
+    expect(
+      appSettingsOf([
+        { id: "Greeter", options: { memoryMb: 512, tailscale: { tags: ["tag:web"] } } },
+        { id: "Api", options: { nodeEnv: { RUST_LOG: "info" } } },
+        { id: "Front", options: undefined },
+      ]),
+    ).toEqual({ memoryMb: 512, placementWeight: undefined, nodeEnv: { RUST_LOG: "info" } });
+  });
+
+  test("leaves every setting to organismd when no member sets one", () => {
+    expect(appSettingsOf([{ id: "Api", options: undefined }])).toEqual({
+      memoryMb: undefined,
+      placementWeight: undefined,
+      nodeEnv: {},
+    });
+  });
+});
+
+describe("appSettingsRefusal", () => {
+  test("allows two members giving a setting one value", () => {
+    expect(
+      appSettingsRefusal([
+        { id: "Greeter", options: { memoryMb: 512, nodeEnv: { A: "1", B: "2" } } },
+        { id: "Api", options: { memoryMb: 512, nodeEnv: { B: "2", A: "1" } } },
+      ]),
+    ).toBeUndefined();
+  });
+
+  test("refuses two members giving a setting different values, naming both", () => {
+    expect(
+      appSettingsRefusal([
+        { id: "Greeter", options: { placementWeight: 1 } },
+        { id: "Api", options: { memoryMb: 512 } },
+        { id: "Front", options: { memoryMb: 256 } },
+      ]),
+    ).toBe(
+      "Workers Api and Front set `organism.memoryMb` to 512 and 256, but the Workers of one App share its Node; set it on one of them, or give both one value",
+    );
+    expect(
+      appSettingsRefusal([
+        { id: "Greeter", options: { nodeEnv: { A: "1" } } },
+        { id: "Api", options: { nodeEnv: { A: "2" } } },
+      ]),
+    ).toContain('Workers Greeter and Api set `organism.nodeEnv` to {"A":"1"} and {"A":"2"}');
+  });
+});
+
+describe("tagsRefusal", () => {
+  test("allows tags on an Organism with Tailscale, and no tags on any", () => {
+    expect(tagsRefusal(["tag:web"], { tailscale: { enabled: true } })).toBeUndefined();
+    expect(tagsRefusal(undefined, {})).toBeUndefined();
+  });
+
+  test("refuses tags on an Organism without Tailscale", () => {
+    expect(tagsRefusal(["tag:web"], { tailscale: { enabled: false } })).toBe(
+      "`organism.tailscale.tags` tags the Worker's own Tailscale Service, and this Organism runs no Tailscale; remove them",
+    );
+  });
+});

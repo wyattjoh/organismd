@@ -12,9 +12,14 @@ import {
   expectSuccess,
   keys,
   nodeAddress,
+  pollUntil,
   stack,
   tailscaleEnabled,
+  tailscaleService,
 } from "./harness.ts";
+
+// The daemon's default service tags.
+const DEFAULT_TAGS = ["tag:organism-svc"];
 
 /**
  * The source of an `alchemy.run.ts` declaring `body`, a Worker `Api` that
@@ -301,6 +306,142 @@ export default Alchemy.Stack(
       expectSuccess("alchemy destroy", await shop.destroy());
       expect((await api("GET", `/apps/${name}`)).status).toBe(404);
       expect(await keys(name)).toBeEmpty();
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("`organism` settings on the Workers of an App", () => {
+  /**
+   * The source of an `alchemy.run.ts` declaring a Worker `Api` that binds
+   * the Worker `Greeter`, whose props carry `greeter`, returning the App's
+   * name as Api reports it.
+   */
+  const source = (greeter: string) => `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+      ${greeter}
+    });
+    const api = yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { GREETER: greeter },
+    });
+    return { app: Organism.attributesOf(api).app };
+  }),
+);
+`;
+  const shop = stack({
+    "alchemy.run.ts": source(
+      `organism: { memoryMb: 1024, nodeEnv: { ORGANISM_TEST: "greeter" }, tailscale: { tags: ["tag:greeter"] } },`,
+    ),
+    "api.js": API,
+    "greeter.js": greeterSource("hello"),
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  let name = "";
+  let greeter = "";
+  /**
+   * The tags each of the App's Workers sets for its Service, by script;
+   * none for one on the daemon's default.
+   */
+  const tagsOf = async () =>
+    Object.fromEntries(
+      (await api("GET", `/apps/${name}`)).body.workers.map((worker: any) => [
+        worker.script,
+        worker.service?.tags,
+      ]),
+    );
+  /**
+   * Waits until the fake Tailscale API defines `svc:<script>` with `tags`.
+   */
+  const definedTags = (script: string, tags: string[]) =>
+    pollUntil(
+      async () => (await tailscaleService(`svc:${script}`))?.tags,
+      (seen) => JSON.stringify(seen) === JSON.stringify(tags),
+      { timeoutMs: 30_000, intervalMs: 250 },
+    );
+
+  test(
+    "applies a member's App-wide settings to the App and its tags to its own Service",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      name = (await attributes(shop.stage, "Api")).workerName;
+      greeter = (await attributes(shop.stage, "Greeter")).workerName;
+      const view = (await api("GET", `/apps/${name}`)).body;
+      expect(view.memoryMb).toBe(1024);
+      expect(view.env).toEqual({ ORGANISM_TEST: "greeter" });
+      expect(
+        (await api("GET", `/state/stacks/OrganismTest/stages/${shop.stage}/output`)).body.app,
+      ).toBe(name);
+      if (tailscaleEnabled) {
+        const tags = await tagsOf();
+        expect(tags[greeter]).toEqual(["tag:greeter"]);
+        expect(tags[name]).toBeUndefined();
+        expect(await definedTags(greeter, ["tag:greeter"])).toEqual(["tag:greeter"]);
+        expect(await definedTags(name, DEFAULT_TAGS)).toEqual(DEFAULT_TAGS);
+      }
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "plans no change when nothing changed",
+    async () => {
+      const plan = await shop.plan();
+      expectSuccess("alchemy plan", plan);
+      expect(plan.output).toContain("Plan: no changes");
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "updates the App in place when a setting changes",
+    async () => {
+      shop.write(
+        "alchemy.run.ts",
+        source(`organism: { memoryMb: 768, tailscale: { tags: ["tag:web"] } },`),
+      );
+      const plan = await shop.plan();
+      expectSuccess("alchemy plan", plan);
+      expect(plan.output).toContain("[Greeter] update");
+      expect(plan.output).not.toContain("replace");
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const view = (await api("GET", `/apps/${name}`)).body;
+      expect(view.memoryMb).toBe(768);
+      expect(view.env ?? {}).toEqual({});
+      if (tailscaleEnabled) {
+        expect((await tagsOf())[greeter]).toEqual(["tag:web"]);
+        expect(await definedTags(greeter, ["tag:web"])).toEqual(["tag:web"]);
+      }
+      // The App, and so its Prefix, kept its name.
+      expect(await keys(name)).not.toBeEmpty();
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "returns the App to organismd's defaults when the settings go",
+    async () => {
+      shop.write("alchemy.run.ts", source(""));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const view = (await api("GET", `/apps/${name}`)).body;
+      expect(view.memoryMb ?? undefined).toBeUndefined();
+      if (tailscaleEnabled) {
+        expect((await tagsOf())[greeter]).toBeUndefined();
+        expect(await definedTags(greeter, DEFAULT_TAGS)).toEqual(DEFAULT_TAGS);
+      }
     },
     DEPLOY_TIMEOUT,
   );

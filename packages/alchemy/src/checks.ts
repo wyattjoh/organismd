@@ -45,7 +45,13 @@ import { envRefusal, workerEnv } from "./env.ts";
 import { MAX_SCRIPT_NAME, isScriptName, normalizeScriptName } from "./name.ts";
 import { ROUTER_SCRIPT } from "./router.ts";
 import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
-import { selfUrlNames, selfUrlPropsRefusal } from "./url.ts";
+import {
+  appSettingsRefusal,
+  type Declaring,
+  OPTION_KEYS,
+  type OrganismWorkerOptions,
+} from "./settings.ts";
+import { selfUrlNames, selfUrlPropsRefusal, workersDevOf } from "./url.ts";
 
 /**
  * A Worker that uses something an Organism can't deploy.
@@ -1186,6 +1192,29 @@ const sharedClassRefusal = (stack: Declared) => {
 };
 
 /**
+ * Why the Workers of a component can't share their App's settings: two of
+ * them giving one App-wide `organism` setting different values, naming
+ * both. A value waiting on another resource is checked in reconcile.
+ */
+const appSettingsSweep = Effect.fn(function* (stack: Declared) {
+  for (const component of componentsOf(stack)) {
+    const members: Declaring[] = [];
+    for (const fqn of component.workers) {
+      const options = yield* resolveKnown(propsOf(stack.resources[fqn] ?? {}).organism);
+      members.push({
+        id: stack.resources[fqn]?.LogicalId ?? fqn,
+        options: isPlainData(options) ? (options as OrganismWorkerOptions) : undefined,
+      });
+    }
+    const refusal = appSettingsRefusal(members, (value) => value === UNRESOLVED);
+    if (refusal !== undefined) {
+      return `${componentLabel(component)}: ${refusal}`;
+    }
+  }
+  return undefined;
+});
+
+/**
  * The Container resources bound to the Worker `fqn`'s classes, each with the
  * class, found through the `hash` each Container binding records on the
  * Worker. A Container bound twice to one class counts once.
@@ -1349,8 +1378,9 @@ const publicHostnameRefusal = (props: Record<string, unknown>): string | undefin
 
 /**
  * Why organismd would refuse an App's `tailscale.tags`, or `undefined`.
+ * `prefix` names where the `tailscale` key is.
  */
-const tailscaleTagsRefusal = (props: Record<string, unknown>): string | undefined => {
+const tailscaleTagsRefusal = (props: Record<string, unknown>, prefix = ""): string | undefined => {
   const tailscale = props.tailscale;
   const tags =
     typeof tailscale === "object" && tailscale !== null
@@ -1360,15 +1390,46 @@ const tailscaleTagsRefusal = (props: Record<string, unknown>): string | undefine
     return undefined;
   }
   if (!Array.isArray(tags)) {
-    return "`tailscale.tags` must be a list of tags";
+    return `\`${prefix}tailscale.tags\` must be a list of tags`;
   }
   if (tags.length === 0) {
-    return "`tailscale.tags` must name at least one tag";
+    return `\`${prefix}tailscale.tags\` must name at least one tag`;
   }
   const bad = tags.find((tag) => tag !== UNRESOLVED && (typeof tag !== "string" || !TAG.test(tag)));
   return bad === undefined
     ? undefined
-    : `\`tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
+    : `\`${prefix}tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
+};
+
+/**
+ * Why an Organism can't apply a Worker's `organism` settings, or `undefined`
+ * when it can: each key must be one it knows, and its Service tags must be
+ * tags of a Service the Worker has. organismd checks the rest.
+ */
+const organismOptionsRefusal = (props: Cloudflare.WorkerProps): string | undefined => {
+  const options = props.organism as unknown;
+  if (options === undefined || options === UNRESOLVED) {
+    return undefined;
+  }
+  if (!isPlainData(options) || Array.isArray(options)) {
+    return "`organism` must be an object of settings";
+  }
+  const unknown = Object.keys(options).find(
+    (key) => !(OPTION_KEYS as readonly string[]).includes(key),
+  );
+  if (unknown !== undefined) {
+    return `\`organism.${unknown}\` is not a setting; use ${OPTION_KEYS.slice(0, -1).join(", ")} or ${OPTION_KEYS.at(-1)}`;
+  }
+  const refusal = tailscaleTagsRefusal(options as Record<string, unknown>, "organism.");
+  if (refusal !== undefined) {
+    return refusal;
+  }
+  const tailscale = (options as OrganismWorkerOptions).tailscale as unknown;
+  const tags = isPlainData(tailscale) ? (tailscale as { tags?: unknown }).tags : undefined;
+  const workersDev = props.workersDev as unknown;
+  return tags !== undefined && workersDev !== UNRESOLVED && !workersDevOf(props)
+    ? "`organism.tailscale.tags` tags the Worker's own Tailscale Service, which `workersDev: false` leaves it without"
+    : undefined;
 };
 
 /**
@@ -1400,6 +1461,10 @@ const workerRefusal = Effect.fn(function* (
   const selfUrls = selfUrlNames(rows);
   return (
     workerPropsRefusal(props as Cloudflare.WorkerProps) ??
+    organismOptionsRefusal(props as Cloudflare.WorkerProps) ??
+    (isSet(props.organism) && componentOf(stack, fqn)?.committer === undefined
+      ? "`organism` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one joined to several roots; set the App's own props"
+      : undefined) ??
     // Only a Worker its component deploys as its own App gets its own
     // exposure in its App's Commit, and so its own URL; an `Organism.App`
     // has `public.hostname`.
@@ -1471,6 +1536,7 @@ export const refuseUnsupported = Effect.fn(function* () {
     appWorkersRefusal(stack) ??
     workerServicesRefusal(stack) ??
     sharedClassRefusal(stack) ??
+    (yield* appSettingsSweep(stack)) ??
     regroupingRefusal(stack, yield* recordedWorkersOf(stack)) ??
     (yield* containerMemoryRefusal(stack));
   if (stackRefusal !== undefined) {
