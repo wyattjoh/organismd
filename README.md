@@ -70,7 +70,7 @@ By default every App's Nodes, `celld deploy` and celld operator commands hold or
 
 ```jsonc
 "storageCredentials": {
-  "mode": "prefix", // or "shared", the default; "bucketPerApp" is not supported yet
+  "mode": "prefix", // or "shared", the default, or "bucketPerApp" (below)
   "backend": "minio",
   // Optional: the admin identity that issues them. Unset, organismd uses its
   // own AWS_* credentials. The secret lives only in a 0600 file.
@@ -80,6 +80,21 @@ By default every App's Nodes, `celld deploy` and celld operator commands hold or
 ```
 
 Before an App's first Node starts, organismd creates a MinIO user and canned policy for it through MinIO's admin API (both named `organism-<16 hex>` from the Organism's id and the App's name), granting `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on `<bucket>/<app>/*` and `s3:ListBucket` on the bucket only for the `<app>/*` prefix. It then proves the key: it must write, read, list and delete inside the Prefix, and be refused writing `_organism/`, a sibling Prefix and the bucket root, and listing the whole bucket, a sibling Prefix and `_organism/`. An App whose key fails is not created (or, on restore, retried with the crash backoff), and the key is removed again. organismd stores the key encrypted to the secrets identity beside the App's Brokered secrets (`_organism/secrets/<app>/<created>/storage-credentials.age`), so a restart or a new lease holder reuses it; `prefix` mode therefore needs the `secrets` section. Deleting an App removes its user and policy after its Prefix. See [ADR 0015](docs/adr/0015-per-app-storage-credentials.md). The admin identity needs MinIO's `admin:CreateUser`, `admin:DeleteUser`, `admin:CreatePolicy`, `admin:DeletePolicy` and `admin:AttachUserOrGroupPolicy`.
+
+Cloudflare R2 can't confine a key to a prefix, so on R2 use `bucketPerApp`, which gives each App a bucket of its own and an API token that reaches only that bucket's objects:
+
+```jsonc
+"storageCredentials": {
+  "mode": "bucketPerApp",
+  "backend": "r2",
+  "accountId": "<your Cloudflare account id>",
+  // A 0600 file holding a Cloudflare API token with "Workers R2 Storage
+  // Write" and "Account API Tokens Write" on the account.
+  "apiTokenFile": "/run/secrets/organism-cloudflare-api-token"
+}
+```
+
+organismd's own `AWS_*` credentials (an R2 token's S3 credentials, with `endpoint` `https://<account id>.r2.cloudflarestorage.com` and `region` `auto`) must reach every bucket of the account, since organismd reads and deletes each App's bucket. Each App's bucket and token are named `organism-<16 hex>`; the App's Prefix lives in it under the App's name, and `_organism/` stays in organismd's bucket. The key is proved as in `prefix` mode: inside its bucket it must reach the Prefix, and in organismd's bucket it must be refused. Deleting an App empties and deletes its bucket, then deletes its token. Use `bucketPerApp` only for a new Organism: switching one that has Apps would strand their data in organismd's bucket.
 
 ## Join a tailnet
 

@@ -130,14 +130,24 @@ impl Bucket {
     /// the Prefix `app` never matches keys of a sibling Prefix such as
     /// `app-2`.
     pub async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
-        self.delete_under(&Path::from(prefix)).await
+        self.delete_under(Some(&Path::from(prefix))).await
     }
 
-    /// Deletes every object under `prefix`, as [`Bucket::delete_prefix`] does.
-    /// Completion requires strongly consistent LIST and HEAD: an empty
+    /// Deletes every object in the bucket, as [`Bucket::delete_prefix`]
+    /// does: only for a bucket of an App's own.
+    pub async fn delete_all(&self) -> anyhow::Result<usize> {
+        self.delete_under(None).await
+    }
+
+    /// Deletes every object under `prefix`, or in the whole bucket, as
+    /// [`Bucket::delete_prefix`] does. Completion requires strongly consistent LIST and HEAD: an empty
     /// listing on a weakly consistent store cannot prove the Prefix is empty.
     /// Key ordering is immaterial. See ADR 0007.
-    async fn delete_under(&self, prefix: &Path) -> anyhow::Result<usize> {
+    async fn delete_under(&self, prefix: Option<&Path>) -> anyhow::Result<usize> {
+        let what = prefix.map_or_else(
+            || "the bucket".to_string(),
+            |prefix| format!("Prefix {prefix}"),
+        );
         let mut deleted = 0;
         loop {
             // Start a fresh listing after each batch: a continuation token
@@ -146,7 +156,7 @@ impl Bucket {
             // Prefix (or mistake a failed listing for an empty one).
             let locations: Vec<_> = self
                 .store
-                .list(Some(prefix))
+                .list(prefix)
                 .map_ok(|meta| meta.location)
                 .take(DELETE_BATCH)
                 .try_collect()
@@ -162,7 +172,7 @@ impl Bucket {
             let progress = locations[0].clone();
             anyhow::ensure!(
                 self.size(progress.as_ref()).await?.is_some(),
-                "listing Prefix {prefix} did not advance after deletion: listed key {progress} is absent; retry cleanup"
+                "listing {what} did not advance after deletion: listed key {progress} is absent; retry cleanup"
             );
             let count = locations.len();
             let batch = futures::stream::iter(locations.into_iter().map(Ok)).boxed();
@@ -173,7 +183,7 @@ impl Bucket {
                     .await?;
                 anyhow::ensure!(
                     self.size(progress.as_ref()).await?.is_none(),
-                    "deleting Prefix {prefix} did not remove key {progress}; retry cleanup"
+                    "deleting {what} did not remove key {progress}; retry cleanup"
                 );
                 Ok(())
             })

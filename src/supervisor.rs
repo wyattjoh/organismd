@@ -1369,13 +1369,16 @@ impl Supervisor {
         let name = &tombstone.app.name;
         let cleared = async {
             remove_dir(&self.app_dir(name))?;
-            self.bucket
+            let credentials = self.celld.credentials();
+            (credentials.prefix_bucket(name, &self.bucket)?)
                 .delete_prefix(name)
                 .await
                 .with_context(|| format!("delete Prefix {name}"))?;
             // Only once the Prefix is gone, so a retry can still delete it;
             // the App's Nodes have stopped by now.
-            lease::guard(self.registry.fence(), self.celld.credentials().revoke(name)).await?;
+            let removed = credentials.remove_bucket(name, &self.bucket);
+            lease::guard(self.registry.fence(), removed).await?;
+            lease::guard(self.registry.fence(), credentials.revoke(name)).await?;
             // Under the broker's lock: a change that saw the App live has
             // landed by now, and every later one sees it deleting.
             let held = self.secrets.lock(name).await;
@@ -1801,9 +1804,11 @@ impl Supervisor {
             .with_context(|| format!("App {app} has no storage credentials issued yet"))
     }
 
-    /// The App's Fleet as celld names it: `<bucket>/<prefix>`.
+    /// The App's Fleet as celld names it: `<bucket>/<prefix>`, in the App's
+    /// own bucket when it has one.
     fn fleet_bucket(&self, app: &str) -> String {
-        format!("{}/{app}", self.bucket_name)
+        let bucket = self.celld.credentials().bucket(app);
+        format!("{}/{app}", bucket.as_deref().unwrap_or(&self.bucket_name))
     }
 
     fn app_dir(&self, app: &str) -> PathBuf {
