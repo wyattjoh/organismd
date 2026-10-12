@@ -58,6 +58,10 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
         .route("/apps/{name}/workers", get(app_workers))
         .route("/apps/{name}/celld", post(run_celld))
         .route(
+            "/apps/{name}/storage-credentials/rotate",
+            post(rotate_storage_credentials),
+        )
+        .route(
             "/artifacts",
             post(stage).layer(DefaultBodyLimit::max(MAX_ARTIFACT_BYTES)),
         )
@@ -369,6 +373,14 @@ async fn update_app(
     JsonBody(patch): JsonBody<Patch>,
 ) -> Response {
     respond(supervisor.update(&name, patch, claim).await)
+}
+
+async fn rotate_storage_credentials(
+    State(supervisor): State<Arc<Supervisor>>,
+    Path(name): Path<String>,
+    Leased(claim): Leased,
+) -> Response {
+    respond(supervisor.rotate_storage_credentials(&name, claim).await)
 }
 
 async fn delete_app(

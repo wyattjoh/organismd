@@ -34,6 +34,17 @@ pub trait CredentialBackend: Send + Sync {
     async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()>;
     /// Revokes whatever App `app` was issued; Ok when it holds nothing.
     async fn revoke(&self, app: &str) -> anyhow::Result<()>;
+    /// Issues App `app` credentials beside `current`, which keep working
+    /// until [`CredentialBackend::revoke_key`] revokes them, so its Nodes
+    /// can Roll from one to the other.
+    async fn rotate(&self, _app: &str, _current: &Credentials) -> anyhow::Result<Credentials> {
+        anyhow::bail!("this store can't rotate an App's storage credentials")
+    }
+    /// Revokes only `credentials`, one of those App `app` was issued,
+    /// leaving the others working; Ok when they are already gone.
+    async fn revoke_key(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
+        anyhow::bail!("this store can't revoke one of an App's storage credentials")
+    }
 }
 
 /// `shared`: every App holds organismd's own credentials, as before
@@ -60,8 +71,9 @@ impl CredentialBackend for Shared {
 /// `prefix` on MinIO: a user and a canned policy per App, both named
 /// `organism-<16 hex>` from the Organism's id and the App's name, so a
 /// restarted daemon finds what it issued and two Organisms sharing a MinIO
-/// never collide. The secret is new at each issue and lives only in
-/// memory.
+/// never collide. A rotation alternates between that user and a second one,
+/// `organism-<16 hex>-1`, under the same policy, so revoking the App never
+/// has to list what it was issued. The secret is new at each issue.
 struct MinioPrefix {
     admin: minio::Admin,
     config: Config,
@@ -75,23 +87,38 @@ impl MinioPrefix {
             &token::hex(&Sha256::digest(id.as_bytes()))[..16]
         )
     }
+
+    /// The App's two users: the one [`CredentialBackend::issue`] creates,
+    /// and the one a rotation alternates with.
+    fn users(&self, app: &str) -> [String; 2] {
+        let name = self.name(app);
+        let other = format!("{name}-1");
+        [name, other]
+    }
+
+    /// Gives the App's user `user` a new secret and the App's policy.
+    async fn put_key(&self, app: &str, user: String) -> anyhow::Result<Credentials> {
+        let policy = self.name(app);
+        let secret = token::hex(&token::random::<20>()?);
+        self.admin
+            .put_policy(&policy, &prefix_policy(&self.config.bucket, app))
+            .await?;
+        self.admin.put_user(&user, &secret).await?;
+        self.admin.attach_policy(&user, &policy).await?;
+        Ok(Credentials {
+            access_key_id: user,
+            secret_access_key: secret,
+            session_token: None,
+        })
+    }
 }
 
 #[async_trait]
 impl CredentialBackend for MinioPrefix {
     async fn issue(&self, app: &str) -> anyhow::Result<Credentials> {
-        let name = self.name(app);
-        let secret = token::hex(&token::random::<20>()?);
-        self.admin
-            .put_policy(&name, &prefix_policy(&self.config.bucket, app))
-            .await?;
-        self.admin.put_user(&name, &secret).await?;
-        self.admin.attach_policy(&name, &name).await?;
-        Ok(Credentials {
-            access_key_id: name,
-            secret_access_key: secret,
-            session_token: None,
-        })
+        let [user, other] = self.users(app);
+        self.admin.remove_user(&other).await?;
+        self.put_key(app, user).await
     }
 
     async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
@@ -100,9 +127,29 @@ impl CredentialBackend for MinioPrefix {
     }
 
     async fn revoke(&self, app: &str) -> anyhow::Result<()> {
-        let name = self.name(app);
-        self.admin.remove_user(&name).await?;
-        self.admin.remove_policy(&name).await
+        for user in self.users(app) {
+            self.admin.remove_user(&user).await?;
+        }
+        self.admin.remove_policy(&self.name(app)).await
+    }
+
+    async fn rotate(&self, app: &str, current: &Credentials) -> anyhow::Result<Credentials> {
+        let [user, other] = self.users(app);
+        let next = if current.access_key_id == user {
+            other
+        } else {
+            user
+        };
+        self.put_key(app, next).await
+    }
+
+    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let user = &credentials.access_key_id;
+        anyhow::ensure!(
+            self.users(app).contains(user),
+            "MinIO user {user} is not one of App {app}'s"
+        );
+        self.admin.remove_user(user).await
     }
 }
 
@@ -266,6 +313,75 @@ impl AppCredentials {
             .revoke(app)
             .await
             .with_context(|| format!("revoke App {app}'s storage credentials"))
+    }
+
+    /// Whether Apps hold credentials of their own to rotate; `shared` hands
+    /// them organismd's.
+    pub fn rotates(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    /// Issues and proves new credentials for App `app`, incarnation
+    /// `created`, beside those it holds, and holds and stores them in their
+    /// place, so its next Node runs on them. Returns the old ones, which
+    /// keep working until [`AppCredentials::retire`] or
+    /// [`AppCredentials::restore`].
+    pub async fn rotate(&self, app: &str, created: u64) -> anyhow::Result<Credentials> {
+        let old = self.ensure(app, created).await?;
+        let _changing = self.changing.lock().await;
+        let vault = self
+            .vault
+            .as_ref()
+            .context("shared credentials aren't rotated")?;
+        let new = self
+            .backend
+            .rotate(app, &old)
+            .await
+            .with_context(|| format!("issue App {app} new storage credentials"))?;
+        let kept = async {
+            self.backend.probe(app, &new).await?;
+            vault.save(app, created, &new).await
+        }
+        .await;
+        if let Err(error) = kept {
+            if let Err(revoke) = self.backend.revoke_key(app, &new).await {
+                eprintln!(
+                    "organismd: could not revoke App {app}'s new storage credentials after the rotation failed: {revoke:#}"
+                );
+            }
+            return Err(error);
+        }
+        (self.issued.lock().unwrap()).insert(app.to_string(), (created, new));
+        Ok(old)
+    }
+
+    /// Revokes `old`, the credentials App `app` held before a rotation,
+    /// once no Node holds them.
+    pub async fn retire(&self, app: &str, old: &Credentials) -> anyhow::Result<()> {
+        self.backend
+            .revoke_key(app, old)
+            .await
+            .with_context(|| format!("revoke App {app}'s old storage credentials"))
+    }
+
+    /// Puts App `app`, incarnation `created`, back on `old` after a
+    /// rotation whose Roll failed, and revokes the credentials it rotated
+    /// to.
+    pub async fn restore(&self, app: &str, created: u64, old: &Credentials) -> anyhow::Result<()> {
+        let _changing = self.changing.lock().await;
+        let vault = self
+            .vault
+            .as_ref()
+            .context("shared credentials aren't rotated")?;
+        vault.save(app, created, old).await?;
+        let new = (self.issued.lock().unwrap()).insert(app.to_string(), (created, old.clone()));
+        let Some((_, new)) = new.filter(|(_, new)| new.access_key_id != old.access_key_id) else {
+            return Ok(());
+        };
+        self.backend
+            .revoke_key(app, &new)
+            .await
+            .with_context(|| format!("revoke App {app}'s unused new storage credentials"))
     }
 }
 

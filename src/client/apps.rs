@@ -36,6 +36,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Issue an App new storage credentials, Roll it onto them, then revoke
+    /// its old ones.
+    RotateStorageCredentials {
+        name: String,
+        /// Print the App as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Permanently delete an App, its Prefix, and all its persistent data.
     Delete {
         name: String,
@@ -152,6 +160,18 @@ pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::
                     None => error,
                 }
             })?;
+            print_app(&body, json)
+        }
+        Command::RotateStorageCredentials { name, json } => {
+            let path = format!("{}/storage-credentials/rotate", app_path(&name));
+            let body = request(socket, timeout, Method::POST, &path, None)
+                .await
+                .map_err(|error| match error.downcast_ref::<tokio::time::error::Elapsed>() {
+                    Some(_) => error.context(format!(
+                        "organismd may still be rotating the credentials; see `organismctl app show {name}` for its Roll, or raise --timeout-seconds above celld.rollTimeoutSeconds"
+                    )),
+                    None => error,
+                })?;
             print_app(&body, json)
         }
         Command::Delete { name, yes } => delete(socket, timeout, &name, yes).await,

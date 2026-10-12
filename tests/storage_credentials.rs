@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, KeyAccess, TestBucket, greeter, process_environ, wait_until,
+    Daemon, DaemonConfig, Harness, KeyAccess, TestBucket, free_blocks, greeter, process_environ,
+    wait_until,
 };
 use serde_json::{Value, json};
 
@@ -120,6 +121,169 @@ fn each_apps_node_holds_a_key_that_reaches_only_its_own_prefix() {
         .collect();
     assert_eq!(left, [other], "the deleted App's key is revoked");
     assert_eq!(daemon.app_get("shop-2", "/"), (200, "howdy".into()));
+}
+
+#[test]
+fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let (access, secret, _) = node_key(&daemon, "shop");
+    assert_eq!(bucket.keys("_organism/secrets/shop").len(), 1);
+
+    // MinIO's admin API can't remove the App's user: the delete fails after
+    // the Prefix is gone, and its cleanup retries.
+    proxy.refuse_matching(Some("/minio/admin/v3/remove-user"));
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("revoke App shop's storage credentials")),
+        "{body}"
+    );
+    assert!(
+        bucket.keys("shop").is_empty(),
+        "the Prefix is deleted first"
+    );
+    assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/still-here"));
+
+    proxy.refuse_matching(None);
+    wait_until("the delete's retry", Duration::from_secs(60), || {
+        let (status, _) = daemon.request("GET", "/apps/shop", None);
+        (status == 404).then_some(())
+    });
+    assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-delete"));
+    assert!(bucket.scoped_users().is_empty(), "the key is revoked");
+    assert_eq!(
+        bucket.keys("_organism/secrets/shop"),
+        Vec::<String>::new(),
+        "no stored key remains"
+    );
+}
+
+#[test]
+fn a_rotation_rolls_the_app_onto_a_new_key_and_revokes_the_old() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let data = tempfile::TempDir::new().unwrap();
+    let identity = identity();
+    let config = || DaemonConfig {
+        data_dir: Some(data.path().to_path_buf()),
+        storage_credentials: prefix_mode(),
+        secrets_identity: Some(identity.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let (access, secret, _) = node_key(&daemon, "shop");
+
+    let output = daemon.organismctl(&["app", "rotate-storage-credentials", "shop", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        daemon.logs()
+    );
+    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(view["nodes"][0]["generation"], 1, "{view}");
+    let (rotated, rotated_secret, _) = node_key(&daemon, "shop");
+    assert_ne!(rotated_secret, secret);
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
+    assert!(bucket.allows(
+        &rotated,
+        &rotated_secret,
+        KeyAccess::Read,
+        "shop/deploy/current.json"
+    ));
+    assert!(!bucket.allows(
+        &access,
+        &secret,
+        KeyAccess::Read,
+        "shop/deploy/current.json"
+    ));
+    let users: Vec<_> = (bucket.scoped_users().into_iter())
+        .map(|(user, _)| user)
+        .collect();
+    assert_eq!(users, [rotated], "only the new key is left");
+
+    // A Commit, and a restarted daemon, run on the new key.
+    daemon.commit_artifact("shop", greeter("hello again"));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello again".into()));
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config());
+    wait_until("the restored App to serve", Duration::from_secs(60), || {
+        Some(daemon.app_get("shop", "/")).filter(|(status, _)| *status == 200)
+    });
+    assert_eq!(node_key(&daemon, "shop").1, rotated_secret);
+}
+
+#[test]
+fn a_rotation_whose_roll_fails_leaves_the_app_on_its_old_key() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let port = free_blocks(1);
+    // Something else holds the block's slot B, which the Roll's Node needs.
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", port + 2)).unwrap();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            port_range: Some((port, port + 3)),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let (access, secret, _) = node_key(&daemon, "shop");
+
+    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(status, 409, "{body}\n{}", daemon.logs());
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("Roll to Node 1 failed")),
+        "{body}"
+    );
+    assert_eq!(node_key(&daemon, "shop").1, secret);
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
+    assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-the-roll"));
+    let users: Vec<_> = (bucket.scoped_users().into_iter())
+        .map(|(user, _)| user)
+        .collect();
+    assert_eq!(users, [access], "the new key is revoked");
+    // A Commit still runs on the old key.
+    daemon.commit_artifact("shop", greeter("hello again"));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello again".into()));
+}
+
+#[test]
+fn shared_mode_has_no_key_to_rotate() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, None);
+    daemon.create_app("shop");
+    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("shared")),
+        "{body}"
+    );
 }
 
 #[test]
