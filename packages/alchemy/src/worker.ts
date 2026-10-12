@@ -65,6 +65,7 @@ import {
   workersDevOf,
 } from "./component.ts";
 import { defaultScriptName } from "./name.ts";
+import { tagsRefusal } from "./settings.ts";
 import { selfUrlNames, selfUrlOf, selfUrlRefusal, withoutSelfUrls } from "./url.ts";
 
 /**
@@ -339,6 +340,7 @@ const othersOf = Effect.fn(function* (
       workersDev: attributes.organism?.workersDev ?? true,
       hostnames: attributes.organism?.public?.hostnames ?? [],
       crons: attributes.crons ?? [],
+      options: attributes.organism?.options,
       own: namedApp(attributes.organism, apps.get(member)),
     });
   }
@@ -516,8 +518,8 @@ export const WorkerLive = () =>
     Cloudflare.Worker,
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
-      // Read once per command, and only by a Worker with a `domain` or one
-      // binding its own URL.
+      // Read once per command, and only by a Worker with a `domain`, Service
+      // tags, or a binding to its own URL.
       const status = yield* Effect.cached(client.status());
       // For the deletes of one command: the Workers whose delete began, the
       // App each member is in as the Worker Committing it last recorded, and
@@ -527,8 +529,9 @@ export const WorkerLive = () =>
       const deletedApps = new Set<string>();
       /**
        * Refuses a `domain` the Organism can't serve, one without its public
-       * endpoint or a hostname that isn't one label under its domains, and
-       * a `Worker.URL` the Organism gives no URL of the Worker's own.
+       * endpoint or a hostname that isn't one label under its domains, a
+       * `Worker.URL` the Organism gives no URL of the Worker's own, and
+       * Service tags on an Organism without Tailscale.
        */
       const validateUrls = Effect.fn(function* (
         fqn: string,
@@ -542,6 +545,10 @@ export const WorkerLive = () =>
         const names = selfUrlNames(rows);
         if (names.length > 0) {
           yield* refuseIf(fqn, selfUrlRefusal(names, props, yield* status));
+        }
+        const tags = props.organism?.tailscale?.tags;
+        if (tags !== undefined) {
+          yield* refuseIf(fqn, tagsRefusal(tags, yield* status));
         }
       });
       /**
@@ -731,6 +738,7 @@ export const WorkerLive = () =>
                     workersDev: workersDevOf(props),
                     hostnames: hostnamesOf(props.domain),
                     crons: attributes.crons ?? [],
+                    options: props.organism,
                     own: previous,
                   },
                 },
@@ -744,6 +752,7 @@ export const WorkerLive = () =>
                   artifact,
                   workersDev: workersDevOf(props),
                   hostnames: hostnamesOf(props.domain),
+                  options: props.organism,
                 },
                 others,
                 previous,
