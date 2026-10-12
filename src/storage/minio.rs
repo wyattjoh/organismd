@@ -16,7 +16,7 @@ use crate::config::Credentials;
 use crate::token;
 
 /// RFC 3986's unreserved characters stay as they are; SigV4 encodes the rest.
-const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+pub(super) const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
     .remove(b'.')
@@ -193,20 +193,20 @@ fn absent_ok(result: anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
-struct SignedRequest<'a> {
-    method: &'a str,
-    path: &'a str,
+pub(super) struct SignedRequest<'a> {
+    pub(super) method: &'a str,
+    pub(super) path: &'a str,
     /// Already canonical: encoded and sorted.
-    query: &'a str,
-    host: &'a str,
-    body: &'a [u8],
-    region: &'a str,
-    credentials: &'a Credentials,
+    pub(super) query: &'a str,
+    pub(super) host: &'a str,
+    pub(super) body: &'a [u8],
+    pub(super) region: &'a str,
+    pub(super) credentials: &'a Credentials,
 }
 
 /// The headers that sign `request` with AWS Signature Version 4 for S3,
 /// as MinIO's admin API checks them.
-fn sign(request: &SignedRequest<'_>, now: SystemTime) -> Vec<(&'static str, String)> {
+pub(super) fn sign(request: &SignedRequest<'_>, now: SystemTime) -> Vec<(&'static str, String)> {
     let (date, stamp) = amz_date(now);
     let payload = token::hex(&Sha256::digest(request.body));
     let mut headers = vec![

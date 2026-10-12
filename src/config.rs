@@ -90,6 +90,8 @@ pub enum StorageMode {
 pub enum StorageBackend {
     /// MinIO's admin API: a user and a canned policy per App.
     Minio,
+    /// SeaweedFS's embedded IAM API: a user with an inline policy per App.
+    Seaweedfs,
 }
 
 impl StorageCredentialsConfig {
@@ -106,6 +108,9 @@ impl StorageCredentialsConfig {
             ),
             (StorageMode::Prefix, Some(StorageBackend::Minio)) if endpoint.is_none() => bail!(
                 "storageCredentials.backend: minio needs endpoint, the MinIO server whose admin API issues credentials"
+            ),
+            (StorageMode::Prefix, Some(StorageBackend::Seaweedfs)) if endpoint.is_none() => bail!(
+                "storageCredentials.backend: seaweedfs needs endpoint, the SeaweedFS S3 gateway whose embedded IAM API issues credentials"
             ),
             _ => {}
         }
@@ -1244,6 +1249,23 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.starts_with("storageCredentials.backend: "), "{error}");
+        let seaweedfs = r#"{ "mode": "prefix", "backend": "seaweedfs" }"#;
+        assert_eq!(
+            Config::parse(&with(seaweedfs))
+                .unwrap()
+                .storage_credentials
+                .unwrap()
+                .backend,
+            Some(StorageBackend::Seaweedfs)
+        );
+        let error =
+            Config::parse(&with(seaweedfs).replace(r#""endpoint": "http://127.0.0.1:9000","#, ""))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.starts_with("storageCredentials.backend: seaweedfs needs endpoint"),
+            "{error}"
+        );
         // Issued credentials are kept encrypted to the secrets identity.
         let error = Config::parse(&VALID.replace(
             "\"budget\"",

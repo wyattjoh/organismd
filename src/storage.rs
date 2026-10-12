@@ -7,6 +7,7 @@
 //! own.
 
 mod minio;
+mod seaweedfs;
 
 use std::collections::HashMap;
 
@@ -69,12 +70,18 @@ struct MinioPrefix {
 
 impl MinioPrefix {
     fn name(&self, app: &str) -> String {
-        let id = format!("{}\n{app}", self.config.organism_id());
-        format!(
-            "organism-{}",
-            &token::hex(&Sha256::digest(id.as_bytes()))[..16]
-        )
+        scoped_name(&self.config, app)
     }
+}
+
+/// The name of the user App `app` is issued as: `organism-<16 hex>` from
+/// the Organism's id and the App's name.
+fn scoped_name(config: &Config, app: &str) -> String {
+    let id = format!("{}\n{app}", config.organism_id());
+    format!(
+        "organism-{}",
+        &token::hex(&Sha256::digest(id.as_bytes()))[..16]
+    )
 }
 
 #[async_trait]
@@ -180,6 +187,9 @@ impl AppCredentials {
                     config: config.clone(),
                 })
             }
+            (StorageMode::Prefix, Some(StorageBackend::Seaweedfs)) => Box::new(
+                seaweedfs::Prefix::new(config, admin_credentials(&settings, own)?)?,
+            ),
             (StorageMode::Shared, _) => Box::new(Shared {
                 credentials: own.clone(),
             }),
