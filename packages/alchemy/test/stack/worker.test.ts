@@ -10,6 +10,7 @@ import {
   attributes,
   expectSuccess,
   fetchApp,
+  fixture,
   fetchHost,
   keys,
   pingapRoutes,
@@ -255,6 +256,134 @@ describe("a lone Worker with a domain", () => {
       expect(run.exitCode).not.toBe(0);
       expect(run.output).toContain(
         "Worker Web: `domain`: shop.example.com is not one label under a public domain of this Organism (example.test)",
+      );
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+// The Worker's own URL, which `Cloudflare.Worker.URL` binds before the build.
+const selfUrlWorker = `
+export default {
+  fetch(_request, env) {
+    return new Response(env.PUBLIC_URL);
+  },
+};
+`;
+
+describe("a lone Worker binding Worker.URL", () => {
+  const web = stack({
+    "alchemy.run.ts": loneSource("env: { PUBLIC_URL: Cloudflare.Worker.URL },"),
+    "worker.ts": selfUrlWorker,
+  });
+  afterAll(() => web.dispose(), DEPLOY_TIMEOUT);
+
+  if (!tailscaleEnabled) {
+    test(
+      "is refused before anything is deployed on an Organism that gives it no URL",
+      async () => {
+        // A new Worker whose \`env\` holds \`Worker.URL\`, an Effect, gets no
+        // plan-time \`read\` from Alchemy, so its reconcile refuses it.
+        const run = await web.deploy();
+        expect(run.exitCode).not.toBe(0);
+        expect(run.output).toContain(
+          "Worker Web: `Worker.URL` (PUBLIC_URL) needs a URL of the Worker's own, and this Organism runs no Tailscale",
+        );
+        expect((await attributes(web.stage, "Web"))?.organism).toBeUndefined();
+      },
+      DEPLOY_TIMEOUT,
+    );
+    return;
+  }
+
+  let app = "";
+
+  test(
+    "reads its own Service URL",
+    async () => {
+      expectSuccess("alchemy deploy", await web.deploy());
+      app = (await attributes(web.stage, "Web")).workerName;
+      expect((await attributes(web.stage, "Web")).url).toBe(`https://${app}.${SUFFIX}`);
+      expect(await fetchApp(app)).toEqual({ status: 200, body: `https://${app}.${SUFFIX}` });
+      const plan = await web.plan();
+      expectSuccess("alchemy plan", plan);
+      expect(plan.output).toContain("Plan: no changes");
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "reads its public hostname once it has a domain",
+    async () => {
+      const hostname = `${unique("self")}.${DOMAIN}`;
+      web.write(
+        "alchemy.run.ts",
+        loneSource(
+          `env: { PUBLIC_URL: Cloudflare.Worker.URL }, domain: ${JSON.stringify(hostname)},`,
+        ),
+      );
+      expectSuccess("alchemy deploy", await web.deploy());
+      expect(await fetchApp(app)).toEqual({ status: 200, body: `https://${hostname}` });
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "is refused at plan time with no URL of its own",
+    async () => {
+      web.write(
+        "alchemy.run.ts",
+        loneSource("env: { PUBLIC_URL: Cloudflare.Worker.URL }, workersDev: false,"),
+      );
+      const run = await web.plan();
+      expect(run.exitCode).not.toBe(0);
+      expect(run.output).toContain(
+        "Worker Web: `Worker.URL` (PUBLIC_URL) needs a URL of the Worker's own; leave `workersDev` on or set a `domain`",
+      );
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("an Effect-native Worker yielding Worker.URL", () => {
+  const web = stack({
+    "alchemy.run.ts": `
+import * as Alchemy from "alchemy";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+import Web from "./worker.ts";
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const web = yield* Web;
+    return { url: web.url };
+  }),
+);
+`,
+    "worker.ts": fixture("self-url-effect-worker.ts"),
+  });
+  afterAll(() => web.dispose(), DEPLOY_TIMEOUT);
+
+  test.skipIf(!tailscaleEnabled)(
+    "reads its own URL at request time",
+    async () => {
+      expectSuccess("alchemy deploy", await web.deploy());
+      const app = (await attributes(web.stage, "Web")).workerName;
+      expect((await outputs(web.stage)).url).toBe(`https://${app}.${SUFFIX}`);
+      expect(await fetchApp(app)).toEqual({ status: 200, body: `https://${app}.${SUFFIX}` });
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test.skipIf(tailscaleEnabled)(
+    "is refused at plan time on an Organism that gives it no URL",
+    async () => {
+      const run = await web.plan();
+      expect(run.exitCode).not.toBe(0);
+      expect(run.output).toContain(
+        "Worker Web: `Worker.URL` (WORKER_URL) needs a URL of the Worker's own, and this Organism runs no Tailscale",
       );
     },
     DEPLOY_TIMEOUT,

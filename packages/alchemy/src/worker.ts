@@ -63,6 +63,7 @@ import {
   workersDevOf,
 } from "./component.ts";
 import { defaultScriptName } from "./name.ts";
+import { selfUrlNames, selfUrlOf, selfUrlRefusal, withoutSelfUrls } from "./url.ts";
 
 /**
  * The Worker's attributes, with the Brokered secrets its App stores with
@@ -416,8 +417,9 @@ export const consumersWithin = (fqn: string, script: string, within: Duration.In
 
 /**
  * The Worker built with its translated bindings, Queue Consumers, env
- * vars, and static assets, which are read afresh each time. Its digest
- * covers its secrets too, which the Artifact leaves out.
+ * vars (each `Worker.URL` holding `selfUrl`), and static assets, which are
+ * read afresh each time. Its digest covers its secrets too, which the
+ * Artifact leaves out.
  */
 const buildWithBindings = Effect.fn(function* (
   fqn: string,
@@ -425,8 +427,9 @@ const buildWithBindings = Effect.fn(function* (
   rows: readonly BindingRow[],
   script: string | undefined,
   consumers: readonly Record<string, unknown>[],
+  selfUrl: string | undefined,
 ) {
-  const env = workerEnv(props.env, rows);
+  const env = workerEnv(props.env, rows, selfUrl);
   const configured = withConfig(yield* build(fqn, props, rows), {
     ...bindingConfig(rows, script, consumers),
     ...envConfig(env),
@@ -498,17 +501,40 @@ export const WorkerLive = () =>
     Cloudflare.Worker,
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
-      // Read once per command, and only by a Worker with a `domain`.
+      // Read once per command, and only by a Worker with a `domain` or one
+      // binding its own URL.
       const status = yield* Effect.cached(client.status());
       /**
-       * Refuses a `domain` the Organism can't serve: one without its public
-       * endpoint, or a hostname that isn't one label under its domains.
+       * Refuses a `domain` the Organism can't serve, one without its public
+       * endpoint or a hostname that isn't one label under its domains, and
+       * a `Worker.URL` the Organism gives no URL of the Worker's own.
        */
-      const validateHostnames = Effect.fn(function* (fqn: string, props: Props) {
+      const validateUrls = Effect.fn(function* (
+        fqn: string,
+        props: Props,
+        rows: readonly BindingRow[],
+      ) {
         const hostnames = hostnamesOf(props.domain);
         if (hostnames.length > 0) {
           yield* refuseIf(fqn, hostnamesRefusal(hostnames, yield* status));
         }
+        const names = selfUrlNames(rows);
+        if (names.length > 0) {
+          yield* refuseIf(fqn, selfUrlRefusal(names, props, yield* status));
+        }
+      });
+      /**
+       * The URL the Worker's `Worker.URL` bindings hold, known before the
+       * build, or `undefined` when it binds none.
+       */
+      const selfUrlFor = Effect.fn(function* (
+        props: Props,
+        rows: readonly BindingRow[],
+        script: string,
+      ) {
+        return selfUrlNames(rows).length === 0
+          ? undefined
+          : selfUrlOf(props, script, yield* status);
       });
       return {
         stables: ["workerId", "workerName", "accountId"],
@@ -531,7 +557,7 @@ export const WorkerLive = () =>
           const rows = (stack.bindings[fqn] ?? []) as BindingRow[];
           const script = yield* scriptName(id, instanceId, props, output);
           yield* validate(fqn, props, rows, script, classesOf(output));
-          yield* validateHostnames(fqn, props);
+          yield* validateUrls(fqn, props, rows);
           const built = yield* build(fqn, props, rows);
           const site = props.assets === undefined ? undefined : yield* readSiteAssets(props.assets);
           yield* validateImages(
@@ -547,7 +573,9 @@ export const WorkerLive = () =>
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
           yield* refuseUnsupported();
           const rows = newBindings as BindingRow[];
-          if (!isResolved(news)) {
+          // A `Worker.URL` in `env` is an Effect the plan never resolves; its
+          // binding data carries it.
+          if (!isResolved(withoutSelfUrls(news as Props))) {
             yield* refuseIf(
               fqn,
               refusalOf(rows, {
@@ -560,7 +588,7 @@ export const WorkerLive = () =>
           const props = news as Props;
           const script = yield* knownScriptName(id, instanceId, props, output);
           yield* validate(fqn, props, rows, script, classesOf(output));
-          yield* validateHostnames(fqn, props);
+          yield* validateUrls(fqn, props, rows);
           // A Container whose settings aren't known yet changes the Worker
           // once they are.
           if (!isResolved(newBindings) || pendingContainers(rows).length > 0) {
@@ -572,7 +600,14 @@ export const WorkerLive = () =>
           if (consumers === undefined) {
             return UPDATE;
           }
-          const built = yield* buildWithBindings(fqn, props, rows, script, consumers);
+          const built = yield* buildWithBindings(
+            fqn,
+            props,
+            rows,
+            script,
+            consumers,
+            yield* selfUrlFor(props, rows, script),
+          );
           yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
           if (ownAppOf(output) === undefined) {
@@ -607,7 +642,7 @@ export const WorkerLive = () =>
           // The plan checked these already; nothing unsupported is staged
           // even if a binding changed after planning.
           yield* validate(fqn, props, rows, name, classesOf(output));
-          yield* validateHostnames(fqn, props);
+          yield* validateUrls(fqn, props, rows);
           const secrets = workerEnv(props.env, rows).secrets;
           const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
           if (consumers === undefined) {
@@ -616,7 +651,14 @@ export const WorkerLive = () =>
               `the Queues its Queue Consumers name were not all known within ${Duration.format(QUEUE_WAIT)}`,
             );
           }
-          const built = yield* buildWithBindings(fqn, props, rows, name, consumers);
+          const built = yield* buildWithBindings(
+            fqn,
+            props,
+            rows,
+            name,
+            consumers,
+            yield* selfUrlFor(props, rows, name),
+          );
           yield* validateImages(fqn, built.artifact, rows);
           // A Container precreated while its settings waited on another
           // resource carries none yet. Nothing is staged for it; Alchemy

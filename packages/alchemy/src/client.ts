@@ -118,6 +118,11 @@ export type Status = {
    * public hostname is one label under.
    */
   public?: { enabled: boolean; domains: string[] } | undefined;
+  /**
+   * The Organism's own tailnet node: whether organismd runs it, and the
+   * tailnet's MagicDNS suffix once the node has read it.
+   */
+  tailscale?: { enabled: boolean; magicDnsSuffix?: string | null | undefined } | undefined;
 };
 
 /**

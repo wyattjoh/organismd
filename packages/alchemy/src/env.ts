@@ -14,6 +14,7 @@ import {
 } from "./bindings.ts";
 import type { Built } from "./build.ts";
 import { JSON_VAR_PREFIX, RESERVED_PREFIX, SECRET_NAMES_VAR } from "./runtime.ts";
+import { SELF_URL } from "./url.ts";
 
 /**
  * A Worker's env values, by kind.
@@ -64,16 +65,18 @@ const classify = (env: WorkerEnv, name: string, value: unknown) => {
  * The Worker's env values: the `plain_text`, `secret_text` and `json`
  * bindings its binding data records, then its `env` prop merged with the
  * `env` its bindings contribute, skipping any name a binding already has
- * (such as a resource bound through `env`). Values not resolved yet are left
- * out.
+ * (such as a resource bound through `env`). Each `Worker.URL` binding is a
+ * plain var holding `selfUrl`. Values not resolved yet are left out.
  *
  * @param env - The Worker's `env` prop.
  * @param rows - The Worker's binding data.
+ * @param selfUrl - The Worker's own URL (`url.ts`), when known.
  * @returns The env values by kind.
  */
 export const workerEnv = (
   env: Record<string, unknown> | undefined,
   rows: readonly BindingRow[],
+  selfUrl?: string,
 ): WorkerEnv => {
   const result: WorkerEnv = { plain: {}, json: {}, secrets: {} };
   const named = new Set<string>();
@@ -82,6 +85,12 @@ export const workerEnv = (
       continue;
     }
     named.add(item.name);
+    if (item.type === SELF_URL) {
+      if (selfUrl !== undefined) {
+        result.plain[item.name] = selfUrl;
+      }
+      continue;
+    }
     if (!ENV_BINDING_TYPES.has(item.type)) {
       continue;
     }
