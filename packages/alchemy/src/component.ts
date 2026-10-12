@@ -1,36 +1,29 @@
 // Workers as their own App: the Workers a stack joins through service
-// bindings, a component (`componentOf` in `checks.ts`), are one App, as a
+// bindings, a component (`componentOf` in `graph.ts`), are one App, as a
 // Cloudflare Worker and the Workers it binds share one account. The App is
 // named once, after its anchor's script name, and keeps that name, which
 // every member records. Each member's provider stages its Artifact; a
 // component's root, which reconciles after every Worker it binds, creates
-// the App and Commits every member at once, each under its own script with
-// its own exposure, behind a router when there is more than one. With
-// several roots, those a deploy reconciles meet and one Commits for all
-// (`coordinator.ts`). A member
-// removed from the stack is left out of the next Commit; the last member's
-// delete deletes the App (`worker.ts`).
+// the App, owned by its anchor, and Commits every member at once, each under
+// its own script with its own exposure, behind a router when there is more
+// than one. With several roots, those a deploy reconciles meet and one
+// Commits for all (`coordinator.ts`). A member removed from the stack is
+// left out of the next Commit; the last member's delete deletes the App
+// (`worker.ts`).
 import { AdoptPolicy } from "alchemy/AdoptPolicy";
 import { AlchemyContext } from "alchemy/AlchemyContext";
 import type * as Cloudflare from "alchemy/Cloudflare";
 import type * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import {
-  AppConflictError,
-  type AppService,
-  createBody,
-  oneServiceOf,
-  ownerOf,
-  serviceNotice,
-  settledView,
-} from "./app.ts";
 import { UnsupportedWorkerError } from "./checks.ts";
 import type * as Client from "./client.ts";
 import { type Committed, commitWorkers } from "./commit.ts";
 import { routerArtifact } from "./router.ts";
+import { type AppService, oneServiceOf, serviceNotice, settledView } from "./service.ts";
 import {
   type AppSettings,
   appSettingsOf,
@@ -40,6 +33,36 @@ import {
   settingsChanged,
 } from "./settings.ts";
 import { hostnamesOf, workersDevOf } from "./url.ts";
+
+/**
+ * The App's configuration was refused, such as a pinned name a live App
+ * already has.
+ */
+export class AppConflictError extends Data.TaggedError("AppConflictError")<{
+  readonly message: string;
+}> {}
+
+/**
+ * The body of the `POST /apps` that creates the App `name` with its
+ * members' App-wide `settings`. organismd refuses fields it doesn't know, so
+ * unset settings are left out.
+ */
+export const createBody = (name: string, owner: string, settings: AppSettings) => ({
+  name,
+  owner,
+  ...(settings.memoryMb === undefined ? {} : { memoryMb: settings.memoryMb }),
+  ...(settings.placementWeight === undefined ? {} : { placementWeight: settings.placementWeight }),
+  ...(Object.keys(settings.nodeEnv).length === 0 ? {} : { env: settings.nodeEnv }),
+});
+
+/**
+ * The tag an App records as its owner: the Alchemy resource instance that
+ * created it. A create whose response was lost finds its App again by it.
+ */
+export const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
+  const stack = yield* Stack;
+  return `alchemy:${stack.name}/${stack.stage}/${fqn}/${instanceId}`;
+});
 
 /**
  * What a Worker deployed to an Organism as a member of its own App reports
@@ -173,34 +196,6 @@ export type Member = {
   own: OwnApp | undefined;
 };
 
-export { hostnamesOf, workersDevOf };
-
-/**
- * Why the Organism `status` describes can't serve `hostnames`, or
- * `undefined` when it can: each must be exactly one label under one of its
- * public domains, which their wildcard DNS records and certificates cover.
- */
-export const hostnamesRefusal = (
-  hostnames: readonly string[],
-  status: Pick<Client.Status, "public">,
-): string | undefined => {
-  if (hostnames.length === 0) {
-    return undefined;
-  }
-  const domains = status.public?.enabled === true ? status.public.domains : [];
-  if (domains.length === 0) {
-    return "`domain` needs the Organism's public endpoint, which it doesn't run; remove `domain` or configure organismd's `public` section";
-  }
-  // organismd's domains have at least two labels, so a hostname without a
-  // dot, which this reads as its own parent, is under none of them.
-  const outside = hostnames.find(
-    (hostname) => !domains.includes(hostname.slice(hostname.indexOf(".") + 1)),
-  );
-  return outside === undefined
-    ? undefined
-    : `\`domain\`: ${outside} is not one label under a public domain of this Organism (${domains.join(", ")})`;
-};
-
 const sameHostnames = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((hostname, index) => hostname === b[index]);
 
@@ -211,13 +206,14 @@ const committed = (own: OwnApp | undefined) => own !== undefined && (own.commits
 
 /**
  * Whether a member of its own App needs a reconcile beside any change to its
- * Artifact: its exposure changed, or, for the Worker that Commits, it
- * didn't Commit last time or a token cleanup is pending. A change to any
- * other member reaches the committer through its bindings, which then wait
- * on that member's `workerName`.
+ * Artifact: it recorded no App's name, its exposure changed, or, for the
+ * Worker that Commits, it didn't Commit last time or a token cleanup is
+ * pending. A change to any other member reaches each root through its
+ * bindings, which then wait on that member's `workerName`.
  *
  * @param props - The Worker's props.
- * @param previous - Its `organism` attribute from its last deploy.
+ * @param previous - Its `organism` attribute from its last deploy, named
+ *   after the App the Worker Committing it recorded when it recorded none.
  * @param commits - Whether it Commits its App now.
  */
 export const ownAppChanged = (
@@ -226,6 +222,7 @@ export const ownAppChanged = (
   commits: boolean,
 ) =>
   previous === undefined ||
+  previous.app === undefined ||
   previous.workersDev !== workersDevOf(props) ||
   !sameHostnames(previous.public?.hostnames ?? [], hostnamesOf(props.domain)) ||
   JSON.stringify(previous.options) !== JSON.stringify(props.organism) ||
@@ -291,12 +288,15 @@ export const memberSecrets = (secrets: unknown): Record<string, string> =>
  * The Worker's own Service in the App's view; its public endpoint for
  * `hostnames`, with their URLs as the view reports them, else
  * `https://<hostname>`; its `url` and `urls`: every public URL, then the
- * Service's URL, then the Node's loopback URL; and its stock `domain`.
+ * Service's URL (`serviceUrl` when given, else the view's), then, for the
+ * `anchor` alone, the Node's loopback URL, since a request there reaches
+ * the App's default script; and its stock `domain`.
  */
 const exposureIn = (
   view: Client.AppView | undefined,
   script: string,
   hostnames: readonly string[],
+  { anchor, serviceUrl }: { anchor: boolean; serviceUrl?: string | undefined },
 ) => {
   const own = view?.workers?.find((worker) => worker.script === script);
   const service = oneServiceOf(own?.service);
@@ -307,8 +307,9 @@ const exposureIn = (
           hostnames: [...hostnames],
           urls: own?.public?.urls ?? hostnames.map((hostname) => `https://${hostname}`),
         };
-  const loopback = view?.port === undefined ? undefined : `http://127.0.0.1:${view.port}`;
-  const urls = [...(endpoint?.urls ?? []), service?.url, loopback].filter(
+  const loopback =
+    !anchor || view?.port === undefined ? undefined : `http://127.0.0.1:${view.port}`;
+  const urls = [...(endpoint?.urls ?? []), serviceUrl ?? service?.url, loopback].filter(
     (url) => url !== undefined,
   );
   const [name, ...aliases] = hostnames;
@@ -345,11 +346,14 @@ export const recordedAppOf = (members: readonly Member[]) =>
 /**
  * Reconciles a member that doesn't Commit its App: its App's root Commits
  * its Artifact after it. It records the App's name when one is known, and
- * reads its Service and URLs from the App as it stands.
+ * reads its Service from the App as it stands, which a first deploy hasn't
+ * created yet. Its URLs come from its props: its public hostnames, then its
+ * own Service URL as the Organism's status gives it, then, for the anchor
+ * alone, the Node's loopback URL.
  *
  * @param client - The organismd client.
- * @param worker - The member, with what the component's other members
- *   recorded.
+ * @param worker - The member, with its Service URL ({@link serviceUrlOf}).
+ * @param others - The component's other members, as Alchemy recorded them.
  * @param previous - Its `organism` attribute from its last deploy.
  * @returns Its new `organism` attribute, `url`, `urls` and `domain`.
  */
@@ -361,24 +365,27 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
     workersDev: boolean;
     hostnames: string[];
     options: OrganismWorkerOptions | undefined;
+    serviceUrl: string | undefined;
   },
   others: readonly Member[],
   previous: OwnApp | undefined,
 ) {
   const app = previous?.app ?? recordedAppOf(others);
   const view = app === undefined ? undefined : yield* client.getApp(app);
+  const anchor = previous?.anchor ?? false;
   const { service, endpoint, url, urls, domain } = exposureIn(
     view,
     worker.script,
     worker.hostnames,
+    { anchor, serviceUrl: worker.serviceUrl },
   );
   const own: OwnApp = {
     app,
-    anchor: previous?.anchor ?? false,
+    anchor,
     commits: false,
     version: view?.version ?? undefined,
     port: view?.port,
-    service,
+    service: worker.workersDev ? service : undefined,
     public: endpoint,
     artifact: worker.artifact,
     workersDev: worker.workersDev,
@@ -630,6 +637,13 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
                 .filter((member) => member.workersDev)
                 .map((member) => [member.script, member.script]),
             ),
+            // Pingap forwards a public hostname's Host unchanged, so the
+            // router, not its first label, picks the member it names.
+            hostnames: Object.fromEntries(
+              members.flatMap((member) =>
+                member.hostnames.map((hostname) => [hostname, member.script]),
+              ),
+            ),
             crons: Object.fromEntries(
               members
                 .filter((member) => member.crons.length > 0)
@@ -657,10 +671,15 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     created ? client.deleteApp(app).pipe(Effect.ignore) : Effect.void,
   );
   const view = yield* settledView(client, app, (view) =>
-    members.flatMap((member) => exposureIn(view, member.script, []).service ?? []),
+    members.flatMap(
+      (member) => exposureIn(view, member.script, [], { anchor: false }).service ?? [],
+    ),
   );
   for (const member of members) {
-    const notice = serviceNotice(member.id, exposureIn(view, member.script, []).service);
+    const notice = serviceNotice(
+      member.id,
+      exposureIn(view, member.script, [], { anchor: false }).service,
+    );
     if (notice !== undefined) {
       yield* Effect.logWarning(notice);
     }
@@ -674,6 +693,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
         view,
         self.script,
         pending ? (previous?.public?.hostnames ?? []) : self.hostnames,
+        { anchor: self.script === defaultScript },
       );
       return [
         fqn,

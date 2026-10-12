@@ -6,7 +6,7 @@ paths:
   - "src/supervisor/**"
   - "packages/alchemy/src/state.ts"
   - "packages/alchemy/src/client.ts"
-  - "packages/alchemy/src/app.ts"
+  - "packages/alchemy/src/component.ts"
   - "packages/alchemy/test/stack/state.test.ts"
 ---
 

@@ -70,13 +70,14 @@ const classify = (env: WorkerEnv, name: string, value: unknown) => {
  *
  * @param env - The Worker's `env` prop.
  * @param rows - The Worker's binding data.
- * @param selfUrl - The Worker's own URL (`url.ts`), when known.
+ * @param selfUrl - The Worker's own URL (`url.ts`), or `undefined` when it
+ *   isn't known.
  * @returns The env values by kind.
  */
 export const workerEnv = (
   env: Record<string, unknown> | undefined,
   rows: readonly BindingRow[],
-  selfUrl?: string,
+  selfUrl: string | undefined,
 ): WorkerEnv => {
   const result: WorkerEnv = { plain: {}, json: {}, secrets: {} };
   const named = new Set<string>();
@@ -156,7 +157,13 @@ export const envRefusal = (env: WorkerEnv): string | undefined => {
 export const needsWrapper = (env: WorkerEnv) =>
   Object.keys(env.secrets).length > 0 || Object.keys(env.json).length > 0;
 
-const sorted = <T>(record: Record<string, T>) =>
+/**
+ * `record` with its keys sorted, so its JSON doesn't depend on their order.
+ *
+ * @param record - Any record.
+ * @returns A copy whose keys are in `localeCompare` order.
+ */
+export const sortedByKey = <T>(record: Record<string, T>) =>
   Object.fromEntries(Object.entries(record).sort(([a], [b]) => a.localeCompare(b)));
 
 /**
@@ -176,7 +183,7 @@ export const envConfig = (env: WorkerEnv): Record<string, unknown> => {
   if (secrets.length > 0) {
     vars[SECRET_NAMES_VAR] = JSON.stringify(secrets);
   }
-  return Object.keys(vars).length === 0 ? {} : { vars: sorted(vars) };
+  return Object.keys(vars).length === 0 ? {} : { vars: sortedByKey(vars) };
 };
 
 /**
@@ -189,7 +196,7 @@ export const secretsDigest = (secrets: Record<string, string>): string | undefin
   Object.keys(secrets).length === 0
     ? undefined
     : createHash("sha256")
-        .update(JSON.stringify(sorted(secrets)))
+        .update(JSON.stringify(sortedByKey(secrets)))
         .digest("hex");
 
 /**

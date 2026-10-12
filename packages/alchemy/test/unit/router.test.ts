@@ -35,12 +35,17 @@ describe("an App's router", () => {
     services: { binding: string; service: string }[];
     vars: Record<string, string>;
   };
-  const env: Record<string, unknown> = {
+  const routed = config;
+  /**
+   * The router's env: its vars, and each binding answering as its Worker.
+   */
+  const envOf = (config: typeof routed): Record<string, unknown> => ({
     ...config.vars,
     ...Object.fromEntries(
       config.services.map((service) => [service.binding, binding(service.service)]),
     ),
-  };
+  });
+  const env = envOf(config);
 
   test("binds each Worker it routes to once", () => {
     expect(config.services).toEqual([
@@ -48,7 +53,7 @@ describe("an App's router", () => {
       { binding: "__ORGANISM_WORKER_1", service: "greeter" },
     ]);
     expect(JSON.parse(config.vars[ROUTES_VAR]!)).toEqual({
-      primary: "__ORGANISM_WORKER_0",
+      defaultScript: "__ORGANISM_WORKER_0",
       services: { greeter: "__ORGANISM_WORKER_1", admin: "__ORGANISM_WORKER_0" },
     });
   });
@@ -68,6 +73,27 @@ describe("an App's router", () => {
     expect(await answer("127.0.0.1:20000")).toBe("api /");
     // A name no Worker Service has, even one every object has.
     expect(await answer("constructor.tailnet.ts.net")).toBe("api /");
+  });
+
+  test("sends a public hostname to its Worker before reading the Host's first label", async () => {
+    const { artifact } = routerArtifact({
+      defaultScript: "api",
+      services: { greeter: "greeter" },
+      hostnames: { "shop.example.test": "greeter", "greeter.example.test": "api" },
+    });
+    const config = artifact.config as typeof routed;
+    const router = await loadRouter();
+    const answer = async (host: string) => {
+      const request = new Request(`http://${host}/`, { headers: { Host: host } });
+      return (await router.fetch(request, envOf(config))).text();
+    };
+    // Pingap forwards the public Host unchanged.
+    expect(await answer("shop.example.test")).toBe("greeter /");
+    expect(await answer("SHOP.example.test.:443")).toBe("greeter /");
+    // The full hostname wins over a first label naming another Worker.
+    expect(await answer("greeter.example.test")).toBe("api /");
+    expect(await answer("greeter.tailnet.ts.net")).toBe("greeter /");
+    expect(await answer("other.example.test")).toBe("api /");
   });
 
   test("changes its digest only with its routes", () => {

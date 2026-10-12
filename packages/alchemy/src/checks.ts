@@ -12,12 +12,10 @@
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
-import { isResourceState, State } from "alchemy/State";
 import { isPlainData } from "alchemy/Util/data";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Option from "effect/Option";
 import type * as rolldown from "rolldown";
 import { readSiteAssets } from "./assets.ts";
 import {
@@ -26,7 +24,6 @@ import {
   crossWorkerRefusal,
   type Item,
   isSet,
-  itemsOf,
   refusalOf,
   UNRESOLVED,
 } from "./bindings.ts";
@@ -42,6 +39,17 @@ import {
   neededMemoryMb,
 } from "./containers.ts";
 import { envRefusal, workerEnv } from "./env.ts";
+import {
+  type Component,
+  componentOf,
+  componentsOf,
+  type Declared,
+  declaredItemsOf,
+  propsOf,
+  recordedWorkersOf,
+  regroupingRefusal,
+  workerNamedBy,
+} from "./graph.ts";
 import { isScriptName } from "./name.ts";
 import { ROUTER_SCRIPT } from "./router.ts";
 import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
@@ -50,8 +58,9 @@ import {
   type Declaring,
   OPTION_KEYS,
   type OrganismWorkerOptions,
+  tagsPropsRefusal,
 } from "./settings.ts";
-import { selfUrlNames, selfUrlPropsRefusal, workersDevOf } from "./url.ts";
+import { domainRefusal, selfUrlLabel, selfUrlNames, selfUrlPropsRefusal } from "./url.ts";
 
 /**
  * A Worker that uses something an Organism can't deploy.
@@ -164,50 +173,6 @@ const assetsRefusal = (assets: unknown): string | undefined => {
     return "`assets.runWorkerFirst` needs at least one route that isn't excluded with `!`";
   }
   return undefined;
-};
-
-/**
- * The keys of a Worker's `domain` an Organism can't honor: it serves each
- * hostname from its own Public endpoint, so there are no zones, redirect
- * rules or previews.
- */
-const UNSUPPORTED_DOMAIN_KEYS = ["redirects", "zone", "zoneId", "zoneName"] as const;
-
-/**
- * Why `hostname`, from the Worker prop `prop`, isn't a DNS name, or
- * `undefined` when it is or isn't known yet.
- */
-const hostnameRefusal = (prop: string, hostname: unknown) =>
-  hostname === UNRESOLVED || (typeof hostname === "string" && isDnsName(hostname))
-    ? undefined
-    : `\`${prop}\`: ${JSON.stringify(hostname)} is not a valid DNS name`;
-
-/**
- * Why an Organism can't serve the Worker's `domain` as given, or `undefined`
- * when it can. Whether each hostname is one label under one of the
- * Organism's `public.domains` only `GET /status` tells.
- */
-const domainRefusal = (domain: unknown): string | undefined => {
-  if (domain === UNRESOLVED || domain === undefined || domain === null) {
-    return undefined;
-  }
-  if (typeof domain !== "object") {
-    return hostnameRefusal("domain", domain);
-  }
-  const config = domain as Record<string, unknown>;
-  const key =
-    UNSUPPORTED_DOMAIN_KEYS.find((key) => isSet(config[key])) ??
-    (config.previews === true ? "previews" : undefined);
-  if (key !== undefined) {
-    return `\`domain.${key}\` is not supported by an Organism`;
-  }
-  const aliases = config.aliases;
-  return (
-    hostnameRefusal("domain.name", config.name) ??
-    (Array.isArray(aliases)
-      ? aliases.map((alias) => hostnameRefusal("domain.aliases", alias)).find(Boolean)
-      : undefined)
-  );
 };
 
 /**
@@ -439,40 +404,6 @@ export const dataRefusal = <Props>(
 };
 
 /**
- * The resources and binding data of a stack, as the checks read them.
- */
-type Declared = {
-  resources: Record<string, { Type: string; FQN: string; LogicalId: string; Props?: unknown }>;
-  bindings: Record<string, readonly unknown[] | undefined>;
-};
-
-const propsOf = (resource: { Props?: unknown }) =>
-  (resource.Props ?? {}) as Record<string, unknown>;
-
-/**
- * The FQN of the Worker in the stack that `value` names: a Worker's
- * `workerName` output (or an expression over it), or a literal naming a
- * Worker whose `name` prop pins it.
- *
- * @param stack - The stack's declared resources.
- * @param value - A declared value, such as a Consumer's `scriptName`.
- * @returns The Worker's FQN, or `undefined` when it names no Worker here.
- */
-const workerNamedBy = (stack: Declared, value: unknown): string | undefined => {
-  if (Output.isExpr(value)) {
-    const workers = Object.values(Output.upstreamAny(value)).filter(
-      (resource) => resource.Type === Cloudflare.Worker.Type,
-    );
-    return workers.length === 1 ? workers[0]!.FQN : undefined;
-  }
-  return typeof value === "string"
-    ? Object.values(stack.resources).find(
-        (resource) => resource.Type === Cloudflare.Worker.Type && propsOf(resource).name === value,
-      )?.FQN
-    : undefined;
-};
-
-/**
  * The Queue Consumer resources whose `scriptName` names the Worker `fqn`.
  *
  * @param stack - The stack's declared resources.
@@ -502,7 +433,7 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
     if (worker === undefined) {
       return `Queue Consumer ${resource.FQN}: \`scriptName\` must be the \`workerName\` of a Worker in this stack`;
     }
-    if (componentOf(stack, worker).committers.length === 0) {
+    if (!componentOf(stack, worker).deploys) {
       return `Queue Consumer ${resource.FQN}: Worker ${worker} is joined through service bindings to Workers no root reaches, whose App organism doesn't deploy yet; bind them from a Worker no other binds`;
     }
     const queueId = yield* resolveKnown(declared.queueId);
@@ -518,12 +449,6 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
   }
   return undefined;
 });
-
-/**
- * The declared bindings of the Worker `fqn`, before any value resolves.
- */
-const declaredItemsOf = (stack: Declared, fqn: string) =>
-  itemsOf((stack.bindings[fqn] ?? []) as BindingRow[]);
 
 /**
  * The FQN of the Worker hosting the class a Durable Object binding of the
@@ -570,369 +495,11 @@ const crossWorkerClassRefusal = (stack: Declared, fqn: string) => {
 };
 
 /**
- * The FQNs of the Workers of the stack the Worker `fqn`'s service bindings
- * reach, in binding order.
- */
-const boundWorkersOf = (stack: Declared, fqn: string) =>
-  serviceEdgesOf(stack, fqn).map((edge) => edge.callee);
-
-/**
- * A service binding between two Workers: the binding `name` of the Worker
- * `caller` reaches the Worker `callee`, each by FQN.
- */
-type Edge = { caller: string; name: string; callee: string };
-
-/**
- * The service bindings of the Worker `fqn` that reach Workers of the stack,
- * in binding order.
- */
-const serviceEdgesOf = (stack: Declared, fqn: string): Edge[] =>
-  declaredItemsOf(stack, fqn).flatMap((item) => {
-    const callee = item.type === "service" ? workerNamedBy(stack, item.service) : undefined;
-    return callee === undefined ? [] : [{ caller: fqn, name: item.name, callee }];
-  });
-
-/**
- * The FQNs of the Workers a root reaches, in Commit order: every Worker of
- * the stack `root` reaches through service bindings, transitively, each
- * after the Workers it binds (callees before callers; a cycle is cut where
- * it closes), and `root` last.
- *
- * @param stack - The stack's declared resources.
- * @param root - The reaching Worker's FQN.
- * @returns The Workers' FQNs, `root`'s last.
- */
-export const reachedWorkersOf = (stack: Declared, root: string) => {
-  const visited = new Set<string>();
-  const ordered: string[] = [];
-  const visit = (fqn: string) => {
-    if (visited.has(fqn)) {
-      return;
-    }
-    visited.add(fqn);
-    boundWorkersOf(stack, fqn).forEach(visit);
-    ordered.push(fqn);
-  };
-  visit(root);
-  return ordered;
-};
-
-/**
- * The Workers joined into one App by service bindings: a connected component
- * of the stack's undirected service-binding graph.
- */
-export type Component = {
-  /**
-   * The FQNs of its Workers: with committers, in Commit order (callees
-   * before callers, each root after the Workers it reaches, the roots by
-   * logical ID), else by logical ID.
-   */
-  workers: string[];
-  /**
-   * Its roots, the Workers no other of its Workers binds, by logical ID.
-   */
-  roots: string[];
-  /**
-   * The Worker a new App is anchored on, whose script name it takes: the
-   * single root, else the root whose logical ID sorts first; none for a
-   * cycle without a root.
-   */
-  anchor: string | undefined;
-  /**
-   * The Workers that may Commit the App: its roots, when together they
-   * reach every other Worker through service bindings, so each Worker
-   * reconciles before some root. With several, the roots scheduled in a
-   * deploy meet and one Commits for all (`coordinator.ts`). Empty when the
-   * component isn't deployed yet.
-   */
-  committers: string[];
-};
-
-/**
- * The component of the Worker `fqn`: every Worker of the stack it is joined
- * to through service bindings in either direction, transitively.
- *
- * @param stack - The stack's declared resources.
- * @param fqn - A Worker's FQN.
- * @returns The component.
- */
-export const componentOf = (stack: Declared, fqn: string): Component => {
-  const workers = Object.values(stack.resources).filter(
-    (resource) => resource.Type === Cloudflare.Worker.Type,
-  );
-  const callees = new Map(workers.map((worker) => [worker.FQN, boundWorkersOf(stack, worker.FQN)]));
-  const joined = new Set([fqn]);
-  for (let grew = true; grew;) {
-    grew = false;
-    for (const [caller, bound] of callees) {
-      const touches = joined.has(caller) || bound.some((callee) => joined.has(callee));
-      for (const member of touches ? [caller, ...bound] : []) {
-        if (!joined.has(member)) {
-          joined.add(member);
-          grew = true;
-        }
-      }
-    }
-  }
-  const byLogicalId = [...joined].sort((a, b) =>
-    (stack.resources[a]?.LogicalId ?? a).localeCompare(stack.resources[b]?.LogicalId ?? b),
-  );
-  const roots = byLogicalId.filter((member) =>
-    [...joined].every((caller) => !(callees.get(caller) ?? []).includes(member)),
-  );
-  const reached = [...new Set(roots.flatMap((root) => reachedWorkersOf(stack, root)))];
-  const committers = roots.length > 0 && reached.length === joined.size ? roots : [];
-  return {
-    workers: committers.length === 0 ? byLogicalId : reached,
-    roots,
-    anchor: roots[0],
-    committers,
-  };
-};
-
-/**
- * Every component of the stack's Workers, each once.
- *
- * @param stack - The stack's declared resources.
- * @returns The components.
- */
-export const componentsOf = (stack: Declared) => {
-  const seen = new Set<string>();
-  const components: Component[] = [];
-  for (const resource of Object.values(stack.resources)) {
-    if (resource.Type !== Cloudflare.Worker.Type || seen.has(resource.FQN)) {
-      continue;
-    }
-    const component = componentOf(stack, resource.FQN);
-    component.workers.forEach((fqn) => seen.add(fqn));
-    components.push(component);
-  }
-  return components;
-};
-
-/**
  * How a component's App is named in messages: by its anchor, else its first
  * Worker.
  */
 const componentLabel = (component: Component) =>
   `App of Worker ${component.anchor ?? component.workers[0]}`;
-
-/**
- * A Worker the stack's state records as a member of its own App, as its last
- * deploy left it.
- */
-export type RecordedWorker = {
-  fqn: string;
-  logicalId: string;
-  instanceId: string;
-  script: string;
-  /**
-   * Its App's name as it recorded it; a member deployed before its App was
-   * named records none.
-   */
-  app: string | undefined;
-  /**
-   * For the Worker that Commits its App: the FQNs of every member it last
-   * Committed.
-   */
-  members: string[];
-  /**
-   * Its service bindings, each with the script it reached.
-   */
-  services: { name: string; script: string }[];
-};
-
-/**
- * Every Worker the stack's state records as a member of its own App, read
- * afresh. A Worker whose delete is under way is no longer one.
- */
-export const readRecordedWorkers = Effect.fn(function* (stack: { name: string; stage: string }) {
-  const state = yield* yield* State;
-  const fqns = yield* state.list({ stack: stack.name, stage: stack.stage });
-  const rows = yield* Effect.forEach(
-    fqns,
-    (fqn) => state.get({ stack: stack.name, stage: stack.stage, fqn }),
-    { concurrency: 16 },
-  );
-  return rows.flatMap((row): RecordedWorker[] => {
-    if (
-      !isResourceState(row) ||
-      row.resourceType !== Cloudflare.Worker.Type ||
-      row.status === "deleting"
-    ) {
-      return [];
-    }
-    const own = row.attr?.organism as
-      | { app?: string | undefined; members?: string[] | undefined }
-      | undefined;
-    if (own === undefined) {
-      return [];
-    }
-    return [
-      {
-        fqn: row.fqn,
-        logicalId: row.logicalId,
-        instanceId: row.instanceId,
-        script: String(row.attr?.workerName),
-        app: own.app,
-        members: own.members ?? [],
-        services: itemsOf((row.bindings ?? []) as BindingRow[]).flatMap((item) =>
-          item.type === "service" && typeof item.service === "string"
-            ? [{ name: item.name, script: item.service }]
-            : [],
-        ),
-      },
-    ];
-  });
-});
-
-// The sweep reads the recorded Workers once per command: each command
-// declares its stack anew, and its plan judges against the state it began
-// with.
-const recordedByStack = new WeakMap<object, readonly RecordedWorker[]>();
-
-/**
- * The Workers the state of `stack` recorded when the command began, or none
- * when there is no state to read.
- */
-const recordedWorkersOf = Effect.fn(function* (stack: { name: string; stage: string }) {
-  const cached = recordedByStack.get(stack);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const recorded = Option.isSome(yield* Effect.serviceOption(State))
-    ? yield* readRecordedWorkers(stack)
-    : [];
-  recordedByStack.set(stack, recorded);
-  return recorded;
-});
-
-/**
- * The App each recorded Worker belongs to, by FQN: the name it recorded,
- * else that of the Worker that last Committed it.
- *
- * @param recorded - The recorded Workers.
- * @returns Each Worker's App, for those whose App is known.
- */
-export const recordedAppsOf = (recorded: readonly RecordedWorker[]) => {
-  const apps = new Map<string, string>();
-  for (const worker of recorded) {
-    if (worker.app !== undefined) {
-      apps.set(worker.fqn, worker.app);
-    }
-  }
-  for (const worker of recorded) {
-    for (const member of worker.app === undefined ? [] : worker.members) {
-      if (!apps.has(member)) {
-        apps.set(member, worker.app!);
-      }
-    }
-  }
-  return apps;
-};
-
-/**
- * The service bindings between Workers that `edges` list, from `from` to
- * `to` either way, or none when they aren't joined.
- */
-const pathBetween = (edges: readonly Edge[], from: string, to: string): Edge[] => {
-  const via = new Map<string, Edge | undefined>([[from, undefined]]);
-  for (const queue = [from]; queue.length > 0 && !via.has(to);) {
-    const at = queue.shift()!;
-    for (const edge of edges) {
-      const next = edge.caller === at ? edge.callee : edge.callee === at ? edge.caller : undefined;
-      if (next !== undefined && !via.has(next)) {
-        via.set(next, edge);
-        queue.push(next);
-      }
-    }
-  }
-  const path: Edge[] = [];
-  for (let at = to, edge = via.get(to); edge !== undefined; edge = via.get(at)) {
-    path.unshift(edge);
-    at = edge.caller === at ? edge.callee : edge.caller;
-  }
-  return path;
-};
-
-const sameEdge = (a: Edge) => (b: Edge) =>
-  a.caller === b.caller && a.name === b.name && a.callee === b.callee;
-
-/**
- * Why the stack's service bindings would move a deployed Worker to another
- * App, or `undefined` when they keep every one in the App its state records.
- * An App's Prefix holds its Workers' data, which stays behind, so a new
- * binding joining two deployed Apps, and a removed binding or Worker
- * splitting one, are refused, naming the Workers and the binding or Worker.
- *
- * @param stack - The stack's declared resources.
- * @param recorded - The Workers its state records.
- * @returns The refusal, or `undefined`.
- */
-export const regroupingRefusal = (stack: Declared, recorded: readonly RecordedWorker[]) => {
-  const apps = recordedAppsOf(recorded);
-  const nameOf = (fqn: string) =>
-    stack.resources[fqn]?.LogicalId ??
-    recorded.find((worker) => worker.fqn === fqn)?.logicalId ??
-    fqn;
-  const describe = (edge: Edge) => `binding ${edge.name} of Worker ${nameOf(edge.caller)}`;
-  const declaredEdges = Object.values(stack.resources)
-    .filter((resource) => resource.Type === Cloudflare.Worker.Type)
-    .flatMap((resource) => serviceEdgesOf(stack, resource.FQN));
-  const byScript = new Map(recorded.map((worker) => [worker.script, worker.fqn]));
-  const recordedEdges = recorded.flatMap((worker) =>
-    worker.services.flatMap(({ name, script }) => {
-      const callee = byScript.get(script);
-      return callee === undefined ? [] : [{ caller: worker.fqn, name, callee }];
-    }),
-  );
-  const components = componentsOf(stack);
-  for (const component of components) {
-    const deployed = component.workers
-      .filter((fqn) => apps.has(fqn))
-      .sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
-    const [first] = deployed;
-    const other = deployed.find((fqn) => apps.get(fqn) !== apps.get(first!));
-    if (first === undefined || other === undefined) {
-      continue;
-    }
-    const path = pathBetween(declaredEdges, first, other);
-    const added = path.filter((edge) => !recordedEdges.some(sameEdge(edge)));
-    return `Workers ${nameOf(first)} and ${nameOf(other)} belong to Apps ${apps.get(first)} and ${apps.get(other)}, which service ${(added.length > 0 ? added : path).map(describe).join(", ")} would join into one App; a deployed Worker can't move to another App, whose Prefix doesn't hold its data, so remove the binding`;
-  }
-  const componentOfWorker = new Map(
-    components.flatMap((component) => component.workers.map((fqn) => [fqn, component] as const)),
-  );
-  const firstOfApp = new Map<string, string>();
-  for (const fqn of Object.keys(stack.resources)) {
-    const app = apps.get(fqn);
-    const component = componentOfWorker.get(fqn);
-    if (app === undefined || component === undefined) {
-      continue;
-    }
-    const first = firstOfApp.get(app);
-    if (first === undefined) {
-      firstOfApp.set(app, fqn);
-      continue;
-    }
-    if (componentOfWorker.get(first) === component) {
-      continue;
-    }
-    const path = pathBetween(recordedEdges, first, fqn);
-    const removed = path.flatMap((edge) =>
-      [edge.caller, edge.callee].filter((end) => stack.resources[end] === undefined),
-    );
-    const cause =
-      removed.length > 0
-        ? `removing Worker ${[...new Set(removed)].map(nameOf).join(", ")}`
-        : `removing service ${path
-            .filter((edge) => !declaredEdges.some(sameEdge(edge)))
-            .map(describe)
-            .join(", ")}`;
-    return `App ${app} would split, since Workers ${nameOf(first)} and ${nameOf(fqn)} would no longer be joined by service bindings after ${cause}; a deployed Worker can't move to another App, whose Prefix doesn't hold its data, so keep them joined`;
-  }
-  return undefined;
-};
 
 /**
  * Describes the target of a service binding that names no Worker of the
@@ -1169,50 +736,6 @@ const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
 });
 
 /**
- * Tailscale's tag form, as organismd checks it: `tag:`, a letter, then
- * letters, digits and hyphens.
- */
-const TAG = /^tag:[A-Za-z][A-Za-z0-9-]*$/;
-
-/**
- * A DNS name as organismd checks it: dot-separated labels of 1 to 63
- * letters, digits and inner hyphens, at most 253 characters in all, with an
- * optional trailing dot.
- */
-const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
-const MAX_DNS_NAME = 253;
-
-const isDnsName = (name: string) => {
-  const bare = name.endsWith(".") ? name.slice(0, -1) : name;
-  return bare.length <= MAX_DNS_NAME && bare.split(".").every((label) => DNS_LABEL.test(label));
-};
-
-/**
- * Why organismd would refuse a Worker's `organism.tailscale.tags`, or
- * `undefined`.
- */
-const tailscaleTagsRefusal = (options: Record<string, unknown>): string | undefined => {
-  const tailscale = options.tailscale;
-  const tags =
-    typeof tailscale === "object" && tailscale !== null
-      ? (tailscale as { tags?: unknown }).tags
-      : undefined;
-  if (tags === undefined || tags === UNRESOLVED) {
-    return undefined;
-  }
-  if (!Array.isArray(tags)) {
-    return `\`organism.tailscale.tags\` must be a list of tags`;
-  }
-  if (tags.length === 0) {
-    return `\`organism.tailscale.tags\` must name at least one tag`;
-  }
-  const bad = tags.find((tag) => tag !== UNRESOLVED && (typeof tag !== "string" || !TAG.test(tag)));
-  return bad === undefined
-    ? undefined
-    : `\`organism.tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
-};
-
-/**
  * Why an Organism can't apply a Worker's `organism` settings, or `undefined`
  * when it can: each key must be one it knows, and its Service tags must be
  * tags of a Service the Worker has. organismd checks the rest.
@@ -1231,16 +754,7 @@ const organismOptionsRefusal = (props: Cloudflare.WorkerProps): string | undefin
   if (unknown !== undefined) {
     return `\`organism.${unknown}\` is not a setting; use ${OPTION_KEYS.slice(0, -1).join(", ")} or ${OPTION_KEYS.at(-1)}`;
   }
-  const refusal = tailscaleTagsRefusal(options as Record<string, unknown>);
-  if (refusal !== undefined) {
-    return refusal;
-  }
-  const tailscale = (options as OrganismWorkerOptions).tailscale as unknown;
-  const tags = isPlainData(tailscale) ? (tailscale as { tags?: unknown }).tags : undefined;
-  const workersDev = props.workersDev as unknown;
-  return tags !== undefined && workersDev !== UNRESOLVED && !workersDevOf(props)
-    ? "`organism.tailscale.tags` tags the Worker's own Tailscale Service, which `workersDev: false` leaves it without"
-    : undefined;
+  return tagsPropsRefusal(options as OrganismWorkerOptions, props);
 };
 
 /**
@@ -1264,7 +778,7 @@ const workerRefusal = Effect.fn(function* (
   const selfUrls = selfUrlNames(rows);
   // A component no root reaches isn't deployed, so neither its App's
   // settings nor its Workers' exposure apply.
-  const undeployed = componentOf(stack, fqn).committers.length === 0;
+  const undeployed = !componentOf(stack, fqn).deploys;
   const notDeployed = (what: string) =>
     `${what} is supported only on a Worker whose App organism deploys, but service bindings join this one to Workers no root reaches; bind them from a Worker no other binds`;
   return (
@@ -1272,9 +786,7 @@ const workerRefusal = Effect.fn(function* (
     organismOptionsRefusal(props as Cloudflare.WorkerProps) ??
     (isSet(props.organism) && undeployed ? notDeployed("`organism`") : undefined) ??
     (isSet(props.domain) && undeployed ? notDeployed("`domain`") : undefined) ??
-    (selfUrls.length > 0 && undeployed
-      ? notDeployed(`\`Worker.URL\` (${selfUrls.join(", ")})`)
-      : undefined) ??
+    (selfUrls.length > 0 && undeployed ? notDeployed(selfUrlLabel(selfUrls)) : undefined) ??
     selfUrlPropsRefusal(selfUrls, props as Cloudflare.WorkerProps) ??
     containerClassRefusal(stack, fqn) ??
     crossWorkerClassRefusal(stack, fqn) ??
@@ -1284,7 +796,7 @@ const workerRefusal = Effect.fn(function* (
       script: typeof props.name === "string" ? props.name : undefined,
       previousClasses: [],
     }) ??
-    envRefusal(workerEnv(props.env as Record<string, unknown> | undefined, rows))
+    envRefusal(workerEnv(props.env as Record<string, unknown> | undefined, rows, undefined))
   );
 });
 

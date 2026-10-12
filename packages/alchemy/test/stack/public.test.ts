@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   DEPLOY_TIMEOUT,
+  ORGANISM,
   api,
   appFor,
   attributes,
   expectSuccess,
+  fetchHost,
   stack,
   stackSource,
   unique,
@@ -90,6 +92,53 @@ describe("a Worker's public hostname", () => {
       expect(run.exitCode).not.toBe(0);
       expect(run.output).toContain(`\`domain\`: "a_b.${DOMAIN}" is not a valid DNS name`);
       expect(await hostnames()).toEqual([undefined]);
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("a public hostname on a member of a routed App", () => {
+  const hostname = `${unique("member")}.${DOMAIN}`;
+  const shop = stack({
+    "alchemy.run.ts": `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+      domain: ${JSON.stringify(hostname)},
+      env: { SELF: Cloudflare.Worker.URL },
+    });
+    const api = yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { GREETER: greeter },
+    });
+    return { url: api.url };
+  }),
+);
+`,
+    "api.js": `export default { fetch() { return new Response("api"); } };`,
+    "greeter.js": `export default { fetch(request, env) { return new Response("greeter " + env.SELF); } };`,
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "serves that member, not the anchor, at its hostname",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const name = (await attributes(shop.stage, "Api")).workerName;
+      // Pingap forwards the hostname's Host to the App's Node unchanged.
+      expect((await fetchHost(name, hostname)).body).toBe(`greeter https://${hostname}`);
+      expect((await fetchHost(name, `elsewhere.${DOMAIN}`)).body).toBe("api");
+      expect((await attributes(shop.stage, "Greeter")).url).toBe(`https://${hostname}`);
     },
     DEPLOY_TIMEOUT,
   );

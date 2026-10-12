@@ -17,6 +17,7 @@ describe("workerEnv", () => {
           LIMIT: 3,
         },
         [],
+        undefined,
       ),
     ).toEqual({
       plain: { GREETING: "hi" },
@@ -28,18 +29,24 @@ describe("workerEnv", () => {
   test("reads Redacted values from a workspace consumer's Effect instance", async () => {
     const consumer = createRequire(new URL("../../../console/package.json", import.meta.url));
     const consumerRedacted = await import(consumer.resolve("effect/Redacted"));
-    expect(workerEnv({ TOKEN: consumerRedacted.make("shared-secret") }, []).secrets).toEqual({
+    expect(
+      workerEnv({ TOKEN: consumerRedacted.make("shared-secret") }, [], undefined).secrets,
+    ).toEqual({
       TOKEN: "shared-secret",
     });
   });
 
   test("reads env bindings and binding env, and skips names a binding has", () => {
-    const env = workerEnv({ Cache: { namespaceId: "cache" }, NAME: "prop" }, [
-      row("Cache", { bindings: [{ type: "kv_namespace", name: "Cache", namespaceId: "cache" }] }),
-      row("Key", { bindings: [{ type: "secret_text", name: "KEY", text: "k" }] }),
-      row("Doc", { bindings: [{ type: "json", name: "DOC", json: [1, 2] }] }),
-      row("Extra", { env: { NAME: "bound", HOOK: Redacted.make("h") } }),
-    ]);
+    const env = workerEnv(
+      { Cache: { namespaceId: "cache" }, NAME: "prop" },
+      [
+        row("Cache", { bindings: [{ type: "kv_namespace", name: "Cache", namespaceId: "cache" }] }),
+        row("Key", { bindings: [{ type: "secret_text", name: "KEY", text: "k" }] }),
+        row("Doc", { bindings: [{ type: "json", name: "DOC", json: [1, 2] }] }),
+        row("Extra", { env: { NAME: "bound", HOOK: Redacted.make("h") } }),
+      ],
+      undefined,
+    );
     expect(env).toEqual({
       plain: { NAME: "bound" },
       json: { DOC: [1, 2] },

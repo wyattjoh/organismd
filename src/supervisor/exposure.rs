@@ -11,12 +11,13 @@ use super::{Deletion, Entry, Error, Supervisor};
 use crate::app::App;
 use crate::config::{self, PublicConfig};
 use crate::registry::Deployed;
+use crate::tailscale::ServiceExposure;
 
-/// An App's Tailscale Services, by label with the tags each sets, and its
+/// An App's Tailscale Services, each with the tags it sets, and its
 /// public hostnames.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Exposure {
-    pub services: Vec<(String, Option<Vec<String>>)>,
+    pub services: Vec<ServiceExposure>,
     pub hostnames: Vec<String>,
 }
 
@@ -34,7 +35,10 @@ impl Exposure {
                 services: (workers.clone())
                     .filter_map(|worker| {
                         let service = worker.service.as_ref()?;
-                        Some((worker.script.clone()?, service.tags.clone()))
+                        Some(ServiceExposure {
+                            label: worker.script.clone()?,
+                            tags: service.tags.clone(),
+                        })
                     })
                     .collect(),
                 hostnames: (workers)
@@ -55,7 +59,10 @@ impl Exposure {
         let tags = (app.tailscale.as_ref()).map(|tailscale| tailscale.tags.clone());
         Self {
             services: (app.service_labels())
-                .map(|label| (label.to_string(), tags.clone()))
+                .map(|label| ServiceExposure {
+                    label: label.to_string(),
+                    tags: tags.clone(),
+                })
                 .collect(),
             hostnames: public
                 .and_then(|public| public.hostname(app))
@@ -65,7 +72,7 @@ impl Exposure {
     }
 
     pub fn labels(&self) -> impl Iterator<Item = &str> {
-        self.services.iter().map(|(label, _)| label.as_str())
+        self.services.iter().map(|service| service.label.as_str())
     }
 
     /// What both expose, each service with `self`'s tags: what stays
@@ -73,7 +80,7 @@ impl Exposure {
     fn common(&self, other: &Self) -> Self {
         Self {
             services: (self.services.iter())
-                .filter(|(label, _)| other.labels().any(|other| other == label))
+                .filter(|service| other.labels().any(|other| other == service.label))
                 .cloned()
                 .collect(),
             hostnames: (self.hostnames.iter())
@@ -88,7 +95,7 @@ impl Exposure {
     fn joined(&self, other: &Self) -> Self {
         let mut joined = self.clone();
         for service in &other.services {
-            if !joined.labels().any(|label| label == service.0) {
+            if !joined.labels().any(|label| label == service.label) {
                 joined.services.push(service.clone());
             }
         }
@@ -213,7 +220,7 @@ impl Supervisor {
             index.map_or("workers".to_string(), |index| format!("workers[{index}]"))
         };
         let api_service = (self.tailscale.as_ref()).and_then(|tailscale| tailscale.api_service());
-        for (label, tags) in &next.services {
+        for ServiceExposure { label, tags } in &next.services {
             if tags.is_some() && self.tailscale.is_none() {
                 return Err(Error::Invalid(format!(
                     "{}.service.tags: Tailscale is not enabled on this Organism, so Worker {label} can't set service tags",

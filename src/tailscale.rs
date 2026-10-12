@@ -305,13 +305,23 @@ enum Pass {
 /// being deleted, whose services drain.
 pub type Apps = BTreeMap<String, AppService>;
 
+/// One Tailscale Service of an App.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceExposure {
+    /// The Service's label, `svc:<label>`: a Worker's script name, or a
+    /// legacy record's App or Worker Service name.
+    pub label: String,
+    /// The tags it carries when it sets its own; `None` for the
+    /// Organism's service tags.
+    pub tags: Option<Vec<String>>,
+}
+
 /// An App's services as the supervisor hands them over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppService {
-    /// Its services by label, `svc:<label>` each, with the tags each
-    /// carries when it sets its own: the App's own, labelled with its name,
-    /// and its Worker Services'.
-    pub services: Vec<(String, Option<Vec<String>>)>,
+    /// Its services: the App's own, labelled with its name, and its Worker
+    /// Services'.
+    pub services: Vec<ServiceExposure>,
     /// The public port of the App's Node, which Serve proxies to on
     /// loopback.
     pub port: u16,
@@ -325,7 +335,7 @@ pub struct AppService {
 impl AppService {
     /// The labels of the App's services.
     fn labels(&self) -> impl Iterator<Item = &str> {
-        self.services.iter().map(|(label, _)| label.as_str())
+        self.services.iter().map(|service| service.label.as_str())
     }
 }
 
@@ -1011,7 +1021,8 @@ impl Tailscaled {
             .iter()
             .filter(|(_, service)| !service.draining)
             .flat_map(|(app, service)| {
-                service.services.iter().map(move |(label, tags)| {
+                service.services.iter().map(move |exposed| {
+                    let ServiceExposure { label, tags } = exposed;
                     let worker = label != app;
                     let target = Target {
                         api: false,

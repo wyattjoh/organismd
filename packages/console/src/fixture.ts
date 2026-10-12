@@ -251,7 +251,7 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
         ],
         vars: {
           [ROUTES]: JSON.stringify({
-            primary: "__ORGANISM_WORKER_0",
+            defaultScript: "__ORGANISM_WORKER_0",
             services: { api: "__ORGANISM_WORKER_1" },
             crons: { "*/5 * * * *": ["store-4b7e"], "0 9 * * *": ["store-email"] },
             scheduled: {

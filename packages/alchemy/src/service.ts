@@ -1,12 +1,8 @@
-// The App a component of Workers deploys as (`component.ts`): its create
-// body, its owner tag, and its Workers' Tailscale Services as organismd
-// reports them. An App's exposure is each Worker's own, set by its Commits;
-// the App itself carries only App-wide settings.
-import { Stack } from "alchemy/Stack";
-import * as Data from "effect/Data";
+// The Tailscale Services of an App's Workers as organismd reports them: each
+// Worker's own, which its App's Commits set, read from the App's view after
+// a Commit, and the notice a deploy prints for one that doesn't serve.
 import * as Effect from "effect/Effect";
 import type * as Client from "./client.ts";
-import type { AppSettings } from "./settings.ts";
 
 /**
  * One of an App's Tailscale Services, a Worker's own, as organismd reports
@@ -33,13 +29,12 @@ export type AppService = {
 };
 
 /**
- * The App's configuration was refused, such as a pinned name a live App
- * already has.
+ * The Tailscale Service a Worker's view reports, or `undefined` while it has
+ * none or organismd hasn't given it a state.
+ *
+ * @param view - The `service` of one Worker in an App's view.
+ * @returns The Service, with absent fields as `undefined`.
  */
-export class AppConflictError extends Data.TaggedError("AppConflictError")<{
-  readonly message: string;
-}> {}
-
 export const oneServiceOf = (view: Client.ServiceView | undefined): AppService | undefined =>
   view?.service === undefined || view.state === undefined
     ? undefined
@@ -82,28 +77,6 @@ const SERVICE_POLL_MS = 500;
  * approves a new service within seconds.
  */
 const UNSETTLED = new Set(["defining", "awaitingApproval"]);
-
-/**
- * The body of the `POST /apps` that creates the App `name` with its
- * members' App-wide `settings`. organismd refuses fields it doesn't know, so
- * unset settings are left out.
- */
-export const createBody = (name: string, owner: string, settings: AppSettings) => ({
-  name,
-  owner,
-  ...(settings.memoryMb === undefined ? {} : { memoryMb: settings.memoryMb }),
-  ...(settings.placementWeight === undefined ? {} : { placementWeight: settings.placementWeight }),
-  ...(Object.keys(settings.nodeEnv).length === 0 ? {} : { env: settings.nodeEnv }),
-});
-
-/**
- * The tag an App records as its owner: the Alchemy resource instance that
- * created it. A create whose response was lost finds its App again by it.
- */
-export const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
-  const stack = yield* Stack;
-  return `alchemy:${stack.name}/${stack.stage}/${fqn}/${instanceId}`;
-});
 
 /**
  * The App `name`'s view once organismd knows the URLs of the services

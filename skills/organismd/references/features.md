@@ -73,7 +73,7 @@ const value = yield* a.increment("foo");
 ```
 - Static assets use the Worker's `assets` configuration, or a Website's build output. Prefer `assets.runWorkerFirst` over unsupported `serveDirectly`. A Worker with no server code (no `main`, or a Vite or StaticSite build emitting only client assets) deploys as celld's asset-only project when it is alone in its App; in a routed App it serves its assets ahead of its code and ignores `runWorkerFirst` (a known gap). The provider stages asset bodies and celld builds the asset index.
 
-Run the Alchemy plan after adapting bindings. Do not reinterpret unsupported Cloudflare options as supported just because TypeScript accepts them. If exact binding syntax is uncertain, inspect the pinned dependency and the checkout's `packages/alchemy/test/stack/{bindings,cohosted,component,roots,queues,assets}.test.ts` examples.
+Run the Alchemy plan after adapting bindings. Do not reinterpret unsupported Cloudflare options as supported just because TypeScript accepts them. If exact binding syntax is uncertain, inspect the pinned dependency and the checkout's `packages/alchemy/test/stack/{bindings,member-bindings,component,roots,queues,assets}.test.ts` examples.
 
 ## Build and unsupported features
 

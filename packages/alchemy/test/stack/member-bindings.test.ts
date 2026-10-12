@@ -44,8 +44,8 @@ const apiArtifact = async (stage: string) => (await attributes(stage, "Api"))?.o
 describe("an Effect-native Worker binding another Worker through bindWorker", () => {
   const shop = stack({
     "alchemy.run.ts": appSource({ imports: 'import Api from "./api.ts";', root: "yield* Api" }),
-    "api.ts": fixture("cohosted-api.ts"),
-    "greeter.ts": fixture("cohosted-greeter.ts"),
+    "api.ts": fixture("member-api.ts"),
+    "greeter.ts": fixture("member-greeter.ts"),
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
@@ -61,7 +61,7 @@ describe("an Effect-native Worker binding another Worker through bindWorker", ()
 
       shop.write(
         "greeter.ts",
-        fixture("cohosted-greeter.ts").replace('GREETING = "hello"', 'GREETING = "howdy"'),
+        fixture("member-greeter.ts").replace('GREETING = "hello"', 'GREETING = "howdy"'),
       );
       expectSuccess("alchemy deploy", await shop.deploy());
       expect(await serve(shop.stage, "/rpc")).toEqual({ status: 200, body: "howdy, api" });

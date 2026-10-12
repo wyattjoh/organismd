@@ -4,7 +4,11 @@
 // App-wide settings configure the App a Worker is a member of, and may be
 // set on any member; its `tailscale.tags` configure the Worker's own
 // Tailscale Service.
+import type * as Cloudflare from "alchemy/Cloudflare";
+import { UNRESOLVED } from "./bindings.ts";
 import type * as Client from "./client.ts";
+import { sortedByKey } from "./env.ts";
+import { workersDevOf } from "./url.ts";
 
 /**
  * The settings a Worker gives an Organism, ignored on Cloudflare.
@@ -15,27 +19,29 @@ export type OrganismWorkerOptions = {
    * it, and two members setting different values is refused. Unset leaves
    * it to organismd.
    */
-  memoryMb?: number;
+  memoryMb?: number | undefined;
   /**
    * The placement weight of the App's Node. App-wide, as `memoryMb` is.
    */
-  placementWeight?: number;
+  placementWeight?: number | undefined;
   /**
    * Environment variables of the App's Node's celld process, not the
    * Worker's bindings. App-wide, as `memoryMb` is.
    */
-  nodeEnv?: Record<string, string>;
+  nodeEnv?: Record<string, string> | undefined;
   /**
    * The Worker's own Tailscale Service, which it has unless `workersDev` is
    * off. Refused on an Organism without Tailscale.
    */
-  tailscale?: {
-    /**
-     * The tags the Service carries, each `tag:name`, in place of the
-     * daemon's default `serviceTags`.
-     */
-    tags?: string[];
-  };
+  tailscale?:
+    | {
+        /**
+         * The tags the Service carries, each `tag:name`, in place of the
+         * daemon's default `serviceTags`.
+         */
+        tags?: string[] | undefined;
+      }
+    | undefined;
 };
 
 declare module "alchemy/Cloudflare" {
@@ -44,7 +50,7 @@ declare module "alchemy/Cloudflare" {
      * Settings for an Organism (`@wyattjoh/organism-alchemy`), ignored on
      * Cloudflare.
      */
-    organism?: OrganismWorkerOptions;
+    organism?: OrganismWorkerOptions | undefined;
   }
 }
 
@@ -76,7 +82,7 @@ export type Declaring = { id: string; options: OrganismWorkerOptions | undefined
 const keyOf = (value: unknown) =>
   JSON.stringify(
     typeof value === "object" && value !== null && !Array.isArray(value)
-      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+      ? sortedByKey(value as Record<string, unknown>)
       : value,
   );
 
@@ -139,6 +145,50 @@ export const settingsBody = (settings: AppSettings) => ({
   placementWeight: settings.placementWeight ?? null,
   env: settings.nodeEnv,
 });
+
+/**
+ * Tailscale's tag form, as organismd checks it: `tag:`, a letter, then
+ * letters, digits and hyphens.
+ */
+const TAG = /^tag:[A-Za-z][A-Za-z0-9-]*$/;
+
+/**
+ * Why a plan refuses the Worker's `organism.tailscale.tags`, or `undefined`
+ * when it doesn't: they must be a non-empty list of tags organismd accepts,
+ * of a Service the Worker has. A value not resolved yet is skipped; whether
+ * the Organism runs Tailscale only `GET /status` tells ({@link tagsRefusal}).
+ *
+ * @param options - The Worker's `organism` settings, resolved as far as a
+ *   plan allows.
+ * @param props - The Worker's `workersDev`.
+ * @returns The refusal, naming the tag or the prop.
+ */
+export const tagsPropsRefusal = (
+  options: OrganismWorkerOptions,
+  props: Pick<Cloudflare.WorkerProps, "workersDev">,
+): string | undefined => {
+  const tailscale = options.tailscale as unknown;
+  const tags =
+    typeof tailscale === "object" && tailscale !== null
+      ? (tailscale as { tags?: unknown }).tags
+      : undefined;
+  if (tags === undefined || tags === UNRESOLVED) {
+    return undefined;
+  }
+  if (!Array.isArray(tags)) {
+    return `\`organism.tailscale.tags\` must be a list of tags`;
+  }
+  if (tags.length === 0) {
+    return `\`organism.tailscale.tags\` must name at least one tag`;
+  }
+  const bad = tags.find((tag) => tag !== UNRESOLVED && (typeof tag !== "string" || !TAG.test(tag)));
+  if (bad !== undefined) {
+    return `\`organism.tailscale.tags\`: ${JSON.stringify(bad)} is not a tag; use the form tag:name`;
+  }
+  return (props.workersDev as unknown) !== UNRESOLVED && !workersDevOf(props)
+    ? "`organism.tailscale.tags` tags the Worker's own Tailscale Service, which `workersDev: false` leaves it without"
+    : undefined;
+};
 
 /**
  * Why the Organism `status` describes can't apply the Worker's

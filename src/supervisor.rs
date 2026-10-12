@@ -170,9 +170,9 @@ struct Entry {
     exposing: Option<exposure::Exposure>,
     /// `true` while no Node of the App may start: a Commit is between its
     /// first and last deploy, or one cut short is not yet rolled back, so
-    /// the Fleet's selector may name a Co-hosted Worker, which a starting
-    /// Node would serve. Read and set under the `apps` lock; waiters
-    /// subscribe to learn when it clears.
+    /// the Fleet's selector may name a member the App doesn't serve, which
+    /// a starting Node would serve. Read and set under the `apps` lock;
+    /// waiters subscribe to learn when it clears.
     held: watch::Sender<bool>,
     /// Why rolling back the App's cut-short Commit failed; retried with the
     /// cleanup backoff while its Node starts stay held.
@@ -183,7 +183,7 @@ struct Entry {
     rollback_failures: u64,
     rollback_log_reason: Option<String>,
     /// Invalidates a sleeping rollback retry once the selector names the
-    /// Primary Worker again.
+    /// Worker the App serves again.
     rollback_generation: u64,
     /// The version of the App's Registry record as organismd last wrote it,
     /// which its next write must still find; `None` when unknown, such as
@@ -569,8 +569,8 @@ impl Supervisor {
         // a lost lease, or a Registry write that failed) leaves the record
         // behind what the App serves; the served Deployment wins. One cut
         // short between its first and last deploy left the selector on a
-        // Co-hosted Worker instead, so its App's Node starts only once it is
-        // rolled back.
+        // member the App doesn't serve instead, so its App's Node starts
+        // only once it is rolled back.
         let mut cut_short = HashSet::new();
         for record in records.iter_mut().filter(|record| !record.deleting) {
             if self.adopt_served_version(record).await {

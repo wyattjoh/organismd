@@ -6,12 +6,8 @@ import { inMemoryState } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
-import {
-  componentOf,
-  isRoutedWorker,
-  reachedWorkersOf,
-  refuseUnsupported,
-} from "../../src/checks.ts";
+import { isRoutedWorker, refuseUnsupported } from "../../src/checks.ts";
+import { componentOf, reachedWorkersOf } from "../../src/graph.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
 
@@ -222,7 +218,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         workers: ["Api"],
         roots: ["Api"],
         anchor: "Api",
-        committers: ["Api"],
+        deploys: true,
       });
     });
 
@@ -235,7 +231,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         workers: ["C", "B", "Api"],
         roots: ["Api"],
         anchor: "Api",
-        committers: ["Api"],
+        deploys: true,
       };
       // Every member finds the same component.
       expect(componentOf(stack, "Api")).toEqual(expected);
@@ -251,11 +247,11 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         workers: ["C", "Api", "D"],
         roots: ["Api", "D"],
         anchor: "Api",
-        committers: ["Api", "D"],
+        deploys: true,
       });
     });
 
-    test("has no committer when a cycle hangs off the roots' reach", () => {
+    test("deploys nothing when a cycle hangs off the roots' reach", () => {
       // Api binds C; D and B bind each other, and D binds C: no root reaches
       // D or B.
       const stack = declare([workerOf("Api"), workerOf("B"), workerOf("C"), workerOf("D")], {
@@ -263,7 +259,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         B: [bindsTo(d)],
         D: [bindsTo(b), bindsTo(c)],
       });
-      expect(componentOf(stack, "C")).toMatchObject({ roots: ["Api"], committers: [] });
+      expect(componentOf(stack, "C")).toMatchObject({ roots: ["Api"], deploys: false });
     });
 
     test("has no anchor for a cycle with no root", () => {
@@ -271,7 +267,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       expect(componentOf(stack, "C")).toMatchObject({
         roots: [],
         anchor: undefined,
-        committers: [],
+        deploys: false,
       });
     });
   });
