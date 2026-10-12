@@ -24,9 +24,13 @@ const APPS: &str = "_organism/apps";
 pub struct Record {
     pub app: App,
     /// The stack and stage that manage the App, kept beside its `owner`.
-    /// Set on create only.
+    /// Set on create, and changed only by a takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_by: Option<ManagedBy>,
+    /// The owner the App had before its last takeover (a `PATCH` with
+    /// `adopt`), if one took it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_owner: Option<String>,
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -34,10 +38,10 @@ pub struct Record {
     /// when the Version was adopted from what celld serves instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
-    /// How that Commit deployed `artifact` with its Co-hosted Workers, so a
+    /// How that Commit deployed `artifact` with its other members, so a
     /// later Commit cut short between its first and last deploy can be
     /// rolled back to it; `None` beside an adopted Version, and in records
-    /// written before Co-hosted Workers.
+    /// written before an App could have several Workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployed: Option<Deployed>,
     /// The script a Commit under way ends on, when it isn't the one
@@ -78,10 +82,10 @@ pub struct Record {
     pub stored: Option<UpdateVersion>,
 }
 
-/// What one Commit deployed: its Workers in deploy order, the Primary
-/// Worker's last, the vars it added to each, and the vars it put an App
-/// token in, if it issued one. The token itself is never kept; a rollback
-/// issues a fresh one.
+/// What one Commit deployed: its Workers in deploy order, a router last,
+/// the vars it added to each, and the vars it put an App token in, if it
+/// issued one. The token itself is never kept; a rollback issues a fresh
+/// one.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Deployed {
@@ -90,6 +94,12 @@ pub struct Deployed {
     pub vars: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<CommitSecrets>,
+    /// The script of the Worker that serves the Hosts naming no Worker,
+    /// where every Worker deploys under its own script; `None` only in a
+    /// legacy record, whose Primary Worker deployed under the App's name
+    /// (REGISTRY-COMPAT (ADR 0013): make it required once no record lacks it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_script: Option<String>,
 }
 
 impl Record {

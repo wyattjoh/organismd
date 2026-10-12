@@ -1,4 +1,4 @@
-// A Primary Worker that consumes the Queue it sends to and runs a cron,
+// A Worker that consumes the Queue it sends to and runs a cron,
 // recording what the consumer and the cron see in KV so a request can
 // observe them.
 import * as Cloudflare from "alchemy/Cloudflare";

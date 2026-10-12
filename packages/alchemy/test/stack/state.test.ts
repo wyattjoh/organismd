@@ -194,19 +194,23 @@ test(
 test(
   "a deploy whose event loop stalls past its lease deadline sends nothing more",
   async () => {
-    // Resolving the App's props blocks the event loop for longer than the
-    // whole TTL, so neither a renewal nor the watchdog can run meanwhile;
-    // the next request must still see that the lease is overdue.
+    // Resolving the Worker's props, once the namespace they wait on exists,
+    // blocks the event loop for longer than the whole TTL, so neither a
+    // renewal nor the watchdog can run meanwhile; the next request must
+    // still see that the lease is overdue.
     const shop = stack({
       "alchemy.run.ts": stackSource({
         stateOptions: "{ ttlSeconds: 3 }",
-        appProps: `placementWeight: worker.workerName.pipe(
-        Output.map(() => {
-          const until = performance.now() + 4000;
-          while (performance.now() < until) {}
-          return 1;
-        }),
-      ),`,
+        preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache");`,
+        workerProps: `organism: {
+        placementWeight: cache.namespaceId.pipe(
+          Output.map(() => {
+            const until = performance.now() + 4000;
+            while (performance.now() < until) {}
+            return 1;
+          }),
+        ),
+      },`,
       }),
       "worker.ts": workerSource("hello"),
     });

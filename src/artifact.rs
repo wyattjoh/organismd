@@ -2,7 +2,9 @@
 //! them. An Artifact is one JavaScript module, optional wasm modules, and
 //! config already in celld's `wrangler.json` shapes (ADR 0004), plus the
 //! manifest of its static assets, whose bodies are staged on their own
-//! (`assets`). It is stored content-addressed under `_organism/artifacts/`.
+//! (`assets`). An asset-only Artifact has no module and deploys as celld's
+//! asset-only project. It is stored content-addressed under
+//! `_organism/artifacts/`.
 
 pub mod assets;
 mod containers;
@@ -29,7 +31,11 @@ const RESERVED_CONFIG_KEYS: &[&str] = &["name", "main", "no_bundle", "define", "
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Artifact {
-    pub module: Module,
+    /// The JavaScript module; absent for an asset-only Worker, which celld
+    /// serves without running code. Left out when absent, so the id of an
+    /// Artifact with a module stays what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<Module>,
     #[serde(default)]
     pub wasm: Vec<Module>,
     /// celld `wrangler.json` keys, such as `compatibility_date`, `vars`, and
@@ -52,14 +58,31 @@ pub struct Module {
 
 impl Artifact {
     pub fn validate(&self) -> Result<(), String> {
-        let module = &self.module.name;
-        if module.contains('/') || !(module.ends_with(".js") || module.ends_with(".mjs")) {
-            return Err(format!(
-                "module.name: {module:?} must be a file name ending in .js or .mjs"
-            ));
+        let mut names = Vec::new();
+        match &self.module {
+            Some(module) => {
+                let module = &module.name;
+                if module.contains('/') || !(module.ends_with(".js") || module.ends_with(".mjs")) {
+                    return Err(format!(
+                        "module.name: {module:?} must be a file name ending in .js or .mjs"
+                    ));
+                }
+                validate_path(module).map_err(|error| format!("module.name: {error}"))?;
+                names.push(module.as_str());
+            }
+            None if !self.config.contains_key("assets") => {
+                return Err(
+                    "module: an Artifact without a module is an asset-only Worker, which needs config.assets"
+                        .to_string(),
+                );
+            }
+            None if !self.wasm.is_empty() => {
+                return Err(
+                    "wasm: an asset-only Worker, which has no module, has no wasm".to_string(),
+                );
+            }
+            None => {}
         }
-        validate_path(module).map_err(|error| format!("module.name: {error}"))?;
-        let mut names = vec![module.as_str()];
         for (index, wasm) in self.wasm.iter().enumerate() {
             let field = format!("wasm[{index}]");
             validate_path(&wasm.name).map_err(|error| format!("{field}.name: {error}"))?;
@@ -116,9 +139,10 @@ impl Artifact {
     }
 
     /// The Artifact with `vars` added to its Worker vars. A name the Artifact
-    /// already has is refused, so a Commit never silently overrides it.
+    /// already has is refused, so a Commit never silently overrides it. An
+    /// asset-only Artifact runs no code to hand them to, so it is unchanged.
     pub fn with_vars(mut self, vars: &BTreeMap<String, String>) -> Result<Self, String> {
-        if vars.is_empty() {
+        if vars.is_empty() || self.module.is_none() {
             return Ok(self);
         }
         let own = self
@@ -147,7 +171,8 @@ impl Artifact {
     }
 
     /// The Artifact with every service binding that reaches the script
-    /// `from` reaching `to` instead.
+    /// `from` reaching `to` instead, for a legacy record's rollback
+    /// (REGISTRY-COMPAT (ADR 0013)).
     pub fn retarget_services(mut self, from: &str, to: &str) -> Self {
         let services = self
             .config
@@ -164,14 +189,17 @@ impl Artifact {
     }
 
     /// Writes the module, its wasm, and a `wrangler.json` that deploys them
-    /// unbundled as `script` into `dir`. With `config.assets`, it also
-    /// creates the empty asset directory `assets.directory` names; the
-    /// bodies are the caller's to write there.
+    /// unbundled as `script` into `dir`, or, for an asset-only Artifact, one
+    /// with no `main`, which celld deploys as an asset-only project. With
+    /// `config.assets`, it also creates the empty asset directory
+    /// `assets.directory` names; the bodies are the caller's to write there.
     pub fn materialize(&self, script: &str, dir: &Path) -> anyhow::Result<()> {
         let mut config = self.config.clone();
         config.insert("name".into(), script.into());
-        config.insert("main".into(), self.module.name.clone().into());
-        config.insert("no_bundle".into(), true.into());
+        if let Some(module) = &self.module {
+            config.insert("main".into(), module.name.clone().into());
+            config.insert("no_bundle".into(), true.into());
+        }
         if let Some(Value::Object(served)) = config.get_mut("assets") {
             served.insert("directory".into(), assets::DIRECTORY.into());
             let directory = dir.join(assets::DIRECTORY);
@@ -182,7 +210,9 @@ impl Artifact {
             &dir.join("wrangler.json"),
             serde_json::to_vec_pretty(&config)?,
         )?;
-        write(&dir.join(&self.module.name), &self.module.content)?;
+        if let Some(module) = &self.module {
+            write(&dir.join(&module.name), &module.content)?;
+        }
         for wasm in &self.wasm {
             let bytes = BASE64.decode(&wasm.content).context("decode wasm")?;
             write(&dir.join(&wasm.name), bytes)?;
@@ -361,6 +391,43 @@ mod tests {
         );
         assert!(config.get("assets").is_none());
         assert!(!dir.path().join(assets::DIRECTORY).exists());
+    }
+
+    fn asset_only() -> Value {
+        json!({
+            "config": { "compatibility_date": "2026-09-01", "assets": { "binding": "ASSETS" } },
+            "assets": [{ "path": "index.html", "sha256": "a".repeat(64), "size": 1 }],
+        })
+    }
+
+    #[test]
+    fn takes_an_asset_only_artifact_only_with_assets_and_no_wasm() {
+        assert!(artifact(asset_only()).validate().is_ok());
+        let mut no_assets = asset_only();
+        no_assets["config"] = json!({ "compatibility_date": "2026-09-01" });
+        no_assets["assets"] = json!([]);
+        let error = artifact(no_assets).validate().unwrap_err();
+        assert!(error.contains("asset-only"), "{error}");
+        let mut wasm = asset_only();
+        wasm["wasm"] = json!([{ "name": "add.wasm", "content": BASE64.encode(b"\0asm") }]);
+        let error = artifact(wasm).validate().unwrap_err();
+        assert!(error.contains("asset-only"), "{error}");
+    }
+
+    #[test]
+    fn materializes_an_asset_only_project_without_main_or_vars() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vars = BTreeMap::from([("TOKEN".to_string(), "t".to_string())]);
+        let artifact = artifact(asset_only()).with_vars(&vars).unwrap();
+        artifact.materialize("site", dir.path()).unwrap();
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("wrangler.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["name"], "site");
+        assert!(config.get("main").is_none());
+        assert!(config.get("no_bundle").is_none());
+        assert!(config.get("vars").is_none());
+        assert!(dir.path().join(assets::DIRECTORY).is_dir());
     }
 
     #[test]

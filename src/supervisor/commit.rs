@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use super::backoff::Backoff;
 use super::{
-    Deletion, Entry, Error, Supervisor, check_incarnation, cleanup_log_reason, held_starts,
-    not_found,
+    Deletion, Entry, Error, Supervisor, check_incarnation, cleanup_log_reason, exposure,
+    held_starts, not_found,
 };
 use crate::app::{self, ManagedBy};
 use crate::artifact::{self, Artifact};
@@ -25,6 +25,7 @@ use crate::log::log_line;
 use crate::registry::{Deployed, Record};
 use crate::secrets;
 use crate::state::{self, Claim};
+use crate::tailscale::ServiceView;
 
 /// A Commit's request for an App token: the vars the broker's URL and the
 /// token go in.
@@ -39,10 +40,11 @@ pub struct CommitSecrets {
 /// App may take.
 pub const ROUTER_SCRIPT: &str = "organism-router";
 
-/// One Worker of a Commit: its staged Artifact and the script name its
-/// App's service bindings reach it by, which is that Worker's own name in
-/// the stack. A bare Artifact id is a Worker no service binding reaches.
-/// `{"artifact", "router": true}`, last, is the App's router.
+/// One Worker of a Commit: its staged Artifact, its own script name, and
+/// where it is exposed, `{"artifact", "script", "service", "public"}`; or,
+/// last, the App's router, `{"artifact", "router": true}`. A bare Artifact
+/// id or `{"artifact", "script"}` alone is only read back from a legacy
+/// record's `deployed` (see [`layout`]; REGISTRY-COMPAT (ADR 0013)).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(from = "WorkerEntry", into = "WorkerEntry")]
 pub struct CommitWorker {
@@ -52,6 +54,27 @@ pub struct CommitWorker {
     /// [`ROUTER_SCRIPT`], so celld's selector ends on it and it dispatches
     /// each request to one of the App's Workers.
     pub router: bool,
+    /// The Worker's own Tailscale Service, `svc:<script>`; `None` for none.
+    pub service: Option<WorkerService>,
+    /// The Worker's public hostnames; `None` for none.
+    pub public: Option<WorkerPublic>,
+}
+
+/// A Worker's own Tailscale Service settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerService {
+    /// The tags its service carries in place of the daemon's `serviceTags`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+}
+
+/// A Worker's public hostnames, each one label under one of the
+/// Organism's `public.domains`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerPublic {
+    pub hostnames: Vec<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -60,6 +83,7 @@ enum WorkerEntry {
     Id(String),
     Named(NamedWorker),
     Router(RouterWorker),
+    Exposed(ExposedWorker),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,6 +100,17 @@ struct NamedWorker {
     script: String,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExposedWorker {
+    artifact: String,
+    script: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service: Option<WorkerService>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public: Option<WorkerPublic>,
+}
+
 impl From<CommitWorker> for WorkerEntry {
     fn from(worker: CommitWorker) -> Self {
         match worker.script {
@@ -84,9 +119,17 @@ impl From<CommitWorker> for WorkerEntry {
                 router: true,
             }),
             None => Self::Id(worker.artifact),
-            Some(script) => Self::Named(NamedWorker {
+            Some(script) if worker.service.is_none() && worker.public.is_none() => {
+                Self::Named(NamedWorker {
+                    artifact: worker.artifact,
+                    script,
+                })
+            }
+            Some(script) => Self::Exposed(ExposedWorker {
                 artifact: worker.artifact,
                 script,
+                service: worker.service,
+                public: worker.public,
             }),
         }
     }
@@ -94,93 +137,133 @@ impl From<CommitWorker> for WorkerEntry {
 
 impl From<WorkerEntry> for CommitWorker {
     fn from(entry: WorkerEntry) -> Self {
+        let worker = |artifact, script| Self {
+            artifact,
+            script,
+            router: false,
+            service: None,
+            public: None,
+        };
         match entry {
-            WorkerEntry::Id(artifact) => Self {
-                artifact,
-                script: None,
-                router: false,
-            },
-            WorkerEntry::Named(NamedWorker { artifact, script }) => Self {
-                artifact,
-                script: Some(script),
-                router: false,
-            },
+            WorkerEntry::Id(artifact) => worker(artifact, None),
+            WorkerEntry::Named(NamedWorker { artifact, script }) => worker(artifact, Some(script)),
             WorkerEntry::Router(RouterWorker { artifact, router }) => Self {
-                artifact,
-                script: None,
                 router,
+                ..worker(artifact, None)
+            },
+            WorkerEntry::Exposed(ExposedWorker {
+                artifact,
+                script,
+                service,
+                public,
+            }) => Self {
+                service,
+                public,
+                ..worker(artifact, Some(script))
             },
         }
     }
 }
 
-/// Where each of `workers`, the App `name`'s Commit in deploy order,
+/// Where each Worker of `commit`, the App `name`'s Commit in deploy order,
 /// deploys and the part it plays: the router, last when it carries the
-/// router flag, under [`ROUTER_SCRIPT`]; the Primary Worker, the last other
-/// one, under the App's name, so its Prefix and the Durable Objects it keys
-/// by script name stay where they were whether or not a router follows; and
-/// every other Worker Co-hosted, under the script its App's service bindings
-/// reach it by. [`worker_scripts`] checks a Commit takes this shape.
+/// router flag, under [`ROUTER_SCRIPT`]; every other Worker under its own
+/// script, the one `defaultScript` names as the anchor.
+/// [`worker_scripts`] checks a Commit takes this shape.
+///
+/// REGISTRY-COMPAT (ADR 0013) Legacy: a record's `deployed` from before per-Worker Commits has no
+/// `defaultScript`. Its Primary Worker, the last but the router, deployed
+/// under the App's name, which a rollback to it repeats, and its other
+/// Workers under the scripts its App's service bindings reach them by. No
+/// API request takes that shape any more.
 fn layout<'a>(
     name: &'a str,
-    workers: &'a [CommitWorker],
+    commit: &'a Deployed,
 ) -> impl Iterator<Item = (WorkerRole, &'a str)> + 'a {
+    let workers = &commit.workers;
     let router = (workers.len().checked_sub(1)).filter(|&last| workers[last].router);
-    let primary = workers.iter().rposition(|worker| !worker.router);
+    let anchor = workers.iter().rposition(|worker| !worker.router);
     (workers.iter().enumerate()).map(move |(index, worker)| {
+        // Every Worker but the router names its script in a Commit of
+        // `workers`, and in a legacy record every Worker but its anchor
+        // does; see `worker_scripts`.
+        let own = worker.script.as_deref().unwrap_or_default();
         if Some(index) == router {
             (WorkerRole::Router, ROUTER_SCRIPT)
-        } else if Some(index) == primary {
-            (WorkerRole::Primary, name)
+        } else if let Some(default) = commit.default_script.as_deref() {
+            match own == default {
+                true => (WorkerRole::Anchor, own),
+                false => (WorkerRole::Member, own),
+            }
+        } else if Some(index) == anchor {
+            // REGISTRY-COMPAT (ADR 0013).
+            (WorkerRole::Anchor, name)
         } else {
-            // A Co-hosted Worker always names its script; see
-            // `worker_scripts`.
-            (
-                WorkerRole::Cohosted,
-                worker.script.as_deref().unwrap_or_default(),
-            )
+            (WorkerRole::Member, own)
         }
     })
 }
 
-/// Checks `workers`, the App `name`'s Commit, and returns the script each
-/// deploys under, as [`layout`] places them: a Commit has a Primary Worker,
-/// a router only last, and a distinct, valid script for each Co-hosted
-/// Worker.
-fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<&'a str>, Error> {
+/// Checks `commit`, the App `name`'s, and returns the script each of its
+/// Workers deploys under, as [`layout`] places them: a Commit has an
+/// anchor, a router only last, and a distinct, valid script for each
+/// member. Every Worker but the router names its own script, and
+/// `defaultScript` names one of them, the last unless a router follows; a
+/// legacy record's `deployed` has no `defaultScript` and exposes no Worker
+/// (see [`layout`]).
+fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str>, Error> {
+    let workers = &commit.workers;
+    // REGISTRY-COMPAT (ADR 0013): every `!per_worker` branch below checks a legacy record's
+    // `deployed` for its rollback; remove them once no record has one.
+    let per_worker = commit.default_script.is_some();
+    let field = if per_worker { "workers" } else { "artifacts" };
     let (router, routed) = match workers.split_last() {
         Some((last, routed)) if last.router => (true, routed),
-        _ => (false, workers),
+        _ => (false, workers.as_slice()),
     };
-    let Some((primary, cohosted)) = routed.split_last() else {
-        return Err(Error::Invalid(
-            "artifacts: a Commit takes at least one Worker Artifact besides a router".to_string(),
-        ));
+    let Some((anchor, members)) = routed.split_last() else {
+        return Err(Error::Invalid(format!(
+            "{field}: a Commit takes at least one Worker Artifact besides a router"
+        )));
     };
     if let Some(index) = routed.iter().position(|worker| worker.router) {
         return Err(Error::Invalid(format!(
-            "artifacts[{index}]: only the last Worker of a Commit can be the App's router"
+            "{field}[{index}]: only the last Worker of a Commit can be the App's router"
         )));
     }
     if router && name == ROUTER_SCRIPT {
         return Err(Error::Invalid(format!(
-            "artifacts: App {name} is named like the script its router deploys under; choose another App name"
+            "{field}: App {name} is named like the script its router deploys under; choose another App name"
         )));
     }
-    let mut seen = Vec::with_capacity(cohosted.len());
-    for (index, worker) in cohosted.iter().enumerate() {
+    if !per_worker
+        && let Some(index) =
+            (workers.iter()).position(|worker| worker.service.is_some() || worker.public.is_some())
+    {
+        return Err(Error::Invalid(format!(
+            "artifacts[{index}]: only a Commit of workers sets a Worker's service or public hostnames"
+        )));
+    }
+    // Every Worker deploys under its own script, but a legacy record's
+    // Primary Worker, which took the App's.
+    let named = if per_worker { routed } else { members };
+    let mut seen = Vec::with_capacity(named.len());
+    for (index, worker) in named.iter().enumerate() {
         let Some(script) = worker.script.as_deref() else {
-            return Err(Error::Invalid(format!(
-                "artifacts[{index}]: a Co-hosted Worker needs the script name its App's service bindings reach it by"
-            )));
+            return Err(Error::Invalid(match per_worker {
+                true => format!("workers[{index}]: a Worker needs its own script name"),
+                false => format!(
+                    "artifacts[{index}]: a Co-hosted Worker needs the script name its App's service bindings reach it by"
+                ),
+            }));
         };
-        let refused = |why: &str| Error::Invalid(format!("artifacts[{index}].script: {why}"));
+        let refused = |why: &str| Error::Invalid(format!("{field}[{index}].script: {why}"));
         if app::validate_name(script).is_err() {
             return Err(refused(&format!(
                 "{script:?} is not a valid script name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit"
             )));
         }
-        if script == name {
+        if !per_worker && script == name {
             return Err(refused(&format!(
                 "{script} is the App's name, which its Primary Worker deploys under"
             )));
@@ -190,22 +273,36 @@ fn worker_scripts<'a>(name: &'a str, workers: &'a [CommitWorker]) -> Result<Vec<
                 "{script} is reserved for the App's router"
             )));
         }
-        if seen.contains(&script) || primary.script.as_deref() == Some(script) {
+        let anchor_own = !per_worker && anchor.script.as_deref() == Some(script);
+        if seen.contains(&script) || anchor_own {
             return Err(refused(&format!(
                 "{script} names two Workers of this Commit"
             )));
         }
         seen.push(script);
     }
-    Ok(layout(name, workers).map(|(_, script)| script).collect())
+    if let Some(default) = commit.default_script.as_deref() {
+        if !seen.contains(&default) {
+            return Err(Error::Invalid(format!(
+                "defaultScript: {default} names no Worker of this Commit"
+            )));
+        }
+        if !router && anchor.script.as_deref() != Some(default) {
+            return Err(Error::Invalid(format!(
+                "defaultScript: {default} must be the last Worker of a Commit without a router, which the App serves"
+            )));
+        }
+    }
+    Ok(layout(name, commit).map(|(_, script)| script).collect())
 }
 
-/// The script the Commit of `workers` ends on, which the Fleet's selector
-/// names once it finishes: the router's, or else the App's name.
-fn served_script<'a>(name: &'a str, workers: &[CommitWorker]) -> &'a str {
-    match workers.last() {
+/// The script `commit`, the App `name`'s, ends on, which the Fleet's
+/// selector names once it finishes: the router's, or else its default
+/// script, or the App's name.
+fn served_script<'a>(name: &'a str, commit: &'a Deployed) -> &'a str {
+    match commit.workers.last() {
         Some(last) if last.router => ROUTER_SCRIPT,
-        _ => name,
+        _ => commit.default_script.as_deref().unwrap_or(name),
     }
 }
 
@@ -230,10 +327,12 @@ pub struct CommittedConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkerRole {
-    /// The last Worker that isn't the router, deployed under the App's name.
-    Primary,
-    /// Any other Worker, deployed under its own script name.
-    Cohosted,
+    /// The Worker `defaultScript` names, which Hosts naming no Worker reach:
+    /// its App's anchor (in a legacy record, the last Worker that isn't the
+    /// router, deployed under the App's name).
+    Anchor,
+    /// Any other member of the App, deployed under its own script name.
+    Member,
     /// The App's router, last, deployed under [`ROUTER_SCRIPT`].
     Router,
 }
@@ -244,24 +343,53 @@ pub struct WorkerView {
     pub role: WorkerRole,
     /// The script the Worker deployed under.
     pub script: String,
-    /// The Primary Worker's own script, which its stored Artifacts' service
-    /// bindings still name it by, when it differs from the App's name, under
-    /// which it deployed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alias: Option<String>,
     pub artifact: String,
+    /// The Worker's own Tailscale Service.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<WorkerServiceView>,
+    /// The Worker's public hostnames.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public: Option<WorkerPublicView>,
 }
 
-/// The Workers of `workers`, the App `name`'s Commit in deploy order, each
-/// with the role and script [`layout`] gives it, and the Primary Worker's
-/// own script as its alias.
-pub fn worker_views(name: &str, workers: &[CommitWorker]) -> Vec<WorkerView> {
-    (layout(name, workers).zip(workers))
+/// A Worker's own Tailscale Service in its App's view: the tags it sets,
+/// and where the service stands while the App is live on a tailnet node.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerServiceView {
+    #[serde(flatten)]
+    pub service: Option<ServiceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+}
+
+/// A Worker's public hostnames in its App's view, each with its URL while
+/// the Organism serves public endpoints.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerPublicView {
+    pub hostnames: Vec<String>,
+    pub urls: Vec<String>,
+}
+
+/// The Workers of `commit`, the App `name`'s in deploy order, each with the
+/// role and script [`layout`] gives it and where it is exposed.
+pub fn worker_views(name: &str, commit: &Deployed) -> Vec<WorkerView> {
+    (layout(name, commit).zip(&commit.workers))
         .map(|((role, script), worker)| WorkerView {
             role,
             script: script.to_string(),
-            alias: (worker.script.clone()).filter(|own| role == WorkerRole::Primary && own != name),
             artifact: worker.artifact.clone(),
+            service: (worker.service.as_ref()).map(|service| WorkerServiceView {
+                service: None,
+                tags: service.tags.clone(),
+            }),
+            public: (worker.public.as_ref()).map(|public| WorkerPublicView {
+                hostnames: public.hostnames.clone(),
+                urls: (public.hostnames.iter())
+                    .map(|hostname| format!("https://{hostname}"))
+                    .collect(),
+            }),
         })
         .collect()
 }
@@ -270,7 +398,8 @@ pub fn worker_views(name: &str, workers: &[CommitWorker]) -> Vec<WorkerView> {
 pub struct CommittedWorkers {
     pub version: Option<String>,
     /// In deploy order; empty before any Commit, when the Version was
-    /// adopted from celld, or for a record from before Co-hosted Workers.
+    /// adopted from celld, or for a record from before an App could have
+    /// several Workers.
     pub workers: Vec<(WorkerView, serde_json::Map<String, Value>)>,
 }
 
@@ -284,8 +413,8 @@ struct Selector {
 
 impl Selector {
     /// Whether it names a Worker a Commit of the App ends on, its router or
-    /// its Primary Worker, which deploys under the App's name, rather than a
-    /// Co-hosted Worker.
+    /// its anchor, which deploys under the App's name, rather than another
+    /// member.
     fn names_served(&self, name: &str) -> bool {
         (self.script.as_deref()).is_none_or(|script| script == name || script == ROUTER_SCRIPT)
     }
@@ -354,17 +483,17 @@ impl Supervisor {
     /// Deploys the staged Artifacts of `workers`, with `vars` added to each
     /// one's own, as the App's new Deployment and returns its Version once
     /// every Node serves it. `workers` is in deploy order, callees before
-    /// callers: every Co-hosted Worker, each under its own script name, then
-    /// the Primary Worker, under the App's name, and last the App's router,
+    /// callers: every other member, each under its own script name, then
+    /// the anchor, under the App's name, and last the App's router,
     /// when it has one, under [`ROUTER_SCRIPT`]. The Fleet's selector ends on
     /// the last, which the App's Registry record names the Artifact of.
-    /// A service binding reaching the Primary Worker's own script name is
-    /// pointed at the App's name, and one reaching a script outside the
-    /// Commit is refused, since celld could load no Deployment for it.
+    /// A service binding reaching a legacy record's Primary Worker's own
+    /// script name is pointed at the App's name, and one reaching a script
+    /// outside the Commit is refused, since celld could load no Deployment for it.
     ///
     /// Between the first and last deploy of a Commit with more than one
-    /// Worker the selector names one the App doesn't serve, a Co-hosted
-    /// Worker or a routed App's Primary Worker, so no Node of the App starts
+    /// Worker the selector names one the App doesn't serve, another member
+    /// or a routed App's anchor, so no Node of the App starts
     /// then ([`Self::hold_starts`]). Should a deploy fail meanwhile, the
     /// App's last good Commit is deployed again before they may
     /// ([`Self::roll_back`]), and the Commit fails with the deploy's error.
@@ -385,12 +514,12 @@ impl Supervisor {
     pub async fn commit(
         self: &Arc<Self>,
         name: &str,
-        workers: &[CommitWorker],
-        vars: &BTreeMap<String, String>,
-        secrets: Option<&CommitSecrets>,
+        commit: Deployed,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
-        worker_scripts(name, workers)?;
+        worker_scripts(name, &commit)?;
+        let commit = &exposure::checked(commit)?;
+        let (workers, vars, secrets) = (&commit.workers, &commit.vars, commit.secrets.as_ref());
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
             (
                 entry.commit.clone(),
@@ -421,50 +550,61 @@ impl Supervisor {
             )));
         }
 
-        let artifacts = self.load_workers(name, workers).await?;
-        let mut deployed_vars = vars.clone();
-        if let Some(secrets) = secrets {
-            for var in [&secrets.url_var, &secrets.token_var] {
-                if vars.contains_key(var) || secrets.url_var == secrets.token_var {
-                    return Err(Error::Invalid(format!(
-                        "secrets: the var {var} is set twice"
-                    )));
+        let artifacts = self.load_workers(name, commit).await?;
+        // What the Commit drops stops being exposed before its first deploy;
+        // what it adds is exposed once its record holds it.
+        self.expose(name, commit)?;
+        let version = async {
+            let mut deployed_vars = vars.clone();
+            if let Some(secrets) = secrets {
+                for var in [&secrets.url_var, &secrets.token_var] {
+                    if vars.contains_key(var) || secrets.url_var == secrets.token_var {
+                        return Err(Error::Invalid(format!(
+                            "secrets: the var {var} is set twice"
+                        )));
+                    }
+                }
+                self.add_token(
+                    name,
+                    secrets,
+                    &mut deployed_vars,
+                    claim.as_ref(),
+                    managed_by.as_ref(),
+                )
+                .await?;
+            }
+            // Every Worker of the Deployment carries the same vars, the App token
+            // among them, so the served Worker's manifest, which decides which
+            // tokens stay live, carries every token another member uses.
+            let artifacts = with_vars(artifacts, &deployed_vars)?;
+            // Each `celld deploy` also points the Fleet's selector at the Worker it
+            // deployed, so the one deployed last, the router or else the anchor,
+            // is the one the App serves, and every other Worker is
+            // reached through its own named pointer.
+            let several = workers.len() > 1;
+            if several {
+                self.hold_starts(name).await?;
+                if let Err(error) = self.record_intent(name, served_script(name, commit)).await {
+                    self.release_starts(name).await;
+                    return Err(error);
                 }
             }
-            self.add_token(
-                name,
-                secrets,
-                &mut deployed_vars,
-                claim.as_ref(),
-                managed_by.as_ref(),
-            )
-            .await?;
-        }
-        // Every Worker of the Deployment carries the same vars, the App token
-        // among them, so the served Worker's manifest, which decides which
-        // tokens stay live, carries every token a Co-hosted Worker uses.
-        let artifacts = with_vars(artifacts, &deployed_vars)?;
-        // Each `celld deploy` also points the Fleet's selector at the Worker it
-        // deployed, so the one deployed last, the router or else the Primary
-        // Worker, is the one the App serves, and every other Worker is
-        // reached through its own named pointer.
-        let cohosted = workers.len() > 1;
-        if cohosted {
-            self.hold_starts(name).await?;
-            if let Err(error) = self.record_intent(name, served_script(name, workers)).await {
-                self.release_starts(name).await;
-                return Err(error);
+            let deployed = self.deploy_all(name, commit, &artifacts, claim.as_ref());
+            match deployed.await {
+                Ok(version) => Ok(version),
+                Err(failure) => {
+                    if several {
+                        self.recover(name).await;
+                    }
+                    Err(failure)
+                }
             }
         }
-        let version = match self
-            .deploy_all(name, workers, &artifacts, claim.as_ref())
-            .await
-        {
+        .await;
+        let version = match version {
             Ok(version) => version,
             Err(failure) => {
-                if cohosted {
-                    self.recover(name).await;
-                }
+                self.exposed(name);
                 return Err(failure);
             }
         };
@@ -480,18 +620,21 @@ impl Supervisor {
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
             entry.artifact = Some(served.artifact.clone());
-            entry.deployed = Some(Deployed {
-                workers: workers.to_vec(),
-                vars: vars.clone(),
-                secrets: secrets.cloned(),
-            });
+            entry.deployed = Some(commit.clone());
+            entry.exposing = None;
+            // The App's legacy exposure settings gave way to its Workers'
+            // (REGISTRY-COMPAT (ADR 0013)).
+            entry.app.tailscale = None;
+            entry.app.public = None;
+            entry.app.worker_services.clear();
             entry.record()
         })?;
+        self.publish_services();
         self.changed.notify_one();
         let recorded = self.write_record(&record, None, record.clone()).await;
         // celld's `POST /reload` always rebuilds the Deployment graph, even
-        // when the Primary Worker's Version is unchanged, so a Commit that
-        // changed only a Co-hosted Worker reaches every Node too.
+        // when the anchor's Version is unchanged, so a Commit that changed
+        // only another member reaches every Node too.
         self.converge(name, &version).await?;
         self.changed.notify_one();
         recorded.map_err(|failure| {
@@ -517,36 +660,38 @@ impl Supervisor {
     }
 
     /// Loads the staged Artifacts of `workers`, a Commit's in deploy order,
-    /// pointing a service binding that reaches the Primary Worker's script
-    /// at the App's name, and refusing one that reaches a script the Commit
-    /// doesn't deploy.
-    async fn load_workers(
-        &self,
-        name: &str,
-        workers: &[CommitWorker],
-    ) -> Result<Vec<Artifact>, Error> {
-        let scripts = worker_scripts(name, workers)?;
-        let primary = (layout(name, workers).zip(workers))
-            .find_map(|((role, _), worker)| (role == WorkerRole::Primary).then_some(worker))
+    /// pointing a service binding that reaches a legacy record's Primary
+    /// Worker's script at the App's name, and refusing one that reaches a
+    /// script the Commit doesn't deploy.
+    async fn load_workers(&self, name: &str, commit: &Deployed) -> Result<Vec<Artifact>, Error> {
+        let scripts = worker_scripts(name, commit)?;
+        let anchor = (layout(name, commit).zip(&commit.workers))
+            .find_map(|((role, _), worker)| (role == WorkerRole::Anchor).then_some(worker))
             .expect("checked by worker_scripts");
-        let mut artifacts = Vec::with_capacity(workers.len());
-        for worker in workers {
+        // Only a legacy record's Primary Worker, deployed under the App's
+        // name, is reached by another script than its own (REGISTRY-COMPAT (ADR 0013)).
+        let alias = (anchor.script.as_deref()).filter(|_| commit.default_script.is_none());
+        let mut artifacts = Vec::with_capacity(commit.workers.len());
+        for worker in &commit.workers {
             let artifact = self.load_artifact(&worker.artifact).await?;
             self.check_container_memory(name, &artifact)?;
-            artifacts.push(match &primary.script {
+            artifacts.push(match alias {
                 Some(script) => artifact.retarget_services(script, name),
                 None => artifact,
             });
         }
         // The router is no Worker a service binding may reach.
-        let reachable =
-            |target: &str| target == name || (target != ROUTER_SCRIPT && scripts.contains(&target));
+        let own = commit.default_script.is_none();
+        let field = if own { "artifacts" } else { "workers" };
+        let reachable = |target: &str| {
+            (own && target == name) || (target != ROUTER_SCRIPT && scripts.contains(&target))
+        };
         for (script, artifact) in scripts.iter().zip(&artifacts) {
             let outside =
                 (artifact.service_targets().into_iter()).find(|target| !reachable(target));
             if let Some(target) = outside {
                 return Err(Error::Invalid(format!(
-                    "artifacts: Worker {script} has a service binding reaching {target}, which this Commit doesn't deploy"
+                    "{field}: Worker {script} has a service binding reaching {target}, which this Commit doesn't deploy"
                 )));
             }
         }
@@ -606,13 +751,13 @@ impl Supervisor {
     async fn deploy_all(
         &self,
         name: &str,
-        workers: &[CommitWorker],
+        commit: &Deployed,
         artifacts: &[Artifact],
         claim: Option<&Claim>,
     ) -> Result<String, Error> {
-        let scripts = worker_scripts(name, workers)?;
+        let scripts = worker_scripts(name, commit)?;
         let mut version = String::new();
-        for ((worker, artifact), script) in workers.iter().zip(artifacts).zip(scripts) {
+        for ((worker, artifact), script) in commit.workers.iter().zip(artifacts).zip(scripts) {
             version = (self.deploy_as(name, script, artifact, claim).await).map_err(|failure| {
                 failure.context(format!(
                     "Commit Artifact {} of Worker {script} to App {name}",
@@ -630,8 +775,7 @@ impl Supervisor {
     /// selector short of the last Commit's own script already shows it.
     async fn record_intent(&self, name: &str, script: &str) -> Result<(), Error> {
         let record = self.live_entry(name, |entry| {
-            let recorded =
-                (entry.deployed.as_ref()).map(|deployed| served_script(name, &deployed.workers));
+            let recorded = (entry.deployed.as_ref()).map(|deployed| served_script(name, deployed));
             (recorded != Some(script)).then(|| {
                 entry.committing = Some(script.to_string());
                 entry.record()
@@ -677,7 +821,7 @@ impl Supervisor {
     }
 
     /// Lets go of the App's held Node starts once the Fleet's selector names
-    /// the Worker it serves, its router or else its Primary Worker, and
+    /// the Worker it serves, its router or else its anchor, and
     /// starts its Node again if the hold stopped it. A Node that fails to
     /// start is retried with the crash backoff.
     pub(super) async fn release_starts(self: &Arc<Self>, name: &str) {
@@ -726,7 +870,7 @@ impl Supervisor {
         self.changed.notify_one();
     }
 
-    /// After a deploy of a Commit with Co-hosted Workers failed: rolls the
+    /// After a deploy of a Commit of several Workers failed: rolls the
     /// App back, or, should that fail as well, reports why, keeps its Node
     /// starts held, and retries with the cleanup backoff. Runs under the
     /// App's Commit lock.
@@ -834,12 +978,13 @@ impl Supervisor {
     }
 
     /// Deploys the App's last good Commit again, every Worker's Artifact as
-    /// that Commit deployed it, so the selector names its router or Primary Worker and
-    /// each Co-hosted Worker's named pointer its Artifact once more, then
+    /// that Commit deployed it, so the selector names its router or anchor and
+    /// each other member's named pointer its Artifact once more, then
     /// lets go of the App's held Node starts and reloads its Nodes. A fresh
     /// App token stands in for the one that Commit carried. Without a record
     /// of that Commit, nothing is deployed, which is only enough when the
-    /// selector names no Co-hosted Worker. Runs under the App's Commit lock.
+    /// selector names no member the App doesn't serve. Runs under the App's
+    /// Commit lock.
     async fn roll_back(self: &Arc<Self>, name: &str) -> Result<(), Error> {
         let deployed = self.live_entry(name, |entry| entry.deployed.clone())?;
         let Some(deployed) = deployed else {
@@ -864,14 +1009,13 @@ impl Supervisor {
             return Ok(());
         };
         let version = async {
-            let artifacts = self.load_workers(name, &deployed.workers).await?;
+            let artifacts = self.load_workers(name, &deployed).await?;
             let mut vars = deployed.vars.clone();
             if let Some(secrets) = &deployed.secrets {
                 self.add_token(name, secrets, &mut vars, None, None).await?;
             }
             let artifacts = with_vars(artifacts, &vars)?;
-            self.deploy_all(name, &deployed.workers, &artifacts, None)
-                .await
+            self.deploy_all(name, &deployed, &artifacts, None).await
         }
         .await
         .map_err(|failure| {
@@ -914,8 +1058,8 @@ impl Supervisor {
     pub async fn clean_up_tokens(&self, name: &str) -> Result<usize, Error> {
         let lock = self.live_entry(name, |entry| entry.commit.clone())?;
         let _committing = lock.lock().await;
-        // The selector may name a Co-hosted Worker, which converging on it
-        // would have every Node serve.
+        // The selector may name a member the App doesn't serve, which
+        // converging on it would have every Node serve.
         if self.live_entry(name, |entry| held_starts(entry).is_some())? {
             return Err(Error::Conflict(format!(
                 "App {name}'s last Commit is not rolled back yet; clean up its App tokens once it is"
@@ -1015,10 +1159,10 @@ impl Supervisor {
     /// when they differ. A pointer that can't be read leaves it as it was.
     /// Returns whether the selector names another script than the one the
     /// App's last Commit ended on, or the one a Commit under way would have
-    /// ([`Record::committing`]), as a Co-hosted Worker, or a routed App's
-    /// Primary Worker, left by a Commit cut short between its first and last
-    /// deploy, which is rolled back rather than adopted. Without a record of
-    /// either, only a Co-hosted Worker is.
+    /// ([`Record::committing`]), as a member other than the anchor, or a
+    /// routed App's anchor, left by a Commit cut short between its first and
+    /// last deploy, which is rolled back rather than adopted. Without a record
+    /// of either, only a member other than the anchor is.
     pub(super) async fn adopt_served_version(&self, record: &mut Record) -> bool {
         let name = record.app.name.clone();
         let selector = match self.read_selector(&name).await {
@@ -1028,9 +1172,8 @@ impl Supervisor {
                 return false;
             }
         };
-        let ends_on = (record.committing.as_deref()).or_else(|| {
-            (record.deployed.as_ref()).map(|deployed| served_script(&name, &deployed.workers))
-        });
+        let ends_on = (record.committing.as_deref())
+            .or_else(|| (record.deployed.as_ref()).map(|deployed| served_script(&name, deployed)));
         let cut_short = |selector: &Selector| match (ends_on, selector.script.as_deref()) {
             (Some(ends_on), Some(script)) => script != ends_on,
             _ => !selector.names_served(&name),

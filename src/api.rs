@@ -27,8 +27,9 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
-use crate::app::{App, Patch};
+use crate::app::{NewApp, Patch, Retired};
 use crate::artifact::Artifact;
+use crate::registry::Deployed;
 use crate::state::Stacks;
 use crate::supervisor::{self, Operator, Supervisor};
 use state::Leased;
@@ -297,8 +298,12 @@ async fn status(State(supervisor): State<Arc<Supervisor>>) -> Response {
 async fn create_app(
     State(supervisor): State<Arc<Supervisor>>,
     Leased(claim): Leased,
-    JsonBody(app): JsonBody<App>,
+    JsonBody(app): JsonBody<NewApp>,
 ) -> Response {
+    let app = match app.into_app() {
+        Ok(app) => app,
+        Err(refused) => return supervisor::Error::Invalid(refused).into_response(),
+    };
     match supervisor.create(app, claim).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(failure) => failure.into_response(),
@@ -328,8 +333,8 @@ async fn app_config(
 }
 
 /// Every Worker of the App's last Commit, in deploy order, with its role,
-/// the script it deployed under (and the Primary Worker's own as `alias`),
-/// its Artifact and that Artifact's config as stored.
+/// the script it deployed under, its Artifact and that Artifact's config as
+/// stored.
 async fn app_workers(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
@@ -368,6 +373,9 @@ async fn update_app(
     Leased(claim): Leased,
     JsonBody(patch): JsonBody<Patch>,
 ) -> Response {
+    if let Err(refused) = patch.refused() {
+        return supervisor::Error::Invalid(refused).into_response();
+    }
     respond(supervisor.update(&name, patch, claim).await)
 }
 
@@ -430,12 +438,15 @@ async fn missing_assets(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommitRequest {
-    /// The Workers to deploy, in order, callees before callers; the Primary
-    /// Worker's last, but for the App's router, `{"artifact", "router":
-    /// true}`, after it. Each other is an Artifact id, or `{"artifact",
-    /// "script"}` with the script name the App's service bindings reach it
-    /// by.
-    artifacts: Vec<supervisor::CommitWorker>,
+    /// The Workers to deploy, in order, callees before callers and the
+    /// App's router, `{"artifact", "router": true}`, last; each other
+    /// `{"artifact", "script", "service", "public"}`, deployed under its own
+    /// script and exposed as it says.
+    #[serde(default)]
+    workers: Option<Vec<supervisor::CommitWorker>>,
+    /// The script of the Worker that serves the Hosts naming no Worker.
+    #[serde(default)]
+    default_script: Option<String>,
     /// Worker vars this Commit adds to the Artifact's own, such as an App
     /// token, which must not ride in a content-addressed Artifact.
     #[serde(default)]
@@ -444,6 +455,35 @@ struct CommitRequest {
     /// token as these vars.
     #[serde(default)]
     secrets: Option<supervisor::CommitSecrets>,
+    /// The shape from before per-Worker exposure, refused by name.
+    #[serde(default)]
+    artifacts: Retired,
+}
+
+impl CommitRequest {
+    /// The Commit it asks for.
+    fn into_commit(self) -> Result<Deployed, supervisor::Error> {
+        let refused = |why: &str| Err(supervisor::Error::Invalid(why.to_string()));
+        if self.artifacts.present() {
+            return refused(
+                "artifacts: a Commit names its Workers in `workers`, each deployed under its own script with its own `service` and `public`, and the `defaultScript` serving the Hosts naming no Worker",
+            );
+        }
+        let Some(workers) = self.workers else {
+            return refused("workers: a Commit names the Workers it deploys");
+        };
+        if self.default_script.is_none() {
+            return refused(
+                "defaultScript: a Commit names the script serving the Hosts naming no Worker",
+            );
+        }
+        Ok(Deployed {
+            workers,
+            vars: self.vars,
+            secrets: self.secrets,
+            default_script: self.default_script,
+        })
+    }
 }
 
 async fn commit(
@@ -452,20 +492,17 @@ async fn commit(
     Leased(claim): Leased,
     JsonBody(request): JsonBody<CommitRequest>,
 ) -> Response {
+    let commit = match request.into_commit() {
+        Ok(commit) => commit,
+        Err(refused) => return refused.into_response(),
+    };
+    let artifact = commit.workers.last().map(|worker| worker.artifact.clone());
     // Its own task, so a caller that goes away can't leave a Commit between
     // its deploys, with its App's Node starts held.
-    let committing = (supervisor.clone(), name.clone(), request.artifacts.clone());
+    let committing = (supervisor.clone(), name.clone());
     let committed = tokio::spawn(async move {
-        let (supervisor, name, artifacts) = committing;
-        supervisor
-            .commit(
-                &name,
-                &artifacts,
-                &request.vars,
-                request.secrets.as_ref(),
-                claim,
-            )
-            .await
+        let (supervisor, name) = committing;
+        supervisor.commit(&name, commit, claim).await
     })
     .await
     .unwrap_or_else(|error| {
@@ -479,7 +516,7 @@ async fn commit(
     respond(committed.map(|committed| {
         json!({
             "app": name,
-            "artifact": request.artifacts.last().map(|worker| &worker.artifact),
+            "artifact": artifact,
             "version": committed.version,
             "revokePending": committed.revoke_pending,
         })

@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   DEPLOY_TIMEOUT,
+  ORGANISM,
   api,
   appFor,
   attributes,
   expectSuccess,
+  fetchHost,
   stack,
   stackSource,
   unique,
@@ -14,23 +16,24 @@ import {
 // The domain the stack runner's organismd serves public hostnames under.
 const DOMAIN = "example.test";
 
-describe("an App's public endpoint", () => {
+describe("a Worker's public hostname", () => {
   const label = unique("pub");
   const first = `${label}.${DOMAIN}`;
   const second = `${label}-2.${DOMAIN}`;
-  const source = (endpoint: string) => stackSource({ appProps: endpoint });
+  const source = (domain: string) => stackSource({ workerProps: domain });
   const shop = stack({
-    "alchemy.run.ts": source(`public: { hostname: ${JSON.stringify(first)} }`),
+    "alchemy.run.ts": source(`domain: ${JSON.stringify(first)},`),
     "worker.ts": workerSource("hello"),
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
-  // Whether the plan updates the App in place.
+  // Whether the plan updates the Worker in place.
   const plansUpdate = async () => {
     const plan = await shop.plan();
     expectSuccess("alchemy plan", plan);
-    return plan.output.includes("[Shop] update") && !plan.output.includes("[Shop] replace");
+    return plan.output.includes("[Api] update") && !plan.output.includes("[Api] replace");
   };
-  const view = async () => (await api("GET", `/apps/${name}`)).body;
+  const hostnames = async () =>
+    (await api("GET", `/apps/${name}`)).body.workers.map((worker: any) => worker.public?.hostnames);
 
   let name = "";
   let pids: unknown[] = [];
@@ -40,13 +43,11 @@ describe("an App's public endpoint", () => {
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       name = (await appFor(shop.stage))!.name;
-      const app = await view();
-      pids = app.nodes.map((node: any) => node.pid);
-      expect(app.public.hostname).toBe(first);
-      const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.public).toEqual({ hostname: first });
-      expect(attrs.publicHostname).toBe(first);
-      expect(attrs.publicUrl).toBe(`https://${first}`);
+      pids = (await api("GET", `/apps/${name}`)).body.nodes.map((node: any) => node.pid);
+      expect(await hostnames()).toEqual([[first]]);
+      const attrs = await attributes(shop.stage, "Api");
+      expect(attrs.url).toBe(`https://${first}`);
+      expect(attrs.organism.public).toEqual({ hostnames: [first], urls: [`https://${first}`] });
     },
     DEPLOY_TIMEOUT,
   );
@@ -54,33 +55,14 @@ describe("an App's public endpoint", () => {
   test(
     "change in place, without replacing the App or restarting its Nodes",
     async () => {
-      shop.write("alchemy.run.ts", source(`public: { hostname: ${JSON.stringify(second)} }`));
+      shop.write("alchemy.run.ts", source(`domain: ${JSON.stringify(second)},`));
       expect(await plansUpdate()).toBe(true);
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await view();
+      const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
       expect(app.nodes.map((node: any) => node.pid)).toEqual(pids);
-      expect(app.public.hostname).toBe(second);
-      const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.publicHostname).toBe(second);
-      expect(attrs.publicUrl).toBe(`https://${second}`);
-    },
-    DEPLOY_TIMEOUT,
-  );
-
-  test(
-    "ask for organismd's default hostname",
-    async () => {
-      shop.write("alchemy.run.ts", source(`public: {}`));
-      expect(await plansUpdate()).toBe(true);
-      expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await view();
-      expect(app.public).toBeDefined();
-      // organismd reports the effective hostname once it serves public
-      // endpoints; until then it echoes only the App's own setting.
-      expect([undefined, `${name}.${DOMAIN}`]).toContain(app.public.hostname);
-      const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.publicHostname).toBe(app.public.hostname);
+      expect(await hostnames()).toEqual([[second]]);
+      expect((await attributes(shop.stage, "Api")).url).toBe(`https://${second}`);
     },
     DEPLOY_TIMEOUT,
   );
@@ -91,14 +73,13 @@ describe("an App's public endpoint", () => {
       shop.write("alchemy.run.ts", source(""));
       expect(await plansUpdate()).toBe(true);
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await view();
+      const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
       expect(app.nodes.map((node: any) => node.pid)).toEqual(pids);
-      expect(app.public).toBeUndefined();
-      const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.public).toBeUndefined();
-      expect(attrs.publicHostname).toBeUndefined();
-      expect(attrs.publicUrl).toBeUndefined();
+      expect(await hostnames()).toEqual([undefined]);
+      const attrs = await attributes(shop.stage, "Api");
+      expect(attrs.organism.public).toBeUndefined();
+      expect(attrs.url).not.toStartWith(`https://${label}`);
     },
     DEPLOY_TIMEOUT,
   );
@@ -106,11 +87,58 @@ describe("an App's public endpoint", () => {
   test(
     "refuse a hostname that isn't a DNS name at plan time",
     async () => {
-      shop.write("alchemy.run.ts", source(`public: { hostname: "a_b.${DOMAIN}" }`));
+      shop.write("alchemy.run.ts", source(`domain: "a_b.${DOMAIN}",`));
       const run = await shop.plan();
       expect(run.exitCode).not.toBe(0);
-      expect(run.output).toContain(`\`public.hostname\`: "a_b.${DOMAIN}" is not a valid DNS name`);
-      expect((await view()).public).toBeUndefined();
+      expect(run.output).toContain(`\`domain\`: "a_b.${DOMAIN}" is not a valid DNS name`);
+      expect(await hostnames()).toEqual([undefined]);
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("a public hostname on a member of a routed App", () => {
+  const hostname = `${unique("member")}.${DOMAIN}`;
+  const shop = stack({
+    "alchemy.run.ts": `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+      domain: ${JSON.stringify(hostname)},
+      env: { SELF: Cloudflare.Worker.URL },
+    });
+    const api = yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { GREETER: greeter },
+    });
+    return { url: api.url };
+  }),
+);
+`,
+    "api.js": `export default { fetch() { return new Response("api"); } };`,
+    "greeter.js": `export default { fetch(request, env) { return new Response("greeter " + env.SELF); } };`,
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "serves that member, not the anchor, at its hostname",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const name = (await attributes(shop.stage, "Api")).workerName;
+      // Pingap forwards the hostname's Host to the App's Node unchanged.
+      expect((await fetchHost(name, hostname)).body).toBe(`greeter https://${hostname}`);
+      expect((await fetchHost(name, `elsewhere.${DOMAIN}`)).body).toBe("api");
+      expect((await attributes(shop.stage, "Greeter")).url).toBe(`https://${hostname}`);
     },
     DEPLOY_TIMEOUT,
   );

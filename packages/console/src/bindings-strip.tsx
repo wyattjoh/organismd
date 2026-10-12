@@ -88,14 +88,14 @@ const triggerCount = (triggers: TriggerSection[]) =>
   triggers.reduce((n, t) => n + t.rows.length, 0);
 
 const ROLE_LABEL = {
-  primary: "Primary Worker",
-  cohosted: "Co-hosted Worker",
+  anchor: "Anchor Worker",
+  member: "Member Worker",
   router: "Router",
 } satisfies Record<WorkerRole, string>;
 
-// Requests reach the router first, then the Primary Worker, and Co-hosted
-// Workers only through them; the cards read in that order.
-const ROLE_ORDER = { router: 0, primary: 1, cohosted: 2 } satisfies Record<WorkerRole, number>;
+// Requests reach the router first, then the anchor, and the other members
+// only through them; the cards read in that order.
+const ROLE_ORDER = { router: 0, anchor: 1, member: 2 } satisfies Record<WorkerRole, number>;
 
 // The router is generated infrastructure rather than one of the App's own
 // Workers: requests reach it first, its crons combine every Worker's, and
@@ -174,12 +174,11 @@ const workerTriggersOf = (worker: WorkerConfig, edges: readonly QueueEdge[]): Tr
   ].filter((section) => section.rows.length > 0);
 };
 
-// The router's binding to the Primary Worker or a Worker Service's Worker.
+// The router's binding to the anchor or a Worker Service's Worker.
 const WORKER_SERVICE_PREFIX = `${RESERVED_PREFIX}WORKER_`;
 
 // A synchronous path from one Worker of an App to another: a service binding,
-// or the router's binding to the Primary Worker or a Worker Service's
-// Worker. `to` is the Worker it reaches, if any.
+// or the router's binding to the anchor or a Worker Service's Worker. `to` is the Worker it reaches, if any.
 type ServiceEdge = {
   from: string;
   to: WorkerConfig | undefined;
@@ -190,16 +189,14 @@ type ServiceEdge = {
 };
 
 // Every Worker's service bindings to the App's Workers and the router's
-// Worker Services, in deploy order. A target is the Primary Worker when it
-// names the App, the Primary's deployed script or its own (stored configs
-// still name it so), else the Co-hosted Worker of that script, else
-// unresolved. The router's other reserved bindings, and any Worker's, aren't
+// Worker Services, in deploy order. A target is the Worker of that script,
+// the anchor's when it names the App (whose name the anchor's script was
+// when the App was created), else unresolved. The router's other reserved bindings, and any Worker's, aren't
 // edges.
 const serviceEdgesOf = (app: string, workers: readonly WorkerConfig[]): ServiceEdge[] => {
   const resolve = (service: string) =>
-    workers.find(
-      (w) => w.role === "primary" && (service === app || [w.script, w.alias].includes(service)),
-    ) ?? workers.find((w) => w.role === "cohosted" && w.script === service);
+    workers.find((w) => !isRouter(w) && w.script === service) ??
+    workers.find((w) => w.role === "anchor" && service === app);
   return workers.flatMap((worker) => {
     const workerService = isRouter(worker);
     return worker.config.services
@@ -221,10 +218,10 @@ const serviceEdgesOf = (app: string, workers: readonly WorkerConfig[]): ServiceE
 
 const UNRESOLVED = "no such Worker";
 
-// What the router's edge to `to` serves: the Primary Worker, which gets
+// What the router's edge to `to` serves: the anchor, which gets
 // every request no Worker Service claims, or a Worker Service.
 const workerServiceName = (to: WorkerConfig | undefined) =>
-  to?.role === "primary" ? ROLE_LABEL.primary : "Worker Service";
+  to?.role === "anchor" ? ROLE_LABEL.anchor : "Worker Service";
 
 // A Worker's service bindings, or the router's Worker Services, as a section
 // of rows naming the Worker each reaches.
@@ -684,7 +681,7 @@ export const BindingsStrip = ({
         : [binding, entrypoint].filter(Boolean).join(" · "),
     })),
   ];
-  // Requests reach a routed App's router, else its Primary Worker; every
+  // Requests reach a routed App's router, else its anchor; every
   // other Worker only through the edges between them. The cards read in
   // that order, so the first is the one requests reach.
   const entry = cards?.[0] ?? { wire: "bindings" };

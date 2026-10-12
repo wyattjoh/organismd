@@ -26,9 +26,13 @@ export class OrganismApiError extends Data.TaggedError("OrganismApiError")<{
 export type AppView = {
   name: string;
   /**
-   * Whoever created the App, as its create named them.
+   * Whoever created the App, as its create named them, or took it over.
    */
   owner?: string | undefined;
+  /**
+   * Whom the App's last takeover (`PATCH` with `adopt`) took it from.
+   */
+  previousOwner?: string | undefined;
   version: string | null;
   /**
    * The Artifact the last Commit deployed, when organismd knows it.
@@ -43,34 +47,22 @@ export type AppView = {
   placementWeight?: number | null | undefined;
   env?: Record<string, string> | undefined;
   /**
-   * The App's Tailscale Service: the tags the App sets for it, if any, and,
-   * while the App is live on a tailnet node, the service's name, URL, state
-   * and latest error.
+   * The Workers of the App's last Commit, in deploy order; empty before
+   * any Commit or once a Version was adopted.
    */
-  /**
-   * The Service names of the App's Worker Services.
-   */
-  workerServices?: string[] | undefined;
-  tailscale?:
-    | (ServiceView & {
-        tags?: string[] | undefined;
-        /**
-         * Each Worker Service, as the App's own service is reported.
-         */
-        workerServices?: ServiceView[] | undefined;
-      })
-    | undefined;
-  /**
-   * The App's public endpoint, absent when it has none: the hostname the App
-   * sets, if any, and, once organismd reports them, the effective hostname
-   * and its `https://` URL.
-   */
-  public?:
-    | {
-        hostname?: string | undefined;
-        url?: string | undefined;
-      }
-    | undefined;
+  workers?: WorkerView[] | undefined;
+};
+
+/**
+ * One Worker of an App's last Commit, as organismd reports it. A Commit
+ * naming each Worker's exposure reports its own Service, `{}` on an
+ * Organism without Tailscale, and absent for a Worker without one.
+ */
+export type WorkerView = {
+  script: string;
+  artifact: string;
+  service?: (ServiceView & { tags?: string[] | undefined }) | undefined;
+  public?: { hostnames: string[]; urls: string[] } | undefined;
 };
 
 /**
@@ -85,6 +77,26 @@ export type ServiceView = {
 };
 
 /**
+ * The parts of `GET /status` the provider reads.
+ */
+export type Status = {
+  /**
+   * The Organism's id, derived from its bucket.
+   */
+  id: string;
+  /**
+   * The public endpoint: whether organismd runs it, and the domains a
+   * public hostname is one label under.
+   */
+  public?: { enabled: boolean; domains: string[] } | undefined;
+  /**
+   * The Organism's own tailnet node: whether organismd runs it, and the
+   * tailnet's MagicDNS suffix once the node has read it.
+   */
+  tailscale?: { enabled: boolean; magicDnsSuffix?: string | null | undefined } | undefined;
+};
+
+/**
  * A client for one organismd.
  */
 export type Client = {
@@ -92,6 +104,10 @@ export type Client = {
    * The Organism's id, from `GET /status`.
    */
   organismId: () => Effect.Effect<string, OrganismApiError>;
+  /**
+   * The Organism's status, from `GET /status`.
+   */
+  status: () => Effect.Effect<Status, OrganismApiError>;
   /**
    * The App, or `undefined` when it doesn't exist.
    */
@@ -119,14 +135,16 @@ export type Client = {
   stageAsset: (sha256: string, body: Uint8Array) => Effect.Effect<void, OrganismApiError>;
   /**
    * Commits the App's Workers' staged Artifacts, deployed in order, callees
-   * before callers, so the Primary Worker's comes last. With `secrets`,
-   * organismd issues the Deployment an App token and adds the broker URL and
-   * token as the named vars of every Worker.
+   * before callers, each under its own script with the exposure it names;
+   * Hosts naming no Worker reach `defaultScript`. With `secrets`, organismd
+   * issues the Deployment an App token and adds the broker URL and token as
+   * the named vars of every Worker.
    */
   commit: (
     name: string,
     workers: ReadonlyArray<CommitWorker>,
-    secrets?: CommitSecrets,
+    secrets: CommitSecrets | undefined,
+    defaultScript: string,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
    * Replaces the App's whole set of Brokered secrets.
@@ -174,14 +192,19 @@ export type Client = {
 export type CommitSecrets = { urlVar: string; tokenVar: string };
 
 /**
- * One Worker of a Commit: its staged Artifact, and its script name, which
- * the App's service bindings reach it by. organismd deploys the Primary
- * Worker under the App's name and points bindings reaching its script name
- * there. A router entry, last, deploys after it under organismd's reserved
- * router script.
+ * One Worker of a Commit: its staged Artifact and its script name, which it
+ * deploys under and the App's service bindings reach it by, with its own
+ * Service (`null` for none) and public hostnames (`null` for none). A
+ * router entry, last, deploys after them under organismd's reserved router
+ * script.
  */
 export type CommitWorker =
-  | { artifact: string; script: string }
+  | {
+      artifact: string;
+      script: string;
+      service: { tags?: string[] } | null;
+      public: { hostnames: string[] } | null;
+    }
   | { artifact: string; router: true };
 
 /**
@@ -230,9 +253,11 @@ export type HeldLease = { stack: string; stage: string; token: string };
  * A built Worker in the shape `POST /artifacts` takes: one JavaScript module,
  * wasm modules as base64, celld `wrangler.json` keys, and the manifest of
  * the static assets `config.assets` serves, whose bodies are staged first.
+ * An asset-only Worker has no module, and celld serves it as an asset-only
+ * project.
  */
 export type Artifact = {
-  module: { name: string; content: string };
+  module?: { name: string; content: string } | undefined;
   wasm: { name: string; content: string }[];
   config: Record<string, unknown>;
   assets?: AssetEntry[];
@@ -420,6 +445,8 @@ export const make = (
       request<{ id: string }>("GET", "/status", undefined).pipe(
         Effect.map((response) => response.body.id),
       ),
+    status: () =>
+      request<Status>("GET", "/status", undefined).pipe(Effect.map((response) => response.body)),
     getApp: (name) =>
       request<AppView>("GET", app(name), undefined, {
         accept: (status) => status === 200 || status === 404,
@@ -447,11 +474,15 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, workers, secrets) =>
+    commit: (name, workers, secrets, defaultScript) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
-        { artifacts: workers, ...(secrets === undefined ? {} : { secrets }) },
+        {
+          workers,
+          defaultScript,
+          ...(secrets === undefined ? {} : { secrets }),
+        },
         { leased: true },
       ).pipe(
         Effect.map((response) => ({

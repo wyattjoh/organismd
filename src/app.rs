@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{celld, config};
+use crate::celld;
 
 /// celld's script-name limit; the App name doubles as its Prefix and its
-/// Primary Worker's script name.
+/// anchor Worker's script name.
 const MAX_NAME_BYTES: usize = 63;
 const MAX_OWNER_BYTES: usize = 512;
 
@@ -17,7 +18,7 @@ pub struct App {
     pub name: String,
     /// An opaque tag naming whoever created the App, such as an Alchemy
     /// resource, so a creator whose create response was lost can recognize
-    /// the App as its own. Set on create only.
+    /// the App as its own. Set on create, and changed only by a takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// The App's Node's memory limit, which sets celld's `CELLD_MAX_RSS_MB`.
@@ -34,26 +35,106 @@ pub struct App {
     /// `RUST_LOG`. Keys organism controls are refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// The App's Tailscale Service settings. Unset gives its service the
-    /// daemon's default service tags; refused when the Organism has no
-    /// Tailscale.
+    /// REGISTRY-COMPAT (ADR 0013): the legacy exposure fields below are read only from
+    /// Registry records; remove them once every record has a per-Worker
+    /// Commit.
+    ///
+    /// Legacy: the App's Tailscale Service tags, from a record written
+    /// before each Worker's Commit entry said where it is exposed. The API
+    /// never sets it; it exposes an App not yet Committed per Worker as it
+    /// did ([`Self::service_labels`]), and that App's first such Commit
+    /// clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale: Option<AppTailscale>,
-    /// The Service names of the App's Worker Services, `svc:<name>` each,
-    /// beside the App's own: a request to one reaches the Worker its router
-    /// sends that name to. Each is unique across the Organism's Apps and
-    /// their Worker Services; on an Organism without Tailscale they only
-    /// reserve the names.
+    /// Legacy, as `tailscale`: the Service names of the App's Worker
+    /// Services, beside the App's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_services: Vec<String>,
-    /// The App's public endpoint, through the Organism's Cloudflare Tunnel.
-    /// Unset gives the App none; refused when the Organism has no `public`
-    /// config.
+    /// Legacy, as `tailscale`: the App's public endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<AppPublic>,
 }
 
-/// An App's public endpoint settings.
+/// An App as `POST /apps` creates it: App-wide settings only. Where its
+/// Workers are exposed is each Worker's own, in its Commit's `workers`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewApp {
+    pub name: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub placement_weight: Option<u64>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    tailscale: Retired,
+    #[serde(default)]
+    public: Retired,
+    #[serde(default)]
+    worker_services: Retired,
+}
+
+impl NewApp {
+    /// The App it creates, refused when it sets an App-level exposure
+    /// field. Not yet validated.
+    pub fn into_app(self) -> Result<App, String> {
+        refuse_retired(&self.tailscale, &self.public, &self.worker_services)?;
+        Ok(App {
+            name: self.name,
+            owner: self.owner,
+            memory_mb: self.memory_mb,
+            placement_weight: self.placement_weight,
+            env: self.env,
+            tailscale: None,
+            worker_services: Vec::new(),
+            public: None,
+        })
+    }
+}
+
+/// A field the API no longer takes, read only to be refused by name: an
+/// App-level exposure field, or a Commit's `artifacts`.
+#[derive(Debug, Default)]
+pub struct Retired(bool);
+
+impl Retired {
+    pub fn present(&self) -> bool {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Retired {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        IgnoredAny::deserialize(deserializer)?;
+        Ok(Self(true))
+    }
+}
+
+/// Refuses the App-level exposure fields a create or change sets.
+fn refuse_retired(
+    tailscale: &Retired,
+    public: &Retired,
+    worker_services: &Retired,
+) -> Result<(), String> {
+    let field = [
+        ("tailscale", tailscale),
+        ("public", public),
+        ("workerServices", worker_services),
+    ]
+    .into_iter()
+    .find_map(|(field, retired)| retired.present().then_some(field));
+    match field {
+        Some(field) => Err(format!(
+            "{field}: an App's exposure is set per Worker by its Commit's `workers` (each Worker's `service` and `public`), not on the App"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// REGISTRY-COMPAT (ADR 0013): an App's legacy public endpoint settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppPublic {
@@ -63,7 +144,7 @@ pub struct AppPublic {
     pub hostname: Option<String>,
 }
 
-/// An App's own Tailscale Service settings.
+/// REGISTRY-COMPAT (ADR 0013): an App's legacy Tailscale Service settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppTailscale {
@@ -94,14 +175,19 @@ pub struct Patch {
     pub placement_weight: Option<Option<u64>>,
     #[serde(default)]
     pub env: Option<BTreeMap<String, String>>,
-    /// `null` returns the App's service to the daemon's default tags.
-    #[serde(default, deserialize_with = "present")]
-    pub tailscale: Option<Option<AppTailscale>>,
-    /// `null` removes the App's public endpoint.
-    #[serde(default, deserialize_with = "present")]
-    pub public: Option<Option<AppPublic>>,
     #[serde(default)]
-    pub worker_services: Option<Vec<String>>,
+    tailscale: Retired,
+    #[serde(default)]
+    public: Retired,
+    #[serde(default)]
+    worker_services: Retired,
+    /// The App's owner. One other than its own takes the App over, which
+    /// needs `adopt`, a held Stack lease, and no other change.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Takes the App over for `owner` from whoever owns it now.
+    #[serde(default)]
+    pub adopt: bool,
 }
 
 /// Tells a field set to `null` (`Some(None)`) from an absent one (`None`).
@@ -114,26 +200,36 @@ where
 }
 
 impl Patch {
-    /// The App as it is once this change applies, not yet validated.
+    /// Refuses a change setting an App-level exposure field.
+    pub fn refused(&self) -> Result<(), String> {
+        refuse_retired(&self.tailscale, &self.public, &self.worker_services)
+    }
+
+    /// Whether the change sets anything but the owner.
+    pub fn changes_settings(&self) -> bool {
+        self.memory_mb.is_some() || self.placement_weight.is_some() || self.env.is_some()
+    }
+
+    /// The App as it is once this change applies, not yet validated. The
+    /// owner changes only through a takeover.
     pub fn apply(self, app: &App) -> App {
         App {
             name: app.name.clone(),
             memory_mb: self.memory_mb.unwrap_or(app.memory_mb),
             placement_weight: self.placement_weight.unwrap_or(app.placement_weight),
             env: self.env.unwrap_or_else(|| app.env.clone()),
-            tailscale: self.tailscale.unwrap_or_else(|| app.tailscale.clone()),
-            public: self.public.unwrap_or_else(|| app.public.clone()),
-            worker_services: (self.worker_services).unwrap_or_else(|| app.worker_services.clone()),
+            tailscale: app.tailscale.clone(),
+            public: app.public.clone(),
+            worker_services: app.worker_services.clone(),
             owner: app.owner.clone(),
         }
     }
 }
 
 impl App {
-    /// Validates the App, deduplicates its service tags and normalizes its
-    /// public hostname. Whether the hostname is under one of the
-    /// Organism's domains is the supervisor's to check.
-    pub fn validated(mut self) -> Result<Self, String> {
+    /// Validates the App's own settings. Its legacy exposure fields were
+    /// checked when they were set.
+    pub fn validated(self) -> Result<Self, String> {
         validate_name(&self.name)?;
         if self
             .owner
@@ -151,41 +247,13 @@ impl App {
         for (key, value) in &self.env {
             validate_env(key, value)?;
         }
-        if let Some(tailscale) = &mut self.tailscale {
-            config::check_tags("tailscale.tags", &tailscale.tags)?;
-            let mut tags = Vec::with_capacity(tailscale.tags.len());
-            for tag in tailscale.tags.drain(..) {
-                if !tags.contains(&tag) {
-                    tags.push(tag);
-                }
-            }
-            tailscale.tags = tags;
-        }
-        if let Some(hostname) = self.public.as_mut().and_then(|p| p.hostname.as_mut()) {
-            *hostname = config::dns_name(hostname)
-                .ok_or_else(|| format!("public.hostname: {hostname:?} is not a valid DNS name"))?;
-        }
-        for (index, label) in self.worker_services.iter().enumerate() {
-            let refused = |why: String| Err(format!("workerServices[{index}]: {why}"));
-            if validate_name(label).is_err() {
-                return refused(format!(
-                    "{label:?} is not a valid Service name; use 1 to {MAX_NAME_BYTES} lowercase letters, digits, or dashes, starting and ending with a letter or digit"
-                ));
-            }
-            if *label == self.name {
-                return refused(format!(
-                    "{label} is the App's own name, which its own Service already has"
-                ));
-            }
-            if self.worker_services[..index].contains(label) {
-                return refused(format!("{label} is listed twice"));
-            }
-        }
         Ok(self)
     }
 
-    /// The labels of the App's Services, `svc:<label>` each: its own, then
-    /// its Worker Services'.
+    /// REGISTRY-COMPAT (ADR 0013).
+    ///
+    /// The labels of the Services an App not yet Committed per Worker has,
+    /// `svc:<label>` each: its own, then its legacy Worker Services'.
     pub fn service_labels(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.name.as_str()).chain(self.worker_services.iter().map(String::as_str))
     }
@@ -312,126 +380,51 @@ mod tests {
     }
 
     #[test]
-    fn checks_service_tags() {
-        let tagged = |tags: &[&str]| App {
-            tailscale: Some(AppTailscale {
-                tags: tags.iter().map(|tag| tag.to_string()).collect(),
-            }),
-            ..app("shop")
-        };
-        let app = tagged(&["tag:shop", "tag:web-1", "tag:shop"])
-            .validated()
-            .unwrap();
-        assert_eq!(app.tailscale.unwrap().tags, ["tag:shop", "tag:web-1"]);
-        for (tags, named) in [
-            (&["shop"][..], "\"shop\""),
-            (&["tag:shop", "tag:"], "\"tag:\""),
-            (&["tag:1shop"], "\"tag:1shop\""),
-            (&["tag:a_b"], "\"tag:a_b\""),
-            (&[], "at least one"),
+    fn refuses_app_level_exposure_fields() {
+        for (body, field) in [
+            (
+                r#"{ "name": "shop", "tailscale": { "tags": ["tag:shop"] } }"#,
+                "tailscale",
+            ),
+            (r#"{ "name": "shop", "public": null }"#, "public"),
+            (
+                r#"{ "name": "shop", "workerServices": [] }"#,
+                "workerServices",
+            ),
         ] {
-            let error = tagged(tags).validated().unwrap_err();
-            assert!(error.contains(named), "{tags:?}: {error}");
+            let created: NewApp = serde_json::from_str(body).unwrap();
+            let error = created.into_app().unwrap_err();
+            assert!(error.starts_with(&format!("{field}: ")), "{body}: {error}");
+            let patch = body.replace(r#""name": "shop", "#, "");
+            let patch: Patch = serde_json::from_str(&patch).unwrap();
+            let error = patch.refused().unwrap_err();
+            assert!(error.starts_with(&format!("{field}: ")), "{body}: {error}");
         }
+        let created: NewApp =
+            serde_json::from_str(r#"{ "name": "shop", "memoryMb": 256 }"#).unwrap();
+        assert_eq!(created.into_app().unwrap().memory_mb, Some(256));
+        let patch: Patch = serde_json::from_str(r#"{ "memoryMb": 256 }"#).unwrap();
+        assert!(patch.refused().is_ok());
     }
 
     #[test]
-    fn a_patch_sets_and_clears_service_tags() {
-        let base = app("shop");
-        let patch: Patch =
-            serde_json::from_str(r#"{ "tailscale": { "tags": ["tag:shop"] } }"#).unwrap();
-        let tagged = patch.apply(&base);
-        assert_eq!(tagged.tailscale.as_ref().unwrap().tags, ["tag:shop"]);
-        let kept = serde_json::from_str::<Patch>("{}").unwrap().apply(&tagged);
-        assert_eq!(kept.tailscale, tagged.tailscale);
-        let cleared = serde_json::from_str::<Patch>(r#"{ "tailscale": null }"#)
-            .unwrap()
-            .apply(&tagged);
-        assert_eq!(cleared.tailscale, None);
-    }
-
-    #[test]
-    fn normalizes_the_public_hostname() {
-        let public = |hostname: &str| App {
-            public: Some(AppPublic {
-                hostname: Some(hostname.to_string()),
-            }),
-            ..app("shop")
-        };
-        let app = public("Store.Example.com.").validated().unwrap();
-        assert_eq!(
-            app.public.unwrap().hostname.as_deref(),
-            Some("store.example.com")
-        );
-        for hostname in [
-            "",
-            "store..example.com",
-            "store_1.example.com",
-            "-a.example.com",
-        ] {
-            let error = public(hostname).validated().unwrap_err();
-            assert!(error.starts_with("public.hostname: "), "{error}");
-        }
-    }
-
-    #[test]
-    fn a_patch_sets_and_clears_the_public_endpoint() {
-        let base = app("shop");
-        let patch: Patch =
-            serde_json::from_str(r#"{ "public": { "hostname": "store.example.com" } }"#).unwrap();
-        let public = patch.apply(&base);
-        assert_eq!(
-            public.public.as_ref().unwrap().hostname.as_deref(),
-            Some("store.example.com")
-        );
-        let kept = serde_json::from_str::<Patch>("{}").unwrap().apply(&public);
-        assert_eq!(kept.public, public.public);
-        let defaulted = serde_json::from_str::<Patch>(r#"{ "public": {} }"#)
-            .unwrap()
-            .apply(&public);
-        assert_eq!(defaulted.public, Some(AppPublic::default()));
-        let cleared = serde_json::from_str::<Patch>(r#"{ "public": null }"#)
-            .unwrap()
-            .apply(&public);
-        assert_eq!(cleared.public, None);
-        assert!(serde_json::from_str::<Patch>(r#"{ "public": { "host": "a.b" } }"#).is_err());
-    }
-
-    #[test]
-    fn a_record_without_public_round_trips_unchanged() {
-        let json = r#"{"name":"shop","memoryMb":256}"#;
-        let app: App = serde_json::from_str(json).unwrap();
-        assert_eq!(app.public, None);
-        assert_eq!(serde_json::to_string(&app).unwrap(), json);
-        let json = r#"{"name":"shop","public":{}}"#;
+    fn a_legacy_record_round_trips_and_a_patch_keeps_its_exposure() {
+        let json = r#"{"name":"shop","memoryMb":256,"tailscale":{"tags":["tag:shop"]},"workerServices":["greeter"],"public":{"hostname":"store.example.com"}}"#;
         let app: App = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_string(&app).unwrap(), json);
-    }
-
-    #[test]
-    fn checks_worker_services() {
-        let named = |labels: &[&str]| App {
-            worker_services: labels.iter().map(|label| label.to_string()).collect(),
-            ..app("shop")
-        };
-        assert!(named(&["greeter", "admin"]).validated().is_ok());
-        for (labels, named_in_error) in [
-            (&["Greeter"][..], "\"Greeter\""),
-            (&["shop"], "own name"),
-            (&["greeter", "greeter"], "twice"),
-            (&["a_b"], "\"a_b\""),
-        ] {
-            let error = named(labels).validated().unwrap_err();
-            assert!(error.contains(named_in_error), "{labels:?}: {error}");
-        }
-        let patch: Patch = serde_json::from_str(r#"{ "workerServices": ["greeter"] }"#).unwrap();
-        let changed = patch.apply(&app("shop"));
-        assert_eq!(changed.worker_services, ["greeter"]);
         assert_eq!(
-            changed.service_labels().collect::<Vec<_>>(),
+            app.service_labels().collect::<Vec<_>>(),
             ["shop", "greeter"]
         );
-        let kept = serde_json::from_str::<Patch>("{}").unwrap().apply(&changed);
-        assert_eq!(kept.worker_services, ["greeter"]);
+        let changed = serde_json::from_str::<Patch>(r#"{ "memoryMb": null }"#)
+            .unwrap()
+            .apply(&app);
+        assert_eq!(changed.memory_mb, None);
+        assert_eq!(changed.tailscale, app.tailscale);
+        assert_eq!(changed.public, app.public);
+        assert_eq!(changed.worker_services, app.worker_services);
+        let json = r#"{"name":"shop"}"#;
+        let app: App = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&app).unwrap(), json);
     }
 }

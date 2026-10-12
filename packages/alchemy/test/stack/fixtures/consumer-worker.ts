@@ -1,4 +1,4 @@
-// A Primary Worker whose Queue Consumers are declared as explicit
+// A Worker whose Queue Consumers are declared as explicit
 // `Cloudflare.Queues.Consumer` resources in the stack. It sends to `Jobs`,
 // retries every job whose id starts with `fail` so it lands in the Consumer's
 // dead-letter queue, and records what each queue delivers in KV. It never

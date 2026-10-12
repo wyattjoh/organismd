@@ -49,8 +49,9 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// A live App's route, as the supervisor hands it over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
-    /// The App's effective public hostname.
-    pub hostname: String,
+    /// The App's public hostnames: its effective own, or each its Workers
+    /// take.
+    pub hostnames: Vec<String>,
     /// The public port of the App's Node, which Pingap proxies to on
     /// loopback.
     pub port: u16,
@@ -103,27 +104,6 @@ pub struct ChildView {
     pub restarts: u32,
     /// Its latest exit or start failure.
     pub error: Option<String>,
-}
-
-/// An App's public endpoint in its view.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppPublicView {
-    /// The App's hostname: the one it sets, else the default.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    /// `https://<hostname>`, while the Organism serves public endpoints.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-}
-
-impl AppPublicView {
-    pub fn new(hostname: String) -> Self {
-        Self {
-            url: Some(format!("https://{hostname}")),
-            hostname: Some(hostname),
-        }
-    }
 }
 
 /// Which child a [`ChildView`] belongs to.

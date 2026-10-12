@@ -25,12 +25,13 @@ describe.skipIf(tailscaleEnabled)("an App on an Organism without Tailscale", () 
     async () => {
       expect((await api("GET", "/status")).body.tailscale.enabled).toBe(false);
       expectSuccess("alchemy deploy", await shop.deploy());
-      const attrs = await attributes(shop.stage, "Shop");
-      const view = (await api("GET", `/apps/${attrs.name}`)).body;
-      expect(attrs.port).toBe(view.port);
+      const attrs = await attributes(shop.stage, "Api");
+      const view = (await api("GET", `/apps/${attrs.organism.app}`)).body;
+      expect(attrs.organism.port).toBe(view.port);
       expect(attrs.url).toBe(`http://127.0.0.1:${view.port}`);
-      expect(attrs.tailscale).toBeUndefined();
-      expect(view.tailscale).toBeUndefined();
+      expect(attrs.urls).toEqual([attrs.url]);
+      expect(attrs.organism.service?.url).toBeUndefined();
+      expect(view.workers.map((worker: any) => worker.service?.url)).toEqual([undefined]);
       const response = await fetch(attrs.url);
       expect({ status: response.status, body: await response.text() }).toEqual({
         status: 200,

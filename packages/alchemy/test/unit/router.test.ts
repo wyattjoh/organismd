@@ -28,19 +28,24 @@ const binding = (name: string) => ({
 
 describe("an App's router", () => {
   const { artifact } = routerArtifact({
-    primary: "api",
-    workerServices: { greeter: "greeter", admin: "api" },
+    defaultScript: "api",
+    services: { greeter: "greeter", admin: "api" },
   });
   const config = artifact.config as {
     services: { binding: string; service: string }[];
     vars: Record<string, string>;
   };
-  const env: Record<string, unknown> = {
+  const routed = config;
+  /**
+   * The router's env: its vars, and each binding answering as its Worker.
+   */
+  const envOf = (config: typeof routed): Record<string, unknown> => ({
     ...config.vars,
     ...Object.fromEntries(
       config.services.map((service) => [service.binding, binding(service.service)]),
     ),
-  };
+  });
+  const env = envOf(config);
 
   test("binds each Worker it routes to once", () => {
     expect(config.services).toEqual([
@@ -48,12 +53,12 @@ describe("an App's router", () => {
       { binding: "__ORGANISM_WORKER_1", service: "greeter" },
     ]);
     expect(JSON.parse(config.vars[ROUTES_VAR]!)).toEqual({
-      primary: "__ORGANISM_WORKER_0",
+      defaultScript: "__ORGANISM_WORKER_0",
       services: { greeter: "__ORGANISM_WORKER_1", admin: "__ORGANISM_WORKER_0" },
     });
   });
 
-  test("sends a Worker Service's Host to its Worker, and anything else to the Primary Worker", async () => {
+  test("sends a Worker Service's Host to its Worker, and anything else to the default script", async () => {
     const router = await loadRouter();
     const answer = async (host: string, path = "/") => {
       const request = new Request(`http://${host}${path}`, { headers: { Host: host } });
@@ -70,19 +75,40 @@ describe("an App's router", () => {
     expect(await answer("constructor.tailnet.ts.net")).toBe("api /");
   });
 
+  test("sends a public hostname to its Worker before reading the Host's first label", async () => {
+    const { artifact } = routerArtifact({
+      defaultScript: "api",
+      services: { greeter: "greeter" },
+      hostnames: { "shop.example.test": "greeter", "greeter.example.test": "api" },
+    });
+    const config = artifact.config as typeof routed;
+    const router = await loadRouter();
+    const answer = async (host: string) => {
+      const request = new Request(`http://${host}/`, { headers: { Host: host } });
+      return (await router.fetch(request, envOf(config))).text();
+    };
+    // Pingap forwards the public Host unchanged.
+    expect(await answer("shop.example.test")).toBe("greeter /");
+    expect(await answer("SHOP.example.test.:443")).toBe("greeter /");
+    // The full hostname wins over a first label naming another Worker.
+    expect(await answer("greeter.example.test")).toBe("api /");
+    expect(await answer("greeter.tailnet.ts.net")).toBe("greeter /");
+    expect(await answer("other.example.test")).toBe("api /");
+  });
+
   test("changes its digest only with its routes", () => {
-    const routes = { primary: "api", workerServices: { greeter: "greeter" } };
+    const routes = { defaultScript: "api", services: { greeter: "greeter" } };
     expect(routerArtifact(routes).digest).toBe(routerArtifact({ ...routes }).digest);
     expect(routerArtifact(routes).digest).not.toBe(
-      routerArtifact({ ...routes, workerServices: { hello: "greeter" } }).digest,
+      routerArtifact({ ...routes, services: { hello: "greeter" } }).digest,
     );
   });
 });
 
 describe("an App's router firing its Workers' crons", () => {
   const routes = {
-    primary: "api",
-    workerServices: {},
+    defaultScript: "api",
+    services: {},
     crons: { api: ["0 * * * *", "* * * * *"], greeter: ["* * * * *"], quiet: [] },
   };
   const { artifact } = routerArtifact(routes);
@@ -100,12 +126,12 @@ describe("an App's router firing its Workers' crons", () => {
       { binding: "__ORGANISM_SCHEDULED_1", service: "greeter", entrypoint: "__OrganismScheduled" },
     ]);
     // Without crons, it declares none and binds no scheduled entrypoint.
-    const plain = routerArtifact({ primary: "api", workerServices: {}, crons: { api: [] } });
+    const plain = routerArtifact({ defaultScript: "api", services: {}, crons: { api: [] } });
     expect(plain.artifact.config.triggers).toBeUndefined();
     expect(plain.artifact.config.services).toEqual([
       { binding: "__ORGANISM_WORKER_0", service: "api" },
     ]);
-    expect(plain.digest).toBe(routerArtifact({ primary: "api", workerServices: {} }).digest);
+    expect(plain.digest).toBe(routerArtifact({ defaultScript: "api", services: {} }).digest);
   });
 
   /**

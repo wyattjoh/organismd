@@ -31,7 +31,7 @@ export default {
 /**
  * A stack serving {@link webWorker}, its Container declared with
  * `container` (the props' source) or, as `env`, its whole env, its App with
- * `memoryMb`, and `preamble` run before the Worker's declaration.
+ * `organism.memoryMb`, and `preamble` run before the Worker's declaration.
  */
 const webStack = (
   container: string,
@@ -39,8 +39,8 @@ const webStack = (
 ) =>
   stackSource({
     preamble: options.preamble,
-    workerProps: `env: ${options.env ?? `{ Web: Cloudflare.Container("Web", ${container}) }`},`,
-    appProps: `memoryMb: ${options.memoryMb ?? 512},`,
+    workerProps: `env: ${options.env ?? `{ Web: Cloudflare.Container("Web", ${container}) }`},
+      organism: { memoryMb: ${options.memoryMb ?? 512} },`,
   });
 
 // The Container's name waits on a KV namespace's output, so its precreate
@@ -248,7 +248,7 @@ describe("a Container an Organism can't run", () => {
       "an instance type larger than the App's memory",
       `{ image: "docker.io/library/busybox:1.37", instanceType: "basic" }`,
       { memoryMb: 1024 },
-      "its Node has 1024 MB of memory, but Container Web's instance type basic needs 1280 MB",
+      "its Node has 1024 MB of memory (`organism.memoryMb`), but Container Web's instance type basic needs 1280 MB",
     ],
   ];
   for (const [what, container, options, message] of cases) {

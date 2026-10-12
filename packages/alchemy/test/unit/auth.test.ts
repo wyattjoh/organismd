@@ -218,6 +218,7 @@ describe("Organism profiles", () => {
         ORGANISM_API_TOKEN: connection.token,
       },
       [],
+      undefined,
     );
     expect(classified.secrets).toEqual({ ORGANISM_API_TOKEN: token });
     expect(classified.plain).toEqual({ ORGANISM_URL: "https://profile.example" });

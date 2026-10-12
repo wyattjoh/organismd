@@ -1,4 +1,4 @@
-// An Effect-native Primary Worker reaching its Co-hosted Greeter through
+// An Effect-native Worker reaching the Greeter it shares an App with through
 // `bindWorker` (RPC) and `Fetch`.
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Effect from "effect/Effect";

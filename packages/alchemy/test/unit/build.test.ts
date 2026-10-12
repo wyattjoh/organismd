@@ -1,8 +1,19 @@
 import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { type BuildInput, buildWorker, compatibility, plannedModuleName } from "../../src/build.ts";
+import {
+  assetOnlyDeploy,
+  type BuildInput,
+  buildWorker,
+  compatibility,
+  plannedBuild,
+  plannedModuleName,
+  sourceInputHash,
+  withConfig,
+  withSource,
+} from "../../src/build.ts";
 
 const fixture = (file: string) => path.join(import.meta.dirname, "fixtures", file);
 
@@ -22,14 +33,16 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
 
 // Building an Effect-native Worker bundles effect and alchemy's runtime.
 const BUILD_TIMEOUT = 60_000;
+// A Vite build runs Vite in a child process for the client and the server.
+const VITE_TIMEOUT = 120_000;
 
 describe("buildWorker", () => {
   test(
     "builds an ordinary Worker into one module with dynamic imports inlined",
     async () => {
       const built = await Effect.runPromise(buildWorker(input({ fqn: "Plain" })));
-      expect(built.artifact.module.name).toBe("entry.js");
-      expect(built.artifact.module.content).toContain("from a lazily imported module");
+      expect(built.artifact.module!.name).toBe("entry.js");
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
       expect(built.artifact.wasm).toEqual([]);
       expect(built.artifact.config).toEqual({
         compatibility_date: "2026-09-01",
@@ -47,7 +60,7 @@ describe("buildWorker", () => {
         const built = await Effect.runPromise(
           buildWorker(input({ fqn: `Named-${entryFileNames.replace(/\W/g, "_")}`, output })),
         );
-        expect(built.artifact.module.name).toBe(plannedModuleName(output)!);
+        expect(built.artifact.module!.name).toBe(plannedModuleName(output)!);
       }
       expect(plannedModuleName({ entryFileNames: "library/worker.js" })).toBe("worker.js");
       expect(plannedModuleName({ entryFileNames: "[name]-[hash].js" })).toBeUndefined();
@@ -68,8 +81,8 @@ describe("buildWorker", () => {
           }),
         ),
       );
-      expect(built.artifact.module.name).toBe("entry.js");
-      expect(built.artifact.module.content).toContain("from a lazily imported module");
+      expect(built.artifact.module!.name).toBe("entry.js");
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
     },
     BUILD_TIMEOUT,
   );
@@ -88,9 +101,9 @@ describe("buildWorker", () => {
           }),
         ),
       );
-      expect(built.artifact.module.content).toContain("Console live connection failed");
-      expect(built.artifact.module.content).not.toContain("createRequire");
-      expect(built.artifact.module.content).not.toContain("Organism: set ORGANISM_URL");
+      expect(built.artifact.module!.content).toContain("Console live connection failed");
+      expect(built.artifact.module!.content).not.toContain("createRequire");
+      expect(built.artifact.module!.content).not.toContain("Organism: set ORGANISM_URL");
     },
     BUILD_TIMEOUT,
   );
@@ -113,8 +126,8 @@ describe("buildWorker", () => {
             }),
           ),
         );
-        expect(built.artifact.module.content).toContain("before this isolate fetched its secrets");
-        expect(built.artifact.module.content).toContain("from a lazily imported module");
+        expect(built.artifact.module!.content).toContain("before this isolate fetched its secrets");
+        expect(built.artifact.module!.content).toContain("from a lazily imported module");
       },
       BUILD_TIMEOUT,
     );
@@ -159,8 +172,8 @@ describe("buildWorker", () => {
           ),
         );
         expect(built.artifact.config.triggers).toBeUndefined();
-        expect(built.artifact.module.content).toContain("__OrganismScheduled");
-        expect(built.artifact.module.content).toContain("from a lazily imported module");
+        expect(built.artifact.module!.content).toContain("__OrganismScheduled");
+        expect(built.artifact.module!.content).toContain("from a lazily imported module");
       },
       BUILD_TIMEOUT,
     );
@@ -175,6 +188,215 @@ describe("buildWorker", () => {
       "Worker Reserved exports __OrganismScheduled, a name organism reserves",
     );
   });
+
+  test("refuses an ordinary Worker re-exporting the scheduled entrypoint's name", async () => {
+    const exit = await Effect.runPromiseExit(
+      buildWorker(input({ fqn: "Reexported", main: fixture("reserved-reexport-worker.ts") })),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(String(exit)).toContain(
+      "Worker Reexported exports __OrganismScheduled, a name organism reserves",
+    );
+  });
+
+  test(
+    "names the chunk a split output would deploy",
+    async () => {
+      const exit = await Effect.runPromiseExit(
+        buildWorker(input({ fqn: "SplitNamed", output: { codeSplitting: true } })),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(String(exit)).toMatch(/lazy[^,)]*\.js/);
+    },
+    BUILD_TIMEOUT,
+  );
+
+  test(
+    "takes an Effect-native Worker's Durable Object classes and SQL migrations from Alchemy's entry",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "EffectExports",
+            main: fixture("effect-worker.ts"),
+            external: false,
+            compatibility: compatibility({ date: "2026-09-01" }, false),
+            exports: {
+              Counter: { kind: "durableObject", constructor: Effect.void } as any,
+              "alchemy:sql-migrations:unit": {
+                kind: "sqlMigrations",
+                snapshot: {
+                  _tag: "Cloudflare.SqlMigrations",
+                  table: "organism_unit_migrations",
+                  records: [],
+                },
+              } as any,
+            },
+          }),
+        ),
+      );
+      const module = built.artifact.module!.content;
+      expect(module).toContain("organism_unit_migrations");
+      expect(module).toMatch(/export\s*\{[^}]*\bCounter\b/);
+    },
+    BUILD_TIMEOUT,
+  );
+
+  test(
+    "builds a Vite Website's server output into one module beside its client assets",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "Site",
+            main: undefined,
+            vite: { rootDir: fixture("vite-site"), main: "./src/worker.ts" },
+            env: { VITE_GREETING: "inlined at build time", GREETING: "server only" },
+          }),
+        ),
+      );
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
+      expect(built.artifact.module!.content).not.toContain("import(");
+      const client = readdirSync(path.join(built.assets!, "assets"));
+      const script = client.find((file) => file.endsWith(".js"))!;
+      const code = readFileSync(path.join(built.assets!, "assets", script), "utf8");
+      expect(code).toContain("inlined at build time");
+      expect(code).not.toContain("server only");
+    },
+    VITE_TIMEOUT,
+  );
+
+  test(
+    "knows a Vite Website's digest from its source's input digest without building",
+    async () => {
+      const site = input({
+        fqn: "PlannedSite",
+        main: undefined,
+        vite: { rootDir: fixture("vite-site"), main: "./src/worker.ts" },
+      });
+      const built = withSource(await Effect.runPromise(buildWorker(site)), "input-a");
+      expect(withSource(plannedBuild(site), "input-a").digest).toBe(built.digest);
+      expect(withSource(plannedBuild(site), "input-b").digest).not.toBe(built.digest);
+      expect(await Effect.runPromise(sourceInputHash(site))).toBe(
+        await Effect.runPromise(sourceInputHash(site)),
+      );
+      expect(await Effect.runPromise(sourceInputHash(input({})))).toBeUndefined();
+    },
+    VITE_TIMEOUT,
+  );
+
+  test(
+    "builds a Vite SPA with no server output into an asset-only Worker",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "Spa",
+            main: undefined,
+            vite: { rootDir: fixture("vite-spa") },
+            env: { VITE_GREETING: "inlined at build time" },
+          }),
+        ),
+      );
+      expect(built.artifact.module).toBeUndefined();
+      expect(built.artifact.wasm).toEqual([]);
+      expect(readdirSync(built.assets!)).toContain("index.html");
+    },
+    VITE_TIMEOUT,
+  );
+
+  test(
+    "gives an asset-only Worker in a routed App an entry serving its assets",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "RoutedSpa",
+            main: undefined,
+            vite: { rootDir: fixture("vite-spa") },
+            assetsFirst: true,
+          }),
+        ),
+      );
+      expect(built.artifact.module?.content).toContain("env.ASSETS.fetch(request)");
+      expect(built.artifact.module?.content).not.toContain("import");
+    },
+    VITE_TIMEOUT,
+  );
+
+  test("builds a Worker with neither main nor vite into an asset-only Worker", async () => {
+    const built = await Effect.runPromise(buildWorker(input({ fqn: "Static", main: undefined })));
+    expect(built.artifact.module).toBeUndefined();
+  });
+
+  test(
+    "refuses `run_worker_first` on a Vite SPA, which runs no code",
+    async () => {
+      const exit = await Effect.runPromiseExit(
+        buildWorker(
+          input({
+            fqn: "SpaFirst",
+            main: undefined,
+            vite: { rootDir: fixture("vite-spa") },
+            runWorkerFirst: true,
+          }),
+        ),
+      );
+      expect(String(exit)).toContain(
+        "Worker SpaFirst serves only static assets, so `assets.runWorkerFirst` has no code to run first",
+      );
+    },
+    VITE_TIMEOUT,
+  );
+
+  test("deploys an asset-only Worker without its vars, keeping the digest a plan compares", async () => {
+    const built = withConfig(await Effect.runPromise(buildWorker(input({ main: undefined }))), {
+      vars: { VITE_GREETING: "inlined at build time" },
+    });
+    const deployed = await Effect.runPromise(assetOnlyDeploy("Static", built));
+    expect(deployed.artifact.config.vars).toBeUndefined();
+    expect(deployed.digest).toBe(built.digest);
+
+    const bound = withConfig(built, { kv_namespaces: [{ binding: "CACHE", id: "cache" }] });
+    expect(String(await Effect.runPromiseExit(assetOnlyDeploy("Static", bound)))).toContain(
+      "Worker Static serves only static assets, so it takes no bindings (kv_namespaces)",
+    );
+
+    const coded = await Effect.runPromise(buildWorker(input({ fqn: "Coded" })));
+    expect(await Effect.runPromise(assetOnlyDeploy("Coded", coded))).toBe(coded);
+  });
+
+  test("refuses crons on an asset-only Worker, which runs no code", async () => {
+    const exit = await Effect.runPromiseExit(
+      buildWorker(input({ fqn: "StaticCrons", main: undefined, crons: ["* * * * *"] })),
+    );
+    expect(String(exit)).toContain("Worker StaticCrons serves only static assets");
+  });
+
+  test(
+    "builds an Astro Website's server output into one module beside its client assets",
+    async () => {
+      const site = input({
+        fqn: "AstroSite",
+        main: undefined,
+        source: {
+          provider: "@alchemy.run/frontend-frameworks/astro/source",
+          devMode: "server",
+          options: { rootDir: fixture("astro-site"), astro: { output: "server" } },
+        },
+      });
+      const built = await Effect.runPromise(buildWorker(site));
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
+      // Astro's island runtime, inlined as text for the client, keeps its own
+      // `import(url)`; no import of another server file remains.
+      expect(built.artifact.module!.content).not.toMatch(/\bimport\(\s*["'`]\.\.?\//);
+      expect(readFileSync(path.join(built.assets!, "hello.txt"), "utf8")).toBe("a static file\n");
+      expect(await Effect.runPromise(sourceInputHash(site))).toBe(
+        await Effect.runPromise(sourceInputHash(site)),
+      );
+    },
+    VITE_TIMEOUT,
+  );
 
   test("the digest follows the content", async () => {
     const a = await Effect.runPromise(buildWorker(input({ fqn: "A" })));

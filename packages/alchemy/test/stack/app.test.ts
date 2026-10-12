@@ -31,8 +31,8 @@ describe("a plain Worker deployed as an App", () => {
       name = app!.name;
       version = app!.version;
       expect(version).not.toBeNull();
-      // The default name is the full physical name, instance ID included.
-      expect(name).toStartWith("organismtest-shop-");
+      // The App is named after its Worker's script, Alchemy's physical name.
+      expect(name).toStartWith("organismtest-api-");
       expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello v1" });
     },
     DEPLOY_TIMEOUT,
@@ -74,7 +74,10 @@ test(
     try {
       expectSuccess("alchemy deploy", await shop.deploy());
       const before = await appFor(shop.stage);
-      shop.write("alchemy.run.ts", stackSource({ appProps: "placementWeight: 2" }));
+      shop.write(
+        "alchemy.run.ts",
+        stackSource({ workerProps: "organism: { placementWeight: 2 }," }),
+      );
       expectSuccess("alchemy deploy", await shop.deploy());
       const after = await appFor(shop.stage);
       expect(after?.name).toBe(before!.name);
@@ -94,13 +97,13 @@ test(
     const created = await api("POST", "/apps", { name: taken });
     expect(created.status).toBe(201);
     const pinned = stack({
-      "alchemy.run.ts": stackSource({ appProps: `name: ${JSON.stringify(taken)}` }),
+      "alchemy.run.ts": stackSource({ workerProps: `name: ${JSON.stringify(taken)},` }),
       "worker.ts": workerSource("not mine"),
     });
     try {
       const run = await pinned.deploy();
       expect(run.exitCode).not.toBe(0);
-      expect(run.output).toContain(`can't use the name ${taken}`);
+      expect(run.output).toContain(`deploys as App ${taken}, which another owns`);
       // The live App stays as it was, never adopted by the stack.
       const live = (await api("GET", `/apps/${taken}`)).body;
       expect(live.owner).toBeUndefined();

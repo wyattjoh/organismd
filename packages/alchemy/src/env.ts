@@ -14,6 +14,7 @@ import {
 } from "./bindings.ts";
 import type { Built } from "./build.ts";
 import { JSON_VAR_PREFIX, RESERVED_PREFIX, SECRET_NAMES_VAR } from "./runtime.ts";
+import { SELF_URL } from "./url.ts";
 
 /**
  * A Worker's env values, by kind.
@@ -64,16 +65,19 @@ const classify = (env: WorkerEnv, name: string, value: unknown) => {
  * The Worker's env values: the `plain_text`, `secret_text` and `json`
  * bindings its binding data records, then its `env` prop merged with the
  * `env` its bindings contribute, skipping any name a binding already has
- * (such as a resource bound through `env`). Values not resolved yet are left
- * out.
+ * (such as a resource bound through `env`). Each `Worker.URL` binding is a
+ * plain var holding `selfUrl`. Values not resolved yet are left out.
  *
  * @param env - The Worker's `env` prop.
  * @param rows - The Worker's binding data.
+ * @param selfUrl - The Worker's own URL (`url.ts`), or `undefined` when it
+ *   isn't known.
  * @returns The env values by kind.
  */
 export const workerEnv = (
   env: Record<string, unknown> | undefined,
   rows: readonly BindingRow[],
+  selfUrl: string | undefined,
 ): WorkerEnv => {
   const result: WorkerEnv = { plain: {}, json: {}, secrets: {} };
   const named = new Set<string>();
@@ -82,6 +86,12 @@ export const workerEnv = (
       continue;
     }
     named.add(item.name);
+    if (item.type === SELF_URL) {
+      if (selfUrl !== undefined) {
+        result.plain[item.name] = selfUrl;
+      }
+      continue;
+    }
     if (!ENV_BINDING_TYPES.has(item.type)) {
       continue;
     }
@@ -147,7 +157,13 @@ export const envRefusal = (env: WorkerEnv): string | undefined => {
 export const needsWrapper = (env: WorkerEnv) =>
   Object.keys(env.secrets).length > 0 || Object.keys(env.json).length > 0;
 
-const sorted = <T>(record: Record<string, T>) =>
+/**
+ * `record` with its keys sorted, so its JSON doesn't depend on their order.
+ *
+ * @param record - Any record.
+ * @returns A copy whose keys are in `localeCompare` order.
+ */
+export const sortedByKey = <T>(record: Record<string, T>) =>
   Object.fromEntries(Object.entries(record).sort(([a], [b]) => a.localeCompare(b)));
 
 /**
@@ -167,7 +183,7 @@ export const envConfig = (env: WorkerEnv): Record<string, unknown> => {
   if (secrets.length > 0) {
     vars[SECRET_NAMES_VAR] = JSON.stringify(secrets);
   }
-  return Object.keys(vars).length === 0 ? {} : { vars: sorted(vars) };
+  return Object.keys(vars).length === 0 ? {} : { vars: sortedByKey(vars) };
 };
 
 /**
@@ -180,7 +196,7 @@ export const secretsDigest = (secrets: Record<string, string>): string | undefin
   Object.keys(secrets).length === 0
     ? undefined
     : createHash("sha256")
-        .update(JSON.stringify(sorted(secrets)))
+        .update(JSON.stringify(sortedByKey(secrets)))
         .digest("hex");
 
 /**

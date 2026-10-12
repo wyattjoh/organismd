@@ -6,8 +6,8 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use harness::{
-    CELLD_VERSION, DaemonConfig, GatedCelld, Harness, TestBucket, free_blocks, process_alive,
-    signal, try_http_get, wait_until,
+    CELLD_VERSION, DaemonConfig, GatedCelld, Harness, TestBucket, free_blocks, only_worker,
+    process_alive, signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -484,7 +484,7 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
     let (status, body) = daemon.request(
         "POST",
         "/apps/alpha/commit",
-        Some(json!({ "artifacts": [artifact] })),
+        Some(only_worker("alpha", &artifact)),
     );
     assert_eq!(status, 409, "{body}");
     let error = body["error"].as_str().unwrap();

@@ -661,21 +661,28 @@ async fn status_keeps_its_existing_node_and_cleanup_output() {
 
 #[tokio::test]
 async fn status_and_show_report_each_apps_tailscale_service() {
+    let worker = |script: &str, service: Value| json!([{ "role": "anchor", "script": script, "artifact": "a1", "service": service }]);
     let mut served = shop();
-    served["tailscale"] = json!({
-        "service": "svc:shop",
-        "url": "https://shop.example.ts.net",
-        "state": "awaitingApproval",
-        "error": null,
-    });
+    served["workers"] = worker(
+        "shop",
+        json!({
+            "service": "svc:shop",
+            "url": "https://shop.example.ts.net",
+            "state": "awaitingApproval",
+            "error": null,
+        }),
+    );
     let mut cart = shop();
     cart["name"] = json!("cart");
-    cart["tailscale"] = json!({
-        "service": "svc:cart",
-        "url": null,
-        "state": "conflict",
-        "error": "Tailscale Service svc:cart exists and organismd didn't define it",
-    });
+    cart["workers"] = worker(
+        "cart",
+        json!({
+            "service": "svc:cart",
+            "url": null,
+            "state": "conflict",
+            "error": "Tailscale Service svc:cart exists and organismd didn't define it",
+        }),
+    );
     let server = Server::new(vec![
         Reply::new(200, json!({ "apps": [served.clone(), cart] })),
         Reply::new(200, served),

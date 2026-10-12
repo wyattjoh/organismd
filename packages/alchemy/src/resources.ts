@@ -14,13 +14,10 @@ import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type { BindingRow } from "./bindings.ts";
 import {
-  APP_TYPE,
-  appWorkersOf,
   D1_CHECK,
   type DataCheck,
   dataRefusal,
   KV_CHECK,
-  primaryWorkerOf,
   QUEUE_CHECK,
   R2_CHECK,
   refuseUnsupported,
@@ -28,6 +25,7 @@ import {
   UnsupportedResourceError,
 } from "./checks.ts";
 import * as Client from "./client.ts";
+import { componentsOf } from "./graph.ts";
 import {
   type ContainerProps,
   containerRefusal,
@@ -64,10 +62,9 @@ type Spec<Props, Attributes> = {
 };
 
 /**
- * Warns when the resource is bound from Workers of more than one App, its
- * Primary Worker or any of its Co-hosted Workers. Each
- * App resolves the name inside its own Prefix, so those Apps don't share the
- * data.
+ * Warns when the resource is bound from Workers of more than one App, the
+ * Workers of one component, named by its anchor. Each App resolves the name inside its own
+ * Prefix, so those Apps don't share the data.
  */
 const warnShared = Effect.fn(function* (id: string, kind: string, binding: string) {
   const stack = yield* Stack;
@@ -84,12 +81,9 @@ const warnShared = Effect.fn(function* (id: string, kind: string, binding: strin
       )
       .map(([fqn]) => fqn),
   );
-  const apps = Object.values(stack.resources)
-    .filter((resource) => {
-      const primary = resource.Type === APP_TYPE ? primaryWorkerOf(resource) : undefined;
-      return primary !== undefined && appWorkersOf(stack, primary).some((fqn) => binders.has(fqn));
-    })
-    .map((resource) => resource.FQN)
+  const apps = componentsOf(stack)
+    .filter((component) => component.workers.some((fqn) => binders.has(fqn)))
+    .map((component) => component.anchor ?? component.workers[0])
     .sort();
   if (apps.length > 1) {
     yield* Effect.logWarning(

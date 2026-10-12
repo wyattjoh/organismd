@@ -246,8 +246,8 @@ pub const PLACEMENT_WEIGHT_ENV: &str = "CELLD_PLACEMENT_WEIGHT";
 
 /// How often, in seconds, a Node re-reads the Fleet's selector on its own
 /// (`CELLD_DEPLOY_POLL_S`): about a century, so it never does in practice.
-/// Between a Commit's first and last deploy the selector names a Co-hosted
-/// Worker, so a Node adopts a Deployment only when organismd's forced
+/// Between a Commit's first and last deploy the selector may name a member
+/// the App doesn't serve, so a Node adopts a Deployment only when organismd's forced
 /// `POST /reload` asks it to. celld adds it to tokio's `Instant` for its
 /// pointer watcher's interval, which a far larger value would overflow.
 const DEPLOY_POLL_S: u64 = 100 * 365 * 24 * 60 * 60;

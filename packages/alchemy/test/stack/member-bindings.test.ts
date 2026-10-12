@@ -1,30 +1,24 @@
+// Workers that bind each other share one App, as on Cloudflare they share an
+// account: these cover the bindings between them, their shared data and
+// their crons. `component.test.ts` covers their grouping and exposure.
 import { afterAll, describe, expect, test } from "bun:test";
-import { request } from "node:http";
 import {
   appFor,
   attributes,
   DEPLOY_TIMEOUT,
   expectSuccess,
   fixture,
-  nodeAddress,
   ORGANISM,
   pollUntil,
   serve,
   stack,
-  tailscaleService,
-  unique,
 } from "./harness.ts";
 
 /**
- * A stack declaring `body`, then an App serving the Primary Worker
- * `primary`; its Co-hosted Workers come from what that Worker binds.
+ * A stack declaring `body`, then yielding the Worker `root`, whose App holds
+ * every Worker it binds.
  */
-const appSource = (options: {
-  imports?: string;
-  body?: string;
-  primary: string;
-  appProps?: string;
-}) => `
+const appSource = (options: { imports?: string; body?: string; root: string }) => `
 import * as Alchemy from "alchemy";
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Effect from "effect/Effect";
@@ -36,28 +30,27 @@ export default Alchemy.Stack(
   { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
     ${options.body ?? ""}
-    const app = yield* Organism.App("Shop", { worker: ${options.primary}, ${options.appProps ?? ""} });
-    return { name: app.name };
+    const root = ${options.root};
+    return { name: Organism.attributesOf(root).app };
   }),
 );
 `;
 
 /**
- * The Primary Worker's Artifact the App `stage` records.
+ * The Artifact the Worker `Api` of `stage` records.
  */
-const primaryArtifact = async (stage: string) =>
-  ((await appFor(stage)) as { artifact?: string } | undefined)?.artifact;
+const apiArtifact = async (stage: string) => (await attributes(stage, "Api"))?.organism?.artifact;
 
-describe("an Effect-native Worker binding a Co-hosted Worker through bindWorker", () => {
+describe("an Effect-native Worker binding another Worker through bindWorker", () => {
   const shop = stack({
-    "alchemy.run.ts": appSource({ imports: 'import Api from "./api.ts";', primary: "yield* Api" }),
-    "api.ts": fixture("cohosted-api.ts"),
-    "greeter.ts": fixture("cohosted-greeter.ts"),
+    "alchemy.run.ts": appSource({ imports: 'import Api from "./api.ts";', root: "yield* Api" }),
+    "api.ts": fixture("member-api.ts"),
+    "greeter.ts": fixture("member-greeter.ts"),
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   test(
-    "answers an RPC call and a fetch call, and follows a change to the Co-hosted Worker",
+    "answers an RPC call and a fetch call, and follows a change to the bound Worker",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       expect(await serve(shop.stage, "/rpc")).toEqual({ status: 200, body: "hello, api" });
@@ -68,7 +61,7 @@ describe("an Effect-native Worker binding a Co-hosted Worker through bindWorker"
 
       shop.write(
         "greeter.ts",
-        fixture("cohosted-greeter.ts").replace('GREETING = "hello"', 'GREETING = "howdy"'),
+        fixture("member-greeter.ts").replace('GREETING = "hello"', 'GREETING = "howdy"'),
       );
       expectSuccess("alchemy deploy", await shop.deploy());
       expect(await serve(shop.stage, "/rpc")).toEqual({ status: 200, body: "howdy, api" });
@@ -108,7 +101,7 @@ export default {
       compatibility: { date: "2026-09-01" },
       env: { CACHE: cache, GREETER: greeter, NAMED: Cloudflare.WorkerEntrypoint(greeter, "Named") },
     });`,
-      primary: "worker",
+      root: "worker",
     }),
     "api.js": `
 export default {
@@ -126,7 +119,7 @@ export default {
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   test(
-    "reach the named entrypoint, see one dataset, and follow a change to the Co-hosted Worker alone",
+    "reach the named entrypoint, see one dataset, and follow a change to the bound Worker alone",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       // Api writes the key through its binding, and Greeter reads it through
@@ -139,7 +132,7 @@ export default {
         status: 200,
         body: "hello over fetch",
       });
-      const before = await primaryArtifact(shop.stage);
+      const before = await apiArtifact(shop.stage);
 
       shop.write("greeter.js", greeter("howdy"));
       expectSuccess("alchemy deploy", await shop.deploy());
@@ -147,16 +140,16 @@ export default {
         status: 200,
         body: "howdy, api: from api",
       });
-      // Only the Co-hosted Worker changed, so the Primary Worker's Artifact
-      // is the one the App already recorded.
-      expect(await primaryArtifact(shop.stage)).toBe(before);
+      // Only the bound Worker changed, so Api's Artifact is the one it
+      // already recorded.
+      expect(await apiArtifact(shop.stage)).toBe(before);
     },
     DEPLOY_TIMEOUT,
   );
 });
 
 test(
-  "warns when a Co-hosted Worker's data resource is also bound from another App",
+  "warns when a bound Worker's data resource is also bound from another App",
   async () => {
     const shared = stack({
       "alchemy.run.ts": `
@@ -175,11 +168,9 @@ export default Alchemy.Stack(
     const kv = { bindings: [{ type: "kv_namespace", name: "Cache", namespaceId: cache.namespaceId }] };
     const greeter = yield* Cloudflare.Worker("Greeter", { main: "./worker.js", compatibility });
     yield* greeter.bind("Cache", kv);
-    const api = yield* Cloudflare.Worker("Api", { main: "./worker.js", compatibility, env: { GREETER: greeter } });
+    yield* Cloudflare.Worker("Api", { main: "./worker.js", compatibility, env: { GREETER: greeter } });
     const admin = yield* Cloudflare.Worker("Admin", { main: "./worker.js", compatibility });
     yield* admin.bind("Cache", kv);
-    yield* Organism.App("Shop", { worker: api });
-    yield* Organism.App("Back", { worker: admin });
   }),
 );
 `,
@@ -189,7 +180,7 @@ export default Alchemy.Stack(
       const run = await shared.plan();
       expectSuccess("alchemy plan", run);
       expect(run.output).toContain(
-        "Organism: KV namespace Cache is bound from more than one App (Back, Shop)",
+        "Organism: KV namespace Cache is bound from more than one App (Admin, Api)",
       );
     } finally {
       await shared.dispose();
@@ -208,7 +199,7 @@ test(
       compatibility: { date: "2026-09-01" },
     });
     yield* worker.bind("Other", { bindings: [{ type: "service", name: "Other", service: "elsewhere" }] });`,
-        primary: "worker",
+        root: "worker",
       }),
       "api.js": "export default { fetch() { return new Response('x'); } };",
     });
@@ -254,7 +245,7 @@ export default {
       env: { CACHE: cache, GREETER: greeter },
       crons: ["* * * * *"],
     });`,
-      primary: "worker",
+      root: "worker",
     }),
     "api.js": cronWorker(
       "api",
@@ -268,11 +259,9 @@ export default {
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   test(
-    "fires it on the Co-hosted Worker and the Primary Worker through the router",
+    "fires it on both Workers through the router",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
-      const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.router?.artifact).toEqual(attrs.artifacts.at(-1));
       // celld fires a `* * * * *` cron at the top of each minute.
       const expected = "api: fired * * * * *, greeter: fired * * * * *";
       expect(
@@ -296,7 +285,7 @@ test(
       main: "./api.js",
       compatibility: { date: "2026-09-01" },
     });`,
-        primary: "worker",
+        root: "worker",
       }),
       "api.js": `
 import { WorkerEntrypoint } from "cloudflare:workers";
@@ -317,97 +306,3 @@ export default { fetch() { return new Response("x"); } };
   },
   DEPLOY_TIMEOUT,
 );
-
-/**
- * Sends `GET /` to the App `name`'s Node with the Host `host`, as Tailscale
- * Serve does for a request to one of its services.
- */
-const fetchAs = async (name: string, host: string) => {
-  const [hostname, port] = (await nodeAddress(name)).split(":");
-  return new Promise<string>((resolve, reject) => {
-    request({ hostname, port, path: "/", headers: { host } }, (response) => {
-      let body = "";
-      response.on("data", (chunk) => (body += chunk));
-      response.on("end", () => resolve(body));
-    })
-      .on("error", reject)
-      .end();
-  });
-};
-
-describe("an App whose Co-hosted Worker has a Worker Service", () => {
-  // Service names are unique across the Organism, which other tests share.
-  const label = unique("greeter").replaceAll(/[^a-z0-9-]/g, "-");
-  const other = unique("front").replaceAll(/[^a-z0-9-]/g, "-");
-  const source = (appProps: string) =>
-    appSource({
-      body: `const greeter = yield* Cloudflare.Worker("Greeter", {
-      main: "./greeter.js",
-      compatibility: { date: "2026-09-01" },
-    });
-    const worker = yield* Cloudflare.Worker("Api", {
-      main: "./api.js",
-      compatibility: { date: "2026-09-01" },
-      env: { GREETER: greeter },
-    });`,
-      primary: "worker",
-      appProps,
-    });
-  const shop = stack({
-    "alchemy.run.ts": source(`workerServices: { ${JSON.stringify(label)}: greeter }`),
-    "api.js": `export default { fetch(request) { return new Response("api " + request.headers.get("Host")); } };`,
-    "greeter.js": `export default { fetch(request) { return new Response("greeter " + request.headers.get("Host")); } };`,
-  });
-  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
-
-  test(
-    "routes each Service name to its own Worker through the router",
-    async () => {
-      expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await appFor(shop.stage);
-      const name = app!.name;
-      expect(await fetchAs(name, `${label}.fake-tailnet.ts.net`)).toBe(
-        `greeter ${label}.fake-tailnet.ts.net`,
-      );
-      expect(await fetchAs(name, `${name}.fake-tailnet.ts.net`)).toBe(
-        `api ${name}.fake-tailnet.ts.net`,
-      );
-      expect((await tailscaleService(`svc:${label}`))?.comment).toContain(
-        `App ${name}, Worker Service ${label}`,
-      );
-      const attrs = await pollUntil(
-        () => attributes(shop.stage, "Shop"),
-        (attrs) => attrs !== undefined,
-        { timeoutMs: 10_000, intervalMs: 250 },
-      );
-      expect(attrs.workerServices).toEqual([label]);
-      expect(attrs.router?.artifact).toEqual(attrs.artifacts.at(-1));
-      expect(attrs.tailscale.workerServices.map((service: any) => service.service)).toEqual([
-        `svc:${label}`,
-      ]);
-    },
-    DEPLOY_TIMEOUT,
-  );
-
-  test(
-    "drops a Service name before the Commit and adds one after it",
-    async () => {
-      shop.write("alchemy.run.ts", source(`workerServices: { ${JSON.stringify(other)}: worker }`));
-      expectSuccess("alchemy deploy", await shop.deploy());
-      const name = (await appFor(shop.stage))!.name;
-      expect(await fetchAs(name, `${other}.fake-tailnet.ts.net`)).toBe(
-        `api ${other}.fake-tailnet.ts.net`,
-      );
-      // The dropped name reaches the Primary Worker, as any other Host does.
-      expect(await fetchAs(name, `${label}.fake-tailnet.ts.net`)).toBe(
-        `api ${label}.fake-tailnet.ts.net`,
-      );
-      const attrs = await attributes(shop.stage, "Shop");
-      expect(attrs.workerServices).toEqual([other]);
-      expect(attrs.tailscale.workerServices.map((service: any) => service.service)).toEqual([
-        `svc:${other}`,
-      ]);
-    },
-    DEPLOY_TIMEOUT,
-  );
-});

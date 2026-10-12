@@ -3,7 +3,7 @@
 // a developer or an end user would: the Alchemy CLI's outcome, the API, HTTP
 // to an App's Node on the public port organismd reports, and the bucket.
 
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { S3Client } from "bun";
@@ -66,6 +66,22 @@ export const DEPLOY_TIMEOUT = 240_000;
  */
 export const fixture = (file: string) =>
   readFileSync(path.join(import.meta.dirname, "fixtures", file), "utf8");
+
+/**
+ * Every file of the stack-test fixture directory `dir`, by its path in it,
+ * for a stack whose project spans several files, such as a Vite Website.
+ */
+export const fixtureFiles = (dir: string): Record<string, string> => {
+  const root = path.join(import.meta.dirname, "fixtures", dir);
+  return Object.fromEntries(
+    readdirSync(root, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => {
+        const file = path.join(entry.parentPath, entry.name);
+        return [path.relative(root, file), readFileSync(file, "utf8")];
+      }),
+  );
+};
 
 /**
  * Calls `probe` every `intervalMs` until `done` accepts what it returns or
@@ -165,20 +181,21 @@ export type AppStatus = {
 };
 
 /**
- * Every App the test stack's resource `id` (default `Shop`) created in
- * `stage`, oldest name first, found by the owner tag the App provider records.
+ * Every App the test stack's Worker `id` (default `Api`) created in `stage`
+ * as its anchor, oldest name first, found by the owner tag the provider
+ * records.
  */
-export const appsFor = async (stage: string, id = "Shop") => {
+export const appsFor = async (stage: string, id = "Api") => {
   const { body } = await api("GET", "/status");
   const owner = `alchemy:OrganismTest/${stage}/${id}/`;
   return (body.apps as AppStatus[]).filter((app) => app.owner?.startsWith(owner));
 };
 
 /**
- * The App the test stack's resource `id` (default `Shop`) created in
- * `stage`, if any.
+ * The App the test stack's Worker `id` (default `Api`) created in `stage`,
+ * if any.
  */
-export const appFor = async (stage: string, id = "Shop") => (await appsFor(stage, id))[0];
+export const appFor = async (stage: string, id = "Api") => (await appsFor(stage, id))[0];
 
 /**
  * The loopback address of App `name`'s Node, from the public port
@@ -202,10 +219,56 @@ export const fetchApp = async (name: string, route = "/") => {
 };
 
 /**
- * Sends `GET route` to the one App the test stack's resource `id` (default
- * `Shop`) has in `stage`.
+ * Sends `GET /` to App `name`'s Node with `Host: hostname`, as Pingap
+ * forwards a request for one of its public hostnames.
  */
-export const serve = async (stage: string, route = "/", id = "Shop") => {
+export const fetchHost = async (name: string, hostname: string) => {
+  const response = await fetch(`http://${await nodeAddress(name)}/`, {
+    headers: { host: hostname },
+  });
+  return { status: response.status, body: await response.text() };
+};
+
+/**
+ * The routes the (fake) Pingap's config holds, public hostname to upstream
+ * address, as `pingap_routes` in the Rust harness reads them; empty on an
+ * Organism without the public endpoint.
+ */
+export const pingapRoutes = (): Record<string, string> => {
+  const dir = process.env.ORGANISM_TEST_PINGAP_DIR;
+  if (!dir) {
+    return {};
+  }
+  const read = (file: string) => {
+    try {
+      return readFileSync(path.join(dir, file), "utf8");
+    } catch {
+      return "";
+    }
+  };
+  const field = (text: string, key: string) =>
+    text
+      .split("\n")
+      .find((line) => line.startsWith(`${key} = `))
+      ?.split(" = ")[1]
+      ?.replace(/^[["]+|[\]"]+$/g, "");
+  const listed = field(read("servers/public.toml"), "locations");
+  const routes: Record<string, string> = {};
+  for (const name of listed?.split(", ").map((name) => name.replaceAll('"', "")) ?? []) {
+    const host = field(read(`locations/${name}.toml`), "host");
+    const addrs = field(read(`upstreams/${name}.toml`), "addrs");
+    if (name !== "" && host !== undefined && addrs !== undefined) {
+      routes[host] = addrs;
+    }
+  }
+  return routes;
+};
+
+/**
+ * Sends `GET route` to the one App the test stack's Worker `id` (default
+ * `Api`) created in `stage`.
+ */
+export const serve = async (stage: string, route = "/", id = "Api") => {
   const apps = await appsFor(stage, id);
   if (apps.length !== 1) {
     throw new Error(`expected one App for ${id} in ${stage}, found ${JSON.stringify(apps)}`);
@@ -340,10 +403,11 @@ export type Stack = {
    */
   write: (file: string, content: string) => void;
   /**
-   * Each command takes environment overrides, such as another `ORGANISM_URL`.
+   * Each command takes environment overrides, such as another `ORGANISM_URL`,
+   * and a deploy extra CLI arguments, such as `--adopt`.
    */
   plan: (env?: Record<string, string>) => Promise<Run>;
-  deploy: (env?: Record<string, string>) => Promise<Run>;
+  deploy: (env?: Record<string, string>, ...args: string[]) => Promise<Run>;
   /**
    * Starts a deploy without waiting for it.
    */
@@ -356,19 +420,17 @@ export type Stack = {
 };
 
 /**
- * The source of an `alchemy.run.ts` that deploys `./worker.ts` as the App
- * `appId` (default `Shop`), with `workerProps` and `appProps` spliced into the
- * declarations, `preamble` run before the Worker's, `statements` run after
- * it, and `appPipe` applied to the App's declaration. Its state lives in the
- * Organism, through `Organism.state(stateOptions)`.
+ * The source of an `alchemy.run.ts` that deploys `./worker.ts` as the Worker
+ * `Api`, its own App, with `workerProps` spliced into its declaration,
+ * `preamble` run before it and `statements` after it, and `workerPipe`
+ * applied to it. Its state lives in the Organism, through
+ * `Organism.state(stateOptions)`.
  */
 export const stackSource = (options: {
   stateOptions?: string;
   preamble?: string;
   workerProps?: string;
-  appProps?: string;
-  appId?: string;
-  appPipe?: string;
+  workerPipe?: string;
   statements?: string;
 }) => `
 import * as Alchemy from "alchemy";
@@ -387,13 +449,9 @@ export default Alchemy.Stack(
       main: "./worker.ts",
       compatibility: { date: "2026-09-01" },
       ${options.workerProps ?? ""}
-    });
+    })${options.workerPipe ? `.pipe(${options.workerPipe})` : ""};
     ${options.statements ?? ""}
-    const app = yield* Organism.App(${JSON.stringify(options.appId ?? "Shop")}, {
-      worker,
-      ${options.appProps ?? ""}
-    })${options.appPipe ? `.pipe(${options.appPipe})` : ""};
-    return { name: app.name, url: app.url };
+    return { name: Organism.attributesOf(worker).app, url: worker.url };
   }),
 );
 `;
@@ -436,8 +494,15 @@ const killTree = (pid: number) => {
  */
 export const stack = (files: Record<string, string>, stage = unique("t")): Stack => {
   const dir = path.join(STACKS_DIR, unique(stage));
-  mkdirSync(path.join(dir, "home"), { recursive: true });
-  const write = (file: string, content: string) => writeFileSync(path.join(dir, file), content);
+  // The CLI's home (and Bun's cache) sits beside the stack, not in it, so a
+  // Website's input hash, which reads its project, never sees it grow.
+  const home = `${dir}-home`;
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  const write = (file: string, content: string) => {
+    mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    writeFileSync(path.join(dir, file), content);
+  };
   for (const [file, content] of Object.entries(files)) {
     write(file, content);
   }
@@ -451,7 +516,7 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
       ...overrides,
       // No Cloudflare profile and no Cloudflare credentials: an Organism
       // stack never needs them.
-      HOME: path.join(dir, "home"),
+      HOME: home,
       CI: "1",
       NO_COLOR: "1",
     };
@@ -482,12 +547,13 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
     stage,
     write,
     plan: (env) => run("plan", env),
-    deploy: (env) => run("deploy", env, "--yes"),
+    deploy: (env, ...args) => run("deploy", env, "--yes", ...args),
     startDeploy: (env) => start("deploy", env, "--yes"),
     destroy,
     dispose: async () => {
       await destroy();
       rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
     },
   };
 };
@@ -547,6 +613,45 @@ export const lossyProxy = (
  * Picks requests by method and path.
  */
 export type Route = (method: string, pathname: string) => boolean;
+
+/**
+ * A proxy in front of organismd's API that forwards everything, except that
+ * the requests `refuse` picks by method, path and body fail with a 503
+ * without reaching organismd, and counts the requests it forwarded.
+ */
+export const countingProxy = (
+  refuse?: (method: string, pathname: string, body: string) => boolean,
+) => {
+  const forwarded: { method: string; pathname: string }[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    // A Commit waits for every Node to serve its Version.
+    idleTimeout: 0,
+    fetch: async (request) => {
+      const { pathname, search } = new URL(request.url);
+      const body = request.method === "GET" ? undefined : await request.text();
+      if (refuse?.(request.method, pathname, body ?? "")) {
+        return new Response("refused by the test", { status: 503 });
+      }
+      forwarded.push({ method: request.method, pathname });
+      return fetch(`${env.url}${pathname}${search}`, {
+        method: request.method,
+        headers: request.headers,
+        body,
+      });
+    },
+  });
+  return {
+    env: { ORGANISM_URL: `http://127.0.0.1:${server.port}` },
+    /**
+     * How many forwarded requests `route` picks.
+     */
+    count: (route: Route) =>
+      forwarded.filter(({ method, pathname }) => route(method, pathname)).length,
+    stop: () => server.stop(true),
+  };
+};
 
 export const commits: Route = (method, pathname) =>
   method === "POST" && pathname.endsWith("/commit");

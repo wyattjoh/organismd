@@ -25,7 +25,11 @@ const TOKEN: &str = "stack-test-token";
 
 /// The files the second pass runs against an Organism without Tailscale:
 /// what must behave the same there, and the console App's stack.
-const PLAIN_STACK_TESTS: &[&str] = &["test/stack/plain.test.ts", "test/stack/console.test.ts"];
+const PLAIN_STACK_TESTS: &[&str] = &[
+    "test/stack/plain.test.ts",
+    "test/stack/worker.test.ts",
+    "test/stack/console.test.ts",
+];
 
 /// The files the third pass runs against an Organism without Tailscale whose
 /// `celld.portRange` holds one port block whose slot B something else holds,
@@ -162,7 +166,13 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
     if tailscale {
         command
             .env("ORGANISM_TEST_TAILSCALE_API", &tailscale_api.url)
-            .env("ORGANISM_TEST_TAILSCALE_TOKEN", ACCESS_TOKEN);
+            .env("ORGANISM_TEST_TAILSCALE_TOKEN", ACCESS_TOKEN)
+            // Where organismd writes Pingap's config, so a stack test can
+            // read the public routes it keeps.
+            .env(
+                "ORGANISM_TEST_PINGAP_DIR",
+                daemon.data_dir.join("public/pingap"),
+            );
     } else {
         command.env("ORGANISM_TEST_TAILSCALE", "off");
     }

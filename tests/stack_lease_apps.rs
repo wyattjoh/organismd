@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, greeter, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, greeter, only_worker, wait_until};
 use serde_json::{Value, json};
 
 const STAGE: &str = "/state/stacks/shop/stages";
@@ -114,7 +114,7 @@ fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
                 &daemon,
                 "POST",
                 "/apps/shop/commit",
-                Some(json!({ "artifacts": [artifact] })),
+                Some(only_worker("shop", &artifact)),
             )
         });
         thread::sleep(Duration::from_millis(2500));
@@ -137,7 +137,7 @@ fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifacts": [artifact] })),
+        Some(only_worker("shop", &artifact)),
     );
     assert_eq!(status, 200, "operator commit: {body}\n{}", daemon.logs());
     assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
@@ -253,6 +253,99 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
 }
 
 #[test]
+fn an_owner_changes_only_through_an_adopt_under_a_held_lease() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    let dev = Lease::take(&daemon, "dev", 60);
+    let (status, body) = dev.request(&daemon, "POST", "/apps", Some(app()));
+    assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+    let takeover = json!({ "owner": "alchemy:worker", "adopt": true });
+
+    // Without `adopt`, a changed owner is a conflict; the same owner isn't.
+    let (status, body) = dev.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "owner": "alchemy:worker" })),
+    );
+    assert_eq!(status, 409, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("alchemy:shop") && error.contains("adopt"),
+        "{body}"
+    );
+    let (status, body) = dev.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "owner": "alchemy:shop" })),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // A takeover needs a held Stack lease, and changes nothing but the owner.
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(takeover.clone()));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("Stack lease"),
+        "{body}"
+    );
+    let (status, body) = dev.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "owner": "alchemy:worker", "adopt": true, "placementWeight": 2 })),
+    );
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = dev.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "adopt": true })),
+    );
+    assert_eq!(status, 400, "{body}");
+    let lost = Lease::take(&daemon, "lost", 60);
+    lost.release(&daemon);
+    let (status, body) = lost.request(&daemon, "PATCH", "/apps/shop", Some(takeover.clone()));
+    assert_eq!(status, 409, "{body}");
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["owner"], "alchemy:shop", "{app}");
+
+    // Under a held lease, even another stage's, the takeover moves the App
+    // to that stage and records whom it took the App from.
+    let prod = Lease::take(&daemon, "prod", 60);
+    let (status, body) = prod.request(&daemon, "PATCH", "/apps/shop", Some(takeover.clone()));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(body["owner"], "alchemy:worker", "{body}");
+    assert_eq!(body["previousOwner"], "alchemy:shop", "{body}");
+    assert_eq!(
+        body["managedBy"],
+        json!({ "stack": "shop", "stage": "prod" })
+    );
+    let (status, body) = prod.request(&daemon, "PATCH", "/apps/shop", Some(takeover.clone()));
+    assert_eq!(status, 200, "a repeated takeover: {body}");
+    assert_eq!(body["previousOwner"], "alchemy:shop", "{body}");
+    let (status, body) = dev.request(
+        &daemon,
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "placementWeight": 2 })),
+    );
+    assert_eq!(status, 409, "the old stage no longer manages it: {body}");
+
+    // The Registry record keeps it across a restart.
+    daemon.stop();
+    let daemon = harness.daemon(&bucket);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["owner"], "alchemy:worker", "{app}");
+    assert_eq!(app["previousOwner"], "alchemy:shop", "{app}");
+    assert_eq!(
+        app["managedBy"],
+        json!({ "stack": "shop", "stage": "prod" })
+    );
+}
+
+#[test]
 fn a_change_whose_lease_is_taken_over_while_it_writes_is_abandoned() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -325,7 +418,7 @@ fn commit_with(lease: &Lease, daemon: &Daemon, artifact: &str) -> (u16, Value) {
         daemon,
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifacts": [artifact] })),
+        Some(only_worker("shop", artifact)),
     )
 }
 
@@ -474,7 +567,7 @@ fn a_request_held_while_its_app_is_replaced_leaves_the_replacement_alone() {
                 &daemon,
                 "POST",
                 "/apps/shop/commit",
-                Some(json!({ "artifacts": [artifact] })),
+                Some(only_worker("shop", &artifact)),
             )
         });
         let delete = scope.spawn(|| dev.request(&daemon, "DELETE", "/apps/shop", None));
@@ -668,10 +761,11 @@ fn brokered_commit(lease: &Lease, daemon: &Daemon, artifact: &str) -> (u16, Valu
         daemon,
         "POST",
         "/apps/shop/commit",
-        Some(json!({
-            "artifacts": [artifact],
-            "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
-        })),
+        Some({
+            let mut commit = only_worker("shop", artifact);
+            commit["secrets"] = json!({ "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" });
+            commit
+        }),
     )
 }
 

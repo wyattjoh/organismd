@@ -3,10 +3,12 @@
 // ends on it. Like the Entry wrapper (ADR 0005), it is organism's own code
 // around the stack's Workers, configured through reserved vars, and it
 // imports nothing. It binds each Worker it routes to and sends a request
-// whose Host names one of the App's Worker Services, by its first label, to
-// that Service's Worker, and every other request to the Primary Worker.
-// Tailscale Serve keeps the client's Host, and an external ingress is
-// expected to, too; the scheme of `request.url` says nothing, since Serve
+// whose Host is one of a Worker's public hostnames to that Worker, one whose
+// Host names one of the App's Worker Services, by its first label, to that
+// Service's Worker, and every other request to the App's default script,
+// its anchor's.
+// Tailscale Serve and Pingap keep the client's Host, and an external
+// ingress is expected to, too; the scheme of `request.url` says nothing, since Serve
 // proxies over plain HTTP.
 //
 // celld fires only the crons of the script it serves, the router, so the
@@ -30,14 +32,15 @@ export const ROUTER_SCRIPT = "organism-router";
 export const ROUTES_VAR = `${RESERVED_PREFIX}ROUTES`;
 
 /**
- * Where an App's router sends requests: each Worker Service's name to the
- * `workerName` of its Worker, and anything else to the Primary Worker's;
- * and which crons it fires on which Worker: each `workerName` declaring
- * any, with its crons.
+ * Where an App's router sends requests: each public hostname, and then each
+ * Worker Service's name, to the script of its Worker, and anything else to
+ * the default script; and which crons it fires on which Worker: each script
+ * declaring any, with its crons.
  */
 export type Routes = {
-  primary: string;
-  workerServices: Record<string, string>;
+  defaultScript: string;
+  services: Record<string, string>;
+  hostnames?: Record<string, string> | undefined;
   crons?: Record<string, string[]>;
 };
 
@@ -48,10 +51,11 @@ export type Routes = {
 const COMPATIBILITY_DATE = "2026-09-01";
 
 /**
- * The router's module. `routes` maps each Worker Service's name, and
- * `primary` the Primary Worker, to the binding reaching its Worker; `crons`
- * maps each cron to the Workers declaring it, and `scheduled` each of those
- * Workers to the binding reaching its scheduled entrypoint.
+ * The router's module. `routes` maps each public hostname, each Worker
+ * Service's name, and `defaultScript` the default script, to the binding reaching
+ * its Worker;
+ * `crons` maps each cron to the Workers declaring it, and `scheduled` each
+ * of those Workers to the binding reaching its scheduled entrypoint.
  *
  * A cron runs on every Worker declaring it at once. One failing without
  * calling `noRetry()` fails the router's own run, so celld retries it, and
@@ -62,15 +66,22 @@ const COMPATIBILITY_DATE = "2026-09-01";
 export const ROUTER_MODULE = `let routes;
 const DAY_MS = 86400000;
 const ran = new Map();
-const labelOf = (request) => {
-  const host = request.headers.get("Host") ?? new URL(request.url).host;
-  return host.split(".")[0].split(":")[0].toLowerCase();
-};
+const hostOf = (request) =>
+  (request.headers.get("Host") ?? new URL(request.url).host)
+    .toLowerCase()
+    .replace(/:[0-9]*$/, "")
+    .replace(/\\.$/, "");
 export default {
   fetch(request, env) {
     routes ??= JSON.parse(env[${JSON.stringify(ROUTES_VAR)}]);
-    const label = labelOf(request);
-    const binding = Object.hasOwn(routes.services, label) ? routes.services[label] : routes.primary;
+    const host = hostOf(request);
+    const hostnames = routes.hostnames ?? {};
+    const label = host.split(".")[0];
+    const binding = Object.hasOwn(hostnames, host)
+      ? hostnames[host]
+      : Object.hasOwn(routes.services, label)
+        ? routes.services[label]
+        : routes.defaultScript;
     return env[binding].fetch(request);
   },
   async scheduled(controller, env) {
@@ -123,7 +134,14 @@ export default {
  * @returns The Artifact to stage, and its digest.
  */
 export const routerArtifact = (routes: Routes) => {
-  const scripts = [...new Set([routes.primary, ...Object.values(routes.workerServices)])];
+  const hostnames = Object.entries(routes.hostnames ?? {});
+  const scripts = [
+    ...new Set([
+      routes.defaultScript,
+      ...Object.values(routes.services),
+      ...hostnames.map(([, script]) => script),
+    ]),
+  ];
   const binding = (script: string) => `${RESERVED_PREFIX}WORKER_${scripts.indexOf(script)}`;
   const timed = Object.entries(routes.crons ?? {})
     .filter(([, crons]) => crons.length > 0)
@@ -145,10 +163,17 @@ export const routerArtifact = (routes: Routes) => {
       ],
       vars: {
         [ROUTES_VAR]: JSON.stringify({
-          primary: binding(routes.primary),
+          defaultScript: binding(routes.defaultScript),
           services: Object.fromEntries(
-            Object.entries(routes.workerServices).map(([name, script]) => [name, binding(script)]),
+            Object.entries(routes.services).map(([name, script]) => [name, binding(script)]),
           ),
+          ...(hostnames.length === 0
+            ? {}
+            : {
+                hostnames: Object.fromEntries(
+                  hostnames.map(([hostname, script]) => [hostname, binding(script)]),
+                ),
+              }),
           ...(timed.length === 0
             ? {}
             : {

@@ -17,26 +17,20 @@ import {
 const bindingsWorker = fixture("bindings-worker.ts");
 
 /**
- * A stack deploying each Effect-native Worker module in `apps` as its own
- * App.
+ * A stack deploying each Effect-native Worker module in `modules`, each its
+ * own App.
  */
-const appsSource = (apps: { id: string; module: string }[]) => `
+const appsSource = (modules: string[]) => `
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
-${apps.map((app, index) => `import Worker${index} from ${JSON.stringify(app.module)};`).join("\n")}
+${modules.map((module, index) => `import Worker${index} from ${JSON.stringify(module)};`).join("\n")}
 
 export default Alchemy.Stack(
   "OrganismTest",
   { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
-${apps
-  .map(
-    (app, index) => `    yield* Organism.App(${JSON.stringify(app.id)}, {
-      worker: yield* Worker${index},
-    });`,
-  )
-  .join("\n")}
+${modules.map((_, index) => `    yield* Worker${index};`).join("\n")}
   }),
 );
 `;
@@ -54,7 +48,7 @@ const expectRefused = async (run: Run, message: string, stage: string, artifacts
 
 describe("a Worker using the stock data bindings", () => {
   const shop = stack({
-    "alchemy.run.ts": appsSource([{ id: "Shop", module: "./worker.ts" }]),
+    "alchemy.run.ts": appsSource(["./worker.ts"]),
     "worker.ts": bindingsWorker,
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
@@ -140,10 +134,7 @@ test(
   async () => {
     const secondWorker = bindingsWorker.replace('"Api"', '"AdminApi"');
     const shared = stack({
-      "alchemy.run.ts": appsSource([
-        { id: "Shop", module: "./worker.ts" },
-        { id: "Admin", module: "./admin.ts" },
-      ]),
+      "alchemy.run.ts": appsSource(["./worker.ts", "./admin.ts"]),
       "worker.ts": bindingsWorker,
       "admin.ts": secondWorker,
     });

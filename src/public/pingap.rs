@@ -173,20 +173,22 @@ pub(super) fn write(config_dir: &Path, listen: &SocketAddr, routes: &Routes) -> 
     }
     let mut wanted = BTreeMap::new();
     for (app, route) in routes {
-        let name = route_name(app, &route.hostname);
-        if route.draining && !locations.join(format!("{name}.toml")).exists() {
-            continue;
+        for hostname in &route.hostnames {
+            let name = route_name(app, hostname);
+            if route.draining && !locations.join(format!("{name}.toml")).exists() {
+                continue;
+            }
+            wanted.insert(name, (app, route.port, hostname));
         }
-        wanted.insert(name, (app, route));
     }
-    for (name, (app, route)) in &wanted {
+    for (name, (app, port, hostname)) in &wanted {
         write_if_changed(
             &upstreams.join(format!("{name}.toml")),
-            &upstream_file(app, name, route.port),
+            &upstream_file(app, name, *port),
         )?;
         write_if_changed(
             &locations.join(format!("{name}.toml")),
-            &location_file(app, name, &route.hostname),
+            &location_file(app, name, hostname),
         )?;
     }
     let names: Vec<String> = wanted.keys().cloned().collect();
@@ -284,7 +286,7 @@ mod tests {
 
     fn route(hostname: &str, port: u16, draining: bool) -> Route {
         Route {
-            hostname: hostname.to_string(),
+            hostnames: vec![hostname.to_string()],
             port,
             draining,
         }
