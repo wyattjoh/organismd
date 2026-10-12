@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { hostnamesOf, hostnamesRefusal } from "../../src/lone.ts";
+import { hostnamesOf, hostnamesRefusal } from "../../src/component.ts";
 
 describe("hostnamesOf", () => {
   test("lists the domain's name, then its aliases, as organismd normalizes them", () => {

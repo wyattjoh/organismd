@@ -1,0 +1,201 @@
+// Workers joined by service bindings are one App, as Workers binding each
+// other share one account on Cloudflare: the root Commits every Worker
+// together, each Worker with `workersDev` on gets its own Service, and the
+// anchor answers Hosts naming no Worker.
+import { afterAll, describe, expect, test } from "bun:test";
+import { request } from "node:http";
+import {
+  DEPLOY_TIMEOUT,
+  ORGANISM,
+  api,
+  attributes,
+  expectSuccess,
+  keys,
+  nodeAddress,
+  stack,
+  tailscaleEnabled,
+} from "./harness.ts";
+
+/**
+ * The source of an `alchemy.run.ts` declaring `body`, a Worker `Api` that
+ * binds the Worker `Greeter` as `GREETER`, and returning Api's `url`.
+ */
+const componentSource = (body = "") => `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+    });
+    const api = yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { GREETER: greeter },
+    });
+    ${body}
+    return { url: api.url };
+  }),
+);
+`;
+
+const API = `export default {
+  async fetch(request, env) {
+    if (new URL(request.url).pathname === "/greet") {
+      return new Response("api: " + (await (await env.GREETER.fetch(request)).text()));
+    }
+    return new Response("api " + request.headers.get("Host"));
+  },
+};`;
+
+const greeterSource = (greeting: string) =>
+  `export default { fetch(request) { return new Response("${greeting} " + request.headers.get("Host")); } };`;
+
+/**
+ * Sends `GET route` to the App `name`'s Node with the Host `host`, as
+ * Tailscale Serve does for a request to one of its Services.
+ */
+const fetchAs = async (name: string, host: string, route = "/") => {
+  const [hostname, port] = (await nodeAddress(name)).split(":");
+  return new Promise<string>((resolve, reject) => {
+    request({ hostname, port, path: route, headers: { host } }, (response) => {
+      let body = "";
+      response.on("data", (chunk) => (body += chunk));
+      response.on("end", () => resolve(body));
+    })
+      .on("error", reject)
+      .end();
+  });
+};
+
+describe("a Worker binding another", () => {
+  const shop = stack({
+    "alchemy.run.ts": componentSource(),
+    "api.js": API,
+    "greeter.js": greeterSource("hello"),
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  let name = "";
+  let greeter = "";
+  // The callee's Artifact as the App last Committed it.
+  let committed = "";
+  const greeterArtifact = async () =>
+    (await api("GET", `/apps/${name}`)).body.workers.find(
+      (worker: any) => worker.script === greeter,
+    )?.artifact;
+
+  test(
+    "deploys both as one App anchored on the caller, each on its own Service",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      name = (await attributes(shop.stage, "Api")).workerName;
+      greeter = (await attributes(shop.stage, "Greeter")).workerName;
+      // The callee has no App of its own.
+      expect((await api("GET", `/apps/${greeter}`)).status).toBe(404);
+      const view = (await api("GET", `/apps/${name}`)).body;
+      committed = await greeterArtifact();
+      expect(view.defaultScript).toBe(name);
+      expect(view.workers.map((worker: any) => worker.script)).toEqual([
+        greeter,
+        name,
+        "organism-router",
+      ]);
+      if (tailscaleEnabled) {
+        expect(view.workers.map((worker: any) => worker.service?.service)).toEqual([
+          `svc:${greeter}`,
+          `svc:${name}`,
+          undefined,
+        ]);
+      }
+      expect(await fetchAs(name, `${greeter}.fake-tailnet.ts.net`)).toBe(
+        `hello ${greeter}.fake-tailnet.ts.net`,
+      );
+      expect(await fetchAs(name, `${name}.fake-tailnet.ts.net`)).toBe(
+        `api ${name}.fake-tailnet.ts.net`,
+      );
+      // A Host naming no Worker reaches the anchor.
+      expect(await fetchAs(name, "elsewhere.example")).toBe("api elsewhere.example");
+      expect(await fetchAs(name, "elsewhere.example", "/greet")).toBe(
+        "api: hello elsewhere.example",
+      );
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "plans no change when nothing changed",
+    async () => {
+      const plan = await shop.plan();
+      expectSuccess("alchemy plan", plan);
+      expect(plan.output).toContain("Plan: no changes");
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "Commits the App when only the callee changed",
+    async () => {
+      shop.write("greeter.js", greeterSource("howdy"));
+      const plan = await shop.plan();
+      expectSuccess("alchemy plan", plan);
+      expect(plan.output).toContain("[Api] update");
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect(await greeterArtifact()).not.toBe(committed);
+      expect(await fetchAs(name, `${greeter}.fake-tailnet.ts.net`)).toBe(
+        `howdy ${greeter}.fake-tailnet.ts.net`,
+      );
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "keeps the App's name and Prefix when a new caller joins it",
+    async () => {
+      shop.write(
+        "alchemy.run.ts",
+        componentSource(`yield* Cloudflare.Worker("Front", {
+      main: "./front.js",
+      compatibility: { date: "2026-09-01" },
+      env: { API: api },
+    });`),
+      );
+      shop.write("front.js", greeterSource("front"));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const front = (await attributes(shop.stage, "Front")).workerName;
+      expect((await api("GET", `/apps/${front}`)).status).toBe(404);
+      const view = (await api("GET", `/apps/${name}`)).body;
+      // The anchor stays the anchor, though Front is the root now.
+      expect(view.defaultScript).toBe(name);
+      expect(view.workers.map((worker: any) => worker.script)).toEqual([
+        greeter,
+        name,
+        front,
+        "organism-router",
+      ]);
+      expect(await fetchAs(name, `${front}.fake-tailnet.ts.net`)).toBe(
+        `front ${front}.fake-tailnet.ts.net`,
+      );
+      expect(await fetchAs(name, "elsewhere.example")).toBe("api elsewhere.example");
+      // The App, and so its Prefix, kept its name.
+      expect(await keys(name)).not.toBeEmpty();
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "destroy deletes the App and its Prefix",
+    async () => {
+      expectSuccess("alchemy destroy", await shop.destroy());
+      expect((await api("GET", `/apps/${name}`)).status).toBe(404);
+      expect(await keys(name)).toBeEmpty();
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
