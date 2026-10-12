@@ -48,7 +48,13 @@ import {
 import * as Client from "./client.ts";
 import { decodeSettings, imageRefusal, materializedFiles } from "./containers.ts";
 import { envConfig, envRefusal, needsWrapper, withSecrets, workerEnv } from "./env.ts";
-import { deployOwnApp, type OwnApp, ownAppChanged, workersDevOf } from "./lone.ts";
+import {
+  deployOwnApp,
+  type OwnApp,
+  ownAppChanged,
+  refuseForeignApp,
+  workersDevOf,
+} from "./lone.ts";
 import { defaultScriptName } from "./name.ts";
 
 /**
@@ -431,7 +437,9 @@ export const WorkerLive = () =>
         // For a create the engine calls `read` instead of `diff`, so the
         // plan-time checks and build happen here too, against the bindings
         // the stack has registered so far. There is no cloud script to
-        // adopt, so it always reports whatever state already exists. A
+        // adopt, so it always reports whatever state already exists; a lone
+        // Worker's App someone else owns is refused here unless the deploy
+        // adopts, and its reconcile then takes the App over. A
         // destroy recovering an interrupted create also calls `read`; the
         // Worker isn't declared then, and there is nothing to check.
         read: Effect.fn(function* ({ id, fqn, instanceId, olds, output }) {
@@ -451,6 +459,9 @@ export const WorkerLive = () =>
             (site === undefined ? built : withAssets(built, site)).artifact,
             rows,
           );
+          if (script !== undefined && isLoneWorker(stack, fqn) && ownAppOf(output) === undefined) {
+            yield* refuseForeignApp(client, { id, fqn, instanceId }, script);
+          }
           return output;
         }),
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
@@ -483,7 +494,11 @@ export const WorkerLive = () =>
           const built = yield* buildWithBindings(fqn, props, rows, script, consumers);
           yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
-          const ownApp = isLoneWorker(yield* Stack, fqn) && ownAppChanged(props, ownAppOf(output));
+          const lone = isLoneWorker(yield* Stack, fqn);
+          if (lone && ownAppOf(output) === undefined) {
+            yield* refuseForeignApp(client, { id, fqn, instanceId }, script);
+          }
+          const ownApp = lone && ownAppChanged(props, ownAppOf(output));
           return built.digest === output?.hash?.input && !renamed && !ownApp
             ? ({ action: "noop" } as const)
             : UPDATE;

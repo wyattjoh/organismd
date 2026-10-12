@@ -26,9 +26,13 @@ export class OrganismApiError extends Data.TaggedError("OrganismApiError")<{
 export type AppView = {
   name: string;
   /**
-   * Whoever created the App, as its create named them.
+   * Whoever created the App, as its create named them, or took it over.
    */
   owner?: string | undefined;
+  /**
+   * Whom the App's last takeover (`PATCH` with `adopt`) took it from.
+   */
+  previousOwner?: string | undefined;
   version: string | null;
   /**
    * The Artifact the last Commit deployed, when organismd knows it.

@@ -3,13 +3,19 @@
 // Cloudflare Worker is its own deploy unit. Its provider creates the App
 // under its script name, Commits it with the Worker's own exposure, and
 // reports the App's URLs as the Worker's.
+import { AdoptPolicy } from "alchemy/AdoptPolicy";
+import { AlchemyContext } from "alchemy/AlchemyContext";
 import type * as Cloudflare from "alchemy/Cloudflare";
+import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import {
+  AppConflictError,
   type AppService,
   type Config,
-  createOrAdopt,
+  createBody,
   oneServiceOf,
+  ownerOf,
   serviceNotice,
   settledView,
 } from "./app.ts";
@@ -104,6 +110,91 @@ const DEFAULT_CONFIG: Config = {
 };
 
 /**
+ * Whether this deploy takes over what someone else owns for the resource
+ * `fqn`, as Alchemy's engine decides it: the resource's own `adopt(...)`,
+ * else an enclosing `adopt(...)`, else the CLI's `--adopt`.
+ */
+const adopting = Effect.fn(function* (fqn: string) {
+  const own = ((yield* Stack).resources[fqn] as { Adopt?: boolean } | undefined)?.Adopt;
+  if (own !== undefined) {
+    return own;
+  }
+  const policy = yield* Effect.serviceOption(AdoptPolicy);
+  if (Option.isSome(policy)) {
+    return policy.value;
+  }
+  const context = yield* Effect.serviceOption(AlchemyContext);
+  return Option.isSome(context) && context.value.adopt;
+});
+
+/**
+ * Why the Worker `id` can't deploy as the App `app`, which `owner` holds.
+ */
+const takeoverRefusal = (id: string, app: string, owner: string | undefined) =>
+  `Organism: Worker ${id} deploys as App ${app}, which ${owner === undefined ? "another" : owner} owns; re-run with \`alchemy deploy --adopt\` to take it over, as when moving an App from Organism.App to its Worker, or pick another \`name\``;
+
+/**
+ * Refuses, unless this deploy adopts, to deploy the Worker as App `app`
+ * when someone else owns an App of that name, so a plan fails before
+ * anything changes.
+ */
+export const refuseForeignApp = Effect.fn(function* (
+  client: Client.Client,
+  worker: { id: string; fqn: string; instanceId: string },
+  app: string,
+) {
+  const view = yield* client.getApp(app);
+  if (
+    view === undefined ||
+    view.owner === (yield* ownerOf(worker.fqn, worker.instanceId)) ||
+    (yield* adopting(worker.fqn))
+  ) {
+    return;
+  }
+  return yield* new AppConflictError({ message: takeoverRefusal(worker.id, app, view.owner) });
+});
+
+/**
+ * Creates the App `app` for the Worker, owned by it. An App of that name
+ * it already owns, which an earlier attempt may have created and lost the
+ * response of, is its own; one someone else owns it takes over when this
+ * deploy adopts (`alchemy deploy --adopt`). Answers whether it created the
+ * App.
+ */
+const createOwnApp = Effect.fn(function* (
+  client: Client.Client,
+  worker: { id: string; fqn: string; instanceId: string },
+  app: string,
+) {
+  const owner = yield* ownerOf(worker.fqn, worker.instanceId);
+  return yield* client.createApp(createBody(app, owner, DEFAULT_CONFIG)).pipe(
+    Effect.as(true),
+    Effect.catchIf(
+      (error) => error.status === 409,
+      (error) =>
+        Effect.gen(function* () {
+          const view = yield* client.getApp(app);
+          if (view?.owner === owner) {
+            return false;
+          }
+          if (view === undefined) {
+            return yield* new AppConflictError({
+              message: `Organism: Worker ${worker.id} can't use the name ${app}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
+            });
+          }
+          if (!(yield* adopting(worker.fqn))) {
+            return yield* new AppConflictError({
+              message: takeoverRefusal(worker.id, app, view.owner),
+            });
+          }
+          yield* client.updateApp(app, { owner, adopt: true });
+          return false;
+        }),
+    ),
+  );
+});
+
+/**
  * Deploys a lone Worker as its own App: creates the App under its script
  * name on the first deploy, then Commits the Worker's Artifact under that
  * script with its own Service when `workersDev` is on, and reads its
@@ -130,10 +221,7 @@ export const deployOwnApp = Effect.fn("Organism.deployOwnApp")(function* (
   previous: OwnApp | undefined,
 ) {
   const app = previous?.app ?? worker.script;
-  const { created } =
-    previous === undefined
-      ? yield* createOrAdopt(client, worker.id, worker.fqn, worker.instanceId, app, DEFAULT_CONFIG)
-      : { created: false };
+  const created = previous === undefined ? yield* createOwnApp(client, worker, app) : false;
   const committed = yield* commitWorkers(
     client,
     app,

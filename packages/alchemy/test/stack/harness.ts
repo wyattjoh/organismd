@@ -340,10 +340,11 @@ export type Stack = {
    */
   write: (file: string, content: string) => void;
   /**
-   * Each command takes environment overrides, such as another `ORGANISM_URL`.
+   * Each command takes environment overrides, such as another `ORGANISM_URL`,
+   * and a deploy extra CLI arguments, such as `--adopt`.
    */
   plan: (env?: Record<string, string>) => Promise<Run>;
-  deploy: (env?: Record<string, string>) => Promise<Run>;
+  deploy: (env?: Record<string, string>, ...args: string[]) => Promise<Run>;
   /**
    * Starts a deploy without waiting for it.
    */
@@ -482,7 +483,7 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
     stage,
     write,
     plan: (env) => run("plan", env),
-    deploy: (env) => run("deploy", env, "--yes"),
+    deploy: (env, ...args) => run("deploy", env, "--yes", ...args),
     startDeploy: (env) => start("deploy", env, "--yes"),
     destroy,
     dispose: async () => {

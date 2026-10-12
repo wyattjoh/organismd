@@ -24,9 +24,13 @@ const APPS: &str = "_organism/apps";
 pub struct Record {
     pub app: App,
     /// The stack and stage that manage the App, kept beside its `owner`.
-    /// Set on create only.
+    /// Set on create, and changed only by a takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_by: Option<ManagedBy>,
+    /// The owner the App had before its last takeover (a `PATCH` with
+    /// `adopt`), if one took it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_owner: Option<String>,
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
