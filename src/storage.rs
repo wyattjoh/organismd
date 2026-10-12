@@ -6,6 +6,7 @@
 //! a restart or a new lease holder reuses them. organismd itself keeps its
 //! own.
 
+mod aws;
 mod minio;
 
 use std::collections::HashMap;
@@ -69,12 +70,19 @@ struct MinioPrefix {
 
 impl MinioPrefix {
     fn name(&self, app: &str) -> String {
-        let id = format!("{}\n{app}", self.config.organism_id());
-        format!(
-            "organism-{}",
-            &token::hex(&Sha256::digest(id.as_bytes()))[..16]
-        )
+        issued_name(&self.config, app)
     }
+}
+
+/// The name of what a backend issues App `app`: `organism-<16 hex>` from
+/// the Organism's id and the App's name, so a restarted daemon finds it
+/// again and two Organisms sharing a store never collide.
+fn issued_name(config: &Config, app: &str) -> String {
+    let id = format!("{}\n{app}", config.organism_id());
+    format!(
+        "organism-{}",
+        &token::hex(&Sha256::digest(id.as_bytes()))[..16]
+    )
 }
 
 #[async_trait]
@@ -180,6 +188,11 @@ impl AppCredentials {
                     config: config.clone(),
                 })
             }
+            (StorageMode::Prefix, Some(StorageBackend::Aws)) => Box::new(aws::Prefix::new(
+                aws::ENDPOINT,
+                admin_credentials(&settings, own)?,
+                config.clone(),
+            )?),
             (StorageMode::Shared, _) => Box::new(Shared {
                 credentials: own.clone(),
             }),
