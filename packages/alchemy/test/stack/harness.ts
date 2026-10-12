@@ -614,6 +614,45 @@ export const lossyProxy = (
  */
 export type Route = (method: string, pathname: string) => boolean;
 
+/**
+ * A proxy in front of organismd's API that forwards everything, except that
+ * the requests `refuse` picks by method, path and body fail with a 503
+ * without reaching organismd, and counts the requests it forwarded.
+ */
+export const countingProxy = (
+  refuse?: (method: string, pathname: string, body: string) => boolean,
+) => {
+  const forwarded: { method: string; pathname: string }[] = [];
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    // A Commit waits for every Node to serve its Version.
+    idleTimeout: 0,
+    fetch: async (request) => {
+      const { pathname, search } = new URL(request.url);
+      const body = request.method === "GET" ? undefined : await request.text();
+      if (refuse?.(request.method, pathname, body ?? "")) {
+        return new Response("refused by the test", { status: 503 });
+      }
+      forwarded.push({ method: request.method, pathname });
+      return fetch(`${env.url}${pathname}${search}`, {
+        method: request.method,
+        headers: request.headers,
+        body,
+      });
+    },
+  });
+  return {
+    env: { ORGANISM_URL: `http://127.0.0.1:${server.port}` },
+    /**
+     * How many forwarded requests `route` picks.
+     */
+    count: (route: Route) =>
+      forwarded.filter(({ method, pathname }) => route(method, pathname)).length,
+    stop: () => server.stop(true),
+  };
+};
+
 export const commits: Route = (method, pathname) =>
   method === "POST" && pathname.endsWith("/commit");
 

@@ -520,8 +520,8 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
       return `Queue Consumer ${resource.FQN}: \`scriptName\` must be the \`workerName\` of a Worker in this stack`;
     }
     const component = componentOf(stack, worker);
-    if (component !== undefined && component.committer === undefined) {
-      return `Queue Consumer ${resource.FQN}: Worker ${worker} is joined to more than one root (${component.roots.join(", ")}) through service bindings, whose App organism doesn't deploy yet; bind it from one root`;
+    if (component !== undefined && component.committers.length === 0) {
+      return `Queue Consumer ${resource.FQN}: Worker ${worker} is joined through service bindings to Workers no root reaches, whose App organism doesn't deploy yet; bind them from a Worker no other binds`;
     }
     if (component === undefined && !primaries.has(worker)) {
       return `Queue Consumer ${resource.FQN}: Worker ${worker} is no App's Primary Worker, and only a Primary Worker's consumers are deployed; pass it as an \`Organism.App\`'s \`worker\``;
@@ -644,8 +644,9 @@ export const appWorkersOf = (stack: Declared, primary: string) => {
  */
 export type Component = {
   /**
-   * The FQNs of its Workers: with a committer, in Commit order (callees
-   * before callers, the committer last), else by logical ID.
+   * The FQNs of its Workers: with committers, in Commit order (callees
+   * before callers, each root after the Workers it reaches, the roots by
+   * logical ID), else by logical ID.
    */
   workers: string[];
   /**
@@ -659,11 +660,13 @@ export type Component = {
    */
   anchor: string | undefined;
   /**
-   * The Worker that Commits the App: its single root, when that root
-   * reaches every other Worker through service bindings, so they reconcile
-   * before it. Several roots are not yet deployed.
+   * The Workers that may Commit the App: its roots, when together they
+   * reach every other Worker through service bindings, so each Worker
+   * reconciles before some root. With several, the roots scheduled in a
+   * deploy meet and one Commits for all (`coordinator.ts`). Empty when the
+   * component isn't deployed yet.
    */
-  committer: string | undefined;
+  committers: string[];
 };
 
 /**
@@ -715,13 +718,13 @@ export const componentOf = (stack: Declared, fqn: string): Component | undefined
   const roots = byLogicalId.filter((member) =>
     [...joined].every((caller) => !(callees.get(caller) ?? []).includes(member)),
   );
-  const reached = roots.length === 1 ? appWorkersOf(stack, roots[0]!) : [];
-  const committer = reached.length === joined.size ? roots[0] : undefined;
+  const reached = [...new Set(roots.flatMap((root) => appWorkersOf(stack, root)))];
+  const committers = roots.length > 0 && reached.length === joined.size ? roots : [];
   return {
-    workers: committer === undefined ? byLogicalId : reached,
+    workers: committers.length === 0 ? byLogicalId : reached,
     roots,
     anchor: roots[0],
-    committer,
+    committers,
   };
 };
 
@@ -749,11 +752,11 @@ export const componentsOf = (stack: Declared) => {
 };
 
 /**
- * How a component's App is named in messages: by the Worker that Commits
- * it, else its anchor, else its first Worker.
+ * How a component's App is named in messages: by its anchor, else its first
+ * Worker.
  */
 const componentLabel = (component: Component) =>
-  `App of Worker ${component.committer ?? component.anchor ?? component.workers[0]}`;
+  `App of Worker ${component.anchor ?? component.workers[0]}`;
 
 /**
  * A Worker the stack's state records as a member of its own App, as its last
@@ -1462,17 +1465,17 @@ const workerRefusal = Effect.fn(function* (
   return (
     workerPropsRefusal(props as Cloudflare.WorkerProps) ??
     organismOptionsRefusal(props as Cloudflare.WorkerProps) ??
-    (isSet(props.organism) && componentOf(stack, fqn)?.committer === undefined
-      ? "`organism` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one joined to several roots; set the App's own props"
+    (isSet(props.organism) && (componentOf(stack, fqn)?.committers.length ?? 0) === 0
+      ? "`organism` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one no root reaches; set the App's own props"
       : undefined) ??
     // Only a Worker its component deploys as its own App gets its own
     // exposure in its App's Commit, and so its own URL; an `Organism.App`
     // has `public.hostname`.
-    (isSet(props.domain) && componentOf(stack, fqn)?.committer === undefined
-      ? "`domain` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one joined to several roots; use the App's `public.hostname`"
+    (isSet(props.domain) && (componentOf(stack, fqn)?.committers.length ?? 0) === 0
+      ? "`domain` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one no root reaches; use the App's `public.hostname`"
       : undefined) ??
-    (selfUrls.length > 0 && componentOf(stack, fqn)?.committer === undefined
-      ? `\`Worker.URL\` (${selfUrls.join(", ")}) is supported only on a Worker that is its own App, not one an \`Organism.App\` serves or one joined to several roots`
+    (selfUrls.length > 0 && (componentOf(stack, fqn)?.committers.length ?? 0) === 0
+      ? `\`Worker.URL\` (${selfUrls.join(", ")}) is supported only on a Worker that is its own App, not one an \`Organism.App\` serves or one no root reaches`
       : undefined) ??
     selfUrlPropsRefusal(selfUrls, props as Cloudflare.WorkerProps) ??
     containerClassRefusal(stack, fqn) ??
