@@ -8,6 +8,7 @@
 
 mod aws;
 mod minio;
+mod seaweedfs;
 
 use std::collections::HashMap;
 
@@ -243,6 +244,9 @@ impl AppCredentials {
                 admin_credentials(&settings, own)?,
                 config.clone(),
             )?),
+            (StorageMode::Prefix, Some(StorageBackend::Seaweedfs)) => Box::new(
+                seaweedfs::Prefix::new(config, admin_credentials(&settings, own)?)?,
+            ),
             (StorageMode::Shared, _) => Box::new(Shared {
                 credentials: own.clone(),
             }),

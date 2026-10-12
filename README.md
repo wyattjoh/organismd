@@ -71,7 +71,7 @@ By default every App's Nodes, `celld deploy` and celld operator commands hold or
 ```jsonc
 "storageCredentials": {
   "mode": "prefix", // or "shared", the default; "bucketPerApp" is not supported yet
-  "backend": "minio", // or "aws"
+  "backend": "minio", // or "aws" or "seaweedfs"
   // Optional: the admin identity that issues them. Unset, organismd uses its
   // own AWS_* credentials. The secret lives only in a 0600 file.
   "adminAccessKeyId": "organism-admin",
@@ -116,6 +116,8 @@ On AWS S3, set `"backend": "aws"` (no `endpoint` needed). For each App organismd
 ```
 
 `iam:PutUserPolicy` lets whoever holds the admin identity give those users any policy, so keep it confined to the `/organism/` path and out of every Node's reach (organismd never hands it to a celld process).
+
+On SeaweedFS, set `"backend": "seaweedfs"` and point `endpoint` at the S3 gateway. organismd issues each App's key through the embedded IAM API on the S3 port: it deletes any earlier user of that name, then creates the user (`organism-<16 hex>`, as on MinIO), puts the same policy on it as the inline policy `organism-prefix`, and creates its access key; deleting the App deletes the policy and the user with its keys. SeaweedFS must be 4.32 or newer (older releases either refuse listing inside the Prefix or let the key list the whole bucket, so the probe fails every create), and the gateway must run with `-s3.iam.readOnly=false` (`weed s3` or `weed server -s3`; the default `true` refuses every IAM write). The admin identity needs the `Admin` action in the gateway's `-s3.config`. To move an existing Organism over, check the version with `weed version`, upgrade if needed, add the flag, restart SeaweedFS, set `storageCredentials`, and restart organismd.
 
 ## Join a tailnet
 
