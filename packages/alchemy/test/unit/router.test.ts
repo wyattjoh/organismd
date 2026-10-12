@@ -53,7 +53,7 @@ describe("an App's router", () => {
       { binding: "__ORGANISM_WORKER_1", service: "greeter" },
     ]);
     expect(JSON.parse(config.vars[ROUTES_VAR]!)).toEqual({
-      primary: "__ORGANISM_WORKER_0",
+      defaultScript: "__ORGANISM_WORKER_0",
       services: { greeter: "__ORGANISM_WORKER_1", admin: "__ORGANISM_WORKER_0" },
     });
   });

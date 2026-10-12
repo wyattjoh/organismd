@@ -43,13 +43,9 @@ import {
   withSource,
 } from "./build.ts";
 import {
-  componentOf,
   consumersOf,
   containersOf,
   isRoutedWorker,
-  readRecordedWorkers,
-  recordedAppsOf,
-  recordedWorkersOf,
   refuseUnsupported,
   resolveKnown,
   UnsupportedWorkerError,
@@ -63,8 +59,6 @@ import {
   type Deployed,
   deployComponent,
   deployMember,
-  hostnamesOf,
-  hostnamesRefusal,
   type Member,
   memberSecrets,
   type OwnApp,
@@ -72,11 +66,20 @@ import {
   ownedApp,
   refuseForeignApp,
   type Root,
-  workersDevOf,
 } from "./component.ts";
+import { componentOf, readRecordedWorkers, recordedAppsOf, recordedWorkersOf } from "./graph.ts";
 import { defaultScriptName } from "./name.ts";
 import { tagsRefusal } from "./settings.ts";
-import { selfUrlNames, selfUrlOf, selfUrlRefusal, serviceUrlOf, withoutEnvEffects } from "./url.ts";
+import {
+  hostnamesOf,
+  hostnamesRefusal,
+  selfUrlNames,
+  selfUrlOf,
+  selfUrlRefusal,
+  serviceUrlOf,
+  withoutEnvEffects,
+  workersDevOf,
+} from "./url.ts";
 
 /**
  * The Worker's attributes, with the Brokered secrets its App stores with
@@ -118,7 +121,7 @@ const validate = (
     fqn,
     workerPropsRefusal(props) ??
       refusalOf(rows, { script, previousClasses }) ??
-      envRefusal(workerEnv(props.env, rows)),
+      envRefusal(workerEnv(props.env, rows, undefined)),
   );
 
 /**
@@ -378,7 +381,7 @@ const recorded = Effect.fn(function* (fqn: string) {
  */
 const ownComponentOf = Effect.fn(function* (fqn: string) {
   const component = componentOf(yield* Stack, fqn);
-  return component.committers.length === 0 ? undefined : component;
+  return component.deploys ? component : undefined;
 });
 
 /**
@@ -401,24 +404,24 @@ const refuseForeignAppOf = Effect.fn(function* (
  * The members `fqns` of a component, in that order, as Alchemy recorded
  * them. Each root reconciles after every member it binds, so a member a
  * root Commits has its record; one that has none was bound by a name
- * alone, which orders nothing, and is refused for the Worker `committer`
- * Committing it, else left out.
+ * alone, which orders nothing, and is refused for the `root` Committing
+ * it, else left out.
  */
 const recordedMembers = Effect.fn(function* (
   fqns: readonly string[],
   apps: ReadonlyMap<string, string>,
-  committer: string | undefined,
+  root: string | undefined,
 ) {
   const stack = yield* Stack;
   const others: Member[] = [];
   for (const member of fqns) {
     const attributes = (yield* recorded(member)) as WorkerAttributes | undefined;
     if (attributes === undefined) {
-      if (committer === undefined) {
+      if (root === undefined) {
         continue;
       }
       return yield* refuse(
-        committer,
+        root,
         `Worker ${member}, which service bindings join to it in one App, hasn't been deployed before it, though this Worker Commits that App; bind that Worker by its own value or output, not a name, so it deploys first`,
       );
     }
@@ -695,7 +698,7 @@ export const WorkerLive = () =>
         // even if a binding changed after planning.
         yield* validate(fqn, props, rows, name, classesOf(output));
         yield* validateUrls(fqn, props, rows);
-        const secrets = workerEnv(props.env, rows).secrets;
+        const secrets = workerEnv(props.env, rows, undefined).secrets;
         const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
         if (consumers === undefined) {
           return yield* refuse(
@@ -745,7 +748,7 @@ export const WorkerLive = () =>
         // removes any Worker, which may be the only one naming it.
         const apps = recordedAppsOf(yield* readRecordedWorkers(yield* Stack));
         const previous = namedApp(ownAppOf(output), apps.get(fqn));
-        if (!component.committers.includes(fqn)) {
+        if (!component.roots.includes(fqn)) {
           const others = yield* recordedMembers(
             component.workers.filter((worker) => worker !== fqn),
             apps,
@@ -787,7 +790,7 @@ export const WorkerLive = () =>
           component.anchor!,
           fqn,
           { member, root: { fqn, instanceId, previous } },
-          component.committers.filter((root) => root === fqn || !unchanged.has(root)),
+          component.roots.filter((root) => root === fqn || !unchanged.has(root)),
           ROOTS_WAIT,
           (arrived) =>
             Effect.gen(function* () {
@@ -906,7 +909,7 @@ export const WorkerLive = () =>
                 ownAppOf(output),
                 recordedAppsOf(yield* recordedWorkersOf(yield* Stack)).get(fqn),
               ),
-              component.committers.includes(fqn),
+              component.roots.includes(fqn),
             );
           if (built.digest === output?.hash?.input && !renamed && !ownApp) {
             // A Worker whose last deploy didn't finish reconciles all the
@@ -939,7 +942,7 @@ export const WorkerLive = () =>
             Effect.tapError(() =>
               Effect.gen(function* () {
                 const component = yield* ownComponentOf(fqn);
-                if (component !== undefined && component.committers.length > 1) {
+                if (component !== undefined && component.roots.length > 1) {
                   yield* roots.abandon(component.anchor!, fqn);
                 }
               }),

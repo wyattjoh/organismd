@@ -52,7 +52,7 @@ const COMPATIBILITY_DATE = "2026-09-01";
 
 /**
  * The router's module. `routes` maps each public hostname, each Worker
- * Service's name, and `primary` the default script, to the binding reaching
+ * Service's name, and `defaultScript` the default script, to the binding reaching
  * its Worker;
  * `crons` maps each cron to the Workers declaring it, and `scheduled` each
  * of those Workers to the binding reaching its scheduled entrypoint.
@@ -81,7 +81,7 @@ export default {
       ? hostnames[host]
       : Object.hasOwn(routes.services, label)
         ? routes.services[label]
-        : routes.primary;
+        : routes.defaultScript;
     return env[binding].fetch(request);
   },
   async scheduled(controller, env) {
@@ -163,7 +163,7 @@ export const routerArtifact = (routes: Routes) => {
       ],
       vars: {
         [ROUTES_VAR]: JSON.stringify({
-          primary: binding(routes.defaultScript),
+          defaultScript: binding(routes.defaultScript),
           services: Object.fromEntries(
             Object.entries(routes.services).map(([name, script]) => [name, binding(script)]),
           ),

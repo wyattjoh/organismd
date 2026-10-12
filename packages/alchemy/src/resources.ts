@@ -14,7 +14,6 @@ import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type { BindingRow } from "./bindings.ts";
 import {
-  componentsOf,
   D1_CHECK,
   type DataCheck,
   dataRefusal,
@@ -26,6 +25,7 @@ import {
   UnsupportedResourceError,
 } from "./checks.ts";
 import * as Client from "./client.ts";
+import { componentsOf } from "./graph.ts";
 import {
   type ContainerProps,
   containerRefusal,

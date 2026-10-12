@@ -1,36 +1,29 @@
 // Workers as their own App: the Workers a stack joins through service
-// bindings, a component (`componentOf` in `checks.ts`), are one App, as a
+// bindings, a component (`componentOf` in `graph.ts`), are one App, as a
 // Cloudflare Worker and the Workers it binds share one account. The App is
 // named once, after its anchor's script name, and keeps that name, which
 // every member records. Each member's provider stages its Artifact; a
 // component's root, which reconciles after every Worker it binds, creates
-// the App and Commits every member at once, each under its own script with
-// its own exposure, behind a router when there is more than one. With
-// several roots, those a deploy reconciles meet and one Commits for all
-// (`coordinator.ts`). A member
-// removed from the stack is left out of the next Commit; the last member's
-// delete deletes the App (`worker.ts`).
+// the App, owned by its anchor, and Commits every member at once, each under
+// its own script with its own exposure, behind a router when there is more
+// than one. With several roots, those a deploy reconciles meet and one
+// Commits for all (`coordinator.ts`). A member removed from the stack is
+// left out of the next Commit; the last member's delete deletes the App
+// (`worker.ts`).
 import { AdoptPolicy } from "alchemy/AdoptPolicy";
 import { AlchemyContext } from "alchemy/AlchemyContext";
 import type * as Cloudflare from "alchemy/Cloudflare";
 import type * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import {
-  AppConflictError,
-  type AppService,
-  createBody,
-  oneServiceOf,
-  ownerOf,
-  serviceNotice,
-  settledView,
-} from "./app.ts";
 import { UnsupportedWorkerError } from "./checks.ts";
 import type * as Client from "./client.ts";
 import { type Committed, commitWorkers } from "./commit.ts";
 import { routerArtifact } from "./router.ts";
+import { type AppService, oneServiceOf, serviceNotice, settledView } from "./service.ts";
 import {
   type AppSettings,
   appSettingsOf,
@@ -40,6 +33,36 @@ import {
   settingsChanged,
 } from "./settings.ts";
 import { hostnamesOf, workersDevOf } from "./url.ts";
+
+/**
+ * The App's configuration was refused, such as a pinned name a live App
+ * already has.
+ */
+export class AppConflictError extends Data.TaggedError("AppConflictError")<{
+  readonly message: string;
+}> {}
+
+/**
+ * The body of the `POST /apps` that creates the App `name` with its
+ * members' App-wide `settings`. organismd refuses fields it doesn't know, so
+ * unset settings are left out.
+ */
+export const createBody = (name: string, owner: string, settings: AppSettings) => ({
+  name,
+  owner,
+  ...(settings.memoryMb === undefined ? {} : { memoryMb: settings.memoryMb }),
+  ...(settings.placementWeight === undefined ? {} : { placementWeight: settings.placementWeight }),
+  ...(Object.keys(settings.nodeEnv).length === 0 ? {} : { env: settings.nodeEnv }),
+});
+
+/**
+ * The tag an App records as its owner: the Alchemy resource instance that
+ * created it. A create whose response was lost finds its App again by it.
+ */
+export const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
+  const stack = yield* Stack;
+  return `alchemy:${stack.name}/${stack.stage}/${fqn}/${instanceId}`;
+});
 
 /**
  * What a Worker deployed to an Organism as a member of its own App reports
@@ -173,34 +196,6 @@ export type Member = {
   own: OwnApp | undefined;
 };
 
-export { hostnamesOf, workersDevOf };
-
-/**
- * Why the Organism `status` describes can't serve `hostnames`, or
- * `undefined` when it can: each must be exactly one label under one of its
- * public domains, which their wildcard DNS records and certificates cover.
- */
-export const hostnamesRefusal = (
-  hostnames: readonly string[],
-  status: Pick<Client.Status, "public">,
-): string | undefined => {
-  if (hostnames.length === 0) {
-    return undefined;
-  }
-  const domains = status.public?.enabled === true ? status.public.domains : [];
-  if (domains.length === 0) {
-    return "`domain` needs the Organism's public endpoint, which it doesn't run; remove `domain` or configure organismd's `public` section";
-  }
-  // organismd's domains have at least two labels, so a hostname without a
-  // dot, which this reads as its own parent, is under none of them.
-  const outside = hostnames.find(
-    (hostname) => !domains.includes(hostname.slice(hostname.indexOf(".") + 1)),
-  );
-  return outside === undefined
-    ? undefined
-    : `\`domain\`: ${outside} is not one label under a public domain of this Organism (${domains.join(", ")})`;
-};
-
 const sameHostnames = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((hostname, index) => hostname === b[index]);
 
@@ -213,9 +208,8 @@ const committed = (own: OwnApp | undefined) => own !== undefined && (own.commits
  * Whether a member of its own App needs a reconcile beside any change to its
  * Artifact: it recorded no App's name, its exposure changed, or, for the
  * Worker that Commits, it didn't Commit last time or a token cleanup is
- * pending. A change to any
- * other member reaches the committer through its bindings, which then wait
- * on that member's `workerName`.
+ * pending. A change to any other member reaches each root through its
+ * bindings, which then wait on that member's `workerName`.
  *
  * @param props - The Worker's props.
  * @param previous - Its `organism` attribute from its last deploy, named

@@ -8,7 +8,7 @@
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
-import { ownerOf } from "./app.ts";
+import { ownerOf } from "./component.ts";
 import { UnsupportedResourceError } from "./checks.ts";
 import * as Client from "./client.ts";
 

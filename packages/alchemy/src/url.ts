@@ -5,7 +5,7 @@
 // key inlines into a client bundle as on Cloudflare.
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Effect from "effect/Effect";
-import { type BindingRow, itemsOf } from "./bindings.ts";
+import { type BindingRow, isSet, itemsOf, UNRESOLVED } from "./bindings.ts";
 import type * as Client from "./client.ts";
 
 /**
@@ -28,6 +28,93 @@ export const hostnamesOf = (domain: Cloudflare.WorkerProps["domain"]): string[] 
   }
   const named = typeof domain === "string" ? [domain] : [domain.name, ...(domain.aliases ?? [])];
   return [...new Set(named.map((hostname) => hostname.toLowerCase().replace(/\.$/, "")))];
+};
+
+/**
+ * A DNS name as organismd checks it: dot-separated labels of 1 to 63
+ * letters, digits and inner hyphens, at most 253 characters in all, with an
+ * optional trailing dot.
+ */
+const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const MAX_DNS_NAME = 253;
+
+const isDnsName = (name: string) => {
+  const bare = name.endsWith(".") ? name.slice(0, -1) : name;
+  return bare.length <= MAX_DNS_NAME && bare.split(".").every((label) => DNS_LABEL.test(label));
+};
+
+/**
+ * The keys of a Worker's `domain` an Organism can't honor: it serves each
+ * hostname from its own Public endpoint, so there are no zones, redirect
+ * rules or previews.
+ */
+const UNSUPPORTED_DOMAIN_KEYS = ["redirects", "zone", "zoneId", "zoneName"] as const;
+
+/**
+ * Why `hostname`, from the Worker prop `prop`, isn't a DNS name, or
+ * `undefined` when it is or isn't known yet.
+ */
+const hostnameRefusal = (prop: string, hostname: unknown) =>
+  hostname === UNRESOLVED || (typeof hostname === "string" && isDnsName(hostname))
+    ? undefined
+    : `\`${prop}\`: ${JSON.stringify(hostname)} is not a valid DNS name`;
+
+/**
+ * Why an Organism can't serve the Worker's `domain` as given, or `undefined`
+ * when it can. Whether each hostname is one label under one of the
+ * Organism's `public.domains` only `GET /status` tells
+ * ({@link hostnamesRefusal}).
+ *
+ * @param domain - The Worker's `domain`, resolved as far as a plan allows.
+ * @returns The refusal, naming the key or hostname.
+ */
+export const domainRefusal = (domain: unknown): string | undefined => {
+  if (domain === UNRESOLVED || domain === undefined || domain === null) {
+    return undefined;
+  }
+  if (typeof domain !== "object") {
+    return hostnameRefusal("domain", domain);
+  }
+  const config = domain as Record<string, unknown>;
+  const key =
+    UNSUPPORTED_DOMAIN_KEYS.find((key) => isSet(config[key])) ??
+    (config.previews === true ? "previews" : undefined);
+  if (key !== undefined) {
+    return `\`domain.${key}\` is not supported by an Organism`;
+  }
+  const aliases = config.aliases;
+  return (
+    hostnameRefusal("domain.name", config.name) ??
+    (Array.isArray(aliases)
+      ? aliases.map((alias) => hostnameRefusal("domain.aliases", alias)).find(Boolean)
+      : undefined)
+  );
+};
+
+/**
+ * Why the Organism `status` describes can't serve `hostnames`, or
+ * `undefined` when it can: each must be exactly one label under one of its
+ * public domains, which their wildcard DNS records and certificates cover.
+ */
+export const hostnamesRefusal = (
+  hostnames: readonly string[],
+  status: Pick<Client.Status, "public">,
+): string | undefined => {
+  if (hostnames.length === 0) {
+    return undefined;
+  }
+  const domains = status.public?.enabled === true ? status.public.domains : [];
+  if (domains.length === 0) {
+    return "`domain` needs the Organism's public endpoint, which it doesn't run; remove `domain` or configure organismd's `public` section";
+  }
+  // organismd's domains have at least two labels, so a hostname without a
+  // dot, which this reads as its own parent, is under none of them.
+  const outside = hostnames.find(
+    (hostname) => !domains.includes(hostname.slice(hostname.indexOf(".") + 1)),
+  );
+  return outside === undefined
+    ? undefined
+    : `\`domain\`: ${outside} is not one label under a public domain of this Organism (${domains.join(", ")})`;
 };
 
 /**
@@ -65,7 +152,13 @@ export const withoutEnvEffects = <P extends Pick<Cloudflare.WorkerProps, "env">>
   };
 };
 
-const named = (names: readonly string[]) => `\`Worker.URL\` (${names.join(", ")})`;
+/**
+ * How a refusal names the Worker's `Worker.URL` bindings.
+ *
+ * @param names - The names it binds its own URL under ({@link selfUrlNames}).
+ * @returns `` `Worker.URL` `` and the names, such as `` `Worker.URL` (PUBLIC_URL) ``.
+ */
+export const selfUrlLabel = (names: readonly string[]) => `\`Worker.URL\` (${names.join(", ")})`;
 
 /**
  * Why the Worker's props give `Worker.URL` no URL of the Worker's own, or
@@ -82,7 +175,7 @@ export const selfUrlPropsRefusal = (
   // A `domain` still waiting on the plan counts as set.
   names.length === 0 || (props.domain !== undefined && props.domain !== null) || workersDevOf(props)
     ? undefined
-    : `${named(names)} needs a URL of the Worker's own; leave \`workersDev\` on or set a \`domain\``;
+    : `${selfUrlLabel(names)} needs a URL of the Worker's own; leave \`workersDev\` on or set a \`domain\``;
 
 /**
  * The URL of the Worker's own Tailscale Service, as the Organism `status`
@@ -146,6 +239,6 @@ export const selfUrlRefusal = (
     return undefined;
   }
   return status.tailscale?.enabled === true
-    ? `${named(names)} needs the Worker's Tailscale Service URL, but the Organism's tailnet node hasn't reported its MagicDNS suffix yet; retry once it has joined, or set a \`domain\``
-    : `${named(names)} needs a URL of the Worker's own, and this Organism runs no Tailscale to give it a Service URL; set a \`domain\``;
+    ? `${selfUrlLabel(names)} needs the Worker's Tailscale Service URL, but the Organism's tailnet node hasn't reported its MagicDNS suffix yet; retry once it has joined, or set a \`domain\``
+    : `${selfUrlLabel(names)} needs a URL of the Worker's own, and this Organism runs no Tailscale to give it a Service URL; set a \`domain\``;
 };
