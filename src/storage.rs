@@ -138,6 +138,9 @@ pub fn prefix_policy(bucket: &str, app: &str) -> serde_json::Value {
 /// process needs them, and revoked when the App is deleted.
 pub struct AppCredentials {
     backend: Box<dyn CredentialBackend>,
+    /// organismd's own, which an App switched from `shared` keeps when its
+    /// new credentials fail ([`AppCredentials::migrate`]).
+    own: Credentials,
     /// Where issued credentials are kept; `None` for `shared`, which issues
     /// none.
     vault: Option<Vault>,
@@ -198,6 +201,7 @@ impl AppCredentials {
         };
         Ok(Self {
             backend,
+            own: own.clone(),
             vault,
             issued: std::sync::Mutex::default(),
             changing: tokio::sync::Mutex::default(),
@@ -219,18 +223,50 @@ impl AppCredentials {
     /// again.
     pub async fn ensure(&self, app: &str, created: u64) -> anyhow::Result<Credentials> {
         let _changing = self.changing.lock().await;
+        if let Some(credentials) = self.kept(app, created).await? {
+            return Ok(credentials);
+        }
+        self.issue(app, created).await
+    }
+
+    /// [`Self::ensure`] for App `app`, incarnation `created`, restored from
+    /// the Registry. One without stored credentials ran on organismd's own
+    /// before `shared` was switched off; should its new ones fail, it keeps
+    /// organismd's own until organismd next starts, and the error says why.
+    /// Stored credentials that can't be read are left to `ensure`, which
+    /// fails the same way.
+    pub async fn migrate(&self, app: &str, created: u64) -> Option<anyhow::Error> {
+        let _changing = self.changing.lock().await;
+        if !matches!(self.kept(app, created).await, Ok(None)) {
+            return None;
+        }
+        let error = self.issue(app, created).await.err()?;
+        (self.issued.lock().unwrap()).insert(app.to_string(), (created, self.own.clone()));
+        Some(error)
+    }
+
+    /// The credentials of App `app`, incarnation `created`, that this
+    /// process holds or that are stored for it.
+    async fn kept(&self, app: &str, created: u64) -> anyhow::Result<Option<Credentials>> {
         let held = self.issued.lock().unwrap().get(app).cloned();
         if let Some((incarnation, credentials)) = held
             && incarnation == created
         {
-            return Ok(credentials);
+            return Ok(Some(credentials));
         }
-        if let Some(vault) = &self.vault
-            && let Some(credentials) = vault.load(app, created).await?
-        {
+        let Some(vault) = &self.vault else {
+            return Ok(None);
+        };
+        let stored = vault.load(app, created).await?;
+        if let Some(credentials) = &stored {
             (self.issued.lock().unwrap()).insert(app.to_string(), (created, credentials.clone()));
-            return Ok(credentials);
         }
+        Ok(stored)
+    }
+
+    /// Issues App `app` new credentials, proves and stores them; revokes
+    /// them again when they fail the probe.
+    async fn issue(&self, app: &str, created: u64) -> anyhow::Result<Credentials> {
         let credentials = self
             .backend
             .issue(app)
@@ -324,6 +360,19 @@ impl Vault {
             .await
             .with_context(|| format!("store App {app}'s storage credentials"))
     }
+}
+
+/// Refuses `bucketPerApp` on an Organism that already has Apps (`apps`,
+/// the Registry's, deleting ones included): their data lives in Prefixes of
+/// the one bucket, and nothing copies a Prefix into a bucket of its own yet.
+pub fn check_existing_apps(mode: StorageMode, apps: &[String]) -> anyhow::Result<()> {
+    if mode != StorageMode::BucketPerApp || apps.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "storageCredentials.mode: bucketPerApp keeps each App in a bucket of its own, but Apps {} keep their data in Prefixes of this Organism's bucket, and organismd can't copy a Prefix into a bucket yet; keep mode \"prefix\" or \"shared\", or delete these Apps first",
+        apps.join(", ")
+    )
 }
 
 /// The identity that issues credentials: the config's, its secret read from
@@ -609,6 +658,21 @@ mod tests {
         let store = Confined::new("other/");
         let error = probe(&store, "shop").await.unwrap_err().to_string();
         assert!(error.contains("can't write inside its Prefix"), "{error}");
+    }
+
+    #[test]
+    fn bucket_per_app_is_refused_while_apps_keep_their_data_in_prefixes() {
+        let apps = ["shop".to_string(), "shop-2".to_string()];
+        let error = check_existing_apps(StorageMode::BucketPerApp, &apps)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "storageCredentials.mode: bucketPerApp keeps each App in a bucket of its own, but Apps shop, shop-2 keep their data in Prefixes of this Organism's bucket, and organismd can't copy a Prefix into a bucket yet; keep mode \"prefix\" or \"shared\", or delete these Apps first"
+        );
+        check_existing_apps(StorageMode::BucketPerApp, &[]).unwrap();
+        check_existing_apps(StorageMode::Prefix, &apps).unwrap();
+        check_existing_apps(StorageMode::Shared, &apps).unwrap();
     }
 
     #[test]

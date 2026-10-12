@@ -655,6 +655,16 @@ impl Supervisor {
                 }
                 continue;
             }
+            // An App created before `shared` was switched off moves onto
+            // credentials of its own as its Node starts, one App at a time.
+            if let Some(error) = (self.celld.credentials())
+                .migrate(&name, record.created)
+                .await
+            {
+                eprintln!(
+                    "organismd: App {name} stays on organismd's own storage credentials: {error:#}"
+                );
+            }
             let base = self.node_base(&name, record.created).await;
             let mut apps = self.apps.lock().unwrap();
             if self.closing.load(Ordering::SeqCst) {

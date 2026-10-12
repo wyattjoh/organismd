@@ -17,14 +17,14 @@ use tokio::sync::watch;
 use crate::api;
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
-use crate::config::{self, Config, Credentials, SandboxMode};
+use crate::config::{self, Config, Credentials, SandboxMode, StorageMode};
 use crate::lease::Lease;
 use crate::public::{self, Public};
 use crate::registry::Registry;
 use crate::sandbox::{self, Sandbox, SandboxView};
 use crate::secrets::{self, Broker};
 use crate::state::Stacks;
-use crate::storage::AppCredentials;
+use crate::storage::{self, AppCredentials};
 use crate::supervisor::Supervisor;
 use crate::tailscale::{self, Tailscaled};
 
@@ -293,6 +293,13 @@ async fn serve(
 
     let served = async {
         let records = registry.load().await?;
+        let existing: Vec<_> = (records.iter())
+            .filter(|record| !record.deleted)
+            .map(|record| record.app.name.clone())
+            .collect();
+        let mode = (config.storage_credentials.as_ref())
+            .map_or(StorageMode::Shared, |settings| settings.mode);
+        storage::check_existing_apps(mode, &existing)?;
         lease.check()?;
         tokio::select! {
             _ = supervisor.restore(records) => {}
