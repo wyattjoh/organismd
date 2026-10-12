@@ -15,7 +15,6 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import type * as rolldown from "rolldown";
 import { readSiteAssets, type SiteAssets, stageAssets } from "./assets.ts";
 import {
   type BindingRow,
@@ -62,7 +61,6 @@ type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
  */
 type Props = Cloudflare.WorkerProps & {
   isExternal?: boolean;
-  build?: { output?: rolldown.OutputOptions };
 };
 
 /**
@@ -156,14 +154,9 @@ const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly
     fqn,
     main: props.main as string,
     external,
-    // Only the class names: the exports themselves hold live constructors
-    // and services. An ordinary Worker exports the classes it binds.
-    durableObjects: external
-      ? hostedClasses(bindings, undefined)
-      : Object.entries(props.exports ?? {})
-          .filter(([, value]) => Cloudflare.isDurableObjectExport(value))
-          .map(([name]) => name)
-          .sort(),
+    // An ordinary Worker exports the classes it binds; an Effect-native
+    // Worker's come from the entry Alchemy generates for its `exports`.
+    durableObjects: external ? hostedClasses(bindings, undefined) : [],
     wrap: needsWrapper(workerEnv(props.env, bindings)),
     compatibility: compatibility(props.compatibility, external),
     crons,
@@ -172,8 +165,21 @@ const build = Effect.fn(function* (fqn: string, props: Props, bindings: readonly
     scheduled: crons.length > 0 && isRoutedWorker(stack, fqn),
     stack: { name: stack.name, stage: stack.stage },
     output: props.build?.output,
+    exports: external ? undefined : props.exports,
+    build: props.build,
   };
-  const key = JSON.stringify(input);
+  // The exports hold live constructors and services, and the build options
+  // may hold plugins, so the key keeps only each export's kind and SQL
+  // migration snapshot, and the build options without their plugins.
+  const key = JSON.stringify({
+    ...input,
+    exports: Object.entries(input.exports ?? {}).map(([name, value]) => [
+      name,
+      value.kind,
+      value.kind === "sqlMigrations" ? value.snapshot : undefined,
+    ]),
+    build: { ...input.build, input: { ...input.build?.input, plugins: undefined } },
+  });
   const cached = builds.get(key);
   if (cached !== undefined) {
     return cached;
