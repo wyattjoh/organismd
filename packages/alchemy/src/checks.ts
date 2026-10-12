@@ -550,6 +550,23 @@ export const appWorkersOf = (stack: Declared, primary: string) => {
 };
 
 /**
+ * Whether the Worker `fqn` is its own App: no `Organism.App` serves it, it
+ * binds no other Worker of the stack, and none binds it.
+ *
+ * @param stack - The stack's declared resources.
+ * @param fqn - The Worker's FQN.
+ * @returns Whether the Worker deploys as an App of its own.
+ */
+export const isLoneWorker = (stack: Declared, fqn: string) =>
+  boundWorkersOf(stack, fqn).length === 0 &&
+  Object.values(stack.resources).every((resource) =>
+    resource.Type === APP_TYPE
+      ? primaryWorkerOf(resource) !== fqn
+      : resource.Type !== Cloudflare.Worker.Type ||
+        !boundWorkersOf(stack, resource.FQN).includes(fqn),
+  );
+
+/**
  * Describes the target of a service binding that names no Worker of the
  * stack.
  */
