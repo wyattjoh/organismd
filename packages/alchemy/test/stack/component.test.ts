@@ -199,3 +199,109 @@ describe("a Worker binding another", () => {
     DEPLOY_TIMEOUT,
   );
 });
+
+describe("removing Workers of an App", () => {
+  /**
+   * The source of an `alchemy.run.ts` declaring the Worker `Greeter` and,
+   * with `api`, a Worker `Api` binding it and, with `leaf`, a Worker `Leaf`
+   * that Api binds too.
+   */
+  const source = ({ api, leaf }: { api: boolean; leaf: boolean }) => `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+    });
+    ${
+      leaf
+        ? `const leaf = yield* Cloudflare.Worker("Leaf", {
+      main: "./leaf.js",
+      compatibility: { date: "2026-09-01" },
+    });`
+        : ""
+    }
+    ${
+      api
+        ? `yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { GREETER: greeter${leaf ? ", LEAF: leaf" : ""} },
+    });`
+        : ""
+    }
+    return { url: greeter.url };
+  }),
+);
+`;
+  const shop = stack({
+    "alchemy.run.ts": source({ api: true, leaf: true }),
+    "api.js": API,
+    "greeter.js": greeterSource("hello"),
+    "leaf.js": greeterSource("leaf"),
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  let name = "";
+  let greeter = "";
+  const scripts = async () =>
+    (await api("GET", `/apps/${name}`)).body.workers.map((worker: any) => worker.script);
+
+  test(
+    "deploys three Workers as one App",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      name = (await attributes(shop.stage, "Api")).workerName;
+      greeter = (await attributes(shop.stage, "Greeter")).workerName;
+      expect(await scripts()).toHaveLength(4);
+      expect(await keys(name)).not.toBeEmpty();
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "leaves a removed leaf out of the next Commit and keeps the App's data",
+    async () => {
+      shop.write("alchemy.run.ts", source({ api: true, leaf: false }));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect(await scripts()).toEqual([greeter, name, "organism-router"]);
+      expect(await keys(name)).not.toBeEmpty();
+      expect(await fetchAs(name, "elsewhere.example", "/greet")).toBe(
+        "api: hello elsewhere.example",
+      );
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "keeps the App's name and Prefix when its anchor is removed, passing it the default Host",
+    async () => {
+      shop.write("alchemy.run.ts", source({ api: false, leaf: false }));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect((await api("GET", `/apps/${greeter}`)).status).toBe(404);
+      const view = (await api("GET", `/apps/${name}`)).body;
+      expect(view.defaultScript).toBe(greeter);
+      expect(view.workers.map((worker: any) => worker.script)).toEqual([greeter]);
+      expect(await keys(name)).not.toBeEmpty();
+      expect(await fetchAs(name, "elsewhere.example")).toBe("hello elsewhere.example");
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "destroy deletes the App and its Prefix",
+    async () => {
+      expectSuccess("alchemy destroy", await shop.destroy());
+      expect((await api("GET", `/apps/${name}`)).status).toBe(404);
+      expect(await keys(name)).toBeEmpty();
+    },
+    DEPLOY_TIMEOUT,
+  );
+});

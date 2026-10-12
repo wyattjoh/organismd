@@ -12,10 +12,12 @@
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
+import { isResourceState, State } from "alchemy/State";
 import { isPlainData } from "alchemy/Util/data";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import type * as rolldown from "rolldown";
 import { readSiteAssets } from "./assets.ts";
 import {
@@ -574,9 +576,22 @@ const crossWorkerClassRefusal = (stack: Declared, fqn: string) => {
  * reach, in binding order.
  */
 const boundWorkersOf = (stack: Declared, fqn: string) =>
+  serviceEdgesOf(stack, fqn).map((edge) => edge.callee);
+
+/**
+ * A service binding between two Workers: the binding `name` of the Worker
+ * `caller` reaches the Worker `callee`, each by FQN.
+ */
+type Edge = { caller: string; name: string; callee: string };
+
+/**
+ * The service bindings of the Worker `fqn` that reach Workers of the stack,
+ * in binding order.
+ */
+const serviceEdgesOf = (stack: Declared, fqn: string): Edge[] =>
   declaredItemsOf(stack, fqn).flatMap((item) => {
-    const target = item.type === "service" ? workerNamedBy(stack, item.service) : undefined;
-    return target === undefined ? [] : [target];
+    const callee = item.type === "service" ? workerNamedBy(stack, item.service) : undefined;
+    return callee === undefined ? [] : [{ caller: fqn, name: item.name, callee }];
   });
 
 /**
@@ -720,6 +735,223 @@ export const componentsOf = (stack: Declared) => {
  */
 const componentLabel = (component: Component) =>
   `App of Worker ${component.committer ?? component.anchor ?? component.workers[0]}`;
+
+/**
+ * A Worker the stack's state records as a member of its own App, as its last
+ * deploy left it.
+ */
+export type RecordedWorker = {
+  fqn: string;
+  logicalId: string;
+  instanceId: string;
+  script: string;
+  /**
+   * Its App's name as it recorded it; a member deployed before its App was
+   * named records none.
+   */
+  app: string | undefined;
+  /**
+   * For the Worker that Commits its App: the FQNs of every member it last
+   * Committed.
+   */
+  members: string[];
+  /**
+   * Its service bindings, each with the script it reached.
+   */
+  services: { name: string; script: string }[];
+};
+
+/**
+ * Every Worker the stack's state records as a member of its own App, read
+ * afresh. A Worker whose delete is under way is no longer one.
+ */
+export const readRecordedWorkers = Effect.fn(function* (stack: { name: string; stage: string }) {
+  const state = yield* yield* State;
+  const fqns = yield* state.list({ stack: stack.name, stage: stack.stage });
+  const rows = yield* Effect.forEach(
+    fqns,
+    (fqn) => state.get({ stack: stack.name, stage: stack.stage, fqn }),
+    { concurrency: 16 },
+  );
+  return rows.flatMap((row): RecordedWorker[] => {
+    if (
+      !isResourceState(row) ||
+      row.resourceType !== Cloudflare.Worker.Type ||
+      row.status === "deleting"
+    ) {
+      return [];
+    }
+    const own = row.attr?.organism as
+      | { app?: string | undefined; members?: string[] | undefined }
+      | undefined;
+    if (own === undefined) {
+      return [];
+    }
+    return [
+      {
+        fqn: row.fqn,
+        logicalId: row.logicalId,
+        instanceId: row.instanceId,
+        script: String(row.attr?.workerName),
+        app: own.app,
+        members: own.members ?? [],
+        services: itemsOf((row.bindings ?? []) as BindingRow[]).flatMap((item) =>
+          item.type === "service" && typeof item.service === "string"
+            ? [{ name: item.name, script: item.service }]
+            : [],
+        ),
+      },
+    ];
+  });
+});
+
+// The sweep reads the recorded Workers once per command: each command
+// declares its stack anew, and its plan judges against the state it began
+// with.
+const recordedByStack = new WeakMap<object, readonly RecordedWorker[]>();
+
+/**
+ * The Workers the state of `stack` recorded when the command began, or none
+ * when there is no state to read.
+ */
+const recordedWorkersOf = Effect.fn(function* (stack: { name: string; stage: string }) {
+  const cached = recordedByStack.get(stack);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const recorded = Option.isSome(yield* Effect.serviceOption(State))
+    ? yield* readRecordedWorkers(stack)
+    : [];
+  recordedByStack.set(stack, recorded);
+  return recorded;
+});
+
+/**
+ * The App each recorded Worker belongs to, by FQN: the name it recorded,
+ * else that of the Worker that last Committed it.
+ *
+ * @param recorded - The recorded Workers.
+ * @returns Each Worker's App, for those whose App is known.
+ */
+export const recordedAppsOf = (recorded: readonly RecordedWorker[]) => {
+  const apps = new Map<string, string>();
+  for (const worker of recorded) {
+    if (worker.app !== undefined) {
+      apps.set(worker.fqn, worker.app);
+    }
+  }
+  for (const worker of recorded) {
+    for (const member of worker.app === undefined ? [] : worker.members) {
+      if (!apps.has(member)) {
+        apps.set(member, worker.app!);
+      }
+    }
+  }
+  return apps;
+};
+
+/**
+ * The service bindings between Workers that `edges` list, from `from` to
+ * `to` either way, or none when they aren't joined.
+ */
+const pathBetween = (edges: readonly Edge[], from: string, to: string): Edge[] => {
+  const via = new Map<string, Edge | undefined>([[from, undefined]]);
+  for (const queue = [from]; queue.length > 0 && !via.has(to);) {
+    const at = queue.shift()!;
+    for (const edge of edges) {
+      const next = edge.caller === at ? edge.callee : edge.callee === at ? edge.caller : undefined;
+      if (next !== undefined && !via.has(next)) {
+        via.set(next, edge);
+        queue.push(next);
+      }
+    }
+  }
+  const path: Edge[] = [];
+  for (let at = to, edge = via.get(to); edge !== undefined; edge = via.get(at)) {
+    path.unshift(edge);
+    at = edge.caller === at ? edge.callee : edge.caller;
+  }
+  return path;
+};
+
+const sameEdge = (a: Edge) => (b: Edge) =>
+  a.caller === b.caller && a.name === b.name && a.callee === b.callee;
+
+/**
+ * Why the stack's service bindings would move a deployed Worker to another
+ * App, or `undefined` when they keep every one in the App its state records.
+ * An App's Prefix holds its Workers' data, which stays behind, so a new
+ * binding joining two deployed Apps, and a removed binding or Worker
+ * splitting one, are refused, naming the Workers and the binding or Worker.
+ *
+ * @param stack - The stack's declared resources.
+ * @param recorded - The Workers its state records.
+ * @returns The refusal, or `undefined`.
+ */
+export const regroupingRefusal = (stack: Declared, recorded: readonly RecordedWorker[]) => {
+  const apps = recordedAppsOf(recorded);
+  const nameOf = (fqn: string) =>
+    stack.resources[fqn]?.LogicalId ??
+    recorded.find((worker) => worker.fqn === fqn)?.logicalId ??
+    fqn;
+  const describe = (edge: Edge) => `binding ${edge.name} of Worker ${nameOf(edge.caller)}`;
+  const declaredEdges = Object.values(stack.resources)
+    .filter((resource) => resource.Type === Cloudflare.Worker.Type)
+    .flatMap((resource) => serviceEdgesOf(stack, resource.FQN));
+  const byScript = new Map(recorded.map((worker) => [worker.script, worker.fqn]));
+  const recordedEdges = recorded.flatMap((worker) =>
+    worker.services.flatMap(({ name, script }) => {
+      const callee = byScript.get(script);
+      return callee === undefined ? [] : [{ caller: worker.fqn, name, callee }];
+    }),
+  );
+  const components = componentsOf(stack);
+  for (const component of components) {
+    const deployed = component.workers
+      .filter((fqn) => apps.has(fqn))
+      .sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+    const [first] = deployed;
+    const other = deployed.find((fqn) => apps.get(fqn) !== apps.get(first!));
+    if (first === undefined || other === undefined) {
+      continue;
+    }
+    const path = pathBetween(declaredEdges, first, other);
+    const added = path.filter((edge) => !recordedEdges.some(sameEdge(edge)));
+    return `Workers ${nameOf(first)} and ${nameOf(other)} belong to Apps ${apps.get(first)} and ${apps.get(other)}, which service ${(added.length > 0 ? added : path).map(describe).join(", ")} would join into one App; a deployed Worker can't move to another App, whose Prefix doesn't hold its data, so remove the binding`;
+  }
+  const componentOfWorker = new Map(
+    components.flatMap((component) => component.workers.map((fqn) => [fqn, component] as const)),
+  );
+  const firstOfApp = new Map<string, string>();
+  for (const fqn of Object.keys(stack.resources)) {
+    const app = apps.get(fqn);
+    const component = componentOfWorker.get(fqn);
+    if (app === undefined || component === undefined) {
+      continue;
+    }
+    const first = firstOfApp.get(app);
+    if (first === undefined) {
+      firstOfApp.set(app, fqn);
+      continue;
+    }
+    if (componentOfWorker.get(first) === component) {
+      continue;
+    }
+    const path = pathBetween(recordedEdges, first, fqn);
+    const removed = path.flatMap((edge) =>
+      [edge.caller, edge.callee].filter((end) => stack.resources[end] === undefined),
+    );
+    const cause =
+      removed.length > 0
+        ? `removing Worker ${[...new Set(removed)].map(nameOf).join(", ")}`
+        : `removing service ${path
+            .filter((edge) => !declaredEdges.some(sameEdge(edge)))
+            .map(describe)
+            .join(", ")}`;
+    return `App ${app} would split, since Workers ${nameOf(first)} and ${nameOf(fqn)} would no longer be joined by service bindings after ${cause}; a deployed Worker can't move to another App, whose Prefix doesn't hold its data, so keep them joined`;
+  }
+  return undefined;
+};
 
 /**
  * Describes the target of a service binding that names no Worker of the
@@ -1226,6 +1458,7 @@ export const refuseUnsupported = Effect.fn(function* () {
     appWorkersRefusal(stack) ??
     workerServicesRefusal(stack) ??
     sharedClassRefusal(stack) ??
+    regroupingRefusal(stack, yield* recordedWorkersOf(stack)) ??
     (yield* containerMemoryRefusal(stack));
   if (stackRefusal !== undefined) {
     return yield* unsupportedResource(stackRefusal);

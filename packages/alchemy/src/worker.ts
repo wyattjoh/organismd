@@ -42,6 +42,8 @@ import {
   consumersOf,
   containersOf,
   isRoutedWorker,
+  readRecordedWorkers,
+  recordedAppsOf,
   refuseUnsupported,
   resolveKnown,
   UnsupportedWorkerError,
@@ -155,6 +157,13 @@ const classesOf = (output: WorkerAttributes | undefined) =>
  * The App a deployed Worker is a member of, if it is its own App's.
  */
 const ownAppOf = (output: WorkerAttributes | undefined) => output?.organism;
+
+/**
+ * The `organism` attribute `own`, naming its App `app` when it recorded
+ * none: a member deployed before its App was named.
+ */
+const namedApp = (own: OwnApp | undefined, app: string | undefined): OwnApp | undefined =>
+  own === undefined ? undefined : { ...own, app: own.app ?? app };
 
 /**
  * The Worker's crons: its own plus those its bindings contribute.
@@ -302,7 +311,12 @@ const refuseForeignAppOf = Effect.fn(function* (
  * has its record; one that has none was bound by a name alone, which
  * orders nothing, and is refused.
  */
-const othersOf = Effect.fn(function* (component: Component, fqn: string, root: boolean) {
+const othersOf = Effect.fn(function* (
+  component: Component,
+  fqn: string,
+  root: boolean,
+  apps: ReadonlyMap<string, string>,
+) {
   const stack = yield* Stack;
   const others: Member[] = [];
   for (const member of component.workers.filter((worker) => worker !== fqn)) {
@@ -318,13 +332,14 @@ const othersOf = Effect.fn(function* (component: Component, fqn: string, root: b
     }
     others.push({
       id: stack.resources[member]?.LogicalId ?? member,
+      fqn: member,
       script: attributes.workerName,
       artifact: attributes.hash?.bundle,
       secrets: memberSecrets(attributes.secrets),
       workersDev: attributes.organism?.workersDev ?? true,
       hostnames: attributes.organism?.public?.hostnames ?? [],
       crons: attributes.crons ?? [],
-      own: attributes.organism,
+      own: namedApp(attributes.organism, apps.get(member)),
     });
   }
   return others;
@@ -504,6 +519,12 @@ export const WorkerLive = () =>
       // Read once per command, and only by a Worker with a `domain` or one
       // binding its own URL.
       const status = yield* Effect.cached(client.status());
+      // For the deletes of one command: the Workers whose delete began, the
+      // App each member is in as the Worker Committing it last recorded, and
+      // the Apps deleted, so concurrent deletes delete each App once.
+      const deleting = new Set<string>();
+      const handedOn = new Map<string, string>();
+      const deletedApps = new Set<string>();
       /**
        * Refuses a `domain` the Organism can't serve, one without its public
        * endpoint or a hostname that isn't one label under its domains, and
@@ -690,7 +711,11 @@ export const WorkerLive = () =>
             return attributes;
           }
           const root = component.committer === fqn;
-          const others = yield* othersOf(component, fqn, root);
+          // The App each member is in, as recorded before this deploy
+          // removes any Worker, which may be the only one naming it.
+          const apps = recordedAppsOf(yield* readRecordedWorkers(yield* Stack));
+          const previous = namedApp(ownAppOf(output), apps.get(fqn));
+          const others = yield* othersOf(component, fqn, root, apps);
           const own = root
             ? yield* deployComponent(
                 client,
@@ -699,17 +724,18 @@ export const WorkerLive = () =>
                   instanceId,
                   member: {
                     id,
+                    fqn,
                     script: name,
                     artifact,
                     secrets,
                     workersDev: workersDevOf(props),
                     hostnames: hostnamesOf(props.domain),
                     crons: attributes.crons ?? [],
-                    own: ownAppOf(output),
+                    own: previous,
                   },
                 },
                 others,
-                ownAppOf(output),
+                previous,
               )
             : yield* deployMember(
                 client,
@@ -720,18 +746,49 @@ export const WorkerLive = () =>
                   hostnames: hostnamesOf(props.domain),
                 },
                 others,
-                ownAppOf(output),
+                previous,
               );
           return { ...attributes, ...own };
         }),
         // Staged Artifacts are content-addressed and shared, so nothing else
-        // is deleted; an App's delete removes the Deployment. The anchor of
-        // its own App deletes that App and its Prefix.
-        delete: Effect.fn(function* ({ output }) {
+        // is deleted; an App's delete removes the Deployment. A member of its
+        // own App leaves it at the App's next Commit, which no longer
+        // carries it, and the last member's delete deletes the App and its
+        // Prefix: the last of its Workers the state records, but for those
+        // whose delete already began. Callers are deleted before their
+        // callees, so the Worker that Commits the App, the only one that may
+        // know a member's App, goes first and hands that on.
+        delete: Effect.fn(function* ({ fqn, instanceId, output }) {
           const own = ownAppOf(output);
-          if (own?.anchor === true && own.app !== undefined) {
-            yield* client.deleteApp(own.app);
+          if (own === undefined) {
+            return;
           }
+          deleting.add(fqn);
+          const recorded = yield* readRecordedWorkers(yield* Stack);
+          // A replaced Worker's new generation, under the same FQN, stays.
+          if (recorded.some((worker) => worker.fqn === fqn && worker.instanceId !== instanceId)) {
+            deleting.delete(fqn);
+            return;
+          }
+          const apps = recordedAppsOf(recorded);
+          const appOf = (member: string) => apps.get(member) ?? handedOn.get(member);
+          const app = own.app ?? appOf(fqn);
+          if (app === undefined) {
+            return yield* Effect.logWarning(
+              `Organism: Worker ${fqn} records no App, so its delete leaves any App it was in`,
+            );
+          }
+          for (const member of own.members ?? []) {
+            handedOn.set(member, handedOn.get(member) ?? app);
+          }
+          const remaining = recorded.filter(
+            (worker) => appOf(worker.fqn) === app && !deleting.has(worker.fqn),
+          );
+          if (remaining.length > 0 || deletedApps.has(app)) {
+            return;
+          }
+          deletedApps.add(app);
+          yield* client.deleteApp(app);
         }),
       };
     }),
