@@ -8,14 +8,20 @@
 // its own exposure, behind a router when there is more than one. A member
 // removed from the stack is left out of the next Commit; the last member's
 // delete deletes the App (`worker.ts`).
+import { AdoptPolicy } from "alchemy/AdoptPolicy";
+import { AlchemyContext } from "alchemy/AlchemyContext";
 import type * as Cloudflare from "alchemy/Cloudflare";
+import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import {
+  AppConflictError,
   type AppService,
   type Config,
-  createOrAdopt,
+  createBody,
   oneServiceOf,
+  ownerOf,
   serviceNotice,
   settledView,
 } from "./app.ts";
@@ -346,6 +352,91 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
 });
 
 /**
+ * Whether this deploy takes over what someone else owns for the resource
+ * `fqn`, as Alchemy's engine decides it: the resource's own `adopt(...)`,
+ * else an enclosing `adopt(...)`, else the CLI's `--adopt`.
+ */
+const adopting = Effect.fn(function* (fqn: string) {
+  const own = ((yield* Stack).resources[fqn] as { Adopt?: boolean } | undefined)?.Adopt;
+  if (own !== undefined) {
+    return own;
+  }
+  const policy = yield* Effect.serviceOption(AdoptPolicy);
+  if (Option.isSome(policy)) {
+    return policy.value;
+  }
+  const context = yield* Effect.serviceOption(AlchemyContext);
+  return Option.isSome(context) && context.value.adopt;
+});
+
+/**
+ * Why the Worker `id` can't deploy as the App `app`, which `owner` holds.
+ */
+const takeoverRefusal = (id: string, app: string, owner: string | undefined) =>
+  `Organism: Worker ${id} deploys as App ${app}, which ${owner === undefined ? "another" : owner} owns; re-run with \`alchemy deploy --adopt\` to take it over, as when moving an App from Organism.App to its Worker, or pick another \`name\``;
+
+/**
+ * Refuses, unless this deploy adopts, to deploy the Worker as App `app`
+ * when someone else owns an App of that name, so a plan fails before
+ * anything changes.
+ */
+export const refuseForeignApp = Effect.fn(function* (
+  client: Client.Client,
+  worker: { id: string; fqn: string; instanceId: string },
+  app: string,
+) {
+  const view = yield* client.getApp(app);
+  if (
+    view === undefined ||
+    view.owner === (yield* ownerOf(worker.fqn, worker.instanceId)) ||
+    (yield* adopting(worker.fqn))
+  ) {
+    return;
+  }
+  return yield* new AppConflictError({ message: takeoverRefusal(worker.id, app, view.owner) });
+});
+
+/**
+ * Creates the App `app` for the component's root Worker, owned by it. An App of that name
+ * it already owns, which an earlier attempt may have created and lost the
+ * response of, is its own; one someone else owns it takes over when this
+ * deploy adopts (`alchemy deploy --adopt`). Answers whether it created the
+ * App.
+ */
+const createOwnApp = Effect.fn(function* (
+  client: Client.Client,
+  worker: { id: string; fqn: string; instanceId: string },
+  app: string,
+) {
+  const owner = yield* ownerOf(worker.fqn, worker.instanceId);
+  return yield* client.createApp(createBody(app, owner, DEFAULT_CONFIG)).pipe(
+    Effect.as(true),
+    Effect.catchIf(
+      (error) => error.status === 409,
+      (error) =>
+        Effect.gen(function* () {
+          const view = yield* client.getApp(app);
+          if (view?.owner === owner) {
+            return false;
+          }
+          if (view === undefined) {
+            return yield* new AppConflictError({
+              message: `Organism: Worker ${worker.id} can't use the name ${app}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
+            });
+          }
+          if (!(yield* adopting(worker.fqn))) {
+            return yield* new AppConflictError({
+              message: takeoverRefusal(worker.id, app, view.owner),
+            });
+          }
+          yield* client.updateApp(app, { owner, adopt: true });
+          return false;
+        }),
+    ),
+  );
+});
+
+/**
  * Deploys a component as its own App from its root: creates the App under
  * the anchor's script name unless a member already records one, then Commits
  * every member under its own script with its own Service when `workersDev`
@@ -371,10 +462,14 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   const members = [...others, self];
   const recorded = previous?.app ?? recordedAppOf(others);
   const app = recorded ?? self.script;
-  const { created } =
+  const created =
     recorded === undefined
-      ? yield* createOrAdopt(client, self.id, root.fqn, root.instanceId, app, DEFAULT_CONFIG)
-      : { created: false };
+      ? yield* createOwnApp(
+          client,
+          { id: self.id, fqn: root.fqn, instanceId: root.instanceId },
+          app,
+        )
+      : false;
   // The anchor stays the anchor while it is a member; once it is removed,
   // the root takes its place, and the Hosts naming no Worker with it.
   const anchored = others.find((member) => member.own?.anchor === true);

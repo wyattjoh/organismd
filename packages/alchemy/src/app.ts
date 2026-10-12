@@ -819,7 +819,18 @@ export const AppLive = () =>
           };
           return attributes;
         }),
-        delete: Effect.fn(function* ({ output }) {
+        // An App someone took over, such as a Worker deployed with `--adopt`
+        // once the stack moved off `Organism.App`, is theirs now and stays.
+        // Its owner alone can't tell, since a `renamedFrom` rename keeps the
+        // owner naming the App's former FQN.
+        delete: Effect.fn(function* ({ fqn, instanceId, output }) {
+          const view = yield* client.getApp(output.name);
+          if (
+            view?.previousOwner !== undefined &&
+            view.owner !== (yield* ownerOf(fqn, instanceId))
+          ) {
+            return;
+          }
           yield* client.deleteApp(output.name);
         }),
       };
