@@ -87,7 +87,9 @@ const UNSUPPORTED_WORKER_PROPS = [
  * builds; every other one is refused, naming it. Each joins this list once a
  * stack test deploys it.
  */
-const SUPPORTED_SOURCE_PROVIDERS: readonly string[] = [];
+const SUPPORTED_SOURCE_PROVIDERS: readonly string[] = [
+  "@alchemy.run/frontend-frameworks/astro/source",
+];
 
 /**
  * Resolves `value` as far as it can be without any other resource's output:
@@ -231,7 +233,7 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
   ) {
     return `source provider ${String(provider)} is not supported by an Organism`;
   }
-  if ((props.main as unknown) !== UNRESOLVED && !isSet(props.vite)) {
+  if ((props.main as unknown) !== UNRESOLVED && !isSet(props.vite) && !isSet(props.source)) {
     // A Worker with assets and no `main` serves only its assets.
     if (typeof props.main !== "string" && isSet(props.assets)) {
       const assets = props.assets as unknown;

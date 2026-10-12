@@ -35,6 +35,7 @@ import {
   type Built,
   buildWorker,
   compatibility,
+  isWebsite,
   plannedBuild,
   sourceInputHash,
   withAssets,
@@ -184,14 +185,22 @@ const cronsOf = (props: Props, bindings: readonly BindingRow[]) => [
 ];
 
 /**
- * The env a Vite Website's build sees: its `VITE_`-prefixed plain vars and
- * secrets, each `Worker.URL` already its URL, which Alchemy's Vite source
- * inlines into the client bundle, as on Cloudflare.
+ * The env a Website's build sees, each `Worker.URL` already its URL: a Vite
+ * Website's `VITE_`-prefixed plain vars and secrets, which Alchemy's Vite
+ * source inlines into the client bundle, as on Cloudflare; a `source`
+ * provider's plain vars and `PUBLIC_`-prefixed secrets, which Astro's puts in
+ * its build's `process.env` and may inline into either bundle, so no other
+ * secret reaches the Artifact.
  */
-const viteEnvOf = (env: ReturnType<typeof workerEnv>) =>
-  Object.fromEntries(
-    Object.entries({ ...env.plain, ...env.secrets }).filter(([name]) => name.startsWith("VITE_")),
-  );
+const websiteEnvOf = (props: Props, env: ReturnType<typeof workerEnv>) => {
+  const prefix = props.vite === undefined ? "PUBLIC_" : "VITE_";
+  return Object.fromEntries([
+    ...Object.entries(env.plain).filter(
+      ([name]) => props.vite === undefined || name.startsWith(prefix),
+    ),
+    ...Object.entries(env.secrets).filter(([name]) => name.startsWith(prefix)),
+  ]);
+};
 
 /**
  * Whether the Worker's `assets` config runs its code ahead of its assets.
@@ -206,7 +215,7 @@ const runWorkerFirstOf = (props: Props) => {
 const builds = new Map<string, Built>();
 
 /**
- * Builds the Worker, its `Worker.URL` bindings holding `selfUrl`. A Vite
+ * Builds the Worker, its `Worker.URL` bindings holding `selfUrl`. A
  * Website's digest covers its source's input digest in place of its module
  * and assets, so with `planned` it isn't built at all: a plan compares that
  * digest first and builds only a Website that changed.
@@ -219,7 +228,8 @@ const build = Effect.fn(function* (
   planned = false,
 ) {
   const stack = yield* Stack;
-  const external = props.isExternal === true || props.vite !== undefined;
+  const website = isWebsite(props);
+  const external = props.isExternal === true || website;
   const crons = cronsOf(props, bindings);
   const routed = isRoutedWorker(stack, fqn);
   const env = workerEnv(props.env, bindings, selfUrl);
@@ -227,7 +237,8 @@ const build = Effect.fn(function* (
     fqn,
     main: props.main,
     vite: props.vite,
-    env: props.vite === undefined ? undefined : viteEnvOf(env),
+    source: props.source,
+    env: website ? websiteEnvOf(props, env) : undefined,
     external,
     // An ordinary Worker exports the classes it binds; an Effect-native
     // Worker's come from the entry Alchemy generates for its `exports`.
@@ -238,7 +249,7 @@ const build = Effect.fn(function* (
     // A Worker of an App with more than one has its crons fired by the
     // App's router (ADR 0012).
     scheduled: crons.length > 0 && routed,
-    assetsFirst: routed && (props.assets !== undefined || props.vite !== undefined),
+    assetsFirst: routed && (props.assets !== undefined || website),
     runWorkerFirst: runWorkerFirstOf(props),
     stack: { name: stack.name, stage: stack.stage },
     output: props.build?.output,
@@ -257,7 +268,7 @@ const build = Effect.fn(function* (
     ]),
     build: { ...input.build, input: { ...input.build?.input, plugins: undefined } },
   });
-  // A Vite Website's module and assets follow from its source's input and
+  // A Website's module and assets follow from its source's input and
   // these settings, its `assets` config among them. The input is hashed
   // after a build, which may write into the project (TanStack Start's route
   // tree), so the next plan finds it as the build left it.
@@ -269,7 +280,7 @@ const build = Effect.fn(function* (
           .update(JSON.stringify([inputHash, key, props.assets]))
           .digest("hex");
   });
-  if (planned && input.vite !== undefined) {
+  if (planned && website) {
     const source = yield* sourceDigest();
     return source === undefined ? plannedBuild(input) : withSource(plannedBuild(input), source);
   }
@@ -286,11 +297,11 @@ const build = Effect.fn(function* (
 
 /**
  * The Worker's static assets: the client assets its source built, read with
- * its `assets` config, for a Vite Website, else its `assets` prop. A Vite
- * Website planned without building has none yet.
+ * its `assets` config, for a Website, else its `assets` prop. A Website
+ * planned without building has none yet.
  */
 const siteOf = (props: Props, built: Built) =>
-  props.vite !== undefined
+  isWebsite(props)
     ? built.assets === undefined
       ? Effect.succeed(undefined)
       : readSiteAssets({
@@ -521,7 +532,7 @@ export const consumersWithin = (fqn: string, script: string, within: Duration.In
  * The Worker built with its translated bindings, Queue Consumers, env
  * vars (each `Worker.URL` holding `selfUrl`), and static assets, which are
  * read afresh each time. Its digest covers its secrets too, which the
- * Artifact leaves out. With `planned`, a Vite Website isn't built (see
+ * Artifact leaves out. With `planned`, a Website isn't built (see
  * {@link build}).
  */
 const buildWithBindings = Effect.fn(function* (
@@ -866,12 +877,11 @@ export const WorkerLive = () =>
             return UPDATE;
           }
           const selfUrl = yield* selfUrlFor(props, rows, script);
-          // An unchanged Vite Website plans no build; a changed one builds,
-          // so a build an Organism can't deploy fails the plan.
-          const planned =
-            props.vite === undefined
-              ? undefined
-              : yield* buildWithBindings(fqn, props, rows, script, consumers, selfUrl, true);
+          // An unchanged Website plans no build; a changed one builds, so a
+          // build an Organism can't deploy fails the plan.
+          const planned = !isWebsite(props)
+            ? undefined
+            : yield* buildWithBindings(fqn, props, rows, script, consumers, selfUrl, true);
           const built =
             planned !== undefined && planned.digest === output?.hash?.input
               ? planned

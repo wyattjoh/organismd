@@ -373,6 +373,31 @@ describe("buildWorker", () => {
     expect(String(exit)).toContain("Worker StaticCrons serves only static assets");
   });
 
+  test(
+    "builds an Astro Website's server output into one module beside its client assets",
+    async () => {
+      const site = input({
+        fqn: "AstroSite",
+        main: undefined,
+        source: {
+          provider: "@alchemy.run/frontend-frameworks/astro/source",
+          devMode: "server",
+          options: { rootDir: fixture("astro-site"), astro: { output: "server" } },
+        },
+      });
+      const built = await Effect.runPromise(buildWorker(site));
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
+      // Astro's island runtime, inlined as text for the client, keeps its own
+      // `import(url)`; no import of another server file remains.
+      expect(built.artifact.module!.content).not.toMatch(/\bimport\(\s*["'`]\.\.?\//);
+      expect(readFileSync(path.join(built.assets!, "hello.txt"), "utf8")).toBe("a static file\n");
+      expect(await Effect.runPromise(sourceInputHash(site))).toBe(
+        await Effect.runPromise(sourceInputHash(site)),
+      );
+    },
+    VITE_TIMEOUT,
+  );
+
   test("the digest follows the content", async () => {
     const a = await Effect.runPromise(buildWorker(input({ fqn: "A" })));
     const b = await Effect.runPromise(buildWorker(input({ fqn: "B" })));
