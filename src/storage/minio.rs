@@ -16,7 +16,7 @@ use crate::config::Credentials;
 use crate::token;
 
 /// RFC 3986's unreserved characters stay as they are; SigV4 encodes the rest.
-const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+pub(super) const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
     .remove(b'.')
@@ -146,6 +146,7 @@ impl Admin {
                 host: &host,
                 body: &body,
                 region: &self.region,
+                service: "s3",
                 credentials: &self.credentials,
             },
             SystemTime::now(),
@@ -193,20 +194,22 @@ fn absent_ok(result: anyhow::Result<()>) -> anyhow::Result<()> {
     }
 }
 
-struct SignedRequest<'a> {
-    method: &'a str,
-    path: &'a str,
+pub(super) struct SignedRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
     /// Already canonical: encoded and sorted.
-    query: &'a str,
-    host: &'a str,
-    body: &'a [u8],
-    region: &'a str,
-    credentials: &'a Credentials,
+    pub query: &'a str,
+    pub host: &'a str,
+    pub body: &'a [u8],
+    pub region: &'a str,
+    /// The signing service: `s3` for MinIO's admin API, `iam` for AWS IAM.
+    pub service: &'a str,
+    pub credentials: &'a Credentials,
 }
 
-/// The headers that sign `request` with AWS Signature Version 4 for S3,
-/// as MinIO's admin API checks them.
-fn sign(request: &SignedRequest<'_>, now: SystemTime) -> Vec<(&'static str, String)> {
+/// The headers that sign `request` with AWS Signature Version 4, as MinIO's
+/// admin API and AWS IAM check them.
+pub(super) fn sign(request: &SignedRequest<'_>, now: SystemTime) -> Vec<(&'static str, String)> {
     let (date, stamp) = amz_date(now);
     let payload = token::hex(&Sha256::digest(request.body));
     let mut headers = vec![
@@ -230,7 +233,7 @@ fn sign(request: &SignedRequest<'_>, now: SystemTime) -> Vec<(&'static str, Stri
         "{}\n{}\n{}\n{canonical_headers}\n{names}\n{payload}",
         request.method, request.path, request.query
     );
-    let scope = format!("{date}/{}/s3/aws4_request", request.region);
+    let scope = format!("{date}/{}/{}/aws4_request", request.region, request.service);
     let to_sign = format!(
         "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
         token::hex(&Sha256::digest(canonical.as_bytes()))
@@ -241,7 +244,7 @@ fn sign(request: &SignedRequest<'_>, now: SystemTime) -> Vec<(&'static str, Stri
     let secret = format!("AWS4{}", request.credentials.secret_access_key);
     let key = mac(secret.as_bytes(), &date);
     let key = mac(key.as_ref(), request.region);
-    let key = mac(key.as_ref(), "s3");
+    let key = mac(key.as_ref(), request.service);
     let key = mac(key.as_ref(), "aws4_request");
     let signature = token::hex(mac(key.as_ref(), &to_sign).as_ref());
     headers.retain(|(name, _)| *name != "host");
@@ -358,6 +361,7 @@ mod tests {
             host: "examplebucket.s3.amazonaws.com",
             body: b"",
             region: "us-east-1",
+            service: "s3",
             credentials: &credentials,
         };
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_369_353_600);

@@ -90,6 +90,8 @@ pub enum StorageMode {
 pub enum StorageBackend {
     /// MinIO's admin API: a user and a canned policy per App.
     Minio,
+    /// AWS IAM: a user with an inline policy and an access key per App.
+    Aws,
 }
 
 impl StorageCredentialsConfig {
@@ -1255,6 +1257,19 @@ mod tests {
             error.starts_with("storageCredentials.mode: prefix needs the secrets section"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn reads_the_aws_storage_backend_without_an_endpoint() {
+        // IAM issues the credentials, so AWS S3 needs no endpoint.
+        let config = VALID
+            .replace(r#""endpoint": "http://127.0.0.1:9000","#, "")
+            .replace(
+                "\"budget\"",
+                r#""storageCredentials": { "mode": "prefix", "backend": "aws" }, "secrets": { "listen": "127.0.0.1:7443" }, "budget""#,
+            );
+        let settings = Config::parse(&config).unwrap().storage_credentials.unwrap();
+        assert_eq!(settings.backend, Some(StorageBackend::Aws));
     }
 
     #[test]

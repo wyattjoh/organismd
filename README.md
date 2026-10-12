@@ -66,12 +66,12 @@ When a Worker or celld fails on a denied path or port, read the denial from the 
 
 ## Scope storage credentials
 
-By default every App's Nodes, `celld deploy` and celld operator commands hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`; organismd logs a warning at startup while `storageCredentials` is unset. On MinIO, `prefix` mode gives each App credentials of its own that reach only its Prefix:
+By default every App's Nodes, `celld deploy` and celld operator commands hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`; organismd logs a warning at startup while `storageCredentials` is unset. On MinIO and AWS S3, `prefix` mode gives each App credentials of its own that reach only its Prefix:
 
 ```jsonc
 "storageCredentials": {
   "mode": "prefix", // or "shared", the default; "bucketPerApp" is not supported yet
-  "backend": "minio",
+  "backend": "minio", // or "aws"
   // Optional: the admin identity that issues them. Unset, organismd uses its
   // own AWS_* credentials. The secret lives only in a 0600 file.
   "adminAccessKeyId": "organism-admin",
@@ -91,6 +91,31 @@ No data is copied: each App keeps its Prefix and its Durable Objects, and only t
 4. Confirm each App holds its own key: `mc admin user list <alias>` lists one `organism-<16 hex>` user per App.
 
 Switching back to `shared` hands every App organismd's own credentials again but removes no MinIO user; remove them with `mc admin user remove` and `mc admin policy remove`. Switching an Organism that has Apps to `bucketPerApp` is refused at startup (`storageCredentials.mode: bucketPerApp keeps each App in a bucket of its own, but Apps <names> keep their data in Prefixes of this Organism's bucket, and organismd can't copy a Prefix into a bucket yet`), since nothing copies a Prefix into a bucket of its own yet.
+
+On AWS S3, set `"backend": "aws"` (no `endpoint` needed). For each App organismd creates an IAM user under the path `/organism/` (named `organism-<16 hex>` as on MinIO), gives it the same policy as an inline policy named `organism-prefix`, deletes any access key the user already has and creates a new one, all through IAM's global endpoint (`iam.amazonaws.com`). IAM takes a few seconds to honour a new key, so organismd repeats a failing probe for up to about 30 seconds before it gives up. Deleting an App deletes the user's access keys, its policy and the user. The admin identity needs this IAM policy, with your account id:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateUser",
+        "iam:DeleteUser",
+        "iam:PutUserPolicy",
+        "iam:DeleteUserPolicy",
+        "iam:CreateAccessKey",
+        "iam:DeleteAccessKey",
+        "iam:ListAccessKeys"
+      ],
+      "Resource": "arn:aws:iam::<account>:user/organism/organism-*"
+    }
+  ]
+}
+```
+
+`iam:PutUserPolicy` lets whoever holds the admin identity give those users any policy, so keep it confined to the `/organism/` path and out of every Node's reach (organismd never hands it to a celld process).
 
 ## Join a tailnet
 
