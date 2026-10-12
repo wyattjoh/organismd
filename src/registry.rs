@@ -78,10 +78,10 @@ pub struct Record {
     pub stored: Option<UpdateVersion>,
 }
 
-/// What one Commit deployed: its Workers in deploy order, the Primary
-/// Worker's last, the vars it added to each, and the vars it put an App
-/// token in, if it issued one. The token itself is never kept; a rollback
-/// issues a fresh one.
+/// What one Commit deployed: its Workers in deploy order, a router last,
+/// the vars it added to each, and the vars it put an App token in, if it
+/// issued one. The token itself is never kept; a rollback issues a fresh
+/// one.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Deployed {
@@ -90,6 +90,12 @@ pub struct Deployed {
     pub vars: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<CommitSecrets>,
+    /// The script of the Worker that serves the Hosts naming no Worker,
+    /// in a Commit of `workers`, where every Worker deploys under its own
+    /// script; `None` in a Commit of `artifacts`, whose Primary Worker
+    /// deploys under the App's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_script: Option<String>,
 }
 
 impl Record {

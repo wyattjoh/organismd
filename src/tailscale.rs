@@ -242,7 +242,7 @@ pub enum ServiceState {
 
 /// An App's Tailscale Service as its view reports it. In-memory
 /// diagnostics only, never written to the Registry.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceView {
     /// The service's name, `svc:<app>`.

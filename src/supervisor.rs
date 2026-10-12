@@ -267,6 +267,10 @@ pub struct AppView {
     /// Every Worker of the App's last Commit, in deploy order, without
     /// configs; empty when nothing is recorded, as for an adopted Version.
     pub workers: Vec<WorkerView>,
+    /// The script of the Worker serving the Hosts naming no Worker, when
+    /// the App's last Commit was one of `workers`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_script: Option<String>,
     /// The public port of the App's Node, which its Tailscale Service
     /// proxies to on loopback and an external ingress follows.
     pub port: u16,
@@ -2137,7 +2141,7 @@ impl Entry {
     /// The Workers its last Commit deployed, as recorded in `deployed`.
     fn worker_views(&self) -> Vec<WorkerView> {
         (self.deployed.as_ref())
-            .map(|deployed| commit::worker_views(&self.app.name, &deployed.workers))
+            .map(|deployed| commit::worker_views(&self.app.name, deployed))
             .unwrap_or_default()
     }
 
@@ -2175,6 +2179,8 @@ impl Entry {
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             workers: self.worker_views(),
+            default_script: (self.deployed.as_ref())
+                .and_then(|deployed| deployed.default_script.clone()),
             port: self.public_port(),
             nodes: self
                 .nodes()
