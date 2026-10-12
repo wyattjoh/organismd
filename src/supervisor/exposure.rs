@@ -43,6 +43,8 @@ impl Exposure {
                     .collect(),
             };
         }
+        // REGISTRY-COMPAT (ADR 0013): remove from here to the end of the function once every
+        // Registry record has a per-Worker Commit.
         let legacy = deployed.is_some()
             || app.tailscale.is_some()
             || app.public.is_some()

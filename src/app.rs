@@ -35,6 +35,10 @@ pub struct App {
     /// `RUST_LOG`. Keys organism controls are refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// REGISTRY-COMPAT (ADR 0013): the legacy exposure fields below are read only from
+    /// Registry records; remove them once every record has a per-Worker
+    /// Commit.
+    ///
     /// Legacy: the App's Tailscale Service tags, from a record written
     /// before each Worker's Commit entry said where it is exposed. The API
     /// never sets it; it exposes an App not yet Committed per Worker as it
@@ -130,7 +134,7 @@ fn refuse_retired(
     }
 }
 
-/// An App's public endpoint settings.
+/// REGISTRY-COMPAT (ADR 0013): an App's legacy public endpoint settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppPublic {
@@ -140,7 +144,7 @@ pub struct AppPublic {
     pub hostname: Option<String>,
 }
 
-/// An App's own Tailscale Service settings.
+/// REGISTRY-COMPAT (ADR 0013): an App's legacy Tailscale Service settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppTailscale {
@@ -246,6 +250,8 @@ impl App {
         Ok(self)
     }
 
+    /// REGISTRY-COMPAT (ADR 0013).
+    ///
     /// The labels of the Services an App not yet Committed per Worker has,
     /// `svc:<label>` each: its own, then its legacy Worker Services'.
     pub fn service_labels(&self) -> impl Iterator<Item = &str> {

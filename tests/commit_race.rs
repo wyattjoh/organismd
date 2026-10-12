@@ -345,6 +345,61 @@ fn a_commit_failing_on_its_primary_worker_leaves_the_last_good_one_serving() {
 }
 
 #[test]
+fn a_legacy_record_rolls_back_to_its_primary_worker_under_the_app_name() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let data_dir = tempfile::tempdir().unwrap();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        data_dir: Some(data_dir.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let (status, body) = commit(&daemon, "v1");
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    daemon.stop();
+
+    // A record from before per-Worker Commits: its last Commit named no
+    // default script, and its Primary Worker, deployed under the App's
+    // name, by its own script.
+    let key = "_organism/apps/shop.json";
+    let mut record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    let deployed = &mut record["deployed"];
+    deployed.as_object_mut().unwrap().remove("defaultScript");
+    deployed["workers"][1]["script"] = json!("shop-api");
+    bucket.put(key, &record.to_string());
+
+    // A first per-Worker Commit failing on its last deploy rolls back to
+    // that Commit, the Primary Worker under the App's name again.
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.wait_for_log("restored App shop", NODE_TIMEOUT);
+    serves(&daemon, "/", "primary v1");
+    proxy.refuse_first_matching(PRIMARY_POINTER);
+    let (status, body) = commit(&daemon, "v2");
+    assert_eq!(status, 500, "{body}");
+    serves(&daemon, "/", "primary v1");
+    serves(&daemon, "/greeter", "cohosted v1");
+    let selector = bucket.get(SELECTOR).expect("the selector");
+    assert!(selector.contains("\"shop\""), "{selector}");
+    assert!(app(&daemon).get("rollbackError").is_none());
+    // The record is still the legacy one, so it can be rolled back again.
+    let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    assert!(
+        record["deployed"].get("defaultScript").is_none(),
+        "{record}"
+    );
+
+    // Its next Commit that lands makes it a per-Worker one.
+    let (status, body) = commit(&daemon, "v3");
+    assert_eq!(status, 200, "{body}");
+    serves(&daemon, "/", "primary v3");
+    let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    assert_eq!(record["deployed"]["defaultScript"], "shop", "{record}");
+}
+
+#[test]
 fn a_failed_rollback_holds_node_starts_until_it_succeeds() {
     let harness = Harness::start();
     let bucket = harness.bucket();

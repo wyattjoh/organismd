@@ -44,7 +44,7 @@ pub const ROUTER_SCRIPT: &str = "organism-router";
 /// where it is exposed, `{"artifact", "script", "service", "public"}`; or,
 /// last, the App's router, `{"artifact", "router": true}`. A bare Artifact
 /// id or `{"artifact", "script"}` alone is only read back from a legacy
-/// record's `deployed` (see [`layout`]).
+/// record's `deployed` (see [`layout`]; REGISTRY-COMPAT (ADR 0013)).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(from = "WorkerEntry", into = "WorkerEntry")]
 pub struct CommitWorker {
@@ -171,7 +171,7 @@ impl From<WorkerEntry> for CommitWorker {
 /// script, the one `defaultScript` names as the Primary Worker (the
 /// anchor). [`worker_scripts`] checks a Commit takes this shape.
 ///
-/// Legacy: a record's `deployed` from before per-Worker Commits has no
+/// REGISTRY-COMPAT (ADR 0013) Legacy: a record's `deployed` from before per-Worker Commits has no
 /// `defaultScript`. Its Primary Worker, the last but the router, deployed
 /// under the App's name, which a rollback to it repeats, and its other
 /// Workers under the scripts its App's service bindings reach them by. No
@@ -195,6 +195,7 @@ fn layout<'a>(
                 false => (WorkerRole::Member, own),
             }
         } else if Some(index) == primary {
+            // REGISTRY-COMPAT (ADR 0013).
             (WorkerRole::Anchor, name)
         } else {
             (WorkerRole::Member, own)
@@ -211,6 +212,8 @@ fn layout<'a>(
 /// (see [`layout`]).
 fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str>, Error> {
     let workers = &commit.workers;
+    // REGISTRY-COMPAT (ADR 0013): every `!per_worker` branch below checks a legacy record's
+    // `deployed` for its rollback; remove them once no record has one.
     let per_worker = commit.default_script.is_some();
     let field = if per_worker { "workers" } else { "artifacts" };
     let (router, routed) = match workers.split_last() {
@@ -617,7 +620,8 @@ impl Supervisor {
             entry.artifact = Some(served.artifact.clone());
             entry.deployed = Some(commit.clone());
             entry.exposing = None;
-            // The App's legacy exposure settings gave way to its Workers'.
+            // The App's legacy exposure settings gave way to its Workers'
+            // (REGISTRY-COMPAT (ADR 0013)).
             entry.app.tailscale = None;
             entry.app.public = None;
             entry.app.worker_services.clear();
@@ -663,7 +667,7 @@ impl Supervisor {
             .find_map(|((role, _), worker)| (role == WorkerRole::Anchor).then_some(worker))
             .expect("checked by worker_scripts");
         // Only a legacy record's Primary Worker, deployed under the App's
-        // name, is reached by another script than its own.
+        // name, is reached by another script than its own (REGISTRY-COMPAT (ADR 0013)).
         let alias = (primary.script.as_deref()).filter(|_| commit.default_script.is_none());
         let mut artifacts = Vec::with_capacity(commit.workers.len());
         for worker in &commit.workers {

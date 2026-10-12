@@ -49,6 +49,10 @@ Upgrade organismd first, then the package. organismd still reads a Registry reco
 - A Worker's script name is also its Service name and Host label, so script names, App names and Service names share one namespace on an Organism, as ADR 0012 set out for Worker Services.
 - A fresh App holds no Tailscale Service until its first Commit. It used to get `svc:<app>` on create.
 
+## Registry compatibility window
+
+organismd keeps reading Registry records written before per-Worker Commits, deliberately and for a limited time. Such a record may carry the App-level `tailscale`, `public` and `workerServices` fields and a `deployed` Commit without `defaultScript`, whose Primary Worker deployed under the App's name. Until that App's first per-Worker Commit, organismd keeps exposing it as the record says and can roll a failed Commit back to the record's `deployed` (the old layout, with service bindings reaching the Primary Worker's own script pointed at the App's name). The first per-Worker Commit that lands clears the legacy fields. No API request reaches this code. Every piece of it is marked `REGISTRY-COMPAT (ADR 0013)` in `src/`; remove it, and make `Deployed.default_script` required, once every Registry has been migrated. `tests/tailscale.rs` and `tests/commit_race.rs` cover the restore, the kept exposure, the rollback and the clearing.
+
 ## Open decision
 
 ADR 0007's Replacement can no longer happen from a stack. Changing a Worker's pinned `name` updates the Worker in place inside its fixed App: the Prefix stays, and the Worker's Durable Object namespaces move to the new script name, which celld keys them by. This is untested. We haven't decided whether to refuse the change at plan time or to accept it.
@@ -59,6 +63,6 @@ ADR 0007's Replacement can no longer happen from a stack. Changing a Worker's pi
 - A routed asset-only Worker ignores its bindings at runtime.
 - The coordinator's 5-minute wait for a root that never arrives is untested.
 - An interrupted destroy can leave an App behind.
-- A static Astro site (`output: "static"`) doesn't take the asset-only path: Astro's Cloudflare adapter still emits a server entry and the provider binds its session namespace, so it deploys as a Worker beside its assets, a Worker invocation per request (`test/stack/astro.test.ts`).
+- A static Astro site (`output: "static"`) deploys as a Website with a server module and a `SESSION` KV namespace, not as an assets-only Worker, so every request runs Worker code. `test/stack/astro.test.ts` asserts this.
 - An App whose Version organismd adopted from celld (its `deployed` cleared) is exposed nowhere until its next Commit. Before this change it was exposed under its own name.
 - An App still on a legacy record keeps its old exposure, but `GET /apps/{name}`, status and organismctl don't report it, since they report exposure only per Worker.

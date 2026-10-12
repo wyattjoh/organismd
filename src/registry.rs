@@ -96,7 +96,8 @@ pub struct Deployed {
     pub secrets: Option<CommitSecrets>,
     /// The script of the Worker that serves the Hosts naming no Worker,
     /// where every Worker deploys under its own script; `None` only in a
-    /// legacy record, whose Primary Worker deployed under the App's name.
+    /// legacy record, whose Primary Worker deployed under the App's name
+    /// (REGISTRY-COMPAT (ADR 0013): make it required once no record lacks it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_script: Option<String>,
 }

@@ -282,6 +282,15 @@ The same deploy drops the `Organism.App` row from the stack's state without touc
 
 A Worker Service the old App named differently from its Worker's script name now goes by the script name.
 
+Known gaps in 0.5 (see ADR 0013):
+
+- A routed Worker with assets serves them first and ignores `runWorkerFirst`.
+- A routed asset-only Worker ignores its bindings at runtime.
+- The 5-minute wait for a root of a multi-root App that never arrives is untested.
+- An interrupted destroy can leave an App behind.
+- A static Astro site (`output: "static"`) deploys as a Website with a server module and a `SESSION` KV namespace, not as an assets-only Worker, so every request runs Worker code.
+- Changing a Worker's pinned `name` updates it in place in its App, moving its Durable Object namespaces to the new script name; this is untested and may be refused in a later release.
+
 ## Console
 
 `packages/console` is a public, read-only console. Its `ConsoleLive` Durable Object consumes organismd's authenticated `GET /events` NDJSON stream and broadcasts redacted status and committed App configs over `/api/live` WebSockets. All viewers share one upstream connection; configs are fetched only when an App's committed Workers change. Browser reconnects receive complete snapshots and retain the last data with a reconnecting indicator.
