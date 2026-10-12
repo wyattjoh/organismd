@@ -106,6 +106,21 @@ export type ServiceView = {
 };
 
 /**
+ * The parts of `GET /status` the provider reads.
+ */
+export type Status = {
+  /**
+   * The Organism's id, derived from its bucket.
+   */
+  id: string;
+  /**
+   * The public endpoint: whether organismd runs it, and the domains a
+   * public hostname is one label under.
+   */
+  public?: { enabled: boolean; domains: string[] } | undefined;
+};
+
+/**
  * A client for one organismd.
  */
 export type Client = {
@@ -113,6 +128,10 @@ export type Client = {
    * The Organism's id, from `GET /status`.
    */
   organismId: () => Effect.Effect<string, OrganismApiError>;
+  /**
+   * The Organism's status, from `GET /status`.
+   */
+  status: () => Effect.Effect<Status, OrganismApiError>;
   /**
    * The App, or `undefined` when it doesn't exist.
    */
@@ -452,6 +471,8 @@ export const make = (
       request<{ id: string }>("GET", "/status", undefined).pipe(
         Effect.map((response) => response.body.id),
       ),
+    status: () =>
+      request<Status>("GET", "/status", undefined).pipe(Effect.map((response) => response.body)),
     getApp: (name) =>
       request<AppView>("GET", app(name), undefined, {
         accept: (status) => status === 200 || status === 404,
