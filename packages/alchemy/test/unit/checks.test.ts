@@ -808,6 +808,17 @@ describe("refuseUnsupported for Containers", () => {
     // An automatic share is organismd's to check.
     expect(await sweep([worker({}), box, app({})], bound(box))).toBeUndefined();
   });
+
+  test("refuses an instance type larger than a Worker's `organism.memoryMb`", async () => {
+    const box = container({ image, instanceType: "basic" });
+    expect(await sweep([worker({ organism: { memoryMb: 1024 } }), box], bound(box))).toContain(
+      "App of Worker Api: its Node has 1024 MB of memory (`organism.memoryMb`), but Container Box's instance type basic needs 1280 MB",
+    );
+    expect(
+      await sweep([worker({ organism: { memoryMb: 1280 } }), box], bound(box)),
+    ).toBeUndefined();
+    expect(await sweep([worker({}), box], bound(box))).toBeUndefined();
+  });
 });
 
 describe("refuseUnsupported", () => {

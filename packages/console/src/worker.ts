@@ -1,9 +1,9 @@
-// The console's Primary Worker routes live viewers to one Durable Object;
-// celld serves every other path from the built SPA in dist/.
+// The console's Worker routes live viewers to one Durable Object and serves
+// every other path from its SPA, the Vite Website it binds as `SITE`.
 import * as Cloudflare from "alchemy/Cloudflare";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
-import { HttpServerRequest } from "effect/http/HttpServerRequest";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import ConsoleLive from "./live.ts";
 
@@ -14,31 +14,41 @@ export default class Console extends Cloudflare.Worker<Console>()(
     // import behind it so profile storage and provider/build tooling never
     // enter celld, and cold starts use only the deployed env bindings.
     if (globalThis.__ALCHEMY_RUNTIME__) return { main: import.meta.url };
-    const { credentials } = yield* Effect.promise(() => import("@wyattjoh/organism-alchemy"));
+    const [{ credentials }, { default: Site }] = yield* Effect.promise(() =>
+      Promise.all([import("@wyattjoh/organism-alchemy"), import("./site.ts")]),
+    );
     const connection = yield* credentials().pipe(Effect.orDie);
     const url = yield* Config.String("ORGANISM_RUNTIME_URL").pipe(
       Config.withDefault(connection.url),
       Effect.orDie,
     );
+    // The App's name, pinned so it stays put; the stack test deploys
+    // another name its Organism lets reach the API.
+    const name = yield* Config.String("ORGANISM_CONSOLE_NAME").pipe(
+      Config.withDefault("console"),
+      Effect.orDie,
+    );
     return {
+      name,
       main: import.meta.url,
-      env: { ORGANISM_URL: url, ORGANISM_API_TOKEN: connection.token },
+      env: { ORGANISM_URL: url, ORGANISM_API_TOKEN: connection.token, SITE: yield* Site },
       compatibility: { date: "2026-09-01" },
-      assets: {
-        directory: "./dist",
-        notFoundHandling: "single-page-application" as const,
-        runWorkerFirst: ["/api/*"],
-      },
     };
   }),
   Effect.gen(function* () {
     const live = yield* ConsoleLive;
+    const env = yield* Cloudflare.Workers.WorkerEnvironment;
     return {
       fetch: Effect.gen(function* () {
-        const request = yield* HttpServerRequest;
+        const request = yield* HttpServerRequest.HttpServerRequest;
         const { pathname } = new URL(request.url, "http://localhost");
-        if (pathname !== "/api/live") {
+        if (pathname.startsWith("/api/") && pathname !== "/api/live") {
           return HttpServerResponse.jsonUnsafe({ error: "not found" }, { status: 404 });
+        }
+        if (pathname !== "/api/live") {
+          const site = env.SITE as { fetch: (request: Request) => Promise<Response> };
+          const forwarded = yield* HttpServerRequest.toWeb(request);
+          return HttpServerResponse.fromWeb(yield* Effect.promise(() => site.fetch(forwarded)));
         }
         if (request.method !== "GET" || request.headers.upgrade?.toLowerCase() !== "websocket") {
           return HttpServerResponse.text("WebSocket upgrade required", { status: 426 });

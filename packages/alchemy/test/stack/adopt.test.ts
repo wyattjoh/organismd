@@ -119,7 +119,7 @@ describe("an App created through Organism.App with a Co-hosted Worker", () => {
     "deploys with KV data and a Durable Object on each Worker",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = await appFor(shop.stage);
+      const app = await appFor(shop.stage, "Shop");
       expect(app).toBeDefined();
       name = app!.name;
       owner = app!.owner!;

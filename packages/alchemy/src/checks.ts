@@ -1322,31 +1322,55 @@ const containerClassRefusal = (stack: Declared, fqn: string) => {
 };
 
 /**
- * Why an App's Nodes can't run its Primary Worker's containers, or
- * `undefined` when they can or its memory isn't set: a Node counts each
- * running container's instance-type memory against its own limit, so an
- * explicit `memoryMb` must hold the largest instance type plus celld itself,
- * as organismd checks at Commit. An App on an automatic share is checked by
- * organismd alone, since only it knows the share.
+ * Why an App's Nodes can't run its Workers' containers, or `undefined` when
+ * they can or its memory isn't set: a Node counts each running container's
+ * instance-type memory against its own limit, so an explicit memory (an
+ * `Organism.App`'s `memoryMb`, or a component member's `organism.memoryMb`)
+ * must hold the largest instance type plus celld itself, as organismd checks
+ * at Commit. An App on an automatic share is checked by organismd alone,
+ * since only it knows the share.
  */
 const containerMemoryRefusal = Effect.fn(function* (stack: Declared) {
+  const apps: Array<{ label: string; setting: string; memoryMb: unknown; workers: string[] }> = [];
   for (const app of Object.values(stack.resources)) {
-    if (app.Type !== APP_TYPE) {
+    const worker = app.Type === APP_TYPE ? primaryWorkerOf(app) : undefined;
+    if (worker !== undefined) {
+      apps.push({
+        label: `App ${app.FQN}`,
+        setting: "memoryMb",
+        memoryMb: yield* resolveKnown(propsOf(app).memoryMb),
+        workers: [worker],
+      });
+    }
+  }
+  for (const component of componentsOf(stack)) {
+    let memoryMb: unknown;
+    for (const fqn of component.workers) {
+      const options = yield* resolveKnown(propsOf(stack.resources[fqn] ?? {}).organism);
+      memoryMb ??= isPlainData(options)
+        ? yield* resolveKnown((options as OrganismWorkerOptions).memoryMb)
+        : undefined;
+    }
+    apps.push({
+      label: componentLabel(component),
+      setting: "organism.memoryMb",
+      memoryMb,
+      workers: component.workers,
+    });
+  }
+  for (const { label, setting, memoryMb, workers } of apps) {
+    if (typeof memoryMb !== "number") {
       continue;
     }
-    const worker = primaryWorkerOf(app);
-    const memoryMb = yield* resolveKnown(propsOf(app).memoryMb);
-    if (worker === undefined || typeof memoryMb !== "number") {
-      continue;
-    }
-    for (const { resource: container } of containersOf(stack, worker)) {
+    const shown = setting === "memoryMb" ? "" : ` (\`${setting}\`)`;
+    for (const { resource: container } of workers.flatMap((fqn) => containersOf(stack, fqn))) {
       const instanceType = yield* resolveKnown(propsOf(container).instanceType);
       if (instanceType === UNRESOLVED) {
         continue;
       }
       const needed = neededMemoryMb(instanceType as string | undefined);
       if (needed !== undefined && memoryMb < needed) {
-        return `App ${app.FQN}: its Node has ${memoryMb} MB of memory, but Container ${container.LogicalId}'s instance type ${String(instanceType ?? "lite")} needs ${needed} MB: the instance type's memory plus ${NODE_HEADROOM_MB} MB for celld itself; raise \`memoryMb\` or pick a smaller \`instanceType\``;
+        return `${label}: its Node has ${memoryMb} MB of memory${shown}, but Container ${container.LogicalId}'s instance type ${String(instanceType ?? "lite")} needs ${needed} MB: the instance type's memory plus ${NODE_HEADROOM_MB} MB for celld itself; raise \`${setting}\` or pick a smaller \`instanceType\``;
       }
     }
   }

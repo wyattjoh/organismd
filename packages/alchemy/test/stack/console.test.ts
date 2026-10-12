@@ -1,5 +1,4 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync } from "node:fs";
 import path from "node:path";
 import * as Schema from "effect/Schema";
 import { ServerMessage } from "../../../console/src/messages.ts";
@@ -15,8 +14,10 @@ import {
 } from "./harness.ts";
 
 // Fixed, since the runner names it in `sandbox.apiApps` so its Node may
-// reach the API; each pass runs on an Organism of its own.
+// reach the API; each pass runs on an Organism of its own. The console
+// Worker reads it, as its pinned name, from the CLI's environment.
 const name = "console-live";
+process.env.ORGANISM_CONSOLE_NAME = name;
 const worker = path.resolve(import.meta.dirname, "../../../console/src/worker.ts");
 const site = stack({
   "alchemy.run.ts": `
@@ -27,15 +28,11 @@ import Console from ${JSON.stringify(worker)};
 export default Alchemy.Stack("ConsoleStreamTest", {
   providers: Organism.providers(), state: Organism.state(),
 }, Effect.gen(function* () {
-  const app = yield* Organism.App("ConsoleApp", {
-    name: ${JSON.stringify(name)}, worker: yield* Console,
-  });
-  return { name: app.name };
+  const worker = yield* Console;
+  return { name: Organism.attributesOf(worker).app };
 }));
 `,
 });
-mkdirSync(path.join(site.dir, "dist"));
-site.write("dist/index.html", "console fixture");
 afterAll(() => site.dispose(), DEPLOY_TIMEOUT);
 
 const connect = async () => {
@@ -82,10 +79,16 @@ const connect = async () => {
 };
 
 test(
-  "the console Durable Object streams public snapshots and App changes on its Node's port",
+  "the console serves its SPA, and its Durable Object streams public snapshots and App changes, on its Node's port",
   async () => {
     expectSuccess("deploy console", await site.deploy());
     expect((await fetchApp(name, "/api/live")).status).toBe(426);
+    // The Worker serves the SPA it binds, deep links included.
+    for (const route of ["/", "/apps/shop"]) {
+      const page = await fetchApp(name, route);
+      expect(page.status).toBe(200);
+      expect(page.body).toContain('<div id="root"></div>');
+    }
     const other = unique("console-other");
     const first = await connect();
     const second = await connect();
@@ -93,10 +96,9 @@ test(
       for (const client of [first, second]) {
         const message = await client.next((message) => message.type === "snapshot");
         if (message.type !== "snapshot") throw new Error("expected snapshot");
-        expect(message.workers[name]?.workers[0]?.config.durableObjects).toContainEqual({
-          name: "ConsoleLive",
-          class_name: "ConsoleLive",
-        });
+        expect(
+          message.workers[name]?.workers.flatMap((each) => each.config.durableObjects ?? []),
+        ).toContainEqual({ name: "ConsoleLive", class_name: "ConsoleLive" });
         const serialized = JSON.stringify(message);
         expect(serialized).not.toContain(process.env.ORGANISM_API_TOKEN!);
         expect(serialized).not.toContain('"managedBy"');

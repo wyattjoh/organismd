@@ -168,7 +168,7 @@ export default Alchemy.Stack(
   "OrganismTest",
   { providers: Organism.providers(), state: Alchemy.localState() },
   Effect.gen(function* () {
-    yield* Organism.App("Shop", { worker: yield* Api });
+    yield* Api;
   }),
 );
 `,

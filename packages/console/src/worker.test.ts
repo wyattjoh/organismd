@@ -17,12 +17,13 @@ test("the live Worker and Durable Object bundle into one celld-compatible module
       output: undefined,
     }),
   );
-  expect(built.artifact.module.name).toBe("entry.js");
-  expect(built.artifact.module.content).toContain("ConsoleLive");
-  expect(built.artifact.module.content).toContain("/api/live");
-  expect(built.artifact.module.content).toContain("before this isolate fetched its secrets");
+  const module = built.artifact.module!;
+  expect(module.name).toBe("entry.js");
+  expect(module.content).toContain("ConsoleLive");
+  expect(module.content).toContain("/api/live");
+  expect(module.content).toContain("before this isolate fetched its secrets");
   // celld rejects this Node API during module initialization. Deploy-time
   // credential/profile resolution must not pull build tooling into the Worker.
-  expect(built.artifact.module.content).not.toContain("createRequire");
-  expect(built.artifact.module.content).not.toContain("Organism: set ORGANISM_URL");
+  expect(module.content).not.toContain("createRequire");
+  expect(module.content).not.toContain("Organism: set ORGANISM_URL");
 }, 60_000);

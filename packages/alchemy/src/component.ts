@@ -491,6 +491,22 @@ const createOwnApp = Effect.fn(function* (
 });
 
 /**
+ * The App `app` when the Worker owns it, else `undefined`: a create whose
+ * response was lost leaves the Worker no attributes naming it, so a destroy
+ * finds it by the name it would have had.
+ */
+export const ownedApp = Effect.fn(function* (
+  client: Client.Client,
+  worker: { fqn: string; instanceId: string },
+  app: string,
+) {
+  const view = yield* client.getApp(app);
+  return view !== undefined && view.owner === (yield* ownerOf(worker.fqn, worker.instanceId))
+    ? app
+    : undefined;
+});
+
+/**
  * A root of a component Committing its App: its FQN and instance ID, and
  * its `organism` attribute from its last deploy.
  */
