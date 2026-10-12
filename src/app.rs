@@ -17,7 +17,7 @@ pub struct App {
     pub name: String,
     /// An opaque tag naming whoever created the App, such as an Alchemy
     /// resource, so a creator whose create response was lost can recognize
-    /// the App as its own. Set on create only.
+    /// the App as its own. Set on create, and changed only by a takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// The App's Node's memory limit, which sets celld's `CELLD_MAX_RSS_MB`.
@@ -102,6 +102,13 @@ pub struct Patch {
     pub public: Option<Option<AppPublic>>,
     #[serde(default)]
     pub worker_services: Option<Vec<String>>,
+    /// The App's owner. One other than its own takes the App over, which
+    /// needs `adopt`, a held Stack lease, and no other change.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Takes the App over for `owner` from whoever owns it now.
+    #[serde(default)]
+    pub adopt: bool,
 }
 
 /// Tells a field set to `null` (`Some(None)`) from an absent one (`None`).
@@ -114,7 +121,18 @@ where
 }
 
 impl Patch {
-    /// The App as it is once this change applies, not yet validated.
+    /// Whether the change sets anything but the owner.
+    pub fn changes_settings(&self) -> bool {
+        self.memory_mb.is_some()
+            || self.placement_weight.is_some()
+            || self.env.is_some()
+            || self.tailscale.is_some()
+            || self.public.is_some()
+            || self.worker_services.is_some()
+    }
+
+    /// The App as it is once this change applies, not yet validated. The
+    /// owner changes only through a takeover.
     pub fn apply(self, app: &App) -> App {
         App {
             name: app.name.clone(),
