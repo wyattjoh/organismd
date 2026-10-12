@@ -4,12 +4,14 @@ import path from "node:path";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import {
+  assetOnlyDeploy,
   type BuildInput,
   buildWorker,
   compatibility,
   plannedBuild,
   plannedModuleName,
   sourceInputHash,
+  withConfig,
   withSource,
 } from "../../src/build.ts";
 
@@ -39,8 +41,8 @@ describe("buildWorker", () => {
     "builds an ordinary Worker into one module with dynamic imports inlined",
     async () => {
       const built = await Effect.runPromise(buildWorker(input({ fqn: "Plain" })));
-      expect(built.artifact.module.name).toBe("entry.js");
-      expect(built.artifact.module.content).toContain("from a lazily imported module");
+      expect(built.artifact.module!.name).toBe("entry.js");
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
       expect(built.artifact.wasm).toEqual([]);
       expect(built.artifact.config).toEqual({
         compatibility_date: "2026-09-01",
@@ -58,7 +60,7 @@ describe("buildWorker", () => {
         const built = await Effect.runPromise(
           buildWorker(input({ fqn: `Named-${entryFileNames.replace(/\W/g, "_")}`, output })),
         );
-        expect(built.artifact.module.name).toBe(plannedModuleName(output)!);
+        expect(built.artifact.module!.name).toBe(plannedModuleName(output)!);
       }
       expect(plannedModuleName({ entryFileNames: "library/worker.js" })).toBe("worker.js");
       expect(plannedModuleName({ entryFileNames: "[name]-[hash].js" })).toBeUndefined();
@@ -79,8 +81,8 @@ describe("buildWorker", () => {
           }),
         ),
       );
-      expect(built.artifact.module.name).toBe("entry.js");
-      expect(built.artifact.module.content).toContain("from a lazily imported module");
+      expect(built.artifact.module!.name).toBe("entry.js");
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
     },
     BUILD_TIMEOUT,
   );
@@ -99,9 +101,9 @@ describe("buildWorker", () => {
           }),
         ),
       );
-      expect(built.artifact.module.content).toContain("Console live connection failed");
-      expect(built.artifact.module.content).not.toContain("createRequire");
-      expect(built.artifact.module.content).not.toContain("Organism: set ORGANISM_URL");
+      expect(built.artifact.module!.content).toContain("Console live connection failed");
+      expect(built.artifact.module!.content).not.toContain("createRequire");
+      expect(built.artifact.module!.content).not.toContain("Organism: set ORGANISM_URL");
     },
     BUILD_TIMEOUT,
   );
@@ -124,8 +126,8 @@ describe("buildWorker", () => {
             }),
           ),
         );
-        expect(built.artifact.module.content).toContain("before this isolate fetched its secrets");
-        expect(built.artifact.module.content).toContain("from a lazily imported module");
+        expect(built.artifact.module!.content).toContain("before this isolate fetched its secrets");
+        expect(built.artifact.module!.content).toContain("from a lazily imported module");
       },
       BUILD_TIMEOUT,
     );
@@ -170,8 +172,8 @@ describe("buildWorker", () => {
           ),
         );
         expect(built.artifact.config.triggers).toBeUndefined();
-        expect(built.artifact.module.content).toContain("__OrganismScheduled");
-        expect(built.artifact.module.content).toContain("from a lazily imported module");
+        expect(built.artifact.module!.content).toContain("__OrganismScheduled");
+        expect(built.artifact.module!.content).toContain("from a lazily imported module");
       },
       BUILD_TIMEOUT,
     );
@@ -233,7 +235,7 @@ describe("buildWorker", () => {
           }),
         ),
       );
-      const module = built.artifact.module.content;
+      const module = built.artifact.module!.content;
       expect(module).toContain("organism_unit_migrations");
       expect(module).toMatch(/export\s*\{[^}]*\bCounter\b/);
     },
@@ -253,8 +255,8 @@ describe("buildWorker", () => {
           }),
         ),
       );
-      expect(built.artifact.module.content).toContain("from a lazily imported module");
-      expect(built.artifact.module.content).not.toContain("import(");
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
+      expect(built.artifact.module!.content).not.toContain("import(");
       const client = readdirSync(path.join(built.assets!, "assets"));
       const script = client.find((file) => file.endsWith(".js"))!;
       const code = readFileSync(path.join(built.assets!, "assets", script), "utf8");
@@ -284,6 +286,94 @@ describe("buildWorker", () => {
   );
 
   test(
+    "builds a Vite SPA with no server output into an asset-only Worker",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "Spa",
+            main: undefined,
+            vite: { rootDir: fixture("vite-spa") },
+            env: { VITE_GREETING: "inlined at build time" },
+          }),
+        ),
+      );
+      expect(built.artifact.module).toBeUndefined();
+      expect(built.artifact.wasm).toEqual([]);
+      expect(readdirSync(built.assets!)).toContain("index.html");
+    },
+    VITE_TIMEOUT,
+  );
+
+  test(
+    "gives an asset-only Worker in a routed App an entry serving its assets",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "RoutedSpa",
+            main: undefined,
+            vite: { rootDir: fixture("vite-spa") },
+            assetsFirst: true,
+          }),
+        ),
+      );
+      expect(built.artifact.module?.content).toContain("env.ASSETS.fetch(request)");
+      expect(built.artifact.module?.content).not.toContain("import");
+    },
+    VITE_TIMEOUT,
+  );
+
+  test("builds a Worker with neither main nor vite into an asset-only Worker", async () => {
+    const built = await Effect.runPromise(buildWorker(input({ fqn: "Static", main: undefined })));
+    expect(built.artifact.module).toBeUndefined();
+  });
+
+  test(
+    "refuses `run_worker_first` on a Vite SPA, which runs no code",
+    async () => {
+      const exit = await Effect.runPromiseExit(
+        buildWorker(
+          input({
+            fqn: "SpaFirst",
+            main: undefined,
+            vite: { rootDir: fixture("vite-spa") },
+            runWorkerFirst: true,
+          }),
+        ),
+      );
+      expect(String(exit)).toContain(
+        "Worker SpaFirst serves only static assets, so `assets.runWorkerFirst` has no code to run first",
+      );
+    },
+    VITE_TIMEOUT,
+  );
+
+  test("deploys an asset-only Worker without its vars, keeping the digest a plan compares", async () => {
+    const built = withConfig(await Effect.runPromise(buildWorker(input({ main: undefined }))), {
+      vars: { VITE_GREETING: "inlined at build time" },
+    });
+    const deployed = await Effect.runPromise(assetOnlyDeploy("Static", built));
+    expect(deployed.artifact.config.vars).toBeUndefined();
+    expect(deployed.digest).toBe(built.digest);
+
+    const bound = withConfig(built, { kv_namespaces: [{ binding: "CACHE", id: "cache" }] });
+    expect(String(await Effect.runPromiseExit(assetOnlyDeploy("Static", bound)))).toContain(
+      "Worker Static serves only static assets, so it takes no bindings (kv_namespaces)",
+    );
+
+    const coded = await Effect.runPromise(buildWorker(input({ fqn: "Coded" })));
+    expect(await Effect.runPromise(assetOnlyDeploy("Coded", coded))).toBe(coded);
+  });
+
+  test("refuses crons on an asset-only Worker, which runs no code", async () => {
+    const exit = await Effect.runPromiseExit(
+      buildWorker(input({ fqn: "StaticCrons", main: undefined, crons: ["* * * * *"] })),
+    );
+    expect(String(exit)).toContain("Worker StaticCrons serves only static assets");
+  });
+
+  test(
     "builds an Astro Website's server output into one module beside its client assets",
     async () => {
       const site = input({
@@ -296,10 +386,10 @@ describe("buildWorker", () => {
         },
       });
       const built = await Effect.runPromise(buildWorker(site));
-      expect(built.artifact.module.content).toContain("from a lazily imported module");
+      expect(built.artifact.module!.content).toContain("from a lazily imported module");
       // Astro's island runtime, inlined as text for the client, keeps its own
       // `import(url)`; no import of another server file remains.
-      expect(built.artifact.module.content).not.toMatch(/\bimport\(\s*["'`]\.\.?\//);
+      expect(built.artifact.module!.content).not.toMatch(/\bimport\(\s*["'`]\.\.?\//);
       expect(readFileSync(path.join(built.assets!, "hello.txt"), "utf8")).toBe("a static file\n");
       expect(await Effect.runPromise(sourceInputHash(site))).toBe(
         await Effect.runPromise(sourceInputHash(site)),

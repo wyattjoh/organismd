@@ -6,7 +6,8 @@
 // reserved scheduled entrypoint. A Website's source (Vite, or a `source`
 // provider such as Astro's) builds server output of several files, so its
 // second pass is a full one: it collapses them into one module and applies
-// the env view and the reserved-export check there.
+// the env view and the reserved-export check there. A Worker with no server
+// output serves only its static assets.
 
 import { createHash } from "node:crypto";
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -84,6 +85,11 @@ export type BuildInput = {
    * binding, where celld serves no assets.
    */
   assetsFirst?: boolean | undefined;
+  /**
+   * Whether the Worker's `assets` config runs its code ahead of its assets
+   * (`runWorkerFirst`), which a Worker serving only assets can't.
+   */
+  runWorkerFirst?: boolean | undefined;
   /**
    * Cron triggers, deployed as celld's `triggers.crons`.
    */
@@ -304,6 +310,14 @@ const ASSETS_FIRST = `const assetsFirst = (handler) => {
       }
     : { ...handler, fetch: (request, env, ctx) => serve(env, request, () => handler.fetch(request, env, ctx)) };
 };`;
+
+/**
+ * The module of an asset-only Worker in a routed App, which the router
+ * reaches by service binding, where celld serves no assets: it answers every
+ * request from its assets, as celld would serve it alone. It imports
+ * nothing, so it needs no build.
+ */
+const ASSETS_ONLY = `export default { fetch: (request, env) => env.ASSETS.fetch(request) };\n`;
 
 /**
  * The specifier both passes import the Entry wrapper's runtime by. The
@@ -659,7 +673,8 @@ const withSourceServices = <A, E, R>(input: BuildInput, effect: Effect.Effect<A,
  * Builds the Worker's source through Alchemy's SourceProvider into `dir`,
  * with organism's plugins merged into a `main` Worker's `build` options, and
  * returns the output, the names its entry exports and the client assets a
- * source owns.
+ * source owns. A source that builds only client assets, such as a Vite SPA,
+ * has no `bundle`.
  */
 const buildSource = (input: BuildInput, dir: string) =>
   withSourceServices(
@@ -668,11 +683,6 @@ const buildSource = (input: BuildInput, dir: string) =>
       const exports: string[] = [];
       const { source, context } = yield* sourceOf(input, dir, exports);
       const built = yield* source.build(context);
-      if (built.bundle === undefined) {
-        return yield* new WorkerBuildError({
-          message: `Organism: Worker ${input.fqn} built no server module`,
-        });
-      }
       return {
         bundle: built.bundle,
         exports,
@@ -718,9 +728,11 @@ const writeServerOutput = (output: Bundle.BundleOutput, dir: string) => {
  * Builds the Worker into one JavaScript module plus wasm and returns it as an
  * Artifact. Its source builds through Alchemy's SourceProvider, and a second
  * pass wraps that output in the generated entry; a Website source's server
- * output, its entry first, collapses into that module there. Fails when the
- * output splits into several chunks or carries any other file, because
- * celld's `no_bundle` deploy takes exactly one module.
+ * output, its entry first, collapses into that module there. A Worker with
+ * no server output (no `main` and no Website source, or a Vite SPA) serves
+ * only its assets (see {@link assetOnly}). Fails when the output splits into
+ * several chunks or carries any other file, because celld's `no_bundle`
+ * deploy takes exactly one module.
  *
  * @param input - The Worker to build.
  * @returns An Effect producing the built Artifact and its digest.
@@ -734,7 +746,15 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
   mkdirSync(dir, { recursive: true });
 
   const website = isWebsite(input);
-  const built = yield* buildSource(input, sourceDir);
+  // A Worker with neither `main` nor a Website source has no source to
+  // build; its `assets` prop is all it serves.
+  const built =
+    input.main === undefined && !website
+      ? { bundle: undefined, exports: [], assets: undefined }
+      : yield* buildSource(input, sourceDir);
+  if (built.bundle === undefined) {
+    return yield* assetOnly(input, built.assets);
+  }
   // A Website source's output is its entry first, then the chunks and files
   // (such as server CSS) beside it; only the second pass's output is held to
   // one module.
@@ -798,6 +818,68 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
   };
   return { artifact, digest: digestOf(artifact), assets: built.assets } satisfies Built;
 });
+
+/**
+ * A Worker with no server module, which serves only its static assets:
+ * alone, celld serves it as an asset-only project, with no module at all,
+ * and in a routed App it gets {@link ASSETS_ONLY}. It runs no code of its
+ * own, so crons and `runWorkerFirst` are refused, as celld refuses them.
+ */
+const assetOnly = (input: BuildInput, assets: string | undefined) => {
+  const refused =
+    input.crons.length > 0
+      ? "it has no code for its crons to run; remove its crons"
+      : input.runWorkerFirst === true
+        ? "`assets.runWorkerFirst` has no code to run first; remove it"
+        : undefined;
+  if (refused !== undefined) {
+    return Effect.fail(
+      new WorkerBuildError({
+        message: `Organism: Worker ${input.fqn} serves only static assets, so ${refused} or give it a server entry`,
+      }),
+    );
+  }
+  const artifact: Artifact = {
+    ...(input.assetsFirst === true ? { module: { name: "entry.js", content: ASSETS_ONLY } } : {}),
+    wasm: [],
+    config: celldConfig(input),
+  };
+  return Effect.succeed({ artifact, digest: digestOf(artifact), assets } satisfies Built);
+};
+
+/**
+ * The keys of an asset-only Worker's celld config that bind nothing.
+ */
+const ASSET_ONLY_KEYS = ["compatibility_date", "compatibility_flags", "assets", "vars"];
+
+/**
+ * The built Worker as celld deploys it, once its bindings and env are in
+ * its config: unchanged unless it has no module, when celld serves it as an
+ * asset-only project, which takes no bindings or vars. Its env values reach
+ * only its build (a Vite SPA inlines its `VITE_` ones into its client
+ * bundle), so its vars are left out, while its digest, which a plan
+ * compares without building, keeps covering them. Any other binding is
+ * refused.
+ *
+ * @param fqn - The Worker's FQN.
+ * @param built - The Worker with its bindings, env and assets.
+ * @returns An Effect producing the Worker to stage.
+ */
+export const assetOnlyDeploy = (fqn: string, built: Built) => {
+  if (built.artifact.module !== undefined) {
+    return Effect.succeed(built);
+  }
+  const { vars: _vars, ...config } = built.artifact.config;
+  const bindings = Object.keys(config).filter((key) => !ASSET_ONLY_KEYS.includes(key));
+  if (bindings.length > 0) {
+    return Effect.fail(
+      new WorkerBuildError({
+        message: `Organism: Worker ${fqn} serves only static assets, so it takes no bindings (${bindings.join(", ")}); remove them or give it a server entry`,
+      }),
+    );
+  }
+  return Effect.succeed({ ...built, artifact: { ...built.artifact, config } } satisfies Built);
+};
 
 /**
  * The celld config every build of the Worker starts from.

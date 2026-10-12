@@ -3,6 +3,7 @@
 // unchanged. Live mode talks to organismd; local mode (`alchemy dev`)
 // delegates to Alchemy's stock workerd providers.
 import * as Cloudflare from "alchemy/Cloudflare";
+import * as Command from "alchemy/Command";
 import * as ProviderLayer from "alchemy/Local/ProviderLayer";
 import * as Provider from "alchemy/Provider";
 import * as Effect from "effect/Effect";
@@ -127,6 +128,9 @@ export const providers = () =>
       ),
     ),
     Layer.provide(OrganismAuth),
+    // `Cloudflare.Website.StaticSite` runs its build command through a
+    // `Command.Build`, as in Alchemy's own collection.
+    Layer.provideMerge(Command.providers()),
     // Provider methods run against the stack's context, not this layer's
     // build context, so the environment must be merged into the output.
     Layer.provideMerge(PlaceholderCloudflareEnvironment),
