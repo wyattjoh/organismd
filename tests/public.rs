@@ -58,6 +58,123 @@ fn a_public_hostname_needs_the_public_config() {
     // Clearing what isn't set needs no config.
     let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "public": null })));
     assert_eq!(status, 200, "{body}");
+    // Nor may a Worker have one.
+    let web = daemon.stage(harness::greeter("web"));
+    refused(
+        &daemon,
+        "POST",
+        "/apps/shop/commit",
+        json!({
+            "workers": [member(&web, "web", &["web.example.com"])],
+            "defaultScript": "web",
+        }),
+        400,
+        "public hostnames are not enabled",
+    );
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(status["public"]["domains"], json!([]), "{status}");
+}
+
+/// One Worker of a Commit of `workers`, with `hostnames` as its public
+/// hostnames.
+fn member(artifact: &str, script: &str, hostnames: &[&str]) -> Value {
+    json!({
+        "artifact": artifact,
+        "script": script,
+        "service": null,
+        "public": { "hostnames": hostnames },
+    })
+}
+
+#[test]
+fn each_worker_takes_public_hostnames_no_other_app_holds() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let fakes = FakePublic::default();
+    let daemon = harness.daemon_with(&bucket, public(&fakes));
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(
+        status["public"]["domains"],
+        json!(["example.com", "apps.example.net"]),
+        "{status}"
+    );
+
+    let blog = daemon.create_app_with(json!({ "name": "blog", "public": {} }));
+    let shop = daemon.create_app("shop");
+    let api = daemon.stage(harness::greeter("api"));
+    let web = daemon.stage(harness::greeter("web"));
+    let commit = |workers: Value| {
+        let request = json!({ "workers": workers, "defaultScript": "web" });
+        daemon.request("POST", "/apps/shop/commit", Some(request))
+    };
+
+    // Each Worker's hostnames route to the App's Node.
+    let (status, body) = commit(json!([
+        member(&api, "api", &["api.apps.example.net"]),
+        member(&web, "web", &["Web.Example.com.", "www.example.com"]),
+    ]));
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    routed(
+        &daemon,
+        &[
+            ("blog.example.com", port(&blog)),
+            ("api.apps.example.net", port(&shop)),
+            ("web.example.com", port(&shop)),
+            ("www.example.com", port(&shop)),
+        ],
+    );
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(
+        view["workers"][1]["public"],
+        json!({
+            "hostnames": ["web.example.com", "www.example.com"],
+            "urls": ["https://web.example.com", "https://www.example.com"],
+        }),
+        "{view}"
+    );
+
+    // A hostname another App holds, outside the domains, or listed twice
+    // is refused, and changes nothing.
+    for (hostnames, code, says) in [
+        (
+            &["blog.example.com"][..],
+            409,
+            "blog.example.com is a public hostname of App blog",
+        ),
+        (&["web.example.org"], 400, "public.hostnames: "),
+        (&["a.web.example.com"], 400, "public.hostnames: "),
+        (
+            &["api.apps.example.net"],
+            400,
+            "api.apps.example.net is listed twice",
+        ),
+    ] {
+        let (status, body) = commit(json!([
+            member(&api, "api", &["api.apps.example.net"]),
+            member(&web, "web", hostnames),
+        ]));
+        assert_eq!(status, code, "{hostnames:?}: {body}");
+        assert!(body.to_string().contains(says), "{hostnames:?}: {body}");
+    }
+    refused(
+        &daemon,
+        "POST",
+        "/apps",
+        json!({ "name": "store", "public": { "hostname": "www.example.com" } }),
+        409,
+        "www.example.com is the public hostname of App shop",
+    );
+
+    // A hostname a Commit drops loses its route.
+    let (status, body) = commit(json!([member(&web, "web", &["web.example.com"])]));
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    routed(
+        &daemon,
+        &[
+            ("blog.example.com", port(&blog)),
+            ("web.example.com", port(&shop)),
+        ],
+    );
 }
 
 #[test]
@@ -319,5 +436,59 @@ fn refuses_a_tunnel_token_others_can_read() {
     assert!(
         bucket.get("_organism/lease.json").is_none(),
         "the lease was never taken"
+    );
+}
+
+#[test]
+fn a_commit_drops_hostnames_before_it_deploys_and_adds_them_after() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let fakes = FakePublic::default();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..public(&fakes)
+        },
+    );
+    let shop = daemon.create_app("shop");
+    let web = daemon.stage(harness::greeter("web"));
+    let commit = |hostnames: &[&str]| {
+        let request = json!({
+            "workers": [member(&web, "web", hostnames)],
+            "defaultScript": "web",
+        });
+        daemon.request("POST", "/apps/shop/commit", Some(request))
+    };
+    let (status, body) = commit(&["old.example.com", "kept.example.com"]);
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    routed(
+        &daemon,
+        &[
+            ("old.example.com", port(&shop)),
+            ("kept.example.com", port(&shop)),
+        ],
+    );
+
+    // While the Commit deploys, the hostname it drops is gone and the one
+    // it adds isn't there yet.
+    proxy.hold_matching("shop/deploy/web/current.json");
+    std::thread::scope(|scope| {
+        let committing = scope.spawn(|| commit(&["kept.example.com", "new.example.com"]));
+        wait_until("the Commit's deploy", ROUTE_TIMEOUT, || {
+            proxy.holding().then_some(())
+        });
+        routed(&daemon, &[("kept.example.com", port(&shop))]);
+        proxy.forward_held();
+        let (status, body) = committing.join().unwrap();
+        assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    });
+    routed(
+        &daemon,
+        &[
+            ("kept.example.com", port(&shop)),
+            ("new.example.com", port(&shop)),
+        ],
     );
 }
