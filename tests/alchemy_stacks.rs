@@ -166,7 +166,13 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
     if tailscale {
         command
             .env("ORGANISM_TEST_TAILSCALE_API", &tailscale_api.url)
-            .env("ORGANISM_TEST_TAILSCALE_TOKEN", ACCESS_TOKEN);
+            .env("ORGANISM_TEST_TAILSCALE_TOKEN", ACCESS_TOKEN)
+            // Where organismd writes Pingap's config, so a stack test can
+            // read the public routes it keeps.
+            .env(
+                "ORGANISM_TEST_PINGAP_DIR",
+                daemon.data_dir.join("public/pingap"),
+            );
     } else {
         command.env("ORGANISM_TEST_TAILSCALE", "off");
     }

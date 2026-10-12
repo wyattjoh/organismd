@@ -43,6 +43,11 @@ export type OwnApp = {
    */
   service?: AppService | undefined;
   /**
+   * The Worker's public hostnames that Commit gave it (`domain`), and their
+   * URLs, absent when it gave none.
+   */
+  public?: { hostnames: string[]; urls: string[] } | undefined;
+  /**
    * The Worker's Artifact the App last Committed.
    */
   artifact: string | undefined;
@@ -71,14 +76,59 @@ export const workersDevOf = (props: Pick<Cloudflare.WorkerProps, "workersDev">) 
     : props.workersDev !== false;
 
 /**
+ * The Worker's public hostnames: Cloudflare's `domain` name, then its
+ * aliases, each normalized as organismd normalizes it (lowercased, without a
+ * trailing dot) and listed once.
+ */
+export const hostnamesOf = (domain: Cloudflare.WorkerProps["domain"]): string[] => {
+  if (domain === undefined || domain === null) {
+    return [];
+  }
+  const named = typeof domain === "string" ? [domain] : [domain.name, ...(domain.aliases ?? [])];
+  return [...new Set(named.map((hostname) => hostname.toLowerCase().replace(/\.$/, "")))];
+};
+
+/**
+ * Why the Organism `status` describes can't serve `hostnames`, or
+ * `undefined` when it can: each must be exactly one label under one of its
+ * public domains, which their wildcard DNS records and certificates cover.
+ */
+export const hostnamesRefusal = (
+  hostnames: readonly string[],
+  status: Pick<Client.Status, "public">,
+): string | undefined => {
+  if (hostnames.length === 0) {
+    return undefined;
+  }
+  const domains = status.public?.enabled === true ? status.public.domains : [];
+  if (domains.length === 0) {
+    return "`domain` needs the Organism's public endpoint, which it doesn't run; remove `domain` or configure organismd's `public` section";
+  }
+  // organismd's domains have at least two labels, so a hostname without a
+  // dot, which this reads as its own parent, is under none of them.
+  const outside = hostnames.find(
+    (hostname) => !domains.includes(hostname.slice(hostname.indexOf(".") + 1)),
+  );
+  return outside === undefined
+    ? undefined
+    : `\`domain\`: ${outside} is not one label under a public domain of this Organism (${domains.join(", ")})`;
+};
+
+const sameHostnames = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((hostname, index) => hostname === b[index]);
+
+/**
  * Whether the Worker's own App needs a Commit for its exposure or a token
  * cleanup, beside any change to its Artifact.
  */
 export const ownAppChanged = (
-  props: Pick<Cloudflare.WorkerProps, "workersDev">,
+  props: Pick<Cloudflare.WorkerProps, "workersDev" | "domain">,
   previous: OwnApp | undefined,
 ) =>
-  previous === undefined || previous.workersDev !== workersDevOf(props) || previous.revokePending;
+  previous === undefined ||
+  previous.workersDev !== workersDevOf(props) ||
+  !sameHostnames(previous.public?.hostnames ?? [], hostnamesOf(props.domain)) ||
+  previous.revokePending;
 
 /**
  * What the App last Committed, as {@link commitWorkers} reads it.
@@ -112,9 +162,10 @@ const DEFAULT_CONFIG: Config = {
  * @param client - The organismd client.
  * @param worker - The Worker's logical ID, FQN, instance ID, script name,
  *   staged Artifact (unknown while it waits on a Container's settings),
- *   Brokered secrets and `workersDev`.
+ *   Brokered secrets, `workersDev` and public hostnames ({@link hostnamesOf}).
  * @param previous - The Worker's `organism` attribute from its last deploy.
- * @returns The Worker's new `organism` attribute, its `url` and its `urls`.
+ * @returns The Worker's new `organism` attribute, its `url`, `urls` and
+ *   `domain`.
  */
 export const deployOwnApp = Effect.fn("Organism.deployOwnApp")(function* (
   client: Client.Client,
@@ -126,6 +177,7 @@ export const deployOwnApp = Effect.fn("Organism.deployOwnApp")(function* (
     artifact: string | undefined;
     secrets: Record<string, string>;
     workersDev: boolean;
+    hostnames: string[];
   },
   previous: OwnApp | undefined,
 ) {
@@ -143,20 +195,24 @@ export const deployOwnApp = Effect.fn("Organism.deployOwnApp")(function* (
           artifact: worker.artifact,
           script: worker.script,
           service: worker.workersDev ? {} : null,
-          public: null,
+          public: worker.hostnames.length === 0 ? null : { hostnames: worker.hostnames },
         },
       ],
       secrets: worker.secrets,
       defaultScript: worker.script,
-      exposureChanged: previous !== undefined && previous.workersDev !== worker.workersDev,
+      exposureChanged:
+        previous !== undefined &&
+        (previous.workersDev !== worker.workersDev ||
+          !sameHostnames(previous.public?.hostnames ?? [], worker.hostnames)),
     },
     previous === undefined ? undefined : committedOf(previous),
     // A first Commit that fails leaves no App behind, so a retry can create
     // it again under the same name.
     created ? client.deleteApp(app).pipe(Effect.ignore) : Effect.void,
   );
-  const serviceIn = (view: Client.AppView | undefined) =>
-    oneServiceOf(view?.workers?.find((own) => own.script === worker.script)?.service);
+  const ownIn = (view: Client.AppView | undefined) =>
+    view?.workers?.find((own) => own.script === worker.script);
+  const serviceIn = (view: Client.AppView | undefined) => oneServiceOf(ownIn(view)?.service);
   const view = yield* settledView(client, app, (view) => {
     const service = serviceIn(view);
     return service === undefined ? [] : [service];
@@ -168,18 +224,36 @@ export const deployOwnApp = Effect.fn("Organism.deployOwnApp")(function* (
   }
   const port = view?.port;
   const loopback = port === undefined ? undefined : `http://127.0.0.1:${port}`;
-  const urls = [service?.url, loopback].filter((url) => url !== undefined);
+  // A Worker still waiting on a Container's settings Committed nothing.
+  const waiting = worker.artifact === undefined;
+  const hostnames = waiting ? (previous?.public?.hostnames ?? []) : worker.hostnames;
+  const endpoint =
+    hostnames.length === 0
+      ? undefined
+      : {
+          hostnames,
+          urls: ownIn(view)?.public?.urls ?? hostnames.map((hostname) => `https://${hostname}`),
+        };
+  const urls = [...(endpoint?.urls ?? []), service?.url, loopback].filter(
+    (url) => url !== undefined,
+  );
   const own: OwnApp = {
     app,
     anchor: true,
     version: committed.version,
     port,
     service,
+    public: endpoint,
     artifact: committed.artifact,
-    // A Worker still waiting on a Container's settings Committed nothing.
-    workersDev: worker.artifact === undefined ? previous?.workersDev : worker.workersDev,
+    workersDev: waiting ? previous?.workersDev : worker.workersDev,
     secrets: committed.secrets,
     revokePending: committed.revokePending,
   };
-  return { organism: own, url: urls[0], urls };
+  const [name, ...aliases] = hostnames;
+  return {
+    organism: own,
+    url: urls[0],
+    urls,
+    domain: name === undefined ? undefined : { name, aliases, redirects: [] },
+  };
 });

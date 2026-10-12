@@ -10,16 +10,23 @@ import {
   attributes,
   expectSuccess,
   fetchApp,
+  fetchHost,
   keys,
+  pingapRoutes,
   pollUntil,
   stack,
   tailscaleEnabled,
   tailscaleService,
+  unique,
   workerSource,
 } from "./harness.ts";
 
 // The fake tailscaled's MagicDNS suffix.
 const SUFFIX = "fake-tailnet.ts.net";
+
+// The domain the runner's first pass serves public hostnames under; its
+// second pass has no public endpoint.
+const DOMAIN = "example.test";
 
 /**
  * The source of an `alchemy.run.ts` that only yields the Worker `Web`, with
@@ -150,3 +157,106 @@ test(
   },
   DEPLOY_TIMEOUT,
 );
+
+describe("a lone Worker with a domain", () => {
+  const label = unique("dom");
+  const name = `${label}.${DOMAIN}`;
+  const alias = `${label}-www.${DOMAIN}`;
+  const domain = `domain: { name: ${JSON.stringify(name)}, aliases: [${JSON.stringify(alias)}] },`;
+  const web = stack({
+    "alchemy.run.ts": loneSource(domain),
+    "worker.ts": workerSource("public"),
+  });
+  afterAll(() => web.dispose(), DEPLOY_TIMEOUT);
+
+  if (!tailscaleEnabled) {
+    test(
+      "is refused at plan time on an Organism without a public endpoint",
+      async () => {
+        const run = await web.plan();
+        expect(run.exitCode).not.toBe(0);
+        expect(run.output).toContain(
+          "Worker Web: `domain` needs the Organism's public endpoint, which it doesn't run",
+        );
+      },
+      DEPLOY_TIMEOUT,
+    );
+    return;
+  }
+
+  let app = "";
+
+  test(
+    "is served on each hostname, which comes first in its urls",
+    async () => {
+      expectSuccess("alchemy deploy", await web.deploy());
+      app = (await attributes(web.stage, "Web")).workerName;
+      const view = (await api("GET", `/apps/${app}`)).body;
+      expect(view.workers.map((worker: any) => worker.public?.hostnames)).toEqual([[name, alias]]);
+      const attrs = await attributes(web.stage, "Web");
+      expect(attrs.url).toBe(`https://${name}`);
+      expect(attrs.urls).toEqual([
+        `https://${name}`,
+        `https://${alias}`,
+        `https://${app}.${SUFFIX}`,
+        `http://127.0.0.1:${view.port}`,
+      ]);
+      expect(attrs.domain).toEqual({ name, aliases: [alias], redirects: [] });
+      expect((await outputs(web.stage)).url).toBe(`https://${name}`);
+      // Pingap routes each hostname to the App's Node, which serves it.
+      const routes = await pollUntil(
+        async () => pingapRoutes(),
+        (routes) => routes[name] !== undefined && routes[alias] !== undefined,
+        { timeoutMs: 30_000, intervalMs: 250 },
+      );
+      for (const hostname of [name, alias]) {
+        expect(routes[hostname]).toBe(`127.0.0.1:${view.port}`);
+        expect(await fetchHost(app, hostname)).toEqual({ status: 200, body: "public" });
+      }
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "plans no change when nothing changed",
+    async () => {
+      const plan = await web.plan();
+      expectSuccess("alchemy plan", plan);
+      expect(plan.output).toContain("Plan: no changes");
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "drops an alias it no longer names",
+    async () => {
+      web.write("alchemy.run.ts", loneSource(`domain: ${JSON.stringify(name)},`));
+      expectSuccess("alchemy deploy", await web.deploy());
+      const view = (await api("GET", `/apps/${app}`)).body;
+      expect(view.workers.map((worker: any) => worker.public?.hostnames)).toEqual([[name]]);
+      const attrs = await attributes(web.stage, "Web");
+      expect(attrs.urls[0]).toBe(`https://${name}`);
+      expect(attrs.urls).not.toContain(`https://${alias}`);
+      const routes = await pollUntil(
+        async () => pingapRoutes(),
+        (routes) => routes[alias] === undefined,
+        { timeoutMs: 30_000, intervalMs: 250 },
+      );
+      expect(routes[name]).toBe(`127.0.0.1:${view.port}`);
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "refuses a hostname that isn't one label under a public domain at plan time",
+    async () => {
+      web.write("alchemy.run.ts", loneSource(`domain: "shop.example.com",`));
+      const run = await web.plan();
+      expect(run.exitCode).not.toBe(0);
+      expect(run.output).toContain(
+        "Worker Web: `domain`: shop.example.com is not one label under a public domain of this Organism (example.test)",
+      );
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
