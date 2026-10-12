@@ -4,6 +4,7 @@
 // binding) is lowered into a plain var holding it, which a `VITE_`-prefixed
 // key inlines into a client bundle as on Cloudflare.
 import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
 import { type BindingRow, itemsOf } from "./bindings.ts";
 import type * as Client from "./client.ts";
 
@@ -46,23 +47,21 @@ export const selfUrlNames = (rows: readonly BindingRow[]) => [
 ];
 
 /**
- * The Worker's props without the `Worker.URL` values in its `env`, which
- * its binding data carries as `self_url` bindings. Each is an Effect, which
- * Alchemy reads as a value the plan hasn't resolved.
+ * The Worker's props without the Effects in its `env`: `Worker.URL` values
+ * and resources (a bucket, another Worker), which its binding data carries
+ * as bindings. Alchemy reads an Effect as a value the plan hasn't resolved.
  *
  * @param props - The Worker's props.
- * @returns The props, unchanged when their `env` binds no `Worker.URL`.
+ * @returns The props, unchanged when their `env` holds no Effect.
  */
-export const withoutSelfUrls = <P extends Pick<Cloudflare.WorkerProps, "env">>(props: P): P => {
+export const withoutEnvEffects = <P extends Pick<Cloudflare.WorkerProps, "env">>(props: P): P => {
   const env = props.env as Record<string, unknown> | undefined;
-  if (env === undefined || !Object.values(env).some(Cloudflare.isSelfUrl)) {
+  if (env === undefined || !Object.values(env).some(Effect.isEffect)) {
     return props;
   }
   return {
     ...props,
-    env: Object.fromEntries(
-      Object.entries(env).filter(([, value]) => !Cloudflare.isSelfUrl(value)),
-    ),
+    env: Object.fromEntries(Object.entries(env).filter(([, value]) => !Effect.isEffect(value))),
   };
 };
 

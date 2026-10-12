@@ -3,7 +3,7 @@
 // a developer or an end user would: the Alchemy CLI's outcome, the API, HTTP
 // to an App's Node on the public port organismd reports, and the bucket.
 
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { S3Client } from "bun";
@@ -66,6 +66,22 @@ export const DEPLOY_TIMEOUT = 240_000;
  */
 export const fixture = (file: string) =>
   readFileSync(path.join(import.meta.dirname, "fixtures", file), "utf8");
+
+/**
+ * Every file of the stack-test fixture directory `dir`, by its path in it,
+ * for a stack whose project spans several files, such as a Vite Website.
+ */
+export const fixtureFiles = (dir: string): Record<string, string> => {
+  const root = path.join(import.meta.dirname, "fixtures", dir);
+  return Object.fromEntries(
+    readdirSync(root, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => {
+        const file = path.join(entry.parentPath, entry.name);
+        return [path.relative(root, file), readFileSync(file, "utf8")];
+      }),
+  );
+};
 
 /**
  * Calls `probe` every `intervalMs` until `done` accepts what it returns or
@@ -484,7 +500,10 @@ const killTree = (pid: number) => {
 export const stack = (files: Record<string, string>, stage = unique("t")): Stack => {
   const dir = path.join(STACKS_DIR, unique(stage));
   mkdirSync(path.join(dir, "home"), { recursive: true });
-  const write = (file: string, content: string) => writeFileSync(path.join(dir, file), content);
+  const write = (file: string, content: string) => {
+    mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    writeFileSync(path.join(dir, file), content);
+  };
   for (const [file, content] of Object.entries(files)) {
     write(file, content);
   }

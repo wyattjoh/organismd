@@ -1,8 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { type BuildInput, buildWorker, compatibility, plannedModuleName } from "../../src/build.ts";
+import {
+  type BuildInput,
+  buildWorker,
+  compatibility,
+  plannedBuild,
+  plannedModuleName,
+  sourceInputHash,
+  withSource,
+} from "../../src/build.ts";
 
 const fixture = (file: string) => path.join(import.meta.dirname, "fixtures", file);
 
@@ -22,6 +31,8 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
 
 // Building an Effect-native Worker bundles effect and alchemy's runtime.
 const BUILD_TIMEOUT = 60_000;
+// A Vite build runs Vite in a child process for the client and the server.
+const VITE_TIMEOUT = 120_000;
 
 describe("buildWorker", () => {
   test(
@@ -227,6 +238,49 @@ describe("buildWorker", () => {
       expect(module).toMatch(/export\s*\{[^}]*\bCounter\b/);
     },
     BUILD_TIMEOUT,
+  );
+
+  test(
+    "builds a Vite Website's server output into one module beside its client assets",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "Site",
+            main: undefined,
+            vite: { rootDir: fixture("vite-site"), main: "./src/worker.ts" },
+            env: { VITE_GREETING: "inlined at build time", GREETING: "server only" },
+          }),
+        ),
+      );
+      expect(built.artifact.module.content).toContain("from a lazily imported module");
+      expect(built.artifact.module.content).not.toContain("import(");
+      const client = readdirSync(path.join(built.assets!, "assets"));
+      const script = client.find((file) => file.endsWith(".js"))!;
+      const code = readFileSync(path.join(built.assets!, "assets", script), "utf8");
+      expect(code).toContain("inlined at build time");
+      expect(code).not.toContain("server only");
+    },
+    VITE_TIMEOUT,
+  );
+
+  test(
+    "knows a Vite Website's digest from its source's input digest without building",
+    async () => {
+      const site = input({
+        fqn: "PlannedSite",
+        main: undefined,
+        vite: { rootDir: fixture("vite-site"), main: "./src/worker.ts" },
+      });
+      const built = withSource(await Effect.runPromise(buildWorker(site)), "input-a");
+      expect(withSource(plannedBuild(site), "input-a").digest).toBe(built.digest);
+      expect(withSource(plannedBuild(site), "input-b").digest).not.toBe(built.digest);
+      expect(await Effect.runPromise(sourceInputHash(site))).toBe(
+        await Effect.runPromise(sourceInputHash(site)),
+      );
+      expect(await Effect.runPromise(sourceInputHash(input({})))).toBeUndefined();
+    },
+    VITE_TIMEOUT,
   );
 
   test("the digest follows the content", async () => {
