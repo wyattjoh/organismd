@@ -9,6 +9,8 @@ import {
   ORGANISM,
   api,
   attributes,
+  commits,
+  countingProxy,
   expectSuccess,
   keys,
   nodeAddress,
@@ -20,6 +22,9 @@ import {
 
 // The daemon's default service tags.
 const DEFAULT_TAGS = ["tag:organism-svc"];
+
+// The MagicDNS suffix the fake tailnet reports.
+const SUFFIX = "fake-tailnet.ts.net";
 
 /**
  * The source of an `alchemy.run.ts` declaring `body`, a Worker `Api` that
@@ -91,6 +96,15 @@ describe("a Worker binding another", () => {
   let greeter = "";
   // The callee's Artifact as the App last Committed it.
   let committed = "";
+  /**
+   * The callee's own URL: its Service's with Tailscale, none without, since
+   * the Node's loopback URL serves the anchor.
+   */
+  const expectGreeterUrl = async () => {
+    const attrs = await attributes(shop.stage, "Greeter");
+    expect(attrs.url).toBe(tailscaleEnabled ? `https://${greeter}.${SUFFIX}` : undefined);
+    expect(attrs.urls).toEqual(tailscaleEnabled ? [`https://${greeter}.${SUFFIX}`] : []);
+  };
   const greeterArtifact = async () =>
     (await api("GET", `/apps/${name}`)).body.workers.find(
       (worker: any) => worker.script === greeter,
@@ -130,6 +144,8 @@ describe("a Worker binding another", () => {
       expect(await fetchAs(name, "elsewhere.example", "/greet")).toBe(
         "api: hello elsewhere.example",
       );
+      // The callee reconciled before its App existed.
+      await expectGreeterUrl();
     },
     DEPLOY_TIMEOUT,
   );
@@ -140,6 +156,15 @@ describe("a Worker binding another", () => {
       const plan = await shop.plan();
       expectSuccess("alchemy plan", plan);
       expect(plan.output).toContain("Plan: no changes");
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "keeps the callee's URL through a deploy that changes nothing",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      await expectGreeterUrl();
     },
     DEPLOY_TIMEOUT,
   );
@@ -200,6 +225,79 @@ describe("a Worker binding another", () => {
       expectSuccess("alchemy destroy", await shop.destroy());
       expect((await api("GET", `/apps/${name}`)).status).toBe(404);
       expect(await keys(name)).toBeEmpty();
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("a new callee bound into an App", () => {
+  /**
+   * The source of an `alchemy.run.ts` declaring a Worker `Api` that binds
+   * the Worker `Greeter` and, with `mailer`, a Worker `Mailer` too.
+   */
+  const source = ({ mailer }: { mailer: boolean }) => `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "alchemy/Cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+    });
+    ${
+      mailer
+        ? `const mailer = yield* Cloudflare.Worker("Mailer", {
+      main: "./mailer.js",
+      compatibility: { date: "2026-09-01" },
+    });`
+        : ""
+    }
+    yield* Cloudflare.Worker("Api", {
+      main: "./api.js",
+      compatibility: { date: "2026-09-01" },
+      env: { GREETER: greeter${mailer ? ", MAILER: mailer" : ""} },
+    });
+    return {};
+  }),
+);
+`;
+  const shop = stack({
+    "alchemy.run.ts": source({ mailer: false }),
+    "api.js": API,
+    "greeter.js": greeterSource("hello"),
+    "mailer.js": greeterSource("mail"),
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "Commits the App once with the callee its deploy creates",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const name = (await attributes(shop.stage, "Api")).workerName;
+      shop.write("alchemy.run.ts", source({ mailer: true }));
+      const proxy = countingProxy();
+      try {
+        expectSuccess("alchemy deploy", await shop.deploy(proxy.env));
+        expect(proxy.count(commits)).toBe(1);
+      } finally {
+        proxy.stop();
+      }
+      const mailer = (await attributes(shop.stage, "Mailer")).workerName;
+      expect((await api("GET", `/apps/${mailer}`)).status).toBe(404);
+      expect(
+        (await api("GET", `/apps/${name}`)).body.workers.map((worker: any) => worker.script),
+      ).toContain(mailer);
+      expect(await fetchAs(name, `${mailer}.fake-tailnet.ts.net`)).toBe(
+        `mail ${mailer}.fake-tailnet.ts.net`,
+      );
+      const plan = await shop.plan();
+      expectSuccess("alchemy plan", plan);
+      expect(plan.output).toContain("Plan: no changes");
     },
     DEPLOY_TIMEOUT,
   );

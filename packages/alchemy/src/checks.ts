@@ -794,8 +794,11 @@ const recordedByStack = new WeakMap<object, readonly RecordedWorker[]>();
 /**
  * The Workers the state of `stack` recorded when the command began, or none
  * when there is no state to read.
+ *
+ * @param stack - The stack, whose name and stage its state is kept under.
+ * @returns The recorded Workers ({@link readRecordedWorkers}).
  */
-const recordedWorkersOf = Effect.fn(function* (stack: { name: string; stage: string }) {
+export const recordedWorkersOf = Effect.fn(function* (stack: { name: string; stage: string }) {
   const cached = recordedByStack.get(stack);
   if (cached !== undefined) {
     return cached;

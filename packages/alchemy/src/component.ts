@@ -211,13 +211,15 @@ const committed = (own: OwnApp | undefined) => own !== undefined && (own.commits
 
 /**
  * Whether a member of its own App needs a reconcile beside any change to its
- * Artifact: its exposure changed, or, for the Worker that Commits, it
- * didn't Commit last time or a token cleanup is pending. A change to any
+ * Artifact: it recorded no App's name, its exposure changed, or, for the
+ * Worker that Commits, it didn't Commit last time or a token cleanup is
+ * pending. A change to any
  * other member reaches the committer through its bindings, which then wait
  * on that member's `workerName`.
  *
  * @param props - The Worker's props.
- * @param previous - Its `organism` attribute from its last deploy.
+ * @param previous - Its `organism` attribute from its last deploy, named
+ *   after the App the Worker Committing it recorded when it recorded none.
  * @param commits - Whether it Commits its App now.
  */
 export const ownAppChanged = (
@@ -226,6 +228,7 @@ export const ownAppChanged = (
   commits: boolean,
 ) =>
   previous === undefined ||
+  previous.app === undefined ||
   previous.workersDev !== workersDevOf(props) ||
   !sameHostnames(previous.public?.hostnames ?? [], hostnamesOf(props.domain)) ||
   JSON.stringify(previous.options) !== JSON.stringify(props.organism) ||
@@ -291,12 +294,15 @@ export const memberSecrets = (secrets: unknown): Record<string, string> =>
  * The Worker's own Service in the App's view; its public endpoint for
  * `hostnames`, with their URLs as the view reports them, else
  * `https://<hostname>`; its `url` and `urls`: every public URL, then the
- * Service's URL, then the Node's loopback URL; and its stock `domain`.
+ * Service's URL (`serviceUrl` when given, else the view's), then, for the
+ * `anchor` alone, the Node's loopback URL, since a request there reaches
+ * the App's default script; and its stock `domain`.
  */
 const exposureIn = (
   view: Client.AppView | undefined,
   script: string,
   hostnames: readonly string[],
+  { anchor, serviceUrl }: { anchor: boolean; serviceUrl?: string | undefined },
 ) => {
   const own = view?.workers?.find((worker) => worker.script === script);
   const service = oneServiceOf(own?.service);
@@ -307,8 +313,9 @@ const exposureIn = (
           hostnames: [...hostnames],
           urls: own?.public?.urls ?? hostnames.map((hostname) => `https://${hostname}`),
         };
-  const loopback = view?.port === undefined ? undefined : `http://127.0.0.1:${view.port}`;
-  const urls = [...(endpoint?.urls ?? []), service?.url, loopback].filter(
+  const loopback =
+    !anchor || view?.port === undefined ? undefined : `http://127.0.0.1:${view.port}`;
+  const urls = [...(endpoint?.urls ?? []), serviceUrl ?? service?.url, loopback].filter(
     (url) => url !== undefined,
   );
   const [name, ...aliases] = hostnames;
@@ -345,11 +352,14 @@ export const recordedAppOf = (members: readonly Member[]) =>
 /**
  * Reconciles a member that doesn't Commit its App: its App's root Commits
  * its Artifact after it. It records the App's name when one is known, and
- * reads its Service and URLs from the App as it stands.
+ * reads its Service from the App as it stands, which a first deploy hasn't
+ * created yet. Its URLs come from its props: its public hostnames, then its
+ * own Service URL as the Organism's status gives it, then, for the anchor
+ * alone, the Node's loopback URL.
  *
  * @param client - The organismd client.
- * @param worker - The member, with what the component's other members
- *   recorded.
+ * @param worker - The member, with its Service URL ({@link serviceUrlOf}).
+ * @param others - The component's other members, as Alchemy recorded them.
  * @param previous - Its `organism` attribute from its last deploy.
  * @returns Its new `organism` attribute, `url`, `urls` and `domain`.
  */
@@ -361,24 +371,27 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
     workersDev: boolean;
     hostnames: string[];
     options: OrganismWorkerOptions | undefined;
+    serviceUrl: string | undefined;
   },
   others: readonly Member[],
   previous: OwnApp | undefined,
 ) {
   const app = previous?.app ?? recordedAppOf(others);
   const view = app === undefined ? undefined : yield* client.getApp(app);
+  const anchor = previous?.anchor ?? false;
   const { service, endpoint, url, urls, domain } = exposureIn(
     view,
     worker.script,
     worker.hostnames,
+    { anchor, serviceUrl: worker.serviceUrl },
   );
   const own: OwnApp = {
     app,
-    anchor: previous?.anchor ?? false,
+    anchor,
     commits: false,
     version: view?.version ?? undefined,
     port: view?.port,
-    service,
+    service: worker.workersDev ? service : undefined,
     public: endpoint,
     artifact: worker.artifact,
     workersDev: worker.workersDev,
@@ -630,6 +643,13 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
                 .filter((member) => member.workersDev)
                 .map((member) => [member.script, member.script]),
             ),
+            // Pingap forwards a public hostname's Host unchanged, so the
+            // router, not its first label, picks the member it names.
+            hostnames: Object.fromEntries(
+              members.flatMap((member) =>
+                member.hostnames.map((hostname) => [hostname, member.script]),
+              ),
+            ),
             crons: Object.fromEntries(
               members
                 .filter((member) => member.crons.length > 0)
@@ -657,10 +677,15 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     created ? client.deleteApp(app).pipe(Effect.ignore) : Effect.void,
   );
   const view = yield* settledView(client, app, (view) =>
-    members.flatMap((member) => exposureIn(view, member.script, []).service ?? []),
+    members.flatMap(
+      (member) => exposureIn(view, member.script, [], { anchor: false }).service ?? [],
+    ),
   );
   for (const member of members) {
-    const notice = serviceNotice(member.id, exposureIn(view, member.script, []).service);
+    const notice = serviceNotice(
+      member.id,
+      exposureIn(view, member.script, [], { anchor: false }).service,
+    );
     if (notice !== undefined) {
       yield* Effect.logWarning(notice);
     }
@@ -674,6 +699,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
         view,
         self.script,
         pending ? (previous?.public?.hostnames ?? []) : self.hostnames,
+        { anchor: self.script === defaultScript },
       );
       return [
         fqn,

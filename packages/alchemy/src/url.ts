@@ -85,9 +85,30 @@ export const selfUrlPropsRefusal = (
     : `${named(names)} needs a URL of the Worker's own; leave \`workersDev\` on or set a \`domain\``;
 
 /**
+ * The URL of the Worker's own Tailscale Service, as the Organism `status`
+ * describes it: `https://<script>.<MagicDNS suffix>` when `workersDev` is on
+ * and the Organism's tailnet node has reported its suffix, else none.
+ *
+ * @param props - The Worker's `workersDev`.
+ * @param script - The Worker's script name, which names its Service.
+ * @param status - The Organism's status.
+ * @returns The URL, or `undefined` when the Worker has no Service URL.
+ */
+export const serviceUrlOf = (
+  props: Pick<Cloudflare.WorkerProps, "workersDev">,
+  script: string,
+  status: Pick<Client.Status, "tailscale">,
+): string | undefined => {
+  const suffix = status.tailscale?.enabled === true ? status.tailscale.magicDnsSuffix : undefined;
+  return workersDevOf(props) && typeof suffix === "string" && suffix !== ""
+    ? `https://${script}.${suffix}`
+    : undefined;
+};
+
+/**
  * The URL the Worker will be served at, as the Organism `status` describes
- * it: `https://<domain.name>`, else its own Tailscale Service's
- * `https://<script>.<MagicDNS suffix>`, else none.
+ * it: `https://<domain.name>`, else its own Tailscale Service's URL
+ * ({@link serviceUrlOf}), else none.
  *
  * @param props - The Worker's `workersDev` and `domain`.
  * @param script - The Worker's script name, which names its Service.
@@ -100,13 +121,7 @@ export const selfUrlOf = (
   status: Pick<Client.Status, "tailscale">,
 ): string | undefined => {
   const [hostname] = hostnamesOf(props.domain);
-  if (hostname !== undefined) {
-    return `https://${hostname}`;
-  }
-  const suffix = status.tailscale?.enabled === true ? status.tailscale.magicDnsSuffix : undefined;
-  return workersDevOf(props) && typeof suffix === "string" && suffix !== ""
-    ? `https://${script}.${suffix}`
-    : undefined;
+  return hostname === undefined ? serviceUrlOf(props, script, status) : `https://${hostname}`;
 };
 
 /**

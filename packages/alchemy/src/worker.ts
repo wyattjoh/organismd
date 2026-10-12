@@ -49,6 +49,7 @@ import {
   isRoutedWorker,
   readRecordedWorkers,
   recordedAppsOf,
+  recordedWorkersOf,
   refuseUnsupported,
   resolveKnown,
   UnsupportedWorkerError,
@@ -75,7 +76,7 @@ import {
 } from "./component.ts";
 import { defaultScriptName } from "./name.ts";
 import { tagsRefusal } from "./settings.ts";
-import { selfUrlNames, selfUrlOf, selfUrlRefusal, withoutEnvEffects } from "./url.ts";
+import { selfUrlNames, selfUrlOf, selfUrlRefusal, serviceUrlOf, withoutEnvEffects } from "./url.ts";
 
 /**
  * The Worker's attributes, with the Brokered secrets its App stores with
@@ -617,7 +618,8 @@ export const WorkerLive = () =>
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
       // Read once per command, and only by a Worker with a `domain`, Service
-      // tags, or a binding to its own URL.
+      // tags, or a binding to its own URL, and by a member with its own
+      // Service that doesn't Commit its App.
       const status = yield* Effect.cached(client.status());
       // For the deletes of one command: the Workers whose delete began, the
       // App each member is in as the Worker Committing it last recorded, and
@@ -757,6 +759,9 @@ export const WorkerLive = () =>
               workersDev: workersDevOf(props),
               hostnames: hostnamesOf(props.domain),
               options: props.organism,
+              serviceUrl: workersDevOf(props)
+                ? serviceUrlOf(props, name, yield* status)
+                : undefined,
             },
             others,
             previous,
@@ -895,7 +900,14 @@ export const WorkerLive = () =>
           const component = yield* ownComponentOf(fqn);
           const ownApp =
             component !== undefined &&
-            ownAppChanged(props, ownAppOf(output), component.committers.includes(fqn));
+            ownAppChanged(
+              props,
+              namedApp(
+                ownAppOf(output),
+                recordedAppsOf(yield* recordedWorkersOf(yield* Stack)).get(fqn),
+              ),
+              component.committers.includes(fqn),
+            );
           if (built.digest === output?.hash?.input && !renamed && !ownApp) {
             // A Worker whose last deploy didn't finish reconciles all the
             // same.
