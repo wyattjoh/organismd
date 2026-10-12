@@ -59,6 +59,6 @@ ADR 0007's Replacement can no longer happen from a stack. Changing a Worker's pi
 - A routed asset-only Worker ignores its bindings at runtime.
 - The coordinator's 5-minute wait for a root that never arrives is untested.
 - An interrupted destroy can leave an App behind.
-- A static Astro site (`output: "static"`) should take the asset-only path, but this is untested.
+- A static Astro site (`output: "static"`) doesn't take the asset-only path: Astro's Cloudflare adapter still emits a server entry and the provider binds its session namespace, so it deploys as a Worker beside its assets, a Worker invocation per request (`test/stack/astro.test.ts`).
 - An App whose Version organismd adopted from celld (its `deployed` cleared) is exposed nowhere until its next Commit. Before this change it was exposed under its own name.
 - An App still on a legacy record keeps its old exposure, but `GET /apps/{name}`, status and organismctl don't report it, since they report exposure only per Worker.
