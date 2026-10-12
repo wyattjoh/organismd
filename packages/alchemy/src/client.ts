@@ -71,6 +71,23 @@ export type AppView = {
         url?: string | undefined;
       }
     | undefined;
+  /**
+   * The Workers of the App's last Commit, in deploy order; empty before
+   * any Commit or once a Version was adopted.
+   */
+  workers?: WorkerView[] | undefined;
+};
+
+/**
+ * One Worker of an App's last Commit, as organismd reports it. A Commit
+ * naming each Worker's exposure reports its own Service, `{}` on an
+ * Organism without Tailscale, and absent for a Worker without one.
+ */
+export type WorkerView = {
+  script: string;
+  artifact: string;
+  service?: (ServiceView & { tags?: string[] | undefined }) | undefined;
+  public?: { hostnames: string[]; urls: string[] } | undefined;
 };
 
 /**
@@ -121,12 +138,15 @@ export type Client = {
    * Commits the App's Workers' staged Artifacts, deployed in order, callees
    * before callers, so the Primary Worker's comes last. With `secrets`,
    * organismd issues the Deployment an App token and adds the broker URL and
-   * token as the named vars of every Worker.
+   * token as the named vars of every Worker. With `defaultScript`, each
+   * Worker deploys under its own script with the exposure it names, and
+   * Hosts naming no Worker reach `defaultScript`.
    */
   commit: (
     name: string,
     workers: ReadonlyArray<CommitWorker>,
     secrets?: CommitSecrets,
+    defaultScript?: string,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
    * Replaces the App's whole set of Brokered secrets.
@@ -175,13 +195,21 @@ export type CommitSecrets = { urlVar: string; tokenVar: string };
 
 /**
  * One Worker of a Commit: its staged Artifact, and its script name, which
- * the App's service bindings reach it by. organismd deploys the Primary
- * Worker under the App's name and points bindings reaching its script name
- * there. A router entry, last, deploys after it under organismd's reserved
- * router script.
+ * the App's service bindings reach it by. Without a `defaultScript`,
+ * organismd deploys the Primary Worker under the App's name and points
+ * bindings reaching its script name there; with one, each Worker deploys
+ * under its own script, with its own Service (`null` for none) and public
+ * hostnames (`null` for none). A router entry, last, deploys after it under
+ * organismd's reserved router script.
  */
 export type CommitWorker =
   | { artifact: string; script: string }
+  | {
+      artifact: string;
+      script: string;
+      service: { tags?: string[] } | null;
+      public: { hostnames: string[] } | null;
+    }
   | { artifact: string; router: true };
 
 /**
@@ -447,11 +475,14 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, workers, secrets) =>
+    commit: (name, workers, secrets, defaultScript) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
-        { artifacts: workers, ...(secrets === undefined ? {} : { secrets }) },
+        {
+          ...(defaultScript === undefined ? { artifacts: workers } : { workers, defaultScript }),
+          ...(secrets === undefined ? {} : { secrets }),
+        },
         { leased: true },
       ).pipe(
         Effect.map((response) => ({

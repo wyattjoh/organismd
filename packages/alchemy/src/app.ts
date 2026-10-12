@@ -288,7 +288,7 @@ type Resolved = Omit<AppProps, "worker" | "workerServices"> & {
   cohosted?: WorkerAttributes[];
 };
 
-const oneServiceOf = (view: Client.ServiceView | undefined): AppService | undefined =>
+export const oneServiceOf = (view: Client.ServiceView | undefined): AppService | undefined =>
   view?.service === undefined || view.state === undefined
     ? undefined
     : {
@@ -394,7 +394,7 @@ const configOf = (props: Resolved) => ({
   workerServices: listOrUndefined(Object.keys(props.workerServices ?? {})),
 });
 
-type Config = ReturnType<typeof configOf>;
+export type Config = ReturnType<typeof configOf>;
 
 const sameConfig = (a: Config, b: Config) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -546,9 +546,81 @@ const nameOf = (id: string, instanceId: string, props: { name?: string | undefin
  * The tag an App records as its owner: this Alchemy resource instance. A
  * create whose response was lost finds its App again by it.
  */
-const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
+export const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
   const stack = yield* Stack;
   return `alchemy:${stack.name}/${stack.stage}/${fqn}/${instanceId}`;
+});
+
+/**
+ * The App named `name` if the resource instance `fqn`/`instanceId` created
+ * it.
+ */
+const owned = Effect.fn(function* (
+  client: Client.Client,
+  name: string,
+  fqn: string,
+  instanceId: string,
+) {
+  const view = yield* client.getApp(name);
+  const owner = yield* ownerOf(fqn, instanceId);
+  return view?.owner === owner ? view : undefined;
+});
+
+/**
+ * Creates the App `name` with `config` for the resource `id`. An App the
+ * resource instance already owns under the name is adopted instead: an
+ * earlier attempt of this same create may have made it and lost the
+ * response. `current` is what organismd holds for an adopted App, and
+ * `undefined` for one this call created.
+ */
+export const createOrAdopt = Effect.fn(function* (
+  client: Client.Client,
+  id: string,
+  fqn: string,
+  instanceId: string,
+  name: string,
+  config: Config,
+) {
+  const owner = yield* ownerOf(fqn, instanceId);
+  return yield* client.createApp(createBody(name, owner, config)).pipe(
+    Effect.as({ created: true, current: undefined as Config | undefined }),
+    Effect.catchIf(
+      (error) => error.status === 409,
+      (error) =>
+        owned(client, name, fqn, instanceId).pipe(
+          Effect.flatMap((view) =>
+            view === undefined
+              ? Effect.fail(
+                  new AppConflictError({
+                    message: `Organism: App ${id} can't use the name ${name}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
+                  }),
+                )
+              : Effect.succeed({ created: false, current: configOfView(view) }),
+          ),
+        ),
+    ),
+  );
+});
+
+/**
+ * The App `name`'s view once organismd knows the URLs of the services
+ * `servicesIn` picks from it and none is `defining` or `awaitingApproval`,
+ * or as it stands after {@link SERVICE_SETTLE_MS}. A service that never
+ * serves doesn't fail the deploy.
+ */
+export const settledView = Effect.fn(function* (
+  client: Client.Client,
+  name: string,
+  servicesIn: (view: Client.AppView | undefined) => AppService[],
+) {
+  let view = yield* client.getApp(name);
+  const unsettled = () =>
+    servicesIn(view).some((service) => service.url === undefined || UNSETTLED.has(service.state));
+  for (let waited = 0; unsettled() && waited < SERVICE_SETTLE_MS; waited += SERVICE_POLL_MS) {
+    yield* Effect.sleep(SERVICE_POLL_MS);
+    view = yield* client.getApp(name);
+  }
+  return view;
 });
 
 /**
@@ -602,69 +674,13 @@ export const AppLive = () =>
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
 
       /**
-       * The App named `name` if this resource instance created it.
-       */
-      const owned = Effect.fn(function* (name: string, fqn: string, instanceId: string) {
-        const view = yield* client.getApp(name);
-        const owner = yield* ownerOf(fqn, instanceId);
-        return view?.owner === owner ? view : undefined;
-      });
-
-      /**
-       * Creates the App `name` with `config`. An App this resource instance
-       * already owns under the name is adopted instead: an earlier attempt of
-       * this same create may have made it and lost the response. `current` is
-       * what organismd holds for an adopted App, and `undefined` for one this
-       * call created.
-       */
-      const createOrAdopt = Effect.fn(function* (
-        id: string,
-        fqn: string,
-        instanceId: string,
-        name: string,
-        config: Config,
-      ) {
-        const owner = yield* ownerOf(fqn, instanceId);
-        return yield* client.createApp(createBody(name, owner, config)).pipe(
-          Effect.as({ created: true, current: undefined as Config | undefined }),
-          Effect.catchIf(
-            (error) => error.status === 409,
-            (error) =>
-              owned(name, fqn, instanceId).pipe(
-                Effect.flatMap((view) =>
-                  view === undefined
-                    ? Effect.fail(
-                        new AppConflictError({
-                          message: `Organism: App ${id} can't use the name ${name}: ${error.message}. Pick another \`name\`, or leave it unset so each stage gets its own App.`,
-                        }),
-                      )
-                    : Effect.succeed({ created: false, current: configOfView(view) }),
-                ),
-              ),
-          ),
-        );
-      });
-
-      /**
-       * The App's services once organismd knows their URLs and none is
-       * `defining` or `awaitingApproval`, or as they stand after
-       * {@link SERVICE_SETTLE_MS}, with its Node's port as of then. A
-       * service that never serves doesn't fail the deploy. The App's public
-       * endpoint comes from the same view.
+       * The App's services once settled ({@link settledView}), with its
+       * Node's port as of then. The App's public endpoint comes from the
+       * same view.
        */
       const settledService = Effect.fn(function* (name: string) {
-        let view = yield* client.getApp(name);
-        let service = serviceOf(view);
-        const unsettled = () =>
-          servicesOf(service).some(
-            (service) => service.url === undefined || UNSETTLED.has(service.state),
-          );
-        for (let waited = 0; unsettled() && waited < SERVICE_SETTLE_MS; waited += SERVICE_POLL_MS) {
-          yield* Effect.sleep(SERVICE_POLL_MS);
-          view = yield* client.getApp(name);
-          service = serviceOf(view);
-        }
-        return { service, port: view?.port, endpoint: publicEndpointOf(view) };
+        const view = yield* settledView(client, name, (view) => servicesOf(serviceOf(view)));
+        return { service: serviceOf(view), port: view?.port, endpoint: publicEndpointOf(view) };
       });
 
       return {
@@ -683,7 +699,7 @@ export const AppLive = () =>
           const name =
             output?.name ??
             (yield* nameOf(id, instanceId, { name: props.name as string | undefined }));
-          const view = yield* owned(name, fqn, instanceId);
+          const view = yield* owned(client, name, fqn, instanceId);
           return view === undefined ? undefined : attributesOfView(view);
         }),
         diff: ({ olds, news, output }) =>
@@ -736,7 +752,7 @@ export const AppLive = () =>
           // configuration applied.
           const { created, current } =
             output === undefined
-              ? yield* createOrAdopt(id, fqn, instanceId, name, config)
+              ? yield* createOrAdopt(client, id, fqn, instanceId, name, config)
               : { created: false, current: configOfAttributes(output) };
           // Worker Services the App drops go before the Commit, which may
           // drop the router reaching them, and ones it adds after it, once

@@ -25,7 +25,11 @@ const TOKEN: &str = "stack-test-token";
 
 /// The files the second pass runs against an Organism without Tailscale:
 /// what must behave the same there, and the console App's stack.
-const PLAIN_STACK_TESTS: &[&str] = &["test/stack/plain.test.ts", "test/stack/console.test.ts"];
+const PLAIN_STACK_TESTS: &[&str] = &[
+    "test/stack/plain.test.ts",
+    "test/stack/worker.test.ts",
+    "test/stack/console.test.ts",
+];
 
 /// The files the third pass runs against an Organism without Tailscale whose
 /// `celld.portRange` holds one port block whose slot B something else holds,

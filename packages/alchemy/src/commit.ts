@@ -52,10 +52,17 @@ const isNoBroker = (error: Client.OrganismApiError) =>
 
 /**
  * One Worker an App Commits: its staged Artifact, unknown while it waits on
- * a Container's settings, and its script name; or, last, the App's router.
+ * a Container's settings, its script name and, in a Commit with a
+ * `defaultScript`, its exposure; or, last, the App's router.
  */
 export type WorkerArtifact =
   | { artifact: string | undefined; script: string }
+  | {
+      artifact: string | undefined;
+      script: string;
+      service: { tags?: string[] } | null;
+      public: { hostnames: string[] } | null;
+    }
   | { artifact: string; router: true };
 
 /**
@@ -82,7 +89,10 @@ export const isCommitted = (
  * @param client - The organismd client.
  * @param name - The App's name.
  * @param want - The Workers to serve, in Commit order with the Primary
- *   Worker last, and the App's secrets.
+ *   Worker last, and the App's secrets; with `defaultScript`, each Worker
+ *   deploys under its own script with its exposure, and `exposureChanged` says
+ *   whether that exposure differs from the last Commit's, which Commits
+ *   again even when no Artifact changed.
  * @param previous - What the App last Committed; `undefined` for a new App.
  * @param onFailedFirstCommit - Runs when the App's first Commit fails, such
  *   as deleting the App just created for it.
@@ -91,7 +101,12 @@ export const isCommitted = (
 export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   client: Client.Client,
   name: string,
-  want: { workers: readonly WorkerArtifact[]; secrets: Record<string, string> },
+  want: {
+    workers: readonly WorkerArtifact[];
+    secrets: Record<string, string>;
+    defaultScript?: string | undefined;
+    exposureChanged?: boolean | undefined;
+  },
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
 ) {
@@ -116,7 +131,12 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
     return unchanged;
   }
   const artifacts = workers.map((worker) => worker.artifact);
-  if (previous !== undefined && isCommitted(artifacts, previous) && digest === previous.secrets) {
+  if (
+    previous !== undefined &&
+    isCommitted(artifacts, previous) &&
+    digest === previous.secrets &&
+    want.exposureChanged !== true
+  ) {
     if (!previous.revokePending) {
       return unchanged;
     }
@@ -135,6 +155,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
       name,
       workers,
       digest === undefined ? undefined : { urlVar: SECRETS_URL_VAR, tokenVar: SECRETS_TOKEN_VAR },
+      want.defaultScript,
     )
     .pipe(
       Effect.tapError(() => (previous === undefined ? onFailedFirstCommit : Effect.void)),

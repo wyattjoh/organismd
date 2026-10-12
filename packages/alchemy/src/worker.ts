@@ -1,8 +1,10 @@
 // The Organism provider for Alchemy's stock `Cloudflare.Worker` type (ADR
 // 0003): it builds the Worker into one module (ADR 0004) and stages it as an
-// Artifact. Its App Commits it. The Artifact also carries the Worker's Queue
-// Consumers, which celld attaches when the Worker is deployed, and the
-// manifest of its static assets, whose bodies are staged first.
+// Artifact. Its App Commits it; a lone Worker is its own App, which its
+// provider creates, Commits and deletes (`lone.ts`). The Artifact also
+// carries the Worker's Queue Consumers, which celld attaches when the Worker
+// is deployed, and the manifest of its static assets, whose bodies are
+// staged first.
 import { createHash } from "node:crypto";
 import * as Cloudflare from "alchemy/Cloudflare";
 import { isResolved } from "alchemy/Diff";
@@ -36,6 +38,7 @@ import {
 import {
   consumersOf,
   containersOf,
+  isLoneWorker,
   isRoutedWorker,
   refuseUnsupported,
   resolveKnown,
@@ -45,14 +48,16 @@ import {
 import * as Client from "./client.ts";
 import { decodeSettings, imageRefusal, materializedFiles } from "./containers.ts";
 import { envConfig, envRefusal, needsWrapper, withSecrets, workerEnv } from "./env.ts";
+import { deployOwnApp, type OwnApp, ownAppChanged, workersDevOf } from "./lone.ts";
 import { defaultScriptName } from "./name.ts";
 
 /**
  * The Worker's attributes, with the Brokered secrets its App stores with
- * organismd (ADR 0005).
+ * organismd (ADR 0005) and, for a lone Worker, its own App.
  */
 type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
   secrets?: Redacted.Redacted<Record<string, string>> | undefined;
+  organism?: OwnApp | undefined;
 };
 
 /**
@@ -131,6 +136,11 @@ const refuse = (fqn: string, message: string) =>
  */
 const classesOf = (output: WorkerAttributes | undefined) =>
   Object.keys(output?.durableObjectNamespaces ?? {});
+
+/**
+ * The App a deployed lone Worker is, if it is one.
+ */
+const ownAppOf = (output: WorkerAttributes | undefined) => output?.organism;
 
 /**
  * The Worker's crons: its own plus those its bindings contribute.
@@ -473,7 +483,8 @@ export const WorkerLive = () =>
           const built = yield* buildWithBindings(fqn, props, rows, script, consumers);
           yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
-          return built.digest === output?.hash?.input && !renamed
+          const ownApp = isLoneWorker(yield* Stack, fqn) && ownAppChanged(props, ownAppOf(output));
+          return built.digest === output?.hash?.input && !renamed && !ownApp
             ? ({ action: "noop" } as const)
             : UPDATE;
         }),
@@ -517,7 +528,7 @@ export const WorkerLive = () =>
             yield* stageAssets(client, built.site);
           }
           const artifact = pending ? undefined : yield* client.stage(built.artifact);
-          return attributesOf(name, rows, yield* client.organismId(), {
+          const attributes = attributesOf(name, rows, yield* client.organismId(), {
             tags: props.tags,
             crons: cronsOf(props, rows),
             hash:
@@ -533,10 +544,33 @@ export const WorkerLive = () =>
             // reach the Artifact.
             secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
           });
+          if (!isLoneWorker(yield* Stack, fqn)) {
+            return attributes;
+          }
+          const own = yield* deployOwnApp(
+            client,
+            {
+              id,
+              fqn,
+              instanceId,
+              script: name,
+              artifact,
+              secrets,
+              workersDev: workersDevOf(props),
+            },
+            ownAppOf(output),
+          );
+          return { ...attributes, ...own };
         }),
-        // Staged Artifacts are content-addressed and shared, so nothing is
-        // deleted; the App's delete removes the Deployment.
-        delete: () => Effect.void,
+        // Staged Artifacts are content-addressed and shared, so nothing else
+        // is deleted; an App's delete removes the Deployment. A Worker that
+        // is its own App's anchor deletes that App and its Prefix.
+        delete: Effect.fn(function* ({ output }) {
+          const own = ownAppOf(output);
+          if (own?.anchor === true) {
+            yield* client.deleteApp(own.app);
+          }
+        }),
       };
     }),
   );
