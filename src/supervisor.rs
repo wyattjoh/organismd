@@ -433,13 +433,14 @@ impl Supervisor {
         self
     }
 
-    /// What a Node of App `app` about to start needs that takes time, so
-    /// it's had before the `apps` lock is taken: the App's storage
-    /// credentials, issued and proved unless they were already, and a fresh
+    /// What a Node of App `app` (incarnation `created`) about to start
+    /// needs that takes time, so it's had before the `apps` lock is taken:
+    /// the App's storage credentials, issued, proved and stored unless they
+    /// were already, and a fresh
     /// base ruleset, which takes tens of thousands of syscalls (`None` when
     /// Nodes run unconfined).
-    async fn node_base(&self, app: &str) -> anyhow::Result<Option<BaseRuleset>> {
-        self.celld.credentials().ensure(app).await?;
+    async fn node_base(&self, app: &str, created: u64) -> anyhow::Result<Option<BaseRuleset>> {
+        self.celld.credentials().ensure(app, created).await?;
         match &self.sandbox {
             Some(sandbox) => sandbox.prepare().await.map(Some),
             None => Ok(None),
@@ -548,7 +549,7 @@ impl Supervisor {
         // Built before the record is written, so a sandbox that can't be
         // built, or storage credentials that fail their probe, leave nothing
         // to undo.
-        let base = self.node_base(&name).await.map_err(Error::Internal)?;
+        let base = (self.node_base(&name, record.created).await).map_err(Error::Internal)?;
         let stored = match self.write_record(&record, claim.as_ref(), fallback).await {
             Ok(stored) => stored,
             Err(error) => {
@@ -654,7 +655,7 @@ impl Supervisor {
                 }
                 continue;
             }
-            let base = self.node_base(&name).await;
+            let base = self.node_base(&name, record.created).await;
             let mut apps = self.apps.lock().unwrap();
             if self.closing.load(Ordering::SeqCst) {
                 return;
@@ -782,7 +783,7 @@ impl Supervisor {
                 if supervisor.registry.fence().is_cancelled() {
                     return;
                 }
-                let base = supervisor.node_base(&name).await;
+                let base = supervisor.node_base(&name, created).await;
                 let mut apps = supervisor.apps.lock().unwrap();
                 if supervisor.closing.load(Ordering::SeqCst) {
                     return;
@@ -1686,12 +1687,12 @@ impl Supervisor {
                     let Some(supervisor) = weak.upgrade() else {
                         return;
                     };
-                    let waiting = {
+                    let (waiting, created) = {
                         let apps = supervisor.apps.lock().unwrap();
                         if !supervisor.holds(&apps, &app, &node) {
                             return;
                         }
-                        held_starts(&apps[&app])
+                        (held_starts(&apps[&app]), apps[&app].created)
                     };
                     if let Some(mut held) = waiting {
                         if !std::mem::replace(&mut announced, true) {
@@ -1709,7 +1710,7 @@ impl Supervisor {
                         let _ = held.wait_for(|held| !held).await;
                         continue;
                     }
-                    let base = supervisor.node_base(&app).await;
+                    let base = supervisor.node_base(&app, created).await;
                     let mut apps = supervisor.apps.lock().unwrap();
                     // Held again since it was checked.
                     if !supervisor.holds(&apps, &app, &node) || held_starts(&apps[&app]).is_some() {
@@ -2395,7 +2396,7 @@ mod port_tests {
             Celld::new(
                 &config,
                 PathBuf::from("celld"),
-                Arc::new(crate::storage::AppCredentials::new(&config, &credentials).unwrap()),
+                Arc::new(crate::storage::AppCredentials::new(&config, &credentials, None).unwrap()),
             )
             .unwrap(),
             bucket.clone(),
@@ -2520,7 +2521,7 @@ mod cleanup_tests {
             Celld::new(
                 &config,
                 PathBuf::from("celld"),
-                Arc::new(crate::storage::AppCredentials::new(&config, &credentials).unwrap()),
+                Arc::new(crate::storage::AppCredentials::new(&config, &credentials, None).unwrap()),
             )
             .unwrap(),
             bucket.clone(),

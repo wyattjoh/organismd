@@ -1,7 +1,10 @@
 //! The bucket credentials each App's Nodes, `celld deploy` and operator
 //! commands hold (`storageCredentials` in the config). A
 //! [`CredentialBackend`] issues an App's credentials, proves they reach
-//! only its Prefix, and revokes them; organismd itself keeps its own.
+//! only its Prefix, and revokes them; [`AppCredentials`] keeps them,
+//! encrypted to the secrets identity, beside the App's Brokered secrets, so
+//! a restart or a new lease holder reuses them. organismd itself keeps its
+//! own.
 
 mod minio;
 
@@ -14,6 +17,7 @@ use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
+use crate::bucket::Bucket;
 use crate::config::{Config, Credentials, StorageBackend, StorageCredentialsConfig, StorageMode};
 use crate::token;
 
@@ -130,11 +134,16 @@ pub fn prefix_policy(bucket: &str, app: &str) -> serde_json::Value {
     })
 }
 
-/// Each App's credentials: issued and proved before its first celld process
-/// needs them, kept in memory, and revoked when the App is deleted.
+/// Each App's credentials: issued, proved and stored before its first celld
+/// process needs them, and revoked when the App is deleted.
 pub struct AppCredentials {
     backend: Box<dyn CredentialBackend>,
-    issued: std::sync::Mutex<HashMap<String, Credentials>>,
+    /// Where issued credentials are kept; `None` for `shared`, which issues
+    /// none.
+    vault: Option<Vault>,
+    /// Each App's credentials by name, with the incarnation (`created`)
+    /// they belong to.
+    issued: std::sync::Mutex<HashMap<String, (u64, Credentials)>>,
     /// Held across an issue or a revoke, so two starts of one App never
     /// issue twice and leave a Node holding a replaced secret.
     changing: tokio::sync::Mutex<()>,
@@ -143,9 +152,16 @@ pub struct AppCredentials {
 impl AppCredentials {
     /// The backend `config` names; `own` are organismd's own credentials,
     /// which `shared` hands every App and which issue the others' unless
-    /// the config names an admin identity. Reads the admin secret file, so
-    /// it runs before the Bucket lease is taken.
-    pub fn new(config: &Config, own: &Credentials) -> anyhow::Result<Self> {
+    /// the config names an admin identity; `identity` is the secrets
+    /// identity, which issued credentials are encrypted to. Reads the admin
+    /// secret file, so it runs before the Bucket lease is taken; the
+    /// credentials are kept only once [`AppCredentials::stored_in`] names
+    /// the bucket.
+    pub fn new(
+        config: &Config,
+        own: &Credentials,
+        identity: Option<&age::x25519::Identity>,
+    ) -> anyhow::Result<Self> {
         let settings = config
             .storage_credentials
             .clone()
@@ -171,18 +187,48 @@ impl AppCredentials {
                 anyhow::bail!("storageCredentials: {mode:?} with {backend:?} is not supported")
             }
         };
+        let vault = match settings.mode {
+            StorageMode::Shared => None,
+            _ => Some(Vault {
+                identity: identity
+                    .context("storageCredentials: prefix mode needs the secrets section, whose identity encrypts each App's credentials")?
+                    .clone(),
+                bucket: None,
+            }),
+        };
         Ok(Self {
             backend,
+            vault,
             issued: std::sync::Mutex::default(),
             changing: tokio::sync::Mutex::default(),
         })
     }
 
-    /// App `app`'s credentials: those already issued, or new ones, issued
-    /// and proved. Credentials that fail the probe are revoked again.
-    pub async fn ensure(&self, app: &str) -> anyhow::Result<Credentials> {
+    /// Keeps issued credentials in `bucket`, organismd's own, fenced by the
+    /// Bucket lease.
+    pub fn stored_in(mut self, bucket: Bucket) -> Self {
+        if let Some(vault) = &mut self.vault {
+            vault.bucket = Some(bucket);
+        }
+        self
+    }
+
+    /// The credentials of App `app`, incarnation `created`: those this
+    /// process holds, else those stored for it, else new ones, issued,
+    /// proved and stored. Credentials that fail the probe are revoked
+    /// again.
+    pub async fn ensure(&self, app: &str, created: u64) -> anyhow::Result<Credentials> {
         let _changing = self.changing.lock().await;
-        if let Some(credentials) = self.get(app) {
+        let held = self.issued.lock().unwrap().get(app).cloned();
+        if let Some((incarnation, credentials)) = held
+            && incarnation == created
+        {
+            return Ok(credentials);
+        }
+        if let Some(vault) = &self.vault
+            && let Some(credentials) = vault.load(app, created).await?
+        {
+            (self.issued.lock().unwrap()).insert(app.to_string(), (created, credentials.clone()));
             return Ok(credentials);
         }
         let credentials = self
@@ -198,13 +244,17 @@ impl AppCredentials {
             }
             return Err(error);
         }
-        (self.issued.lock().unwrap()).insert(app.to_string(), credentials.clone());
+        if let Some(vault) = &self.vault {
+            vault.save(app, created, &credentials).await?;
+        }
+        (self.issued.lock().unwrap()).insert(app.to_string(), (created, credentials.clone()));
         Ok(credentials)
     }
 
-    /// App `app`'s credentials, if they were issued.
+    /// App `app`'s credentials, if this process holds them.
     pub fn get(&self, app: &str) -> Option<Credentials> {
-        self.issued.lock().unwrap().get(app).cloned()
+        let issued = self.issued.lock().unwrap();
+        issued.get(app).map(|(_, credentials)| credentials.clone())
     }
 
     /// Revokes App `app`'s credentials, whether or not this process issued
@@ -216,6 +266,63 @@ impl AppCredentials {
             .revoke(app)
             .await
             .with_context(|| format!("revoke App {app}'s storage credentials"))
+    }
+}
+
+/// Issued credentials, encrypted to the secrets identity, at
+/// `_organism/secrets/<app>/<created>/storage-credentials.age`: beside the
+/// App's Brokered secrets, so the App's delete removes them with its
+/// secrets, after revoking them, and keyed by incarnation, so an App
+/// created again under the name never reuses them.
+struct Vault {
+    identity: age::x25519::Identity,
+    bucket: Option<Bucket>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stored {
+    access_key_id: String,
+    secret_access_key: String,
+}
+
+impl Vault {
+    fn key(app: &str, created: u64) -> String {
+        format!("_organism/secrets/{app}/{created}/storage-credentials.age")
+    }
+
+    fn bucket(&self) -> anyhow::Result<&Bucket> {
+        self.bucket
+            .as_ref()
+            .context("storage credentials are kept only once organismd holds the Bucket lease")
+    }
+
+    async fn load(&self, app: &str, created: u64) -> anyhow::Result<Option<Credentials>> {
+        let Some(ciphertext) = self.bucket()?.get(&Self::key(app, created)).await? else {
+            return Ok(None);
+        };
+        let plaintext = age::decrypt(&self.identity, &ciphertext)
+            .with_context(|| format!("decrypt App {app}'s storage credentials"))?;
+        let stored: Stored = serde_json::from_slice(&plaintext)
+            .with_context(|| format!("read App {app}'s decrypted storage credentials"))?;
+        Ok(Some(Credentials {
+            access_key_id: stored.access_key_id,
+            secret_access_key: stored.secret_access_key,
+            session_token: None,
+        }))
+    }
+
+    async fn save(&self, app: &str, created: u64, credentials: &Credentials) -> anyhow::Result<()> {
+        let stored = Stored {
+            access_key_id: credentials.access_key_id.clone(),
+            secret_access_key: credentials.secret_access_key.clone(),
+        };
+        let ciphertext = age::encrypt(&self.identity.to_public(), &serde_json::to_vec(&stored)?)
+            .with_context(|| format!("encrypt App {app}'s storage credentials"))?;
+        self.bucket()?
+            .put(&Self::key(app, created), ciphertext)
+            .await
+            .with_context(|| format!("store App {app}'s storage credentials"))
     }
 }
 

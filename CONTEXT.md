@@ -112,6 +112,10 @@ _Avoid_: API key, secret token
 The code organism places around a Worker's entry point so Brokered secrets and structured values appear in the Worker's environment.
 _Avoid_: shim, polyfill, middleware, loader
 
+**Storage credentials**:
+The bucket key an App's Node, `celld deploy` and operator commands hold: organismd's own in `shared` mode, or, in `prefix` mode, one issued for the App that reaches only its Prefix, stored encrypted beside its Brokered secrets.
+_Avoid_: S3 key, bucket token, IAM user
+
 **Stack lease**:
 The claim that lets exactly one Alchemy deploy of a given stack and stage change its state at a time.
 _Avoid_: state lock, deploy lock

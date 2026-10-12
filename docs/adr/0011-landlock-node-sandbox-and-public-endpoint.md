@@ -16,7 +16,7 @@ Apps were tailnet-only ([ADR 0010](0010-services-proxy-to-one-node.md)). An App 
 
 ## Consequences
 
-- All Apps still share one set of bucket credentials ([ADR 0002](0002-one-app-one-fleet-one-prefix.md)), and every Node holds them. A V8 escape in one App can rewrite another App's Deployment in the bucket, which then runs as that App. This is the biggest remaining gap; per-App S3 credentials are the follow-up.
+- All Apps still share one set of bucket credentials ([ADR 0002](0002-one-app-one-fleet-one-prefix.md)), and every Node holds them. A V8 escape in one App can rewrite another App's Deployment in the bucket, which then runs as that App. This is the biggest remaining gap; [ADR 0015](0015-per-app-storage-credentials.md)'s `prefix` mode closes it by giving each Node a key that reaches only its App's Prefix.
 - Landlock filters TCP ports only. UDP and connections to LAN or tailnet hosts are not filtered.
 - A V8 escape stays inside its Node's sandbox but keeps everything that Node has: its own data directory, its App's Durable Object state and the bucket credentials.
 - The denied ports are denied on every host, not only loopback: a Worker can't fetch any address on a port in `celld.portRange` or on the TCP API's port. Narrow the range to keep it clear of ports Workers need.

@@ -688,6 +688,11 @@ impl Config {
         }
         if let Some(storage) = &self.storage_credentials {
             storage.validate(self.endpoint.as_deref())?;
+            if storage.mode != StorageMode::Shared && self.secrets.is_none() {
+                bail!(
+                    "storageCredentials.mode: prefix needs the secrets section, whose identity encrypts each App's credentials in the bucket"
+                );
+            }
         }
         if self.budget.memory_mb == 0 {
             bail!("budget.memoryMb: must be greater than 0");
@@ -1178,7 +1183,9 @@ mod tests {
         let with = |section: &str| {
             VALID.replace(
                 "\"budget\"",
-                &format!("\"storageCredentials\": {section}, \"budget\""),
+                &format!(
+                    "\"storageCredentials\": {section}, \"secrets\": {{ \"listen\": \"127.0.0.1:7443\" }}, \"budget\""
+                ),
             )
         };
         assert_eq!(Config::parse(VALID).unwrap().storage_credentials, None);
@@ -1237,6 +1244,17 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.starts_with("storageCredentials.backend: "), "{error}");
+        // Issued credentials are kept encrypted to the secrets identity.
+        let error = Config::parse(&VALID.replace(
+            "\"budget\"",
+            r#""storageCredentials": { "mode": "prefix", "backend": "minio" }, "budget""#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.starts_with("storageCredentials.mode: prefix needs the secrets section"),
+            "{error}"
+        );
     }
 
     #[test]

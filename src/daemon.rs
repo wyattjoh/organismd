@@ -78,7 +78,12 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         ),
     }
     let credentials = Credentials::from_env()?;
-    let app_credentials = Arc::new(AppCredentials::new(&config, &credentials)?);
+    let identity = config
+        .secrets
+        .as_ref()
+        .map(secrets::load_identity)
+        .transpose()?;
+    let app_credentials = AppCredentials::new(&config, &credentials, identity.as_ref())?;
     match &config.storage_credentials {
         None => eprintln!(
             "organismd: storageCredentials is unset, so every App's Nodes hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state; set storageCredentials.mode to \"prefix\", or to \"shared\" to keep this"
@@ -88,11 +93,6 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
             serde_json::to_string(&settings.mode).unwrap_or_default()
         ),
     }
-    let identity = config
-        .secrets
-        .as_ref()
-        .map(secrets::load_identity)
-        .transpose()?;
     let tailscaled = match &config.tailscale {
         Some(settings) => {
             let secret = tailscale::secret_from_env()?;
@@ -124,7 +124,10 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     .await?;
     // From the moment the lease is taken, so a slow startup can't outlive it.
     let renewal = lease.spawn_renewal();
-    let celld = Celld::new(&config, celld_path, app_credentials)?;
+    // Issued credentials are kept, under the lease, beside the Brokered
+    // secrets.
+    let app_credentials = app_credentials.stored_in(bucket.clone().fenced(lease.fence()));
+    let celld = Celld::new(&config, celld_path, Arc::new(app_credentials))?;
     let checked = Checked {
         celld,
         sandbox: sandbox_view,

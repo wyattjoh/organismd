@@ -105,6 +105,15 @@ impl Harness {
     }
 }
 
+/// What [`TestBucket::allows`] asks of a key.
+#[derive(Clone, Copy, Debug)]
+pub enum KeyAccess {
+    Write,
+    Read,
+    List,
+    Delete,
+}
+
 /// A bucket owned by one test.
 #[derive(Debug)]
 pub struct TestBucket {
@@ -208,6 +217,20 @@ impl TestBucket {
             }
         }
         scoped
+    }
+
+    /// What the key `access_key`/`secret_key`, such as one a Node holds,
+    /// may do with the object `key`, or, for [`KeyAccess::List`], under the
+    /// prefix `key/`: whether MinIO let it.
+    pub fn allows(&self, access_key: &str, secret_key: &str, access: KeyAccess, key: &str) -> bool {
+        let target = format!("{MC_ALIAS}/{}/{key}", self.name);
+        let output = match access {
+            KeyAccess::Write => mc_as(access_key, secret_key, &["pipe", &target], b"probe"),
+            KeyAccess::Read => mc_as(access_key, secret_key, &["cat", &target], b""),
+            KeyAccess::List => mc_as(access_key, secret_key, &["ls", &format!("{target}/")], b""),
+            KeyAccess::Delete => mc_as(access_key, secret_key, &["rm", &target], b""),
+        };
+        output.status.success()
     }
 
     /// Writes `body` to `key`, as another writer to the bucket would.
@@ -367,11 +390,19 @@ fn mc(args: &[&str]) -> Output {
 
 /// Runs `mc` like [`mc`], writing `input` to its stdin.
 fn mc_with_input(args: &[&str], input: &[u8]) -> Output {
-    let config_dir = tempfile::tempdir().expect("failed to create an mc config directory");
-    let host = format!(
-        "http://{}:{}@127.0.0.1:{}",
+    let (user, password) = (
         require_env("MINIO_ROOT_USER"),
         require_env("MINIO_ROOT_PASSWORD"),
+    );
+    mc_as(&user, &password, args, input)
+}
+
+/// Runs `mc` like [`mc_with_input`], with its `local` alias holding the
+/// key `access_key`/`secret_key` instead of MinIO's root credentials.
+fn mc_as(access_key: &str, secret_key: &str, args: &[&str], input: &[u8]) -> Output {
+    let config_dir = tempfile::tempdir().expect("failed to create an mc config directory");
+    let host = format!(
+        "http://{access_key}:{secret_key}@127.0.0.1:{}",
         require_env("MINIO_PORT"),
     );
     let mut child = Command::new("mc")

@@ -1,31 +1,49 @@
 //! `storageCredentials`: in `prefix` mode each App's Nodes hold MinIO
-//! credentials confined to its own Prefix, proved before they're used and
-//! revoked with the App; `shared` keeps organismd's own.
+//! credentials confined to its own Prefix, proved before they're used,
+//! kept across restarts and revoked with the App; `shared` keeps
+//! organismd's own.
 
 mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, DaemonConfig, Harness, TestBucket, greeter, process_environ};
+use age::secrecy::ExposeSecret as _;
+use harness::{
+    Daemon, DaemonConfig, Harness, KeyAccess, TestBucket, greeter, process_environ, wait_until,
+};
 use serde_json::{Value, json};
 
 fn prefix_mode() -> Option<Value> {
     Some(json!({ "mode": "prefix", "backend": "minio" }))
 }
 
-/// The bucket credentials the App's Node runs with.
-fn node_access_key(daemon: &Daemon, app: &str) -> String {
+/// A secrets identity, which `prefix` mode encrypts issued credentials to.
+fn identity() -> String {
+    age::x25519::Identity::generate()
+        .to_string()
+        .expose_secret()
+        .to_string()
+}
+
+/// The bucket credentials the App's Node runs with, and the whole
+/// environment they came from.
+fn node_key(daemon: &Daemon, app: &str) -> (String, String, Vec<String>) {
     let (status, view) = daemon.request("GET", &format!("/apps/{app}"), None);
     assert_eq!(status, 200, "{view}");
     let pid = view["nodes"][0]["pid"]
         .as_u64()
         .expect("the App has a Node") as u32;
     let environ = process_environ(pid).expect("read the Node's environment");
-    environ
-        .iter()
-        .find_map(|entry| entry.strip_prefix("AWS_ACCESS_KEY_ID="))
-        .expect("the Node holds bucket credentials")
-        .to_string()
+    let read = |name: &str| {
+        let prefix = format!("{name}=");
+        environ
+            .iter()
+            .find_map(|entry| entry.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("the Node's environment has no {name}"))
+            .to_string()
+    };
+    let (access, secret) = (read("AWS_ACCESS_KEY_ID"), read("AWS_SECRET_ACCESS_KEY"));
+    (access, secret, environ)
 }
 
 fn daemon(harness: &Harness, bucket: &TestBucket, storage: Option<Value>) -> Daemon {
@@ -33,13 +51,14 @@ fn daemon(harness: &Harness, bucket: &TestBucket, storage: Option<Value>) -> Dae
         bucket,
         DaemonConfig {
             storage_credentials: storage,
+            secrets_identity: Some(identity()),
             ..DaemonConfig::default()
         },
     )
 }
 
 #[test]
-fn prefix_mode_runs_each_app_on_credentials_confined_to_its_prefix() {
+fn each_apps_node_holds_a_key_that_reaches_only_its_own_prefix() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, prefix_mode());
@@ -50,67 +69,115 @@ fn prefix_mode_runs_each_app_on_credentials_confined_to_its_prefix() {
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
     assert_eq!(daemon.app_get("shop-2", "/"), (200, "howdy".into()));
 
-    let mut users = bucket.scoped_users();
-    users.sort();
-    let resources = |app: &str| {
-        vec![
-            format!("arn:aws:s3:::{}/{app}/*", bucket.name),
+    let (access, secret, environ) = node_key(&daemon, "shop");
+    let (other, _, other_environ) = node_key(&daemon, "shop-2");
+    assert_ne!(access, other);
+    for entry in environ.iter().chain(&other_environ) {
+        assert!(
+            !entry.contains(&harness.minio.access_key)
+                && !entry.contains(&harness.minio.secret_key),
+            "a Node holds organismd's own credentials: {entry}"
+        );
+    }
+
+    let allows = |what, key: &str| bucket.allows(&access, &secret, what, key);
+    // Its own Prefix: what celld wrote there, and anything new.
+    assert!(allows(KeyAccess::Read, "shop/deploy/current.json"));
+    assert!(allows(KeyAccess::Write, "shop/written-by-its-key"));
+    assert!(allows(KeyAccess::List, "shop"));
+    // Another App's Prefix and organismd's own state.
+    for (what, key) in [
+        (KeyAccess::Read, "shop-2/deploy/current.json"),
+        (KeyAccess::Write, "shop-2/deploy/current.json"),
+        (KeyAccess::Delete, "shop-2/deploy/current.json"),
+        (KeyAccess::List, "shop-2"),
+        (KeyAccess::Read, "_organism/lease.json"),
+        (KeyAccess::Write, "_organism/lease.json"),
+        (KeyAccess::List, "_organism"),
+    ] {
+        assert!(!allows(what, key), "App shop's key may {what:?} {key}");
+    }
+    assert!(bucket.get("shop-2/deploy/current.json").is_some());
+
+    // The policy names the App's Prefix and nothing more.
+    let users = bucket.scoped_users();
+    let (_, granted) = users
+        .iter()
+        .find(|(user, _)| user == &access)
+        .unwrap_or_else(|| panic!("App shop's Node holds an unknown key: {users:?}"));
+    assert_eq!(
+        granted,
+        &[
+            format!("arn:aws:s3:::{}/shop/*", bucket.name),
             format!("arn:aws:s3:::{}", bucket.name),
         ]
-    };
-    assert_eq!(users.len(), 2, "{users:?}");
-    let shop = node_access_key(&daemon, "shop");
-    let shop_2 = node_access_key(&daemon, "shop-2");
-    assert_ne!(shop, harness.minio.access_key);
-    assert_ne!(shop, shop_2);
-    for (app, key) in [("shop", &shop), ("shop-2", &shop_2)] {
-        let (_, granted) = users
-            .iter()
-            .find(|(user, _)| user == key)
-            .unwrap_or_else(|| panic!("App {app}'s Node holds an unknown key: {users:?}"));
-        assert_eq!(granted, &resources(app), "{app}");
-    }
+    );
 
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}\n{}", daemon.logs());
-    let left: Vec<_> = bucket
-        .scoped_users()
-        .into_iter()
+    let left: Vec<_> = (bucket.scoped_users().into_iter())
         .map(|(user, _)| user)
         .collect();
-    assert_eq!(left, [shop_2], "the deleted App's credentials are revoked");
+    assert_eq!(left, [other], "the deleted App's key is revoked");
     assert_eq!(daemon.app_get("shop-2", "/"), (200, "howdy".into()));
 }
 
 #[test]
-fn a_restarted_daemon_issues_its_apps_new_credentials() {
+fn a_commit_and_a_roll_run_on_the_apps_key() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, prefix_mode());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let (access, secret, _) = node_key(&daemon, "shop");
+
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "env": { "ROLLED": "yes" } })),
+    );
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(body["nodes"][0]["generation"], 1, "{body}");
+    let (rolled_access, rolled_secret, environ) = node_key(&daemon, "shop");
+    assert!(environ.iter().any(|entry| entry == "ROLLED=yes"));
+    assert_eq!((rolled_access, rolled_secret), (access, secret));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
+
+    daemon.commit_artifact("shop", greeter("hello again"));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello again".into()));
+}
+
+#[test]
+fn a_restarted_daemon_reuses_the_stored_key() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let data = tempfile::TempDir::new().unwrap();
+    let identity = identity();
     let config = || DaemonConfig {
         data_dir: Some(data.path().to_path_buf()),
         storage_credentials: prefix_mode(),
+        secrets_identity: Some(identity.clone()),
         ..DaemonConfig::default()
     };
     let mut daemon = harness.daemon_with(&bucket, config());
     daemon.create_app("shop");
     daemon.commit_artifact("shop", greeter("hello"));
-    let key = node_access_key(&daemon, "shop");
+    let (access, secret, _) = node_key(&daemon, "shop");
     daemon.stop();
 
     let daemon = harness.daemon_with(&bucket, config());
-    let (_, body) =
-        harness::wait_until("the restored App to serve", Duration::from_secs(60), || {
-            Some(daemon.app_get("shop", "/")).filter(|(status, _)| *status == 200)
-        });
+    let (_, body) = wait_until("the restored App to serve", Duration::from_secs(60), || {
+        Some(daemon.app_get("shop", "/")).filter(|(status, _)| *status == 200)
+    });
     assert_eq!(body, "hello");
-    // The same user, with a secret only the new daemon knows.
-    assert_eq!(node_access_key(&daemon, "shop"), key);
+    // Not issued again: a new issue would replace the secret.
+    let (restored_access, restored_secret, _) = node_key(&daemon, "shop");
+    assert_eq!((restored_access, restored_secret), (access, secret));
     assert_eq!(bucket.scoped_users().len(), 1);
 }
 
 #[test]
-fn an_app_whose_credentials_fail_the_probe_is_not_created() {
+fn an_app_whose_key_fails_the_probe_is_not_created() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -119,6 +186,7 @@ fn an_app_whose_credentials_fail_the_probe_is_not_created() {
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
             storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
             ..DaemonConfig::default()
         },
     );
@@ -127,21 +195,42 @@ fn an_app_whose_credentials_fail_the_probe_is_not_created() {
     let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
     assert_eq!(status, 500, "{body}");
     assert!(
-        body["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("can't write inside its Prefix")),
+        body["error"].as_str().is_some_and(
+            |error| error.contains("App shop's credentials can't write inside its Prefix")
+        ),
         "{body}"
     );
     assert!(
         bucket.scoped_users().is_empty(),
-        "failed credentials are revoked"
+        "the failed key is revoked"
     );
     let (status, _) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(status, 404);
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(status["apps"], json!([]), "{status}");
 
     proxy.refuse_matching(None);
     daemon.create_app("shop");
     assert_eq!(bucket.scoped_users().len(), 1);
+}
+
+#[test]
+fn prefix_mode_needs_the_secrets_identity() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let output = harness.daemon_refusal(
+        &bucket,
+        DaemonConfig {
+            storage_credentials: prefix_mode(),
+            ..DaemonConfig::default()
+        },
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("storageCredentials.mode: prefix needs the secrets section"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -151,7 +240,7 @@ fn shared_mode_hands_every_app_organismds_own_credentials() {
     for storage in [None, Some(json!({ "mode": "shared" }))] {
         let daemon = daemon(&harness, &bucket, storage.clone());
         daemon.create_app("shop");
-        assert_eq!(node_access_key(&daemon, "shop"), harness.minio.access_key);
+        assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
         let warned = daemon
             .logs()
             .contains("every App's Nodes hold organismd's own bucket credentials");
