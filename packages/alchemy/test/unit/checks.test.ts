@@ -5,7 +5,7 @@ import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
-import { appWorkersOf, isRoutedWorker, refuseUnsupported } from "../../src/checks.ts";
+import { appWorkersOf, componentOf, isRoutedWorker, refuseUnsupported } from "../../src/checks.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
 
@@ -204,6 +204,123 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       },
     };
     expect(appWorkersOf(stack, "Api")).toEqual(["C", "B", "Api"]);
+  });
+
+  describe("componentOf", () => {
+    const declare = (workers: Declared[], bindings: Record<string, unknown[]> = {}) => ({
+      resources: Object.fromEntries(workers.map(resource).map((r) => [r.FQN, r])),
+      bindings,
+    });
+    const [b, c, d] = [resource(workerOf("B")), resource(workerOf("C")), resource(workerOf("D"))];
+
+    test("makes a Worker binding no other, and bound by none, a component of one", () => {
+      expect(componentOf(declare([workerOf("Api")]), "Api")).toEqual({
+        workers: ["Api"],
+        roots: ["Api"],
+        anchor: "Api",
+        committer: "Api",
+      });
+    });
+
+    test("joins a caller and its callees, anchored and Committed by the single root", () => {
+      const stack = declare([workerOf("Api"), workerOf("B"), workerOf("C")], {
+        Api: [bindsTo(b)],
+        B: [bindsTo(c)],
+      });
+      const expected = {
+        workers: ["C", "B", "Api"],
+        roots: ["Api"],
+        anchor: "Api",
+        committer: "Api",
+      };
+      // Every member finds the same component.
+      expect(componentOf(stack, "Api")).toEqual(expected);
+      expect(componentOf(stack, "C")).toEqual(expected);
+    });
+
+    test("anchors two roots sharing a callee on the first by logical ID, with no committer yet", () => {
+      const stack = declare([workerOf("D"), workerOf("Api"), workerOf("C")], {
+        D: [bindsTo(c)],
+        Api: [bindsTo(c)],
+      });
+      expect(componentOf(stack, "C")).toMatchObject({
+        roots: ["Api", "D"],
+        anchor: "Api",
+        committer: undefined,
+      });
+    });
+
+    test("has no anchor for a cycle with no root", () => {
+      const stack = declare([workerOf("C"), workerOf("D")], { C: [bindsTo(d)], D: [bindsTo(c)] });
+      expect(componentOf(stack, "C")).toMatchObject({
+        roots: [],
+        anchor: undefined,
+        committer: undefined,
+      });
+    });
+
+    test("leaves a component that an App's Worker belongs to to the App", () => {
+      const stack = declare(
+        [workerOf("Api"), workerOf("B"), workerOf("C"), app("Shop", api, [b])],
+        {
+          Api: [bindsTo(b)],
+          C: [bindsTo(b)],
+        },
+      );
+      expect(componentOf(stack, "C")).toBeUndefined();
+      expect(componentOf(stack, "Api")).toBeUndefined();
+    });
+  });
+
+  describe("for Workers joined by service bindings", () => {
+    test("routes a component of more than one Worker", () => {
+      const admin = resource(workerOf("Admin"));
+      const stack = {
+        resources: Object.fromEntries([api, helper, admin].map((r) => [r.FQN, r])),
+        bindings: { Api: [bindsTo(helper)] },
+      };
+      expect(isRoutedWorker(stack, "Api")).toBe(true);
+      expect(isRoutedWorker(stack, "Helper")).toBe(true);
+      expect(isRoutedWorker(stack, "Admin")).toBe(false);
+    });
+
+    test("refuses two Workers of one component hosting one Durable Object class", async () => {
+      expect(
+        await sweep([worker({}), helperOf({})], {
+          Api: [counter(), bindsTo(helper)],
+          Helper: [counter(nameOf(helper))],
+        }),
+      ).toContain(
+        "App of Worker Api: Workers Helper and Api both host Durable Object class Counter",
+      );
+      // Two components each keep their own.
+      expect(
+        await sweep([worker({}), helperOf({})], { Api: [counter()], Helper: [counter()] }),
+      ).toBeUndefined();
+    });
+
+    test("allows Consumers of any Worker its component deploys", async () => {
+      expect(
+        await sweep([worker({}), consumer("Jobs1", { scriptName: nameOf(api) })]),
+      ).toBeUndefined();
+      expect(
+        await sweep([worker({}), helperOf({}), consumer("Jobs1", { scriptName: nameOf(helper) })], {
+          Api: [bindsTo(helper)],
+        }),
+      ).toBeUndefined();
+    });
+
+    test("refuses a component Worker or its App taking the router's script name", async () => {
+      expect(
+        await sweep([worker({}), helperOf({ name: "organism-router" })], {
+          Api: [bindsTo(helper)],
+        }),
+      ).toContain(
+        "Worker Helper is named organism-router, which the router of its App deploys under",
+      );
+      // A Worker alone gets no router, so the name is free.
+      expect(await sweep([worker({ name: "organism-router" })])).toBeUndefined();
+    });
   });
 
   test("refuses a Worker reachable from two Apps' Primary Workers", async () => {
@@ -457,13 +574,28 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       "Queue Consumer Jobs1: `scriptName` must be the `workerName` of a Worker in this stack",
     );
     expect(
-      await sweep([
-        worker({}),
-        helperOf({}),
-        app("Shop", api),
-        consumer("Jobs1", { scriptName: nameOf(helper) }),
-      ]),
+      await sweep(
+        [
+          worker({}),
+          helperOf({}),
+          app("Shop", api, [helper]),
+          consumer("Jobs1", { scriptName: nameOf(helper) }),
+        ],
+        { Api: [bindsTo(helper)] },
+      ),
     ).toContain("Queue Consumer Jobs1: Worker Helper is no App's Primary Worker");
+    // Two roots sharing a callee are not deployed yet.
+    expect(
+      await sweep(
+        [
+          worker({}),
+          helperOf({}),
+          workerOf("Admin"),
+          consumer("Jobs1", { scriptName: nameOf(helper) }),
+        ],
+        { Api: [bindsTo(helper)], Admin: [bindsTo(helper)] },
+      ),
+    ).toContain("Queue Consumer Jobs1: Worker Helper is joined to more than one root");
   });
 
   test("refuses two Consumers of one queue", async () => {

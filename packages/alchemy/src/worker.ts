@@ -1,7 +1,8 @@
 // The Organism provider for Alchemy's stock `Cloudflare.Worker` type (ADR
 // 0003): it builds the Worker into one module (ADR 0004) and stages it as an
-// Artifact. Its App Commits it; a lone Worker is its own App, which its
-// provider creates, Commits and deletes (`lone.ts`). The Artifact also
+// Artifact. Its App Commits it: an `Organism.App`, or the App its component
+// of Workers joined by service bindings is, which the component's root
+// creates and Commits and its anchor deletes (`component.ts`). The Artifact also
 // carries the Worker's Queue Consumers, which celld attaches when the Worker
 // is deployed, and the manifest of its static assets, whose bodies are
 // staged first.
@@ -36,9 +37,10 @@ import {
   withConfig,
 } from "./build.ts";
 import {
+  type Component,
+  componentOf,
   consumersOf,
   containersOf,
-  isLoneWorker,
   isRoutedWorker,
   refuseUnsupported,
   resolveKnown,
@@ -48,12 +50,20 @@ import {
 import * as Client from "./client.ts";
 import { decodeSettings, imageRefusal, materializedFiles } from "./containers.ts";
 import { envConfig, envRefusal, needsWrapper, withSecrets, workerEnv } from "./env.ts";
-import { deployOwnApp, type OwnApp, ownAppChanged, workersDevOf } from "./lone.ts";
+import {
+  deployComponent,
+  deployMember,
+  type Member,
+  memberSecrets,
+  type OwnApp,
+  ownAppChanged,
+  workersDevOf,
+} from "./component.ts";
 import { defaultScriptName } from "./name.ts";
 
 /**
  * The Worker's attributes, with the Brokered secrets its App stores with
- * organismd (ADR 0005) and, for a lone Worker, its own App.
+ * organismd (ADR 0005) and, for a member of its own App, that App.
  */
 type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
   secrets?: Redacted.Redacted<Record<string, string>> | undefined;
@@ -138,7 +148,7 @@ const classesOf = (output: WorkerAttributes | undefined) =>
   Object.keys(output?.durableObjectNamespaces ?? {});
 
 /**
- * The App a deployed lone Worker is, if it is one.
+ * The App a deployed Worker is a member of, if it is its own App's.
  */
 const ownAppOf = (output: WorkerAttributes | undefined) => output?.organism;
 
@@ -255,6 +265,48 @@ const recorded = Effect.fn(function* (fqn: string) {
       persisted.status === "replaced")
     ? (persisted.attr as Record<string, unknown> | undefined)
     : undefined;
+});
+
+/**
+ * The component of the Worker `fqn` when it deploys as its own App: one no
+ * `Organism.App` serves, with a root that Commits it.
+ */
+const ownComponentOf = Effect.fn(function* (fqn: string) {
+  const component = componentOf(yield* Stack, fqn);
+  return component?.committer === undefined ? undefined : component;
+});
+
+/**
+ * The component's members other than `fqn`, in Commit order, as Alchemy
+ * recorded them. The root reconciles after every member it binds, so each
+ * has its record; one that has none was bound by a name alone, which
+ * orders nothing, and is refused.
+ */
+const othersOf = Effect.fn(function* (component: Component, fqn: string, root: boolean) {
+  const stack = yield* Stack;
+  const others: Member[] = [];
+  for (const member of component.workers.filter((worker) => worker !== fqn)) {
+    const attributes = (yield* recorded(member)) as WorkerAttributes | undefined;
+    if (attributes === undefined) {
+      if (!root) {
+        continue;
+      }
+      return yield* refuse(
+        fqn,
+        `Worker ${member}, which service bindings join to it in one App, hasn't been deployed before it, though this Worker Commits that App; bind that Worker by its own value or output, not a name, so it deploys first`,
+      );
+    }
+    others.push({
+      id: stack.resources[member]?.LogicalId ?? member,
+      script: attributes.workerName,
+      artifact: attributes.hash?.bundle,
+      secrets: memberSecrets(attributes.secrets),
+      workersDev: attributes.organism?.workersDev ?? true,
+      crons: attributes.crons ?? [],
+      own: attributes.organism,
+    });
+  }
+  return others;
 });
 
 /**
@@ -483,7 +535,10 @@ export const WorkerLive = () =>
           const built = yield* buildWithBindings(fqn, props, rows, script, consumers);
           yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
-          const ownApp = isLoneWorker(yield* Stack, fqn) && ownAppChanged(props, ownAppOf(output));
+          const component = yield* ownComponentOf(fqn);
+          const ownApp =
+            component !== undefined &&
+            ownAppChanged(props, ownAppOf(output), component.committer === fqn);
           return built.digest === output?.hash?.input && !renamed && !ownApp
             ? ({ action: "noop" } as const)
             : UPDATE;
@@ -544,30 +599,45 @@ export const WorkerLive = () =>
             // reach the Artifact.
             secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
           });
-          if (!isLoneWorker(yield* Stack, fqn)) {
+          const component = yield* ownComponentOf(fqn);
+          if (component === undefined) {
             return attributes;
           }
-          const own = yield* deployOwnApp(
-            client,
-            {
-              id,
-              fqn,
-              instanceId,
-              script: name,
-              artifact,
-              secrets,
-              workersDev: workersDevOf(props),
-            },
-            ownAppOf(output),
-          );
+          const root = component.committer === fqn;
+          const others = yield* othersOf(component, fqn, root);
+          const own = root
+            ? yield* deployComponent(
+                client,
+                {
+                  fqn,
+                  instanceId,
+                  member: {
+                    id,
+                    script: name,
+                    artifact,
+                    secrets,
+                    workersDev: workersDevOf(props),
+                    crons: attributes.crons ?? [],
+                    own: ownAppOf(output),
+                  },
+                },
+                others,
+                ownAppOf(output),
+              )
+            : yield* deployMember(
+                client,
+                { script: name, artifact, workersDev: workersDevOf(props) },
+                others,
+                ownAppOf(output),
+              );
           return { ...attributes, ...own };
         }),
         // Staged Artifacts are content-addressed and shared, so nothing else
-        // is deleted; an App's delete removes the Deployment. A Worker that
-        // is its own App's anchor deletes that App and its Prefix.
+        // is deleted; an App's delete removes the Deployment. The anchor of
+        // its own App deletes that App and its Prefix.
         delete: Effect.fn(function* ({ output }) {
           const own = ownAppOf(output);
-          if (own?.anchor === true) {
+          if (own?.anchor === true && own.app !== undefined) {
             yield* client.deleteApp(own.app);
           }
         }),
