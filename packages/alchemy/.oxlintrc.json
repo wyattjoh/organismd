@@ -8,7 +8,12 @@
     "@typescript-eslint/no-explicit-any": "off",
     "@typescript-eslint/no-non-null-assertion": "off"
   },
-  "ignorePatterns": [".alchemy/**", ".stacks/**", "test/unit/fixtures/vite-site/dist/**"],
+  "ignorePatterns": [
+    ".alchemy/**",
+    ".stacks/**",
+    "test/unit/fixtures/vite-site/dist/**",
+    "test/unit/fixtures/astro-site/dist/**"
+  ],
   "env": {
     "builtin": true
   }

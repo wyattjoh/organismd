@@ -3,9 +3,10 @@
 // (`Cloudflare.Workers.resolveSource`), with organism's rolldown plugins
 // merged into its `build` options, and a thin second pass wraps that output
 // in a generated entry for the Entry wrapper, the celld fixes and the
-// reserved scheduled entrypoint. A Vite source's server output is several
-// files, so its second pass is a full one: it collapses them into one module
-// and applies the env view and the reserved-export check there.
+// reserved scheduled entrypoint. A Website's source (Vite, or a `source`
+// provider such as Astro's) builds server output of several files, so its
+// second pass is a full one: it collapses them into one module and applies
+// the env view and the reserved-export check there.
 
 import { createHash } from "node:crypto";
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -38,7 +39,7 @@ export type BuildInput = {
   fqn: string;
   /**
    * The user's entry module: a path relative to the working directory, or a
-   * `file:` URL. A Vite Website has none; its `vite` options name the entry.
+   * `file:` URL. A Website has none; its source names the entry.
    */
   main: string | undefined;
   /**
@@ -46,8 +47,14 @@ export type BuildInput = {
    */
   vite?: ViteOptions | undefined;
   /**
-   * The env a Vite source sees at build time, which inlines its `VITE_`
-   * values into the client bundle, each `Worker.URL` already its URL.
+   * A Website's `source` descriptor, such as Astro's, built through the
+   * source provider it names.
+   */
+  source?: SourceOptions | undefined;
+  /**
+   * The env a Website's source sees at build time, which inlines its public
+   * values (Vite's `VITE_`, Astro's `PUBLIC_`) into the client bundle, each
+   * `Worker.URL` already its URL.
    */
   env?: Record<string, unknown> | undefined;
   /**
@@ -194,6 +201,22 @@ type WorkerBuildOptions = NonNullable<Cloudflare.WorkerProps["build"]>;
 export type ViteOptions = NonNullable<Cloudflare.WorkerProps["vite"]>;
 
 /**
+ * A Website's `source` descriptor, as Alchemy's Worker props type it.
+ */
+export type SourceOptions = NonNullable<Cloudflare.WorkerProps["source"]>;
+
+/**
+ * Whether the Worker is a Website whose source builds its own server output
+ * (its `vite` options, or a `source` provider), which a full second pass
+ * collapses into one module.
+ *
+ * @param worker - The Worker's props or build input.
+ * @returns Whether the Worker is such a Website.
+ */
+export const isWebsite = (worker: { vite?: unknown; source?: unknown }) =>
+  worker.vite !== undefined || worker.source !== undefined;
+
+/**
  * Alchemy's Worker bridge builds Effect's Node terminal, which subscribes to
  * `process.stdin` events. workerd's stdin is an event emitter; celld's is a
  * plain `{ fd, isTTY }` with no event methods, so the bridge would fail on
@@ -243,7 +266,7 @@ const RPC_VISIBLE = `const rpcVisible = (Base) => class extends Base {
  * celld's `Response.clone()` throws for a streaming body that wasn't read
  * yet, where workerd tees it (as celld's own `Request.clone()` does). React
  * Router's RSC handler clones its stream response, so every page would fail.
- * A Vite Website's clone of such a response therefore tees the body, keeping
+ * A Website's clone of such a response therefore tees the body, keeping
  * one branch and handing the other to the copy.
  */
 const RESPONSE_CLONE = `const clone = Response.prototype.clone;
@@ -298,8 +321,8 @@ const RUNTIME_PATH = fileURLToPath(new URL("./runtime.ts", import.meta.url));
 const STDIN_SHIM_ID = "\0organism:stdin-shim";
 
 /**
- * The module holding {@link RESPONSE_CLONE}, which a Vite Website's second
- * pass imports first.
+ * The module holding {@link RESPONSE_CLONE}, which a Website's second pass
+ * imports first.
  */
 const RESPONSE_CLONE_ID = "\0organism:response-clone";
 
@@ -340,13 +363,13 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
           `export const ${SCHEDULED_ENTRYPOINT} = scheduledEntrypoint(WorkerEntrypoint, handler);`,
         ]
       : [`export default ${wrapped(expression)};`];
-  const vite = input.vite !== undefined;
-  if (input.external && !input.wrap && !input.scheduled && !vite && input.assetsFirst !== true) {
+  const website = isWebsite(input);
+  if (input.external && !input.wrap && !input.scheduled && !website && input.assetsFirst !== true) {
     return `export * from ${main};\nexport { default } from ${main};\n`;
   }
   return [
     ...(effect ? [`import ${JSON.stringify(STDIN_SHIM_ID)};`] : []),
-    ...(vite ? [`import ${JSON.stringify(RESPONSE_CLONE_ID)};`] : []),
+    ...(website ? [`import ${JSON.stringify(RESPONSE_CLONE_ID)};`] : []),
     ...(input.scheduled ? [`import { WorkerEntrypoint } from "cloudflare:workers";`] : []),
     ...wrapperImport,
     `import * as user from ${main};`,
@@ -453,15 +476,21 @@ const secondPass = (source: string): rolldown.Plugin => ({
 const isRelative = (id: string) => id.startsWith("./") || id.startsWith("../");
 
 /**
- * A Vite source's second pass, which collapses its server output into one
- * module: the generated entry, the Entry wrapper's runtime and every file of
+ * `dir` as its real path, since Vite fails to load its config under a
+ * symbolic link (such as macOS's `/tmp`).
+ */
+const realRoot = (dir: string | undefined) => realpathSync(path.resolve(dir ?? "."));
+
+/**
+ * A Website's second pass, which collapses its source's server output into
+ * one module: the generated entry, the Entry wrapper's runtime and every file of
  * the output a relative import reaches (the entry's sibling chunks, and
  * another environment's beside them) are bundled, wasm stays external beside
- * the module under its file name, and every other specifier the Vite build
+ * the module under its file name, and every other specifier the build
  * left external (`cloudflare:` and `node:` modules) stays external.
  */
-const viteSecondPass: rolldown.Plugin = {
-  name: "organism:vite-second-pass",
+const websiteSecondPass: rolldown.Plugin = {
+  name: "organism:website-second-pass",
   resolveId: (id, importer) =>
     id === RUNTIME_ID
       ? RUNTIME_PATH
@@ -481,8 +510,8 @@ const viteSecondPass: rolldown.Plugin = {
 };
 
 /**
- * Refuses, as {@link entryExports} does in a source build, a Vite source's
- * entry module `source` exporting the name of the reserved scheduled
+ * Refuses, as {@link entryExports} does in a source build, a Website's
+ * source entry module `source` exporting the name of the reserved scheduled
  * entrypoint.
  */
 const sourceExports = (fqn: string, source: string): rolldown.Plugin => ({
@@ -566,24 +595,25 @@ const buildFailed = (fqn: string) => (error: { message: string }) =>
  * The Worker's source, as Alchemy's SourceProvider resolves it, with the
  * context its `hash` and `build` take. A `main` Worker's `build` options get
  * organism's plugins and output into `dir`, and its entry's exports land in
- * `exports`. A Vite Website's root is its real path, since Vite fails to load
- * its config under a symbolic link (such as macOS's `/tmp`).
+ * `exports`. A Website's root is its real path ({@link realRoot}).
  */
 const sourceOf = (input: BuildInput, dir: string, exports: string[]) =>
   Effect.gen(function* () {
     const props = (
-      input.vite === undefined
+      input.vite !== undefined
         ? {
-            main: input.main,
-            isExternal: input.external,
-            exports: input.exports,
-            build: sourceBuildOptions(input, dir, exports),
-          }
-        : {
             isExternal: true,
-            vite: { ...input.vite, rootDir: realpathSync(path.resolve(input.vite.rootDir ?? ".")) },
+            vite: { ...input.vite, rootDir: realRoot(input.vite.rootDir) },
             env: input.env,
           }
+        : input.source !== undefined
+          ? { isExternal: true, source: sourceWithRealRoot(input.source), env: input.env }
+          : {
+              main: input.main,
+              isExternal: input.external,
+              exports: input.exports,
+              build: sourceBuildOptions(input, dir, exports),
+            }
     ) as Cloudflare.WorkerProps;
     const source = yield* Cloudflare.Workers.resolveSource(props);
     const context = Cloudflare.Workers.makeSourceContext({
@@ -596,6 +626,18 @@ const sourceOf = (input: BuildInput, dir: string, exports: string[]) =>
     });
     return { source, context };
   });
+
+/**
+ * A `source` descriptor with its project root, which the provider's options
+ * carry as Astro's do, as its real path ({@link realRoot}).
+ */
+const sourceWithRealRoot = (source: SourceOptions): SourceOptions => {
+  const options = source.options as { rootDir?: unknown } | undefined;
+  return options === undefined ||
+    (options.rootDir !== undefined && typeof options.rootDir !== "string")
+    ? source
+    : { ...source, options: { ...options, rootDir: realRoot(options.rootDir) } };
+};
 
 /**
  * Runs `effect`, which uses the Worker's source, with the services
@@ -640,15 +682,15 @@ const buildSource = (input: BuildInput, dir: string) =>
   );
 
 /**
- * The digest of a Vite Website's input as Alchemy's Vite source hashes it,
- * without building, or `undefined` for any other Worker, whose source only
- * a build tells.
+ * The digest of a Website's input as its source (Alchemy's Vite source, or
+ * a `source` provider) hashes it, without building, or `undefined` for any
+ * other Worker, whose source only a build tells.
  *
  * @param input - The Worker to hash.
  * @returns An Effect producing the source's input digest.
  */
 export const sourceInputHash = Effect.fn("Organism.sourceInputHash")(function* (input: BuildInput) {
-  if (input.vite === undefined) {
+  if (!isWebsite(input)) {
     return undefined;
   }
   return yield* withSourceServices(
@@ -661,7 +703,7 @@ export const sourceInputHash = Effect.fn("Organism.sourceInputHash")(function* (
 });
 
 /**
- * Writes a Vite source's server output under `dir` at its own paths, so the
+ * Writes a Website source's server output under `dir` at its own paths, so the
  * relative imports between its files, across environments too, resolve.
  */
 const writeServerOutput = (output: Bundle.BundleOutput, dir: string) => {
@@ -675,7 +717,7 @@ const writeServerOutput = (output: Bundle.BundleOutput, dir: string) => {
 /**
  * Builds the Worker into one JavaScript module plus wasm and returns it as an
  * Artifact. Its source builds through Alchemy's SourceProvider, and a second
- * pass wraps that output in the generated entry; a Vite source's server
+ * pass wraps that output in the generated entry; a Website source's server
  * output, its entry first, collapses into that module there. Fails when the
  * output splits into several chunks or carries any other file, because
  * celld's `no_bundle` deploy takes exactly one module.
@@ -691,18 +733,18 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
 
-  const vite = input.vite !== undefined;
+  const website = isWebsite(input);
   const built = yield* buildSource(input, sourceDir);
-  // A Vite source's output is its entry first, then the chunks and files
+  // A Website source's output is its entry first, then the chunks and files
   // (such as server CSS) beside it; only the second pass's output is held to
   // one module.
-  const { module: sourceModule, wasm } = vite
+  const { module: sourceModule, wasm } = website
     ? {
         module: built.bundle.files[0],
         wasm: built.bundle.files.filter((file) => file.path.endsWith(".wasm")),
       }
     : yield* singleModule(input.fqn, built.bundle);
-  if (vite) {
+  if (website) {
     writeServerOutput(built.bundle, sourceDir);
   }
   const source = path.join(sourceDir, sourceModule.path);
@@ -718,13 +760,14 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
     {
       input: entry,
       cwd: process.cwd(),
-      // The Vite build already chose its modules for a Worker; a `require`
-      // it left stays one rather than becoming an import of `node:module`.
-      ...(vite ? { platform: "neutral" as const } : {}),
-      plugins: vite
+      // The Website's build already chose its modules for a Worker; a
+      // `require` it left stays one rather than becoming an import of
+      // `node:module`.
+      ...(website ? { platform: "neutral" as const } : {}),
+      plugins: website
         ? [
             ...(input.wrap ? [workersEnvView] : []),
-            viteSecondPass,
+            websiteSecondPass,
             sourceExports(input.fqn, source),
           ]
         : [secondPass(source)],
@@ -748,7 +791,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
   const artifact: Artifact = {
     module: { name: moduleName(module.path), content: text(module.content) },
     wasm: wasm.map((file) => ({
-      name: vite ? path.basename(file.path) : file.path,
+      name: website ? path.basename(file.path) : file.path,
       content: base64(file.content),
     })),
     config: celldConfig(input),
@@ -781,7 +824,7 @@ const digestOf = (artifact: Artifact, source?: string) =>
 
 /**
  * The built Worker whose module and assets the digest `source` decides: a
- * Vite Website's, from its source's input digest and the settings it builds
+ * Website's, from its source's input digest and the settings it builds
  * with. Its digest then stays the same until `source` or its config changes.
  *
  * @param built - A built Worker, or one {@link plannedBuild} stands in for.
