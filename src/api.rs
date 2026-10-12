@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::app::{App, Patch};
 use crate::artifact::Artifact;
+use crate::registry::Deployed;
 use crate::state::Stacks;
 use crate::supervisor::{self, Operator, Supervisor};
 use state::Leased;
@@ -435,7 +436,18 @@ struct CommitRequest {
     /// true}`, after it. Each other is an Artifact id, or `{"artifact",
     /// "script"}` with the script name the App's service bindings reach it
     /// by.
-    artifacts: Vec<supervisor::CommitWorker>,
+    #[serde(default)]
+    artifacts: Option<Vec<supervisor::CommitWorker>>,
+    /// In place of `artifacts`: the Workers to deploy, in order, callees
+    /// before callers and the router last, each other `{"artifact",
+    /// "script", "service", "public"}`, deployed under its own script and
+    /// exposed as it says.
+    #[serde(default)]
+    workers: Option<Vec<supervisor::CommitWorker>>,
+    /// With `workers`: the script of the Worker that serves the Hosts
+    /// naming no Worker.
+    #[serde(default)]
+    default_script: Option<String>,
     /// Worker vars this Commit adds to the Artifact's own, such as an App
     /// token, which must not ride in a content-addressed Artifact.
     #[serde(default)]
@@ -446,26 +458,49 @@ struct CommitRequest {
     secrets: Option<supervisor::CommitSecrets>,
 }
 
+impl CommitRequest {
+    /// The Commit it asks for, in either shape.
+    fn into_commit(self) -> Result<Deployed, supervisor::Error> {
+        let refused = |why: &str| Err(supervisor::Error::Invalid(why.to_string()));
+        let workers = match (self.artifacts, self.workers, &self.default_script) {
+            (Some(_), Some(_), _) => {
+                return refused("a Commit takes either artifacts or workers, not both");
+            }
+            (_, Some(_), None) => {
+                return refused("defaultScript: a Commit of workers names its default script");
+            }
+            (_, None, Some(_)) => {
+                return refused("defaultScript: only a Commit of workers names a default script");
+            }
+            (_, Some(workers), Some(_)) => workers,
+            (artifacts, None, None) => artifacts.unwrap_or_default(),
+        };
+        Ok(Deployed {
+            workers,
+            vars: self.vars,
+            secrets: self.secrets,
+            default_script: self.default_script,
+        })
+    }
+}
+
 async fn commit(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
     Leased(claim): Leased,
     JsonBody(request): JsonBody<CommitRequest>,
 ) -> Response {
+    let commit = match request.into_commit() {
+        Ok(commit) => commit,
+        Err(refused) => return refused.into_response(),
+    };
+    let artifact = commit.workers.last().map(|worker| worker.artifact.clone());
     // Its own task, so a caller that goes away can't leave a Commit between
     // its deploys, with its App's Node starts held.
-    let committing = (supervisor.clone(), name.clone(), request.artifacts.clone());
+    let committing = (supervisor.clone(), name.clone());
     let committed = tokio::spawn(async move {
-        let (supervisor, name, artifacts) = committing;
-        supervisor
-            .commit(
-                &name,
-                &artifacts,
-                &request.vars,
-                request.secrets.as_ref(),
-                claim,
-            )
-            .await
+        let (supervisor, name) = committing;
+        supervisor.commit(&name, commit, claim).await
     })
     .await
     .unwrap_or_else(|error| {
@@ -479,7 +514,7 @@ async fn commit(
     respond(committed.map(|committed| {
         json!({
             "app": name,
-            "artifact": request.artifacts.last().map(|worker| &worker.artifact),
+            "artifact": artifact,
             "version": committed.version,
             "revokePending": committed.revoke_pending,
         })

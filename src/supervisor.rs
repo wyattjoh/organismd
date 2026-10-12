@@ -6,6 +6,7 @@ mod change;
 mod commit;
 mod containers;
 mod events;
+mod exposure;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
 mod resources;
 mod status;
@@ -161,6 +162,9 @@ struct Entry {
     deployed: Option<Deployed>,
     /// See [`Record::committing`].
     committing: Option<String>,
+    /// How a Commit under way exposes the App once it deploys; see
+    /// [`Self::exposure`].
+    exposing: Option<exposure::Exposure>,
     /// `true` while no Node of the App may start: a Commit is between its
     /// first and last deploy, or one cut short is not yet rolled back, so
     /// the Fleet's selector may name a Co-hosted Worker, which a starting
@@ -267,6 +271,10 @@ pub struct AppView {
     /// Every Worker of the App's last Commit, in deploy order, without
     /// configs; empty when nothing is recorded, as for an adopted Version.
     pub workers: Vec<WorkerView>,
+    /// The script of the Worker serving the Hosts naming no Worker, when
+    /// the App's last Commit was one of `workers`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_script: Option<String>,
     /// The public port of the App's Node, which its Tailscale Service
     /// proxies to on loopback and an external ingress follows.
     pub port: u16,
@@ -466,7 +474,16 @@ impl Supervisor {
     /// `view` with its live App's Tailscale Service, when there is one, and
     /// its effective public hostname. Called without the `apps` lock held.
     fn with_service(&self, mut view: AppView) -> AppView {
-        if let Some(tailscale) = self.tailscale.as_ref().filter(|_| !view.deleting) {
+        let tailscale = self.tailscale.as_ref().filter(|_| !view.deleting);
+        // Since a Commit of `workers`, each Worker has its own Service, if
+        // any, rather than the App.
+        if let (Some(tailscale), Some(_)) = (tailscale, &view.default_script) {
+            for worker in &mut view.workers {
+                if let Some(service) = &mut worker.service {
+                    service.service = Some(tailscale.service(&worker.script));
+                }
+            }
+        } else if let Some(tailscale) = tailscale {
             let worker_services = (view.worker_services.iter())
                 .map(|label| tailscale.service(label))
                 .collect();
@@ -970,12 +987,12 @@ impl Supervisor {
         };
         // An App whose delete is running drains: its Node may still be
         // finishing requests Serve proxied to it.
+        let public = self.public.as_ref().map(|public| public.config());
         let apps = (self.apps.lock().unwrap().values())
             .filter(|entry| matches!(entry.deletion, Deletion::Live | Deletion::Active))
             .map(|entry| {
                 let service = AppService {
-                    tags: (entry.app.tailscale.as_ref()).map(|tailscale| tailscale.tags.clone()),
-                    worker_services: entry.app.worker_services.clone(),
+                    services: entry.exposure(public).services,
                     port: entry.public_port(),
                     draining: entry.deletion == Deletion::Active,
                 };
@@ -996,12 +1013,13 @@ impl Supervisor {
         let routes = (self.apps.lock().unwrap().values())
             .filter(|entry| matches!(entry.deletion, Deletion::Live | Deletion::Active))
             .filter_map(|entry| {
+                let hostnames = entry.exposure(Some(public.config())).hostnames;
                 let route = Route {
-                    hostname: public.config().hostname(&entry.app)?,
+                    hostnames,
                     port: entry.public_port(),
                     draining: entry.deletion == Deletion::Active,
                 };
-                Some((entry.app.name.clone(), route))
+                (!route.hostnames.is_empty()).then(|| (entry.app.name.clone(), route))
             })
             .collect();
         public.set_routes(routes);
@@ -1049,7 +1067,7 @@ impl Supervisor {
         let holder = apps.values().find(|entry| {
             entry.app.name != app.name
                 && matches!(entry.deletion, Deletion::Live | Deletion::Active)
-                && public.hostname(&entry.app).as_deref() == Some(hostname.as_str())
+                && entry.holds(Some(public)).hostnames.contains(&hostname)
         });
         let Some(holder) = holder else {
             return Ok(());
@@ -1359,7 +1377,18 @@ impl Supervisor {
             // The App is no longer live, so the tailnet node has stopped
             // taking its service up; only the lease holder changes it.
             if let Some(tailscale) = &self.tailscale {
-                let removed = tailscale.remove_services(&tombstone.app);
+                // The App's own Services, and its Workers' since a Commit
+                // of `workers`.
+                let mut labels: Vec<String> =
+                    tombstone.app.service_labels().map(str::to_string).collect();
+                let exposure =
+                    exposure::Exposure::of(&tombstone.app, tombstone.deployed.as_ref(), None);
+                for label in exposure.labels() {
+                    if !labels.iter().any(|known| known == label) {
+                        labels.push(label.to_string());
+                    }
+                }
+                let removed = tailscale.remove_services(name, &labels);
                 lease::guard(self.registry.fence(), removed).await?;
             }
             if let Some(public) = &self.public {
@@ -2044,10 +2073,15 @@ fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
 
 /// Refuses `app` when one of its Service labels, its name or a Worker
 /// Service's, is already another App's, live or still being deleted: each
-/// label names one Tailscale Service, `svc:<label>`.
+/// label names one Tailscale Service, `svc:<label>`. Another App holds its
+/// name, and each label it is exposed under, or a Commit under way adds.
 fn service_conflict(apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Error> {
     for other in apps.values().filter(|entry| entry.app.name != app.name) {
-        let taken = (other.app.worker_services.iter()).find(|label| **label == app.name);
+        let holds = other.holds(None);
+        let workers: Vec<&str> = (holds.labels())
+            .filter(|label| *label != other.app.name)
+            .collect();
+        let taken = workers.iter().find(|label| **label == app.name);
         if let Some(label) = taken {
             return Err(Error::Conflict(format!(
                 "App {} would take the Tailscale Service svc:{label}, which is a Worker Service of App {}; choose another name",
@@ -2055,7 +2089,7 @@ fn service_conflict(apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Err
             )));
         }
         let taken = (app.worker_services.iter())
-            .find(|label| **label == other.app.name || other.app.worker_services.contains(label));
+            .find(|label| **label == other.app.name || workers.contains(&label.as_str()));
         if let Some(label) = taken {
             return Err(Error::Conflict(format!(
                 "App {}'s Worker Service svc:{label} is already App {}'s; choose another name",
@@ -2086,6 +2120,7 @@ impl Entry {
             artifact: record.artifact,
             deployed: record.deployed,
             committing: record.committing,
+            exposing: None,
             held: watch::Sender::new(false),
             rollback_error: None,
             rollback_failures: 0,
@@ -2137,7 +2172,7 @@ impl Entry {
     /// The Workers its last Commit deployed, as recorded in `deployed`.
     fn worker_views(&self) -> Vec<WorkerView> {
         (self.deployed.as_ref())
-            .map(|deployed| commit::worker_views(&self.app.name, &deployed.workers))
+            .map(|deployed| commit::worker_views(&self.app.name, deployed))
             .unwrap_or_default()
     }
 
@@ -2175,6 +2210,8 @@ impl Entry {
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             workers: self.worker_views(),
+            default_script: (self.deployed.as_ref())
+                .and_then(|deployed| deployed.default_script.clone()),
             port: self.public_port(),
             nodes: self
                 .nodes()
