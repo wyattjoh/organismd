@@ -8,7 +8,7 @@ mod harness;
 use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, TestBucket, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, TestBucket, only_worker, wait_until};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,18 +56,17 @@ fn fetcher(daemon: &Daemon, label: &str) -> String {
     }))
 }
 
-fn commit_request(artifact: &str) -> Value {
-    json!({
-        "artifacts": [artifact],
-        "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
-    })
+fn commit_request(app: &str, artifact: &str) -> Value {
+    let mut request = only_worker(app, artifact);
+    request["secrets"] = json!({ "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" });
+    request
 }
 
 fn commit(daemon: &Daemon, app: &str, artifact: &str) -> Value {
     let (status, body) = daemon.request(
         "POST",
         &format!("/apps/{app}/commit"),
-        Some(commit_request(artifact)),
+        Some(commit_request(app, artifact)),
     );
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
     body
@@ -147,8 +146,13 @@ fn a_cleanup_during_a_commit_never_revokes_the_token_it_issued() {
     let second = fetcher(&daemon, "second");
 
     let (committed, cleaned) = std::thread::scope(|scope| {
-        let committing = scope
-            .spawn(|| daemon.request("POST", "/apps/shop/commit", Some(commit_request(&second))));
+        let committing = scope.spawn(|| {
+            daemon.request(
+                "POST",
+                "/apps/shop/commit",
+                Some(commit_request("shop", &second)),
+            )
+        });
         // Clean up once the Commit has issued its token.
         wait_until("the Commit to issue its token", NODE_TIMEOUT, || {
             (tokens(&bucket, "shop").0 == 2).then_some(())
@@ -183,7 +187,11 @@ fn competing_commits_and_cleanups_leave_the_served_deployment_its_token() {
         for artifact in &artifacts[1..] {
             let daemon = &daemon;
             running.push(scope.spawn(move || {
-                daemon.request("POST", "/apps/shop/commit", Some(commit_request(artifact)))
+                daemon.request(
+                    "POST",
+                    "/apps/shop/commit",
+                    Some(commit_request("shop", artifact)),
+                )
             }));
             running.push(
                 scope.spawn(move || daemon.request("POST", "/apps/shop/tokens/cleanup", None)),
@@ -215,8 +223,11 @@ fn a_commit_that_brokers_secrets_needs_a_broker() {
         "module": { "name": "worker.js", "content": "export default {};" },
         "config": { "compatibility_date": "2026-09-01" },
     }));
-    let (status, body) =
-        daemon.request("POST", "/apps/shop/commit", Some(commit_request(&artifact)));
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(commit_request("shop", &artifact)),
+    );
     assert_eq!(status, 409, "{body}");
     let (status, _) = daemon.request("POST", "/apps/shop/tokens/cleanup", None);
     assert_eq!(status, 409);
@@ -249,7 +260,7 @@ fn served_version(bucket: &TestBucket, app: &str) -> Option<String> {
 /// daemon while it runs, and returns the response's status line, if any.
 fn send_commit(socket: &std::path::Path, artifact: &str) -> String {
     use std::io::{Read, Write};
-    let body = commit_request(artifact).to_string();
+    let body = commit_request("shop", artifact).to_string();
     let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
     write!(
         stream,

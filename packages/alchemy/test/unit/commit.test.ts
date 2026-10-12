@@ -16,7 +16,7 @@ import { type Committed, commitWorkers } from "../../src/commit.ts";
 type Outcome = "ok" | "revoke-failed" | "failed" | "no-broker";
 
 const fakeOrganism = () => {
-  const commits: { artifacts: ReadonlyArray<CommitWorker>; secrets: CommitSecrets | undefined }[] =
+  const commits: { workers: ReadonlyArray<CommitWorker>; secrets: CommitSecrets | undefined }[] =
     [];
   const commitOutcomes: Outcome[] = [];
   const cleanupOutcomes: ("ok" | "failed")[] = [];
@@ -27,9 +27,9 @@ const fakeOrganism = () => {
 
   const client = {
     putSecrets: () => Effect.void,
-    commit: (_name: string, artifacts: ReadonlyArray<CommitWorker>, secrets?: CommitSecrets) =>
+    commit: (_name: string, workers: ReadonlyArray<CommitWorker>, secrets?: CommitSecrets) =>
       Effect.suspend(() => {
-        commits.push({ artifacts, secrets });
+        commits.push({ workers, secrets });
         const outcome = commitOutcomes.shift() ?? "ok";
         if (outcome === "failed") return Effect.fail(failure(500));
         if (outcome === "no-broker") {
@@ -57,19 +57,34 @@ const fakeOrganism = () => {
   };
 };
 
+/**
+ * A Worker of a Commit without a Service or public hostnames.
+ */
+const worker = <A extends string | undefined>(artifact: A, script: string) => ({
+  artifact,
+  script,
+  service: null,
+  public: null,
+});
+
 const deploy = (
   organism: ReturnType<typeof fakeOrganism>,
   previous: Committed | undefined,
   secrets: Record<string, string>,
   artifact: string | undefined = "a1",
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
-  cohosted: { artifact: string | undefined; script: string }[] = [],
+  callees: ReturnType<typeof worker<string | undefined>>[] = [],
 ) =>
   Effect.runPromiseExit(
     commitWorkers(
       organism.client,
       "shop",
-      { workers: [...cohosted, { artifact, script: "api" }], secrets },
+      {
+        workers: [...callees, worker(artifact, "api")],
+        secrets,
+        defaultScript: "api",
+        exposureChanged: false,
+      },
       previous,
       onFailedFirstCommit,
     ),
@@ -84,14 +99,12 @@ describe("commitWorkers", () => {
   test("Commits a single Worker's Artifact as a list of one", async () => {
     const organism = fakeOrganism();
     succeeded(await deploy(organism, undefined, {}));
-    expect(organism.commits.map((commit) => commit.artifacts)).toEqual([
-      [{ artifact: "a1", script: "api" }],
-    ]);
+    expect(organism.commits.map((commit) => commit.workers)).toEqual([[worker("a1", "api")]]);
   });
 
-  test("Commits Co-hosted Workers first, and again when only one of them changes", async () => {
+  test("Commits callees first, and again when only one of them changes", async () => {
     const organism = fakeOrganism();
-    const greeter = (artifact: string | undefined) => [{ artifact, script: "greeter" }];
+    const greeter = (artifact: string | undefined) => [worker(artifact, "greeter")];
     const first = succeeded(
       await deploy(organism, undefined, {}, "a1", Effect.void, greeter("g1")),
     );
@@ -99,32 +112,31 @@ describe("commitWorkers", () => {
     const same = succeeded(await deploy(organism, first, {}, "a1", Effect.void, greeter("g1")));
     const changed = succeeded(await deploy(organism, same, {}, "a1", Effect.void, greeter("g2")));
     expect(changed.artifacts).toEqual(["g2", "a1"]);
-    expect(organism.commits.map((commit) => commit.artifacts)).toEqual([
-      [
-        { artifact: "g1", script: "greeter" },
-        { artifact: "a1", script: "api" },
-      ],
-      [
-        { artifact: "g2", script: "greeter" },
-        { artifact: "a1", script: "api" },
-      ],
+    expect(organism.commits.map((commit) => commit.workers)).toEqual([
+      [worker("g1", "greeter"), worker("a1", "api")],
+      [worker("g2", "greeter"), worker("a1", "api")],
     ]);
   });
 
-  test("Commits a router last and records the Primary Worker's Artifact", async () => {
+  test("Commits a router last and records the last other Worker's Artifact", async () => {
     const organism = fakeOrganism();
     const workers = [
-      { artifact: "g1", script: "greeter" },
-      { artifact: "a1", script: "api" },
+      worker("g1", "greeter"),
+      worker("a1", "api"),
       { artifact: "r1", router: true as const },
     ];
     const run = (previous: Committed | undefined) =>
       Effect.runPromiseExit(
-        commitWorkers(organism.client, "shop", { workers, secrets: {} }, previous),
+        commitWorkers(
+          organism.client,
+          "shop",
+          { workers, secrets: {}, defaultScript: "api", exposureChanged: false },
+          previous,
+        ),
       );
     const first = succeeded(await run(undefined));
     expect(first).toMatchObject({ artifact: "a1", artifacts: ["g1", "a1", "r1"] });
-    expect(organism.commits.map((commit) => commit.artifacts)).toEqual([workers]);
+    expect(organism.commits.map((commit) => commit.workers)).toEqual([workers]);
     succeeded(await run(first));
     expect(organism.commits).toHaveLength(1);
   });
@@ -132,12 +144,12 @@ describe("commitWorkers", () => {
   test("Commits nothing while a Worker has no Artifact yet", async () => {
     const organism = fakeOrganism();
     const first = succeeded(await deploy(organism, undefined, {}));
-    const pending = [{ artifact: undefined, script: "greeter" }];
+    const pending = [worker(undefined, "greeter")];
     expect(succeeded(await deploy(organism, first, {}, "a2", Effect.void, pending))).toEqual(first);
     expect(organism.commits).toHaveLength(1);
   });
 
-  test("a single-Worker App's state from before Co-hosted Workers needs no Commit", async () => {
+  test("a single-Worker App's state from before Apps had more than one Worker needs no Commit", async () => {
     const organism = fakeOrganism();
     const { artifacts: _, ...before } = succeeded(await deploy(organism, undefined, {}));
     succeeded(await deploy(organism, before, {}));

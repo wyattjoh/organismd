@@ -106,14 +106,14 @@ test("a routed App renders one card per Worker, holding that Worker's own bindin
     "Infrastructure",
     "2",
     "Worker Services",
-    "Primary Worker",
+    "Anchor Worker",
     "store-4b7e",
     "Worker Service",
     "store-api",
   ]);
   expect(cards["Worker store-4b7e"]).toEqual([
     "store-4b7e",
-    "Primary Worker",
+    "Anchor Worker",
     "7",
     "Crons",
     "*/5 * * * *",
@@ -138,7 +138,7 @@ test("a routed App renders one card per Worker, holding that Worker's own bindin
   ]);
   expect(cards["Worker store-api"]).toEqual([
     "store-api",
-    "Co-hosted Worker",
+    "Member Worker",
     "5",
     "D1 database",
     "DB",
@@ -159,7 +159,7 @@ test("a routed App renders one card per Worker, holding that Worker's own bindin
   ]);
   expect(cards["Worker store-email"]).toEqual([
     "store-email",
-    "Co-hosted Worker",
+    "Member Worker",
     "5",
     "Crons",
     "0 9 * * *",
@@ -182,7 +182,7 @@ test("a routed App draws each cron on the Worker that declares it, never on the 
   const cards = regions(markup);
   expect(cards["Worker store-4b7e"]?.slice(0, 6)).toEqual([
     "store-4b7e",
-    "Primary Worker",
+    "Anchor Worker",
     "7",
     "Crons",
     "*/5 * * * *",
@@ -190,7 +190,7 @@ test("a routed App draws each cron on the Worker that declares it, never on the 
   ]);
   expect(cards["Worker store-email"]?.slice(0, 5)).toEqual([
     "store-email",
-    "Co-hosted Worker",
+    "Member Worker",
     "5",
     "Crons",
     "0 9 * * *",
@@ -226,7 +226,7 @@ test("a multi-Worker App committed without a router shows every Worker", () => {
   const markup = render("jobs-2d9c");
   const cards = regions(markup);
   expect(Object.keys(cards)).toEqual(["Worker jobs-2d9c", "Worker jobs-runner"]);
-  expect(cards["Worker jobs-2d9c"]?.slice(0, 2)).toEqual(["jobs-2d9c", "Primary Worker"]);
+  expect(cards["Worker jobs-2d9c"]?.slice(0, 2)).toEqual(["jobs-2d9c", "Anchor Worker"]);
   expect(cards["Worker jobs-runner"]).toContain("jobs");
   expect(cards["Worker jobs-runner"]).not.toContain("jobs-state");
   expect(cards["Worker jobs-2d9c"]?.slice(3, 5)).toEqual(["Crons", "*/1 * * * *"]);
@@ -262,26 +262,26 @@ test("a routed App labels each service binding between its Workers, with its ent
   ]);
 });
 
-test("a routed App's router sends requests to the Primary Worker and its Worker Services, as infrastructure", () => {
+test("a routed App's router sends requests to the anchor and its Worker Services, as infrastructure", () => {
   const markup = render("store-4b7e");
   const router = regions(markup)["Worker organism-router"];
   expect(router?.slice(0, 4)).toEqual(["organism-router", "Router", "Infrastructure", "2"]);
-  // The router names the Primary Worker by its own script, its alias.
+  // The router names the anchor by its own script.
   expect(section(router, "Worker Services", 4)).toEqual([
     "Worker Services",
-    "Primary Worker",
+    "Anchor Worker",
     "store-4b7e",
     "Worker Service",
     "store-api",
   ]);
-  // A Co-hosted Worker reached only by another Worker has no Worker Service, and the
+  // A member reached only by another Worker has no Worker Service, and the
   // router's reserved bindings are never shown as the App's own.
   expect(router).not.toContain("store-email");
   expect(router).not.toContain("Service binding");
   expect(texts(markup).some((text) => text.includes("__ORGANISM"))).toBe(false);
 });
 
-test("a service binding resolves the Primary Worker by its alias, and draws an unknown target unresolved", () => {
+test("a service binding resolves the anchor by its script, and draws an unknown target unresolved", () => {
   const cards = regions(render("jobs-2d9c"));
   expect(section(cards["Worker jobs-runner"], "Service binding", 5)).toEqual([
     "Service binding",

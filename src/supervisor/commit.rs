@@ -40,12 +40,11 @@ pub struct CommitSecrets {
 /// App may take.
 pub const ROUTER_SCRIPT: &str = "organism-router";
 
-/// One Worker of a Commit: its staged Artifact and the script name its
-/// App's service bindings reach it by, which is that Worker's own name in
-/// the stack. A bare Artifact id is a Worker no service binding reaches.
-/// `{"artifact", "router": true}`, last, is the App's router. In a Commit
-/// of `workers` each other Worker also says where it is exposed:
-/// `{"artifact", "script", "service", "public"}`.
+/// One Worker of a Commit: its staged Artifact, its own script name, and
+/// where it is exposed, `{"artifact", "script", "service", "public"}`; or,
+/// last, the App's router, `{"artifact", "router": true}`. A bare Artifact
+/// id or `{"artifact", "script"}` alone is only read back from a legacy
+/// record's `deployed` (see [`layout`]).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(from = "WorkerEntry", into = "WorkerEntry")]
 pub struct CommitWorker {
@@ -168,14 +167,15 @@ impl From<WorkerEntry> for CommitWorker {
 
 /// Where each Worker of `commit`, the App `name`'s Commit in deploy order,
 /// deploys and the part it plays: the router, last when it carries the
-/// router flag, under [`ROUTER_SCRIPT`]. In a Commit of `workers`, every
-/// other Worker deploys under its own script, and the one `defaultScript`
-/// names is the Primary Worker. Otherwise the Primary Worker, the last
-/// other one, deploys under the App's name, so its Prefix and the Durable
-/// Objects it keys by script name stay where they were whether or not a
-/// router follows, and every other Worker is Co-hosted, under the script
-/// its App's service bindings reach it by. [`worker_scripts`] checks a
-/// Commit takes this shape.
+/// router flag, under [`ROUTER_SCRIPT`]; every other Worker under its own
+/// script, the one `defaultScript` names as the Primary Worker (the
+/// anchor). [`worker_scripts`] checks a Commit takes this shape.
+///
+/// Legacy: a record's `deployed` from before per-Worker Commits has no
+/// `defaultScript`. Its Primary Worker, the last but the router, deployed
+/// under the App's name, which a rollback to it repeats, and its other
+/// Workers under the scripts its App's service bindings reach them by. No
+/// API request takes that shape any more.
 fn layout<'a>(
     name: &'a str,
     commit: &'a Deployed,
@@ -191,13 +191,13 @@ fn layout<'a>(
             (WorkerRole::Router, ROUTER_SCRIPT)
         } else if let Some(default) = commit.default_script.as_deref() {
             match own == default {
-                true => (WorkerRole::Primary, own),
-                false => (WorkerRole::Cohosted, own),
+                true => (WorkerRole::Anchor, own),
+                false => (WorkerRole::Member, own),
             }
         } else if Some(index) == primary {
-            (WorkerRole::Primary, name)
+            (WorkerRole::Anchor, name)
         } else {
-            (WorkerRole::Cohosted, own)
+            (WorkerRole::Member, own)
         }
     })
 }
@@ -205,9 +205,10 @@ fn layout<'a>(
 /// Checks `commit`, the App `name`'s, and returns the script each of its
 /// Workers deploys under, as [`layout`] places them: a Commit has a Primary
 /// Worker, a router only last, and a distinct, valid script for each
-/// Co-hosted Worker. In a Commit of `workers`, every Worker but the router
-/// names its own script, and `defaultScript` names one of them, the last
-/// unless a router follows; only such a Commit exposes a Worker.
+/// Co-hosted Worker. Every Worker but the router names its own script, and
+/// `defaultScript` names one of them, the last unless a router follows; a
+/// legacy record's `deployed` has no `defaultScript` and exposes no Worker
+/// (see [`layout`]).
 fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str>, Error> {
     let workers = &commit.workers;
     let per_worker = commit.default_script.is_some();
@@ -239,8 +240,8 @@ fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str
             "artifacts[{index}]: only a Commit of workers sets a Worker's service or public hostnames"
         )));
     }
-    // Every Worker a Commit of `workers` names deploys under its own
-    // script; otherwise the Primary Worker takes the App's.
+    // Every Worker deploys under its own script, but a legacy record's
+    // Primary Worker, which took the App's.
     let named = if per_worker { routed } else { cohosted };
     let mut seen = Vec::with_capacity(named.len());
     for (index, worker) in named.iter().enumerate() {
@@ -322,10 +323,12 @@ pub struct CommittedConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkerRole {
-    /// The last Worker that isn't the router, deployed under the App's name.
-    Primary,
-    /// Any other Worker, deployed under its own script name.
-    Cohosted,
+    /// The Worker `defaultScript` names, which Hosts naming no Worker reach:
+    /// its App's anchor (in a legacy record, the last Worker that isn't the
+    /// router, deployed under the App's name).
+    Anchor,
+    /// Any other member of the App, deployed under its own script name.
+    Member,
     /// The App's router, last, deployed under [`ROUTER_SCRIPT`].
     Router,
 }
@@ -336,16 +339,11 @@ pub struct WorkerView {
     pub role: WorkerRole,
     /// The script the Worker deployed under.
     pub script: String,
-    /// The Primary Worker's own script, which its stored Artifacts' service
-    /// bindings still name it by, when it differs from the App's name, under
-    /// which it deployed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alias: Option<String>,
     pub artifact: String,
-    /// The Worker's own Tailscale Service, in a Commit of `workers`.
+    /// The Worker's own Tailscale Service.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<WorkerServiceView>,
-    /// The Worker's public hostnames, in a Commit of `workers`.
+    /// The Worker's public hostnames.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public: Option<WorkerPublicView>,
 }
@@ -371,17 +369,12 @@ pub struct WorkerPublicView {
 }
 
 /// The Workers of `commit`, the App `name`'s in deploy order, each with the
-/// role and script [`layout`] gives it, the Primary Worker's own script as
-/// its alias when it deployed under the App's name, and where each is
-/// exposed.
+/// role and script [`layout`] gives it and where it is exposed.
 pub fn worker_views(name: &str, commit: &Deployed) -> Vec<WorkerView> {
     (layout(name, commit).zip(&commit.workers))
         .map(|((role, script), worker)| WorkerView {
             role,
             script: script.to_string(),
-            alias: (worker.script.clone()).filter(|own| {
-                commit.default_script.is_none() && role == WorkerRole::Primary && own != name
-            }),
             artifact: worker.artifact.clone(),
             service: (worker.service.as_ref()).map(|service| WorkerServiceView {
                 service: None,
@@ -624,6 +617,10 @@ impl Supervisor {
             entry.artifact = Some(served.artifact.clone());
             entry.deployed = Some(commit.clone());
             entry.exposing = None;
+            // The App's legacy exposure settings gave way to its Workers'.
+            entry.app.tailscale = None;
+            entry.app.public = None;
+            entry.app.worker_services.clear();
             entry.record()
         })?;
         self.publish_services();
@@ -663,10 +660,10 @@ impl Supervisor {
     async fn load_workers(&self, name: &str, commit: &Deployed) -> Result<Vec<Artifact>, Error> {
         let scripts = worker_scripts(name, commit)?;
         let primary = (layout(name, commit).zip(&commit.workers))
-            .find_map(|((role, _), worker)| (role == WorkerRole::Primary).then_some(worker))
+            .find_map(|((role, _), worker)| (role == WorkerRole::Anchor).then_some(worker))
             .expect("checked by worker_scripts");
-        // Only a Primary Worker deployed under the App's name is reached
-        // by another script than its own.
+        // Only a legacy record's Primary Worker, deployed under the App's
+        // name, is reached by another script than its own.
         let alias = (primary.script.as_deref()).filter(|_| commit.default_script.is_none());
         let mut artifacts = Vec::with_capacity(commit.workers.len());
         for worker in &commit.workers {

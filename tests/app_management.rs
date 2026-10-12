@@ -15,6 +15,40 @@ fn app_json(daemon: &Daemon, args: &[&str]) -> Value {
 }
 
 #[test]
+fn app_level_exposure_settings_are_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    // Each Worker's Commit entry says where it is exposed, not the App.
+    for (field, value) in [
+        ("tailscale", json!({ "tags": ["tag:shop"] })),
+        ("public", json!({})),
+        ("workerServices", json!(["greeter"])),
+    ] {
+        for (method, path, mut body) in [
+            ("POST", "/apps", json!({ "name": "other" })),
+            ("PATCH", "/apps/shop", json!({})),
+        ] {
+            body[field] = value.clone();
+            let (code, answer) = daemon.request(method, path, Some(body.clone()));
+            assert_eq!(code, 400, "{method} {body}: {answer}");
+            let error = answer["error"].as_str().unwrap_or_default();
+            assert!(
+                error.starts_with(&format!("{field}: ")) && error.contains("`workers`"),
+                "{method} {body}: {answer}"
+            );
+        }
+    }
+    let (code, _) = daemon.request("GET", "/apps/other", None);
+    assert_eq!(code, 404);
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    for field in ["tailscale", "public", "workerServices"] {
+        assert!(app.get(field).is_none(), "{app}");
+    }
+}
+
+#[test]
 fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
     let harness = Harness::start();
     let bucket = harness.bucket();

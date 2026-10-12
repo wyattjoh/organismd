@@ -1,0 +1,64 @@
+---
+status: accepted
+---
+
+# The Worker is the deploy unit; `Organism.App` is removed
+
+Supersedes [ADR 0003](0003-alchemy-provider-swap.md) and amends ADRs [0010](0010-services-proxy-to-one-node.md), [0011](0011-landlock-node-sandbox-and-public-endpoint.md) and [0012](0012-worker-services-through-a-router.md).
+
+ADR 0003 let a stack swap Cloudflare's providers for an Organism's, but only by adding `Organism.App`, an organism-only resource that Committed its Workers and carried the App's URLs, exposure and settings. A stack written for Cloudflare therefore didn't deploy unchanged: it had to declare an App, read URLs from it, and re-express `domain`, `workersDev` and `Worker.URL` in organism-only props. We removed `Organism.App`. As on Cloudflare, the Worker is now the deploy unit, and a stack targets an Organism by swapping only `providers` and `state`.
+
+- **Grouping.** Each connected component of the stack's service-binding graph (bindings in either direction, transitively) is one App: one Fleet, Node and Prefix. A lone Worker is a component of one. Workers that bind each other keep sharing a Node, Prefix and data, as Co-hosted Workers did, with nothing to declare.
+- **Anchor and name.** A component's roots are the Workers no other member binds. The anchor is its single root, or else the root whose logical ID sorts first, and the App is named after the anchor's script name. The name is sticky: every member records it, and once any member is deployed the App keeps that name, so adding Workers or bindings never moves its Prefix. If the anchor is removed and the others stay joined, the App keeps its name, and the root sorting first takes over the Hosts naming no Worker.
+- **Commit.** Each Worker stages its own Artifact. A root reconciles after every Worker it reaches, so it Commits the whole component at once: every member under its own script, with its own exposure, and the router (ADR 0012) when there is more than one. When a component has several roots, the roots this deploy reconciles meet in a per-command coordinator, and the last to arrive Commits for all of them, so a component is Committed once per deploy. A root's plan folds in every member's Artifact digest, so a change to a callee alone still Commits its App.
+- **Settings.** App-wide settings (`memoryMb`, `placementWeight`, `nodeEnv`) and a Worker's own service tags move to an optional `organism` key on the Worker's props, which the package adds to Alchemy's `WorkerProps` by module augmentation and which Cloudflare's providers ignore. Any member may set an App-wide setting, and two members that disagree are refused.
+- **URLs.** Cloudflare's props keep their meaning, within what an Organism serves. `workersDev`, on by default, gives the Worker its own Worker Service, named by its script name, and its own Tailscale Service on an Organism with Tailscale. `domain` and its aliases become the Worker's public hostnames. `Worker.URL` becomes a plain var holding the Worker's own URL before the build. The Worker's `url` is its public hostname, else its Service URL, else its Node's loopback URL.
+- **Builds.** Every Worker builds through Alchemy's own `Cloudflare.Workers.resolveSource`, so Vite (TanStack Start, React Router, Foldkit, SPAs), Astro and StaticSite Websites build exactly as on Cloudflare. organism then collapses the output into the single module celld deploys and adds the Entry wrapper. A Worker without server output deploys as celld's asset-only project.
+- **Regrouping.** A deployed Worker's data lives in its App's Prefix, and nothing moves it between Prefixes. Any plan that would put a deployed Worker in another App is refused, naming the Workers and the binding: a new binding joining two deployed Apps, or a removed binding or Worker splitting one. Removing a member detaches it at the App's next Commit, and deleting the last member deletes the App and its Prefix.
+
+## API
+
+- `POST /apps` and `PATCH /apps/{name}` take App-wide settings only. `tailscale`, `public` and `workerServices` are refused with 400 naming the field.
+- `PATCH /apps/{name}` also takes an owner takeover, `{"owner", "adopt": true}`. It is accepted only under the caller's Stack lease, and a changed `owner` without `adopt` is refused with 409.
+- A Commit is `{"workers", "defaultScript", "secrets"?}`. Each Worker is `{"artifact", "script", "service": {"tags"?} | null, "public": {"hostnames"} | null}`, with the router `{"artifact", "router": true}` last. `defaultScript` names the anchor's script, which receives the Hosts that name no Worker. Every Worker deploys under its own script, so the Primary Worker's aliasing to the App's name and its service-binding retargeting are gone. The old `artifacts` shape is refused with 400.
+- An App's view reports exposure only per Worker, in `workers` (`service`, `public`). The App-level `tailscale`, `public` and `workerServices` fields and the Worker's `alias` are gone. A Worker's `role` is `anchor` for the one `defaultScript` names, `member` for the others and `router` for the router; `primary` and `cohosted` are gone.
+- `GET /status` adds `tailscale.magicDnsSuffix` and `public.domains`, so the provider can compute a Worker's URL before building it.
+
+## Migration
+
+An App created by `Organism.App` moves to its Workers and keeps its Prefix, data and Durable Objects:
+
+1. Pin the old Primary Worker's `name` to the old App name.
+2. Move the App's settings onto the Worker (`organism`, `domain`, `workersDev`).
+3. Run `alchemy deploy --adopt`.
+
+The anchor finds an App of its name that someone else owns. Without `--adopt` the plan refuses, naming the App and the flag; with it, the takeover `PATCH` makes the Worker the App's owner. Old Co-hosted Workers keep their script names, which were already their `workerName`s. A stack's state still holds the `Organism.App` row its last deploy wrote, and Alchemy refuses to plan a row whose type no provider handles. The package therefore keeps a provider for that type alone: a stack can't declare one, and removing a row never deletes its App, since the row goes because the package dropped the resource, not because the user chose to delete the App. When no Worker took the App over, the deploy warns, naming the App, and leaves it to a later `--adopt` or to `organismctl app delete`.
+
+Upgrade organismd first, then the package. organismd still reads a Registry record written before per-Worker exposure: until that App's first new Commit it keeps the App's old Services, public hostname and rollback target, and that Commit's record drops them.
+
+## Considered Options
+
+- **Keep `Organism.App` beside Worker-level exposure.** Two ways to say the same thing, and a stack written for Cloudflare still wouldn't deploy unchanged.
+- **One App per Worker, joined only by declaration.** Service bindings between Apps would cross Prefixes and Nodes, which celld can't do, and shared data would split.
+- **Let a regrouping move the Worker.** Moving a Worker's Durable Objects and storage between Prefixes is a data migration organism doesn't do. Refusing keeps data from being silently stranded.
+- **Elect a single committer across roots by plan order.** Alchemy may skip a root (an upstream failure) or reconcile roots in any order. A coordinator in which the last root to arrive Commits works whatever the order.
+
+## Consequences
+
+- The Version stays the same on a Commit that changes only a member that isn't deployed last. celld derives the Version from the router alone, else from the anchor, so in a routed App the Version changes only with the routes.
+- A Worker's script name is also its Service name and Host label, so script names, App names and Service names share one namespace on an Organism, as ADR 0012 set out for Worker Services.
+- A fresh App holds no Tailscale Service until its first Commit. It used to get `svc:<app>` on create.
+
+## Open decision
+
+ADR 0007's Replacement can no longer happen from a stack. Changing a Worker's pinned `name` updates the Worker in place inside its fixed App: the Prefix stays, and the Worker's Durable Object namespaces move to the new script name, which celld keys them by. This is untested. We haven't decided whether to refuse the change at plan time or to accept it.
+
+## Known gaps
+
+- A routed Worker with assets serves them first and ignores `runWorkerFirst`.
+- A routed asset-only Worker ignores its bindings at runtime.
+- The coordinator's 5-minute wait for a root that never arrives is untested.
+- An interrupted destroy can leave an App behind.
+- A static Astro site (`output: "static"`) should take the asset-only path, but this is untested.
+- An App whose Version organismd adopted from celld (its `deployed` cleared) is exposed nowhere until its next Commit. Before this change it was exposed under its own name.
+- An App still on a legacy record keeps its old exposure, but `GET /apps/{name}`, status and organismctl don't report it, since they report exposure only per Worker.

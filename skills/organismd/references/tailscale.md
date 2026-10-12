@@ -4,14 +4,14 @@ Read this when the target Organism has Tailscale enabled (`GET /status` reports 
 
 ## What a stack gets
 
-On a Tailscale-enabled Organism every App gets a Tailscale Service, `svc:<app name>`, at `https://<app name>.<tailnet>.ts.net`. In the stack:
+On a Tailscale-enabled Organism every Worker gets a Tailscale Service of its own, `svc:<script>`, at `https://<script>.<tailnet>.ts.net`, unless its `workersDev` is `false`. In the stack:
 
-- `app.url` is that service URL, which proxies straight to the App's Node on loopback; and `app.port` is that Node's public port. Both are as of the last deploy; `GET /apps/{name}` reports the Node's current `port`. A Replacement gets a new service URL.
-- The App's `tailscale` attribute holds the service's `service`, `url`, `state` and `error` as organismd reported them at the end of the deploy.
-- `tailscale: { tags: ["tag:shop"] }` replaces the daemon's default service tags for that App.
-- `workerServices: { greeter }` gives a Worker of the App (its Primary Worker or one it binds) its own Service, `svc:greeter` at `https://greeter.<tailnet>.ts.net`, with the App's tags, proxying to the same Node; the attribute's `tailscale.workerServices` lists each with its state. An App with more than one Worker is served by a generated router, which sends a request whose Host starts with a Worker Service's name to its Worker and the rest to the Primary Worker. Each name is unique across the Organism's Apps and Worker Services.
+- `worker.url` is that service URL (unless the Worker has a `domain`, whose URL comes first), which proxies straight to its App's Node on loopback; `Organism.attributesOf(worker).port` is that Node's public port. Both are as of the last deploy; `GET /apps/{name}` reports the Node's current `port`.
+- `Organism.attributesOf(worker).service` holds the service's `service`, `url`, `state` and `error` as organismd reported them at the end of the deploy.
+- `organism: { tailscale: { tags: ["tag:shop"] } }` on a Worker replaces the daemon's default service tags for that Worker's service.
+- An App with more than one Worker is served by a generated router, which sends a request whose Host starts with a Worker's script name to that Worker and the rest to the anchor Worker, whose script is the App's name. Each script name with a service is unique across the Organism's Apps and services.
 
-Pin the App's `name` to choose its service name. On an Organism without Tailscale, `url` is `http://127.0.0.1:<port>` for an external ingress to front, there is no `tailscale` attribute, and setting `tailscale.tags` is refused.
+Pin a Worker's `name` to choose its service name. On an Organism without Tailscale, `url` is `http://127.0.0.1:<port>` for an external ingress to front, there is no `service` attribute, and setting `organism.tailscale.tags` is refused.
 
 ## Operator prerequisites
 
@@ -28,7 +28,7 @@ organismd automates none of these; confirm them with the user before relying on 
    "grants": [{ "src": ["autogroup:member"], "dst": ["tag:organism-svc"], "ip": ["443"] }]
    ```
 
-   Each tag an App sets for itself needs the same three rules.
+   Each tag a Worker sets for itself needs the same three rules.
 
 2. **OAuth client** with only the `auth_keys` and `services` scopes, holding only `tag:organism`. It needs no `devices:core` scope. Its secret goes in the daemon's `ORGANISM_TAILSCALE_CLIENT_SECRET`, never the config file or a stack.
 
@@ -36,7 +36,7 @@ organismd automates none of these; confirm them with the user before relying on 
 
 ## Reading a service's state
 
-`organismctl status`, `organismctl app show APP_NAME`, `GET /apps/{name}` and the App's `tailscale` attribute report one of:
+`organismctl status`, `organismctl app show APP_NAME`, `GET /apps/{name}` (each Worker's `service`) and the Worker's `service` attribute report one of:
 
 - `defining`: not defined yet; settles within a pass.
 - `awaitingApproval`: served and advertised, but the tailnet hasn't approved the node as its host. Check `autoApprovers.services` for the service's tags.
@@ -48,6 +48,6 @@ None of these fails a deploy. `alchemy deploy` waits up to 30 seconds for approv
 
 ## Hazards
 
-- **Without its service, an App is reachable only on its Node's loopback port**, or at its public hostname when it sets `public`. If Tailscale is later removed from the config, the App still runs, but only an operator's own ingress pointed at that port, and following it after each Roll, or its public route, reaches it.
-- **A Roll briefly runs two Nodes.** The Service, and a public App's route, move to the new Node before the old one hands off; a request at the instant of the swap can get a 503.
+- **Without its service, a Worker is reachable only on its App's Node's loopback port**, or at its public hostname when it sets `domain`. If Tailscale is later removed from the config, the App still runs, but only an operator's own ingress pointed at that port, and following it after each Roll, or its public route, reaches it.
+- **A Roll briefly runs two Nodes.** The Services, and a public Worker's route, move to the new Node before the old one hands off; a request at the instant of the swap can get a 503.
 - **Lost node state leaves a stale device.** Losing `<dataDir>/tailscale` makes the next start join as a new device whose hostname gains a `-N` suffix; the old, offline device stays in the tailnet until the operator removes it in the admin console, since the client has no `devices:core` scope.

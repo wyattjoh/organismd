@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, signal, try_http_get,
-    wait_until,
+    Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, only_worker, signal,
+    try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -131,7 +131,7 @@ fn a_primary_worker_reaches_its_cohosted_worker() {
         let (status, body) = daemon.request(
             "POST",
             "/apps/shop/commit",
-            Some(json!({ "artifacts": artifacts })),
+            Some(json!({ "workers": artifacts, "defaultScript": "api" })),
         );
         assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
         assert_eq!(body["artifact"], api.as_str());
@@ -157,8 +157,7 @@ fn a_primary_worker_reaches_its_cohosted_worker() {
 }
 
 /// A router sending a request whose Host starts with `greeter.` to the
-/// Worker `greeter`, and every other request to `api`, the Primary Worker's
-/// script name, which the Commit points at the App.
+/// Worker `greeter`, and every other request to `api`, the Primary Worker.
 fn router() -> Value {
     json!({
         "module": {
@@ -189,7 +188,7 @@ fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
     let daemon = harness.daemon(&bucket);
     daemon.create_app("shop");
     let commit = |artifacts: Value| {
-        let request = json!({ "artifacts": artifacts });
+        let request = json!({ "workers": artifacts, "defaultScript": "api" });
         let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
         assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
         body
@@ -201,7 +200,7 @@ fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
     assert_eq!(count(), (200, "1".to_string()));
 
     // The router deploys last, so it serves the App, while the Primary
-    // Worker stays under the App's name and keeps its Durable Objects.
+    // Worker stays under its own script and keeps its Durable Objects.
     let greeter = daemon.stage(greeter("hello"));
     let router = daemon.stage(router());
     let body = commit(json!([
@@ -232,21 +231,21 @@ fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
         (json!([routed]), "besides a router"),
         (
             json!([routed, named("api")]),
-            "artifacts[0]: only the last Worker of a Commit can be the App's router",
+            "workers[0]: only the last Worker of a Commit can be the App's router",
         ),
         (
             json!([named("organism-router"), named("api"), routed]),
             "organism-router is reserved for the App's router",
         ),
     ] {
-        let request = json!({ "artifacts": artifacts });
+        let request = json!({ "workers": artifacts, "defaultScript": "api" });
         let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
         assert_eq!(status, 400, "{artifacts} -> {body}");
         let message = body["error"].as_str().unwrap();
         assert!(message.contains(error), "{body}");
     }
     daemon.create_app("organism-router");
-    let request = json!({ "artifacts": [named("api"), routed] });
+    let request = json!({ "workers": [named("api"), routed], "defaultScript": "api" });
     let (status, body) = daemon.request("POST", "/apps/organism-router/commit", Some(request));
     assert_eq!(status, 400, "{body}");
     assert!(
@@ -308,13 +307,8 @@ fn each_worker_deploys_under_its_own_script_and_unnamed_hosts_reach_the_default_
     commit(json!({ "workers": [member(&api, "api")], "defaultScript": "api" }));
     assert_eq!(count("greeter.example.test"), (200, "2".to_string()));
 
-    // The old shape still deploys under the App's name.
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["workers"][0]["script"], "api", "{app}");
-    commit(json!({ "artifacts": [{ "artifact": api, "script": "api" }] }));
-    let (_, app) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(app["workers"][0]["script"], "shop", "{app}");
-    assert!(app.get("defaultScript").is_none(), "{app}");
 
     let routed = json!({ "artifact": router, "router": true });
     for (request, error) in [
@@ -342,19 +336,18 @@ fn each_worker_deploys_under_its_own_script_and_unnamed_hosts_reach_the_default_
         ),
         (
             json!({ "workers": [member(&api, "api")] }),
-            "defaultScript: a Commit of workers names its default script",
+            "defaultScript: a Commit names",
         ),
+        // The shape from before per-Worker exposure, whose last Worker
+        // deployed under the App's name, is gone.
         (
             json!({ "workers": [member(&api, "api")], "artifacts": [api], "defaultScript": "api" }),
-            "either artifacts or workers",
+            "artifacts: ",
         ),
+        (json!({ "artifacts": [api] }), "artifacts: "),
         (
-            json!({ "artifacts": [api], "defaultScript": "api" }),
-            "defaultScript: only a Commit of workers",
-        ),
-        (
-            json!({ "artifacts": [{ "artifact": api, "script": "api", "service": {} }] }),
-            "artifacts[0]: only a Commit of workers",
+            json!({ "artifacts": [{ "artifact": api, "script": "api" }] }),
+            "artifacts: ",
         ),
     ] {
         let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request.clone()));
@@ -412,7 +405,11 @@ fn an_apps_config_is_its_committed_artifacts() {
     let (status, body) = first.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifacts": [new], "vars": { "ADDED": "by the Commit" } })),
+        Some({
+            let mut request = only_worker("shop", &new);
+            request["vars"] = json!({ "ADDED": "by the Commit" });
+            request
+        }),
     );
     assert_eq!(status, 200, "commit: {body}\n{}", first.logs());
     let version = body["version"].as_str().expect("the version is a string");
@@ -476,11 +473,12 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
         "POST",
         "/apps/shop/commit",
         Some(json!({
-            "artifacts": [
+            "workers": [
                 { "artifact": greeter, "script": "greeter" },
                 { "artifact": api, "script": "api" },
                 { "artifact": router, "router": true },
             ],
+            "defaultScript": "api",
             "vars": { "ADDED": "by the Commit" },
             "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
         })),
@@ -489,8 +487,7 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
     let version = body["version"].as_str().expect("the version is a string");
 
     // Every Worker, in deploy order, with its config exactly as staged: no
-    // vars the Commit added, no App token, and service bindings not
-    // retargeted at the App.
+    // vars the Commit added and no App token.
     let (status, body) = daemon.request("GET", "/apps/shop/workers", None);
     assert_eq!(status, 200, "{body}");
     assert_eq!(
@@ -500,15 +497,14 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
             "version": version,
             "workers": [
                 {
-                    "role": "cohosted",
+                    "role": "member",
                     "script": "greeter",
                     "artifact": greeter,
                     "config": staged_config(&greeter_artifact),
                 },
                 {
-                    "role": "primary",
-                    "script": "shop",
-                    "alias": "api",
+                    "role": "anchor",
+                    "script": "api",
                     "artifact": api,
                     "config": staged_config(&api_artifact),
                 },
@@ -524,8 +520,8 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
 
     // The App's view lists them, without configs.
     let listed = json!([
-        { "role": "cohosted", "script": "greeter", "artifact": greeter },
-        { "role": "primary", "script": "shop", "alias": "api", "artifact": api },
+        { "role": "member", "script": "greeter", "artifact": greeter },
+        { "role": "anchor", "script": "api", "artifact": api },
         { "role": "router", "script": "organism-router", "artifact": router },
     ]);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
@@ -582,10 +578,13 @@ fn an_apps_workers_follow_its_last_commit() {
     let (status, body) = first.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifacts": [
-            { "artifact": cohosted, "script": "greeter" },
-            { "artifact": api, "script": "api" },
-        ] })),
+        Some(json!({
+            "workers": [
+                { "artifact": cohosted, "script": "greeter" },
+                { "artifact": api, "script": "api" },
+            ],
+            "defaultScript": "api",
+        })),
     );
     assert_eq!(status, 200, "commit: {body}\n{}", first.logs());
     let version = body["version"].as_str().unwrap().to_string();
@@ -597,28 +596,27 @@ fn an_apps_workers_follow_its_last_commit() {
                 "version": version,
                 "workers": [
                     {
-                        "role": "cohosted",
+                        "role": "member",
                         "script": "greeter",
                         "artifact": cohosted,
                         "config": staged_config(&greeter_artifact),
                     },
                     {
-                        "role": "primary",
-                        "script": "shop",
-                        "alias": "api",
+                        "role": "anchor",
+                        "script": "api",
                         "artifact": api,
                         "config": staged_config(&api_artifact),
                     },
                 ],
             }),
             json!([
-                { "role": "cohosted", "script": "greeter", "artifact": cohosted },
-                { "role": "primary", "script": "shop", "alias": "api", "artifact": api },
+                { "role": "member", "script": "greeter", "artifact": cohosted },
+                { "role": "anchor", "script": "api", "artifact": api },
             ])
         )
     );
 
-    // A single Worker, sent as a bare Artifact id, is the Primary Worker.
+    // A single Worker is the Primary Worker.
     let single_artifact = greeter("single");
     let single = first.stage(single_artifact.clone());
     let version = commit(&first, "shop", &single);
@@ -629,13 +627,13 @@ fn an_apps_workers_follow_its_last_commit() {
                 "app": "shop",
                 "version": version,
                 "workers": [{
-                    "role": "primary",
+                    "role": "anchor",
                     "script": "shop",
                     "artifact": single,
                     "config": staged_config(&single_artifact),
                 }],
             }),
-            json!([{ "role": "primary", "script": "shop", "artifact": single }])
+            json!([{ "role": "anchor", "script": "shop", "artifact": single }])
         )
     );
     first.stop();
@@ -677,12 +675,12 @@ fn refuses_invalid_artifacts_and_commits() {
         ("/apps/shop/commit", "../../shop/deploy/current"),
         ("/apps/nope/commit", id.as_str()),
     ] {
-        let (status, body) = daemon.request("POST", path, Some(json!({ "artifacts": [artifact] })));
+        let (status, body) = daemon.request("POST", path, Some(only_worker("shop", artifact)));
         assert_eq!(status, 404, "{path} {artifact} -> {body}");
     }
 
-    // A Commit takes at least one Worker, and each Co-hosted Worker needs a
-    // script name of its own that no service binding reaches past.
+    // A Commit takes at least one Worker, and each Worker needs a script
+    // name of its own that no service binding reaches past.
     let mut outside = greeter("x");
     outside["config"]["services"] = json!([{ "binding": "OTHER", "service": "elsewhere" }]);
     let outside = daemon.stage(outside);
@@ -690,29 +688,24 @@ fn refuses_invalid_artifacts_and_commits() {
     for (artifacts, error) in [
         (json!([]), "at least one Worker Artifact"),
         (
-            json!([id, id]),
-            "artifacts[0]: a Co-hosted Worker needs the script name",
+            json!([id]),
+            "workers[0]: a Worker needs its own script name",
         ),
         (
-            json!([named("Greeter"), id]),
+            json!([named("Greeter")]),
             "\"Greeter\" is not a valid script name",
         ),
-        (json!([named("shop"), id]), "shop is the App's name"),
         (
-            json!([named("greeter"), named("greeter"), id]),
+            json!([named("greeter"), named("shop"), named("greeter")]),
             "greeter names two Workers",
         ),
         (
-            json!([named("greeter"), named("greeter")]),
-            "greeter names two Workers",
-        ),
-        (
-            json!([outside]),
+            json!([{ "artifact": outside, "script": "shop" }]),
             "Worker shop has a service binding reaching elsewhere",
         ),
         (json!([{ "artifact": id, "script": "x", "extra": 1 }]), ""),
     ] {
-        let request = json!({ "artifacts": artifacts });
+        let request = json!({ "workers": artifacts, "defaultScript": "shop" });
         let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
         assert_eq!(status, 400, "{artifacts} -> {body}");
         let message = body["error"].as_str().unwrap();
@@ -726,7 +719,7 @@ fn refuses_invalid_artifacts_and_commits() {
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
-        Some(json!({ "artifacts": [refused] })),
+        Some(only_worker("shop", &refused)),
     );
     assert_eq!(status, 500, "{body}");
     assert!(
@@ -810,7 +803,7 @@ fn deleting_an_app_waits_for_its_commit() {
             daemon.request(
                 "POST",
                 "/apps/race/commit",
-                Some(json!({ "artifacts": [artifact] })),
+                Some(only_worker("race", &artifact)),
             )
         });
         // Delete once the Commit has begun its deploy.

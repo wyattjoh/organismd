@@ -9,9 +9,10 @@
 //! starts it after taking the lease, kills it with every Node when the fence
 //! fires, and stops it after the Nodes drain on a clean stop.
 //!
-//! Once the node is on the tailnet, every live App gets a Tailscale Service,
-//! `svc:<app>`, and one more for each of its Worker Services,
-//! `svc:<worker service>`, all proxying to the same Node: organismd defines it through the Tailscale API, serves it by
+//! Once the node is on the tailnet, each Worker of a live App that its
+//! Commit gives a Service gets a Tailscale Service, `svc:<script>`, all of
+//! an App's proxying to the same Node: organismd defines it through the
+//! Tailscale API, serves it by
 //! proxying straight to the App's Node on its loopback public port (ADR
 //! 0010), and only then advertises it, since advertising an undefined
 //! service never creates it. When the Node's port changes, only the serve

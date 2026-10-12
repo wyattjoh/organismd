@@ -1,5 +1,5 @@
-// A Worker no `Organism.App` claims and that binds no other Worker is its
-// own App, as a Cloudflare Worker is its own deploy unit. The runner runs
+// A Worker that binds no other Worker, and that none binds, is its own
+// App, as a Cloudflare Worker is its own deploy unit. The runner runs
 // this file in both its first pass, on an Organism with Tailscale, and its
 // second, on one without.
 import { afterAll, describe, expect, test } from "bun:test";

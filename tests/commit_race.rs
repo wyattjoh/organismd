@@ -78,14 +78,15 @@ fn workers(daemon: &Daemon, version: &str) -> Value {
     let api = daemon.stage(primary(version));
     json!([
         { "artifact": greeter, "script": "greeter" },
-        { "artifact": api, "script": "api" },
+        { "artifact": api, "script": "shop" },
     ])
 }
 
 /// Sends the Commit of `artifacts` over the daemon's socket, so a test can
-/// send it from another thread.
+/// send it from another thread. The Primary Worker deploys under the App's
+/// name, `shop`, and serves the Hosts naming no Worker.
 fn commit_workers(socket: &Path, artifacts: &Value) -> (u16, Value) {
-    let body = json!({ "artifacts": artifacts }).to_string();
+    let body = json!({ "workers": artifacts, "defaultScript": "shop" }).to_string();
     let mut stream = UnixStream::connect(socket).unwrap();
     write!(
         stream,

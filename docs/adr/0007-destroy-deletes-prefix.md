@@ -2,6 +2,8 @@
 
 Removing an `Organism.App` deletes its whole Prefix, matching Alchemy's rule that delete means gone. There is no keep-data mode. Alchemy replaces a resource by creating the new one before deleting the old, so if the old and new App resolved to the same Prefix, the delete would wipe the new App's data. To prevent that, the default App name is Alchemy's full physical name including the instance ID. A Replacement therefore always gets a fresh, empty Prefix, and deleting the old one is safe. For a Host claimed by both the old and new App, the newest claim wins, so traffic cuts over to the new App. (Superseded by [ADR 0010](0010-services-proxy-to-one-node.md): Hosts no longer exist, and a Replacement gets a new Service URL.)
 
+[ADR 0013](0013-worker-is-the-deploy-unit.md) removed `Organism.App`: an App is now deleted with its Prefix when its last Worker is destroyed, and its default name is its anchor Worker's script name, which includes the instance ID the same way. An App's name is fixed once deployed, so a Replacement no longer happens from a stack; what a changed pinned `name` does instead is ADR 0013's open decision.
+
 ## Consequences
 
 - A Replacement resets the App's data. Renaming a logical ID must use `Alchemy.renamedFrom` so it doesn't trigger one.

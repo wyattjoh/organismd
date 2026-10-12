@@ -203,33 +203,27 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
             app.env.keys().cloned().collect::<Vec<_>>().join(","),
         ],
     ];
-    let tailscale = app.tailscale.as_ref();
-    if let Some(tags) = tailscale.and_then(|tailscale| tailscale.tags.as_ref()) {
-        fields.push(["SERVICE TAGS".into(), tags.join(",")]);
-    }
-    if !app.worker_services.is_empty() {
-        fields.push(["WORKER SERVICES".into(), app.worker_services.join(",")]);
-    }
-    for service in tailscale
-        .into_iter()
-        .flat_map(super::AppTailscale::services)
-    {
-        fields.push(["TAILSCALE SERVICE".into(), service.service.clone()]);
-        fields.push(["SERVICE STATE".into(), service.state.clone()]);
-        fields.push([
-            "SERVICE URL".into(),
-            super::optional(service.url.as_deref()),
-        ]);
-        if let Some(error) = &service.error {
-            fields.push(["SERVICE ERROR".into(), error.clone()]);
+    for worker in &app.workers {
+        fields.push(["WORKER".into(), worker.script.clone()]);
+        let service = worker.service.as_ref();
+        if let Some(tags) = service.and_then(|service| service.tags.as_ref()) {
+            fields.push(["SERVICE TAGS".into(), tags.join(",")]);
         }
-    }
-    if let Some(public) = &app.public {
-        fields.push([
-            "PUBLIC HOSTNAME".into(),
-            super::optional(public.hostname.as_deref()),
-        ]);
-        fields.push(["PUBLIC URL".into(), super::optional(public.url.as_deref())]);
+        if let Some(service) = service.and_then(|service| service.service.as_ref()) {
+            fields.push(["TAILSCALE SERVICE".into(), service.service.clone()]);
+            fields.push(["SERVICE STATE".into(), service.state.clone()]);
+            fields.push([
+                "SERVICE URL".into(),
+                super::optional(service.url.as_deref()),
+            ]);
+            if let Some(error) = &service.error {
+                fields.push(["SERVICE ERROR".into(), error.clone()]);
+            }
+        }
+        if let Some(public) = &worker.public {
+            fields.push(["PUBLIC HOSTNAMES".into(), public.hostnames.join(",")]);
+            fields.push(["PUBLIC URLS".into(), public.urls.join(",")]);
+        }
     }
     if let Some(error) = &app.start_error {
         fields.push(["START ERROR".into(), error.clone()]);

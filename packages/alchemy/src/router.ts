@@ -4,7 +4,8 @@
 // around the stack's Workers, configured through reserved vars, and it
 // imports nothing. It binds each Worker it routes to and sends a request
 // whose Host names one of the App's Worker Services, by its first label, to
-// that Service's Worker, and every other request to the Primary Worker.
+// that Service's Worker, and every other request to the App's default
+// script, its anchor's.
 // Tailscale Serve keeps the client's Host, and an external ingress is
 // expected to, too; the scheme of `request.url` says nothing, since Serve
 // proxies over plain HTTP.
@@ -31,13 +32,13 @@ export const ROUTES_VAR = `${RESERVED_PREFIX}ROUTES`;
 
 /**
  * Where an App's router sends requests: each Worker Service's name to the
- * `workerName` of its Worker, and anything else to the Primary Worker's;
- * and which crons it fires on which Worker: each `workerName` declaring
- * any, with its crons.
+ * script of its Worker, and anything else to the default script; and which
+ * crons it fires on which Worker: each script declaring any, with its
+ * crons.
  */
 export type Routes = {
-  primary: string;
-  workerServices: Record<string, string>;
+  defaultScript: string;
+  services: Record<string, string>;
   crons?: Record<string, string[]>;
 };
 
@@ -49,9 +50,9 @@ const COMPATIBILITY_DATE = "2026-09-01";
 
 /**
  * The router's module. `routes` maps each Worker Service's name, and
- * `primary` the Primary Worker, to the binding reaching its Worker; `crons`
- * maps each cron to the Workers declaring it, and `scheduled` each of those
- * Workers to the binding reaching its scheduled entrypoint.
+ * `primary` the default script, to the binding reaching its Worker;
+ * `crons` maps each cron to the Workers declaring it, and `scheduled` each
+ * of those Workers to the binding reaching its scheduled entrypoint.
  *
  * A cron runs on every Worker declaring it at once. One failing without
  * calling `noRetry()` fails the router's own run, so celld retries it, and
@@ -123,7 +124,7 @@ export default {
  * @returns The Artifact to stage, and its digest.
  */
 export const routerArtifact = (routes: Routes) => {
-  const scripts = [...new Set([routes.primary, ...Object.values(routes.workerServices)])];
+  const scripts = [...new Set([routes.defaultScript, ...Object.values(routes.services)])];
   const binding = (script: string) => `${RESERVED_PREFIX}WORKER_${scripts.indexOf(script)}`;
   const timed = Object.entries(routes.crons ?? {})
     .filter(([, crons]) => crons.length > 0)
@@ -145,9 +146,9 @@ export const routerArtifact = (routes: Routes) => {
       ],
       vars: {
         [ROUTES_VAR]: JSON.stringify({
-          primary: binding(routes.primary),
+          primary: binding(routes.defaultScript),
           services: Object.fromEntries(
-            Object.entries(routes.workerServices).map(([name, script]) => [name, binding(script)]),
+            Object.entries(routes.services).map(([name, script]) => [name, binding(script)]),
           ),
           ...(timed.length === 0
             ? {}

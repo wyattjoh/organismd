@@ -6,7 +6,12 @@ import { inMemoryState } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
-import { appWorkersOf, componentOf, isRoutedWorker, refuseUnsupported } from "../../src/checks.ts";
+import {
+  componentOf,
+  isRoutedWorker,
+  reachedWorkersOf,
+  refuseUnsupported,
+} from "../../src/checks.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
 
@@ -143,13 +148,6 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
   const helper = resource(helperOf({}));
   const jobs = resource({ Type: "Cloudflare.Queues.Queue", id: "Jobs", Props: {} });
   const nameOf = (worker: object) => new Output.PropExpr(Output.of(worker as any), "workerName");
-  // An App as `Organism.App` declares it, with the Co-hosted Workers it
-  // found then.
-  const app = (id: string, worker: object, cohosted: object[] = []): Declared => ({
-    Type: "Organism.App",
-    id,
-    Props: { worker, cohosted },
-  });
   const bindsTo = (worker: object, name = (worker as { FQN: string }).FQN) => ({
     sid: name,
     data: { bindings: [{ type: "service", name, service: nameOf(worker) }] },
@@ -167,13 +165,13 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
 
   test("allows a service binding to another Worker of the stack", async () => {
     expect(
-      await sweep([worker({}), helperOf({}), app("Shop", api, [helper])], {
+      await sweep([worker({}), helperOf({})], {
         Api: [bindsTo(helper)],
       }),
     ).toBeUndefined();
     // A literal naming a Worker whose `name` pins it reaches it too.
     expect(
-      await sweep([worker({}), helperOf({ name: "helper" }), app("Shop", api, [helper])], {
+      await sweep([worker({}), helperOf({ name: "helper" })], {
         Api: [
           {
             sid: "Helper",
@@ -186,7 +184,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
 
   test("refuses a service binding to a Worker outside the stack, naming it", async () => {
     expect(
-      await sweep([worker({}), app("Shop", api)], {
+      await sweep([worker({})], {
         Api: [
           {
             sid: "Other",
@@ -199,7 +197,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     );
   });
 
-  test("orders an App's Workers callees before callers, cutting a cycle", () => {
+  test("orders the Workers a root reaches callees before callers, cutting a cycle", () => {
     const [b, c] = [resource(workerOf("B")), resource(workerOf("C"))];
     const stack = {
       resources: Object.fromEntries([api, b, c].map((r) => [r.FQN, r])),
@@ -209,7 +207,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         C: [bindsTo(api)],
       },
     };
-    expect(appWorkersOf(stack, "Api")).toEqual(["C", "B", "Api"]);
+    expect(reachedWorkersOf(stack, "Api")).toEqual(["C", "B", "Api"]);
   });
 
   describe("componentOf", () => {
@@ -275,18 +273,6 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         anchor: undefined,
         committers: [],
       });
-    });
-
-    test("leaves a component that an App's Worker belongs to to the App", () => {
-      const stack = declare(
-        [workerOf("Api"), workerOf("B"), workerOf("C"), app("Shop", api, [b])],
-        {
-          Api: [bindsTo(b)],
-          C: [bindsTo(b)],
-        },
-      );
-      expect(componentOf(stack, "C")).toBeUndefined();
-      expect(componentOf(stack, "Api")).toBeUndefined();
     });
   });
 
@@ -371,9 +357,14 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       ).toBeUndefined();
     });
 
-    test("refuses `organism` on a Worker an `Organism.App` serves", async () => {
-      expect(await sweep([worker({ organism: { memoryMb: 512 } }), app("Shop", api)])).toContain(
-        "Worker Api: `organism` is supported only on a Worker that is its own App, not one an `Organism.App` serves or one no root reaches; set the App's own props",
+    test("refuses `organism` on a Worker no root reaches, whose App isn't deployed", async () => {
+      expect(
+        await sweep([worker({ organism: { memoryMb: 512 } }), helperOf({})], {
+          Api: [bindsTo(helper)],
+          Helper: [bindsTo(api)],
+        }),
+      ).toContain(
+        "Worker Api: `organism` is supported only on a Worker whose App organism deploys, but service bindings join this one to Workers no root reaches",
       );
     });
 
@@ -401,24 +392,6 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     });
   });
 
-  test("refuses a Worker reachable from two Apps' Primary Workers", async () => {
-    expect(
-      await sweep([worker({}), helperOf({}), app("Shop", api, [helper]), app("Admin", helper)], {
-        Api: [bindsTo(helper)],
-      }),
-    ).toContain(
-      "Worker Helper is reached from the Primary Workers of both App Shop and App Admin, but one Worker belongs to one App",
-    );
-  });
-
-  test("refuses an App declared before the bindings that reach its Co-hosted Workers", async () => {
-    expect(
-      await sweep([worker({}), helperOf({}), app("Shop", api)], { Api: [bindsTo(helper)] }),
-    ).toContain(
-      "App Shop: its Primary Worker reaches Workers Helper through service bindings, but the App was declared when it reached none",
-    );
-  });
-
   test("allows crons on any Worker of an App with more than one, which its router fires", async () => {
     const cases: [Record<string, unknown>, Record<string, unknown>, Record<string, unknown[]>][] = [
       [{}, { crons: ["* * * * *"] }, {}],
@@ -427,7 +400,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     ];
     for (const [apiProps, props, binds] of cases) {
       expect(
-        await sweep([worker(apiProps), helperOf(props), app("Shop", api, [helper])], {
+        await sweep([worker(apiProps), helperOf(props)], {
           Api: [bindsTo(helper)],
           ...binds,
         }),
@@ -438,15 +411,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
   test("tells a routed App's Workers from a single-Worker App's", () => {
     const admin = resource(workerOf("Admin"));
     const stack = {
-      resources: Object.fromEntries(
-        [
-          api,
-          helper,
-          admin,
-          resource(app("Shop", api, [helper])),
-          resource(app("Back", admin)),
-        ].map((r) => [r.FQN, r]),
-      ),
+      resources: Object.fromEntries([api, helper, admin].map((r) => [r.FQN, r])),
       bindings: { Api: [bindsTo(helper)] },
     };
     expect(isRoutedWorker(stack, "Api")).toBe(true);
@@ -459,7 +424,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       "Worker Api: export __OrganismScheduled takes a name organism reserves",
     );
     expect(
-      await sweep([worker({}), helperOf({}), app("Shop", api, [helper])], {
+      await sweep([worker({}), helperOf({})], {
         Api: [
           {
             sid: "Helper",
@@ -481,85 +446,6 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     );
   });
 
-  // An App declared as `app` does, with its Worker Services and a pinned name.
-  const appWith = (
-    id: string,
-    worker: object,
-    cohosted: object[],
-    Props: Record<string, unknown>,
-  ): Declared => ({ Type: "Organism.App", id, Props: { worker, cohosted, ...Props } });
-
-  test("allows Worker Services naming an App's Workers", async () => {
-    expect(
-      await sweep(
-        [
-          worker({}),
-          helperOf({}),
-          appWith("Shop", api, [helper], { workerServices: { greeter: helper, api } }),
-        ],
-        { Api: [bindsTo(helper)] },
-      ),
-    ).toBeUndefined();
-  });
-
-  test("refuses a Worker Service that is invalid, taken, or names no Worker of its App", async () => {
-    const other = resource(workerOf("Other"));
-    const cases: [Declared[], string][] = [
-      [
-        [appWith("Shop", api, [helper], { workerServices: { Greeter: helper } })],
-        'App Shop: Worker Service "Greeter" is not a valid Service name',
-      ],
-      [
-        [
-          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
-          appWith("Back", other, [], { name: "greeter" }),
-        ],
-        "App Shop: Worker Service greeter is also App Back's name",
-      ],
-      [
-        [
-          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
-          appWith("Back", other, [], { workerServices: { greeter: other } }),
-        ],
-        "App Back: Worker Service greeter is also a Worker Service of App Shop",
-      ],
-      [
-        [
-          appWith("Shop", api, [helper], { workerServices: { other } }),
-          appWith("Back", other, [], {}),
-        ],
-        "App Shop: Worker Service other names Worker Other, which isn't one of the App's Workers",
-      ],
-      [
-        [
-          appWith("Shop", api, [helper], { workerServices: { greeter: helper } }),
-          appWith("Back", other, [], {
-            workerServices: { "test-shop-unit-0123456789abcdef": other },
-          }),
-        ],
-        "App Back: Worker Service test-shop-unit-0123456789abcdef starts like the name generated for App Shop",
-      ],
-      [
-        [appWith("Shop", api, [helper], { name: "organism-router" })],
-        "App Shop has more than one Worker, so its router deploys under the script organism-router",
-      ],
-    ];
-    for (const [apps, refusal] of cases) {
-      expect(
-        await sweep([worker({}), helperOf({}), workerOf("Other"), ...apps], {
-          Api: [bindsTo(helper)],
-        }),
-      ).toContain(refusal);
-    }
-    expect(
-      await sweep([worker({}), helperOf({ name: "organism-router" }), app("Shop", api, [helper])], {
-        Api: [bindsTo(helper)],
-      }),
-    ).toContain("App Shop: Worker Helper is named organism-router");
-    // A single-Worker App gets no router, so the name is free.
-    expect(await sweep([worker({ name: "organism-router" }), app("Shop", api)])).toBeUndefined();
-  });
-
   // A Durable Object binding of class `className`, hosted by the Worker its
   // `scriptName` names, if any.
   const counter = (scriptName?: unknown, className = "Counter") => ({
@@ -570,13 +456,10 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
   });
 
   test("refuses a Durable Object of a Worker whose name this plan creates", async () => {
-    const refusal = await sweep(
-      [worker({}), helperOf({}), app("Shop", api), app("Admin", helper)],
-      {
-        Api: [counter(nameOf(helper))],
-        Helper: [counter()],
-      },
-    );
+    const refusal = await sweep([worker({}), helperOf({})], {
+      Api: [counter(nameOf(helper))],
+      Helper: [counter()],
+    });
     expect(refusal).toContain(
       "Worker Api: Durable Object binding Counter reaches class Counter on another Worker (Helper)",
     );
@@ -584,16 +467,14 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       "expose RPC methods on Helper that use it and call them through `bindWorker`",
     );
     expect(
-      await sweep([worker({}), helperOf({ name: "helper" }), app("Shop", api)], {
+      await sweep([worker({}), helperOf({ name: "helper" })], {
         Api: [counter("helper")],
       }),
     ).toContain("Durable Object binding Counter reaches class Counter on another Worker (Helper)");
   });
 
   test("allows a Durable Object bound through its own Worker", async () => {
-    expect(
-      await sweep([worker({}), app("Shop", api)], { Api: [counter(nameOf(api)), counter()] }),
-    ).toBeUndefined();
+    expect(await sweep([worker({})], { Api: [counter(nameOf(api)), counter()] })).toBeUndefined();
   });
 
   test("refuses two of an App's Workers hosting one Durable Object class", async () => {
@@ -601,67 +482,51 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       Api: [counter(), bindsTo(helper)],
       Helper: [counter(nameOf(helper))],
     };
-    const refusal = await sweep([worker({}), helperOf({}), app("Shop", api, [helper])], binds);
+    const refusal = await sweep([worker({}), helperOf({})], binds);
     expect(refusal).toContain(
-      "App Shop: Workers Helper and Api both host Durable Object class Counter",
+      "App of Worker Api: Workers Helper and Api both host Durable Object class Counter",
     );
     expect(refusal).toContain("call them through `bindWorker`");
   });
 
-  test("refuses a Durable Object class hosted by a Worker two hops from the Primary Worker", async () => {
+  test("refuses a Durable Object class hosted by a Worker two hops from the root", async () => {
     const [b, c] = [resource(workerOf("B")), resource(workerOf("C"))];
-    const refusal = await sweep(
-      [worker({}), workerOf("B"), workerOf("C"), app("Shop", api, [c, b])],
-      {
-        Api: [counter(), bindsTo(b)],
-        B: [bindsTo(c)],
-        C: [counter()],
-      },
+    const refusal = await sweep([worker({}), workerOf("B"), workerOf("C")], {
+      Api: [counter(), bindsTo(b)],
+      B: [bindsTo(c)],
+      C: [counter()],
+    });
+    expect(refusal).toContain(
+      "App of Worker Api: Workers C and Api both host Durable Object class Counter",
     );
-    expect(refusal).toContain("App Shop: Workers C and Api both host Durable Object class Counter");
   });
 
   test("allows two Apps' Workers hosting one Durable Object class", async () => {
     expect(
-      await sweep([worker({}), helperOf({}), app("Shop", api), app("Admin", helper)], {
+      await sweep([worker({}), helperOf({})], {
         Api: [counter()],
         Helper: [counter()],
       }),
     ).toBeUndefined();
   });
 
-  test("allows crons on a Primary Worker", async () => {
-    expect(await sweep([worker({ crons: ["* * * * *"] }), app("Shop", api)])).toBeUndefined();
+  test("allows crons on a Worker alone", async () => {
+    expect(await sweep([worker({ crons: ["* * * * *"] })])).toBeUndefined();
   });
 
-  test("allows Consumers of a Primary Worker", async () => {
+  test("allows Consumers of a Worker alone, by its `workerName` or pinned name", async () => {
     expect(
-      await sweep([worker({}), app("Shop", api), consumer("Jobs1", { scriptName: nameOf(api) })]),
+      await sweep([worker({}), consumer("Jobs1", { scriptName: nameOf(api) })]),
     ).toBeUndefined();
     expect(
-      await sweep([
-        worker({ name: "shop" }),
-        app("Shop", api),
-        consumer("Jobs1", { scriptName: "shop" }),
-      ]),
+      await sweep([worker({ name: "shop" }), consumer("Jobs1", { scriptName: "shop" })]),
     ).toBeUndefined();
   });
 
-  test("refuses Consumers that no Primary Worker runs", async () => {
+  test("refuses Consumers naming no Worker, or one no root reaches", async () => {
     expect(await sweep([worker({}), consumer("Jobs1", { scriptName: "elsewhere" })])).toContain(
       "Queue Consumer Jobs1: `scriptName` must be the `workerName` of a Worker in this stack",
     );
-    expect(
-      await sweep(
-        [
-          worker({}),
-          helperOf({}),
-          app("Shop", api, [helper]),
-          consumer("Jobs1", { scriptName: nameOf(helper) }),
-        ],
-        { Api: [bindsTo(helper)] },
-      ),
-    ).toContain("Queue Consumer Jobs1: Worker Helper is no App's Primary Worker");
     // Two roots sharing a callee deploy it.
     expect(
       await sweep(
@@ -690,8 +555,6 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       await sweep([
         worker({}),
         helperOf({}),
-        app("Shop", api),
-        app("Admin", helper),
         consumer("Jobs1", { scriptName: nameOf(api) }),
         consumer("Jobs2", { scriptName: nameOf(helper) }),
       ]),
@@ -700,16 +563,10 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
 });
 
 describe("refuseUnsupported for Containers", () => {
-  const api = resource({ Type: "Cloudflare.Worker", id: "Api", Props: { main: "./api.ts" } });
   const container = (Props: Record<string, unknown>): Declared => ({
     Type: "Cloudflare.Container",
     id: "Box",
     Props,
-  });
-  const app = (Props: Record<string, unknown>): Declared => ({
-    Type: "Organism.App",
-    id: "Shop",
-    Props: { worker: api, ...Props },
   });
   // The Worker's rows as Alchemy's Container binding records them.
   const bound = (box: Declared) => ({
@@ -732,7 +589,9 @@ describe("refuseUnsupported for Containers", () => {
 
   test("allows a registry image", async () => {
     const box = container({ image, instanceType: "basic", maxInstances: 2 });
-    expect(await sweep([worker({}), box, app({ memoryMb: 1280 })], bound(box))).toBeUndefined();
+    expect(
+      await sweep([worker({ organism: { memoryMb: 1280 } }), box], bound(box)),
+    ).toBeUndefined();
   });
 
   test("refuses a Dockerfile, a build and Cloudflare's registry", async () => {
@@ -796,19 +655,6 @@ describe("refuseUnsupported for Containers", () => {
     );
   });
 
-  test("refuses an instance type larger than the App's Node memory", async () => {
-    const box = container({ image, instanceType: "basic" });
-    expect(await sweep([worker({}), box, app({ memoryMb: 1024 })], bound(box))).toContain(
-      "App Shop: its Node has 1024 MB of memory, but Container Box's instance type basic needs 1280 MB",
-    );
-    const lite = container({ image });
-    expect(await sweep([worker({}), lite, app({ memoryMb: 511 })], bound(lite))).toContain(
-      "instance type lite needs 512 MB",
-    );
-    // An automatic share is organismd's to check.
-    expect(await sweep([worker({}), box, app({})], bound(box))).toBeUndefined();
-  });
-
   test("refuses an instance type larger than a Worker's `organism.memoryMb`", async () => {
     const box = container({ image, instanceType: "basic" });
     expect(await sweep([worker({ organism: { memoryMb: 1024 } }), box], bound(box))).toContain(
@@ -817,6 +663,11 @@ describe("refuseUnsupported for Containers", () => {
     expect(
       await sweep([worker({ organism: { memoryMb: 1280 } }), box], bound(box)),
     ).toBeUndefined();
+    const lite = container({ image });
+    expect(await sweep([worker({ organism: { memoryMb: 511 } }), lite], bound(lite))).toContain(
+      "instance type lite needs 512 MB",
+    );
+    // An automatic share is organismd's to check.
     expect(await sweep([worker({}), box], bound(box))).toBeUndefined();
   });
 });
@@ -900,89 +751,31 @@ describe("refuseUnsupported for a Container image naming a Worker's file", () =>
   });
 });
 
-describe("refuseUnsupported for an App's service tags", () => {
-  const shop = (Props: Record<string, unknown>): Declared => ({
-    Type: "Organism.App",
-    id: "Shop",
-    Props: { worker: pending, ...Props },
-  });
+describe("refuseUnsupported for a Worker's service tags", () => {
+  const tagged = (tags: unknown) => worker({ organism: { tailscale: { tags } } });
 
   test("allows tags and no tags", async () => {
-    expect(await sweep([shop({})])).toBeUndefined();
-    expect(await sweep([shop({ tailscale: {} })])).toBeUndefined();
-    expect(await sweep([shop({ tailscale: { tags: ["tag:shop", "tag:web-1"] } })])).toBeUndefined();
+    expect(await sweep([worker({ organism: { tailscale: {} } })])).toBeUndefined();
+    expect(await sweep([tagged(["tag:shop", "tag:web-1"])])).toBeUndefined();
   });
 
   test("refuses a value that isn't a tag, naming it", async () => {
     for (const tag of ["shop", "tag:", "tag:1shop", "tag:a_b", "TAG:shop"]) {
-      expect(await sweep([shop({ tailscale: { tags: ["tag:ok", tag] } })])).toContain(
-        `App Shop: \`tailscale.tags\`: ${JSON.stringify(tag)} is not a tag`,
+      expect(await sweep([tagged(["tag:ok", tag])])).toContain(
+        `Worker Api: \`organism.tailscale.tags\`: ${JSON.stringify(tag)} is not a tag`,
       );
     }
-    expect(await sweep([shop({ tailscale: { tags: [] } })])).toContain(
-      "`tailscale.tags` must name at least one tag",
+    expect(await sweep([tagged([])])).toContain(
+      "`organism.tailscale.tags` must name at least one tag",
     );
   });
 
-  test("checks an App whose other props wait on another resource", async () => {
-    expect(await sweep([shop({ tailscale: { tags: [pending, "shop"] } })])).toContain(
-      '"shop" is not a tag',
-    );
-    expect(await sweep([shop({ tailscale: { tags: pending } })])).toBeUndefined();
+  test("checks tags from an expression, and skips one waiting on another resource", async () => {
+    expect(await sweep([tagged([pending, "shop"])])).toContain('"shop" is not a tag');
+    expect(await sweep([tagged(pending)])).toBeUndefined();
     expect(
-      await sweep([
-        shop({ tailscale: { tags: [Output.literal("tag:a").pipe(Output.map(() => "bad"))] } }),
-      ]),
+      await sweep([tagged([Output.literal("tag:a").pipe(Output.map(() => "bad"))])]),
     ).toContain('"bad" is not a tag');
-  });
-});
-
-describe("refuseUnsupported for an App's public hostname", () => {
-  const shop = (Props: Record<string, unknown>): Declared => ({
-    Type: "Organism.App",
-    id: "Shop",
-    Props: { worker: pending, ...Props },
-  });
-
-  test("allows a DNS name, or no hostname", async () => {
-    expect(await sweep([shop({ public: {} })])).toBeUndefined();
-    for (const hostname of ["shop.example.com", "Store.Example.com.", "a-1.b"]) {
-      expect(await sweep([shop({ public: { hostname } })])).toBeUndefined();
-    }
-  });
-
-  test("refuses a hostname that isn't a DNS name, naming it", async () => {
-    const long = `${Array.from({ length: 4 }, () => "a".repeat(63)).join(".")}.com`;
-    for (const hostname of [
-      "",
-      ".",
-      "a..b",
-      "-a.b",
-      "a-.b",
-      "a_b.c",
-      "a b.c",
-      "a".repeat(64),
-      long,
-    ]) {
-      expect(await sweep([shop({ public: { hostname } })])).toContain(
-        `App Shop: \`public.hostname\`: ${JSON.stringify(hostname)} is not a valid DNS name`,
-      );
-    }
-    expect(await sweep([shop({ public: { hostname: 1 } })])).toContain(
-      "`public.hostname`: 1 is not a valid DNS name",
-    );
-  });
-
-  test("checks a hostname from an expression, and skips one waiting on another resource", async () => {
-    expect(await sweep([shop({ public: { hostname: pending } })])).toBeUndefined();
-    expect(await sweep([shop({ public: pending })])).toBeUndefined();
-    expect(
-      await sweep([
-        shop({
-          public: { hostname: Output.literal("ok.example.com").pipe(Output.map(() => "a_b")) },
-        }),
-      ]),
-    ).toContain('"a_b" is not a valid DNS name');
   });
 });
 
@@ -1091,18 +884,30 @@ describe("refuseUnsupported for a Worker's domain", () => {
     ).toContain('Worker Api: `domain.aliases`: "a b" is not a valid DNS name');
   });
 
-  test("refuses a domain on a Worker an Organism.App serves", async () => {
+  test("refuses a domain on a Worker no root reaches, whose App isn't deployed", async () => {
     const api = resource(worker({ domain: "shop.example.test" }));
+    const helper = resource({ Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } });
+    const binds = (target: object, name: string) => ({
+      sid: name,
+      data: {
+        bindings: [
+          {
+            type: "service",
+            name,
+            service: new Output.PropExpr(Output.of(target as any), "workerName"),
+          },
+        ],
+      },
+    });
     expect(
-      await sweep([
-        worker({ domain: "shop.example.test" }),
-        {
-          Type: "Organism.App",
-          id: "Shop",
-          Props: { worker: api, cohosted: [] },
-        },
-      ]),
-    ).toContain("Worker Api: `domain` is supported only on a Worker that is its own App");
+      await sweep(
+        [
+          worker({ domain: "shop.example.test" }),
+          { Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } },
+        ],
+        { Api: [binds(helper, "Helper")], Helper: [binds(api, "Api")] },
+      ),
+    ).toContain("Worker Api: `domain` is supported only on a Worker whose App organism deploys");
   });
 
   test("allows a domain on any Worker of a component", async () => {
@@ -1351,15 +1156,28 @@ describe("refuseUnsupported for a Worker's own URL", () => {
     }
   });
 
-  test("refuses Worker.URL on a Worker an Organism.App serves", async () => {
+  test("refuses Worker.URL on a Worker no root reaches, whose App isn't deployed", async () => {
     const api = resource(worker({}));
+    const helper = resource({ Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } });
+    const binds = (target: object, name: string) => ({
+      sid: name,
+      data: {
+        bindings: [
+          {
+            type: "service",
+            name,
+            service: new Output.PropExpr(Output.of(target as any), "workerName"),
+          },
+        ],
+      },
+    });
     expect(
       await sweep(
-        [worker({}), { Type: "Organism.App", id: "Shop", Props: { worker: api, cohosted: [] } }],
-        selfUrl,
+        [worker({}), { Type: "Cloudflare.Worker", id: "Helper", Props: { main: "./h.ts" } }],
+        { Api: [...selfUrl.Api, binds(helper, "Helper")], Helper: [binds(api, "Api")] },
       ),
     ).toContain(
-      "Worker Api: `Worker.URL` (PUBLIC_URL) is supported only on a Worker that is its own App",
+      "Worker Api: `Worker.URL` (PUBLIC_URL) is supported only on a Worker whose App organism deploys",
     );
   });
 });

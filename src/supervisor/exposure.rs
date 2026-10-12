@@ -1,8 +1,9 @@
 //! Where an App is exposed: its Tailscale Services and its public
-//! hostnames. An App whose last Commit was one of `workers` is exposed as
-//! each of its Workers says; any other App as its own settings say. A
-//! Commit of `workers` changes it in two steps: what it drops goes before
-//! its first deploy, and what it adds comes after its last.
+//! hostnames, as each Worker of its last Commit says. A Commit changes it
+//! in two steps: what it drops goes before its first deploy, and what it
+//! adds comes after its last. An App with a legacy record, from before
+//! per-Worker exposure, stays exposed as that record says until its first
+//! Commit.
 
 use std::collections::BTreeMap;
 
@@ -20,9 +21,12 @@ pub(super) struct Exposure {
 }
 
 impl Exposure {
-    /// How `app` is exposed after `deployed`, its last Commit: as each
-    /// Worker says in a Commit of `workers`, else as the App's own settings
-    /// say, its public hostname resolved against `public`.
+    /// How `app` is exposed after `deployed`, its last Commit: as each of
+    /// its Workers says. An App not yet Committed is exposed nowhere, but a
+    /// legacy record, whose last Commit named no `defaultScript` or whose
+    /// App sets the legacy exposure fields, is exposed as it was: under its
+    /// own name and its Worker Services' with its tags, and at its public
+    /// hostname resolved against `public`.
     pub fn of(app: &App, deployed: Option<&Deployed>, public: Option<&PublicConfig>) -> Self {
         if let Some(deployed) = deployed.filter(|deployed| deployed.default_script.is_some()) {
             let workers = deployed.workers.iter();
@@ -38,6 +42,13 @@ impl Exposure {
                     .flat_map(|public| public.hostnames.iter().cloned())
                     .collect(),
             };
+        }
+        let legacy = deployed.is_some()
+            || app.tailscale.is_some()
+            || app.public.is_some()
+            || !app.worker_services.is_empty();
+        if !legacy {
+            return Self::default();
         }
         let tags = (app.tailscale.as_ref()).map(|tailscale| tailscale.tags.clone());
         Self {
@@ -110,8 +121,7 @@ impl Entry {
     }
 }
 
-/// Checks the exposure of each Worker of `commit`, a Commit of `workers`,
-/// and returns it with its service tags deduplicated and its hostnames
+/// Checks the exposure of each Worker of `commit` and returns it with its service tags deduplicated and its hostnames
 /// normalized. Whether another App holds them is [`Supervisor::expose`]'s
 /// to check.
 pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {

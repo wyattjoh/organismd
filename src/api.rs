@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
-use crate::app::{App, Patch};
+use crate::app::{NewApp, Patch, Retired};
 use crate::artifact::Artifact;
 use crate::registry::Deployed;
 use crate::state::Stacks;
@@ -298,8 +298,12 @@ async fn status(State(supervisor): State<Arc<Supervisor>>) -> Response {
 async fn create_app(
     State(supervisor): State<Arc<Supervisor>>,
     Leased(claim): Leased,
-    JsonBody(app): JsonBody<App>,
+    JsonBody(app): JsonBody<NewApp>,
 ) -> Response {
+    let app = match app.into_app() {
+        Ok(app) => app,
+        Err(refused) => return supervisor::Error::Invalid(refused).into_response(),
+    };
     match supervisor.create(app, claim).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(failure) => failure.into_response(),
@@ -329,8 +333,8 @@ async fn app_config(
 }
 
 /// Every Worker of the App's last Commit, in deploy order, with its role,
-/// the script it deployed under (and the Primary Worker's own as `alias`),
-/// its Artifact and that Artifact's config as stored.
+/// the script it deployed under, its Artifact and that Artifact's config as
+/// stored.
 async fn app_workers(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
@@ -369,6 +373,9 @@ async fn update_app(
     Leased(claim): Leased,
     JsonBody(patch): JsonBody<Patch>,
 ) -> Response {
+    if let Err(refused) = patch.refused() {
+        return supervisor::Error::Invalid(refused).into_response();
+    }
     respond(supervisor.update(&name, patch, claim).await)
 }
 
@@ -431,21 +438,13 @@ async fn missing_assets(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommitRequest {
-    /// The Workers to deploy, in order, callees before callers; the Primary
-    /// Worker's last, but for the App's router, `{"artifact", "router":
-    /// true}`, after it. Each other is an Artifact id, or `{"artifact",
-    /// "script"}` with the script name the App's service bindings reach it
-    /// by.
-    #[serde(default)]
-    artifacts: Option<Vec<supervisor::CommitWorker>>,
-    /// In place of `artifacts`: the Workers to deploy, in order, callees
-    /// before callers and the router last, each other `{"artifact",
-    /// "script", "service", "public"}`, deployed under its own script and
-    /// exposed as it says.
+    /// The Workers to deploy, in order, callees before callers and the
+    /// App's router, `{"artifact", "router": true}`, last; each other
+    /// `{"artifact", "script", "service", "public"}`, deployed under its own
+    /// script and exposed as it says.
     #[serde(default)]
     workers: Option<Vec<supervisor::CommitWorker>>,
-    /// With `workers`: the script of the Worker that serves the Hosts
-    /// naming no Worker.
+    /// The script of the Worker that serves the Hosts naming no Worker.
     #[serde(default)]
     default_script: Option<String>,
     /// Worker vars this Commit adds to the Artifact's own, such as an App
@@ -456,25 +455,28 @@ struct CommitRequest {
     /// token as these vars.
     #[serde(default)]
     secrets: Option<supervisor::CommitSecrets>,
+    /// The shape from before per-Worker exposure, refused by name.
+    #[serde(default)]
+    artifacts: Retired,
 }
 
 impl CommitRequest {
-    /// The Commit it asks for, in either shape.
+    /// The Commit it asks for.
     fn into_commit(self) -> Result<Deployed, supervisor::Error> {
         let refused = |why: &str| Err(supervisor::Error::Invalid(why.to_string()));
-        let workers = match (self.artifacts, self.workers, &self.default_script) {
-            (Some(_), Some(_), _) => {
-                return refused("a Commit takes either artifacts or workers, not both");
-            }
-            (_, Some(_), None) => {
-                return refused("defaultScript: a Commit of workers names its default script");
-            }
-            (_, None, Some(_)) => {
-                return refused("defaultScript: only a Commit of workers names a default script");
-            }
-            (_, Some(workers), Some(_)) => workers,
-            (artifacts, None, None) => artifacts.unwrap_or_default(),
+        if self.artifacts.present() {
+            return refused(
+                "artifacts: a Commit names its Workers in `workers`, each deployed under its own script with its own `service` and `public`, and the `defaultScript` serving the Hosts naming no Worker",
+            );
+        }
+        let Some(workers) = self.workers else {
+            return refused("workers: a Commit names the Workers it deploys");
         };
+        if self.default_script.is_none() {
+            return refused(
+                "defaultScript: a Commit names the script serving the Hosts naming no Worker",
+            );
+        }
         Ok(Deployed {
             workers,
             vars: self.vars,

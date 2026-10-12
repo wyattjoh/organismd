@@ -47,35 +47,6 @@ export type AppView = {
   placementWeight?: number | null | undefined;
   env?: Record<string, string> | undefined;
   /**
-   * The App's Tailscale Service: the tags the App sets for it, if any, and,
-   * while the App is live on a tailnet node, the service's name, URL, state
-   * and latest error.
-   */
-  /**
-   * The Service names of the App's Worker Services.
-   */
-  workerServices?: string[] | undefined;
-  tailscale?:
-    | (ServiceView & {
-        tags?: string[] | undefined;
-        /**
-         * Each Worker Service, as the App's own service is reported.
-         */
-        workerServices?: ServiceView[] | undefined;
-      })
-    | undefined;
-  /**
-   * The App's public endpoint, absent when it has none: the hostname the App
-   * sets, if any, and, once organismd reports them, the effective hostname
-   * and its `https://` URL.
-   */
-  public?:
-    | {
-        hostname?: string | undefined;
-        url?: string | undefined;
-      }
-    | undefined;
-  /**
    * The Workers of the App's last Commit, in deploy order; empty before
    * any Commit or once a Version was adopted.
    */
@@ -164,17 +135,16 @@ export type Client = {
   stageAsset: (sha256: string, body: Uint8Array) => Effect.Effect<void, OrganismApiError>;
   /**
    * Commits the App's Workers' staged Artifacts, deployed in order, callees
-   * before callers, so the Primary Worker's comes last. With `secrets`,
-   * organismd issues the Deployment an App token and adds the broker URL and
-   * token as the named vars of every Worker. With `defaultScript`, each
-   * Worker deploys under its own script with the exposure it names, and
-   * Hosts naming no Worker reach `defaultScript`.
+   * before callers, each under its own script with the exposure it names;
+   * Hosts naming no Worker reach `defaultScript`. With `secrets`, organismd
+   * issues the Deployment an App token and adds the broker URL and token as
+   * the named vars of every Worker.
    */
   commit: (
     name: string,
     workers: ReadonlyArray<CommitWorker>,
-    secrets?: CommitSecrets,
-    defaultScript?: string,
+    secrets: CommitSecrets | undefined,
+    defaultScript: string,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
    * Replaces the App's whole set of Brokered secrets.
@@ -222,16 +192,13 @@ export type Client = {
 export type CommitSecrets = { urlVar: string; tokenVar: string };
 
 /**
- * One Worker of a Commit: its staged Artifact, and its script name, which
- * the App's service bindings reach it by. Without a `defaultScript`,
- * organismd deploys the Primary Worker under the App's name and points
- * bindings reaching its script name there; with one, each Worker deploys
- * under its own script, with its own Service (`null` for none) and public
- * hostnames (`null` for none). A router entry, last, deploys after it under
- * organismd's reserved router script.
+ * One Worker of a Commit: its staged Artifact and its script name, which it
+ * deploys under and the App's service bindings reach it by, with its own
+ * Service (`null` for none) and public hostnames (`null` for none). A
+ * router entry, last, deploys after them under organismd's reserved router
+ * script.
  */
 export type CommitWorker =
-  | { artifact: string; script: string }
   | {
       artifact: string;
       script: string;
@@ -512,7 +479,8 @@ export const make = (
         "POST",
         `${app(name)}/commit`,
         {
-          ...(defaultScript === undefined ? { artifacts: workers } : { workers, defaultScript }),
+          workers,
+          defaultScript,
           ...(secrets === undefined ? {} : { secrets }),
         },
         { leased: true },

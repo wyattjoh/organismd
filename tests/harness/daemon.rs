@@ -414,13 +414,14 @@ impl Daemon {
         body["id"].as_str().expect("the id is a string").to_string()
     }
 
-    /// Commits the staged Artifact `artifact` to `app` and returns
-    /// organismd's answer, failing the test unless it is a 200.
+    /// Commits the staged Artifact `artifact` to `app` as its one Worker,
+    /// under the App's name and exposed nowhere, and returns organismd's
+    /// answer, failing the test unless it is a 200.
     pub fn commit(&self, app: &str, artifact: &str) -> Value {
         let (status, body) = self.request(
             "POST",
             &format!("/apps/{app}/commit"),
-            Some(json!({ "artifacts": [artifact] })),
+            Some(only_worker(app, artifact)),
         );
         assert_eq!(status, 200, "commit: {body}\n{}", self.logs());
         body
@@ -716,5 +717,14 @@ pub fn try_http_get(
         status,
         head: head.to_string(),
         body,
+    })
+}
+
+/// The body of a Commit of `artifact` as the App `app`'s one Worker, under
+/// the App's name and exposed nowhere.
+pub fn only_worker(app: &str, artifact: &str) -> Value {
+    json!({
+        "workers": [{ "artifact": artifact, "script": app, "service": null, "public": null }],
+        "defaultScript": app,
     })
 }

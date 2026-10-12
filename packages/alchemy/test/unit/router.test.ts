@@ -28,8 +28,8 @@ const binding = (name: string) => ({
 
 describe("an App's router", () => {
   const { artifact } = routerArtifact({
-    primary: "api",
-    workerServices: { greeter: "greeter", admin: "api" },
+    defaultScript: "api",
+    services: { greeter: "greeter", admin: "api" },
   });
   const config = artifact.config as {
     services: { binding: string; service: string }[];
@@ -53,7 +53,7 @@ describe("an App's router", () => {
     });
   });
 
-  test("sends a Worker Service's Host to its Worker, and anything else to the Primary Worker", async () => {
+  test("sends a Worker Service's Host to its Worker, and anything else to the default script", async () => {
     const router = await loadRouter();
     const answer = async (host: string, path = "/") => {
       const request = new Request(`http://${host}${path}`, { headers: { Host: host } });
@@ -71,18 +71,18 @@ describe("an App's router", () => {
   });
 
   test("changes its digest only with its routes", () => {
-    const routes = { primary: "api", workerServices: { greeter: "greeter" } };
+    const routes = { defaultScript: "api", services: { greeter: "greeter" } };
     expect(routerArtifact(routes).digest).toBe(routerArtifact({ ...routes }).digest);
     expect(routerArtifact(routes).digest).not.toBe(
-      routerArtifact({ ...routes, workerServices: { hello: "greeter" } }).digest,
+      routerArtifact({ ...routes, services: { hello: "greeter" } }).digest,
     );
   });
 });
 
 describe("an App's router firing its Workers' crons", () => {
   const routes = {
-    primary: "api",
-    workerServices: {},
+    defaultScript: "api",
+    services: {},
     crons: { api: ["0 * * * *", "* * * * *"], greeter: ["* * * * *"], quiet: [] },
   };
   const { artifact } = routerArtifact(routes);
@@ -100,12 +100,12 @@ describe("an App's router firing its Workers' crons", () => {
       { binding: "__ORGANISM_SCHEDULED_1", service: "greeter", entrypoint: "__OrganismScheduled" },
     ]);
     // Without crons, it declares none and binds no scheduled entrypoint.
-    const plain = routerArtifact({ primary: "api", workerServices: {}, crons: { api: [] } });
+    const plain = routerArtifact({ defaultScript: "api", services: {}, crons: { api: [] } });
     expect(plain.artifact.config.triggers).toBeUndefined();
     expect(plain.artifact.config.services).toEqual([
       { binding: "__ORGANISM_WORKER_0", service: "api" },
     ]);
-    expect(plain.digest).toBe(routerArtifact({ primary: "api", workerServices: {} }).digest);
+    expect(plain.digest).toBe(routerArtifact({ defaultScript: "api", services: {} }).digest);
   });
 
   /**

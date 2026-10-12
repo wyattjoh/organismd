@@ -21,7 +21,6 @@ import * as Redacted from "effect/Redacted";
 import {
   AppConflictError,
   type AppService,
-  type Config,
   createBody,
   oneServiceOf,
   ownerOf,
@@ -134,8 +133,7 @@ export type OwnApp = OrganismAttributes & {
 /**
  * The Worker's `organism` attribute, which Alchemy's `Cloudflare.Worker` type
  * doesn't declare: what an Organism reports of the App the Worker is a
- * member of, such as `attributesOf(worker).app`. It is `undefined` for a
- * Worker an `Organism.App` serves.
+ * member of, such as `attributesOf(worker).app`.
  *
  * @param worker - A Worker or Website the stack declares.
  * @returns The attribute, as an Output.
@@ -247,19 +245,6 @@ const committedOf = (own: OwnApp | undefined): Committed | undefined =>
         secrets: own.secrets,
         revokePending: own.revokePending,
       };
-
-/**
- * An App's create config with its members' App-wide settings, and its
- * exposure left to its Commits.
- */
-const configOf = (settings: AppSettings): Config => ({
-  memoryMb: settings.memoryMb,
-  placementWeight: settings.placementWeight,
-  env: settings.nodeEnv,
-  tailscaleTags: undefined,
-  public: undefined,
-  workerServices: undefined,
-});
 
 /**
  * The App's settings from every member's `organism` settings, refusing two
@@ -426,7 +411,7 @@ const adopting = Effect.fn(function* (fqn: string) {
  * Why the Worker `id` can't deploy as the App `app`, which `owner` holds.
  */
 const takeoverRefusal = (id: string, app: string, owner: string | undefined) =>
-  `Organism: Worker ${id} deploys as App ${app}, which ${owner === undefined ? "another" : owner} owns; re-run with \`alchemy deploy --adopt\` to take it over, as when moving an App from Organism.App to its Worker, or pick another \`name\``;
+  `Organism: Worker ${id} deploys as App ${app}, which ${owner === undefined ? "another" : owner} owns; re-run with \`alchemy deploy --adopt\` to take it over, as when moving an App created before Workers deployed as their own App, or pick another \`name\``;
 
 /**
  * Refuses, unless this deploy adopts, to deploy the Worker as App `app`
@@ -463,7 +448,7 @@ const createOwnApp = Effect.fn(function* (
   settings: AppSettings,
 ) {
   const owner = yield* ownerOf(worker.fqn, worker.instanceId);
-  return yield* client.createApp(createBody(app, owner, configOf(settings))).pipe(
+  return yield* client.createApp(createBody(app, owner, settings)).pipe(
     Effect.as(true),
     Effect.catchIf(
       (error) => error.status === 409,
@@ -639,8 +624,8 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       ? undefined
       : yield* client.stage(
           routerArtifact({
-            primary: defaultScript,
-            workerServices: Object.fromEntries(
+            defaultScript,
+            services: Object.fromEntries(
               members
                 .filter((member) => member.workersDev)
                 .map((member) => [member.script, member.script]),

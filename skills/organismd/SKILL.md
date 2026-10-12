@@ -7,13 +7,13 @@ description: Explains how to deploy applications to organismd through Alchemy. U
 
 ## Goal
 
-Deploy the application's Primary Worker through Alchemy to the intended Organism and stage, preserving its existing Prefix on updates. Verify the application at its URL, not merely the deployment command's exit code.
+Deploy the application's Workers through Alchemy to the intended Organism and stage, preserving each App's existing Prefix on updates. Verify the application at its URL, not merely the deployment command's exit code.
 
 ## Completion criteria
 
 - The user has confirmed the target Organism, stack, stage, and any data-destructive changes.
-- The stack uses `Organism.providers()`, `Organism.state()`, and an `Organism.App` referencing its Worker; the plan has no unexplained deletions or Replacements.
-- Deployment succeeds, the App reports a non-null Version and a healthy Node, and a request to the App's URL (its Tailscale Service, or its Node's port) returns the application's expected response; for an App with `public`, its public URL does too.
+- The stack uses `Organism.providers()` and `Organism.state()` with stock `Cloudflare.Worker` and `Cloudflare.Website.*` resources, and no `Organism.App` (removed); the plan has no unexplained deletions or Replacements.
+- Deployment succeeds, the App reports a non-null Version and a healthy Node, and a request to the Worker's `url` (its public hostname, its Tailscale Service, or its Node's port) returns the application's expected response.
 - Report the physical App name, stage, Version, tested URL, and any remaining failures. If only guidance was requested, provide the concrete plan and commands without deploying.
 
 ## Boundaries
@@ -21,7 +21,7 @@ Deploy the application's Primary Worker through Alchemy to the intended Organism
 - Explore the application's existing stack, dependencies, entry point, bindings, and deployment configuration before proposing changes. Present the recommended integration and obtain confirmation before writing or deploying.
 - Alchemy is the supported deployment path. `organismctl` provides status and celld operator commands, not a deploy command; leave Artifact staging and Commit to the provider.
 - Keep credentials in the user's environment or secret manager. Check their presence without printing values; never embed them in config or source.
-- Preserve stack name, explicit stage, resource logical IDs, and state backend for updates. An App Replacement gets a fresh, empty Prefix; destroying an App deletes its Prefix and data. Obtain specific approval before either operation. Never destroy as a recovery shortcut.
+- Preserve stack name, explicit stage, resource logical IDs, and state backend for updates. Destroying an App's last Worker deletes the App's Prefix and data, and a deployed Worker never moves to another App. Obtain specific approval before either operation. Never destroy as a recovery shortcut.
 - `Organism.state()` owns deployment state and the Stack lease in live deploys. Preserve both; do not bypass a lease conflict by switching to local state or deleting state. `alchemy dev` uses Alchemy's local state instead, with no lease.
 
 ## Establish the target
@@ -31,16 +31,16 @@ Read [prerequisites](references/prerequisites.md) when locating the private prov
 Identify:
 
 - **API URL**: `ORGANISM_URL`, pointing to organismd's authenticated TCP API, with `ORGANISM_API_TOKEN` supplied separately. Read `GET /status` before planning to confirm the Organism's id and existing Apps.
-- **How clients reach the App**: with Tailscale, its Service at `https://<app>.<tailnet>.ts.net`; without it, only its Node's loopback port, which an operator's own ingress fronts; and, when the App sets `public` on an Organism whose `GET /status` reports `public.enabled`, `https://<public hostname>` through Cloudflare. The API address is not an application URL.
+- **How clients reach a Worker**: with Tailscale, its own Service at `https://<script>.<tailnet>.ts.net` unless its `workersDev` is `false`; without it, only its App's Node's loopback port, which an operator's own ingress fronts; and, when it sets `domain` on an Organism whose `GET /status` reports `public.enabled`, `https://<domain>` through Cloudflare. The Worker's `url` output picks the first of public hostname, Service URL and loopback. The API address is not an application URL.
 - **Sandbox**: `GET /status` reports `sandbox.mode`. Under `landlock`, the default, a Worker can't connect to the daemon's `celld.portRange` or TCP API ports on any host, only Apps in the daemon's `sandbox.apiApps` reach the API, and container Commits are refused. Changing the sandbox is the operator's decision, not a deploy step.
 - **Stack and stage**: use an explicit `--stage` on every command; a changed stage creates separate state and Apps.
-- **Worker and resources**: one App serves one Primary Worker. KV, D1, R2, Queues, Durable Objects, crons, and static assets are supported within celld's limits. Workers the Primary Worker binds through service bindings deploy into the same App as its Co-hosted Workers. `workerServices` gives any of the App's Workers a Service name of its own, which a generated router sends requests for to it. A stack cannot mix real Cloudflare providers with Organism providers for the same resource types.
+- **Workers and resources**: the Worker is the deploy unit. Workers joined by service bindings, either way, are one App, sharing one Node, Prefix and dataset, named after its anchor Worker (the one no other binds, else the one of those whose logical ID sorts first). KV, D1, R2, Queues, Durable Objects, crons, static assets, and Vite (TanStack Start, React Router, Foldkit, SPA), Astro and StaticSite Websites are supported within celld's limits. A stack cannot mix real Cloudflare providers with Organism providers for the same resource types.
 
-For secret values, assets, containers, or unsupported Cloudflare features, read [feature constraints](references/features.md) before adapting the stack. When `GET /status` reports `tailscale.enabled`, or the user wants the App on a tailnet, read [Tailscale Services](references/tailscale.md) for the service URL, its states, and the operator's policy and OAuth client prerequisites.
+For secret values, assets, containers, or unsupported Cloudflare features, read [feature constraints](references/features.md) before adapting the stack. When `GET /status` reports `tailscale.enabled`, or the user wants a Worker on a tailnet, read [Tailscale Services](references/tailscale.md) for the service URL, its states, and the operator's policy and OAuth client prerequisites.
 
 ## Define the stack
 
-Reuse stock `Cloudflare.Worker` resources and binding layers. Swap the providers, use bucket-backed state, and pair each Primary Worker with an App. In an application repository with the local package installed:
+Reuse stock `Cloudflare.Worker` and `Cloudflare.Website.*` resources and binding layers. Swap only the providers and state; the stack yields its Workers and returns their `url`, as on Cloudflare. In an application repository with the local package installed:
 
 ```ts
 // alchemy.run.ts
@@ -56,9 +56,11 @@ export default Alchemy.Stack(
     const worker = yield* Cloudflare.Worker("Api", {
       main: "./worker.ts",
       compatibility: { date: "2026-09-01" },
+      // Optional; organism-only, ignored by Cloudflare's providers.
+      organism: { memoryMb: 256 },
     });
-    const app = yield* Organism.App("Hello", { worker });
-    return { name: app.name, url: app.url, port: app.port, version: app.version };
+    const { app, version, port } = Organism.attributesOf(worker);
+    return { url: worker.url, app, version, port };
   }),
 );
 ```
@@ -72,7 +74,13 @@ export default {
 };
 ```
 
-Adapt the example's IDs and compatibility date to the application. Pair an App with each Worker clients reach directly, not with the Workers it binds: `Organism.App` finds those from the Primary Worker's service bindings, so declare it after its Workers, and give one a name of its own through `workerServices` when clients reach it directly too. Every App runs exactly one Node; `memoryMb` and `placementWeight` override its share of the daemon's budget. Leave `App.name` unset unless a pinned Prefix is intentional; the default physical name includes Alchemy's instance ID. `App.env` is Node process configuration, not Worker bindings. Read real application URLs from the App, not the Worker's synthetic Cloudflare attributes. On a Tailscale-enabled Organism `app.url` is the App's `https://` Tailscale Service URL; otherwise it is `http://127.0.0.1:<port>`, which configures no DNS or TLS. `app.url` and `app.port` are as of the last deploy; `GET /apps/{name}` reports the Node's current `port`. On an Organism whose config has a `public` section, `public: { hostname }` asks for a public hostname, exactly one label under one of its `public.domains` (`public: {}` asks for `<app>.<first domain>`); organismd refuses it on an Organism without that section or when another App holds the hostname, and the App reports it as `publicHostname` and `publicUrl`. The public URL serves only once the operator's tunnel and wildcard DNS exist (see [prerequisites](references/prerequisites.md#public-hostnames)).
+Adapt the example's IDs and compatibility date to the application. Declare only Workers and Websites: a Worker's service bindings (`bindWorker`, `Fetch`, or a Worker in `env`) put the Workers they join in its App, and the App's anchor Commits them all at once.
+
+- **`organism` settings.** The optional `organism` key on a Worker's or Website's props holds App-wide `memoryMb`, `placementWeight` and `nodeEnv` (the Node's process environment, not Worker bindings), which any Worker of the App may set but two may not set differently, and the Worker's own `tailscale.tags`. Every App runs exactly one Node; `memoryMb` and `placementWeight` override its share of the daemon's budget.
+- **Names.** Leave `name` unset unless a pinned script name is intentional; the default physical name includes Alchemy's instance ID, and the anchor's names the App and its Prefix. A deployed App keeps its name as Workers join it.
+- **URLs.** `workersDev` (on by default) gives a Worker its own Service; `workersDev: false` keeps it private, reachable only through service bindings. `domain: "shop.example.com"` (or `{ name, aliases }`) gives it public hostnames, each exactly one label under one of the Organism's `public.domains`; organismd refuses them without that section or when another App holds one. The public URL serves only once the operator's tunnel and wildcard DNS exist (see [prerequisites](references/prerequisites.md#public-hostnames)). `Cloudflare.Worker.URL` in `env` resolves before the build to the Worker's own URL (`VITE_PUBLIC_URL: Cloudflare.Worker.URL` inlines it into a Vite client), and is refused for a Worker with neither a Service nor a `domain`.
+- **Attributes.** `worker.url` is `https://<domain>`, else the Service URL, else `http://127.0.0.1:<port>`, which configures no DNS or TLS; `worker.urls` lists them all. `Organism.attributesOf(worker)` gives the App's name, whether the Worker is its anchor, the App's Version, its Node's port, the Worker's Service and public hostnames. URL and port are as of the last deploy; `GET /apps/{name}` reports the Node's current `port`.
+- **Migrating an `Organism.App` stack.** Remove the App, pin its old Primary Worker's `name` to the App's name, move its settings onto the Worker (`organism`, `domain`, `workersDev`), and deploy with `--adopt`, which takes the App over and keeps its Prefix and data. Without `--adopt` the plan fails, naming the App. The organismd checkout's README, "Migrating from `Organism.App`", maps each prop.
 
 ## Plan, approve, deploy, verify
 
@@ -94,7 +102,7 @@ curl --fail-with-body --max-time 15 \
 curl --fail-with-body --max-time 15 "$APP_URL/"
 ```
 
-`APP_URL` is the stack's `url` output (test `publicUrl` as well for a public App); without Tailscale, run the request on the daemon host, or through the operator's ingress, using the App's current `port`. Match the App by its returned physical name; confirm its Version and its Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json` and `organismctl celld APP_NAME -- diagnose` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
+`APP_URL` is the stack's `url` output (test every entry of `urls` for a Worker with a `domain`); without Tailscale, run the request on the daemon host, or through the operator's ingress, using the App's current `port`. Match the App by its returned physical name; confirm its Version and its Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json` and `organismctl celld APP_NAME -- diagnose` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
 
 Give deploy/diagnostic commands an explicit execution timeout and bound any readiness wait. If a timeout expires, inspect status and report what is live before retrying: a lost response does not prove that Commit failed.
 
@@ -102,8 +110,9 @@ Give deploy/diagnostic commands an explicit execution timeout and bound any read
 
 - **Missing configuration, unreachable API, or 401:** check `api.listen`, API URL, connectivity, and matching token. A working Unix socket does not prove the TCP API is configured.
 - **Stack lease conflict:** identify the reported holder and let it finish; after a crashed deployment, wait for its lease to expire (default 60 seconds, configurable in `Organism.state()`). After lease loss, restore connectivity and inspect the live App before retrying.
-- **Interrupted deploy:** retry the same stack and stage after inspection. The provider recovers an App only when its owner matches that resource instance. For a pinned-name conflict with a different owner, choose another name or leave it unset; do not delete the other App.
+- **Interrupted deploy:** retry the same stack and stage after inspection. The provider recovers an App only when its owner matches the anchor Worker's resource instance. For a pinned-name conflict with a different owner, choose another name or leave it unset, unless the user confirms this deploy is taking that App over (`--adopt`, as when migrating from `Organism.App`); do not delete the other App.
+- **Plan refuses moving a Worker between Apps:** a binding added or removed would join two deployed Apps or split one. Its data stays in its App's Prefix, so keep the binding topology, or confirm with the user a separate deploy plan; never destroy to get around it.
 - **API looks healthy but HTTP fails:** verify the App's URL (its Service state, or its current `port` and the operator's ingress), then Node health and celld diagnostics. Starting a second daemon against the same bucket is refused by the Bucket lease.
 - **A Worker's outbound fetch or file access fails only on the Organism:** suspect the sandbox. Check the target port against `celld.portRange` and the API port, and ask the operator to read `journalctl -k` on the daemon host for Landlock denials.
-- **Ordinary code/config update:** repeat plan, approval, deploy, and verification with the same identities. Use `Alchemy.renamedFrom` for an intentional logical-ID rename that must preserve the App; review the resulting plan.
+- **Ordinary code/config update:** repeat plan, approval, deploy, and verification with the same identities. Use `Alchemy.renamedFrom` for an intentional logical-ID rename that must preserve the Worker; review the resulting plan.
 - **Approved destruction:** use the same stack and stage's Alchemy `destroy --stage STAGE --yes`. A failed DELETE may already be irreversible: inspect `deleting`, `cleanupError`, and cleanup retry diagnostics. organismd retries durable tombstones automatically. Report completion only after the App is absent, not after a cleanup error.

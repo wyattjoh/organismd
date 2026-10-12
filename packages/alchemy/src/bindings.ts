@@ -221,8 +221,8 @@ export const refusalOf = (
   const seen = new Map<string, string>();
   for (const item of itemsOf(rows)) {
     const { type, name } = item;
-    // A service binding reaches a Co-hosted Worker, which the App Commits
-    // beside this one; the stack sweep (`checks.ts`) checks it is one.
+    // A service binding reaches another member of this Worker's App, which
+    // the App Commits beside this one; the stack sweep (`checks.ts`) checks it is one.
     if (type === "service") {
       if (isSet(item.props)) {
         return `service binding ${name} passes \`props\` to its entrypoint, which celld does not deliver`;

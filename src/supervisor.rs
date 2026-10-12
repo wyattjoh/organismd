@@ -31,12 +31,12 @@ use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
 use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::log_line;
-use crate::public::{AppPublicView, Public, Route};
+use crate::public::{Public, Route};
 use crate::registry::{Deployed, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
-use crate::tailscale::{AppService, ServiceView, Tailscaled};
+use crate::tailscale::{AppService, Tailscaled};
 use backoff::Backoff;
 
 /// How long a Worker's secrets fetch may take, waiting for its App's broker
@@ -244,17 +244,6 @@ pub struct AppView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement_weight: Option<u64>,
     pub env: BTreeMap<String, String>,
-    /// The App's Tailscale Service: the tags the App sets for it, and where
-    /// the service stands while the App is live on a tailnet node.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tailscale: Option<AppServiceView>,
-    /// The App's public endpoint: its hostname and URL while the Organism
-    /// serves public endpoints, else the hostname the App sets, if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub public: Option<AppPublicView>,
-    /// The Service names of the App's Worker Services.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub worker_services: Vec<String>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
     pub cleanup_error: Option<String>,
@@ -313,23 +302,6 @@ pub struct RollView {
 pub enum RollState {
     Rolling,
     Failed,
-}
-
-/// An App's Tailscale Service in its view.
-#[derive(Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppServiceView {
-    /// The tags the App sets for its service, in place of the daemon's
-    /// `serviceTags`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
-    /// The service's name, URL, state and latest error, when the App is
-    /// live and organismd runs a tailnet node. In-memory diagnostics only.
-    #[serde(flatten)]
-    pub service: Option<ServiceView>,
-    /// Each of the App's Worker Services the same way, in the App's order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub worker_services: Vec<ServiceView>,
 }
 
 #[derive(Serialize)]
@@ -477,30 +449,17 @@ impl Supervisor {
         self
     }
 
-    /// `view` with its live App's Tailscale Service, when there is one, and
-    /// its effective public hostname. Called without the `apps` lock held.
+    /// `view` with where each Worker's own Tailscale Service stands, while
+    /// the App is live on a tailnet node. Called without the `apps` lock
+    /// held.
     fn with_service(&self, mut view: AppView) -> AppView {
         let tailscale = self.tailscale.as_ref().filter(|_| !view.deleting);
-        // Since a Commit of `workers`, each Worker has its own Service, if
-        // any, rather than the App.
-        if let (Some(tailscale), Some(_)) = (tailscale, &view.default_script) {
+        if let Some(tailscale) = tailscale {
             for worker in &mut view.workers {
                 if let Some(service) = &mut worker.service {
                     service.service = Some(tailscale.service(&worker.script));
                 }
             }
-        } else if let Some(tailscale) = tailscale {
-            let worker_services = (view.worker_services.iter())
-                .map(|label| tailscale.service(label))
-                .collect();
-            let services = view.tailscale.get_or_insert_default();
-            services.service = Some(tailscale.service(&view.name));
-            services.worker_services = worker_services;
-        }
-        if let (Some(public), Some(own)) = (&self.public, &view.public) {
-            let hostname = (own.hostname.clone())
-                .unwrap_or_else(|| public.config().default_hostname(&view.name));
-            view.public = Some(AppPublicView::new(hostname));
         }
         view
     }
@@ -526,7 +485,6 @@ impl Supervisor {
         let port = {
             let apps = self.apps.lock().unwrap();
             conflict(&apps, &app.name)?;
-            self.check_public(&apps, &app)?;
             service_conflict(&apps, &app)?;
             self.check_budget(&apps, &app)?;
             self.new_block(&apps, &app.name)
@@ -1032,62 +990,17 @@ impl Supervisor {
         public.set_routes(routes);
     }
 
-    /// Refuses an App that sets Tailscale settings when the Organism has no
-    /// Tailscale, or that takes the API Service's name.
+    /// Refuses an App named as the Organism's API Service: an App's name
+    /// reserves the Service label for its Workers.
     pub(crate) fn check_tailscale(&self, app: &App) -> Result<(), Error> {
-        if app.tailscale.is_some() && self.tailscale.is_none() {
-            return Err(Error::Invalid(format!(
-                "tailscale.tags: Tailscale is not enabled on this Organism, so App {} can't set service tags",
-                app.name
-            )));
-        }
         let api_service = (self.tailscale.as_ref()).and_then(|tailscale| tailscale.api_service());
-        if let Some(label) = app
-            .service_labels()
-            .find(|label| Some(*label) == api_service)
-        {
+        if Some(app.name.as_str()) == api_service {
             return Err(Error::Conflict(format!(
-                "App {} would take the Tailscale Service svc:{label}, which is this Organism's API Service; choose another name",
-                app.name
+                "App {} would take the Tailscale Service svc:{}, which is this Organism's API Service; choose another name",
+                app.name, app.name
             )));
         }
         Ok(())
-    }
-
-    /// Refuses an App that asks for a public hostname when the Organism has
-    /// no `public` config (400), whose hostname is not one label under one
-    /// of its domains (400), or that another App holds (409). An App holds
-    /// its hostname while it is live and while its delete runs, as its Node
-    /// drains then; a delete that failed over to retries has stopped it.
-    fn check_public(&self, apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Error> {
-        if app.public.is_none() {
-            return Ok(());
-        }
-        let Some(public) = self.public.as_ref().map(|public| public.config()) else {
-            return Err(Error::Invalid(format!(
-                "public: public hostnames are not enabled on this Organism, so App {} can't have one",
-                app.name
-            )));
-        };
-        let hostname = public.hostname(app).unwrap_or_default();
-        public.check_hostname(&hostname).map_err(Error::Invalid)?;
-        let holder = apps.values().find(|entry| {
-            entry.app.name != app.name
-                && matches!(entry.deletion, Deletion::Live | Deletion::Active)
-                && entry.holds(Some(public)).hostnames.contains(&hostname)
-        });
-        let Some(holder) = holder else {
-            return Ok(());
-        };
-        let deleting = if holder.deletion == Deletion::Live {
-            ""
-        } else {
-            ", which is still being deleted"
-        };
-        Err(Error::Conflict(format!(
-            "public.hostname: {hostname} is the public hostname of App {}{deleting}",
-            holder.app.name
-        )))
     }
 
     /// Every running Node of every App.
@@ -2078,29 +1991,21 @@ fn conflict(apps: &BTreeMap<String, Entry>, name: &str) -> Result<(), Error> {
     }
 }
 
-/// Refuses `app` when one of its Service labels, its name or a Worker
-/// Service's, is already another App's, live or still being deleted: each
-/// label names one Tailscale Service, `svc:<label>`. Another App holds its
-/// name, and each label it is exposed under, or a Commit under way adds.
+/// Refuses creating `app` when its name, which reserves that Tailscale
+/// Service label for its Workers, is a Worker Service another App holds,
+/// live or still being deleted: each label names one Tailscale Service,
+/// `svc:<label>`. Another App holds each label it is exposed under, or a
+/// Commit under way adds.
 fn service_conflict(apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Error> {
     for other in apps.values().filter(|entry| entry.app.name != app.name) {
         let holds = other.holds(None);
         let workers: Vec<&str> = (holds.labels())
             .filter(|label| *label != other.app.name)
             .collect();
-        let taken = workers.iter().find(|label| **label == app.name);
-        if let Some(label) = taken {
+        if workers.contains(&app.name.as_str()) {
             return Err(Error::Conflict(format!(
-                "App {} would take the Tailscale Service svc:{label}, which is a Worker Service of App {}; choose another name",
-                app.name, other.app.name
-            )));
-        }
-        let taken = (app.worker_services.iter())
-            .find(|label| **label == other.app.name || workers.contains(&label.as_str()));
-        if let Some(label) = taken {
-            return Err(Error::Conflict(format!(
-                "App {}'s Worker Service svc:{label} is already App {}'s; choose another name",
-                app.name, other.app.name
+                "App {} would take the Tailscale Service svc:{}, which is a Worker Service of App {}; choose another name",
+                app.name, app.name, other.app.name
             )));
         }
     }
@@ -2202,15 +2107,6 @@ impl Entry {
             memory_mb: self.app.memory_mb,
             placement_weight: self.app.placement_weight,
             env: self.app.env.clone(),
-            tailscale: self.app.tailscale.as_ref().map(|tailscale| AppServiceView {
-                tags: Some(tailscale.tags.clone()),
-                ..AppServiceView::default()
-            }),
-            public: (self.app.public.as_ref()).map(|public| AppPublicView {
-                hostname: public.hostname.clone(),
-                url: None,
-            }),
-            worker_services: self.app.worker_services.clone(),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
             next_cleanup_retry,
