@@ -58,7 +58,6 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::app::App;
 use crate::celld::inherited_env;
 use crate::config::TailscaleConfig;
 use crate::daemon::check_owned_by_us;
@@ -308,10 +307,10 @@ pub type Apps = BTreeMap<String, AppService>;
 /// An App's services as the supervisor hands them over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppService {
-    /// The tags its services carry when the App sets its own.
-    pub tags: Option<Vec<String>>,
-    /// The labels of its Worker Services, each served beside the App's own.
-    pub worker_services: Vec<String>,
+    /// Its services by label, `svc:<label>` each, with the tags each
+    /// carries when it sets its own: the App's own, labelled with its name,
+    /// and its Worker Services'.
+    pub services: Vec<(String, Option<Vec<String>>)>,
     /// The public port of the App's Node, which Serve proxies to on
     /// loopback.
     pub port: u16,
@@ -323,10 +322,9 @@ pub struct AppService {
 }
 
 impl AppService {
-    /// The labels of the services of the App `app`: its own, then its
-    /// Worker Services'.
-    fn labels<'a>(&'a self, app: &'a str) -> impl Iterator<Item = &'a str> {
-        std::iter::once(app).chain(self.worker_services.iter().map(String::as_str))
+    /// The labels of the App's services.
+    fn labels(&self) -> impl Iterator<Item = &str> {
+        self.services.iter().map(|(label, _)| label.as_str())
     }
 }
 
@@ -537,7 +535,7 @@ impl Tailscaled {
         let conflict = |recorded: Option<&(ServiceState, Option<String>)>| {
             recorded.map(|(state, _)| *state) == Some(ServiceState::Conflict)
         };
-        for label in apps.iter().flat_map(|(app, service)| service.labels(app)) {
+        for label in apps.values().flat_map(AppService::labels) {
             let skip = conflict(self.diagnostics.lock().unwrap().services.get(label));
             if !skip {
                 self.record_service(label, false, ServiceState::Error, Some(error.to_string()));
@@ -556,8 +554,8 @@ impl Tailscaled {
     /// definitions: what a deleted App's cleanup does. A service organismd
     /// didn't define is left alone, and one that is already gone counts as
     /// deleted.
-    pub async fn remove_services(&self, app: &App) -> anyhow::Result<()> {
-        let names: BTreeSet<String> = app.service_labels().map(service_name).collect();
+    pub async fn remove_services(&self, app: &str, labels: &[String]) -> anyhow::Result<()> {
+        let names: BTreeSet<String> = labels.iter().map(|label| service_name(label)).collect();
         {
             let _writing = self.writes.lock().await;
             // tailscaled may be starting along with organismd.
@@ -583,10 +581,10 @@ impl Tailscaled {
                 }
             }
         }
-        for label in app.service_labels() {
-            let marker = match label == app.name {
-                true => ownership_marker(&self.organism_id, &app.name),
-                false => worker_service_marker(&self.organism_id, &app.name, label),
+        for label in labels {
+            let marker = match label == app {
+                true => ownership_marker(&self.organism_id, app),
+                false => worker_service_marker(&self.organism_id, app, label),
             };
             self.delete_definition(label, &marker).await?;
         }
@@ -947,7 +945,7 @@ impl Tailscaled {
             diagnostics.magic_dns_suffix = Some(suffix.clone());
             let live: BTreeSet<&str> = (apps.iter())
                 .filter(|(_, service)| !service.draining)
-                .flat_map(|(app, service)| service.labels(app))
+                .flat_map(|(_, service)| service.labels())
                 .collect();
             diagnostics
                 .services
@@ -961,7 +959,7 @@ impl Tailscaled {
         // Nodes' ports.
         let draining: BTreeMap<&str, u16> = (apps.iter())
             .filter(|(_, service)| service.draining)
-            .flat_map(|(app, service)| service.labels(app).map(|label| (label, service.port)))
+            .flat_map(|(_, service)| service.labels().map(|label| (label, service.port)))
             .filter(|(label, _)| !targets.contains_key(*label))
             .collect();
         let awaiting = self
@@ -1012,13 +1010,12 @@ impl Tailscaled {
             .iter()
             .filter(|(_, service)| !service.draining)
             .flat_map(|(app, service)| {
-                service.labels(app).map(move |label| {
+                service.services.iter().map(move |(label, tags)| {
                     let worker = label != app;
                     let target = Target {
                         api: false,
                         worker,
-                        tags: (service.tags.clone())
-                            .unwrap_or_else(|| self.config.service_tags.clone()),
+                        tags: (tags.clone()).unwrap_or_else(|| self.config.service_tags.clone()),
                         marker: match worker {
                             true => worker_service_marker(&self.organism_id, app, label),
                             false => ownership_marker(&self.organism_id, app),

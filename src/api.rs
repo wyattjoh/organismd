@@ -500,7 +500,7 @@ async fn commit(
     let committing = (supervisor.clone(), name.clone());
     let committed = tokio::spawn(async move {
         let (supervisor, name) = committing;
-        supervisor.commit(&name, &commit, claim).await
+        supervisor.commit(&name, commit, claim).await
     })
     .await
     .unwrap_or_else(|error| {

@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use super::backoff::Backoff;
 use super::{
-    Deletion, Entry, Error, Supervisor, check_incarnation, cleanup_log_reason, held_starts,
-    not_found,
+    Deletion, Entry, Error, Supervisor, check_incarnation, cleanup_log_reason, exposure,
+    held_starts, not_found,
 };
 use crate::app::{self, ManagedBy};
 use crate::artifact::{self, Artifact};
@@ -516,11 +516,12 @@ impl Supervisor {
     pub async fn commit(
         self: &Arc<Self>,
         name: &str,
-        commit: &Deployed,
+        commit: Deployed,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
+        worker_scripts(name, &commit)?;
+        let commit = &exposure::checked(commit)?;
         let (workers, vars, secrets) = (&commit.workers, &commit.vars, commit.secrets.as_ref());
-        worker_scripts(name, commit)?;
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
             (
                 entry.commit.clone(),
@@ -552,49 +553,60 @@ impl Supervisor {
         }
 
         let artifacts = self.load_workers(name, commit).await?;
-        let mut deployed_vars = vars.clone();
-        if let Some(secrets) = secrets {
-            for var in [&secrets.url_var, &secrets.token_var] {
-                if vars.contains_key(var) || secrets.url_var == secrets.token_var {
-                    return Err(Error::Invalid(format!(
-                        "secrets: the var {var} is set twice"
-                    )));
+        // What the Commit drops stops being exposed before its first deploy;
+        // what it adds is exposed once its record holds it.
+        self.expose(name, commit)?;
+        let version = async {
+            let mut deployed_vars = vars.clone();
+            if let Some(secrets) = secrets {
+                for var in [&secrets.url_var, &secrets.token_var] {
+                    if vars.contains_key(var) || secrets.url_var == secrets.token_var {
+                        return Err(Error::Invalid(format!(
+                            "secrets: the var {var} is set twice"
+                        )));
+                    }
+                }
+                self.add_token(
+                    name,
+                    secrets,
+                    &mut deployed_vars,
+                    claim.as_ref(),
+                    managed_by.as_ref(),
+                )
+                .await?;
+            }
+            // Every Worker of the Deployment carries the same vars, the App token
+            // among them, so the served Worker's manifest, which decides which
+            // tokens stay live, carries every token a Co-hosted Worker uses.
+            let artifacts = with_vars(artifacts, &deployed_vars)?;
+            // Each `celld deploy` also points the Fleet's selector at the Worker it
+            // deployed, so the one deployed last, the router or else the Primary
+            // Worker, is the one the App serves, and every other Worker is
+            // reached through its own named pointer.
+            let cohosted = workers.len() > 1;
+            if cohosted {
+                self.hold_starts(name).await?;
+                if let Err(error) = self.record_intent(name, served_script(name, commit)).await {
+                    self.release_starts(name).await;
+                    return Err(error);
                 }
             }
-            self.add_token(
-                name,
-                secrets,
-                &mut deployed_vars,
-                claim.as_ref(),
-                managed_by.as_ref(),
-            )
-            .await?;
-        }
-        // Every Worker of the Deployment carries the same vars, the App token
-        // among them, so the served Worker's manifest, which decides which
-        // tokens stay live, carries every token a Co-hosted Worker uses.
-        let artifacts = with_vars(artifacts, &deployed_vars)?;
-        // Each `celld deploy` also points the Fleet's selector at the Worker it
-        // deployed, so the one deployed last, the router or else the Primary
-        // Worker, is the one the App serves, and every other Worker is
-        // reached through its own named pointer.
-        let cohosted = workers.len() > 1;
-        if cohosted {
-            self.hold_starts(name).await?;
-            if let Err(error) = self.record_intent(name, served_script(name, commit)).await {
-                self.release_starts(name).await;
-                return Err(error);
+            let deployed = self.deploy_all(name, commit, &artifacts, claim.as_ref());
+            match deployed.await {
+                Ok(version) => Ok(version),
+                Err(failure) => {
+                    if cohosted {
+                        self.recover(name).await;
+                    }
+                    Err(failure)
+                }
             }
         }
-        let version = match self
-            .deploy_all(name, commit, &artifacts, claim.as_ref())
-            .await
-        {
+        .await;
+        let version = match version {
             Ok(version) => version,
             Err(failure) => {
-                if cohosted {
-                    self.recover(name).await;
-                }
+                self.exposed(name);
                 return Err(failure);
             }
         };
@@ -611,8 +623,10 @@ impl Supervisor {
             entry.version = Some(version.clone());
             entry.artifact = Some(served.artifact.clone());
             entry.deployed = Some(commit.clone());
+            entry.exposing = None;
             entry.record()
         })?;
+        self.publish_services();
         self.changed.notify_one();
         let recorded = self.write_record(&record, None, record.clone()).await;
         // celld's `POST /reload` always rebuilds the Deployment graph, even
@@ -665,6 +679,7 @@ impl Supervisor {
         }
         // The router is no Worker a service binding may reach.
         let own = commit.default_script.is_none();
+        let field = if own { "artifacts" } else { "workers" };
         let reachable = |target: &str| {
             (own && target == name) || (target != ROUTER_SCRIPT && scripts.contains(&target))
         };
@@ -673,7 +688,7 @@ impl Supervisor {
                 (artifact.service_targets().into_iter()).find(|target| !reachable(target));
             if let Some(target) = outside {
                 return Err(Error::Invalid(format!(
-                    "artifacts: Worker {script} has a service binding reaching {target}, which this Commit doesn't deploy"
+                    "{field}: Worker {script} has a service binding reaching {target}, which this Commit doesn't deploy"
                 )));
             }
         }

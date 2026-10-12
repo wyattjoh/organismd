@@ -49,8 +49,9 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// A live App's route, as the supervisor hands it over.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
-    /// The App's effective public hostname.
-    pub hostname: String,
+    /// The App's public hostnames: its effective own, or each its Workers
+    /// take.
+    pub hostnames: Vec<String>,
     /// The public port of the App's Node, which Pingap proxies to on
     /// loopback.
     pub port: u16,
