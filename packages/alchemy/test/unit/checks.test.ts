@@ -1127,3 +1127,38 @@ describe("refuseUnsupported for Workers moving between Apps", () => {
     ).toBeUndefined();
   });
 });
+
+describe("refuseUnsupported for a Worker's own URL", () => {
+  // `Cloudflare.Worker.URL` in `env`, or yielded, as the stock binding layer
+  // records it.
+  const selfUrl = {
+    Api: [{ sid: "PUBLIC_URL", data: { bindings: [{ type: "self_url", name: "PUBLIC_URL" }] } }],
+  };
+
+  test("allows Worker.URL on a lone Worker with its own Service or a domain", async () => {
+    expect(await sweep([worker({})], selfUrl)).toBeUndefined();
+    expect(
+      await sweep([worker({ workersDev: false, domain: "shop.example.test" })], selfUrl),
+    ).toBeUndefined();
+  });
+
+  test("refuses Worker.URL on a Worker with no URL of its own, naming the Worker", async () => {
+    for (const workersDev of [false, { enabled: false }]) {
+      expect(await sweep([worker({ workersDev })], selfUrl)).toContain(
+        "Worker Api: `Worker.URL` (PUBLIC_URL) needs a URL of the Worker's own; leave `workersDev` on or set a `domain`",
+      );
+    }
+  });
+
+  test("refuses Worker.URL on a Worker an Organism.App serves", async () => {
+    const api = resource(worker({}));
+    expect(
+      await sweep(
+        [worker({}), { Type: "Organism.App", id: "Shop", Props: { worker: api, cohosted: [] } }],
+        selfUrl,
+      ),
+    ).toContain(
+      "Worker Api: `Worker.URL` (PUBLIC_URL) is supported only on a Worker that is its own App",
+    );
+  });
+});
