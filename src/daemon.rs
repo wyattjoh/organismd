@@ -24,6 +24,7 @@ use crate::registry::Registry;
 use crate::sandbox::{self, Sandbox, SandboxView};
 use crate::secrets::{self, Broker};
 use crate::state::Stacks;
+use crate::storage::AppCredentials;
 use crate::supervisor::Supervisor;
 use crate::tailscale::{self, Tailscaled};
 
@@ -77,6 +78,16 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         ),
     }
     let credentials = Credentials::from_env()?;
+    let app_credentials = Arc::new(AppCredentials::new(&config, &credentials)?);
+    match &config.storage_credentials {
+        None => eprintln!(
+            "organismd: storageCredentials is unset, so every App's Nodes hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state; set storageCredentials.mode to \"prefix\", or to \"shared\" to keep this"
+        ),
+        Some(settings) => println!(
+            "organismd: storage credentials: {}",
+            serde_json::to_string(&settings.mode).unwrap_or_default()
+        ),
+    }
     let identity = config
         .secrets
         .as_ref()
@@ -113,7 +124,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     .await?;
     // From the moment the lease is taken, so a slow startup can't outlive it.
     let renewal = lease.spawn_renewal();
-    let celld = Celld::new(&config, celld_path, credentials)?;
+    let celld = Celld::new(&config, celld_path, app_credentials)?;
     let checked = Checked {
         celld,
         sandbox: sandbox_view,

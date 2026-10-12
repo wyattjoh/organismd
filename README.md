@@ -6,7 +6,7 @@ This repository contains **organismd** (the daemon), **organismctl** (its comman
 
 ## How it works
 
-An **App** owns one celld **Fleet**, one **Prefix** in a shared bucket, and exactly one **Node** (a celld process). A Node is `<app>.<generation>` with its own data directory under `<dataDir>/apps/<app>/nodes/<generation>` and a loopback public port, both of which `organismctl status` reports (`<app>/<generation>` and `PUBLIC`; `generation` and `publicPort` with `--json`). The App's Registry record keeps the generation and port. A crash restart, a Commit and a daemon restart keep the Node's generation, data directory and port; only a Roll starts a new generation, on a new port. If something else took the port while a Node was down, it starts on a new one, which status shows and the Registry record then keeps. Each App's view also reports its Node's current port as `port`, which an App's Tailscale Service proxies to and an external ingress can follow. organismd never sits in an App's request path. An App's KV, D1, Queue, R2, and Durable Object data stay under its Prefix; binding the same named resource from two Apps does not share their data. All Apps use the same bucket credentials, so this is not a per-App IAM boundary. Every Node runs in its own Landlock domain, which keeps it out of organismd's credentials, other Apps' data directories and Nodes, and the TCP API (see [Sandbox Nodes](#sandbox-nodes)).
+An **App** owns one celld **Fleet**, one **Prefix** in a shared bucket, and exactly one **Node** (a celld process). A Node is `<app>.<generation>` with its own data directory under `<dataDir>/apps/<app>/nodes/<generation>` and a loopback public port, both of which `organismctl status` reports (`<app>/<generation>` and `PUBLIC`; `generation` and `publicPort` with `--json`). The App's Registry record keeps the generation and port. A crash restart, a Commit and a daemon restart keep the Node's generation, data directory and port; only a Roll starts a new generation, on a new port. If something else took the port while a Node was down, it starts on a new one, which status shows and the Registry record then keeps. Each App's view also reports its Node's current port as `port`, which an App's Tailscale Service proxies to and an external ingress can follow. organismd never sits in an App's request path. An App's KV, D1, Queue, R2, and Durable Object data stay under its Prefix; binding the same named resource from two Apps does not share their data. Unless the config scopes them (see [Scope storage credentials](#scope-storage-credentials)), all Apps use the same bucket credentials, so this is not a per-App IAM boundary. Every Node runs in its own Landlock domain, which keeps it out of organismd's credentials, other Apps' data directories and Nodes, and the TCP API (see [Sandbox Nodes](#sandbox-nodes)).
 
 Alchemy builds a Worker into an **Artifact** and stages it with organismd. An App **Commits** that Artifact by running the pinned, unmodified `celld deploy` against its Prefix. organismd keeps the App **Registry**, staged Artifacts, Alchemy state, and optional Brokered secrets in the same bucket under `_organism/`. A **Bucket lease** prevents two daemons from owning that bucket at once; a **Stack lease** prevents concurrent Alchemy deployments of one stack and stage from interleaving their state changes. A replacement host can restore the Organism from the bucket.
 
@@ -62,7 +62,24 @@ Every Node runs in its own [Landlock](https://docs.kernel.org/userspace-api/land
 
 Under `landlock`, organismd refuses to start without Landlock ABI 9, with a `celld.portRange` overlapping the ephemeral range, with a `readPaths` entry that holds `dataDir` or one of organismd's own credentials (the secrets identity, the tunnel token, the API socket), or when `celld version` fails inside the sandbox. A Worker can't reach the TCP API unless its App is in `apiApps`; the console needs it, since its Worker reads `/events`. Container Apps are refused (409) under `landlock` until Nodes can reach the engine. `organismctl status` prints a `Sandbox:` line (with a warning under `none`), and `GET /status` reports `sandbox: {mode, abi}` and each Node's `sandboxed`.
 
-When a Worker or celld fails on a denied path or port, read the denial from the kernel log: `journalctl -k` (or the audit log) records each one, since Nodes enforce their ruleset with Landlock's audit logging on. Add a path celld needs on your host to `readPaths`. The sandbox doesn't filter UDP or connections to LAN or tailnet hosts, and every Node still holds the shared bucket credentials (see the ADR's residual risks).
+When a Worker or celld fails on a denied path or port, read the denial from the kernel log: `journalctl -k` (or the audit log) records each one, since Nodes enforce their ruleset with Landlock's audit logging on. Add a path celld needs on your host to `readPaths`. The sandbox doesn't filter UDP or connections to LAN or tailnet hosts, and every Node still holds the shared bucket credentials (see the ADR's residual risks) unless [storage credentials are scoped](#scope-storage-credentials).
+
+## Scope storage credentials
+
+By default every App's Nodes, `celld deploy` and celld operator commands hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`; organismd logs a warning at startup while `storageCredentials` is unset. On MinIO, `prefix` mode gives each App credentials of its own that reach only its Prefix:
+
+```jsonc
+"storageCredentials": {
+  "mode": "prefix", // or "shared", the default; "bucketPerApp" is not supported yet
+  "backend": "minio",
+  // Optional: the admin identity that issues them. Unset, organismd uses its
+  // own AWS_* credentials. The secret lives only in a 0600 file.
+  "adminAccessKeyId": "organism-admin",
+  "adminSecretKeyFile": "/run/secrets/organism-minio-admin"
+}
+```
+
+Before an App's first Node starts, organismd creates a MinIO user and canned policy for it through MinIO's admin API (both named `organism-<16 hex>` from the Organism's id and the App's name), granting `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on `<bucket>/<app>/*` and `s3:ListBucket` on the bucket only for the `<app>/*` prefix. It then proves the key: it must write, read, list and delete inside the Prefix, and be refused writing `_organism/`, a sibling Prefix and the bucket root, and listing the whole bucket, a sibling Prefix and `_organism/`. An App whose key fails is not created (or, on restore, retried with the crash backoff), and the key is removed again. Each daemon start issues every App a fresh secret, kept only in memory; deleting an App removes its user and policy after its Prefix. The admin identity needs MinIO's `admin:CreateUser`, `admin:DeleteUser`, `admin:CreatePolicy`, `admin:DeletePolicy` and `admin:AttachUserOrGroupPolicy`.
 
 ## Join a tailnet
 

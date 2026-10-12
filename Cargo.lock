@@ -1739,6 +1739,7 @@ version = "0.1.0"
 dependencies = [
  "age",
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "bytes",
@@ -1753,6 +1754,7 @@ dependencies = [
  "object_store",
  "percent-encoding",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "serde_path_to_error",

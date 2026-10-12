@@ -23,26 +23,8 @@ pub struct Bucket {
 
 impl Bucket {
     pub fn new(config: &Config, credentials: &Credentials) -> anyhow::Result<Self> {
-        let mut builder = AmazonS3Builder::new()
-            .with_bucket_name(&config.bucket)
-            .with_region(&config.region)
-            .with_access_key_id(&credentials.access_key_id)
-            .with_secret_access_key(&credentials.secret_access_key)
-            // The Registry's Bucket lease relies on If-Match writes, as
-            // celld's own leases do.
-            .with_conditional_put(S3ConditionalPut::ETagMatch);
-        if let Some(token) = &credentials.session_token {
-            builder = builder.with_token(token);
-        }
-        // Path-style against explicit S3-compatible endpoints, as celld does.
-        if let Some(endpoint) = &config.endpoint {
-            builder = builder
-                .with_endpoint(endpoint)
-                .with_allow_http(endpoint.starts_with("http://"))
-                .with_virtual_hosted_style_request(false);
-        }
         Ok(Self {
-            store: builder.build()?,
+            store: store(config, credentials)?,
             fence: CancellationToken::new(),
         })
     }
@@ -199,6 +181,29 @@ impl Bucket {
             deleted += count;
         }
     }
+}
+
+/// A client for the Organism's bucket holding `credentials`.
+pub fn store(config: &Config, credentials: &Credentials) -> anyhow::Result<AmazonS3> {
+    let mut builder = AmazonS3Builder::new()
+        .with_bucket_name(&config.bucket)
+        .with_region(&config.region)
+        .with_access_key_id(&credentials.access_key_id)
+        .with_secret_access_key(&credentials.secret_access_key)
+        // The Registry's Bucket lease relies on If-Match writes, as
+        // celld's own leases do.
+        .with_conditional_put(S3ConditionalPut::ETagMatch);
+    if let Some(token) = &credentials.session_token {
+        builder = builder.with_token(token);
+    }
+    // Path-style against explicit S3-compatible endpoints, as celld does.
+    if let Some(endpoint) = &config.endpoint {
+        builder = builder
+            .with_endpoint(endpoint)
+            .with_allow_http(endpoint.starts_with("http://"))
+            .with_virtual_hosted_style_request(false);
+    }
+    Ok(builder.build()?)
 }
 
 /// Whether a conditional write failed because its object changed under it.

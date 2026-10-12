@@ -46,6 +46,82 @@ pub struct Config {
     /// How every Node is confined.
     #[serde(default)]
     pub sandbox: SandboxConfig,
+    /// Which bucket credentials each App's Nodes hold; unset means every
+    /// Node holds organismd's own, as `shared` does, with a warning.
+    #[serde(default)]
+    pub storage_credentials: Option<StorageCredentialsConfig>,
+}
+
+/// Which bucket credentials each App's Nodes, `celld deploy` and operator
+/// commands hold. organismd itself always keeps its own.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StorageCredentialsConfig {
+    pub mode: StorageMode,
+    /// The store whose admin API issues per-App credentials; required by
+    /// `prefix`, refused by `shared`.
+    #[serde(default)]
+    pub backend: Option<StorageBackend>,
+    /// The admin identity organismd issues credentials with; unset means
+    /// its own bucket credentials. Its secret is read from
+    /// `admin_secret_key_file`, so it never sits in the config file.
+    #[serde(default)]
+    pub admin_access_key_id: Option<String>,
+    /// A file holding the admin identity's secret key, owned by organismd's
+    /// uid and readable by no one else.
+    #[serde(default)]
+    pub admin_secret_key_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageMode {
+    /// Every App holds organismd's own credentials, which reach every
+    /// Prefix and organismd's state.
+    Shared,
+    /// Each App holds credentials that reach only its own Prefix.
+    Prefix,
+    /// Each App gets a bucket of its own; not supported yet.
+    BucketPerApp,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageBackend {
+    /// MinIO's admin API: a user and a canned policy per App.
+    Minio,
+}
+
+impl StorageCredentialsConfig {
+    fn validate(&self, endpoint: Option<&str>) -> anyhow::Result<()> {
+        match (self.mode, self.backend) {
+            (StorageMode::BucketPerApp, _) => bail!(
+                "storageCredentials.mode: bucketPerApp is not supported yet; use prefix or shared"
+            ),
+            (StorageMode::Prefix, None) => bail!(
+                "storageCredentials.backend: prefix mode needs the backend that issues each App's credentials, such as \"minio\""
+            ),
+            (StorageMode::Shared, Some(_)) => bail!(
+                "storageCredentials.backend: shared mode issues no credentials, so it takes no backend"
+            ),
+            (StorageMode::Prefix, Some(StorageBackend::Minio)) if endpoint.is_none() => bail!(
+                "storageCredentials.backend: minio needs endpoint, the MinIO server whose admin API issues credentials"
+            ),
+            _ => {}
+        }
+        match (&self.admin_access_key_id, &self.admin_secret_key_file) {
+            (Some(_), None) => {
+                bail!("storageCredentials.adminSecretKeyFile: must be set with adminAccessKeyId")
+            }
+            (None, Some(_)) => {
+                bail!("storageCredentials.adminAccessKeyId: must be set with adminSecretKeyFile")
+            }
+            (Some(id), Some(_)) if id.trim().is_empty() => {
+                bail!("storageCredentials.adminAccessKeyId: must not be empty")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// How every Node is confined (ADR 0011).
@@ -610,6 +686,9 @@ impl Config {
         if let Some(public) = &mut self.public {
             public.validate()?;
         }
+        if let Some(storage) = &self.storage_credentials {
+            storage.validate(self.endpoint.as_deref())?;
+        }
         if self.budget.memory_mb == 0 {
             bail!("budget.memoryMb: must be greater than 0");
         }
@@ -1092,6 +1171,72 @@ mod tests {
             secrets(r#"{ "listen": "127.0.0.1:7443" }"#).identity_file,
             None
         );
+    }
+
+    #[test]
+    fn reads_the_storage_credentials_mode() {
+        let with = |section: &str| {
+            VALID.replace(
+                "\"budget\"",
+                &format!("\"storageCredentials\": {section}, \"budget\""),
+            )
+        };
+        assert_eq!(Config::parse(VALID).unwrap().storage_credentials, None);
+        let shared = Config::parse(&with(r#"{ "mode": "shared" }"#)).unwrap();
+        assert_eq!(
+            shared.storage_credentials.unwrap().mode,
+            StorageMode::Shared
+        );
+        let prefix = Config::parse(&with(
+            r#"{ "mode": "prefix", "backend": "minio", "adminAccessKeyId": "admin", "adminSecretKeyFile": "/run/admin-secret" }"#,
+        ))
+        .unwrap()
+        .storage_credentials
+        .unwrap();
+        assert_eq!(prefix.mode, StorageMode::Prefix);
+        assert_eq!(prefix.backend, Some(StorageBackend::Minio));
+        assert_eq!(prefix.admin_access_key_id.as_deref(), Some("admin"));
+        assert_eq!(
+            prefix.admin_secret_key_file.as_deref(),
+            Some(Path::new("/run/admin-secret"))
+        );
+        for (section, message) in [
+            (
+                r#"{ "mode": "bucketPerApp", "backend": "minio" }"#,
+                "storageCredentials.mode: bucketPerApp",
+            ),
+            (r#"{ "mode": "prefix" }"#, "storageCredentials.backend: "),
+            (
+                r#"{ "mode": "shared", "backend": "minio" }"#,
+                "storageCredentials.backend: ",
+            ),
+            (
+                r#"{ "mode": "prefix", "backend": "minio", "adminAccessKeyId": "admin" }"#,
+                "storageCredentials.adminSecretKeyFile: ",
+            ),
+            (
+                r#"{ "mode": "prefix", "backend": "minio", "adminSecretKeyFile": "/run/s" }"#,
+                "storageCredentials.adminAccessKeyId: ",
+            ),
+            (
+                r#"{ "mode": "prefix", "backend": "nope" }"#,
+                "unknown variant",
+            ),
+            (
+                r#"{ "mode": "shared", "adminSecret": "x" }"#,
+                "unknown field",
+            ),
+        ] {
+            let error = Config::parse(&with(section)).unwrap_err().to_string();
+            assert!(error.contains(message), "{section}: {error}");
+        }
+        let error = Config::parse(
+            &with(r#"{ "mode": "prefix", "backend": "minio" }"#)
+                .replace(r#""endpoint": "http://127.0.0.1:9000","#, ""),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("storageCredentials.backend: "), "{error}");
     }
 
     #[test]

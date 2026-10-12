@@ -144,7 +144,7 @@ impl Supervisor {
         app: App,
         claim: Option<&Claim>,
     ) -> Result<(), Error> {
-        let base = self.sandbox_base().await;
+        let base = self.node_base(name).await;
         let (incoming, deployed) = {
             let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;

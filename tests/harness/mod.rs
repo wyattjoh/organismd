@@ -163,6 +163,53 @@ impl TestBucket {
         assert_success("mc mirror", &output);
     }
 
+    /// Every MinIO user organismd issued for this bucket, by access key,
+    /// with the resources its policy grants: those whose `organism-` policy
+    /// names the bucket.
+    pub fn scoped_users(&self) -> Vec<(String, Vec<String>)> {
+        let output = mc(&["admin", "user", "list", MC_ALIAS, "--json"]);
+        assert_success("mc admin user list", &output);
+        let users: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("mc prints JSON lines"))
+            .collect();
+        let arn = format!("arn:aws:s3:::{}", self.name);
+        let mut scoped = Vec::new();
+        for user in users {
+            let (Some(key), Some(policy)) =
+                (user["accessKey"].as_str(), user["policyName"].as_str())
+            else {
+                continue;
+            };
+            if !policy.starts_with("organism-") {
+                continue;
+            }
+            let output = mc(&["admin", "policy", "info", MC_ALIAS, policy, "--json"]);
+            assert_success("mc admin policy info", &output);
+            let info: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("mc prints JSON");
+            let resources: Vec<String> = info["policyInfo"]["Policy"]["Statement"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|statement| {
+                    statement["Resource"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .filter_map(|resource| resource.as_str().map(str::to_string))
+                .collect();
+            if resources
+                .iter()
+                .any(|resource| resource == &arn || resource.starts_with(&format!("{arn}/")))
+            {
+                scoped.push((key.to_string(), resources));
+            }
+        }
+        scoped
+    }
+
     /// Writes `body` to `key`, as another writer to the bucket would.
     pub fn put(&self, key: &str, body: &str) {
         let output = mc_with_input(

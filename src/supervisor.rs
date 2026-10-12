@@ -433,10 +433,13 @@ impl Supervisor {
         self
     }
 
-    /// A fresh base ruleset for a Node about to start, built before the
-    /// `apps` lock is taken, since it takes tens of thousands of syscalls;
-    /// `None` when Nodes run unconfined.
-    async fn sandbox_base(&self) -> anyhow::Result<Option<BaseRuleset>> {
+    /// What a Node of App `app` about to start needs that takes time, so
+    /// it's had before the `apps` lock is taken: the App's storage
+    /// credentials, issued and proved unless they were already, and a fresh
+    /// base ruleset, which takes tens of thousands of syscalls (`None` when
+    /// Nodes run unconfined).
+    async fn node_base(&self, app: &str) -> anyhow::Result<Option<BaseRuleset>> {
+        self.celld.credentials().ensure(app).await?;
         match &self.sandbox {
             Some(sandbox) => sandbox.prepare().await.map(Some),
             None => Ok(None),
@@ -543,9 +546,16 @@ impl Supervisor {
             Err(error) => return Err(Error::Internal(error)),
         };
         // Built before the record is written, so a sandbox that can't be
-        // built leaves nothing to undo.
-        let base = self.sandbox_base().await.map_err(Error::Internal)?;
-        let stored = self.write_record(&record, claim.as_ref(), fallback).await?;
+        // built, or storage credentials that fail their probe, leave nothing
+        // to undo.
+        let base = self.node_base(&name).await.map_err(Error::Internal)?;
+        let stored = match self.write_record(&record, claim.as_ref(), fallback).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.revoke_unused(&name).await;
+                return Err(error);
+            }
+        };
         let started = self
             .start(record.clone(), true, base)
             .map(|view| self.with_service(view));
@@ -557,6 +567,7 @@ impl Supervisor {
                 self.publish_services();
             }
             Err(_) => {
+                self.revoke_unused(&name).await;
                 let deleted = Record {
                     deleted: true,
                     ..record
@@ -570,6 +581,15 @@ impl Supervisor {
             }
         }
         started
+    }
+
+    /// Revokes the storage credentials issued for a create that failed;
+    /// should that fail too, the App's next create or delete replaces or
+    /// revokes them.
+    async fn revoke_unused(&self, name: &str) {
+        if let Err(error) = self.celld.credentials().revoke(name).await {
+            eprintln!("organismd: App {name} failed to start, and {error:#}");
+        }
     }
 
     /// Starts the Nodes of every App the Registry holds, and finishes the
@@ -634,7 +654,7 @@ impl Supervisor {
                 }
                 continue;
             }
-            let base = self.sandbox_base().await;
+            let base = self.node_base(&name).await;
             let mut apps = self.apps.lock().unwrap();
             if self.closing.load(Ordering::SeqCst) {
                 return;
@@ -687,7 +707,7 @@ impl Supervisor {
     }
 
     /// Starts the Node of an App tracked without one, confined by `base`
-    /// ([`Self::sandbox_base`]).
+    /// ([`Self::node_base`]).
     fn start_node(
         self: &Arc<Self>,
         apps: &mut BTreeMap<String, Entry>,
@@ -762,7 +782,7 @@ impl Supervisor {
                 if supervisor.registry.fence().is_cancelled() {
                     return;
                 }
-                let base = supervisor.sandbox_base().await;
+                let base = supervisor.node_base(&name).await;
                 let mut apps = supervisor.apps.lock().unwrap();
                 if supervisor.closing.load(Ordering::SeqCst) {
                     return;
@@ -1352,6 +1372,9 @@ impl Supervisor {
                 .delete_prefix(name)
                 .await
                 .with_context(|| format!("delete Prefix {name}"))?;
+            // Only once the Prefix is gone, so a retry can still delete it;
+            // the App's Nodes have stopped by now.
+            lease::guard(self.registry.fence(), self.celld.credentials().revoke(name)).await?;
             // Under the broker's lock: a change that saw the App live has
             // landed by now, and every later one sees it deleting.
             let held = self.secrets.lock(name).await;
@@ -1519,9 +1542,12 @@ impl Supervisor {
         // before a fence cancels every App's commands or not at all.
         self.refuse_while_closing()?;
         let entry = live_in(&apps, name)?;
+        let credentials = self.app_credentials(name).map_err(|error| {
+            Error::Conflict(format!("App {name} can't run celld commands yet: {error}"))
+        })?;
         let child = self
             .celld
-            .operator(&self.fleet_bucket(name), args)
+            .operator(&self.fleet_bucket(name), args, &credentials)
             .map_err(Error::Internal)?;
         Ok(Operator {
             child,
@@ -1683,7 +1709,7 @@ impl Supervisor {
                         let _ = held.wait_for(|held| !held).await;
                         continue;
                     }
-                    let base = supervisor.sandbox_base().await;
+                    let base = supervisor.node_base(&app).await;
                     let mut apps = supervisor.apps.lock().unwrap();
                     // Held again since it was checked.
                     if !supervisor.holds(&apps, &app, &node) || held_starts(&apps[&app]).is_some() {
@@ -1765,6 +1791,15 @@ impl Supervisor {
                 .is_some_and(|held| Arc::ptr_eq(held, node))
     }
 
+    /// The bucket credentials App `app` was issued, which every celld
+    /// process of its Fleet holds.
+    fn app_credentials(&self, app: &str) -> anyhow::Result<crate::config::Credentials> {
+        self.celld
+            .credentials()
+            .get(app)
+            .with_context(|| format!("App {app} has no storage credentials issued yet"))
+    }
+
     /// The App's Fleet as celld names it: `<bucket>/<prefix>`.
     fn fleet_bucket(&self, app: &str) -> String {
         format!("{}/{app}", self.bucket_name)
@@ -1835,6 +1870,7 @@ impl Supervisor {
             operator,
             data_dir,
             env: self.node_env(apps, app)?,
+            credentials: self.app_credentials(&app.name)?,
             sandbox,
             name: node,
         })?;
@@ -2356,7 +2392,12 @@ mod port_tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Supervisor::new(
-            Celld::new(&config, PathBuf::from("celld"), credentials).unwrap(),
+            Celld::new(
+                &config,
+                PathBuf::from("celld"),
+                Arc::new(crate::storage::AppCredentials::new(&config, &credentials).unwrap()),
+            )
+            .unwrap(),
             bucket.clone(),
             config.bucket.clone(),
             config.data_dir.clone(),
@@ -2476,7 +2517,12 @@ mod cleanup_tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Arc::new(Supervisor::new(
-            Celld::new(&config, PathBuf::from("celld"), credentials).unwrap(),
+            Celld::new(
+                &config,
+                PathBuf::from("celld"),
+                Arc::new(crate::storage::AppCredentials::new(&config, &credentials).unwrap()),
+            )
+            .unwrap(),
             bucket.clone(),
             config.bucket.clone(),
             config.data_dir.clone(),

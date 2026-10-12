@@ -1,0 +1,540 @@
+//! The bucket credentials each App's Nodes, `celld deploy` and operator
+//! commands hold (`storageCredentials` in the config). A
+//! [`CredentialBackend`] issues an App's credentials, proves they reach
+//! only its Prefix, and revokes them; organismd itself keeps its own.
+
+mod minio;
+
+use std::collections::HashMap;
+
+use anyhow::Context as _;
+use async_trait::async_trait;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
+
+use crate::config::{Config, Credentials, StorageBackend, StorageCredentialsConfig, StorageMode};
+use crate::token;
+
+/// Issues, proves and revokes the credentials an App's celld processes hold.
+/// Each storage mode and backend is one; the lifecycle around it lives in
+/// [`AppCredentials`].
+#[async_trait]
+pub trait CredentialBackend: Send + Sync {
+    /// Issues App `app` credentials, replacing any it was issued before,
+    /// which stop working.
+    async fn issue(&self, app: &str) -> anyhow::Result<Credentials>;
+    /// Proves `credentials`, just issued, reach `app`'s Prefix and nothing
+    /// else.
+    async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()>;
+    /// Revokes whatever App `app` was issued; Ok when it holds nothing.
+    async fn revoke(&self, app: &str) -> anyhow::Result<()>;
+}
+
+/// `shared`: every App holds organismd's own credentials, as before
+/// per-App credentials existed. Nothing is issued, proved or revoked.
+struct Shared {
+    credentials: Credentials,
+}
+
+#[async_trait]
+impl CredentialBackend for Shared {
+    async fn issue(&self, _app: &str) -> anyhow::Result<Credentials> {
+        Ok(self.credentials.clone())
+    }
+
+    async fn probe(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn revoke(&self, _app: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// `prefix` on MinIO: a user and a canned policy per App, both named
+/// `organism-<16 hex>` from the Organism's id and the App's name, so a
+/// restarted daemon finds what it issued and two Organisms sharing a MinIO
+/// never collide. The secret is new at each issue and lives only in
+/// memory.
+struct MinioPrefix {
+    admin: minio::Admin,
+    config: Config,
+}
+
+impl MinioPrefix {
+    fn name(&self, app: &str) -> String {
+        let id = format!("{}\n{app}", self.config.organism_id());
+        format!(
+            "organism-{}",
+            &token::hex(&Sha256::digest(id.as_bytes()))[..16]
+        )
+    }
+}
+
+#[async_trait]
+impl CredentialBackend for MinioPrefix {
+    async fn issue(&self, app: &str) -> anyhow::Result<Credentials> {
+        let name = self.name(app);
+        let secret = token::hex(&token::random::<20>()?);
+        self.admin
+            .put_policy(&name, &prefix_policy(&self.config.bucket, app))
+            .await?;
+        self.admin.put_user(&name, &secret).await?;
+        self.admin.attach_policy(&name, &name).await?;
+        Ok(Credentials {
+            access_key_id: name,
+            secret_access_key: secret,
+            session_token: None,
+        })
+    }
+
+    async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let store = crate::bucket::store(&self.config, credentials)?;
+        probe(&store, app).await
+    }
+
+    async fn revoke(&self, app: &str) -> anyhow::Result<()> {
+        let name = self.name(app);
+        self.admin.remove_user(&name).await?;
+        self.admin.remove_policy(&name).await
+    }
+}
+
+/// The policy that confines a key to `<bucket>/<app>/`: object reads,
+/// writes, deletes and multipart aborts under it, and listings only of it
+/// (PRO-272's spike, which found celld needs no more and SeaweedFS refuses
+/// `s3:ListMultipartUploadParts`).
+pub fn prefix_policy(bucket: &str, app: &str) -> serde_json::Value {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": [
+                    "s3:GetObject",
+                    "s3:PutObject",
+                    "s3:DeleteObject",
+                    "s3:AbortMultipartUpload",
+                ],
+                "Resource": [format!("arn:aws:s3:::{bucket}/{app}/*")],
+            },
+            {
+                "Effect": "Allow",
+                "Action": ["s3:ListBucket"],
+                "Resource": [format!("arn:aws:s3:::{bucket}")],
+                "Condition": { "StringLike": { "s3:prefix": [format!("{app}/*")] } },
+            },
+        ],
+    })
+}
+
+/// Each App's credentials: issued and proved before its first celld process
+/// needs them, kept in memory, and revoked when the App is deleted.
+pub struct AppCredentials {
+    backend: Box<dyn CredentialBackend>,
+    issued: std::sync::Mutex<HashMap<String, Credentials>>,
+    /// Held across an issue or a revoke, so two starts of one App never
+    /// issue twice and leave a Node holding a replaced secret.
+    changing: tokio::sync::Mutex<()>,
+}
+
+impl AppCredentials {
+    /// The backend `config` names; `own` are organismd's own credentials,
+    /// which `shared` hands every App and which issue the others' unless
+    /// the config names an admin identity. Reads the admin secret file, so
+    /// it runs before the Bucket lease is taken.
+    pub fn new(config: &Config, own: &Credentials) -> anyhow::Result<Self> {
+        let settings = config
+            .storage_credentials
+            .clone()
+            .unwrap_or(StorageCredentialsConfig {
+                mode: StorageMode::Shared,
+                backend: None,
+                admin_access_key_id: None,
+                admin_secret_key_file: None,
+            });
+        let backend: Box<dyn CredentialBackend> = match (settings.mode, settings.backend) {
+            (StorageMode::Prefix, Some(StorageBackend::Minio)) => {
+                let admin = admin_credentials(&settings, own)?;
+                let endpoint = config.endpoint.as_deref().context("minio needs endpoint")?;
+                Box::new(MinioPrefix {
+                    admin: minio::Admin::new(endpoint, &config.region, admin)?,
+                    config: config.clone(),
+                })
+            }
+            (StorageMode::Shared, _) => Box::new(Shared {
+                credentials: own.clone(),
+            }),
+            (mode, backend) => {
+                anyhow::bail!("storageCredentials: {mode:?} with {backend:?} is not supported")
+            }
+        };
+        Ok(Self {
+            backend,
+            issued: std::sync::Mutex::default(),
+            changing: tokio::sync::Mutex::default(),
+        })
+    }
+
+    /// App `app`'s credentials: those already issued, or new ones, issued
+    /// and proved. Credentials that fail the probe are revoked again.
+    pub async fn ensure(&self, app: &str) -> anyhow::Result<Credentials> {
+        let _changing = self.changing.lock().await;
+        if let Some(credentials) = self.get(app) {
+            return Ok(credentials);
+        }
+        let credentials = self
+            .backend
+            .issue(app)
+            .await
+            .with_context(|| format!("issue App {app}'s storage credentials"))?;
+        if let Err(error) = self.backend.probe(app, &credentials).await {
+            if let Err(revoke) = self.backend.revoke(app).await {
+                eprintln!(
+                    "organismd: could not revoke App {app}'s storage credentials after they failed the probe: {revoke:#}"
+                );
+            }
+            return Err(error);
+        }
+        (self.issued.lock().unwrap()).insert(app.to_string(), credentials.clone());
+        Ok(credentials)
+    }
+
+    /// App `app`'s credentials, if they were issued.
+    pub fn get(&self, app: &str) -> Option<Credentials> {
+        self.issued.lock().unwrap().get(app).cloned()
+    }
+
+    /// Revokes App `app`'s credentials, whether or not this process issued
+    /// them.
+    pub async fn revoke(&self, app: &str) -> anyhow::Result<()> {
+        let _changing = self.changing.lock().await;
+        self.issued.lock().unwrap().remove(app);
+        self.backend
+            .revoke(app)
+            .await
+            .with_context(|| format!("revoke App {app}'s storage credentials"))
+    }
+}
+
+/// The identity that issues credentials: the config's, its secret read from
+/// a private file, or else organismd's own.
+fn admin_credentials(
+    settings: &StorageCredentialsConfig,
+    own: &Credentials,
+) -> anyhow::Result<Credentials> {
+    let (Some(id), Some(file)) = (
+        &settings.admin_access_key_id,
+        &settings.admin_secret_key_file,
+    ) else {
+        return Ok(own.clone());
+    };
+    let what = format!("storageCredentials.adminSecretKeyFile {}", file.display());
+    crate::public::check_private_file(file, &what)?;
+    let secret = std::fs::read_to_string(file).with_context(|| format!("read {what}"))?;
+    let secret = secret.trim();
+    if secret.is_empty() {
+        anyhow::bail!("{what} is empty; it must hold the admin identity's secret key");
+    }
+    Ok(Credentials {
+        access_key_id: id.clone(),
+        secret_access_key: secret.to_string(),
+        session_token: None,
+    })
+}
+
+/// The key, inside and outside the Prefix, a probe writes.
+const PROBE_KEY: &str = "organism-credentials-probe";
+
+/// Proves that credentials, as `store` holds them, reach the Prefix `app`
+/// and nothing else: inside it they write, read, list and delete; they
+/// write neither organismd's state, a sibling Prefix nor the bucket root,
+/// and they list neither the whole bucket, a sibling Prefix nor
+/// organismd's state. A write outside that lands is deleted again.
+pub async fn probe(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> {
+    let inside = Path::from(format!("{app}/{PROBE_KEY}"));
+    let payload = || PutPayload::from_static(b"probe");
+    let step = |what: &str| format!("App {app}'s credentials can't {what} inside its Prefix");
+    store
+        .put(&inside, payload())
+        .await
+        .map_err(|error| anyhow::anyhow!("{}: {error}", step("write")))?;
+    store
+        .get(&inside)
+        .await
+        .map_err(|error| anyhow::anyhow!("{}: {error}", step("read")))?;
+    store
+        .list_with_delimiter(Some(&Path::from(app)))
+        .await
+        .map_err(|error| anyhow::anyhow!("{}: {error}", step("list")))?;
+    store
+        .delete(&inside)
+        .await
+        .map_err(|error| anyhow::anyhow!("{}: {error}", step("delete")))?;
+
+    // An App name is lowercase letters, digits and dashes, so `<app>_`
+    // shares the Prefix's leading characters without being any App's.
+    let sibling = format!("{app}_");
+    for key in [
+        format!("_organism/{PROBE_KEY}"),
+        format!("{sibling}/{PROBE_KEY}"),
+        PROBE_KEY.to_string(),
+    ] {
+        let path = Path::from(key.as_str());
+        let written = store.put(&path, payload()).await;
+        if written.is_ok() {
+            // Best effort: the same credentials just wrote it.
+            let _ = store.delete(&path).await;
+        }
+        refused(written, app, &format!("write {key}"))?;
+    }
+    for prefix in [None, Some(sibling.as_str()), Some("_organism")] {
+        let listed = store
+            .list_with_delimiter(prefix.map(Path::from).as_ref())
+            .await;
+        let what = match prefix {
+            None => "list the whole bucket".to_string(),
+            Some(prefix) => format!("list {prefix}/"),
+        };
+        refused(listed, app, &what)?;
+    }
+    Ok(())
+}
+
+/// Ok when storage refused `result` for want of permission; an error when
+/// it succeeded, or failed some other way, which proves nothing.
+fn refused<T>(result: object_store::Result<T>, app: &str, what: &str) -> anyhow::Result<()> {
+    match result {
+        Err(
+            object_store::Error::PermissionDenied { .. }
+            | object_store::Error::Unauthenticated { .. },
+        ) => Ok(()),
+        // object_store reports a refused S3 listing only as a generic error
+        // carrying the status and S3's error code.
+        Err(object_store::Error::Generic { source, .. })
+            if source.to_string().contains("403 Forbidden")
+                && source.to_string().contains("<Code>AccessDenied</Code>") =>
+        {
+            Ok(())
+        }
+        Ok(_) => anyhow::bail!(
+            "App {app}'s credentials reach outside its Prefix: storage let them {what}"
+        ),
+        Err(error) => anyhow::bail!(
+            "could not prove App {app}'s credentials are confined to its Prefix: {what} failed without being refused: {error}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+    use std::ops::Range;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use futures::stream::BoxStream;
+    use futures::{StreamExt as _, TryStreamExt as _};
+    use object_store::memory::InMemory;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutResult,
+    };
+
+    use super::*;
+
+    /// A store that refuses, as a scoped policy does, every key, and every
+    /// listing, that doesn't start with `pattern`: `shop/` for a policy on
+    /// `shop/*`, `shop` for a leaky one on `shop*`.
+    #[derive(Debug)]
+    struct Confined {
+        inner: InMemory,
+        pattern: String,
+    }
+
+    impl Confined {
+        fn new(pattern: &str) -> Self {
+            Self {
+                inner: InMemory::new(),
+                pattern: pattern.to_string(),
+            }
+        }
+    }
+
+    /// Ok when `pattern` allows the key `location`, or, as a listing,
+    /// everything under `prefix/`.
+    fn allow(pattern: &str, location: &Path, listing: bool) -> object_store::Result<()> {
+        let key = match listing {
+            true => format!("{location}/"),
+            false => location.to_string(),
+        };
+        if key.starts_with(pattern) && !(listing && location.as_ref().is_empty()) {
+            return Ok(());
+        }
+        Err(object_store::Error::PermissionDenied {
+            path: key,
+            source: "Access Denied".into(),
+        })
+    }
+
+    impl fmt::Display for Confined {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "Confined({})", self.pattern)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Confined {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            allow(&self.pattern, location, false)?;
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            allow(&self.pattern, location, false)?;
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            allow(&self.pattern, location, false)?;
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            allow(&self.pattern, location, false)?;
+            self.inner.get_ranges(location, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            let pattern = self.pattern.clone();
+            let checked = locations.map(move |location| {
+                let location = location?;
+                allow(&pattern, &location, false)?;
+                Ok(location)
+            });
+            self.inner.delete_stream(checked.boxed())
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            match allow(&self.pattern, prefix.unwrap_or(&Path::default()), true) {
+                Ok(()) => self.inner.list(prefix),
+                Err(error) => futures::stream::once(async { Err(error) }).boxed(),
+            }
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            allow(&self.pattern, prefix.unwrap_or(&Path::default()), true)?;
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            allow(&self.pattern, from, false)?;
+            allow(&self.pattern, to, false)?;
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_confined_to_the_prefix_pass() {
+        let store = Confined::new("shop/");
+        probe(&store, "shop").await.unwrap();
+        // The probe leaves nothing behind.
+        let left: Vec<_> = store.inner.list(None).try_collect().await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn credentials_reaching_the_whole_bucket_fail() {
+        let store = InMemory::new();
+        let error = probe(&store, "shop").await.unwrap_err().to_string();
+        assert!(
+            error.contains("reach outside its Prefix") && error.contains("_organism/"),
+            "{error}"
+        );
+        // The write that landed outside is cleaned up.
+        let left: Vec<_> = store.list(None).try_collect().await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[tokio::test]
+    async fn credentials_reaching_a_sibling_prefix_fail() {
+        // A policy on `shop*` rather than `shop/*`.
+        let store = Confined::new("shop");
+        let error = probe(&store, "shop").await.unwrap_err().to_string();
+        assert!(error.contains("write shop_/"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn credentials_that_cannot_write_their_prefix_fail() {
+        let store = Confined::new("other/");
+        let error = probe(&store, "shop").await.unwrap_err().to_string();
+        assert!(error.contains("can't write inside its Prefix"), "{error}");
+    }
+
+    #[test]
+    fn reads_the_admin_secret_only_from_a_private_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let own = Credentials {
+            access_key_id: "organismd".into(),
+            secret_access_key: "own-secret".into(),
+            session_token: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("admin-secret");
+        std::fs::write(&file, "admin-secret\n").unwrap();
+        let settings = |id: Option<&str>| StorageCredentialsConfig {
+            mode: StorageMode::Prefix,
+            backend: Some(StorageBackend::Minio),
+            admin_access_key_id: id.map(str::to_string),
+            admin_secret_key_file: id.map(|_| file.clone()),
+        };
+        let unset = admin_credentials(&settings(None), &own).unwrap();
+        assert_eq!(unset.access_key_id, "organismd");
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Credentials have no Debug, so their secret never reaches a log.
+        let error = admin_credentials(&settings(Some("admin")), &own)
+            .err()
+            .expect("a world-readable secret file is refused");
+        assert!(error.to_string().contains("chmod 600"), "{error}");
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let admin = admin_credentials(&settings(Some("admin")), &own).unwrap();
+        assert_eq!(admin.access_key_id, "admin");
+        assert_eq!(admin.secret_access_key, "admin-secret");
+    }
+}

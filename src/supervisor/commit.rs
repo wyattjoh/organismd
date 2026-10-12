@@ -700,7 +700,7 @@ impl Supervisor {
             return;
         };
         // Built before the `apps` lock is taken again, as every spawn path's.
-        let base = self.sandbox_base().await;
+        let base = self.node_base(name).await;
         let mut apps = self.apps.lock().unwrap();
         // Started, held again, or gone meanwhile.
         let waiting = apps.get(name).is_some_and(|entry| {
@@ -1089,7 +1089,9 @@ impl Supervisor {
             (self.write_assets(artifact, project.path()).await).map_err(Error::Internal)?;
             state::check(claim).await?;
             let bucket = self.fleet_bucket(name);
-            let run = self.celld.deploy(project.path(), &bucket);
+            let credentials =
+                (self.celld.credentials().ensure(name).await).map_err(Error::Internal)?;
+            let run = self.celld.deploy(project.path(), &bucket, &credentials);
             (lease::guard(self.bucket.fence(), run).await).map_err(Error::Internal)
         }
         .await;
