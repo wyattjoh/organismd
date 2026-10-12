@@ -1057,7 +1057,7 @@ fn each_service_proxies_to_its_own_apps_node() {
 }
 
 /// A router sending a request whose Host starts with `greeter.` to the
-/// Worker `greeter`, and every other request to the Primary Worker `api`.
+/// Worker `greeter`, and every other request to the anchor `api`.
 fn router() -> Value {
     json!({
         "module": {

@@ -55,10 +55,10 @@ fn a_committed_artifact_serves_on_its_node_port() {
     assert_eq!(app["version"], next.as_str());
 }
 
-/// A Co-hosted Worker answering fetches with its `GREETING` var, with a
-/// named entrypoint for RPC, and a `CALLER` binding back to the Primary
-/// Worker's script name `api`, which the Commit points at the App.
-fn cohosted_greeter(greeting: &str) -> Value {
+/// A member answering fetches with its `GREETING` var, with a named
+/// entrypoint for RPC, and a `CALLER` binding back to the anchor's script
+/// name `api`.
+fn member_greeter(greeting: &str) -> Value {
     json!({
         "module": {
             "name": "worker.js",
@@ -85,7 +85,7 @@ export default {
     })
 }
 
-/// A Primary Worker reaching the Co-hosted `greeter` by fetch, by RPC on its
+/// An anchor reaching the member `greeter` by fetch, by RPC on its
 /// `Named` entrypoint, and back to itself through it.
 fn caller() -> Value {
     json!({
@@ -115,7 +115,7 @@ export default {
 }
 
 #[test]
-fn a_primary_worker_reaches_its_cohosted_worker() {
+fn an_anchor_reaches_its_member() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
@@ -123,7 +123,7 @@ fn a_primary_worker_reaches_its_cohosted_worker() {
 
     let api = daemon.stage(caller());
     let commit_with = |greeting: &str| {
-        let greeter = daemon.stage(cohosted_greeter(greeting));
+        let greeter = daemon.stage(member_greeter(greeting));
         let artifacts = json!([
             { "artifact": greeter, "script": "greeter" },
             { "artifact": api, "script": "api" },
@@ -147,7 +147,7 @@ fn a_primary_worker_reaches_its_cohosted_worker() {
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["artifact"], api.as_str());
 
-    // Only the Co-hosted Worker changes; the forced reload picks it up.
+    // Only the member `greeter` changes; the forced reload picks it up.
     commit_with("howdy");
     assert_eq!(daemon.app_get("shop", "/fetch"), (200, "howdy".to_string()));
     assert_eq!(
@@ -157,7 +157,7 @@ fn a_primary_worker_reaches_its_cohosted_worker() {
 }
 
 /// A router sending a request whose Host starts with `greeter.` to the
-/// Worker `greeter`, and every other request to `api`, the Primary Worker.
+/// Worker `greeter`, and every other request to `api`, the anchor.
 fn router() -> Value {
     json!({
         "module": {
@@ -182,7 +182,7 @@ export default {
 }
 
 #[test]
-fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
+fn a_router_serves_the_app_and_its_anchor_keeps_its_durable_objects() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
@@ -199,8 +199,8 @@ fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
     commit(json!([{ "artifact": api, "script": "api" }]));
     assert_eq!(count(), (200, "1".to_string()));
 
-    // The router deploys last, so it serves the App, while the Primary
-    // Worker stays under its own script and keeps its Durable Objects.
+    // The router deploys last, so it serves the App, while the anchor
+    // stays under its own script and keeps its Durable Objects.
     let greeter = daemon.stage(greeter("hello"));
     let router = daemon.stage(router());
     let body = commit(json!([
@@ -214,7 +214,7 @@ fn a_router_serves_the_app_and_its_primary_worker_keeps_its_durable_objects() {
     let response = try_http_get(&address, "greeter.example.test", "/", Some(NODE_TIMEOUT)).unwrap();
     assert_eq!((response.status, response.body.as_str()), (200, "hello"));
 
-    // Without the router, the Primary Worker serves the App again.
+    // Without the router, the anchor serves the App again.
     commit(json!([{ "artifact": api, "script": "api" }]));
     let response = try_http_get(
         &address,
@@ -463,7 +463,7 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
     let daemon = brokered(&harness, &bucket);
     daemon.create_app("shop");
 
-    let greeter_artifact = cohosted_greeter("hello");
+    let greeter_artifact = member_greeter("hello");
     let api_artifact = caller();
     let router_artifact = router();
     let greeter = daemon.stage(greeter_artifact.clone());
@@ -570,17 +570,17 @@ fn an_apps_workers_follow_its_last_commit() {
         )
     );
 
-    // Without a router, the Primary Worker is last.
-    let greeter_artifact = cohosted_greeter("hello");
+    // Without a router, the anchor is last.
+    let greeter_artifact = member_greeter("hello");
     let api_artifact = caller();
-    let cohosted = first.stage(greeter_artifact.clone());
+    let member = first.stage(greeter_artifact.clone());
     let api = first.stage(api_artifact.clone());
     let (status, body) = first.request(
         "POST",
         "/apps/shop/commit",
         Some(json!({
             "workers": [
-                { "artifact": cohosted, "script": "greeter" },
+                { "artifact": member, "script": "greeter" },
                 { "artifact": api, "script": "api" },
             ],
             "defaultScript": "api",
@@ -598,7 +598,7 @@ fn an_apps_workers_follow_its_last_commit() {
                     {
                         "role": "member",
                         "script": "greeter",
-                        "artifact": cohosted,
+                        "artifact": member,
                         "config": staged_config(&greeter_artifact),
                     },
                     {
@@ -610,13 +610,13 @@ fn an_apps_workers_follow_its_last_commit() {
                 ],
             }),
             json!([
-                { "role": "member", "script": "greeter", "artifact": cohosted },
+                { "role": "member", "script": "greeter", "artifact": member },
                 { "role": "anchor", "script": "api", "artifact": api },
             ])
         )
     );
 
-    // A single Worker is the Primary Worker.
+    // A single Worker is the anchor.
     let single_artifact = greeter("single");
     let single = first.stage(single_artifact.clone());
     let version = commit(&first, "shop", &single);

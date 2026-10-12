@@ -173,8 +173,8 @@ impl Supervisor {
             let entry = live_in(&apps, name)?;
             let generation = entry.generation + 1;
             let deployed = entry.version.is_some();
-            // The selector names a Co-hosted Worker, which the new Node
-            // would serve.
+            // The selector names a member the App doesn't serve, which the
+            // new Node would serve.
             if held_starts(entry).is_some() {
                 let why = format!(
                     "App {name}'s last Commit is not rolled back yet, so no Node of it may start"

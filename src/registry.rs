@@ -38,10 +38,10 @@ pub struct Record {
     /// when the Version was adopted from what celld serves instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
-    /// How that Commit deployed `artifact` with its Co-hosted Workers, so a
+    /// How that Commit deployed `artifact` with its other members, so a
     /// later Commit cut short between its first and last deploy can be
     /// rolled back to it; `None` beside an adopted Version, and in records
-    /// written before Co-hosted Workers.
+    /// written before an App could have several Workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployed: Option<Deployed>,
     /// The script a Commit under way ends on, when it isn't the one

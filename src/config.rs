@@ -414,6 +414,8 @@ impl PublicConfig {
         Ok(())
     }
 
+    /// REGISTRY-COMPAT (ADR 0013).
+    ///
     /// The public hostname `app` asks for: its own, else `<app>.<first
     /// domain>`. `None` when the App has no public endpoint.
     pub fn hostname(&self, app: &crate::app::App) -> Option<String> {
@@ -424,6 +426,8 @@ impl PublicConfig {
         })
     }
 
+    /// REGISTRY-COMPAT (ADR 0013).
+    ///
     /// The hostname of the App `name` when it names none: `<name>.<first
     /// domain>`.
     pub fn default_hostname(&self, name: &str) -> String {
