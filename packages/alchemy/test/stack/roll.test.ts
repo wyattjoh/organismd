@@ -30,7 +30,10 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
 
         // An explicit placementWeight Rolls the App, and its next Node finds
         // its slot taken, so organismd refuses the PATCH before the Commit.
-        shop.write("alchemy.run.ts", stackSource({ appProps: "placementWeight: 2" }));
+        shop.write(
+          "alchemy.run.ts",
+          stackSource({ workerProps: "organism: { placementWeight: 2 }," }),
+        );
         shop.write("worker.ts", workerSource("rolled"));
         const run = await shop.deploy();
         expect(run.exitCode).not.toBe(0);

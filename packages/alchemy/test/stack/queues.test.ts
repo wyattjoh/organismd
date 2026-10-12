@@ -23,7 +23,7 @@ const eventually = (stage: string, route: string, expected: string, timeoutMs = 
     { timeoutMs, intervalMs: 1_000 },
   );
 
-describe("a Primary Worker that consumes its Queue and runs a cron", () => {
+describe("a Worker that consumes its Queue and runs a cron", () => {
   const shop = stack({
     "alchemy.run.ts": `
 import * as Alchemy from "alchemy";
@@ -35,7 +35,7 @@ export default Alchemy.Stack(
   "OrganismTest",
   { providers: Organism.providers(), state: Organism.state() },
   Effect.gen(function* () {
-    yield* Organism.App("Shop", { worker: yield* Api });
+    yield* Api;
   }),
 );
 `,
@@ -98,13 +98,12 @@ export default Alchemy.Stack(
     });`
         : ""
     }
-    const app = yield* Organism.App("Shop", { worker });
-    return { app: app.name, dlq: dlq.queueName };
+    return { app: Organism.attributesOf(worker).app, dlq: dlq.queueName };
   }),
 );
 `;
 
-describe("explicit Queue Consumers of a Primary Worker", () => {
+describe("explicit Queue Consumers of a Worker", () => {
   const pinned = unique("dlq");
   const shop = stack({
     "alchemy.run.ts": consumersSource("{}"),

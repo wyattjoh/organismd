@@ -181,20 +181,21 @@ export type AppStatus = {
 };
 
 /**
- * Every App the test stack's resource `id` (default `Shop`) created in
- * `stage`, oldest name first, found by the owner tag the App provider records.
+ * Every App the test stack's Worker `id` (default `Api`) created in `stage`
+ * as its anchor, oldest name first, found by the owner tag the provider
+ * records.
  */
-export const appsFor = async (stage: string, id = "Shop") => {
+export const appsFor = async (stage: string, id = "Api") => {
   const { body } = await api("GET", "/status");
   const owner = `alchemy:OrganismTest/${stage}/${id}/`;
   return (body.apps as AppStatus[]).filter((app) => app.owner?.startsWith(owner));
 };
 
 /**
- * The App the test stack's resource `id` (default `Shop`) created in
- * `stage`, if any.
+ * The App the test stack's Worker `id` (default `Api`) created in `stage`,
+ * if any.
  */
-export const appFor = async (stage: string, id = "Shop") => (await appsFor(stage, id))[0];
+export const appFor = async (stage: string, id = "Api") => (await appsFor(stage, id))[0];
 
 /**
  * The loopback address of App `name`'s Node, from the public port
@@ -264,10 +265,10 @@ export const pingapRoutes = (): Record<string, string> => {
 };
 
 /**
- * Sends `GET route` to the one App the test stack's resource `id` (default
- * `Shop`) has in `stage`.
+ * Sends `GET route` to the one App the test stack's Worker `id` (default
+ * `Api`) created in `stage`.
  */
-export const serve = async (stage: string, route = "/", id = "Shop") => {
+export const serve = async (stage: string, route = "/", id = "Api") => {
   const apps = await appsFor(stage, id);
   if (apps.length !== 1) {
     throw new Error(`expected one App for ${id} in ${stage}, found ${JSON.stringify(apps)}`);
@@ -419,19 +420,17 @@ export type Stack = {
 };
 
 /**
- * The source of an `alchemy.run.ts` that deploys `./worker.ts` as the App
- * `appId` (default `Shop`), with `workerProps` and `appProps` spliced into the
- * declarations, `preamble` run before the Worker's, `statements` run after
- * it, and `appPipe` applied to the App's declaration. Its state lives in the
- * Organism, through `Organism.state(stateOptions)`.
+ * The source of an `alchemy.run.ts` that deploys `./worker.ts` as the Worker
+ * `Api`, its own App, with `workerProps` spliced into its declaration,
+ * `preamble` run before it and `statements` after it, and `workerPipe`
+ * applied to it. Its state lives in the Organism, through
+ * `Organism.state(stateOptions)`.
  */
 export const stackSource = (options: {
   stateOptions?: string;
   preamble?: string;
   workerProps?: string;
-  appProps?: string;
-  appId?: string;
-  appPipe?: string;
+  workerPipe?: string;
   statements?: string;
 }) => `
 import * as Alchemy from "alchemy";
@@ -450,13 +449,9 @@ export default Alchemy.Stack(
       main: "./worker.ts",
       compatibility: { date: "2026-09-01" },
       ${options.workerProps ?? ""}
-    });
+    })${options.workerPipe ? `.pipe(${options.workerPipe})` : ""};
     ${options.statements ?? ""}
-    const app = yield* Organism.App(${JSON.stringify(options.appId ?? "Shop")}, {
-      worker,
-      ${options.appProps ?? ""}
-    })${options.appPipe ? `.pipe(${options.appPipe})` : ""};
-    return { name: app.name, url: app.url };
+    return { name: Organism.attributesOf(worker).app, url: worker.url };
   }),
 );
 `;
@@ -499,7 +494,11 @@ const killTree = (pid: number) => {
  */
 export const stack = (files: Record<string, string>, stage = unique("t")): Stack => {
   const dir = path.join(STACKS_DIR, unique(stage));
-  mkdirSync(path.join(dir, "home"), { recursive: true });
+  // The CLI's home (and Bun's cache) sits beside the stack, not in it, so a
+  // Website's input hash, which reads its project, never sees it grow.
+  const home = `${dir}-home`;
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(home, { recursive: true });
   const write = (file: string, content: string) => {
     mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
     writeFileSync(path.join(dir, file), content);
@@ -517,7 +516,7 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
       ...overrides,
       // No Cloudflare profile and no Cloudflare credentials: an Organism
       // stack never needs them.
-      HOME: path.join(dir, "home"),
+      HOME: home,
       CI: "1",
       NO_COLOR: "1",
     };
@@ -554,6 +553,7 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
     dispose: async () => {
       await destroy();
       rmSync(dir, { recursive: true, force: true });
+      rmSync(home, { recursive: true, force: true });
     },
   };
 };

@@ -68,6 +68,7 @@ import {
   memberSecrets,
   type OwnApp,
   ownAppChanged,
+  ownedApp,
   refuseForeignApp,
   type Root,
   workersDevOf,
@@ -943,6 +944,15 @@ export const WorkerLive = () =>
         delete: Effect.fn(function* ({ fqn, instanceId, output }) {
           const own = ownAppOf(output);
           if (own === undefined) {
+            // A first deploy that failed after creating its App, its response
+            // lost, recorded none: an App of its name it owns is its own.
+            const app =
+              output?.workerName === undefined
+                ? undefined
+                : yield* ownedApp(client, { fqn, instanceId }, output.workerName);
+            if (app !== undefined) {
+              yield* client.deleteApp(app);
+            }
             return;
           }
           deleting.add(fqn);
