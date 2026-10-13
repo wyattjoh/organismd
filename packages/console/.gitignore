@@ -2,3 +2,5 @@ node_modules
 .alchemy
 .stacks
 dist
+.env.local
+.env.*.local

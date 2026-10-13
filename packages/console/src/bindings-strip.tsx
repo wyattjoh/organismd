@@ -24,7 +24,9 @@ import { bytes, duration, version } from "./format.ts";
 import { appHealth, healthyNodes, nodeHealth, type AppStatus, type WorkerRole } from "./status.ts";
 import { cn, ConvergedTag, HEALTH, NODE_HEALTH, StatusDot, Tag } from "./ui/ui.tsx";
 
-// workflow-editor's accents, one per kind of binding.
+/**
+ * Binding-kind accents and icons shared by the console graphs.
+ */
 const KINDS = {
   worker: { accent: "#9875ff", Icon: Cpu },
   d1: { accent: "#75caff", Icon: Database },
@@ -36,7 +38,9 @@ const KINDS = {
   env: { accent: "#a99fc8", Icon: Variable },
 } satisfies Record<string, { accent: string; Icon: LucideIcon }>;
 
-// A section of Worker kind lists edges to other Workers of the App.
+/**
+ * The visual kind of a binding; Worker sections link to other Workers.
+ */
 type Kind = keyof typeof KINDS;
 
 type Row = { name: string; target: string; note?: string | undefined };
@@ -46,6 +50,12 @@ type Section = { kind: Kind; label: string; rows: Row[] };
 const resourceRows = (bindings: AppConfig["kv"]): Row[] =>
   bindings.map((b) => ({ name: b.binding, target: b.resource }));
 
+/**
+ * Groups public resource and environment bindings, omitting empty sections.
+ *
+ * @param config - A Worker's redacted committed config.
+ * @returns Binding sections in display order.
+ */
 const sectionsOf = (config: AppConfig): Section[] => {
   const sections: Section[] = [
     { kind: "d1", label: "D1 database", rows: resourceRows(config.d1) },
@@ -87,6 +97,9 @@ const bindingCount = (sections: Section[]) => sections.reduce((n, s) => n + s.ro
 const triggerCount = (triggers: TriggerSection[]) =>
   triggers.reduce((n, t) => n + t.rows.length, 0);
 
+/**
+ * Display labels for each Worker's role in the App's Commit.
+ */
 const ROLE_LABEL = {
   anchor: "Anchor Worker",
   member: "Member Worker",
@@ -97,9 +110,12 @@ const ROLE_LABEL = {
 // only through them; the cards read in that order.
 const ROLE_ORDER = { router: 0, anchor: 1, member: 2 } satisfies Record<WorkerRole, number>;
 
-// The router is generated infrastructure rather than one of the App's own
-// Workers: requests reach it first, its crons combine every Worker's, and
-// its reserved service bindings are its Worker Services.
+/**
+ * Identifies generated router infrastructure by its committed role.
+ *
+ * @param worker - A Worker or card carrying its role.
+ * @returns Whether it is the App's router.
+ */
 const isRouter = ({ role }: { role: WorkerRole }) => role === "router";
 
 // The wire key of a Worker's card. Script names are unique within a Commit,
@@ -118,12 +134,17 @@ type WorkerCard = {
   sections: Section[];
 };
 
-// An asynchronous path between two Workers of an App: one produces onto a
-// queue the other consumes.
+/**
+ * An asynchronous producer-to-consumer queue path between App Workers.
+ */
 type QueueEdge = { from: string; to: string; queue: string };
 
-// Every producer→consumer pair of the same queue on different Workers, in
-// deploy order of the producers.
+/**
+ * Finds producer-to-consumer pairs on different Workers sharing a queue.
+ *
+ * @param workers - The App's committed Workers in deploy order.
+ * @returns Queue edges in producer order.
+ */
 const queueEdgesOf = (workers: readonly WorkerConfig[]): QueueEdge[] =>
   workers.flatMap((producer) =>
     producer.config.producers.flatMap(({ resource: queue }) =>
@@ -177,8 +198,9 @@ const workerTriggersOf = (worker: WorkerConfig, edges: readonly QueueEdge[]): Tr
 // The router's binding to the anchor or a Worker Service's Worker.
 const WORKER_SERVICE_PREFIX = `${RESERVED_PREFIX}WORKER_`;
 
-// A synchronous path from one Worker of an App to another: a service binding,
-// or the router's binding to the anchor or a Worker Service's Worker. `to` is the Worker it reaches, if any.
+/**
+ * A synchronous service path, retaining unresolved targets and entrypoints.
+ */
 type ServiceEdge = {
   from: string;
   to: WorkerConfig | undefined;
@@ -188,11 +210,14 @@ type ServiceEdge = {
   entrypoint: string | undefined;
 };
 
-// Every Worker's service bindings to the App's Workers and the router's
-// Worker Services, in deploy order. A target is the Worker of that script,
-// the anchor's when it names the App (whose name the anchor's script was
-// when the App was created), else unresolved. The router's other reserved bindings, and any Worker's, aren't
-// edges.
+/**
+ * Resolves public service bindings and router Worker Services by script,
+ * retaining unknown targets and omitting other reserved bindings.
+ *
+ * @param app - The App's name, also resolving its anchor.
+ * @param workers - The App's committed Workers in deploy order.
+ * @returns Service edges in deploy order.
+ */
 const serviceEdgesOf = (app: string, workers: readonly WorkerConfig[]): ServiceEdge[] => {
   const resolve = (service: string) =>
     workers.find((w) => !isRouter(w) && w.script === service) ??
@@ -216,10 +241,17 @@ const serviceEdgesOf = (app: string, workers: readonly WorkerConfig[]): ServiceE
   });
 };
 
+/**
+ * Visible explanation for a service target absent from the Commit.
+ */
 const UNRESOLVED = "no such Worker";
 
-// What the router's edge to `to` serves: the anchor, which gets
-// every request no Worker Service claims, or a Worker Service.
+/**
+ * Labels a router target as the anchor or a Worker Service.
+ *
+ * @param to - The resolved target, if present.
+ * @returns The router binding's public label.
+ */
 const workerServiceName = (to: WorkerConfig | undefined) =>
   to?.role === "anchor" ? ROLE_LABEL.anchor : "Worker Service";
 
@@ -315,9 +347,13 @@ type WirePath = { d: string; label: { text: string; x: number; y: number } | und
 const LOOP_OUT = 18;
 const LOOP_STEP = 16;
 
-// Draws each edge between the `data-wire` elements it names, and each loop
-// as a labelled bracket on their right, re-measured on every render and
-// resize.
+/**
+ * Draws measured edges between named cards and labelled inter-card loops,
+ * updating on renders and card/container resizes.
+ *
+ * @param props - Named edge endpoints and loop labels.
+ * @returns A decorative SVG overlay; the cards carry accessible text.
+ */
 const Wires = ({
   edges,
   loops,
@@ -334,7 +370,8 @@ const Wires = ({
     if (!el) return;
     const measure = () => {
       const base = el.getBoundingClientRect();
-      const at = (key: string) => el.querySelector(`[data-wire="${key}"]`)?.getBoundingClientRect();
+      const at = (key: string) =>
+        el.querySelector(`[data-wire="${CSS.escape(key)}"]`)?.getBoundingClientRect();
       const elbows = edges.flatMap(([from, to]): WirePath[] => {
         const a = at(from);
         const b = at(to);
@@ -424,10 +461,18 @@ const Wires = ({
   );
 };
 
-// Every card's frame: a hairline border with a fainter ring just outside it.
+/**
+ * Shared card frame with a hairline border and faint outer ring.
+ */
 const CARD =
   "rounded-[10px] border border-white/8 bg-card shadow-card outline outline-offset-2 outline-white/6";
 
+/**
+ * A bindings panel with an accessible disclosure header and row count.
+ *
+ * @param props - Header, disclosure state, wire key and panel content.
+ * @returns The bindings panel.
+ */
 const Panel = ({
   wire,
   header,
@@ -466,6 +511,12 @@ const Panel = ({
   </div>
 );
 
+/**
+ * Renders a shared empty-state or unavailable-config message.
+ *
+ * @param props - The message to display.
+ * @returns Muted panel content.
+ */
 const Empty = ({ children }: { children: ReactNode }) => (
   <p className="px-4 py-3 text-[13px] text-white/40">{children}</p>
 );
@@ -542,8 +593,12 @@ const Deployment = ({ app }: { app: AppStatus }) => (
   </div>
 );
 
-// The App's Fleet, shared by every Worker of the App, listing its Nodes as
-// rows. A single-Worker App calls it the Worker.
+/**
+ * Renders the App's shared Fleet, deployment facts and Node health rows.
+ *
+ * @param props - App status and the Fleet's display label.
+ * @returns The Fleet card used by both graph layouts.
+ */
 const FleetCard = ({ app, label }: { app: AppStatus; label: string }) => {
   const healthy = healthyNodes(app);
   return (
@@ -771,3 +826,21 @@ export const BindingsStrip = ({
     </div>
   );
 };
+
+// Shared graph primitives for the map-over-focus overview.
+export {
+  CARD,
+  Empty,
+  FleetCard,
+  isRouter,
+  KINDS,
+  Panel,
+  queueEdgesOf,
+  ROLE_LABEL,
+  sectionsOf,
+  serviceEdgesOf,
+  UNRESOLVED,
+  Wires,
+  workerServiceName,
+};
+export type { Kind, QueueEdge, ServiceEdge };

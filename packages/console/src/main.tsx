@@ -14,10 +14,11 @@ import { Console } from "./console.tsx";
 const rootRoute = createRootRoute({ component: Outlet });
 
 /**
- * The search params the console route keeps: the selected App.
+ * The search params the console route keeps: the selected App and Worker.
  */
 export type ConsoleSearch = {
   app: string | undefined;
+  worker: string | undefined;
 };
 
 /**
@@ -28,6 +29,7 @@ export const consoleRoute = createRoute({
   path: "/",
   validateSearch: (search: Record<string, unknown>): ConsoleSearch => ({
     app: typeof search.app === "string" ? search.app : undefined,
+    worker: typeof search.worker === "string" ? search.worker : undefined,
   }),
   component: Console,
 });
