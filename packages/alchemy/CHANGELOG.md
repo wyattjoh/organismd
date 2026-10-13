@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.6.1...organism-alchemy-v0.6.2) (2026-10-13)
+
+
+### Bug Fixes
+
+* **alchemy:** recover an interrupted create's App on destroy ([4a4bff9](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/4a4bff9a05b505b1893694aa6eb440bccb98a80f))
+
 ## [0.6.1](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.6.0...organism-alchemy-v0.6.1) (2026-10-13)
 
 
