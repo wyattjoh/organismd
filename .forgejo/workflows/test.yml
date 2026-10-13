@@ -13,16 +13,17 @@ concurrency:
 
 jobs:
   # The integration tests run one at a time, so they are split across
-  # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files, and
-  # stacks-1 also runs the formatting and package checks. The runner takes
-  # four jobs at once, so a fifth job would only queue behind the shards.
+  # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files, rust-1
+  # also runs the formatting check and clippy, and stacks-1 also runs the
+  # package checks. The runner takes eight jobs at once, so the six shards leave
+  # two slots for a concurrent run.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [rust-1, rust-2, stacks-1, stacks-2]
+        shard: [rust-1, rust-2, rust-3, stacks-1, stacks-2, stacks-3]
     steps:
       - uses: actions/checkout@v4
         with:
