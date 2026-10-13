@@ -4,14 +4,42 @@
 # splits them across parallel jobs instead.
 #
 # RUST_FIRST names the Rust test binaries of rust-1; every other binary runs
-# in rust-2. STACKS_FIRST names the Alchemy stack files of stacks-1; the other
-# stack files alternate between stacks-1 and stacks-2 by their index among
-# the unnamed files, so a new file does not always land in stacks-2. Keep the
-# shards of a kind close in duration.
+# in rust-2. STACKS_FIRST (stacks-1) and STACKS_REST (stacks-2) together name
+# every Alchemy stack file, balanced by their measured durations; stacks-1 also
+# runs the checks, so its list is about a minute shorter. A stack file in
+# neither list goes to a shard by a checksum of its own name, so adding one
+# never moves another file. Add a new stack file to a list once its duration
+# is known, and keep the two lists close in duration.
 set -euo pipefail
 
 RUST_FIRST=(tailscale state_service commit_secrets supervision)
-STACKS_FIRST=(test/stack/state.test.ts test/stack/queues.test.ts test/stack/secrets.test.ts test/stack/app.test.ts test/stack/containers.test.ts)
+STACKS_FIRST=(
+  test/stack/member-bindings.test.ts
+  test/stack/queues.test.ts
+  test/stack/state.test.ts
+  test/stack/bindings.test.ts
+  test/stack/component.test.ts
+  test/stack/secrets.test.ts
+  test/stack/websockets.test.ts
+)
+STACKS_REST=(
+  test/stack/worker.test.ts
+  test/stack/console.test.ts
+  test/stack/plain.test.ts
+  test/stack/roll.test.ts
+  test/stack/vite.test.ts
+  test/stack/assets-only.test.ts
+  test/stack/astro.test.ts
+  test/stack/tailscale.test.ts
+  test/stack/app.test.ts
+  test/stack/public.test.ts
+  test/stack/roots.test.ts
+  test/stack/containers.test.ts
+  test/stack/adopt.test.ts
+  test/stack/recovery.test.ts
+  test/stack/replacement.test.ts
+  test/stack/assets.test.ts
+)
 
 contains() {
   local needle=$1 item
@@ -36,17 +64,26 @@ rust_args() {
   done
 }
 
+# Prints which half runs the Alchemy stack file named relative to the package.
+stack_half() {
+  local file=$1
+  if contains "$file" "${STACKS_FIRST[@]}"; then
+    echo first
+  elif contains "$file" "${STACKS_REST[@]}"; then
+    echo rest
+  elif (( $(cksum <<< "$file" | cut -d' ' -f1) % 2 )); then
+    echo rest
+  else
+    echo first
+  fi
+}
+
 # Prints the Alchemy stack files in the chosen half, relative to the package.
 stack_files() {
-  local half=$1 file index=0 part
+  local half=$1 file
   for file in packages/alchemy/test/stack/*.test.ts; do
     file=${file#packages/alchemy/}
-    part=first
-    if ! contains "$file" "${STACKS_FIRST[@]}"; then
-      (( index % 2 )) && part=rest
-      index=$((index + 1))
-    fi
-    if [[ "$part" == "$half" ]]; then printf '%s ' "$file"; fi
+    if [[ "$(stack_half "$file")" == "$half" ]]; then printf '%s ' "$file"; fi
   done
 }
 
