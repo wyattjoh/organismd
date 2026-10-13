@@ -6,10 +6,14 @@ import {
   DEPLOY_TIMEOUT,
   api,
   appFor,
+  commits,
+  countingProxy,
   expectSuccess,
+  fixture,
   serve,
   stack,
   stackSource,
+  unique,
   workerSource,
 } from "./harness.ts";
 
@@ -75,6 +79,46 @@ describe("a deploy token", () => {
       const refused = await other.deploy({ ORGANISM_API_TOKEN: plain.token });
       expect(refused.exitCode).not.toBe(0);
       expect(refused.output).toContain("does not allow `create`");
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("a deploy token deploying Brokered secrets", () => {
+  const secret = `sk-live-${unique("scoped")}`;
+  const shop = stack({
+    "alchemy.run.ts": stackSource({
+      workerProps: `env: { API_KEY: Redacted.make(${JSON.stringify(secret)}) },`,
+    }),
+    "worker.ts": fixture("secrets-worker.ts"),
+  });
+  const minted: string[] = [];
+  afterAll(async () => {
+    await shop.dispose();
+    await Promise.all(minted.map((id) => api("DELETE", `/api-tokens/${id}`)));
+  }, DEPLOY_TIMEOUT);
+
+  test(
+    "reads its stage's digest key, so a redeploy of unchanged secrets Commits nothing",
+    async () => {
+      const scoped = await mintDeploy([shop.stage], ["create", "delete"]);
+      minted.push(scoped.id);
+      const proxy = countingProxy();
+      try {
+        const env = { ...proxy.env, ORGANISM_API_TOKEN: scoped.token };
+        expectSuccess("alchemy deploy", await shop.deploy(env));
+        expect(await serve(shop.stage, "/secret")).toEqual({ status: 200, body: secret });
+        const digestKey = (method: string, pathname: string) =>
+          method === "GET" && pathname.endsWith(`/stages/${shop.stage}/digest-key`);
+        expect(proxy.count(digestKey)).toBeGreaterThan(0);
+        const first = proxy.count(commits);
+        // The keyed digest is stable, so nothing changed and nothing Commits.
+        expectSuccess("alchemy deploy", await shop.deploy(env));
+        expect(proxy.count(commits)).toBe(first);
+        expectSuccess("alchemy destroy", await shop.destroy(env));
+      } finally {
+        proxy.stop();
+      }
     },
     DEPLOY_TIMEOUT,
   );

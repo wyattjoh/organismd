@@ -649,3 +649,52 @@ fn a_deploy_token_reaches_only_its_scopes_state() {
     );
     assert_eq!(status, 204, "{body}");
 }
+
+/// The digest key a deploy keys its secrets digests with (ADR 0017): an
+/// admin and a deploy token holding a live lease of its Scope read it, for
+/// that stack and stage only; another Scope's deploy token and an observer
+/// are refused.
+#[test]
+fn a_deploy_token_reads_only_its_scopes_digest_key() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, ADMIN);
+    let (_, shop) = mint(&daemon, deploy("shop-ci", "Shop", &["dev", "pr-*"], &[]));
+    let (_, blog) = mint(&daemon, deploy("blog-ci", "Blog", &["*"], &[]));
+    let (_, observer) = mint(&daemon, json!({ "name": "console", "role": "observer" }));
+    let key_path =
+        |stack: &str, stage: &str| format!("/state/stacks/{stack}/stages/{stage}/digest-key");
+
+    // In its Scope, with the stage's lease, a deploy token reads the key.
+    let dev = Lease::take(&daemon, &shop, "Shop", "dev");
+    let (status, body) = dev.send(&daemon, &shop, "GET", &key_path("Shop", "dev"), None);
+    assert_eq!(status, 200, "{body}");
+    let key = body["key"].as_str().unwrap().to_string();
+    assert_eq!(key.len(), 64);
+    let preview = Lease::take(&daemon, &shop, "Shop", "pr-7");
+    let (status, body) = preview.send(&daemon, &shop, "GET", &key_path("Shop", "pr-7"), None);
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(body["key"], key);
+
+    // An admin reads it too, with the lease.
+    let (status, body) = dev.send(&daemon, ADMIN, "GET", &key_path("Shop", "dev"), None);
+    assert_eq!((status, body["key"].as_str()), (200, Some(key.as_str())));
+
+    // Another stack's or stage's key is refused before any lease check,
+    // whatever lease the token presents.
+    for (stack, stage) in [("Shop", "prod"), ("Blog", "dev")] {
+        let (status, body) = dev.send(&daemon, &shop, "GET", &key_path(stack, stage), None);
+        assert_eq!(status, 403, "{stack}/{stage}: {body}");
+    }
+    let blog_dev = Lease::take(&daemon, &blog, "Blog", "dev");
+    let (status, body) = blog_dev.send(&daemon, &blog, "GET", &key_path("Shop", "dev"), None);
+    assert_eq!(status, 403, "{body}");
+    // In its Scope but without the stage's lease, it is refused too.
+    let (status, body) = blog_dev.send(&daemon, &shop, "GET", &key_path("Shop", "dev"), None);
+    assert_eq!(status, 409, "{body}");
+
+    // An observer is refused, even with a live lease.
+    let (status, body) = dev.send(&daemon, &observer, "GET", &key_path("Shop", "dev"), None);
+    assert_eq!(status, 403, "{body}");
+    assert!(body.get("key").is_none());
+}
