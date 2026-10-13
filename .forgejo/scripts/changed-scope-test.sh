@@ -100,6 +100,15 @@ check rust-and-stack pull_request $'tests/commit.rs\npackages/alchemy/test/stack
   "$checks_only" \
   'run=true narrowed=true rust_tests= stack_files=test/stack/vite.test.ts checks_only=false'
 
+check alchemy-stacks-rs pull_request 'tests/alchemy_stacks.rs' '' \
+  'run=true narrowed=true rust_tests= stack_files= checks_only=false' \
+  "$skip" "$full" "$full"
+
+check alchemy-stacks-and-commit pull_request $'tests/alchemy_stacks.rs\ntests/commit.rs' '' \
+  'run=true narrowed=true rust_tests= stack_files= checks_only=false' \
+  'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
+  "$full" "$full"
+
 check deleted-stack pull_request 'packages/alchemy/test/stack/gone.test.ts' '' \
   "$skip" "$skip" "$checks_only" "$skip"
 

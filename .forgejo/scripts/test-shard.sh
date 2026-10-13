@@ -146,6 +146,7 @@ main() {
   case "$shard" in
     rust-1)
       local tests
+      cargo fmt --check
       cargo clippy --all-targets -- -D warnings
       tests=$(rust_test_args first)
       # shellcheck disable=SC2086

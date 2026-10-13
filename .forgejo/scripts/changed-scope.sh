@@ -62,9 +62,10 @@ package_json_scope() {
   fi
 }
 
-# Prints the scope one changed path needs: full, checks, alchemy, console,
-# stack (an Alchemy stack test file) or rust (a tests/<name>.rs binary). The
-# order matters: the first matching rule wins.
+# Prints the scope one changed path needs: full, checks, alchemy, alchemy-lint
+# (tests/alchemy_stacks.rs, which rust-1 still lints), console, stack (an Alchemy
+# stack test file) or rust (a tests/<name>.rs binary). The order matters: the
+# first matching rule wins.
 classify() {
   case "$1" in
     src/* | Cargo.toml | Cargo.lock | build.rs | tests/harness/* | tests/fixtures/* | tests/*/* | nix/* | devenv.nix | devenv.yaml | devenv.lock | .forgejo/* | packages/bun.lock | packages/package.json | packages/bunfig.toml | rust-toolchain* | .cargo/*)
@@ -73,7 +74,7 @@ classify() {
     packages/alchemy/CHANGELOG.md) echo checks ;;
     packages/alchemy/test/stack/*/* | packages/alchemy/test/stack/harness.ts) echo alchemy ;;
     packages/alchemy/test/stack/*.test.ts) echo stack ;;
-    tests/alchemy_stacks.rs) echo alchemy ;;
+    tests/alchemy_stacks.rs) echo alchemy-lint ;;
     tests/*.rs) echo rust ;;
     packages/alchemy/package.json) package_json_scope ;;
     packages/alchemy/*) echo alchemy ;;
@@ -91,7 +92,7 @@ half_of() {
 
 main() {
   local shard=$1 changed path scope name file owner half
-  local alchemy=0 checks=0 console=0
+  local alchemy=0 checks=0 console=0 lint=0
   local stack_changed="" rust_changed="" stack_files="" rust_tests=""
 
   case "$shard" in
@@ -136,6 +137,10 @@ main() {
         return 0
         ;;
       alchemy) alchemy=1 ;;
+      alchemy-lint)
+        alchemy=1
+        lint=1
+        ;;
       checks) checks=1 ;;
       console) console=1 ;;
       stack) stack_changed="$stack_changed ${path#packages/alchemy/}" ;;
@@ -148,7 +153,8 @@ main() {
 
   case "$shard" in
     rust-*)
-      if [[ -z "$rust_changed" ]]; then
+      # Clippy lints tests/alchemy_stacks.rs too, so rust-1 runs with no binary.
+      if [[ -z "$rust_changed" ]] && ! { [[ "$shard" == rust-1 ]] && (( lint )); }; then
         narrow false "" "" false
         return 0
       fi
