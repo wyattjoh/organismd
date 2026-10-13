@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.5.0...organism-alchemy-v0.6.0) (2026-10-13)
+
+
+### Features
+
+* **alchemy:** refuse changing a deployed Worker's pinned name ([9e95cf6](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/9e95cf677cc02eb0c8294546c452dd8cea55acfa))
+* **alchemy:** refuse changing a deployed Worker's pinned name (PRO-323) ([4ff9cbe](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/4ff9cbee0dcbbb31b6c42b090dbf51fd1b9e90d1))
+* ship map-over-focus console and scoped storage credentials ([f857bb4](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/f857bb445cf510f216c8d7a27dd918ecf52a25fe))
+* **storage:** scope credentials per app ([6198e02](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/6198e02df3a9aae71bd8015bec552fd0f7f37f8b))
+
+
+### Bug Fixes
+
+* **ci:** give each pull request its own test concurrency group ([9e4b858](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/9e4b858e246819a805146c4eeb79ec5d803fa45d))
+
 ## [0.5.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.4.0...organism-alchemy-v0.5.0) (2026-10-13)
 
 
