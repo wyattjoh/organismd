@@ -861,6 +861,20 @@ export const WorkerLive = () =>
           );
           if (script !== undefined && ownAppOf(output) === undefined) {
             yield* refuseForeignAppOf(client, { id, fqn, instanceId }, script);
+            // Alchemy reads an interrupted create back before its destroy, and
+            // deletes only what the read finds. An App of the Worker's name it
+            // owns is the interrupted create's, so the read reports it.
+            if (
+              output === undefined &&
+              (yield* ownedApp(client, { fqn, instanceId }, script)) !== undefined
+            ) {
+              return attributesOf(script, rows, yield* client.organismId(), {
+                tags: undefined,
+                crons: [],
+                hash: undefined,
+                secrets: undefined,
+              });
+            }
           }
           return output;
         }),
