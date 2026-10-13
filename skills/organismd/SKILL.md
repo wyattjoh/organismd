@@ -26,7 +26,7 @@ Deploy the application's Workers through Alchemy to the intended Organism and st
 
 ## Establish the target
 
-Read [prerequisites](references/prerequisites.md) when locating the private provider package, preparing an application repository, or starting organismd. Reuse a running daemon unless host setup is requested.
+Read [prerequisites](references/prerequisites.md) when installing the private provider package, preparing an application repository, or starting organismd. Reuse a running daemon unless host setup is requested.
 
 Identify:
 
@@ -40,7 +40,7 @@ For secret values, assets, containers, or unsupported Cloudflare features, read 
 
 ## Define the stack
 
-Reuse stock `Cloudflare.Worker` and `Cloudflare.Website.*` resources and binding layers. Swap only the providers and state; the stack yields its Workers and returns their `url`, as on Cloudflare. In an application repository with the local package installed:
+Reuse stock `Cloudflare.Worker` and `Cloudflare.Website.*` resources and binding layers. Swap only the providers and state; the stack yields its Workers and returns their `url`, as on Cloudflare. In an application repository with the provider installed:
 
 ```ts
 // alchemy.run.ts
