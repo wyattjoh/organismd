@@ -12,11 +12,11 @@ decide() {
 }
 
 # check <name> <event> <files> <package.json diff> then the expected decision
-# of rust-1, rust-2, stacks-1 and stacks-2 in that order.
+# of rust-1, rust-2, rust-3, stacks-1, stacks-2 and stacks-3 in that order.
 check() {
   local name=$1 event=$2 files=$3 package_diff=$4 shard want got
   shift 4
-  for shard in rust-1 rust-2 stacks-1 stacks-2; do
+  for shard in rust-1 rust-2 rust-3 stacks-1 stacks-2 stacks-3; do
     want=$1
     shift
     got=$(decide "$shard" "$event" "$files" "$package_diff")
@@ -48,69 +48,101 @@ dependency_diff='diff --git a/packages/alchemy/package.json b/packages/alchemy/p
 +  "effect": "4.0.0-rc.118",'
 release_please=$'.release-please-manifest.json\npackages/alchemy/CHANGELOG.md\npackages/alchemy/package.json'
 
+# rust-1 runs its lint and unit tests for any Rust change, with no binary.
+lint='run=true narrowed=true rust_tests= stack_files= checks_only=false'
+
 check src pull_request 'src/main.rs' '' \
-  "$full" "$full" "$full" "$full"
+  "$full" "$full" "$full" "$full" "$full" "$full"
 
 check commit-only pull_request 'tests/commit.rs' '' \
-  'run=true narrowed=true rust_tests= stack_files= checks_only=false' \
+  "$lint" "$skip" \
   'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
-  "$skip" "$skip"
+  "$skip" "$skip" "$skip"
 
 check commit-and-tailscale pull_request $'tests/commit.rs\ntests/tailscale.rs' '' \
+  "$lint" \
   'run=true narrowed=true rust_tests=--test tailscale stack_files= checks_only=false' \
   'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
-  "$skip" "$skip"
+  "$skip" "$skip" "$skip"
+
+check tailscale-only pull_request 'tests/tailscale.rs' '' \
+  "$lint" \
+  'run=true narrowed=true rust_tests=--test tailscale stack_files= checks_only=false' \
+  "$skip" "$skip" "$skip" "$skip"
 
 check alchemy-src pull_request 'packages/alchemy/src/x.ts' '' \
-  "$skip" "$skip" "$full" "$full"
+  "$skip" "$skip" "$skip" "$full" "$full" "$full"
 
 check vite-stack pull_request 'packages/alchemy/test/stack/vite.test.ts' '' \
-  "$skip" "$skip" "$checks_only" \
-  'run=true narrowed=true rust_tests= stack_files=test/stack/vite.test.ts checks_only=false'
-
-check console-src pull_request 'packages/console/src/x.ts' '' \
-  "$skip" "$skip" \
-  'run=true narrowed=true rust_tests= stack_files=test/stack/console.test.ts checks_only=false' \
+  "$skip" "$skip" "$skip" "$checks_only" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/vite.test.ts checks_only=false' \
   "$skip"
 
+check public-stack pull_request 'packages/alchemy/test/stack/public.test.ts' '' \
+  "$skip" "$skip" "$skip" "$checks_only" "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/public.test.ts checks_only=false'
+
+check console-src pull_request 'packages/console/src/x.ts' '' \
+  "$skip" "$skip" "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/console.test.ts checks_only=false' \
+  "$skip" "$skip"
+
 check docs-only pull_request $'docs/guide.md\nREADME.md' '' \
-  "$skip" "$skip" "$checks_only" "$skip"
+  "$skip" "$skip" "$skip" "$checks_only" "$skip" "$skip"
 
 check release-please-version pull_request "$release_please" "$version_diff" \
-  "$skip" "$skip" "$checks_only" "$skip"
+  "$skip" "$skip" "$skip" "$checks_only" "$skip" "$skip"
 
 check release-please-dependency pull_request "$release_please" "$dependency_diff" \
-  "$skip" "$skip" "$full" "$full"
+  "$skip" "$skip" "$skip" "$full" "$full" "$full"
 
 check unknown-path pull_request 'Makefile' '' \
-  "$full" "$full" "$full" "$full"
+  "$full" "$full" "$full" "$full" "$full" "$full"
 
 check empty-list pull_request '' '' \
-  "$full" "$full" "$full" "$full"
+  "$full" "$full" "$full" "$full" "$full" "$full"
 
 check push-docs-only push $'docs/guide.md\nREADME.md' '' \
-  "$full" "$full" "$full" "$full"
+  "$full" "$full" "$full" "$full" "$full" "$full"
 
 check alchemy-harness pull_request 'packages/alchemy/test/stack/harness.ts' '' \
-  "$skip" "$skip" "$full" "$full"
+  "$skip" "$skip" "$skip" "$full" "$full" "$full"
 
 check rust-and-stack pull_request $'tests/commit.rs\npackages/alchemy/test/stack/vite.test.ts' '' \
-  'run=true narrowed=true rust_tests= stack_files= checks_only=false' \
+  "$lint" "$skip" \
   'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
   "$checks_only" \
-  'run=true narrowed=true rust_tests= stack_files=test/stack/vite.test.ts checks_only=false'
+  'run=true narrowed=true rust_tests= stack_files=test/stack/vite.test.ts checks_only=false' \
+  "$skip"
 
 check alchemy-stacks-rs pull_request 'tests/alchemy_stacks.rs' '' \
-  'run=true narrowed=true rust_tests= stack_files= checks_only=false' \
-  "$skip" "$full" "$full"
+  "$lint" "$skip" "$skip" "$full" "$full" "$full"
 
 check alchemy-stacks-and-commit pull_request $'tests/alchemy_stacks.rs\ntests/commit.rs' '' \
-  'run=true narrowed=true rust_tests= stack_files= checks_only=false' \
+  "$lint" "$skip" \
   'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
-  "$full" "$full"
+  "$full" "$full" "$full"
 
 check deleted-stack pull_request 'packages/alchemy/test/stack/gone.test.ts' '' \
-  "$skip" "$skip" "$checks_only" "$skip"
+  "$skip" "$skip" "$skip" "$checks_only" "$skip" "$skip"
+
+# rust-1 owns a binary of its own, so it runs that binary with its lint and unit tests.
+check supervision-only pull_request 'tests/supervision.rs' '' \
+  'run=true narrowed=true rust_tests=--test supervision stack_files= checks_only=false' \
+  "$skip" "$skip" "$skip" "$skip" "$skip"
+
+# Stack files owned by different shards each run only where they are owned.
+check queues-and-worker pull_request $'packages/alchemy/test/stack/queues.test.ts\npackages/alchemy/test/stack/worker.test.ts' '' \
+  "$skip" "$skip" "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/queues.test.ts checks_only=false' \
+  "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/worker.test.ts checks_only=false'
+
+# The console override keeps console.test.ts in stacks-1 even when that file itself changed.
+check console-src-and-test pull_request $'packages/console/src/x.ts\npackages/alchemy/test/stack/console.test.ts' '' \
+  "$skip" "$skip" "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/console.test.ts checks_only=false' \
+  "$skip" "$skip"
 
 # An unknown base must widen the run rather than skip it.
 unknown_base=$(env -u BASE_SHA -u GITHUB_BASE_REF -u ORGANISM_SCOPE_CHANGED_FILES \

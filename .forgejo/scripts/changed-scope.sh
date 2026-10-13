@@ -85,23 +85,19 @@ classify() {
   esac
 }
 
-# Prints the half (first or rest) that a Rust test binary belongs to.
-half_of() {
-  if contains "$1" "${RUST_FIRST[@]}"; then echo first; else echo rest; fi
-}
-
 main() {
-  local shard=$1 changed path scope name file owner half
+  local shard=$1 changed path scope name file owner n
   local alchemy=0 checks=0 console=0 lint=0
   local stack_changed="" rust_changed="" stack_files="" rust_tests=""
 
   case "$shard" in
-    rust-1 | rust-2 | stacks-1 | stacks-2) ;;
+    rust-[1-3] | stacks-[1-3]) ;;
     *)
       echo "unknown shard: $shard" >&2
       return 2
       ;;
   esac
+  n=${shard#*-}
   if [[ "${GITHUB_EVENT_NAME:-}" != pull_request ]]; then
     full "event is ${GITHUB_EVENT_NAME:-unset}, not pull_request"
     return 0
@@ -148,21 +144,24 @@ main() {
     esac
   done <<< "$changed"
 
-  half=rest
-  if [[ "$shard" == *-1 ]]; then half=first; fi
-
   case "$shard" in
     rust-*)
-      # Clippy lints tests/alchemy_stacks.rs too, so rust-1 runs with no binary.
-      if [[ -z "$rust_changed" ]] && ! { [[ "$shard" == rust-1 ]] && (( lint )); }; then
+      for path in $rust_changed; do
+        name=$(basename "$path" .rs)
+        [[ -f "$path" && "$(rust_shard_of "$name")" == "$n" ]] || continue
+        rust_tests="$rust_tests --test $name"
+      done
+      # rust-1 runs its lint and unit tests for any Rust change, since clippy
+      # lints tests/alchemy_stacks.rs too; the other shards run only their binaries.
+      if [[ "$shard" == rust-1 ]]; then
+        if [[ -z "$rust_changed" ]] && (( ! lint )); then
+          narrow false "" "" false
+          return 0
+        fi
+      elif [[ -z "$rust_tests" ]]; then
         narrow false "" "" false
         return 0
       fi
-      for path in $rust_changed; do
-        name=$(basename "$path" .rs)
-        [[ -f "$path" && "$(half_of "$name")" == "$half" ]] || continue
-        rust_tests="$rust_tests --test $name"
-      done
       narrow true "${rust_tests# }" "" false
       ;;
     stacks-*)
@@ -170,18 +169,18 @@ main() {
         full "packages/alchemy changed, so every stack file runs"
         return 0
       fi
-      # packages/console runs its stack test in stacks-1, whichever half owns it.
+      # packages/console runs its stack test in stacks-1, whichever shard owns it.
       if (( console )); then stack_changed="$stack_changed test/stack/console.test.ts"; fi
       for file in $stack_changed; do
         [[ -f "packages/alchemy/$file" ]] || continue
-        owner=$(stack_half "$file")
-        if [[ "$file" == test/stack/console.test.ts ]] && (( console )); then owner=first; fi
-        [[ "$owner" == "$half" ]] || continue
+        owner=$(stack_shard_of "$file")
+        if [[ "$file" == test/stack/console.test.ts ]] && (( console )); then owner=1; fi
+        [[ "$owner" == "$n" ]] || continue
         case " $stack_files " in *" $file "*) continue ;; esac
         stack_files="$stack_files $file"
       done
       if [[ "$shard" == stacks-1 ]]; then
-        # Checks run for any change here; stack files only when the half owns one.
+        # Checks run for any change here; stack files only when this shard owns one.
         if (( checks == 0 )) && [[ -z "$stack_changed" ]]; then
           narrow false "" "" false
           return 0

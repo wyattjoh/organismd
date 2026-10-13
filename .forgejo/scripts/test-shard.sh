@@ -5,42 +5,49 @@
 # narrowed to the files it changes by changed-scope.sh, which sets the
 # ORGANISM_SCOPE_* variables this script honours; see integration-tests.md.
 #
-# RUST_FIRST names the Rust test binaries of rust-1; every other binary runs
-# in rust-2. STACKS_FIRST (stacks-1) and STACKS_REST (stacks-2) together name
-# every Alchemy stack file, balanced by their measured durations; stacks-1 also
-# runs the checks, so its list is about a minute shorter. A stack file in
-# neither list goes to a shard by a checksum of its own name, so adding one
-# never moves another file. Add a new stack file to a list once its duration
-# is known, and keep the two lists close in duration.
+# The runner takes eight jobs at once, so the six shards leave two slots free
+# for a concurrent run. rust-1..3 run the Rust test binaries and stacks-1..3 the
+# Alchemy stack files, each list balanced by its measured duration: rust-1 also
+# runs the formatting check, clippy and the unit tests, and stacks-1 runs the
+# checks and `alchemy dev` test first. A Rust binary or stack file named in no
+# list goes to a shard by a checksum of its own name, so adding one never moves
+# another file. To add one, put it in a list once its duration is known, and
+# keep the six lists close in duration.
 set -euo pipefail
 
-RUST_FIRST=(tailscale state_service commit_secrets supervision)
-STACKS_FIRST=(
-  test/stack/member-bindings.test.ts
+RUST_SHARDS=3
+STACKS_SHARDS=3
+RUST_SHARD_1=(commit_secrets registry_lease public stack_lease_apps supervision secret_broker app_management static_assets containers app_cli events harness_smoke state_read_bench)
+RUST_SHARD_2=(tailscale daemon_nodes status remote_api)
+RUST_SHARD_3=(state_service commit_race storage_credentials commit sandbox)
+STACKS_SHARD_1=(
   test/stack/queues.test.ts
   test/stack/state.test.ts
+  test/stack/secrets.test.ts
+  test/stack/adopt.test.ts
+  test/stack/recovery.test.ts
+)
+STACKS_SHARD_2=(
+  test/stack/member-bindings.test.ts
   test/stack/bindings.test.ts
   test/stack/component.test.ts
-  test/stack/secrets.test.ts
-  test/stack/websockets.test.ts
-)
-STACKS_REST=(
-  test/stack/worker.test.ts
-  test/stack/console.test.ts
-  test/stack/plain.test.ts
-  test/stack/roll.test.ts
-  test/stack/vite.test.ts
   test/stack/assets-only.test.ts
-  test/stack/astro.test.ts
+  test/stack/vite.test.ts
   test/stack/tailscale.test.ts
+  test/stack/astro.test.ts
+)
+STACKS_SHARD_3=(
+  test/stack/worker.test.ts
   test/stack/app.test.ts
   test/stack/public.test.ts
   test/stack/roots.test.ts
   test/stack/containers.test.ts
-  test/stack/adopt.test.ts
-  test/stack/recovery.test.ts
-  test/stack/replacement.test.ts
   test/stack/assets.test.ts
+  test/stack/console.test.ts
+  test/stack/replacement.test.ts
+  test/stack/websockets.test.ts
+  test/stack/plain.test.ts
+  test/stack/roll.test.ts
 )
 
 contains() {
@@ -52,40 +59,51 @@ contains() {
   return 1
 }
 
-# Prints `--test <name>` for each integration test binary in the chosen half.
-rust_args() {
-  local half=$1 file name
-  for file in tests/*.rs; do
-    name=$(basename "$file" .rs)
-    [[ "$name" == alchemy_stacks ]] && continue
-    if contains "$name" "${RUST_FIRST[@]}"; then
-      [[ "$half" == first ]] && printf -- '--test %s ' "$name"
-    else
-      [[ "$half" == rest ]] && printf -- '--test %s ' "$name"
-    fi
-  done
-}
-
-# Prints which half runs the Alchemy stack file named relative to the package.
-stack_half() {
-  local file=$1
-  if contains "$file" "${STACKS_FIRST[@]}"; then
-    echo first
-  elif contains "$file" "${STACKS_REST[@]}"; then
-    echo rest
-  elif (( $(cksum <<< "$file" | cut -d' ' -f1) % 2 )); then
-    echo rest
+# Prints the number of the rust-N shard that runs the test binary named.
+rust_shard_of() {
+  local name=$1
+  if contains "$name" "${RUST_SHARD_1[@]}"; then
+    echo 1
+  elif contains "$name" "${RUST_SHARD_2[@]}"; then
+    echo 2
+  elif contains "$name" "${RUST_SHARD_3[@]}"; then
+    echo 3
   else
-    echo first
+    echo $(( $(cksum <<< "$name" | cut -d' ' -f1) % RUST_SHARDS + 1 ))
   fi
 }
 
-# Prints the Alchemy stack files in the chosen half, relative to the package.
+# Prints the number of the stacks-N shard that runs the Alchemy stack file named
+# relative to the package.
+stack_shard_of() {
+  local file=$1
+  if contains "$file" "${STACKS_SHARD_1[@]}"; then
+    echo 1
+  elif contains "$file" "${STACKS_SHARD_2[@]}"; then
+    echo 2
+  elif contains "$file" "${STACKS_SHARD_3[@]}"; then
+    echo 3
+  else
+    echo $(( $(cksum <<< "$file" | cut -d' ' -f1) % STACKS_SHARDS + 1 ))
+  fi
+}
+
+# Prints `--test <name>` for each integration test binary in the chosen shard.
+rust_args() {
+  local shard=$1 file name
+  for file in tests/*.rs; do
+    name=$(basename "$file" .rs)
+    [[ "$name" == alchemy_stacks ]] && continue
+    if [[ "$(rust_shard_of "$name")" == "$shard" ]]; then printf -- '--test %s ' "$name"; fi
+  done
+}
+
+# Prints the Alchemy stack files in the chosen shard, relative to the package.
 stack_files() {
-  local half=$1 file
+  local shard=$1 file
   for file in packages/alchemy/test/stack/*.test.ts; do
     file=${file#packages/alchemy/}
-    if [[ "$(stack_half "$file")" == "$half" ]]; then printf '%s ' "$file"; fi
+    if [[ "$(stack_shard_of "$file")" == "$shard" ]]; then printf '%s ' "$file"; fi
   done
 }
 
@@ -95,17 +113,17 @@ scoped() {
   [[ "${ORGANISM_SCOPE_NARROWED:-}" == true ]]
 }
 
-# Prints the Rust test args of a half: the scope's list when narrowed.
+# Prints the Rust test args of a shard: the scope's list when narrowed.
 rust_test_args() {
   if scoped; then printf '%s\n' "${ORGANISM_SCOPE_RUST_TESTS-}"; else rust_args "$1"; fi
 }
 
-# Prints the stack files of a half: the scope's list when narrowed.
+# Prints the stack files of a shard: the scope's list when narrowed.
 stack_test_files() {
   if scoped; then printf '%s\n' "${ORGANISM_SCOPE_STACK_FILES-}"; else stack_files "$1"; fi
 }
 
-# Runs the Alchemy stack files of a half; a narrowed shard may have none.
+# Runs the Alchemy stack files of a shard; a narrowed shard may have none.
 run_stacks() {
   local files
   files=$(stack_test_files "$1")
@@ -148,23 +166,26 @@ main() {
       local tests
       cargo fmt --check
       cargo clippy --all-targets -- -D warnings
-      tests=$(rust_test_args first)
+      tests=$(rust_test_args 1)
+      # The unit tests run with the lint, so this runs even with no test binary.
+      # shellcheck disable=SC2086
+      cargo test --bins $tests
+      ;;
+    rust-2 | rust-3)
+      local tests
+      tests=$(rust_test_args "${shard#rust-}")
       # shellcheck disable=SC2086
       [[ -z "$tests" ]] || cargo test $tests
-      ;;
-    rust-2)
-      # shellcheck disable=SC2046
-      cargo test --bins $(rust_test_args rest)
       ;;
     stacks-1)
       checks
       if scoped && [[ "${ORGANISM_SCOPE_CHECKS_ONLY:-}" == 1 ]]; then return 0; fi
       # `alchemy dev` over the fixtures needs the package but no organismd.
       bun run --cwd packages/alchemy test:dev
-      run_stacks first
+      run_stacks 1
       ;;
-    stacks-2)
-      run_stacks rest
+    stacks-2 | stacks-3)
+      run_stacks "${shard#stacks-}"
       ;;
     *)
       echo "unknown shard: $shard" >&2
