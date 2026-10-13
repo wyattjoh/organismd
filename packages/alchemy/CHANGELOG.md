@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.6.2...organism-alchemy-v0.7.0) (2026-10-13)
+
+
+### Features
+
+* **alchemy:** key secrets digests with the stack and stage's digest key ([9c4b12b](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/9c4b12b0e96b382d8cb612e7b157c687142bfbda))
+* **alchemy:** stop a deploy refused by its API token's Scope with organismd's reason ([7e00a63](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/7e00a6389330c5bfee553e3e2aef5dddcac29f78))
+* scoped API tokens for the TCP API (PRO-406) ([d7e6913](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/d7e69136f5a9aa51cf7de925d8ce7f6ca7b4d62e))
+
+
+### Bug Fixes
+
+* **state:** seal Redacted values in Alchemy State (PRO-407) ([e7f9e72](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/e7f9e7275307d2baaa3d0206616d502a1df9555a))
+
 ## [0.6.2](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.6.1...organism-alchemy-v0.6.2) (2026-10-13)
 
 
