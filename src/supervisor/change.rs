@@ -154,9 +154,10 @@ impl Supervisor {
         };
         let takeover = takeover_of(name, &patch, fallback.app.owner.as_deref(), claim.as_ref())?;
         // A takeover moves the App to the stack and stage whose lease it
-        // presents, whichever managed it before.
+        // presents, whichever managed it before, unless a deploy token
+        // presents it: then only from a stage of its own Scope.
         match (&takeover, &claim) {
-            (Some(_), Some(claim)) => claim.check().await?,
+            (Some(_), Some(claim)) => claim.check_takeover(name, managed_by.as_ref()).await?,
             _ => state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?,
         }
         let record = {
@@ -520,6 +521,7 @@ fn rolled_back(name: &str, generation: u64, error: Error) -> Error {
     );
     match error {
         Error::Conflict(_) => Error::Conflict(why),
+        Error::Forbidden(_) => Error::Forbidden(why),
         Error::NotFound(_) => Error::NotFound(why),
         Error::Invalid(_) | Error::Internal(_) => Error::Internal(anyhow!(why)),
     }

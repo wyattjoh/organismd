@@ -2,22 +2,24 @@
 //! at the paths Alchemy's own HTTP state store uses, plus the Stack lease.
 //! State writes name their Stack lease in the `Organism-Stack-Lease` header.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
-use axum::Router;
-use axum::extract::{FromRequestParts, Path, Query, State};
+use axum::extract::{Extension, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Json, Router};
 use bytes::Bytes;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{JsonBody, error, no_content, respond};
+use crate::access::{self, Capability, Principal};
 use crate::app::ManagedBy;
 use crate::state::{Claim, DEFAULT_TTL, STATE_STORE_VERSION, Stacks};
 use crate::supervisor::Error;
@@ -30,10 +32,11 @@ pub const STACK_HEADER: &str = "organism-stack";
 pub const STAGE_HEADER: &str = "organism-stage";
 
 /// The Stack lease a request that changes an App presents, if any, read with
-/// the [`Stacks`] the router carries as an extension. Only a request with
-/// none of the three headers, such as an operator's, goes unchecked; one
-/// with some of them, or with one that doesn't read, is refused as
-/// malformed.
+/// the [`Stacks`] the router carries as an extension. Only an admin's
+/// request with none of the three headers, such as an operator's, goes
+/// unchecked; one with some of them, or with one that doesn't read, is
+/// refused as malformed. A deploy token must present a lease of its Scope,
+/// and its claim then reaches only Apps that Scope's stages manage.
 pub struct Leased(pub Option<Claim>);
 
 impl<S: Send + Sync> FromRequestParts<S> for Leased {
@@ -44,7 +47,24 @@ impl<S: Send + Sync> FromRequestParts<S> for Leased {
             .extensions
             .get::<Arc<Stacks>>()
             .expect("the router carries the State service");
+        let principal = parts
+            .extensions
+            .get::<Principal>()
+            .expect("every request carries its principal");
+        let scoped = |claim: Option<Claim>| -> Result<Option<Claim>, Error> {
+            let Some(scope) = principal.scope() else {
+                return Ok(claim);
+            };
+            let Some(claim) = claim else {
+                return Err(Error::Forbidden(format!(
+                    "a deploy token must present a Stack lease of its Scope ({}) in {LEASE_HEADER}, {STACK_HEADER} and {STAGE_HEADER}",
+                    scope.describe()
+                )));
+            };
+            claim.scoped(scope.clone()).map(Some)
+        };
         claim(stacks, &parts.headers)
+            .and_then(scoped)
             .map(Leased)
             .map_err(IntoResponse::into_response)
     }
@@ -116,7 +136,26 @@ pub fn router(stacks: Arc<Stacks>) -> Router {
             "/state/stacks/{stack}/stages/{stage}/lease",
             axum::routing::post(acquire).put(renew).delete(release),
         )
+        .route_layer(middleware::from_fn(stage_in_scope))
         .with_state(stacks)
+}
+
+/// Refuses a deploy token, on every route naming a stack's stage, a stage
+/// outside its Scope, before the route reads, writes or leases anything.
+async fn stage_in_scope(
+    Extension(principal): Extension<Principal>,
+    params: Option<Path<HashMap<String, String>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let scope = principal.scope().map(|scope| &**scope);
+    let params = params.map(|Path(params)| params).unwrap_or_default();
+    if let (Some(stack), Some(stage)) = (params.get("stack"), params.get("stage"))
+        && let Err(refused) = access::reach_stage(scope, stack, stage)
+    {
+        return refused.into_response();
+    }
+    next.run(request).await
 }
 
 type Shared = State<Arc<Stacks>>;
@@ -132,12 +171,43 @@ async fn version() -> Response {
     Json(serde_json::json!({ "version": STATE_STORE_VERSION })).into_response()
 }
 
-async fn list_stacks(State(stacks): Shared) -> Response {
-    respond(stacks.stacks().await)
+/// Every stack with State, or for a deploy token its own alone.
+async fn list_stacks(
+    State(stacks): Shared,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let listed = stacks.stacks().await.map(|mut listed| {
+        if let Some(scope) = principal.scope() {
+            listed.retain(|stack| *stack == scope.stack);
+        }
+        listed
+    });
+    respond(listed)
 }
 
-async fn list_stages(State(stacks): Shared, Path(stack): Path<String>) -> Response {
-    respond(stacks.stages(&stack).await)
+/// The stack's stages, or for a deploy token those of its Scope alone.
+async fn list_stages(
+    State(stacks): Shared,
+    Extension(principal): Extension<Principal>,
+    Path(stack): Path<String>,
+) -> Response {
+    let scope = principal.scope();
+    if let Some(scope) = scope
+        && stack != scope.stack
+    {
+        return Error::Forbidden(format!(
+            "stack {stack} is outside the deploy token's Scope ({})",
+            scope.describe()
+        ))
+        .into_response();
+    }
+    let listed = stacks.stages(&stack).await.map(|mut listed| {
+        if let Some(scope) = scope {
+            listed.retain(|stage| scope.has_stage(stage));
+        }
+        listed
+    });
+    respond(listed)
 }
 
 async fn list(State(stacks): Shared, Path((stack, stage)): Path<(String, String)>) -> Response {
@@ -204,15 +274,40 @@ struct StageQuery {
 
 async fn delete_stack(
     State(stacks): Shared,
+    Extension(principal): Extension<Principal>,
     Path(stack): Path<String>,
     Query(query): Query<StageQuery>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(refused) = deletes_stack(&principal, &stack, query.stage.as_deref()) {
+        return refused.into_response();
+    }
     no_content(
         stacks
             .delete_stack(&stack, query.stage.as_deref(), token(&headers))
             .await,
     )
+}
+
+/// Refuses a deploy token a stage outside its Scope, and a whole stack
+/// unless its Scope holds every stage (`*`) and allows `delete`.
+fn deletes_stack(principal: &Principal, stack: &str, stage: Option<&str>) -> Result<(), Error> {
+    let Some(scope) = principal.scope() else {
+        return Ok(());
+    };
+    if let Some(stage) = stage {
+        return access::reach_stage(Some(scope), stack, stage);
+    }
+    let whole = stack == scope.stack
+        && scope.stages.iter().any(|stage| stage == "*")
+        && scope.allows(Capability::Delete);
+    if !whole {
+        return Err(Error::Forbidden(format!(
+            "deleting all of stack {stack}'s State needs a deploy token whose Scope holds its every stage (`*`) and allows `delete`, not one of {}",
+            scope.describe()
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, Default)]

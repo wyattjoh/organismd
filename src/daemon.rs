@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
+use crate::access::ApiTokens;
 use crate::api;
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
@@ -180,9 +181,9 @@ async fn serve(
         identity,
     } = checked;
     let fence = lease.fence();
+    let admin_token = config::api_token_from_env();
     let remote = match config.api.listen {
         Some(address) => {
-            let token = config::api_token_from_env()?;
             let listener = TcpListener::bind(address)
                 .await
                 .with_context(|| format!("listen on {address}"))?;
@@ -191,7 +192,7 @@ async fn serve(
             if let Some(tailscaled) = &tailscaled {
                 tailscaled.serve_api(listener.local_addr()?);
             }
-            Some((listener, token))
+            Some(listener)
         }
         None => None,
     };
@@ -205,6 +206,7 @@ async fn serve(
     };
     let listener = bind_socket(&config.api.socket)?;
     let registry = Registry::new(bucket.clone());
+    let bucket_for_tokens = bucket.clone();
     let stacks = Arc::new(Stacks::new(bucket.clone()));
     let origin = match &broker_listener {
         Some(listener) => Some(format!("http://{}", listener.local_addr()?)),
@@ -212,7 +214,7 @@ async fn serve(
     };
     let secrets = Arc::new(Broker::new(bucket.clone(), identity, origin));
     // As bound, so a kernel-picked port counts too.
-    let reserved = (remote.iter().map(|(listener, _)| listener))
+    let reserved = (remote.iter())
         .chain(&broker_listener)
         .map(|listener| listener.local_addr().map(|address| address.port()))
         .chain(config.loopback_endpoint_port().map(Ok))
@@ -221,7 +223,7 @@ async fn serve(
     let sandbox = match sandbox_view.mode {
         SandboxMode::Landlock => Some(Sandbox::new(sandbox::Settings {
             api_port: match &remote {
-                Some((listener, _)) => Some(listener.local_addr()?.port()),
+                Some(listener) => Some(listener.local_addr()?.port()),
                 None => None,
             },
             broker_port: match &broker_listener {
@@ -297,6 +299,9 @@ async fn serve(
 
     let served = async {
         let records = registry.load().await?;
+        // Before any request is served, so the TCP API never answers with
+        // some of its tokens missing.
+        let tokens = Arc::new(ApiTokens::load(bucket_for_tokens, admin_token).await?);
         let existing: Vec<_> = (records.iter())
             .filter(|record| !record.deleted)
             .map(|record| record.app.name.clone())
@@ -330,20 +335,20 @@ async fn serve(
             }
         });
         let stopping_api = stopping.clone();
-        let router = api::router(supervisor.clone(), stacks)
+        let router = api::router(supervisor.clone(), stacks, tokens.clone())
             .layer(Extension(api::Stopping(stopping.clone())));
-        let local = axum::serve(listener, router.clone())
+        let local = axum::serve(listener, api::local(router.clone()))
             .with_graceful_shutdown(stopped(stopping.clone()))
             .into_future();
         let remote = async {
-            let Some((listener, token)) = remote else {
+            let Some(listener) = remote else {
                 return Ok(());
             };
             println!(
                 "organismd: remote API listening on {}",
                 listener.local_addr()?
             );
-            axum::serve(listener, api::remote(router, token))
+            axum::serve(listener, api::remote(router, tokens))
                 .with_graceful_shutdown(stopped(stopping))
                 .await
         };

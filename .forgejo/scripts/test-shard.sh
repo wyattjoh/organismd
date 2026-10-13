@@ -19,7 +19,7 @@ RUST_SHARDS=3
 STACKS_SHARDS=3
 RUST_SHARD_1=(commit_secrets registry_lease public stack_lease_apps supervision secret_broker app_management static_assets containers app_cli events harness_smoke state_read_bench)
 RUST_SHARD_2=(tailscale daemon_nodes status remote_api)
-RUST_SHARD_3=(state_service commit_race storage_credentials commit sandbox)
+RUST_SHARD_3=(state_service commit_race storage_credentials commit sandbox api_scopes)
 STACKS_SHARD_1=(
   test/stack/queues.test.ts
   test/stack/state.test.ts

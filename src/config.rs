@@ -221,18 +221,17 @@ impl Default for ApiConfig {
     }
 }
 
-/// The daemon's environment variable holding the TCP API's bearer token.
+/// The daemon's environment variable holding the TCP API's break-glass
+/// admin token.
 pub const API_TOKEN_ENV: &str = "ORGANISM_API_TOKEN";
 
-/// The bearer token the TCP API requires, read from the daemon's environment
-/// so it never sits in the config file.
-pub fn api_token_from_env() -> anyhow::Result<String> {
-    match env::var(API_TOKEN_ENV) {
-        Ok(token) if !token.trim().is_empty() => Ok(token),
-        _ => bail!(
-            "api.listen is set, but the API token is missing: set {API_TOKEN_ENV} in organismd's environment"
-        ),
-    }
+/// The optional break-glass admin token of the TCP API, read from the
+/// daemon's environment so it never sits in the config file (ADR 0016);
+/// unset or blank, only stored API tokens authenticate.
+pub fn api_token_from_env() -> Option<String> {
+    env::var(API_TOKEN_ENV)
+        .ok()
+        .filter(|token| !token.trim().is_empty())
 }
 
 #[derive(Clone, Debug, Deserialize)]

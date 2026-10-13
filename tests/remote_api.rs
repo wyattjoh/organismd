@@ -65,12 +65,15 @@ fn the_tcp_api_requires_the_bearer_token() {
     assert_eq!(status, 200, "{body}");
 }
 
+/// The environment's token is an optional break-glass admin token (ADR
+/// 0016): without it TCP is served to stored API tokens alone, and a blank
+/// one admits no one.
 #[test]
-fn refuses_to_serve_tcp_without_a_token() {
+fn serves_tcp_without_an_environment_token() {
     let harness = Harness::start();
     let bucket = harness.bucket();
 
-    let output = harness.daemon_refusal(
+    let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
             api_token: Some(String::new()),
@@ -78,9 +81,17 @@ fn refuses_to_serve_tcp_without_a_token() {
         },
     );
 
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("set ORGANISM_API_TOKEN"), "{stderr}");
+    let (status, body) = daemon.remote_request("GET", "/status", Some(""), None);
+    assert_eq!(status, 401, "{body}");
+    let (status, minted) = daemon.request(
+        "POST",
+        "/api-tokens",
+        Some(json!({ "name": "laptop", "role": "admin" })),
+    );
+    assert_eq!(status, 201, "{minted}");
+    let token = minted["token"].as_str().unwrap();
+    let (status, body) = daemon.remote_request("GET", "/status", Some(token), None);
+    assert_eq!(status, 200, "{body}");
 }
 
 #[test]

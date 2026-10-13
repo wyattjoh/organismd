@@ -17,6 +17,7 @@ use super::{
     Deletion, Entry, Error, Supervisor, check_incarnation, cleanup_log_reason, exposure,
     held_starts, not_found,
 };
+use crate::access::{self, Scope};
 use crate::app::{self, ManagedBy};
 use crate::artifact::{self, Artifact};
 use crate::celld::Shutdown;
@@ -1055,12 +1056,21 @@ impl Supervisor {
     /// Revokes the App tokens Commits issued for Deployments the App no
     /// longer serves, and returns how many it revoked. Runs under the App's
     /// Commit lock.
-    pub async fn clean_up_tokens(&self, name: &str) -> Result<usize, Error> {
-        let lock = self.live_entry(name, |entry| entry.commit.clone())?;
+    /// A deploy token's `scope` must reach the App, checked against the
+    /// incarnation the cleanup then holds the Commit lock of, which a
+    /// delete waits for.
+    pub async fn clean_up_tokens(&self, name: &str, scope: Option<&Scope>) -> Result<usize, Error> {
+        let (lock, created) = self.live_entry(name, |entry| {
+            access::reach_app(scope, name, entry.managed_by.as_ref())
+                .map(|()| (entry.commit.clone(), entry.created))
+        })??;
         let _committing = lock.lock().await;
         // The selector may name a member the App doesn't serve, which
         // converging on it would have every Node serve.
-        if self.live_entry(name, |entry| held_starts(entry).is_some())? {
+        let held = self.live_entry(name, |entry| {
+            check_incarnation(name, created, entry.created).map(|()| held_starts(entry).is_some())
+        })??;
+        if held {
             return Err(Error::Conflict(format!(
                 "App {name}'s last Commit is not rolled back yet; clean up its App tokens once it is"
             )));
@@ -1253,14 +1263,18 @@ impl Supervisor {
     /// The config of the Artifact the App's last Commit deployed, read from
     /// the staged Artifact, so the vars that Commit added (an App token among
     /// them) are never part of it.
-    pub async fn committed_config(&self, name: &str) -> Result<CommittedConfig, Error> {
-        let (version, artifact) = self
-            .apps
-            .lock()
-            .unwrap()
-            .get(name)
-            .map(|entry| (entry.version.clone(), entry.artifact.clone()))
-            .ok_or_else(|| not_found(name))?;
+    /// Refused to a deploy token whose `scope` doesn't reach the App.
+    pub async fn committed_config(
+        &self,
+        name: &str,
+        scope: Option<&Scope>,
+    ) -> Result<CommittedConfig, Error> {
+        let (version, artifact) = {
+            let apps = self.apps.lock().unwrap();
+            let entry = apps.get(name).ok_or_else(|| not_found(name))?;
+            access::reach_app(scope, name, entry.managed_by.as_ref())?;
+            (entry.version.clone(), entry.artifact.clone())
+        };
         let Some(id) = artifact else {
             return Ok(CommittedConfig {
                 version,
@@ -1279,14 +1293,18 @@ impl Supervisor {
     /// Every Worker the App's last Commit deployed, in deploy order, each
     /// with its staged Artifact's config exactly as stored: not retargeted,
     /// and without the vars that Commit added.
-    pub async fn committed_workers(&self, name: &str) -> Result<CommittedWorkers, Error> {
-        let (version, views) = self
-            .apps
-            .lock()
-            .unwrap()
-            .get(name)
-            .map(|entry| (entry.version.clone(), entry.worker_views()))
-            .ok_or_else(|| not_found(name))?;
+    /// Refused to a deploy token whose `scope` doesn't reach the App.
+    pub async fn committed_workers(
+        &self,
+        name: &str,
+        scope: Option<&Scope>,
+    ) -> Result<CommittedWorkers, Error> {
+        let (version, views) = {
+            let apps = self.apps.lock().unwrap();
+            let entry = apps.get(name).ok_or_else(|| not_found(name))?;
+            access::reach_app(scope, name, entry.managed_by.as_ref())?;
+            (entry.version.clone(), entry.worker_views())
+        };
         let mut workers = Vec::with_capacity(views.len());
         for view in views {
             let config = self.recorded_config(name, &view.artifact).await?;
