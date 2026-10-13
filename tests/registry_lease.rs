@@ -761,6 +761,7 @@ fn a_manual_delete_cannot_overlap_a_held_automatic_retry_or_delete_its_replaceme
     assert_deleted(&bucket, "shop");
     daemon.create_app("shop");
     bucket.put("shop/new", "replacement data");
+    // Nothing observable shows a stray retry's delete not happening; give one time to run.
     thread::sleep(Duration::from_secs(2));
     assert_eq!(bucket.get("shop/new").as_deref(), Some("replacement data"));
     assert_eq!(daemon.request("GET", "/apps/shop", None).0, 200);
@@ -822,8 +823,11 @@ fn a_held_cleanup_retry_stops_on_bucket_lease_loss() {
         r#"{"holder":"another daemon","expiresAt":99999999999999}"#,
     );
     assert!(!daemon.wait(LEASE_TTL).success());
+    let answered = proxy.forwarded_answers();
     proxy.forward_held();
-    thread::sleep(Duration::from_secs(2));
+    wait_until("the forwarded listing to be answered", NODE_TIMEOUT, || {
+        (proxy.forwarded_answers() > answered).then_some(())
+    });
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
     let record: Value =
         serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
@@ -1016,6 +1020,7 @@ fn failure_before_the_delete_tombstone_keeps_the_app_live() {
     let (status, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(status, 200);
     assert_eq!(app["deleting"], false, "{app}");
+    // Nothing observable shows a cleanup that must not start; give one time to run.
     thread::sleep(Duration::from_secs(2));
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
     assert_ne!(
@@ -1125,6 +1130,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
         let (status, response) = delete.join().unwrap();
         assert_eq!(status, 500, "{response}");
     });
+    // Nothing observable shows a cleanup that must not start; give one time to run.
     thread::sleep(Duration::from_secs(2));
     assert_eq!(
         bucket.get("shop/leftover").as_deref(),
@@ -1219,6 +1225,7 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
     // fence may land.
     proxy.resume();
     assert!(!daemon.wait(LEASE_TTL).success());
+    // organismd has exited and the proxy closed the stalled connections, so no write is pending.
     thread::sleep(Duration::from_secs(1));
     assert_eq!(bucket.get("_organism/apps/shop.json"), Some(record));
     let mut after = bucket.keys("shop");
