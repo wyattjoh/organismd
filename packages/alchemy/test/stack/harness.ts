@@ -391,6 +391,20 @@ export const keys = async (prefix: string): Promise<string[]> => {
 };
 
 /**
+ * Every object key in the Organism's bucket, `_organism/` included.
+ */
+export const allKeys = async (): Promise<string[]> => {
+  const found: string[] = [];
+  let continuationToken: string | undefined;
+  do {
+    const listed = await bucket().list({ continuationToken });
+    found.push(...(listed.contents ?? []).map((object) => object.key));
+    continuationToken = listed.isTruncated ? listed.nextContinuationToken : undefined;
+  } while (continuationToken !== undefined);
+  return found;
+};
+
+/**
  * The object at `key` in the Organism's bucket as JSON, or `undefined` when
  * there is none.
  */
