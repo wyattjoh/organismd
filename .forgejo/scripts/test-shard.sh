@@ -3,13 +3,15 @@
 # up. The integration tests run one at a time (RUST_TEST_THREADS=1), so CI
 # splits them across parallel jobs instead.
 #
-# The lists name the first shard of each kind; every other test file runs in
-# the second, so a new file is covered without editing them. Keep the shards
-# of a kind close in duration.
+# RUST_FIRST names the Rust test binaries of rust-1; every other binary runs
+# in rust-2. STACKS_FIRST names the Alchemy stack files of stacks-1; the other
+# stack files alternate between stacks-1 and stacks-2 by their index among
+# the unnamed files, so a new file does not always land in stacks-2. Keep the
+# shards of a kind close in duration.
 set -euo pipefail
 
 RUST_FIRST=(tailscale state_service commit_secrets supervision)
-STACKS_FIRST=(test/stack/state.test.ts test/stack/queues.test.ts test/stack/secrets.test.ts test/stack/app.test.ts)
+STACKS_FIRST=(test/stack/state.test.ts test/stack/queues.test.ts test/stack/secrets.test.ts test/stack/app.test.ts test/stack/containers.test.ts)
 
 contains() {
   local needle=$1 item
@@ -36,14 +38,15 @@ rust_args() {
 
 # Prints the Alchemy stack files in the chosen half, relative to the package.
 stack_files() {
-  local half=$1 file
+  local half=$1 file index=0 part
   for file in packages/alchemy/test/stack/*.test.ts; do
     file=${file#packages/alchemy/}
-    if contains "$file" "${STACKS_FIRST[@]}"; then
-      [[ "$half" == first ]] && printf '%s ' "$file"
-    else
-      [[ "$half" == rest ]] && printf '%s ' "$file"
+    part=first
+    if ! contains "$file" "${STACKS_FIRST[@]}"; then
+      (( index % 2 )) && part=rest
+      index=$((index + 1))
     fi
+    if [[ "$part" == "$half" ]]; then printf '%s ' "$file"; fi
   done
 }
 
