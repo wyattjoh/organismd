@@ -68,6 +68,19 @@ impl Iam {
         access_key(&response)
     }
 
+    /// Deletes the user `name`'s access key `key`; one that doesn't exist
+    /// counts as deleted.
+    async fn delete_access_key(&self, name: &str, key: &str) -> anyhow::Result<()> {
+        let removed = self
+            .call(
+                "DeleteAccessKey",
+                &[("UserName", name), ("AccessKeyId", key)],
+            )
+            .await;
+        absent_ok(removed)
+            .with_context(|| format!("delete SeaweedFS user {name}'s access key {key}"))
+    }
+
     /// Removes the user `name`'s inline policy; a user that doesn't exist
     /// counts as having none.
     async fn delete_user_policy(&self, name: &str) -> anyhow::Result<()> {
@@ -132,8 +145,9 @@ impl Iam {
 const POLICY: &str = "organism-prefix";
 
 /// `prefix` on SeaweedFS: an IAM user per App, named as MinIO's are, with
-/// the inline [`super::prefix_policy`] and one access key. Issuing replaces
-/// the user, so an earlier key stops working.
+/// the inline [`super::prefix_policy`] and one access key, or two while a
+/// rotation runs. Issuing replaces the user, so an earlier key stops
+/// working.
 pub struct Prefix {
     iam: Iam,
     config: Config,
@@ -175,6 +189,29 @@ impl CredentialBackend for Prefix {
         let name = super::issued_name(&self.config, app);
         self.iam.delete_user_policy(&name).await?;
         self.iam.delete_user(&name).await
+    }
+
+    /// A second access key of the App's user, under the same policy.
+    async fn rotate(&self, app: &str, _current: &Credentials) -> anyhow::Result<Credentials> {
+        let name = super::issued_name(&self.config, app);
+        self.iam.create_access_key(&name).await
+    }
+
+    /// Deletes the key only as the App's user's, so no other user's key is
+    /// ever deleted.
+    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let name = super::issued_name(&self.config, app);
+        self.iam
+            .delete_access_key(&name, &credentials.access_key_id)
+            .await
+    }
+
+    fn rotates(&self) -> bool {
+        true
+    }
+
+    fn store(&self) -> String {
+        format!("SeaweedFS at {}", self.iam.endpoint)
     }
 }
 
@@ -235,7 +272,8 @@ fn access_key(response: &str) -> anyhow::Result<Credentials> {
     let (Some(access_key_id), Some(secret_access_key)) =
         (field("AccessKeyId"), field("SecretAccessKey"))
     else {
-        bail!("SeaweedFS's CreateAccessKey answer carries no access key: {response}");
+        // Never the answer itself, which may carry a secret.
+        bail!("SeaweedFS's CreateAccessKey answer carries no access key id and secret");
     };
     Ok(Credentials {
         access_key_id,
@@ -283,6 +321,104 @@ mod tests {
         assert_eq!(credentials.secret_access_key, "a/b+c&d");
         assert_eq!(credentials.session_token, None);
         assert!(access_key("<CreateAccessKeyResponse/>").is_err());
+        // An answer cut short never carries its secret into the error.
+        let error = access_key("<SecretAccessKey>s3cr3t</SecretAccessKey>")
+            .err()
+            .unwrap();
+        assert!(!error.to_string().contains("s3cr3t"), "{error}");
+    }
+
+    /// Each request's form parameters.
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<Vec<(String, String)>>>>;
+
+    /// A stand-in for SeaweedFS's embedded IAM API that answers each
+    /// request with the next recorded response and keeps its form.
+    async fn fake_iam(responses: Vec<(u16, &'static str)>) -> (Prefix, Requests) {
+        use axum::extract::State;
+        type Shared = (
+            Requests,
+            std::sync::Arc<std::sync::Mutex<std::vec::IntoIter<(u16, &'static str)>>>,
+        );
+        async fn answer(
+            State((requests, responses)): State<Shared>,
+            body: String,
+        ) -> (axum::http::StatusCode, &'static str) {
+            let form = body
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(name, value)| {
+                    let decode = |s: &str| {
+                        percent_encoding::percent_decode_str(s)
+                            .decode_utf8_lossy()
+                            .into_owned()
+                    };
+                    (decode(name), decode(value))
+                })
+                .collect();
+            requests.lock().unwrap().push(form);
+            let (status, body) =
+                (responses.lock().unwrap().next()).expect("a recorded response for every request");
+            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+        }
+        let requests = Requests::default();
+        let state: Shared = (
+            requests.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(responses.into_iter())),
+        );
+        let router = axum::Router::new()
+            .route("/", axum::routing::post(answer))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, router).into_future());
+        let config = crate::config::Config::parse(&format!(
+            r#"{{ "bucket": "organism", "endpoint": "{endpoint}", "celld": {{ "version": "0.6.0" }}, "budget": {{ "memoryMb": 4096, "placementWeight": 8 }} }}"#
+        ))
+        .unwrap();
+        (Prefix::new(&config, Weed::admin()).unwrap(), requests)
+    }
+
+    fn param(form: &[(String, String)], name: &str) -> String {
+        (form.iter().find(|(key, _)| key == name))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| panic!("no {name} in {form:?}"))
+    }
+
+    const CREATED_KEY: &str = r#"<CreateAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreateAccessKeyResult><AccessKey><UserName>organism-0123456789abcdef</UserName><AccessKeyId>AKIASECONDKEY</AccessKeyId><Status>Active</Status><SecretAccessKey>second-secret</SecretAccessKey></AccessKey></CreateAccessKeyResult><ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></CreateAccessKeyResponse>"#;
+    const DELETED_KEY: &str = r#"<DeleteAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ResponseMetadata><RequestId>2</RequestId></ResponseMetadata></DeleteAccessKeyResponse>"#;
+    const NO_SUCH_ENTITY: &str = r#"<ErrorResponse><Error><Code>NoSuchEntity</Code><Message>the access key was not found</Message></Error></ErrorResponse>"#;
+
+    #[tokio::test]
+    async fn rotates_onto_a_second_key_of_the_apps_user() {
+        let (backend, requests) = fake_iam(vec![
+            (200, CREATED_KEY),
+            (200, DELETED_KEY),
+            (404, NO_SUCH_ENTITY),
+        ])
+        .await;
+        assert!(backend.rotates());
+        let old = Credentials {
+            access_key_id: "AKIAOLDKEY".into(),
+            secret_access_key: "old-secret".into(),
+            session_token: None,
+        };
+        let new = backend.rotate("web", &old).await.unwrap();
+        assert_eq!(new.access_key_id, "AKIASECONDKEY");
+        assert_eq!(new.secret_access_key, "second-secret");
+        backend.revoke_key("web", &old).await.unwrap();
+        // A key already gone counts as revoked.
+        backend.revoke_key("web", &old).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let actions: Vec<_> = requests.iter().map(|form| param(form, "Action")).collect();
+        assert_eq!(
+            actions,
+            ["CreateAccessKey", "DeleteAccessKey", "DeleteAccessKey"]
+        );
+        let user = param(&requests[0], "UserName");
+        assert_eq!(user, super::super::issued_name(&backend.config, "web"));
+        assert_eq!(param(&requests[1], "UserName"), user);
+        assert_eq!(param(&requests[1], "AccessKeyId"), "AKIAOLDKEY");
     }
 
     /// A SeaweedFS server run from the `weed` binary `ORGANISM_TEST_WEED`
@@ -459,6 +595,17 @@ mod tests {
                 .unwrap(),
             "seed"
         );
+
+        // A rotation's second key works beside the first, under the same
+        // policy, until the first alone is revoked.
+        let rotated = backend.rotate("web", &credentials).await.unwrap();
+        backend.probe("web", &rotated).await.unwrap();
+        scoped.get(&Path::from("web/seed")).await.unwrap();
+        backend.revoke_key("web", &credentials).await.unwrap();
+        assert!(denied(scoped.get(&Path::from("web/seed")).await));
+        let scoped = crate::bucket::store(&config, &rotated).unwrap();
+        scoped.get(&Path::from("web/seed")).await.unwrap();
+        assert!(denied(scoped.get(&Path::from("other/seed")).await));
 
         backend.revoke("web").await.unwrap();
         backend.revoke("web").await.unwrap();

@@ -11,7 +11,7 @@ use percent_encoding::utf8_percent_encode;
 use reqwest::StatusCode;
 
 use super::minio::{SignedRequest, UNRESERVED, sign};
-use super::{CredentialBackend, issued_name, prefix_policy};
+use super::{CredentialBackend, Retry, issued_name, prefix_policy};
 use crate::config::{Config, Credentials};
 
 /// IAM's global endpoint.
@@ -25,14 +25,16 @@ const USER_PATH: &str = "/organism/";
 /// The name of each App's inline policy.
 const POLICY_NAME: &str = "organism-prefix";
 /// IAM is eventually consistent: a new key, or its policy, can take a few
-/// seconds to be honoured, so a probe that fails is repeated this often,
-/// this far apart, before the key counts as failed.
-const PROBE_ATTEMPTS: u32 = 10;
-const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+/// seconds to be honoured, so a probe is tried for up to about 30 seconds.
+const PROBE: Retry = Retry {
+    attempts: 10,
+    interval: Duration::from_secs(3),
+};
 
 /// `prefix` on AWS: an IAM user per App, named as [`issued_name`] names it,
-/// with the inline policy [`prefix_policy`] and one access key. The secret
-/// is new at each issue and lives only in memory.
+/// with the inline policy [`prefix_policy`] and one access key, or two
+/// while a rotation runs. The secret is new at each issue and lives only in
+/// memory.
 pub struct Prefix {
     iam: Iam,
     config: Config,
@@ -64,16 +66,7 @@ impl CredentialBackend for Prefix {
 
     async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
         let store = crate::bucket::store(&self.config, credentials)?;
-        let mut attempt = 1;
-        loop {
-            match super::probe(&store, app).await {
-                Err(_) if attempt < PROBE_ATTEMPTS => {
-                    attempt += 1;
-                    tokio::time::sleep(PROBE_INTERVAL).await;
-                }
-                result => return result,
-            }
-        }
+        PROBE.probe(|| super::probe(&store, app)).await
     }
 
     async fn revoke(&self, app: &str) -> anyhow::Result<()> {
@@ -83,6 +76,35 @@ impl CredentialBackend for Prefix {
         }
         self.iam.delete_user_policy(&user).await?;
         self.iam.delete_user(&user).await
+    }
+
+    /// A second access key of the App's user. A user holds at most two, so
+    /// any but `current`, which a rotation cut short left, goes first.
+    async fn rotate(&self, app: &str, current: &Credentials) -> anyhow::Result<Credentials> {
+        let user = issued_name(&self.config, app);
+        for key in self.iam.access_keys(&user).await? {
+            if key != current.access_key_id {
+                self.iam.delete_access_key(&user, &key).await?;
+            }
+        }
+        self.iam.create_access_key(&user).await
+    }
+
+    /// Deletes the key only as the App's user's, so no other user's key is
+    /// ever deleted.
+    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let user = issued_name(&self.config, app);
+        self.iam
+            .delete_access_key(&user, &credentials.access_key_id)
+            .await
+    }
+
+    fn rotates(&self) -> bool {
+        true
+    }
+
+    fn store(&self) -> String {
+        format!("AWS IAM at {}", self.iam.endpoint)
     }
 }
 
@@ -681,6 +703,66 @@ mod tests {
             iam.actions(),
             ["ListAccessKeys", "DeleteUserPolicy", "DeleteUser"]
         );
+    }
+
+    const LIST_TWO_KEYS: &str = r#"<ListAccessKeysResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <ListAccessKeysResult>
+    <UserName>organism-x</UserName>
+    <AccessKeyMetadata>
+      <member><UserName>organism-x</UserName><AccessKeyId>AKIAOLDKEY</AccessKeyId><Status>Active</Status></member>
+      <member><UserName>organism-x</UserName><AccessKeyId>AKIASTRAYKEY</AccessKeyId><Status>Active</Status></member>
+    </AccessKeyMetadata>
+    <IsTruncated>false</IsTruncated>
+  </ListAccessKeysResult>
+  <ResponseMetadata><RequestId>7a62c49f-347e-4fc4-9331-6e8eEXAMPLE</RequestId></ResponseMetadata>
+</ListAccessKeysResponse>"#;
+
+    fn old_key() -> Credentials {
+        Credentials {
+            access_key_id: "AKIAOLDKEY".into(),
+            secret_access_key: "old-secret".into(),
+            session_token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn rotates_onto_a_second_key_of_the_apps_user() {
+        let iam = FakeIam::answering(vec![
+            // rotate: a stray key left by an earlier rotation goes, the
+            // current one stays, and a second is created.
+            (200, LIST_TWO_KEYS),
+            (200, DELETED),
+            (200, CREATE_ACCESS_KEY),
+            // revoke_key: only the old key.
+            (200, DELETED),
+        ])
+        .await;
+        let backend = iam.backend();
+        assert!(backend.rotates());
+        let new = backend.rotate("shop", &old_key()).await.unwrap();
+        assert_eq!(new.access_key_id, "AKIAIOSFODNN7EXAMPLE");
+        backend.revoke_key("shop", &old_key()).await.unwrap();
+        assert_eq!(
+            iam.actions(),
+            [
+                "ListAccessKeys",
+                "DeleteAccessKey",
+                "CreateAccessKey",
+                "DeleteAccessKey"
+            ]
+        );
+        let user = param(&iam.request(0), "UserName");
+        assert_eq!(param(&iam.request(1), "AccessKeyId"), "AKIASTRAYKEY");
+        assert_eq!(param(&iam.request(2), "UserName"), user);
+        assert_eq!(param(&iam.request(3), "AccessKeyId"), "AKIAOLDKEY");
+        assert_eq!(param(&iam.request(3), "UserName"), user);
+    }
+
+    #[tokio::test]
+    async fn revoking_a_key_already_gone_succeeds() {
+        let iam = FakeIam::answering(vec![(404, NO_SUCH_ENTITY)]).await;
+        iam.backend().revoke_key("shop", &old_key()).await.unwrap();
+        assert_eq!(iam.actions(), ["DeleteAccessKey"]);
     }
 
     #[tokio::test]

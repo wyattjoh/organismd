@@ -53,8 +53,9 @@ pub struct Config {
 }
 
 /// Which bucket credentials each App's Nodes, `celld deploy` and operator
-/// commands hold. organismd itself always keeps its own.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+/// commands hold. organismd itself always keeps its own. Its `Default`,
+/// `shared`, is what an unset section means.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StorageCredentialsConfig {
     pub mode: StorageMode,
@@ -81,11 +82,12 @@ pub struct StorageCredentialsConfig {
     pub api_token_file: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StorageMode {
     /// Every App holds organismd's own credentials, which reach every
     /// Prefix and organismd's state.
+    #[default]
     Shared,
     /// Each App holds credentials that reach only its own Prefix.
     Prefix,
@@ -635,6 +637,12 @@ impl Config {
         })?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// The `storageCredentials` section in force: the configured one, else
+    /// `shared`.
+    pub fn storage(&self) -> StorageCredentialsConfig {
+        self.storage_credentials.clone().unwrap_or_default()
     }
 
     /// The Organism's id: 32 hex digits derived from the bucket it owns, so

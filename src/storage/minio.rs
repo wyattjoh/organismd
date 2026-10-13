@@ -6,14 +6,113 @@
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, bail};
+use async_trait::async_trait;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Method, StatusCode};
 use ring::{aead, hmac, pbkdf2};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
-use crate::config::Credentials;
+use super::{CredentialBackend, issued_name, prefix_policy};
+use crate::config::{Config, Credentials};
 use crate::token;
+
+/// `prefix` on MinIO: a user and a canned policy per App, both named by
+/// [`issued_name`], so a restarted daemon finds what it issued and two
+/// Organisms sharing a MinIO never collide. A rotation alternates between
+/// that user and a second one, `organism-<16 hex>-1`, under the same
+/// policy, so revoking the App never has to list what it was issued. The
+/// secret is new at each issue.
+pub struct Prefix {
+    admin: Admin,
+    config: Config,
+}
+
+impl Prefix {
+    /// The backend issuing through the admin API of `config`'s MinIO as
+    /// `admin`.
+    pub fn new(config: &Config, admin: Credentials) -> anyhow::Result<Self> {
+        let endpoint = config.endpoint.as_deref().context("minio needs endpoint")?;
+        Ok(Self {
+            admin: Admin::new(endpoint, &config.region, admin)?,
+            config: config.clone(),
+        })
+    }
+
+    /// The App's two users: the one [`CredentialBackend::issue`] creates,
+    /// and the one a rotation alternates with.
+    fn users(&self, app: &str) -> [String; 2] {
+        let name = issued_name(&self.config, app);
+        let other = format!("{name}-1");
+        [name, other]
+    }
+
+    /// Gives the App's user `user` a new secret and the App's policy.
+    async fn put_key(&self, app: &str, user: String) -> anyhow::Result<Credentials> {
+        let policy = issued_name(&self.config, app);
+        let secret = token::hex(&token::random::<20>()?);
+        self.admin
+            .put_policy(&policy, &prefix_policy(&self.config.bucket, app))
+            .await?;
+        self.admin.put_user(&user, &secret).await?;
+        self.admin.attach_policy(&user, &policy).await?;
+        Ok(Credentials {
+            access_key_id: user,
+            secret_access_key: secret,
+            session_token: None,
+        })
+    }
+}
+
+#[async_trait]
+impl CredentialBackend for Prefix {
+    async fn issue(&self, app: &str) -> anyhow::Result<Credentials> {
+        let [user, other] = self.users(app);
+        self.admin.remove_user(&other).await?;
+        self.put_key(app, user).await
+    }
+
+    async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let store = crate::bucket::store(&self.config, credentials)?;
+        super::probe(&store, app).await
+    }
+
+    async fn revoke(&self, app: &str) -> anyhow::Result<()> {
+        for user in self.users(app) {
+            self.admin.remove_user(&user).await?;
+        }
+        self.admin
+            .remove_policy(&issued_name(&self.config, app))
+            .await
+    }
+
+    async fn rotate(&self, app: &str, current: &Credentials) -> anyhow::Result<Credentials> {
+        let [user, other] = self.users(app);
+        let next = if current.access_key_id == user {
+            other
+        } else {
+            user
+        };
+        self.put_key(app, next).await
+    }
+
+    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let user = &credentials.access_key_id;
+        anyhow::ensure!(
+            self.users(app).contains(user),
+            "MinIO user {user} is not one of App {app}'s"
+        );
+        self.admin.remove_user(user).await
+    }
+
+    fn rotates(&self) -> bool {
+        true
+    }
+
+    fn store(&self) -> String {
+        format!("MinIO at {}", self.admin.endpoint)
+    }
+}
 
 /// RFC 3986's unreserved characters stay as they are; SigV4 encodes the rest.
 pub(super) const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC

@@ -94,6 +94,7 @@ impl Supervisor {
         })?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
         let supervisor = self.clone();
+        let app_name = name.to_string();
         let name = name.to_string();
         // Its own task, so a caller that goes away can't leave the App
         // between two credentials.
@@ -121,7 +122,11 @@ impl Supervisor {
             Ok(supervisor.with_service(view))
         })
         .await
-        .map_err(|error| Error::Internal(anyhow!("the rotation of App failed: {error}")))?
+        .map_err(|error| {
+            Error::Internal(anyhow!(
+                "the rotation of App {app_name}'s storage credentials failed: {error}"
+            ))
+        })?
     }
 
     /// Records the change to incarnation `created` of the App, unless its

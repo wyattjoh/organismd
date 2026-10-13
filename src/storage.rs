@@ -12,7 +12,8 @@ mod minio;
 mod r2;
 mod seaweedfs;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -49,6 +50,14 @@ pub trait CredentialBackend: Send + Sync {
     async fn revoke_key(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
         anyhow::bail!("this store can't revoke one of an App's storage credentials")
     }
+    /// Whether [`CredentialBackend::rotate`] and
+    /// [`CredentialBackend::revoke_key`] work.
+    fn rotates(&self) -> bool {
+        false
+    }
+    /// The store that issues, as an error names it, such as `MinIO at
+    /// http://127.0.0.1:9000`.
+    fn store(&self) -> String;
     /// The bucket App `app`'s Prefix lives in, when it isn't organismd's
     /// own.
     fn bucket(&self, _app: &str) -> Option<String> {
@@ -80,46 +89,9 @@ impl CredentialBackend for Shared {
     async fn revoke(&self, _app: &str) -> anyhow::Result<()> {
         Ok(())
     }
-}
 
-/// `prefix` on MinIO: a user and a canned policy per App, both named
-/// `organism-<16 hex>` from the Organism's id and the App's name, so a
-/// restarted daemon finds what it issued and two Organisms sharing a MinIO
-/// never collide. A rotation alternates between that user and a second one,
-/// `organism-<16 hex>-1`, under the same policy, so revoking the App never
-/// has to list what it was issued. The secret is new at each issue.
-struct MinioPrefix {
-    admin: minio::Admin,
-    config: Config,
-}
-
-impl MinioPrefix {
-    fn name(&self, app: &str) -> String {
-        issued_name(&self.config, app)
-    }
-
-    /// The App's two users: the one [`CredentialBackend::issue`] creates,
-    /// and the one a rotation alternates with.
-    fn users(&self, app: &str) -> [String; 2] {
-        let name = self.name(app);
-        let other = format!("{name}-1");
-        [name, other]
-    }
-
-    /// Gives the App's user `user` a new secret and the App's policy.
-    async fn put_key(&self, app: &str, user: String) -> anyhow::Result<Credentials> {
-        let policy = self.name(app);
-        let secret = token::hex(&token::random::<20>()?);
-        self.admin
-            .put_policy(&policy, &prefix_policy(&self.config.bucket, app))
-            .await?;
-        self.admin.put_user(&user, &secret).await?;
-        self.admin.attach_policy(&user, &policy).await?;
-        Ok(Credentials {
-            access_key_id: user,
-            secret_access_key: secret,
-            session_token: None,
-        })
+    fn store(&self) -> String {
+        "organismd's own bucket credentials".to_string()
     }
 }
 
@@ -135,110 +107,31 @@ fn issued_name(config: &Config, app: &str) -> String {
     )
 }
 
-#[async_trait]
-impl CredentialBackend for MinioPrefix {
-    async fn issue(&self, app: &str) -> anyhow::Result<Credentials> {
-        let [user, other] = self.users(app);
-        self.admin.remove_user(&other).await?;
-        self.put_key(app, user).await
-    }
-
-    async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
-        let store = crate::bucket::store(&self.config, credentials)?;
-        probe(&store, app).await
-    }
-
-    async fn revoke(&self, app: &str) -> anyhow::Result<()> {
-        for user in self.users(app) {
-            self.admin.remove_user(&user).await?;
-        }
-        self.admin.remove_policy(&self.name(app)).await
-    }
-
-    async fn rotate(&self, app: &str, current: &Credentials) -> anyhow::Result<Credentials> {
-        let [user, other] = self.users(app);
-        let next = if current.access_key_id == user {
-            other
-        } else {
-            user
-        };
-        self.put_key(app, next).await
-    }
-
-    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
-        let user = &credentials.access_key_id;
-        anyhow::ensure!(
-            self.users(app).contains(user),
-            "MinIO user {user} is not one of App {app}'s"
-        );
-        self.admin.remove_user(user).await
-    }
+/// How often, and how far apart, a probe of new credentials is tried
+/// before they count as failed, for a store that honours a new key only
+/// after a moment.
+#[derive(Clone, Copy)]
+struct Retry {
+    attempts: u32,
+    interval: Duration,
 }
 
-/// `bucketPerApp` on R2: a bucket per App, holding the App's Prefix, and a
-/// Cloudflare API token allowed only that bucket's objects, both named by
-/// [`issued_name`]. R2 tokens can't be confined to a prefix, so this is how
-/// R2 isolates Apps.
-struct R2Buckets {
-    api: r2::Api,
-    config: Config,
-}
-
-impl R2Buckets {
-    /// organismd's config, but naming App `app`'s bucket.
-    fn app_config(&self, app: &str) -> Config {
-        Config {
-            bucket: issued_name(&self.config, app),
-            ..self.config.clone()
-        }
-    }
-}
-
-/// How many times, a second apart, the R2 probe tries the App's bucket
-/// again, since a new token can take a moment to reach R2.
-const R2_PROBE_RETRIES: u32 = 10;
-
-#[async_trait]
-impl CredentialBackend for R2Buckets {
-    async fn issue(&self, app: &str) -> anyhow::Result<Credentials> {
-        let name = issued_name(&self.config, app);
-        self.api.create_bucket(&name).await?;
-        self.revoke(app).await?;
-        self.api.create_token(&name, &name).await
-    }
-
-    /// Inside the App's bucket the credentials must reach its Prefix; in
-    /// organismd's bucket they must reach nothing.
-    async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
-        let own = crate::bucket::store(&self.app_config(app), credentials)?;
-        let mut attempt = 0;
-        while let Err(error) = probe_inside(&own, app).await {
-            if attempt == R2_PROBE_RETRIES {
-                return Err(error);
+impl Retry {
+    /// `probe`'s result, tried until it succeeds or the attempts run out.
+    async fn probe<F>(self, mut probe: impl FnMut() -> F) -> anyhow::Result<()>
+    where
+        F: Future<Output = anyhow::Result<()>>,
+    {
+        let mut attempt = 1;
+        loop {
+            match probe().await {
+                Err(_) if attempt < self.attempts => {
+                    attempt += 1;
+                    tokio::time::sleep(self.interval).await;
+                }
+                result => return result,
             }
-            attempt += 1;
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        let organism = crate::bucket::store(&self.config, credentials)?;
-        probe_outside(&organism, app).await
-    }
-
-    async fn revoke(&self, app: &str) -> anyhow::Result<()> {
-        let name = issued_name(&self.config, app);
-        for id in self.api.tokens_named(&name).await? {
-            self.api.delete_token(&id).await?;
-        }
-        Ok(())
-    }
-
-    fn bucket(&self, app: &str) -> Option<String> {
-        Some(issued_name(&self.config, app))
-    }
-
-    async fn remove_bucket(&self, app: &str) -> anyhow::Result<()> {
-        self.api
-            .delete_bucket(&issued_name(&self.config, app))
-            .await
     }
 }
 
@@ -270,10 +163,53 @@ pub fn prefix_policy(bucket: &str, app: &str) -> serde_json::Value {
     })
 }
 
+/// Where an App's storage credentials stand, as status reports them; never
+/// the credentials themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CredentialState {
+    /// `shared` mode: the App holds organismd's own.
+    Shared,
+    /// Not issued yet: the App's Node hasn't needed them.
+    Pending,
+    /// Issued, proved and held.
+    Issued,
+    /// Being revoked as the App is deleted, retried until the store agrees.
+    Revoking,
+    /// Issuing them failed; for an App left on organismd's own during a
+    /// switch from `shared`, until it is rotated or organismd next starts.
+    Error,
+}
+
+/// An App's storage credentials in its view: their state and the last
+/// error.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialView {
+    pub state: CredentialState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The storage credential mode and backend, as status reports them.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageView {
+    pub mode: StorageMode,
+    pub backend: Option<StorageBackend>,
+}
+
+/// The name a startup check issues its throwaway credentials under: no
+/// App's, since an App name holds only lowercase letters, digits and
+/// dashes.
+const CHECK_APP: &str = "organism.startup-check";
+
 /// Each App's credentials: issued, proved and stored before its first celld
 /// process needs them, and revoked when the App is deleted.
 pub struct AppCredentials {
     backend: Box<dyn CredentialBackend>,
+    /// The mode and backend in force, for status.
+    view: StorageView,
     /// organismd's config and its own credentials, with which it reaches an
     /// App's own bucket.
     config: Config,
@@ -286,8 +222,13 @@ pub struct AppCredentials {
     /// Each App's credentials by name, with the incarnation (`created`)
     /// they belong to.
     issued: std::sync::Mutex<HashMap<String, (u64, Credentials)>>,
-    /// Held across an issue or a revoke, so two starts of one App never
-    /// issue twice and leave a Node holding a replaced secret.
+    /// Why issuing or revoking each App's credentials last failed, until
+    /// it next succeeds.
+    errors: std::sync::Mutex<HashMap<String, String>>,
+    /// The Apps whose credentials are being revoked.
+    revoking: std::sync::Mutex<HashSet<String>>,
+    /// Held across an issue, a rotation or a revoke, so two starts of one
+    /// App never issue twice and leave a Node holding a replaced secret.
     changing: tokio::sync::Mutex<()>,
 }
 
@@ -295,8 +236,9 @@ impl AppCredentials {
     /// The backend `config` names; `own` are organismd's own credentials,
     /// which `shared` hands every App and which issue the others' unless
     /// the config names an admin identity; `identity` is the secrets
-    /// identity, which issued credentials are encrypted to. Reads the admin
-    /// secret file, so it runs before the Bucket lease is taken; the
+    /// identity, which issued credentials are encrypted to, and which
+    /// `Config::validate` ensures every mode but `shared` has. Reads the
+    /// admin secret file, so it runs before the Bucket lease is taken; the
     /// credentials are kept only once [`AppCredentials::stored_in`] names
     /// the bucket.
     pub fn new(
@@ -304,67 +246,61 @@ impl AppCredentials {
         own: &Credentials,
         identity: Option<&age::x25519::Identity>,
     ) -> anyhow::Result<Self> {
-        let settings = config
-            .storage_credentials
-            .clone()
-            .unwrap_or(StorageCredentialsConfig {
-                mode: StorageMode::Shared,
-                backend: None,
-                admin_access_key_id: None,
-                admin_secret_key_file: None,
-                account_id: None,
-                api_token_file: None,
-            });
+        let settings = config.storage();
+        // `Config::validate` refuses every other pairing.
         let backend: Box<dyn CredentialBackend> = match (settings.mode, settings.backend) {
-            (StorageMode::Prefix, Some(StorageBackend::Minio)) => {
-                let admin = admin_credentials(&settings, own)?;
-                let endpoint = config.endpoint.as_deref().context("minio needs endpoint")?;
-                Box::new(MinioPrefix {
-                    admin: minio::Admin::new(endpoint, &config.region, admin)?,
-                    config: config.clone(),
-                })
-            }
-            (StorageMode::Prefix, Some(StorageBackend::Aws)) => Box::new(aws::Prefix::new(
+            (StorageMode::Shared, _) => Box::new(Shared {
+                credentials: own.clone(),
+            }),
+            (_, Some(StorageBackend::Minio)) => Box::new(minio::Prefix::new(
+                config,
+                admin_credentials(&settings, own)?,
+            )?),
+            (_, Some(StorageBackend::Aws)) => Box::new(aws::Prefix::new(
                 aws::ENDPOINT,
                 admin_credentials(&settings, own)?,
                 config.clone(),
             )?),
-            (StorageMode::Prefix, Some(StorageBackend::Seaweedfs)) => Box::new(
-                seaweedfs::Prefix::new(config, admin_credentials(&settings, own)?)?,
-            ),
-            (StorageMode::BucketPerApp, Some(StorageBackend::R2)) => {
+            (_, Some(StorageBackend::Seaweedfs)) => Box::new(seaweedfs::Prefix::new(
+                config,
+                admin_credentials(&settings, own)?,
+            )?),
+            (_, Some(StorageBackend::R2)) => {
                 let (Some(account), Some(file)) = (&settings.account_id, &settings.api_token_file)
                 else {
-                    anyhow::bail!("storageCredentials: r2 needs accountId and apiTokenFile");
+                    unreachable!("Config::validate refuses r2 without accountId and apiTokenFile")
                 };
                 let token = read_private(file, "storageCredentials.apiTokenFile")?;
-                Box::new(R2Buckets {
-                    api: r2::Api::new(r2::API, account, &token)?,
-                    config: config.clone(),
-                })
+                Box::new(r2::Buckets::new(
+                    r2::Api::new(r2::API, account, &token)?,
+                    config.clone(),
+                ))
             }
-            (StorageMode::Shared, _) => Box::new(Shared {
-                credentials: own.clone(),
-            }),
-            (mode, backend) => {
-                anyhow::bail!("storageCredentials: {mode:?} with {backend:?} is not supported")
-            }
+            (mode, None) => unreachable!("Config::validate refuses {mode:?} without a backend"),
         };
         let vault = match settings.mode {
             StorageMode::Shared => None,
             _ => Some(Vault {
                 identity: identity
-                    .context("storageCredentials: issued credentials need the secrets section, whose identity encrypts them")?
+                    .expect(
+                        "Config::validate refuses issued credentials without the secrets section",
+                    )
                     .clone(),
                 bucket: None,
             }),
         };
         Ok(Self {
             backend,
+            view: StorageView {
+                mode: settings.mode,
+                backend: settings.backend,
+            },
             config: config.clone(),
             own: own.clone(),
             vault,
             issued: std::sync::Mutex::default(),
+            errors: std::sync::Mutex::default(),
+            revoking: std::sync::Mutex::default(),
             changing: tokio::sync::Mutex::default(),
         })
     }
@@ -378,24 +314,57 @@ impl AppCredentials {
         self
     }
 
+    /// Proves, as organismd starts, that the admin identity can issue
+    /// credentials that reach only their Prefix and revoke them again: it
+    /// issues, probes and revokes throwaway ones, under a name no App can
+    /// have. The error names the store and the step that failed.
+    pub async fn check(&self) -> anyhow::Result<()> {
+        if self.vault.is_none() {
+            return Ok(());
+        }
+        let store = self.backend.store();
+        let failed = |step: &str| {
+            format!(
+                "storageCredentials: the startup check failed to {step} throwaway storage credentials on {store}, so Apps can't be given credentials of their own; check the admin identity's permissions"
+            )
+        };
+        let credentials = (self.backend.issue(CHECK_APP).await).with_context(|| failed("issue"))?;
+        let probed =
+            (self.backend.probe(CHECK_APP, &credentials).await).with_context(|| failed("probe"));
+        let revoked = (self.backend.revoke(CHECK_APP).await).with_context(|| failed("revoke"));
+        let removed = (self.backend.remove_bucket(CHECK_APP).await)
+            .with_context(|| failed("remove the bucket of"));
+        probed.and(revoked).and(removed)
+    }
+
     /// The credentials of App `app`, incarnation `created`: those this
     /// process holds, else those stored for it, else new ones, issued,
     /// proved and stored. Credentials that fail the probe are revoked
     /// again.
     pub async fn ensure(&self, app: &str, created: u64) -> anyhow::Result<Credentials> {
         let _changing = self.changing.lock().await;
-        if let Some(credentials) = self.kept(app, created).await? {
-            return Ok(credentials);
+        self.ensured(app, created).await
+    }
+
+    /// [`Self::ensure`], under the `changing` lock.
+    async fn ensured(&self, app: &str, created: u64) -> anyhow::Result<Credentials> {
+        let ensured = match self.kept(app, created).await {
+            Ok(Some(credentials)) => return Ok(credentials),
+            Ok(None) => self.issue(app, created).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &ensured {
+            self.failed(app, format!("{error:#}"));
         }
-        self.issue(app, created).await
+        ensured
     }
 
     /// [`Self::ensure`] for App `app`, incarnation `created`, restored from
     /// the Registry. One without stored credentials ran on organismd's own
     /// before `shared` was switched off; should its new ones fail, it keeps
-    /// organismd's own until organismd next starts, and the error says why.
-    /// Stored credentials that can't be read are left to `ensure`, which
-    /// fails the same way.
+    /// organismd's own until it is rotated or organismd next starts, status
+    /// reports it as `error`, and the error says why. Stored credentials
+    /// that can't be read are left to `ensure`, which fails the same way.
     pub async fn migrate(&self, app: &str, created: u64) -> Option<anyhow::Error> {
         let _changing = self.changing.lock().await;
         if !matches!(self.kept(app, created).await, Ok(None)) {
@@ -403,6 +372,10 @@ impl AppCredentials {
         }
         let error = self.issue(app, created).await.err()?;
         (self.issued.lock().unwrap()).insert(app.to_string(), (created, self.own.clone()));
+        self.failed(
+            app,
+            format!("stays on organismd's own storage credentials: {error:#}"),
+        );
         Some(error)
     }
 
@@ -420,7 +393,7 @@ impl AppCredentials {
         };
         let stored = vault.load(app, created).await?;
         if let Some(credentials) = &stored {
-            (self.issued.lock().unwrap()).insert(app.to_string(), (created, credentials.clone()));
+            self.held(app, created, credentials.clone());
         }
         Ok(stored)
     }
@@ -444,8 +417,46 @@ impl AppCredentials {
         if let Some(vault) = &self.vault {
             vault.save(app, created, &credentials).await?;
         }
-        (self.issued.lock().unwrap()).insert(app.to_string(), (created, credentials.clone()));
+        self.held(app, created, credentials.clone());
         Ok(credentials)
+    }
+
+    /// Holds `credentials` as App `app`'s, which clears its last error.
+    fn held(&self, app: &str, created: u64, credentials: Credentials) {
+        (self.issued.lock().unwrap()).insert(app.to_string(), (created, credentials));
+        self.errors.lock().unwrap().remove(app);
+    }
+
+    fn failed(&self, app: &str, error: String) {
+        self.errors.lock().unwrap().insert(app.to_string(), error);
+    }
+
+    /// Whether `credentials` are organismd's own, as an App left on them by
+    /// [`Self::migrate`] holds.
+    fn is_own(&self, credentials: &Credentials) -> bool {
+        credentials.access_key_id == self.own.access_key_id
+    }
+
+    /// The storage credential mode and backend in force.
+    pub fn view(&self) -> StorageView {
+        self.view
+    }
+
+    /// Where App `app`'s credentials stand, and why they last failed.
+    pub fn app_view(&self, app: &str) -> CredentialView {
+        let error = self.errors.lock().unwrap().get(app).cloned();
+        let state = if self.vault.is_none() {
+            CredentialState::Shared
+        } else if self.revoking.lock().unwrap().contains(app) {
+            CredentialState::Revoking
+        } else if error.is_some() {
+            CredentialState::Error
+        } else if self.issued.lock().unwrap().contains_key(app) {
+            CredentialState::Issued
+        } else {
+            CredentialState::Pending
+        };
+        CredentialView { state, error }
     }
 
     /// The bucket App `app`'s Prefix lives in, when it isn't organismd's
@@ -488,59 +499,76 @@ impl AppCredentials {
     }
 
     /// Revokes App `app`'s credentials, whether or not this process issued
-    /// them.
+    /// them. Status reports them `revoking` until a revoke succeeds.
     pub async fn revoke(&self, app: &str) -> anyhow::Result<()> {
         let _changing = self.changing.lock().await;
         self.issued.lock().unwrap().remove(app);
-        self.backend
-            .revoke(app)
-            .await
-            .with_context(|| format!("revoke App {app}'s storage credentials"))
+        self.revoking.lock().unwrap().insert(app.to_string());
+        let revoked = (self.backend.revoke(app).await)
+            .with_context(|| format!("revoke App {app}'s storage credentials"));
+        match &revoked {
+            Ok(()) => {
+                self.revoking.lock().unwrap().remove(app);
+                self.errors.lock().unwrap().remove(app);
+            }
+            Err(error) => self.failed(app, format!("{error:#}")),
+        }
+        revoked
     }
 
-    /// Whether Apps hold credentials of their own to rotate; `shared` hands
-    /// them organismd's.
+    /// Whether Apps hold credentials of their own that the store can
+    /// rotate.
     pub fn rotates(&self) -> bool {
-        self.vault.is_some()
+        self.vault.is_some() && self.backend.rotates()
     }
 
     /// Issues and proves new credentials for App `app`, incarnation
     /// `created`, beside those it holds, and holds and stores them in their
     /// place, so its next Node runs on them. Returns the old ones, which
     /// keep working until [`AppCredentials::retire`] or
-    /// [`AppCredentials::restore`].
+    /// [`AppCredentials::restore`]. An App left on organismd's own by
+    /// [`Self::migrate`] is issued credentials of its own instead.
     pub async fn rotate(&self, app: &str, created: u64) -> anyhow::Result<Credentials> {
-        let old = self.ensure(app, created).await?;
         let _changing = self.changing.lock().await;
         let vault = self
             .vault
             .as_ref()
             .context("shared credentials aren't rotated")?;
-        let new = self
-            .backend
-            .rotate(app, &old)
-            .await
-            .with_context(|| format!("issue App {app} new storage credentials"))?;
+        let old = self.ensured(app, created).await?;
+        let first = self.is_own(&old);
+        let new = match first {
+            true => self.backend.issue(app).await,
+            false => self.backend.rotate(app, &old).await,
+        }
+        .with_context(|| format!("issue App {app} new storage credentials"))?;
         let kept = async {
             self.backend.probe(app, &new).await?;
             vault.save(app, created, &new).await
         }
         .await;
         if let Err(error) = kept {
-            if let Err(revoke) = self.backend.revoke_key(app, &new).await {
+            let revoked = match first {
+                true => self.backend.revoke(app).await,
+                false => self.backend.revoke_key(app, &new).await,
+            };
+            if let Err(revoke) = revoked {
                 eprintln!(
                     "organismd: could not revoke App {app}'s new storage credentials after the rotation failed: {revoke:#}"
                 );
             }
             return Err(error);
         }
-        (self.issued.lock().unwrap()).insert(app.to_string(), (created, new));
+        self.held(app, created, new);
         Ok(old)
     }
 
     /// Revokes `old`, the credentials App `app` held before a rotation,
-    /// once no Node holds them.
+    /// once no Node holds them; organismd's own, which an App left on them
+    /// by [`Self::migrate`] held, are only no longer used.
     pub async fn retire(&self, app: &str, old: &Credentials) -> anyhow::Result<()> {
+        if self.is_own(old) {
+            return Ok(());
+        }
         self.backend
             .revoke_key(app, old)
             .await
@@ -549,22 +577,34 @@ impl AppCredentials {
 
     /// Puts App `app`, incarnation `created`, back on `old` after a
     /// rotation whose Roll failed, and revokes the credentials it rotated
-    /// to.
+    /// to. An App rotated off organismd's own goes back to them, with
+    /// nothing stored.
     pub async fn restore(&self, app: &str, created: u64, old: &Credentials) -> anyhow::Result<()> {
         let _changing = self.changing.lock().await;
         let vault = self
             .vault
             .as_ref()
             .context("shared credentials aren't rotated")?;
-        vault.save(app, created, old).await?;
+        match self.is_own(old) {
+            true => {
+                vault.remove(app, created).await?;
+                self.failed(
+                    app,
+                    "stays on organismd's own storage credentials: the Roll onto its own failed"
+                        .to_string(),
+                );
+            }
+            false => vault.save(app, created, old).await?,
+        }
         let new = (self.issued.lock().unwrap()).insert(app.to_string(), (created, old.clone()));
         let Some((_, new)) = new.filter(|(_, new)| new.access_key_id != old.access_key_id) else {
             return Ok(());
         };
-        self.backend
-            .revoke_key(app, &new)
-            .await
-            .with_context(|| format!("revoke App {app}'s unused new storage credentials"))
+        let revoked = match self.is_own(old) {
+            true => self.backend.revoke(app).await,
+            false => self.backend.revoke_key(app, &new).await,
+        };
+        revoked.with_context(|| format!("revoke App {app}'s unused new storage credentials"))
     }
 }
 
@@ -609,6 +649,13 @@ impl Vault {
             secret_access_key: stored.secret_access_key,
             session_token: None,
         }))
+    }
+
+    async fn remove(&self, app: &str, created: u64) -> anyhow::Result<()> {
+        self.bucket()?
+            .delete(&Self::key(app, created))
+            .await
+            .with_context(|| format!("remove App {app}'s stored storage credentials"))
     }
 
     async fn save(&self, app: &str, created: u64, credentials: &Credentials) -> anyhow::Result<()> {
@@ -676,8 +723,9 @@ const PROBE_KEY: &str = "organism-credentials-probe";
 /// Proves that credentials, as `store` holds them, reach the Prefix `app`
 /// and nothing else: inside it they write, read, list and delete; they
 /// write neither organismd's state, a sibling Prefix nor the bucket root,
-/// and they list neither the whole bucket, a sibling Prefix nor
-/// organismd's state. A write outside that lands is deleted again.
+/// read or delete neither organismd's state nor a sibling Prefix, and list
+/// neither the whole bucket, a sibling Prefix nor organismd's state. A
+/// write outside that lands is deleted again.
 pub async fn probe(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> {
     probe_inside(store, app).await?;
     probe_outside(store, app).await
@@ -709,7 +757,7 @@ async fn probe_inside(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> 
 }
 
 /// The second half of [`probe`]: outside the Prefix `app`, the credentials
-/// `store` holds write nothing and list nothing.
+/// `store` holds write, read, delete and list nothing.
 async fn probe_outside(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> {
     let payload = || PutPayload::from_static(b"probe");
     // An App name is lowercase letters, digits and dashes, so `<app>_`
@@ -727,6 +775,16 @@ async fn probe_outside(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()>
             let _ = store.delete(&path).await;
         }
         refused(written, app, &format!("write {key}"))?;
+    }
+    // Nothing is there to read, so a read storage allowed fails as missing,
+    // which counts as reaching it; a delete it allowed succeeds.
+    for key in [
+        format!("_organism/{PROBE_KEY}"),
+        format!("{sibling}/{PROBE_KEY}"),
+    ] {
+        let path = Path::from(key.as_str());
+        refused(store.get(&path).await, app, &format!("read {key}"))?;
+        refused(store.delete(&path).await, app, &format!("delete {key}"))?;
     }
     for prefix in [None, Some(sibling.as_str()), Some("_organism")] {
         let listed = store
@@ -750,10 +808,12 @@ fn refused<T>(result: object_store::Result<T>, app: &str, what: &str) -> anyhow:
             | object_store::Error::Unauthenticated { .. },
         ) => Ok(()),
         // object_store reports a refused S3 listing only as a generic error
-        // carrying the status and S3's error code.
+        // carrying the status and S3's error code, and a refused delete,
+        // sent as a DeleteObjects batch, as one carrying the key's code.
         Err(object_store::Error::Generic { source, .. })
-            if source.to_string().contains("403 Forbidden")
-                && source.to_string().contains("<Code>AccessDenied</Code>") =>
+            if (source.to_string().contains("403 Forbidden")
+                && source.to_string().contains("<Code>AccessDenied</Code>"))
+                || source.to_string().contains("(code: AccessDenied)") =>
         {
             Ok(())
         }
@@ -790,6 +850,9 @@ mod tests {
     struct Confined {
         inner: InMemory,
         pattern: String,
+        /// An operation, `read` or `delete`, allowed everywhere, as a
+        /// policy with a second, too wide statement would.
+        leak: Option<&'static str>,
     }
 
     impl Confined {
@@ -797,6 +860,21 @@ mod tests {
             Self {
                 inner: InMemory::new(),
                 pattern: pattern.to_string(),
+                leak: None,
+            }
+        }
+
+        fn leaking(pattern: &str, leak: &'static str) -> Self {
+            Self {
+                leak: Some(leak),
+                ..Self::new(pattern)
+            }
+        }
+
+        fn allow(&self, operation: &str, location: &Path) -> object_store::Result<()> {
+            match self.leak == Some(operation) {
+                true => Ok(()),
+                false => allow(&self.pattern, location, false),
             }
         }
     }
@@ -849,7 +927,7 @@ mod tests {
             location: &Path,
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
-            allow(&self.pattern, location, false)?;
+            self.allow("read", location)?;
             self.inner.get_opts(location, options).await
         }
 
@@ -858,7 +936,7 @@ mod tests {
             location: &Path,
             ranges: &[Range<u64>],
         ) -> object_store::Result<Vec<Bytes>> {
-            allow(&self.pattern, location, false)?;
+            self.allow("read", location)?;
             self.inner.get_ranges(location, ranges).await
         }
 
@@ -867,9 +945,12 @@ mod tests {
             locations: BoxStream<'static, object_store::Result<Path>>,
         ) -> BoxStream<'static, object_store::Result<Path>> {
             let pattern = self.pattern.clone();
+            let leak = self.leak == Some("delete");
             let checked = locations.map(move |location| {
                 let location = location?;
-                allow(&pattern, &location, false)?;
+                if !leak {
+                    allow(&pattern, &location, false)?;
+                }
                 Ok(location)
             });
             self.inner.delete_stream(checked.boxed())
@@ -936,6 +1017,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credentials_that_read_or_delete_outside_their_prefix_fail() {
+        for (leak, outside) in [("read", "read _organism/"), ("delete", "delete _organism/")] {
+            let store = Confined::leaking("shop/", leak);
+            let error = probe(&store, "shop").await.unwrap_err().to_string();
+            assert!(error.contains(outside), "{leak}: {error}");
+        }
+        // A read refused only for want of the object proves nothing.
+        let error = probe_outside(&Confined::leaking("nothing/", "read"), "shop")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed without being refused"), "{error}");
+    }
+
+    #[tokio::test]
     async fn credentials_that_cannot_write_their_prefix_fail() {
         let store = Confined::new("other/");
         let error = probe(&store, "shop").await.unwrap_err().to_string();
@@ -952,80 +1048,6 @@ mod tests {
             .unwrap();
         let error = probe_outside(&InMemory::new(), "shop").await.unwrap_err();
         assert!(error.to_string().contains("_organism/"), "{error}");
-    }
-
-    fn r2_config() -> Config {
-        Config::parse(
-            r#"{
-                "bucket": "organism",
-                "endpoint": "https://acct.r2.cloudflarestorage.com",
-                "region": "auto",
-                "celld": { "version": "0.6.0" },
-                "budget": { "memoryMb": 4096, "placementWeight": 8 },
-            }"#,
-        )
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn bucket_per_app_issues_a_bucket_and_a_token_reaching_only_it() {
-        use r2::tests::{cloudflare, failed, ok};
-
-        let config = r2_config();
-        let name = issued_name(&config, "shop");
-        let listed = |id: &str| {
-            (
-                200,
-                json!({ "success": true, "errors": [], "messages": [], "result": [{ "id": id, "name": name }, { "id": "other", "name": "deploy" }], "result_info": { "page": 1, "per_page": 50, "total_pages": 1 } }),
-            )
-        };
-        let (api, received) = cloudflare(vec![
-            // issue: the bucket, the earlier token gone, a new one.
-            failed(
-                409,
-                10004,
-                "The bucket you tried to create already exists, and you own it.",
-            ),
-            listed("old"),
-            ok(json!({ "id": "old" })),
-            ok(json!({ "id": "new", "name": name, "value": "cf-token-value" })),
-            // revoke: every token of that name.
-            listed("new"),
-            ok(json!({ "id": "new" })),
-            // remove_bucket.
-            ok(json!({})),
-        ])
-        .await;
-        let backend = R2Buckets { api, config };
-
-        assert_eq!(backend.bucket("shop").as_deref(), Some(name.as_str()));
-        assert_ne!(backend.bucket("shop"), backend.bucket("shop-2"));
-        let credentials = backend.issue("shop").await.unwrap();
-        assert_eq!(credentials.access_key_id, "new");
-        backend.revoke("shop").await.unwrap();
-        backend.remove_bucket("shop").await.unwrap();
-
-        let received = received.lock().unwrap();
-        let requests: Vec<_> = received.iter().map(|r| r.request.as_str()).collect();
-        assert_eq!(
-            requests,
-            [
-                "POST /client/v4/accounts/acct/r2/buckets",
-                "GET /client/v4/accounts/acct/tokens?page=1&per_page=50",
-                "DELETE /client/v4/accounts/acct/tokens/old",
-                "POST /client/v4/accounts/acct/tokens",
-                "GET /client/v4/accounts/acct/tokens?page=1&per_page=50",
-                "DELETE /client/v4/accounts/acct/tokens/new",
-                &format!("DELETE /client/v4/accounts/acct/r2/buckets/{name}"),
-            ]
-        );
-        assert_eq!(received[0].body, json!({ "name": name }));
-        let resource = format!("com.cloudflare.edge.r2.bucket.acct_default_{name}");
-        assert_eq!(received[3].body["name"], json!(name));
-        assert_eq!(
-            received[3].body["policies"][0]["resources"],
-            json!({ resource: "*" })
-        );
     }
 
     #[test]

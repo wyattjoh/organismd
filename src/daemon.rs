@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use crate::api;
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
-use crate::config::{self, Config, Credentials, SandboxMode, StorageMode};
+use crate::config::{self, Config, Credentials, SandboxMode};
 use crate::lease::Lease;
 use crate::public::{self, Public};
 use crate::registry::Registry;
@@ -126,10 +126,11 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let renewal = lease.spawn_renewal();
     // Issued credentials are kept, under the lease, beside the Brokered
     // secrets.
-    let app_credentials = app_credentials.stored_in(bucket.clone().fenced(lease.fence()));
-    let celld = Celld::new(&config, celld_path, Arc::new(app_credentials))?;
+    let app_credentials = Arc::new(app_credentials.stored_in(bucket.clone().fenced(lease.fence())));
+    let celld = Celld::new(&config, celld_path, app_credentials.clone())?;
     let checked = Checked {
         celld,
+        credentials: app_credentials,
         sandbox: sandbox_view,
         tailscaled,
         public,
@@ -152,6 +153,8 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
 /// What [`run`] checked and built before it took the Bucket lease.
 struct Checked {
     celld: Celld,
+    /// The same as `celld`'s, for the startup check.
+    credentials: Arc<AppCredentials>,
     sandbox: SandboxView,
     tailscaled: Option<Arc<Tailscaled>>,
     public: Option<Arc<Public>>,
@@ -170,6 +173,7 @@ async fn serve(
 ) -> anyhow::Result<()> {
     let Checked {
         celld,
+        credentials,
         sandbox: sandbox_view,
         tailscaled,
         public,
@@ -297,9 +301,8 @@ async fn serve(
             .filter(|record| !record.deleted)
             .map(|record| record.app.name.clone())
             .collect();
-        let mode = (config.storage_credentials.as_ref())
-            .map_or(StorageMode::Shared, |settings| settings.mode);
-        storage::check_existing_apps(mode, &existing)?;
+        storage::check_existing_apps(config.storage().mode, &existing)?;
+        credentials.check().await?;
         lease.check()?;
         tokio::select! {
             _ = supervisor.restore(records) => {}

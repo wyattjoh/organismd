@@ -53,6 +53,15 @@ impl Bucket {
         .await
     }
 
+    /// Deletes `key`; Ok when it is already gone.
+    pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        lease::guard(&self.fence, async {
+            self.store.delete(&Path::from(key)).await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Writes `bytes` at `path` only if it is still as `mode` expects, and
     /// returns the new object's version.
     pub async fn put_conditional(
