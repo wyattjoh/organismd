@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.5.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.4.0...organism-alchemy-v0.5.0) (2026-10-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **alchemy:** make the Worker the deploy unit (PRO-246)
+* **alchemy:** `Organism.App` is removed. Upgrade organismd first, then the package. To keep an App's Prefix, data and Durable Objects, pin the Worker the App served first to the App's name (`name`), move the App's props onto the Worker (`memoryMb`/`placementWeight` to `organism`, `env` to `organism.nodeEnv`, `tailscale.tags` to `organism.tailscale.tags`, `public.hostname` to `domain`; Worker Services follow `workersDev`), and run `alchemy deploy --adopt`. See README "Migrating from `Organism.App`".
+
+### Features
+
+* **alchemy:** Commit components with several roots once per deploy ([d4835a2](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/d4835a2e501d07ccecb53e52bb28fcb40d050574))
+* **alchemy:** deploy a lone Worker as its own App ([d84f42a](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/d84f42ab367d5f05ca6e817d6c695147c5e29683))
+* **alchemy:** deploy assets-only Workers (Vite SPA, Foldkit, StaticSite) ([beda00d](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/beda00d0736d608b3832a3cb7c8e73ad66a437d9))
+* **alchemy:** deploy Astro Websites through their source provider ([1269184](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/1269184521b3ee1b5448f2dd02103b5bb5c6bd8e))
+* **alchemy:** deploy Vite Websites (TanStack Start, React Router) ([7ecebbc](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/7ecebbcf6f9f90b01b1ba84425a65bbe6476014c))
+* **alchemy:** deploy Workers joined by service bindings as one App ([29e66ed](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/29e66edee1dd6d23e1735a563e5122e8e61c784d))
+* **alchemy:** make the Worker the deploy unit (PRO-246) ([a607de3](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/a607de3e9650c9851f2226fc8ff1d418988a3618))
+* **alchemy:** organism settings on Worker props ([be7c1eb](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/be7c1ebc9624c82f699fe504bc764568eba0121c))
+* **alchemy:** refuse moving deployed Workers between Apps and detach removed members ([7e87d66](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/7e87d664518d1096cc5efdb84a0e34fca504e202))
+* **alchemy:** remove Organism.App; the Worker is the deploy unit ([a09407b](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/a09407b3f754b41879b6ac7b3cf82c2bdc9b0356))
+* **alchemy:** resolve Worker.URL to the Worker's own URL before the build ([e06a41e](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/e06a41e9ea77e5c70a9542fe2942c555179a56a4))
+* **alchemy:** serve a lone Worker's domain as its public hostnames ([e8b0f6a](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/e8b0f6a2d730d05144bad9c49941b50568bb9ee1))
+* take an App over with --adopt ([fb0ac98](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/fb0ac98a8532b6d90ec8c04615f80377a6f71b05))
+
+
+### Bug Fixes
+
+* **alchemy:** route members' public hostnames and report members' own URLs ([cd6e3d1](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/cd6e3d1f96650ba3538e8cfa3366370c432757fb))
+* **ci:** detect an already-published Alchemy version from the package document ([8169fde](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/8169fde06ecd06b90c3cc548b4cbc8ea766336ad))
+
 ## [0.4.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.3.0...organism-alchemy-v0.4.0) (2026-10-11)
 
 
