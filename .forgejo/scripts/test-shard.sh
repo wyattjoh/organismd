@@ -88,6 +88,7 @@ main() {
       ;;
     stacks-1)
       checks
+      bun run --cwd packages/alchemy test:dev
       ORGANISM_STACK_TESTS=$(stack_files first) cargo test --test alchemy_stacks -- --nocapture
       ;;
     stacks-2)

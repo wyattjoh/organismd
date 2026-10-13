@@ -17,7 +17,8 @@
     "format:check": "oxfmt --check",
     "typecheck": "tsc -p .",
     "test": "bun test test/unit",
-    "test:stack": "bun test test/stack"
+    "test:stack": "bun test test/stack",
+    "test:dev": "bun test test/dev"
   },
   "dependencies": {
     "@alchemy.run/cloudflare-runtime": "2.0.0-beta.81",

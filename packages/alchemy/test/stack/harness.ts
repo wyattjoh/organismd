@@ -26,14 +26,30 @@ const required = (key: string): string => {
   return value;
 };
 
+// Read on use, so a file that never reaches organismd (`test/dev`) can import
+// this module without its environment.
 const env = {
-  url: required("ORGANISM_URL"),
-  token: required("ORGANISM_API_TOKEN"),
-  bucket: required("ORGANISM_TEST_BUCKET"),
-  endpoint: required("ORGANISM_TEST_S3_ENDPOINT"),
-  region: required("ORGANISM_TEST_S3_REGION"),
-  accessKeyId: required("ORGANISM_TEST_S3_ACCESS_KEY_ID"),
-  secretAccessKey: required("ORGANISM_TEST_S3_SECRET_ACCESS_KEY"),
+  get url() {
+    return required("ORGANISM_URL");
+  },
+  get token() {
+    return required("ORGANISM_API_TOKEN");
+  },
+  get bucket() {
+    return required("ORGANISM_TEST_BUCKET");
+  },
+  get endpoint() {
+    return required("ORGANISM_TEST_S3_ENDPOINT");
+  },
+  get region() {
+    return required("ORGANISM_TEST_S3_REGION");
+  },
+  get accessKeyId() {
+    return required("ORGANISM_TEST_S3_ACCESS_KEY_ID");
+  },
+  get secretAccessKey() {
+    return required("ORGANISM_TEST_S3_SECRET_ACCESS_KEY");
+  },
 };
 
 /**
@@ -397,7 +413,15 @@ export type Run = { exitCode: number; output: string };
  * A deploy still running, which a test can kill as a crash would, or
  * interrupt as Ctrl-C would.
  */
-export type Running = { kill: () => void; interrupt: () => void; done: Promise<Run> };
+export type Running = {
+  kill: () => void;
+  interrupt: () => void;
+  done: Promise<Run>;
+  /**
+   * The output so far, for a command that stays up, such as `alchemy dev`.
+   */
+  output: () => string;
+};
 
 /**
  * A stack in its own directory and stage.
@@ -419,7 +443,15 @@ export type Stack = {
    * Starts a deploy without waiting for it.
    */
   startDeploy: (env?: Record<string, string>) => Running;
+  /**
+   * Starts `alchemy dev` in the stack's directory, without an Organism.
+   */
+  startDev: (env?: Record<string, string>) => Running;
   destroy: (env?: Record<string, string>) => Promise<Run>;
+  /**
+   * Removes the stack's directory and its CLI home, without destroying it.
+   */
+  remove: () => void;
   /**
    * Destroys the stack and removes its directory.
    */
@@ -488,7 +520,10 @@ const killTree = (pid: number) => {
             .stdout.toString()
             .split("\n");
   } catch {}
-  process.kill(pid, "SIGKILL");
+  // A process may exit between listing its children and signalling it.
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
   for (const child of children.filter(Boolean)) {
     killTree(Number(child));
   }
@@ -530,6 +565,12 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
     for (const key of Object.keys(childEnv)) {
       if (key.startsWith("CLOUDFLARE_")) delete childEnv[key];
     }
+    // `alchemy dev` runs on the local state store and needs no Organism, so
+    // it must not see one, even when the test process has one.
+    if (command === "dev") {
+      delete childEnv.ORGANISM_URL;
+      delete childEnv.ORGANISM_API_TOKEN;
+    }
     // Tests match the CLI's plain output, and FORCE_COLOR overrides NO_COLOR.
     delete childEnv.FORCE_COLOR;
     const child = Bun.spawn([process.execPath, ALCHEMY_CLI, command, "--stage", stage, ...args], {
@@ -538,17 +579,34 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
       stdout: "pipe",
       stderr: "pipe",
     });
+    let stdout = "";
+    let stderr = "";
+    const collect = async (stream: ReadableStream<Uint8Array>, add: (text: string) => void) => {
+      const decoder = new TextDecoder();
+      for await (const chunk of stream) {
+        add(decoder.decode(chunk, { stream: true }));
+      }
+    };
     const done = Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
+      collect(child.stdout, (text) => (stdout += text)),
+      collect(child.stderr, (text) => (stderr += text)),
       child.exited,
-    ]).then(([stdout, stderr, exitCode]) => ({ exitCode, output: `${stdout}\n${stderr}` }));
-    // The launcher forwards SIGINT to the CLI.
-    return { kill: () => killTree(child.pid), interrupt: () => child.kill("SIGINT"), done };
+    ]).then(([, , exitCode]) => ({ exitCode, output: `${stdout}\n${stderr}` }));
+    return {
+      // The launcher forwards SIGINT to the CLI.
+      kill: () => killTree(child.pid),
+      interrupt: () => child.kill("SIGINT"),
+      done,
+      output: () => `${stdout}\n${stderr}`,
+    };
   };
   const run = (command: string, overrides?: Record<string, string>, ...args: string[]) =>
     start(command, overrides, ...args).done;
   const destroy = (env?: Record<string, string>) => run("destroy", env, "--yes");
+  const remove = () => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  };
   return {
     dir,
     stage,
@@ -556,11 +614,12 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
     plan: (env) => run("plan", env),
     deploy: (env, ...args) => run("deploy", env, "--yes", ...args),
     startDeploy: (env) => start("deploy", env, "--yes"),
+    startDev: (env) => start("dev", env),
     destroy,
+    remove,
     dispose: async () => {
       await destroy();
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(home, { recursive: true, force: true });
+      remove();
     },
   };
 };
