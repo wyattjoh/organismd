@@ -63,6 +63,9 @@ pub struct Minio {
 
 pub struct Harness {
     pub minio: Minio,
+    /// The test's name: libtest names each test's thread after it.
+    name: String,
+    started: Instant,
 }
 
 impl Harness {
@@ -80,6 +83,7 @@ impl Harness {
 
     /// Connects to the devenv MinIO service and waits until it serves requests.
     pub fn start() -> Self {
+        let started = Instant::now();
         let minio = Minio {
             endpoint: format!("http://127.0.0.1:{}", require_env("MINIO_PORT")),
             access_key: require_env("MINIO_ROOT_USER"),
@@ -87,7 +91,11 @@ impl Harness {
             region: require_env("MINIO_REGION"),
         };
         wait_for_minio();
-        Self { minio }
+        Self {
+            minio,
+            name: thread::current().name().unwrap_or_default().to_string(),
+            started,
+        }
     }
 
     /// Creates a bucket no other test shares. It is deleted, with its contents,
@@ -102,6 +110,15 @@ impl Harness {
     /// A `celld` command resolved from PATH, which devenv pins.
     pub fn celld(&self) -> Command {
         Command::new("celld")
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        // libtest captures `eprintln!` output of passing tests, so write the
+        // timing straight to stderr where the CI log shows it.
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let _ = writeln!(std::io::stderr(), "TIMING {} {elapsed:.1}s", self.name);
     }
 }
 

@@ -86,6 +86,18 @@ fn wait_held(proxy: &Proxy) {
     });
 }
 
+/// Forwards the held bucket request and waits until MinIO has answered it, so
+/// a write it carries has landed before the test looks.
+fn forward_held_and_wait(proxy: &Proxy) {
+    let answered = proxy.forwarded_answers();
+    proxy.forward_held();
+    wait_until(
+        "the forwarded bucket request to be answered",
+        HOLD_TIMEOUT,
+        || (proxy.forwarded_answers() > answered).then_some(()),
+    );
+}
+
 #[test]
 fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
     let harness = Harness::start();
@@ -519,8 +531,7 @@ fn a_refused_write_landing_late_never_survives(replacement_write: bool) {
         );
         assert_eq!(status, 200, "the next deploy's write: {body}");
     }
-    proxy.forward_held();
-    thread::sleep(Duration::from_secs(2));
+    forward_held_and_wait(&proxy);
 
     daemon.stop();
     let daemon = proxied(&harness, &bucket, &proxy);
@@ -716,8 +727,7 @@ fn an_abandoned_create_landing_after_its_name_was_reused_and_deleted_never_resur
     assert_eq!(status, 201, "the next deploy's create: {body}");
     let (status, body) = next.request(&daemon, "DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "the next deploy's delete: {body}");
-    proxy.forward_held();
-    thread::sleep(Duration::from_secs(2));
+    forward_held_and_wait(&proxy);
 
     daemon.stop();
     let daemon = proxied(&harness, &bucket, &proxy);
@@ -965,8 +975,7 @@ fn an_abandoned_secret_put_arriving_before_the_successor_cannot_change_secrets()
     });
     // No successor secret write has changed the ETag yet. A refused request
     // forwarded NOW must not become visible to the App token, even briefly.
-    proxy.forward_held();
-    thread::sleep(Duration::from_secs(2));
+    forward_held_and_wait(&proxy);
     assert_eq!(secret(&daemon, &token), json!({"API_KEY": "initial"}));
     assert_eq!(replace_secret(&next, &daemon, "successor").0, 200);
     assert_eq!(secret(&daemon, &token), json!({"API_KEY": "successor"}));
@@ -987,9 +996,8 @@ fn a_refused_first_secret_set_cannot_arrive_late_after_its_409() {
         wait_held(&proxy);
         dev.release(&daemon);
         assert_eq!(abandoned.join().unwrap().0, 409);
-        proxy.forward_held();
+        forward_held_and_wait(&proxy);
     });
-    thread::sleep(Duration::from_secs(2));
     assert_eq!(secret(&daemon, &token), json!({}));
 }
 
@@ -1017,9 +1025,8 @@ fn failed_secret_repair_blocks_fetch_until_storage_recovers() {
         );
         proxy.refuse_matching(None);
         assert_eq!(secret(&daemon, &token), json!({"API_KEY": "initial"}));
-        proxy.forward_held();
+        forward_held_and_wait(&proxy);
     });
-    thread::sleep(Duration::from_secs(2));
     assert_eq!(secret(&daemon, &token), json!({"API_KEY": "initial"}));
 }
 
@@ -1137,6 +1144,7 @@ fn a_commit_that_loses_its_lease_waiting_for_the_broker_issues_no_token() {
         // The Commit waits for the broker lock the operator holds, and the
         // lease passes to the next deploy meanwhile.
         let commit = scope.spawn(|| brokered_commit(&lease, &daemon, &artifact));
+        // Nothing observable shows the Commit queued on the broker lock; give it time to get there.
         thread::sleep(Duration::from_secs(1));
         lease.release(&daemon);
         Lease::take(&daemon, "dev", 60);
@@ -1218,8 +1226,7 @@ fn a_create_after_a_failed_repair_never_writes_back_the_refused_create() {
     assert_eq!(status, 409, "{body}");
 
     // A's refused write lands late, with nothing there to stop it.
-    proxy.forward_held();
-    thread::sleep(Duration::from_secs(2));
+    forward_held_and_wait(&proxy);
     proxy.refuse_matching(None);
     assert!(
         bucket
