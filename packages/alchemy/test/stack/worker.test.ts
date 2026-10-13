@@ -407,7 +407,7 @@ describe("a deployed Worker whose pinned name changes", () => {
     "deploys under its pinned name",
     async () => {
       expectSuccess("alchemy deploy", await web.deploy());
-      expect((await appFor(web.stage))?.name).toBe(first);
+      expect((await appFor(web.stage, "Web"))?.name).toBe(first);
     },
     DEPLOY_TIMEOUT,
   );
@@ -422,7 +422,7 @@ describe("a deployed Worker whose pinned name changes", () => {
       expect(run.output).toContain(
         `Worker Web: its pinned name ${JSON.stringify(second)} would replace the name it is deployed under, ${JSON.stringify(first)}`,
       );
-      expect((await appFor(web.stage))?.name).toBe(first);
+      expect((await appFor(web.stage, "Web"))?.name).toBe(first);
       expect(await keys("_organism/artifacts")).toEqual(artifacts);
     },
     DEPLOY_TIMEOUT,
