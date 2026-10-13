@@ -24,7 +24,7 @@
     "@alchemy.run/cloudflare-runtime": "2.0.0-beta.81",
     "@effect/platform-bun": "4.0.2",
     "@effect/platform-node": "4.0.2",
-    "alchemy": "2.0.0-beta.81",
+    "alchemy": "2.0.0-beta.83",
     "effect": "4.0.2",
     "rolldown": "1.2.5"
   },

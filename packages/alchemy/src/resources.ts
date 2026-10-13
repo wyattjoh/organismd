@@ -254,6 +254,7 @@ export const BucketLive = () =>
       domains: [],
       lifecycleRules: [],
       cors: [],
+      locks: undefined,
       publicDomain: undefined,
     }),
     nameOf: (attributes) => attributes.bucketName,
