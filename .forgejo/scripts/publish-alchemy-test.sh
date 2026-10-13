@@ -15,8 +15,23 @@ export NPM_TOKEN=test-token
 version=$(bun -e 'console.log(require("./packages/alchemy/package.json").version)')
 export RELEASE_TAG="organism-alchemy-v$version"
 
+# Answers the package document request: REGISTRY_BODY goes to --output, only
+# for the package document's URL, as Forgejo serves no per-version document.
 curl() {
   if [ "${CURL_FAILURE:-0}" != 0 ]; then return "$CURL_FAILURE"; fi
+  local output="" url=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --output) output=$2; shift ;;
+      http*) url=$1 ;;
+    esac
+    shift
+  done
+  if [ "$url" != "https://git.trex-neon.ts.net/api/packages/wyattjoh/npm/@wyattjoh%2forganism-alchemy" ]; then
+    printf '404'
+    return
+  fi
+  if [ -n "$output" ]; then printf '%s' "$REGISTRY_BODY" > "$output"; fi
   printf '%s' "$REGISTRY_STATUS"
 }
 bun() {
@@ -33,6 +48,8 @@ bun() {
   return "${PUBLISH_FAILURE:-0}"
 }
 export -f curl bun
+published_body="{\"versions\":{\"$version\":{}}}"
+export REGISTRY_BODY=$published_body
 
 run_case() {
   local status=$1 expected=$2 published=$3 actual=0
@@ -45,6 +62,10 @@ run_case() {
 }
 
 run_case 200 0 no
+# The package exists, but not this version.
+export REGISTRY_BODY='{"versions":{"0.0.1":{}}}'
+run_case 200 0 yes
+export REGISTRY_BODY=$published_body
 run_case 404 0 yes
 run_case 401 1 no
 run_case 403 1 no
