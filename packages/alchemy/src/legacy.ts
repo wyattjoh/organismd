@@ -7,15 +7,83 @@
 // by upgrading this package rather than by choosing to delete the App.
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { Stack } from "alchemy/Stack";
+import { isResourceState, State } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import { ownerOf } from "./component.ts";
-import { UnsupportedResourceError } from "./checks.ts";
+import { type LegacyPrimaryAlias, UnsupportedResourceError } from "./checks.ts";
 import * as Client from "./client.ts";
+import { isScriptName } from "./name.ts";
 
 /**
  * The type of the state rows `Organism.App` left.
  */
 const LEGACY_APP_TYPE = "Organism.App";
+
+/**
+ * Reads fresh, same-stack/stage evidence that a legacy App deployed this
+ * Worker as its primary under the requested pin, despite recording a generated
+ * Worker name. Missing, ambiguous, secondary or already-migrated evidence
+ * supplies no exception. State read failures propagate before any side effect.
+ *
+ * @param fqn - The Worker whose legacy identity is being checked.
+ * @param pinned - Its requested name.
+ * @param current - The Worker name its previous attributes recorded.
+ * @returns Verified primary alias evidence, or `undefined`.
+ */
+export const legacyPrimaryAlias = Effect.fn(function* (
+  fqn: string,
+  pinned: unknown,
+  current: string | undefined,
+) {
+  if (
+    typeof current !== "string" ||
+    current.length === 0 ||
+    typeof pinned !== "string" ||
+    !isScriptName(pinned) ||
+    pinned === current
+  ) {
+    return undefined;
+  }
+  const stack = yield* Stack;
+  const state = yield* yield* State;
+  const scope = { stack: stack.name, stage: stack.stage };
+  const worker = yield* state.get({ ...scope, fqn });
+  if (
+    !isResourceState(worker) ||
+    worker.resourceType !== "Cloudflare.Worker" ||
+    worker.fqn !== fqn ||
+    !["created", "updated", "replaced", "updating"].includes(worker.status)
+  ) {
+    return undefined;
+  }
+  const attributes = worker.status === "updating" ? worker.old.attr : worker.attr;
+  if (attributes?.workerName !== current || attributes?.organism !== undefined) {
+    return undefined;
+  }
+  const fqns = yield* state.list(scope);
+  const rows = yield* Effect.forEach(fqns, (key) => state.get({ ...scope, fqn: key }), {
+    concurrency: 16,
+  });
+  const primaryApps = rows.filter((row) => {
+    if (
+      !isResourceState(row) ||
+      row.resourceType !== LEGACY_APP_TYPE ||
+      !["created", "updated", "replaced", "updating", "deleting"].includes(row.status)
+    ) {
+      return false;
+    }
+    // A row an interrupted update left records its committed App as `old`.
+    const committed = row.status === "updating" ? row.old : row;
+    // The original primary is props.worker; props.cohosted/workerServices
+    // are not evidence that this Worker served under the App's name.
+    return committed?.attr?.name === pinned && committed?.props?.worker?.workerName === current;
+  });
+  if (primaryApps.length !== 1) {
+    return undefined;
+  }
+  return { appName: pinned, primaryWorkerName: current } satisfies LegacyPrimaryAlias;
+});
 
 /**
  * What such a row records of its App: its name, which is also its Prefix.

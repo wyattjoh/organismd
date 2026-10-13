@@ -3,8 +3,9 @@
 // stack moves off the removed `Organism.App`. Another stack deploys the App
 // first, as `Organism.App` did, with the Worker it served under the App's
 // name and the Worker that one binds under its own script; this stack, whose
-// state still holds the `Organism.App` row such a deploy left, pins its
-// Workers to those names and deploys.
+// state holds the `Organism.App` row and the primary's generated Worker name
+// a genuine 0.2.1 deploy recorded, pins its Workers to the actual deployed
+// names and deploys.
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   api,
@@ -107,12 +108,49 @@ export default {
  * into the test stack's state in `stage`, shaped like the stack's other
  * rows, under a Stack lease of its own.
  */
-const writeLegacyRow = async (stage: string, like: Record<string, unknown>, name: string) => {
+const writeLegacyRow = async (
+  stage: string,
+  like: Record<string, unknown>,
+  name: string,
+  primary: Record<string, any> & { fqn: string },
+  member: Record<string, any> & { fqn: string },
+) => {
   const stageRoute = `/state/stacks/OrganismTest/stages/${stage}`;
   const lease = await api("POST", `${stageRoute}/lease`, { holder: "the test" });
   expect(lease.status).toBe(201);
   const leased = { "Organism-Stack-Lease": lease.body.token };
   try {
+    // The old daemon aliased the primary's actual script to the App name,
+    // but provider 0.2.1 recorded a generated script/namespace identifier.
+    const recordedName = `${name}-generated-api`;
+    const oldAttributes = (record: Record<string, any>, script: string) => ({
+      ...record.attr,
+      workerId: script,
+      workerName: script,
+      url: "",
+      organism: undefined,
+      durableObjectNamespaces: Object.fromEntries(
+        Object.keys(record.attr.durableObjectNamespaces ?? {}).map((className) => [
+          className,
+          `${script}:${className}`,
+        ]),
+      ),
+    });
+    const oldPrimary = {
+      ...primary,
+      props: { ...primary.props, name: undefined },
+      attr: oldAttributes(primary, recordedName),
+      status: "created",
+    };
+    const oldMember = {
+      ...member,
+      attr: oldAttributes(member, member.attr.workerName),
+      status: "created",
+    };
+    for (const worker of [oldPrimary, oldMember]) {
+      const written = await api("PUT", `${stageRoute}/resources/${worker.fqn}`, worker, leased);
+      expect(written.status).toBe(200);
+    }
     const row = {
       ...like,
       resourceType: "Organism.App",
@@ -122,7 +160,7 @@ const writeLegacyRow = async (stage: string, like: Record<string, unknown>, name
       status: "created",
       downstream: [],
       bindings: [],
-      props: { name },
+      props: { name, worker: oldPrimary.attr, cohosted: [oldMember.attr] },
       attr: { name },
     };
     const written = await api("PUT", `${stageRoute}/resources/Shop`, row, leased);
@@ -163,7 +201,13 @@ describe("an App another owner deployed, as `Organism.App` did", () => {
       const like = (
         await api("GET", `/state/stacks/OrganismLegacy/stages/${stage}/resources/Cache`)
       ).body;
-      await writeLegacyRow(stage, like, name);
+      const primary = (
+        await api("GET", `/state/stacks/OrganismLegacy/stages/${stage}/resources/Api`)
+      ).body;
+      const member = (
+        await api("GET", `/state/stacks/OrganismLegacy/stages/${stage}/resources/Greeter`)
+      ).body;
+      await writeLegacyRow(stage, like, name, primary, member);
     },
     DEPLOY_TIMEOUT,
   );
@@ -193,6 +237,11 @@ describe("an App another owner deployed, as `Organism.App` did", () => {
       expect(await fetchApp(name, "/count")).toEqual({ status: 200, body: "count 2" });
       expect(await fetchApp(name, "/greet")).toEqual({ status: 200, body: "kept 2" });
       expect(await keys(name)).toEqual(expect.arrayContaining(prefix));
+      const primary = (await api("GET", `/state/stacks/OrganismTest/stages/${stage}/resources/Api`))
+        .body;
+      expect(primary.attr.workerName).toBe(name);
+      expect(primary.attr.organism.app).toBe(name);
+      expect(primary.attr.organism.anchor).toBe(true);
       // The `Organism.App` row is gone, and its App stayed.
       expect(
         (await api("GET", `/state/stacks/OrganismTest/stages/${stage}/resources/Shop`)).body,
