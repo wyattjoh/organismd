@@ -278,6 +278,9 @@ pub struct AppView {
     /// A Roll in progress, or the last one, should it have failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roll: Option<RollView>,
+    /// Where the App's storage credentials stand; never the credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_credentials: Option<crate::storage::CredentialView>,
 }
 
 /// An App's Roll in its view.
@@ -419,10 +422,14 @@ impl Supervisor {
         self
     }
 
-    /// A fresh base ruleset for a Node about to start, built before the
-    /// `apps` lock is taken, since it takes tens of thousands of syscalls;
-    /// `None` when Nodes run unconfined.
-    async fn sandbox_base(&self) -> anyhow::Result<Option<BaseRuleset>> {
+    /// What a Node of App `app` (incarnation `created`) about to start
+    /// needs that takes time, so it's had before the `apps` lock is taken:
+    /// the App's storage credentials, issued, proved and stored unless they
+    /// were already, and a fresh
+    /// base ruleset, which takes tens of thousands of syscalls (`None` when
+    /// Nodes run unconfined).
+    async fn node_base(&self, app: &str, created: u64) -> anyhow::Result<Option<BaseRuleset>> {
+        self.celld.credentials().ensure(app, created).await?;
         match &self.sandbox {
             Some(sandbox) => sandbox.prepare().await.map(Some),
             None => Ok(None),
@@ -461,6 +468,7 @@ impl Supervisor {
                 }
             }
         }
+        view.storage_credentials = Some(self.celld.credentials().app_view(&view.name));
         view
     }
 
@@ -525,9 +533,16 @@ impl Supervisor {
             Err(error) => return Err(Error::Internal(error)),
         };
         // Built before the record is written, so a sandbox that can't be
-        // built leaves nothing to undo.
-        let base = self.sandbox_base().await.map_err(Error::Internal)?;
-        let stored = self.write_record(&record, claim.as_ref(), fallback).await?;
+        // built, or storage credentials that fail their probe, leave nothing
+        // to undo.
+        let base = (self.node_base(&name, record.created).await).map_err(Error::Internal)?;
+        let stored = match self.write_record(&record, claim.as_ref(), fallback).await {
+            Ok(stored) => stored,
+            Err(error) => {
+                self.revoke_unused(&name).await;
+                return Err(error);
+            }
+        };
         let started = self
             .start(record.clone(), true, base)
             .map(|view| self.with_service(view));
@@ -539,6 +554,7 @@ impl Supervisor {
                 self.publish_services();
             }
             Err(_) => {
+                self.revoke_unused(&name).await;
                 let deleted = Record {
                     deleted: true,
                     ..record
@@ -552,6 +568,15 @@ impl Supervisor {
             }
         }
         started
+    }
+
+    /// Revokes the storage credentials issued for a create that failed;
+    /// should that fail too, the App's next create or delete replaces or
+    /// revokes them.
+    async fn revoke_unused(&self, name: &str) {
+        if let Err(error) = self.celld.credentials().revoke(name).await {
+            eprintln!("organismd: App {name} failed to start, and {error:#}");
+        }
     }
 
     /// Starts the Nodes of every App the Registry holds, and finishes the
@@ -616,7 +641,17 @@ impl Supervisor {
                 }
                 continue;
             }
-            let base = self.sandbox_base().await;
+            // An App created before `shared` was switched off moves onto
+            // credentials of its own as its Node starts, one App at a time.
+            if let Some(error) = (self.celld.credentials())
+                .migrate(&name, record.created)
+                .await
+            {
+                eprintln!(
+                    "organismd: App {name} stays on organismd's own storage credentials: {error:#}"
+                );
+            }
+            let base = self.node_base(&name, record.created).await;
             let mut apps = self.apps.lock().unwrap();
             if self.closing.load(Ordering::SeqCst) {
                 return;
@@ -669,7 +704,7 @@ impl Supervisor {
     }
 
     /// Starts the Node of an App tracked without one, confined by `base`
-    /// ([`Self::sandbox_base`]).
+    /// ([`Self::node_base`]).
     fn start_node(
         self: &Arc<Self>,
         apps: &mut BTreeMap<String, Entry>,
@@ -744,7 +779,7 @@ impl Supervisor {
                 if supervisor.registry.fence().is_cancelled() {
                     return;
                 }
-                let base = supervisor.sandbox_base().await;
+                let base = supervisor.node_base(&name, created).await;
                 let mut apps = supervisor.apps.lock().unwrap();
                 if supervisor.closing.load(Ordering::SeqCst) {
                     return;
@@ -1286,10 +1321,16 @@ impl Supervisor {
         let name = &tombstone.app.name;
         let cleared = async {
             remove_dir(&self.app_dir(name))?;
-            self.bucket
+            let credentials = self.celld.credentials();
+            (credentials.prefix_bucket(name, &self.bucket)?)
                 .delete_prefix(name)
                 .await
                 .with_context(|| format!("delete Prefix {name}"))?;
+            // Only once the Prefix is gone, so a retry can still delete it;
+            // the App's Nodes have stopped by now.
+            let removed = credentials.remove_bucket(name, &self.bucket);
+            lease::guard(self.registry.fence(), removed).await?;
+            lease::guard(self.registry.fence(), credentials.revoke(name)).await?;
             // Under the broker's lock: a change that saw the App live has
             // landed by now, and every later one sees it deleting.
             let held = self.secrets.lock(name).await;
@@ -1468,9 +1509,12 @@ impl Supervisor {
         // before a fence cancels every App's commands or not at all.
         self.refuse_while_closing()?;
         let entry = live_in(&apps, name)?;
+        let credentials = self.app_credentials(name).map_err(|error| {
+            Error::Conflict(format!("App {name} can't run celld commands yet: {error}"))
+        })?;
         let child = self
             .celld
-            .operator(&self.fleet_bucket(name), args)
+            .operator(&self.fleet_bucket(name), args, &credentials)
             .map_err(Error::Internal)?;
         Ok(Operator {
             child,
@@ -1609,12 +1653,12 @@ impl Supervisor {
                     let Some(supervisor) = weak.upgrade() else {
                         return;
                     };
-                    let waiting = {
+                    let (waiting, created) = {
                         let apps = supervisor.apps.lock().unwrap();
                         if !supervisor.holds(&apps, &app, &node) {
                             return;
                         }
-                        held_starts(&apps[&app])
+                        (held_starts(&apps[&app]), apps[&app].created)
                     };
                     if let Some(mut held) = waiting {
                         if !std::mem::replace(&mut announced, true) {
@@ -1632,7 +1676,7 @@ impl Supervisor {
                         let _ = held.wait_for(|held| !held).await;
                         continue;
                     }
-                    let base = supervisor.sandbox_base().await;
+                    let base = supervisor.node_base(&app, created).await;
                     let mut apps = supervisor.apps.lock().unwrap();
                     // Held again since it was checked.
                     if !supervisor.holds(&apps, &app, &node) || held_starts(&apps[&app]).is_some() {
@@ -1714,9 +1758,20 @@ impl Supervisor {
                 .is_some_and(|held| Arc::ptr_eq(held, node))
     }
 
-    /// The App's Fleet as celld names it: `<bucket>/<prefix>`.
+    /// The bucket credentials App `app` was issued, which every celld
+    /// process of its Fleet holds.
+    fn app_credentials(&self, app: &str) -> anyhow::Result<crate::config::Credentials> {
+        self.celld
+            .credentials()
+            .get(app)
+            .with_context(|| format!("App {app} has no storage credentials issued yet"))
+    }
+
+    /// The App's Fleet as celld names it: `<bucket>/<prefix>`, in the App's
+    /// own bucket when it has one.
     fn fleet_bucket(&self, app: &str) -> String {
-        format!("{}/{app}", self.bucket_name)
+        let bucket = self.celld.credentials().bucket(app);
+        format!("{}/{app}", bucket.as_deref().unwrap_or(&self.bucket_name))
     }
 
     fn app_dir(&self, app: &str) -> PathBuf {
@@ -1784,6 +1839,7 @@ impl Supervisor {
             operator,
             data_dir,
             env: self.node_env(apps, app)?,
+            credentials: self.app_credentials(&app.name)?,
             sandbox,
             name: node,
         })?;
@@ -2157,6 +2213,8 @@ impl Entry {
                     .and_then(|node| env_setting(&node.env, celld::MAX_RSS_ENV)),
                 error: roll.error.clone(),
             }),
+            // Filled in by `Supervisor::with_service`, which holds them.
+            storage_credentials: None,
         }
     }
 }
@@ -2299,7 +2357,12 @@ mod port_tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Supervisor::new(
-            Celld::new(&config, PathBuf::from("celld"), credentials).unwrap(),
+            Celld::new(
+                &config,
+                PathBuf::from("celld"),
+                Arc::new(crate::storage::AppCredentials::new(&config, &credentials, None).unwrap()),
+            )
+            .unwrap(),
             bucket.clone(),
             config.bucket.clone(),
             config.data_dir.clone(),
@@ -2419,7 +2482,12 @@ mod cleanup_tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Arc::new(Supervisor::new(
-            Celld::new(&config, PathBuf::from("celld"), credentials).unwrap(),
+            Celld::new(
+                &config,
+                PathBuf::from("celld"),
+                Arc::new(crate::storage::AppCredentials::new(&config, &credentials, None).unwrap()),
+            )
+            .unwrap(),
             bucket.clone(),
             config.bucket.clone(),
             config.data_dir.clone(),

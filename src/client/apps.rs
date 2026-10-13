@@ -36,6 +36,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Issue an App new storage credentials, Roll it onto them, then revoke
+    /// its old ones.
+    RotateStorageCredentials {
+        name: String,
+        /// Print the App as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Permanently delete an App, its Prefix, and all its persistent data.
     Delete {
         name: String,
@@ -154,6 +162,18 @@ pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::
             })?;
             print_app(&body, json)
         }
+        Command::RotateStorageCredentials { name, json } => {
+            let path = format!("{}/storage-credentials/rotate", app_path(&name));
+            let body = request(socket, timeout, Method::POST, &path, None)
+                .await
+                .map_err(|error| match error.downcast_ref::<tokio::time::error::Elapsed>() {
+                    Some(_) => error.context(format!(
+                        "organismd may still be rotating the credentials; see `organismctl app show {name}` for its Roll, or raise --timeout-seconds above celld.rollTimeoutSeconds"
+                    )),
+                    None => error,
+                })?;
+            print_app(&body, json)
+        }
         Command::Delete { name, yes } => delete(socket, timeout, &name, yes).await,
     }
 }
@@ -223,6 +243,12 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
         if let Some(public) = &worker.public {
             fields.push(["PUBLIC HOSTNAMES".into(), public.hostnames.join(",")]);
             fields.push(["PUBLIC URLS".into(), public.urls.join(",")]);
+        }
+    }
+    if let Some(storage) = &app.storage_credentials {
+        fields.push(["STORAGE CREDENTIALS".into(), storage.state.clone()]);
+        if let Some(error) = &storage.error {
+            fields.push(["STORAGE CREDENTIALS ERROR".into(), error.clone()]);
         }
     }
     if let Some(error) = &app.start_error {

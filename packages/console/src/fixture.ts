@@ -264,6 +264,78 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
       },
     },
   ],
+  // A routed Mailer → Greeter → API App for exploring Worker focus.
+  sample: [
+    {
+      role: "member",
+      script: "organismsample-mailer-dev-p3rr66xq2k",
+      artifact: "5a5a5a5a6b6b6b6b",
+      config: {
+        r2_buckets: [{ binding: "Outbox", bucket_name: "organismsample-outbox-dev-9k2m" }],
+        queues: {
+          producers: [{ binding: "Jobs", queue: "organismsample-jobs-dev-355hfdmmilzsi2at" }],
+        },
+        triggers: { crons: ["*/30 * * * *"] },
+      },
+    },
+    {
+      role: "member",
+      script: "organismsample-greeter-dev-x81vq0fz3c",
+      artifact: "7c7c7c7c8d8d8d8d",
+      config: {
+        kv_namespaces: [{ binding: "Greetings", id: "OrganismSampleGreetings" }],
+        services: [{ binding: "Mailer", service: "organismsample-mailer-dev-p3rr66xq2k" }],
+        triggers: { crons: ["0 * * * *"] },
+      },
+    },
+    {
+      role: "anchor",
+      script: "organismsample-api-dev-omk2uz4mog",
+      artifact: "9e9e9e9eafafafaf",
+      config: {
+        d1_databases: [{ binding: "Db", database_name: "OrganismSampleDb" }],
+        r2_buckets: [
+          { binding: "Files", bucket_name: "organismsample-files-dev-4hq1" },
+          { binding: "Outbox", bucket_name: "organismsample-outbox-dev-9k2m" },
+        ],
+        kv_namespaces: [{ binding: "Cache", id: "OrganismSampleCache" }],
+        durable_objects: { bindings: [{ name: "Counter", class_name: "Counter" }] },
+        migrations: [{ tag: "class:Counter", new_sqlite_classes: ["Counter"] }],
+        queues: {
+          consumers: [
+            {
+              queue: "organismsample-jobs-dev-355hfdmmilzsi2at",
+              max_batch_size: 10,
+              dead_letter_queue: "organismsample-jobsdlq-dev-omk2uz4mog",
+            },
+            { queue: "organismsample-jobsdlq-dev-omk2uz4mog", max_batch_size: 10 },
+          ],
+        },
+        services: [{ binding: "Greeter", service: "organismsample-greeter-dev-x81vq0fz3c" }],
+        triggers: { crons: ["0 0 * * *"] },
+      },
+    },
+    {
+      role: "router",
+      script: "organism-router",
+      artifact: "abababab01010101",
+      config: {
+        services: [
+          { binding: "__ORGANISM_WORKER_0", service: "organismsample-api-dev-omk2uz4mog" },
+          { binding: "__ORGANISM_WORKER_1", service: "organismsample-greeter-dev-x81vq0fz3c" },
+        ],
+        vars: {
+          [ROUTES]: JSON.stringify({
+            primary: "__ORGANISM_WORKER_0",
+            services: { "sample-greeter": "__ORGANISM_WORKER_1" },
+            crons: {},
+            scheduled: {},
+          }),
+        },
+        triggers: { crons: ["*/30 * * * *", "0 * * * *", "0 0 * * *"] },
+      },
+    },
+  ],
   "jobs-2d9c": [
     {
       role: "member",
@@ -393,6 +465,10 @@ export const fixtureStatus = {
     app("jobs-2d9c", {
       version: "v8e6c4a20",
       nodes: [node("jobs-2d9c", 0, {}, { version: "v8e6c4a20" })],
+    }),
+    app("sample", {
+      version: "v2d289ca3",
+      nodes: [node("sample", 0, {}, { version: "v2d289ca3" })],
     }),
     app("scratch-e2b9", {
       version: null,

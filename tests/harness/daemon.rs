@@ -77,6 +77,8 @@ pub struct DaemonConfig {
     /// The data directory; unset gives each daemon a fresh one. Pin it
     /// across a restart to keep Node and tailnet state.
     pub data_dir: Option<PathBuf>,
+    /// The config's `storageCredentials` section; unset leaves it out.
+    pub storage_credentials: Option<Value>,
 }
 
 impl Default for DaemonConfig {
@@ -105,6 +107,7 @@ impl Default for DaemonConfig {
             sandbox_read_paths: Vec::new(),
             sandbox_api_apps: Vec::new(),
             data_dir: None,
+            storage_credentials: None,
         }
     }
 }
@@ -294,6 +297,9 @@ impl Harness {
         }
         if let Some(public) = &config.public {
             body["public"] = public.clone();
+        }
+        if let Some(storage) = &config.storage_credentials {
+            body["storageCredentials"] = storage.clone();
         }
         body["sandbox"] = json!({
             "mode": config.sandbox.clone().unwrap_or_else(super::sandbox_mode),

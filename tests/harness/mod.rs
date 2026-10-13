@@ -105,6 +105,15 @@ impl Harness {
     }
 }
 
+/// What [`TestBucket::allows`] asks of a key.
+#[derive(Clone, Copy, Debug)]
+pub enum KeyAccess {
+    Write,
+    Read,
+    List,
+    Delete,
+}
+
 /// A bucket owned by one test.
 #[derive(Debug)]
 pub struct TestBucket {
@@ -161,6 +170,102 @@ impl TestBucket {
             &format!("{MC_ALIAS}/{}/{prefix}/", self.name),
         ]);
         assert_success("mc mirror", &output);
+    }
+
+    /// A MinIO user named after this bucket, with MinIO's `readwrite`
+    /// policy: every bucket's objects, but no admin API. Removed when the
+    /// guard is dropped.
+    pub fn user_without_admin(&self) -> MinioUser {
+        let user = MinioUser {
+            access_key: format!("{}-rw", self.name),
+            secret_key: format!("{}-rw-secret", self.name),
+        };
+        let output = mc(&[
+            "admin",
+            "user",
+            "add",
+            MC_ALIAS,
+            &user.access_key,
+            &user.secret_key,
+        ]);
+        assert_success("mc admin user add", &output);
+        let output = mc(&[
+            "admin",
+            "policy",
+            "attach",
+            MC_ALIAS,
+            "readwrite",
+            "--user",
+            &user.access_key,
+        ]);
+        assert_success("mc admin policy attach", &output);
+        user
+    }
+
+    /// Every MinIO user organismd issued for this bucket, by access key,
+    /// with the resources its policy grants: those whose `organism-` policy
+    /// names the bucket.
+    pub fn scoped_users(&self) -> Vec<(String, Vec<String>)> {
+        let output = mc(&["admin", "user", "list", MC_ALIAS, "--json"]);
+        assert_success("mc admin user list", &output);
+        let users: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("mc prints JSON lines"))
+            .collect();
+        let arn = format!("arn:aws:s3:::{}", self.name);
+        let mut scoped = Vec::new();
+        for user in users {
+            let (Some(key), Some(policy)) =
+                (user["accessKey"].as_str(), user["policyName"].as_str())
+            else {
+                continue;
+            };
+            if !policy.starts_with("organism-") {
+                continue;
+            }
+            let output = mc(&["admin", "policy", "info", MC_ALIAS, policy, "--json"]);
+            // Another test's daemon may remove its user's policy, such as
+            // its startup check's, between the listing and now.
+            if String::from_utf8_lossy(&output.stdout).contains("XMinioAdminNoSuchPolicy") {
+                continue;
+            }
+            assert_success("mc admin policy info", &output);
+            let info: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("mc prints JSON");
+            let resources: Vec<String> = info["policyInfo"]["Policy"]["Statement"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|statement| {
+                    statement["Resource"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .filter_map(|resource| resource.as_str().map(str::to_string))
+                .collect();
+            if resources
+                .iter()
+                .any(|resource| resource == &arn || resource.starts_with(&format!("{arn}/")))
+            {
+                scoped.push((key.to_string(), resources));
+            }
+        }
+        scoped
+    }
+
+    /// What the key `access_key`/`secret_key`, such as one a Node holds,
+    /// may do with the object `key`, or, for [`KeyAccess::List`], under the
+    /// prefix `key/`: whether MinIO let it.
+    pub fn allows(&self, access_key: &str, secret_key: &str, access: KeyAccess, key: &str) -> bool {
+        let target = format!("{MC_ALIAS}/{}/{key}", self.name);
+        let output = match access {
+            KeyAccess::Write => mc_as(access_key, secret_key, &["pipe", &target], b"probe"),
+            KeyAccess::Read => mc_as(access_key, secret_key, &["cat", &target], b""),
+            KeyAccess::List => mc_as(access_key, secret_key, &["ls", &format!("{target}/")], b""),
+            KeyAccess::Delete => mc_as(access_key, secret_key, &["rm", &target], b""),
+        };
+        output.status.success()
     }
 
     /// Writes `body` to `key`, as another writer to the bucket would.
@@ -320,11 +425,19 @@ fn mc(args: &[&str]) -> Output {
 
 /// Runs `mc` like [`mc`], writing `input` to its stdin.
 fn mc_with_input(args: &[&str], input: &[u8]) -> Output {
-    let config_dir = tempfile::tempdir().expect("failed to create an mc config directory");
-    let host = format!(
-        "http://{}:{}@127.0.0.1:{}",
+    let (user, password) = (
         require_env("MINIO_ROOT_USER"),
         require_env("MINIO_ROOT_PASSWORD"),
+    );
+    mc_as(&user, &password, args, input)
+}
+
+/// Runs `mc` like [`mc_with_input`], with its `local` alias holding the
+/// key `access_key`/`secret_key` instead of MinIO's root credentials.
+fn mc_as(access_key: &str, secret_key: &str, args: &[&str], input: &[u8]) -> Output {
+    let config_dir = tempfile::tempdir().expect("failed to create an mc config directory");
+    let host = format!(
+        "http://{access_key}:{secret_key}@127.0.0.1:{}",
         require_env("MINIO_PORT"),
     );
     let mut child = Command::new("mc")
@@ -343,6 +456,18 @@ fn mc_with_input(args: &[&str], input: &[u8]) -> Output {
         .write_all(input)
         .expect("write to mc stdin");
     child.wait_with_output().expect("wait for mc")
+}
+
+/// A MinIO user a test created, removed when dropped.
+pub struct MinioUser {
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl Drop for MinioUser {
+    fn drop(&mut self) {
+        let _ = mc(&["admin", "user", "remove", MC_ALIAS, &self.access_key]);
+    }
 }
 
 fn assert_success(what: &str, output: &Output) {

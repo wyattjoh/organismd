@@ -24,6 +24,7 @@ use tokio::sync::watch;
 use crate::config::{Config, Credentials};
 use crate::log::{log_line, pass_through};
 use crate::sandbox::landlock::Ruleset;
+use crate::storage::AppCredentials;
 
 mod container_env;
 mod process_group;
@@ -336,7 +337,8 @@ pub struct Celld {
     program: PathBuf,
     endpoint: Option<String>,
     region: String,
-    credentials: Credentials,
+    /// The bucket credentials each App's celld processes hold.
+    credentials: Arc<AppCredentials>,
     /// The bound on a draining Node, set on every Node.
     shutdown_ms: u64,
     stop_grace: Duration,
@@ -360,6 +362,8 @@ pub struct NodeSpec {
     pub data_dir: PathBuf,
     /// The App's own environment for the Node, on top of what organism sets.
     pub env: Vec<(String, String)>,
+    /// The bucket credentials the Node holds: its App's.
+    pub credentials: Credentials,
     /// The Node's Landlock ruleset, which it enforces on itself before it
     /// execs celld; `None` runs it unconfined (`sandbox.mode` `none`).
     pub sandbox: Option<Ruleset>,
@@ -369,7 +373,7 @@ impl Celld {
     pub fn new(
         config: &Config,
         program: PathBuf,
-        credentials: Credentials,
+        credentials: Arc<AppCredentials>,
     ) -> anyhow::Result<Self> {
         let shutdown_ms = match std::env::var("CELLD_SHUTDOWN_TOTAL_MS") {
             Ok(value) => value
@@ -389,15 +393,25 @@ impl Celld {
         })
     }
 
+    /// The bucket credentials each App's celld processes hold.
+    pub fn credentials(&self) -> &AppCredentials {
+        &self.credentials
+    }
+
     /// celld's absolute path, which every celld process runs.
     pub fn program(&self) -> &Path {
         &self.program
     }
 
     /// Runs `celld deploy --json` on the project in `project`, writing a new
-    /// Deployment into the Fleet `bucket` (`<bucket>/<app>`), and returns its
-    /// Version.
-    pub async fn deploy(&self, project: &Path, bucket: &str) -> anyhow::Result<String> {
+    /// Deployment into the Fleet `bucket` (`<bucket>/<app>`) with its App's
+    /// `credentials`, and returns its Version.
+    pub async fn deploy(
+        &self,
+        project: &Path,
+        bucket: &str,
+        credentials: &Credentials,
+    ) -> anyhow::Result<String> {
         let mut command = celld_command(&self.program);
         command.arg("deploy").arg(project).args([
             "--bucket",
@@ -410,7 +424,7 @@ impl Celld {
             command.args(["--endpoint", endpoint]);
         }
         command
-            .envs(self.credentials.env())
+            .envs(credentials.env())
             .envs(self.containers.deploy.iter().cloned())
             .stdin(Stdio::null());
         // Its own process group, so a timeout or a cancelled Commit also
@@ -446,13 +460,19 @@ impl Celld {
     }
 
     /// Starts `celld <args>` against one Fleet, `<bucket>/<app>`, with its
-    /// output piped. The process leads its own process group and is killed
-    /// if the returned child is dropped before it exits.
-    pub fn operator(&self, bucket: &str, args: &[String]) -> anyhow::Result<Child> {
+    /// App's `credentials` and its output piped. The process leads its own
+    /// process group and is killed if the returned child is dropped before
+    /// it exits.
+    pub fn operator(
+        &self,
+        bucket: &str,
+        args: &[String],
+        credentials: &Credentials,
+    ) -> anyhow::Result<Child> {
         let mut command = celld_command(&self.program);
         command
             .args(args)
-            .envs(self.credentials.env())
+            .envs(credentials.env())
             .env("CELLD_BUCKET", bucket)
             .env("AWS_REGION", &self.region)
             // `diagnose` bind-checks the listeners a Node would use. Nodes
@@ -504,7 +524,7 @@ impl Celld {
         command
             .envs(spec.env.iter().map(|(key, value)| (key, value)))
             .envs(self.containers.node.iter().cloned())
-            .envs(self.credentials.env())
+            .envs(spec.credentials.env())
             .env("CELLD_WATCH", &watch_dir)
             .env("CELLD_NODE", &spec.id)
             .env("CELLD_ASSET_CACHE_DIR", &asset_cache)

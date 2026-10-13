@@ -27,7 +27,7 @@ import {
   StatusDot,
   Tag,
 } from "./ui/ui.tsx";
-import { BindingsStrip } from "./bindings-strip.tsx";
+import { WorkerOverview } from "./worker-overview.tsx";
 import { configNotice, useAppWorkers, useStatus } from "./data.ts";
 
 type Section = "overview" | "apps";
@@ -61,7 +61,9 @@ export const Console = () => {
       selected={search.app}
       updatedAt={status.dataUpdatedAt}
       connected={status.connected}
-      onSelect={(app) => navigate({ search: { app }, replace: true })}
+      onSelect={(app) =>
+        navigate({ search: (prev) => ({ ...prev, app, worker: undefined }), replace: true })
+      }
     />
   );
 };
@@ -322,6 +324,8 @@ const Row = ({ label, children }: { label: string; children: ReactNode }) => (
 );
 
 const AppOverview = ({ app }: { app: AppStatus }) => {
+  const search = useSearch({ from: "/" });
+  const navigate = useNavigate({ from: "/" });
   const workers = useAppWorkers(app);
   return (
     <div className="flex flex-col gap-5">
@@ -336,7 +340,14 @@ const AppOverview = ({ app }: { app: AppStatus }) => {
           </pre>
         </div>
       )}
-      <BindingsStrip app={app} workers={workers} />
+      <WorkerOverview
+        app={app}
+        workers={workers}
+        worker={search.worker}
+        onSelectWorker={(worker) =>
+          navigate({ search: (prev) => ({ ...prev, worker }), replace: true })
+        }
+      />
       <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
         <Row label="Version">
           <span className="font-mono text-[13px]">{version(app.version)}</span>

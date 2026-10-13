@@ -9,6 +9,7 @@ use super::{AppView, Supervisor};
 use crate::celld::Node;
 use crate::public::PublicView;
 use crate::sandbox::SandboxView;
+use crate::storage::StorageView;
 use crate::tailscale::TailscaleView;
 
 #[derive(Serialize)]
@@ -23,6 +24,8 @@ pub struct Status {
     pub public: PublicView,
     /// How every Node is confined.
     pub sandbox: SandboxView,
+    /// Which bucket credentials Apps hold: the mode and its backend.
+    pub storage_credentials: StorageView,
 }
 
 #[derive(Serialize)]
@@ -96,6 +99,7 @@ impl Supervisor {
                 None => PublicView::disabled(),
             },
             sandbox: self.sandbox_view,
+            storage_credentials: self.celld.credentials().view(),
         }
     }
 }

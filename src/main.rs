@@ -14,6 +14,7 @@ mod registry;
 mod sandbox;
 mod secrets;
 mod state;
+mod storage;
 mod supervisor;
 mod tailscale;
 mod token;

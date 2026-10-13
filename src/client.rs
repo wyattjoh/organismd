@@ -24,6 +24,24 @@ struct Status {
     #[serde(default)]
     public: Option<Public>,
     sandbox: Option<Sandbox>,
+    #[serde(default)]
+    storage_credentials: Option<Storage>,
+}
+
+/// Which bucket credentials Apps hold.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Storage {
+    mode: String,
+    backend: Option<String>,
+}
+
+/// Where an App's storage credentials stand.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppStorage {
+    state: String,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +90,8 @@ struct App {
     converged: bool,
     nodes: Vec<Node>,
     roll: Option<Roll>,
+    #[serde(default)]
+    storage_credentials: Option<AppStorage>,
 }
 
 /// One Worker of an App's last Commit, and where it is exposed.
@@ -306,12 +326,23 @@ fn render(status: &Status) -> String {
         .as_ref()
         .map(render_sandbox)
         .unwrap_or_default();
+    let storage = status
+        .storage_credentials
+        .as_ref()
+        .map(render_storage)
+        .unwrap_or_default();
     if status.apps.is_empty() {
-        return ["No Apps.\n".to_string(), sandbox, tailscale, public]
-            .into_iter()
-            .filter(|section| !section.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        return [
+            "No Apps.\n".to_string(),
+            sandbox,
+            storage,
+            tailscale,
+            public,
+        ]
+        .into_iter()
+        .filter(|section| !section.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     }
     let mut apps = vec![["APP", "VERSION", "CONVERGED"].map(String::from)];
     for app in &status.apps {
@@ -348,6 +379,7 @@ fn render(status: &Status) -> String {
         errors,
         cleanup,
         sandbox,
+        storage,
         tailscale,
         public,
     ]
@@ -402,6 +434,16 @@ fn render_public(public: &Public) -> String {
         }
     }
     text
+}
+
+/// Which bucket credentials Apps hold, with a warning when they hold
+/// organismd's own.
+fn render_storage(storage: &Storage) -> String {
+    match (storage.mode.as_str(), &storage.backend) {
+        ("shared", _) => "Storage credentials: shared (warning: every App holds organismd's own bucket credentials)\n".to_string(),
+        (mode, Some(backend)) => format!("Storage credentials: {mode} ({backend})\n"),
+        (mode, None) => format!("Storage credentials: {mode}\n"),
+    }
 }
 
 /// How every Node is confined, with a warning when it isn't.
@@ -513,6 +555,13 @@ fn node_errors(apps: &[App]) -> String {
                 .map(|error| format!("{}: start failed: {error}\n", app.name));
             let rollback = (app.rollback_error.as_ref())
                 .map(|error| format!("{}: rollback failed: {error}\n", app.name));
+            let storage = (app.storage_credentials.as_ref()).and_then(|storage| {
+                let error = storage.error.as_ref()?;
+                Some(format!(
+                    "{}: storage credentials {}: {error}\n",
+                    app.name, storage.state
+                ))
+            });
             let roll = app.roll.as_ref().map(|roll| match roll.state.as_str() {
                 "rolling" => {
                     let over = (roll.overcommit_mb)
@@ -530,6 +579,7 @@ fn node_errors(apps: &[App]) -> String {
             start
                 .into_iter()
                 .chain(rollback)
+                .chain(storage)
                 .chain(roll)
                 .chain(app.nodes.iter().filter_map(move |node| {
                     let error = node.error.as_ref()?;
