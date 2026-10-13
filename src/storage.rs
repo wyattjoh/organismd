@@ -24,6 +24,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::bucket::Bucket;
 use crate::config::{Config, Credentials, StorageBackend, StorageCredentialsConfig, StorageMode};
+use crate::secrets::Sealer;
 use crate::token;
 
 /// Issues, proves and revokes the credentials an App's celld processes hold.
@@ -244,7 +245,7 @@ impl AppCredentials {
     pub fn new(
         config: &Config,
         own: &Credentials,
-        identity: Option<&age::x25519::Identity>,
+        sealer: Option<&Sealer>,
     ) -> anyhow::Result<Self> {
         let settings = config.storage();
         // `Config::validate` refuses every other pairing.
@@ -281,7 +282,7 @@ impl AppCredentials {
         let vault = match settings.mode {
             StorageMode::Shared => None,
             _ => Some(Vault {
-                identity: identity
+                sealer: sealer
                     .expect(
                         "Config::validate refuses issued credentials without the secrets section",
                     )
@@ -614,7 +615,7 @@ impl AppCredentials {
 /// secrets, after revoking them, and keyed by incarnation, so an App
 /// created again under the name never reuses them.
 struct Vault {
-    identity: age::x25519::Identity,
+    sealer: Sealer,
     bucket: Option<Bucket>,
 }
 
@@ -640,7 +641,7 @@ impl Vault {
         let Some(ciphertext) = self.bucket()?.get(&Self::key(app, created)).await? else {
             return Ok(None);
         };
-        let plaintext = age::decrypt(&self.identity, &ciphertext)
+        let plaintext = (self.sealer.open(&ciphertext))
             .with_context(|| format!("decrypt App {app}'s storage credentials"))?;
         let stored: Stored = serde_json::from_slice(&plaintext)
             .with_context(|| format!("read App {app}'s decrypted storage credentials"))?;
@@ -663,7 +664,7 @@ impl Vault {
             access_key_id: credentials.access_key_id.clone(),
             secret_access_key: credentials.secret_access_key.clone(),
         };
-        let ciphertext = age::encrypt(&self.identity.to_public(), &serde_json::to_vec(&stored)?)
+        let ciphertext = (self.sealer.seal(&serde_json::to_vec(&stored)?))
             .with_context(|| format!("encrypt App {app}'s storage credentials"))?;
         self.bucket()?
             .put(&Self::key(app, created), ciphertext)

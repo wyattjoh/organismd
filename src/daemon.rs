@@ -79,12 +79,12 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         ),
     }
     let credentials = Credentials::from_env()?;
-    let identity = config
+    let sealer = config
         .secrets
         .as_ref()
-        .map(secrets::load_identity)
+        .map(|settings| secrets::load_identity(settings).map(secrets::Sealer::new))
         .transpose()?;
-    let app_credentials = AppCredentials::new(&config, &credentials, identity.as_ref())?;
+    let app_credentials = AppCredentials::new(&config, &credentials, sealer.as_ref())?;
     match &config.storage_credentials {
         None => eprintln!(
             "organismd: storageCredentials is unset, so every App's Nodes hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state; set storageCredentials.mode to \"prefix\", or to \"shared\" to keep this"
@@ -135,7 +135,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         sandbox: sandbox_view,
         tailscaled,
         public,
-        identity,
+        sealer,
     };
     let served = serve(
         &config,
@@ -159,7 +159,8 @@ struct Checked {
     sandbox: SandboxView,
     tailscaled: Option<Arc<Tailscaled>>,
     public: Option<Arc<Public>>,
-    identity: Option<age::x25519::Identity>,
+    /// The secrets identity, when the config has a `secrets` section.
+    sealer: Option<secrets::Sealer>,
 }
 
 /// Runs the Organism while organismd holds the Bucket lease. The moment the
@@ -178,7 +179,7 @@ async fn serve(
         sandbox: sandbox_view,
         tailscaled,
         public,
-        identity,
+        sealer,
     } = checked;
     let fence = lease.fence();
     let admin_token = config::api_token_from_env();
@@ -207,12 +208,12 @@ async fn serve(
     let listener = bind_socket(&config.api.socket)?;
     let registry = Registry::new(bucket.clone());
     let bucket_for_tokens = bucket.clone();
-    let stacks = Arc::new(Stacks::new(bucket.clone()));
+    let stacks = Arc::new(Stacks::new(bucket.clone(), sealer.clone()));
     let origin = match &broker_listener {
         Some(listener) => Some(format!("http://{}", listener.local_addr()?)),
         None => None,
     };
-    let secrets = Arc::new(Broker::new(bucket.clone(), identity, origin));
+    let secrets = Arc::new(Broker::new(bucket.clone(), sealer, origin));
     // As bound, so a kernel-picked port counts too.
     let reserved = (remote.iter())
         .chain(&broker_listener)
@@ -250,7 +251,8 @@ async fn serve(
         .with_sandbox(sandbox, sandbox_view)
         .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
         .with_tailscale(tailscaled.clone())
-        .with_public(public.clone()),
+        .with_public(public.clone())
+        .with_state_reseal(stacks.resealing()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.
     // Its Apps' services proxy straight to their Nodes.
@@ -309,11 +311,28 @@ async fn serve(
         storage::check_existing_apps(config.storage().mode, &existing)?;
         credentials.check().await?;
         lease.check()?;
+        let managers: Vec<_> = (records.iter())
+            .filter(|record| !record.deleted)
+            .filter_map(|record| Some((record.app.name.clone(), record.managed_by.clone()?)))
+            .collect();
         tokio::select! {
             _ = supervisor.restore(records) => {}
             _ = fence.cancelled() => {}
         }
         lease.check()?;
+        // Seals State written before Redacted values were sealed, in the
+        // background so a large journal doesn't hold up the API; its
+        // writes are fenced like every other.
+        let resealing = tokio::spawn({
+            let stacks = stacks.clone();
+            let fence = fence.clone();
+            async move {
+                tokio::select! {
+                    () = stacks.reseal(managers) => {}
+                    () = fence.cancelled() => {}
+                }
+            }
+        });
         println!(
             "organismd: celld {} on bucket {}, API on {}",
             config.celld.version,
@@ -373,6 +392,7 @@ async fn serve(
             () = abandon => Ok(()),
         };
         health_checks.abort();
+        resealing.abort();
         served
     }
     .await;

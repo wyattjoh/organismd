@@ -32,6 +32,14 @@
 //! stack's stage writes and lease acquisitions. Lease record transitions and
 //! State-root commits use conditional writes and fresh nonces, so an old
 //! commit CAS cannot succeed again after lease handoff or identical payloads.
+//!
+//! Every sensitive subtree of a value (a Redacted value, a secret binding
+//! item) is sealed with the secrets identity before any of these objects is
+//! written, and opened before the API answers ([`seal`], ADR 0017); the
+//! [`reseal`] pass seals State written before that, in place.
+
+mod reseal;
+pub mod seal;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -46,10 +54,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{RwLock, watch};
 
+pub use self::reseal::{Reseal, ResealView};
 use crate::access::{self, Scope};
 use crate::app::ManagedBy;
 use crate::bucket::{self, Bucket};
 use crate::lease::now_ms;
+use crate::secrets::{self, Sealer};
 use crate::supervisor::Error;
 use crate::token::{self, same_secret};
 
@@ -188,6 +198,11 @@ pub struct Grant {
 pub struct Stacks {
     /// Fenced by the Bucket lease; every write runs under its fence.
     bucket: Bucket,
+    /// Seals Redacted values before they are stored; `None` without a
+    /// secrets identity, when a write carrying one is refused.
+    sealer: Option<Sealer>,
+    /// The reseal pass's progress and rotation report.
+    reseal: Arc<Reseal>,
     leases: Mutex<HashMap<(String, String), Arc<StageLease>>>,
     /// Per stack: held shared by its stage writes and lease acquisitions,
     /// and exclusively by a whole-stack delete through its lease scan and
@@ -196,12 +211,78 @@ pub struct Stacks {
 }
 
 impl Stacks {
-    pub fn new(bucket: Bucket) -> Self {
+    pub fn new(bucket: Bucket, sealer: Option<Sealer>) -> Self {
         Self {
             bucket,
+            reseal: Arc::new(Reseal::new(sealer.as_ref())),
+            sealer,
             leases: Mutex::default(),
             gates: Mutex::default(),
         }
+    }
+
+    /// The reseal pass's progress and report, for status.
+    pub fn resealing(&self) -> Arc<Reseal> {
+        self.reseal.clone()
+    }
+
+    /// The key a deploy holding the stage's live Stack lease keys its
+    /// secrets digests with (an HMAC rather than a bare hash, so a digest
+    /// stored in State reveals nothing about a low-entropy secret), derived
+    /// from the secrets identity for that stack and stage alone, so it is
+    /// never stored and differs between stacks. Hex.
+    pub async fn digest_key(
+        &self,
+        stack: &str,
+        stage: &str,
+        token: Option<&str>,
+    ) -> Result<String, Error> {
+        let Some(sealer) = &self.sealer else {
+            return Err(Error::Conflict(secrets::not_configured()));
+        };
+        self.fenced(stack, stage, token, "the digest key was read", async {
+            Ok(())
+        })
+        .await?;
+        let purpose = format!("organism secrets digest v1\0{stack}\0{stage}");
+        Ok(token::hex(&sealer.derive(purpose.as_bytes())))
+    }
+
+    /// `value` as it is stored at `path`: every Redacted value sealed.
+    /// Refuses a value holding the envelope key, and, without a secrets
+    /// identity, one holding a Redacted value, which would otherwise be
+    /// stored in plaintext.
+    fn sealed(&self, path: &Path, value: &Value) -> Result<Value, Error> {
+        let key = state_key(path);
+        if seal::reserved(value) {
+            return Err(Error::Invalid(format!(
+                "a State value may not hold the key {}, which only organismd writes",
+                seal::SEALED
+            )));
+        }
+        let mut sealed = value.clone();
+        match &self.sealer {
+            Some(sealer) => {
+                seal::seal(scope(path, &key), &mut sealed, sealer, &mut Vec::new())
+                    .map_err(Error::Internal)?;
+            }
+            None if seal::unsealed(&sealed) => {
+                return Err(Error::Conflict(format!(
+                    "the State value holds a Redacted value, which organismd stores only sealed with the secret broker's identity, and {}",
+                    secrets::not_configured()
+                )));
+            }
+            None => {}
+        }
+        Ok(sealed)
+    }
+
+    /// Seals what can be sealed of a value about to be stored for `scope`.
+    fn seal_stored(&self, scope: seal::Scope, value: &mut Value) -> anyhow::Result<()> {
+        if let Some(sealer) = &self.sealer {
+            seal::seal(scope, value, sealer, &mut Vec::new())?;
+        }
+        Ok(())
     }
 
     pub async fn stacks(&self) -> Result<Vec<String>, Error> {
@@ -315,11 +396,12 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
+        let value = self.sealed(&path, value)?;
         self.write(
             stack,
             stage,
             token,
-            self.commit_state(stack, stage, &path, token, Some(value)),
+            self.commit_state(stack, stage, &path, token, Some(&value)),
         )
         .await
     }
@@ -354,11 +436,12 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = output(stack, stage)?;
+        let value = self.sealed(&path, value)?;
         self.write(
             stack,
             stage,
             token,
-            self.commit_state(stack, stage, &path, token, Some(value)),
+            self.commit_state(stack, stage, &path, token, Some(&value)),
         )
         .await
     }
@@ -856,10 +939,13 @@ impl Stacks {
         if self.bucket.store().head(&marker).await.is_ok() {
             return Ok(());
         }
-        let value = self.read_raw(path).await.map_err(|error| match error {
+        let mut value = self.read_raw(path).await.map_err(|error| match error {
             Error::Internal(error) => error,
             _ => anyhow::anyhow!("read the State baseline"),
         })?;
+        if let Some(value) = &mut value {
+            self.seal_stored(scope(path, &state_key(path)), value)?;
+        }
         let body = serde_json::to_vec(&StateValue::new(value))?;
         let created = (self.bucket)
             .put_conditional(&marker, body, PutMode::Create)
@@ -966,6 +1052,11 @@ impl Stacks {
                     .values
                     .insert(key.clone(), StateValue::new(value.cloned()));
             }
+            // Seals what an older, unsealed snapshot carried over.
+            let stage_root = journal_path(stack, stage, "");
+            for (key, entry) in &mut snapshot.values {
+                self.seal_stored(scope(&stage_root, key), &mut entry.value)?;
+            }
             let id = new_token()?;
             let bytes = serde_json::to_vec(&snapshot)?;
             self.bucket
@@ -983,6 +1074,9 @@ impl Stacks {
             match result {
                 Ok(written) => {
                     replace_if_version(&lease, &version, Known::Held(next, written));
+                    if key != STAGE_TOMBSTONE {
+                        self.rotated(stack, stage, &snapshot).await;
+                    }
                     return Ok(());
                 }
                 Err(error) if bucket::lost_race(&error) => {
@@ -1061,14 +1155,19 @@ impl Stacks {
 
     /// The value at `path` in `snapshot`, falling back to its baseline or
     /// raw State only for a key the snapshot never touched before a clear.
+    /// Sealed values come back opened.
     async fn resolve(&self, snapshot: &StateSnapshot, path: &Path) -> Result<Option<Value>, Error> {
-        if let Some(value) = snapshot.values.get(&state_key(path)) {
-            return Ok(value.clone().into_value());
-        }
-        if snapshot.cleared {
+        let key = state_key(path);
+        let value = match snapshot.values.get(&key) {
+            Some(value) => value.clone().into_value(),
+            None if snapshot.cleared => None,
+            None => self.read_fallback(path).await?,
+        };
+        let Some(mut value) = value else {
             return Ok(None);
-        }
-        self.read_fallback(path).await
+        };
+        seal::open(scope(path, &key), &mut value, self.sealer.as_ref()).map_err(Error::Internal)?;
+        Ok(Some(value))
     }
 
     async fn read_fallback(&self, path: &Path) -> Result<Option<Value>, Error> {
@@ -1372,6 +1471,17 @@ fn state_key(path: &Path) -> String {
         .skip(4)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// The scope a value at `key` of the stage `path` lies in (a State,
+/// baseline or journal path), its stack and stage as their encoded segments.
+fn scope<'a>(path: &'a Path, key: &'a str) -> seal::Scope<'a> {
+    let mut segments = path.as_ref().split('/').skip(2);
+    seal::Scope {
+        stack: segments.next().unwrap_or_default(),
+        stage: segments.next().unwrap_or_default(),
+        key,
+    }
 }
 
 fn journal_path(stack: &str, stage: &str, id: &str) -> Path {

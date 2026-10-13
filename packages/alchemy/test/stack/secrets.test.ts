@@ -1,5 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  allKeys,
+  api,
   DEPLOY_TIMEOUT,
   fixture,
   appFor,
@@ -35,14 +37,48 @@ const source = (apiKey: string, stateOptions: string | undefined = undefined) =>
   });
 
 /**
- * Every object key the Organism's bucket holds for the App: its Prefix, its
- * Brokered secrets, and every staged Artifact.
+ * Every object key in the Organism's whole bucket that holds one of
+ * `secrets`: every App's Prefix, the Brokered secrets, every staged
+ * Artifact, and the Alchemy State organismd keeps under `_organism/state*`.
  */
-const objectsOf = async (app: string) => [
-  ...(await keys(app)),
-  ...(await keys(`_organism/secrets/${app}`)),
-  ...(await keys("_organism/artifacts")),
-];
+const holding = async (...secrets: string[]) => {
+  const found: string[] = [];
+  for (const key of await allKeys()) {
+    const content = await read(key);
+    if (secrets.some((secret) => content.includes(secret))) {
+      found.push(key);
+    }
+  }
+  return found;
+};
+
+/**
+ * Where, and in which shape, `value` holds a Redacted value or a secret
+ * binding item, as `path: shape` lines.
+ */
+const redactedShapes = (value: unknown, path = "$"): string[] => {
+  if (Array.isArray(value)) {
+    return value.flatMap((item, index) => redactedShapes(item, `${path}[${index}]`));
+  }
+  if (typeof value !== "object" || value === null) {
+    return [];
+  }
+  const object = value as Record<string, unknown>;
+  if (Object.keys(object).length === 1 && "__redacted__" in object) {
+    return [`${path}: __redacted__`];
+  }
+  if (object._tag === "Redacted") {
+    return [`${path}: _tag Redacted`];
+  }
+  const own =
+    object.type === "secret_text" || object.type === "secret_key"
+      ? [`${path}: ${object.type}`]
+      : [];
+  return [
+    ...own,
+    ...Object.entries(object).flatMap(([key, inner]) => redactedShapes(inner, `${path}.${key}`)),
+  ];
+};
 
 describe("a Worker with Brokered secrets and json env values", () => {
   const first = `sk-live-${unique("first")}`;
@@ -65,9 +101,24 @@ describe("a Worker with Brokered secrets and json env values", () => {
       expect(await serve(shop.stage, "/secret")).toEqual({ status: 200, body: first });
       expect(await serve(shop.stage, "/do")).toEqual({ status: 200, body: `vault ${first} 3` });
       expect(await serve(shop.stage, "/do-rpc")).toEqual({ status: 200, body: first });
+      expect(await holding(first)).toEqual([]);
     },
     DEPLOY_TIMEOUT,
   );
+
+  test("reads its Worker's State row back with every Redacted value intact", async () => {
+    // organismd seals these in the bucket and opens them for the State API.
+    const { body: row } = await api(
+      "GET",
+      `/state/stacks/OrganismTest/stages/${shop.stage}/resources/Api`,
+    );
+    const shapes = redactedShapes(row);
+    console.log(`Redacted shapes in the Worker's State row:\n${shapes.join("\n")}`);
+    expect(shapes).toContain("$.props.env.API_KEY: __redacted__");
+    expect(shapes).toContain("$.attr.secrets: __redacted__");
+    expect(row.props.env.API_KEY).toEqual({ __redacted__: first });
+    expect(row.attr.secrets).toEqual({ __redacted__: { API_KEY: first } });
+  });
 
   test("sees the json value parsed in its handler", async () => {
     const response = await serve(shop.stage, "/json");
@@ -98,18 +149,17 @@ describe("a Worker with Brokered secrets and json env values", () => {
   );
 
   test("writes no secret in plaintext to the bucket", async () => {
-    const objects = await objectsOf(name);
+    const objects = await allKeys();
     expect(objects.some((key) => key.startsWith(`${name}/`))).toBe(true);
     expect(
       objects.some(
         (key) => key.startsWith(`_organism/secrets/${name}/`) && key.endsWith("/secrets.age"),
       ),
     ).toBe(true);
-    for (const key of objects) {
-      const content = await read(key);
-      expect(content).not.toContain(first);
-      expect(content).not.toContain(rotated);
-    }
+    expect(
+      objects.some((key) => key.startsWith(`_organism/state-journal/OrganismTest/${shop.stage}/`)),
+    ).toBe(true);
+    expect(await holding(first, rotated)).toEqual([]);
   });
 });
 
@@ -182,10 +232,8 @@ export default Alchemy.Stack(
       expectSuccess("alchemy deploy", await shop.deploy({ ORGANISM_TEST_API_KEY: secret }));
       expect(await serve(shop.stage, "/")).toEqual({ status: 200, body: secret });
       expect(await serve(shop.stage, "/do")).toEqual({ status: 200, body: `keeper ${secret}` });
-      const app = await appFor(shop.stage);
-      for (const key of await objectsOf(app!.name)) {
-        expect(await read(key)).not.toContain(secret);
-      }
+      expect(await appFor(shop.stage)).toBeDefined();
+      expect(await holding(secret)).toEqual([]);
     },
     DEPLOY_TIMEOUT,
   );

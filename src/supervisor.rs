@@ -129,6 +129,8 @@ pub struct Supervisor {
     sandbox_view: SandboxView,
     /// The config's `public` section, when Apps may have public hostnames.
     public: Option<Arc<Public>>,
+    /// The State reseal pass and its rotation report, for status.
+    reseal: Option<Arc<crate::state::Reseal>>,
 }
 
 /// A tombstone remains delete-only after cleanup fails. If its write or
@@ -390,6 +392,7 @@ impl Supervisor {
                 abi: None,
             },
             public: None,
+            reseal: None,
         }
     }
 
@@ -452,6 +455,12 @@ impl Supervisor {
 
     /// Lets Apps ask for a public hostname under the endpoint's domains,
     /// and routes each to its Node through it.
+    /// Reports the State reseal pass and its rotation report in status.
+    pub fn with_state_reseal(mut self, reseal: Arc<crate::state::Reseal>) -> Self {
+        self.reseal = Some(reseal);
+        self
+    }
+
     pub fn with_public(mut self, public: Option<Arc<Public>>) -> Self {
         if let Some(public) = &public {
             public.notify(self.changed.clone());

@@ -325,6 +325,12 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
         "/state/stacks/{stack}/stages/{stage}/lease",
         Reach::Deployers,
     ),
+    // Only under the stage's live Stack lease, inside the Scope (ADR 0017).
+    (
+        "GET",
+        "/state/stacks/{stack}/stages/{stage}/digest-key",
+        Reach::Deployers,
+    ),
     ("POST", "/api-tokens", Reach::Admins),
     ("GET", "/api-tokens", Reach::Admins),
     ("DELETE", "/api-tokens/{id}", Reach::Admins),
