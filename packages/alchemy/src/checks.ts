@@ -250,6 +250,15 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
 };
 
 /**
+ * The legacy App's actual primary script and the Worker name its state recorded.
+ * Only a same-stack/stage legacy primary state lookup may supply this evidence.
+ */
+export type LegacyPrimaryAlias = {
+  appName: string;
+  primaryWorkerName: string;
+};
+
+/**
  * Why a deployed Worker's pinned `name` may not change to `pinned`, or
  * `undefined` when it may. Its Durable Object namespaces are keyed by its
  * script name, so a rename would move its data to a new script. A Worker
@@ -257,15 +266,32 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
  * another resource's output isn't refused here.
  *
  * @param pinned - The Worker's pinned `name`, if any.
- * @param current - The script name the Worker is deployed under, if any.
+ * @param current - The script name recorded for the Worker, if any.
+ * @param legacyPrimary - Verified legacy-primary alias evidence, if any.
  * @returns The refusal's message, or `undefined`.
  */
-export const pinnedNameRefusal = (pinned: unknown, current: string | undefined) => {
+export const pinnedNameRefusal = (
+  pinned: unknown,
+  current: string | undefined,
+  legacyPrimary: LegacyPrimaryAlias | undefined = undefined,
+) => {
   if (
     current === undefined ||
     pinned === undefined ||
     !isResolved(pinned) ||
     (pinned as string) === current
+  ) {
+    return undefined;
+  }
+  // The legacy daemon already deployed its primary under the App's name;
+  // matching that alias preserves namespaces rather than renaming them.
+  if (
+    typeof current === "string" &&
+    current.length > 0 &&
+    typeof pinned === "string" &&
+    isScriptName(pinned) &&
+    legacyPrimary?.appName === pinned &&
+    legacyPrimary.primaryWorkerName === current
   ) {
     return undefined;
   }

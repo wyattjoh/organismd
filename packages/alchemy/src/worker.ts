@@ -69,6 +69,7 @@ import {
   type Root,
 } from "./component.ts";
 import { componentOf, readRecordedWorkers, recordedAppsOf, recordedWorkersOf } from "./graph.ts";
+import { legacyPrimaryAlias } from "./legacy.ts";
 import { defaultScriptName } from "./name.ts";
 import { tagsRefusal } from "./settings.ts";
 import {
@@ -698,7 +699,14 @@ export const WorkerLive = () =>
         // The plan checked these already; nothing unsupported is staged
         // even if a binding changed after planning.
         yield* validate(fqn, props, rows, name, classesOf(output));
-        yield* refuseIf(fqn, pinnedNameRefusal(props.name, output?.workerName));
+        yield* refuseIf(
+          fqn,
+          pinnedNameRefusal(
+            props.name,
+            output?.workerName,
+            yield* legacyPrimaryAlias(fqn, props.name, output?.workerName),
+          ),
+        );
         yield* validateUrls(fqn, props, rows);
         const secrets = workerEnv(props.env, rows, undefined).secrets;
         const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
@@ -861,7 +869,14 @@ export const WorkerLive = () =>
           yield* refuseUnsupported();
           // Before the resolution check below, which a pin waiting on another
           // resource's output doesn't pass.
-          yield* refuseIf(fqn, pinnedNameRefusal((news as Props).name, output?.workerName));
+          yield* refuseIf(
+            fqn,
+            pinnedNameRefusal(
+              (news as Props).name,
+              output?.workerName,
+              yield* legacyPrimaryAlias(fqn, (news as Props).name, output?.workerName),
+            ),
+          );
           const rows = newBindings as BindingRow[];
           // A `Worker.URL` or a resource in `env` is an Effect the plan never
           // resolves; its binding data carries it.

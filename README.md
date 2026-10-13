@@ -353,7 +353,9 @@ A deployed Worker never moves to another App, whose Prefix doesn't hold its data
    | `public: { hostname }` | `domain: hostname` (`public: {}` used `<app>.<first domain>`: name it explicitly) |
    | `workerServices` | implicit: every Worker with `workersDev` on (the default) has a service named after its script; set `workersDev: false` on the ones that had none |
 
-4. Run `alchemy deploy --adopt`. The anchor finds the App owned by the old `Organism.App` resource and takes it over. Without `--adopt` the plan fails, naming the App and the flag.
+4. Review `alchemy plan --adopt` first, confirming the existing App name, Prefix and actual primary script stay unchanged. Then run `alchemy deploy --adopt`. The anchor finds the App owned by the old `Organism.App` resource and takes it over. Without `--adopt` the plan fails, naming the App and the flag.
+
+The old provider could record a generated primary `workerName` and namespace identifiers even though organismd actually deployed that primary under the App's name. Pinning it to that App name preserves its existing script and Durable Objects; it is not an ordinary rename. Provider releases 0.5.0 and 0.6.0 incorrectly refuse this case: use a release containing the legacy-primary compatibility fix before migrating such a stack. The fix permits the mismatch only when the same stack/stage's persisted Worker identity and exactly one legacy App row prove that its primary references that old Worker name and its recorded App name equals the new valid pin. Planning and reconcile both check the evidence. A cohost, wrong App, missing or ambiguous evidence, or an already-migrated Worker receives no exception. Stop on a refusal; do not delete or fabricate state to bypass it.
 
 The same deploy drops the `Organism.App` row from the stack's state without touching its App: the package keeps a provider for such rows that never deletes an App, since the row goes because the package removed the resource, not because you chose to delete the App. If no Worker took the App over, the deploy warns, naming it; adopt it later, or delete it with `organismctl app delete <name>` once its data is no longer needed.
 
@@ -367,7 +369,7 @@ Known gaps in 0.5 (see ADR 0013):
 - An interrupted destroy can leave an App behind.
 - A static Astro site (`output: "static"`) deploys as a Website with a server module and a `SESSION` KV namespace, not as an assets-only Worker, so every request runs Worker code.
 - A Worker that doesn't Commit its App (a callee, or a root a deploy leaves unchanged) records the App's Version and port as of before that deploy's Commit; its `url` is current.
-- Changing a Worker's pinned `name` updates it in place in its App, moving its Durable Object namespaces to the new script name; this is untested and may be refused in a later release.
+- Ordinary changes to a deployed Worker's pinned `name` are now refused in both planning and reconcile to avoid stranding Durable Object data. Only the proven legacy-primary alias correction described above is allowed.
 
 ## Console
 
