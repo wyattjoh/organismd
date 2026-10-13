@@ -159,6 +159,14 @@ export type Client = {
    */
   cleanupTokens: (name: string) => Effect.Effect<void, OrganismApiError>;
   /**
+   * The key, hex, that the deploy's stack and stage key their secrets
+   * digests with, which organismd derives from its secrets identity and
+   * hands only to the holder of that stage's live Stack lease; `undefined`
+   * without a Stack lease (a state organismd doesn't keep) or on an
+   * Organism without a secret broker. Read once per stack and stage.
+   */
+  digestKey: () => Effect.Effect<string | undefined, OrganismApiError>;
+  /**
    * Takes the Stack lease of `stack` and `stage`; 409 while someone else
    * holds it.
    */
@@ -434,6 +442,8 @@ export const make = (
       ),
     );
   const app = (name: string) => `/apps/${encodeURIComponent(name)}`;
+  // Each stack and stage's digest key, which never changes for an Organism.
+  const digestKeys = new Map<string, string | undefined>();
   const lease = (stack: string, stage: string) =>
     `/state/stacks/${encodeURIComponent(stack)}/stages/${encodeURIComponent(stage)}/lease`;
   const presenting = (token: string, timeoutMs: number) => ({
@@ -494,6 +504,25 @@ export const make = (
       request("PUT", `${app(name)}/secrets`, secrets, { leased: true }).pipe(Effect.asVoid),
     cleanupTokens: (name) =>
       request("POST", `${app(name)}/tokens/cleanup`, undefined).pipe(Effect.asVoid),
+    digestKey: () => {
+      const held = fence.held();
+      if (held === undefined) {
+        return Effect.succeed(undefined);
+      }
+      const id = JSON.stringify([held.stack, held.stage]);
+      if (digestKeys.has(id)) {
+        return Effect.succeed(digestKeys.get(id));
+      }
+      const path = lease(held.stack, held.stage).replace(/\/lease$/, "/digest-key");
+      return request<{ key: string }>("GET", path, undefined, { leased: true }).pipe(
+        Effect.map((response): string | undefined => response.body.key),
+        Effect.catchIf(
+          (error) => error.status === 409 && error.message.includes("secret broker"),
+          () => Effect.succeed(undefined),
+        ),
+        Effect.tap((key) => Effect.sync(() => digestKeys.set(id, key))),
+      );
+    },
     acquireStackLease: (stack, stage, body, timeoutMs) =>
       request<StackLease>("POST", lease(stack, stage), body, { timeoutMs }).pipe(
         Effect.map((response) => response.body),

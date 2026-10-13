@@ -3,7 +3,7 @@
 // plain vars, and anything else is a `json` value. Secrets never reach the
 // Artifact; `json` values ride as plain vars under a reserved prefix, which
 // the Entry wrapper parses back.
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import * as Redacted from "effect/Redacted";
 import {
   type BindingRow,
@@ -188,16 +188,26 @@ export const envConfig = (env: WorkerEnv): Record<string, unknown> => {
 
 /**
  * A digest of a secret set, which changes whenever a name or value does.
+ * Alchemy's state records it, so with `key`, the stack and stage's digest
+ * key from organismd ({@link Client.digestKey}), it is an HMAC, which
+ * reveals nothing about a low-entropy secret to anyone reading the state;
+ * without one, a state organismd doesn't keep, it is a bare SHA-256.
  *
  * @param secrets - The secrets.
- * @returns A SHA-256, or `undefined` for no secrets.
+ * @param key - The digest key, hex, or `undefined` for none.
+ * @returns A hex HMAC-SHA256 or SHA-256, or `undefined` for no secrets.
  */
-export const secretsDigest = (secrets: Record<string, string>): string | undefined =>
-  Object.keys(secrets).length === 0
-    ? undefined
-    : createHash("sha256")
-        .update(JSON.stringify(sortedByKey(secrets)))
-        .digest("hex");
+export const secretsDigest = (
+  secrets: Record<string, string>,
+  key: string | undefined,
+): string | undefined => {
+  if (Object.keys(secrets).length === 0) {
+    return undefined;
+  }
+  const hash =
+    key === undefined ? createHash("sha256") : createHmac("sha256", Buffer.from(key, "hex"));
+  return hash.update(JSON.stringify(sortedByKey(secrets))).digest("hex");
+};
 
 /**
  * The built Worker with its secrets folded into its digest, so changing a
@@ -205,10 +215,15 @@ export const secretsDigest = (secrets: Record<string, string>): string | undefin
  *
  * @param built - A built Worker.
  * @param secrets - The Worker's secrets.
+ * @param key - The digest key, as for {@link secretsDigest}.
  * @returns The Worker with its new digest.
  */
-export const withSecrets = (built: Built, secrets: Record<string, string>): Built => {
-  const digest = secretsDigest(secrets);
+export const withSecrets = (
+  built: Built,
+  secrets: Record<string, string>,
+  key: string | undefined,
+): Built => {
+  const digest = secretsDigest(secrets, key);
   return digest === undefined
     ? built
     : {

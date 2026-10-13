@@ -27,6 +27,7 @@ const fakeOrganism = () => {
 
   const client = {
     putSecrets: () => Effect.void,
+    digestKey: () => Effect.succeed(undefined),
     commit: (_name: string, workers: ReadonlyArray<CommitWorker>, secrets?: CommitSecrets) =>
       Effect.suspend(() => {
         commits.push({ workers, secrets });

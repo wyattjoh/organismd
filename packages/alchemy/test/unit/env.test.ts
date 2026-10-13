@@ -85,8 +85,20 @@ describe("envRefusal", () => {
 
 describe("secretsDigest", () => {
   test("follows names and values, not their order", () => {
-    expect(secretsDigest({})).toBeUndefined();
-    expect(secretsDigest({ A: "1", B: "2" })).toBe(secretsDigest({ B: "2", A: "1" }));
-    expect(secretsDigest({ A: "1" })).not.toBe(secretsDigest({ A: "2" }));
+    expect(secretsDigest({}, undefined)).toBeUndefined();
+    expect(secretsDigest({ A: "1", B: "2" }, undefined)).toBe(
+      secretsDigest({ B: "2", A: "1" }, undefined),
+    );
+    expect(secretsDigest({ A: "1" }, undefined)).not.toBe(secretsDigest({ A: "2" }, undefined));
+  });
+
+  test("is keyed by the stack and stage's digest key, when there is one", () => {
+    const key = "11".repeat(32);
+    const other = "22".repeat(32);
+    expect(secretsDigest({}, key)).toBeUndefined();
+    expect(secretsDigest({ A: "1" }, key)).toBe(secretsDigest({ A: "1" }, key));
+    expect(secretsDigest({ A: "1" }, key)).not.toBe(secretsDigest({ A: "1" }, other));
+    expect(secretsDigest({ A: "1" }, key)).not.toBe(secretsDigest({ A: "1" }, undefined));
+    expect(secretsDigest({ A: "1" }, key)).not.toBe(secretsDigest({ A: "2" }, key));
   });
 });

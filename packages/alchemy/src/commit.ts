@@ -110,7 +110,10 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
 ) {
-  const digest = secretsDigest(want.secrets);
+  const digest = secretsDigest(
+    want.secrets,
+    Object.keys(want.secrets).length === 0 ? undefined : yield* client.digestKey(),
+  );
   if (digest !== previous?.secrets) {
     yield* client.putSecrets(name, want.secrets);
   }
