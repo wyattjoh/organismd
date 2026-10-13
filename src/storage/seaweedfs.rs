@@ -439,7 +439,17 @@ mod tests {
             }
             std::env::split_paths(&std::env::var_os("PATH")?)
                 .map(|dir| dir.join("weed"))
-                .find(|path| path.is_file())
+                .filter(|path| path.is_file())
+                // A version manager's shim is a file even when no SeaweedFS
+                // is installed behind it, so only a `weed` that runs counts.
+                .find(|path| {
+                    std::process::Command::new(path)
+                        .arg("version")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|status| status.success())
+                })
         }
 
         async fn start(weed: &std::path::Path) -> Self {
