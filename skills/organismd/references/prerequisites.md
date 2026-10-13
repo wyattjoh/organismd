@@ -2,18 +2,25 @@
 
 ## Consume the private provider
 
-Locate an organismd checkout and call its absolute path `ORGANISM_REPO`. When this skill is used in its source checkout, the repository root is `$SKILL_DIR/../..`; otherwise ask for the checkout location. The package `@wyattjoh/organism-alchemy` lives in `packages/alchemy`, is private, and is not published to npm.
+The provider `@wyattjoh/organism-alchemy` is published to the private Forgejo npm registry, from `packages/alchemy` in the organismd repository. For a new application, start from the create-organism-app template (`ssh://forgejo@git.trex-neon.ts.net/wyattjoh/create-organism-app.git`): its CLI, `create-organism-app create --agent`, renders a Bun + Effect app that already installs the provider, pins the versions below and carries a guarded Forgejo deploy. The rest of this section adapts an existing application repository.
 
-Read that checkout's `packages/alchemy/package.json` and the application's manifest/lockfile before integrating it. Use a local `file:` dependency or the application's existing workspace link. Match the provider's pinned Alchemy and Effect versions, including overrides for `@effect/*`; upgrade them together rather than accepting a different prerelease. At the time this skill was written, the direct dependencies are Alchemy `2.0.0-beta.81` and Effect `4.0.2`; the manifest remains authoritative.
+Map the scope to the registry in the application's `.npmrc`, with nothing else in it:
 
-For a new Bun application repository, after confirming integration and checking those versions:
-
-```sh
-# ORGANISM_REPO is the absolute path to the organismd checkout.
-bun add "file:$ORGANISM_REPO/packages/alchemy" alchemy@2.0.0-beta.81 effect@4.0.2
+```ini
+@wyattjoh:registry=https://git.trex-neon.ts.net/api/packages/wyattjoh/npm/
 ```
 
-Adapt the existing package manager and lockfile rather than adding a second one. Preserve the provider manifest's overrides where the application's resolver would otherwise select mismatched Effect packages. Confirm the application can import `alchemy`, `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.
+The package-read credential belongs in the user's own untracked `~/.npmrc` (`//git.trex-neon.ts.net/api/packages/wyattjoh/npm/:_authToken=<token>`, mode 0600), never in the repository; a project `_authToken` line would override it. Reuse a saved credential, and ask the user before writing one.
+
+Install the provider with the Alchemy and Effect versions its released manifest pins, and upgrade the three together rather than accepting a different prerelease. The current set, as the template pins it:
+
+```sh
+bun add --exact @wyattjoh/organism-alchemy@0.6.1 alchemy@2.0.0-beta.83 effect@4.0.2
+```
+
+Pin every `@effect/*` package the application resolves to the same Effect version through `overrides` (the template's `package.json` lists them); separate Effect copies can make Redacted secrets unreadable. To move to a newer provider release, read its `packages/alchemy/package.json` at the `organism-alchemy-v<version>` tag of an organismd checkout for the matching pins. Commit the generated lockfile with its registry tarball and integrity.
+
+Adapt the existing package manager and lockfile rather than adding a second one. Confirm the application can import `alchemy`, `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.
 
 For a throwaway example inside the organismd checkout, install with `bun install --cwd packages --frozen-lockfile`, put the stack and Worker in `packages/alchemy`, and replace the package import with `./src/index.ts`. Run Alchemy from that directory. Keep such examples out of repository commits unless requested.
 
