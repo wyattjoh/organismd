@@ -7,6 +7,7 @@ import {
   DEPLOY_TIMEOUT,
   ORGANISM,
   api,
+  appFor,
   attributes,
   expectSuccess,
   fetchApp,
@@ -385,6 +386,44 @@ export default Alchemy.Stack(
       expect(run.output).toContain(
         "Worker Web: `Worker.URL` (WORKER_URL) needs a URL of the Worker's own, and this Organism runs no Tailscale",
       );
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("a deployed Worker whose pinned name changes", () => {
+  const first = unique("pinned");
+  const second = unique("renamed");
+  const web = stack({
+    "alchemy.run.ts": loneSource(`name: ${JSON.stringify(first)},`),
+    "worker.ts": workerSource("pinned"),
+  });
+  afterAll(async () => {
+    web.write("alchemy.run.ts", loneSource(`name: ${JSON.stringify(first)},`));
+    await web.dispose();
+  }, DEPLOY_TIMEOUT);
+
+  test(
+    "deploys under its pinned name",
+    async () => {
+      expectSuccess("alchemy deploy", await web.deploy());
+      expect((await appFor(web.stage))?.name).toBe(first);
+    },
+    DEPLOY_TIMEOUT,
+  );
+
+  test(
+    "refuses a new pin at plan time, before anything is written",
+    async () => {
+      const artifacts = await keys("_organism/artifacts");
+      web.write("alchemy.run.ts", loneSource(`name: ${JSON.stringify(second)},`));
+      const run = await web.plan();
+      expect(run.exitCode).not.toBe(0);
+      expect(run.output).toContain(
+        `Worker Web: its pinned name ${JSON.stringify(second)} would replace the name it is deployed under, ${JSON.stringify(first)}`,
+      );
+      expect((await appFor(web.stage))?.name).toBe(first);
+      expect(await keys("_organism/artifacts")).toEqual(artifacts);
     },
     DEPLOY_TIMEOUT,
   );

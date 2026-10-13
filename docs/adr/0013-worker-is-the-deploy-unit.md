@@ -53,9 +53,9 @@ Upgrade organismd first, then the package. organismd still reads a Registry reco
 
 organismd keeps reading Registry records written before per-Worker Commits, deliberately and for a limited time. Such a record may carry the App-level `tailscale`, `public` and `workerServices` fields and a `deployed` Commit without `defaultScript`, whose Primary Worker deployed under the App's name. Until that App's first per-Worker Commit, organismd keeps exposing it as the record says and can roll a failed Commit back to the record's `deployed` (the old layout, with service bindings reaching the Primary Worker's own script pointed at the App's name). The first per-Worker Commit that lands clears the legacy fields. No API request reaches this code. Every piece of it is marked `REGISTRY-COMPAT (ADR 0013)` in `src/`; remove it, and make `Deployed.default_script` required, once every Registry has been migrated. `tests/tailscale.rs` and `tests/commit_race.rs` cover the restore, the kept exposure, the rollback and the clearing.
 
-## Open decision
+## Pinned names
 
-ADR 0007's Replacement can no longer happen from a stack. Changing a Worker's pinned `name` updates the Worker in place inside its fixed App: the Prefix stays, and the Worker's Durable Object namespaces move to the new script name, which celld keys them by. This is untested. We haven't decided whether to refuse the change at plan time or to accept it.
+ADR 0007's Replacement can no longer happen from a stack. Changing a deployed Worker's pinned `name` is refused at plan time and again in reconcile, naming the Worker, its current name and the new one. Its App's Prefix would stay, but the Worker's Durable Object namespaces move to the new script name, which celld keys them by, so its data would be stranded. To change the name, keep the old one, or remove the Worker, which deletes its data, and deploy it again under the new name.
 
 ## Known gaps
 

@@ -46,6 +46,7 @@ import {
   consumersOf,
   containersOf,
   isRoutedWorker,
+  pinnedNameRefusal,
   refuseUnsupported,
   resolveKnown,
   UnsupportedWorkerError,
@@ -697,6 +698,7 @@ export const WorkerLive = () =>
         // The plan checked these already; nothing unsupported is staged
         // even if a binding changed after planning.
         yield* validate(fqn, props, rows, name, classesOf(output));
+        yield* refuseIf(fqn, pinnedNameRefusal(props.name, output?.workerName));
         yield* validateUrls(fqn, props, rows);
         const secrets = workerEnv(props.env, rows, undefined).secrets;
         const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
@@ -857,6 +859,9 @@ export const WorkerLive = () =>
         diff: Effect.fn(function* ({ id, fqn, instanceId, olds, news, newBindings, output }) {
           unchanged.delete(fqn);
           yield* refuseUnsupported();
+          // Before the resolution check below, which a pin waiting on another
+          // resource's output doesn't pass.
+          yield* refuseIf(fqn, pinnedNameRefusal((news as Props).name, output?.workerName));
           const rows = newBindings as BindingRow[];
           // A `Worker.URL` or a resource in `env` is an Effect the plan never
           // resolves; its binding data carries it.

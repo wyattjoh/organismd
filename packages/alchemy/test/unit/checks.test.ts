@@ -6,7 +6,7 @@ import { inMemoryState } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
-import { isRoutedWorker, refuseUnsupported } from "../../src/checks.ts";
+import { isRoutedWorker, pinnedNameRefusal, refuseUnsupported } from "../../src/checks.ts";
 import { componentOf, reachedWorkersOf } from "../../src/graph.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
@@ -1175,5 +1175,33 @@ describe("refuseUnsupported for a Worker's own URL", () => {
     ).toContain(
       "Worker Api: `Worker.URL` (PUBLIC_URL) is supported only on a Worker whose App organism deploys",
     );
+  });
+});
+
+describe("pinnedNameRefusal", () => {
+  test("refuses a pin that differs from the Worker's deployed name, naming both and the way out", () => {
+    const refusal = pinnedNameRefusal("shop-new", "shop-old");
+    expect(refusal).toContain('"shop-old"');
+    expect(refusal).toContain('"shop-new"');
+    expect(refusal).toContain("keep");
+    expect(refusal).toContain("remove the Worker");
+  });
+
+  test("allows a pin equal to the deployed name", () => {
+    expect(pinnedNameRefusal("shop-old", "shop-old")).toBeUndefined();
+  });
+
+  test("allows a pin added to a Worker with no deployed name", () => {
+    expect(pinnedNameRefusal("shop-new", undefined)).toBeUndefined();
+  });
+
+  test("allows a removed pin", () => {
+    expect(pinnedNameRefusal(undefined, "shop-old")).toBeUndefined();
+  });
+
+  test("skips a pin that still waits on another resource's output", () => {
+    expect(
+      pinnedNameRefusal(new Output.PropExpr(Output.of(cache as any), "namespaceId"), "shop-old"),
+    ).toBeUndefined();
   });
 });

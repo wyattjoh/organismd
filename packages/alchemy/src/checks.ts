@@ -10,6 +10,7 @@
 // is resolved the way Alchemy resolves it, with `Output.evaluate`, and only
 // the values that wait on another resource's output are skipped.
 import * as Cloudflare from "alchemy/Cloudflare";
+import { isResolved } from "alchemy/Diff";
 import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
 import { isPlainData } from "alchemy/Util/data";
@@ -246,6 +247,29 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
     return `name ${JSON.stringify(props.name)} is not a valid script name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`;
   }
   return undefined;
+};
+
+/**
+ * Why a deployed Worker's pinned `name` may not change to `pinned`, or
+ * `undefined` when it may. Its Durable Object namespaces are keyed by its
+ * script name, so a rename would move its data to a new script. A Worker
+ * with no deployed name (`current`), no pin, or a pin still waiting on
+ * another resource's output isn't refused here.
+ *
+ * @param pinned - The Worker's pinned `name`, if any.
+ * @param current - The script name the Worker is deployed under, if any.
+ * @returns The refusal's message, or `undefined`.
+ */
+export const pinnedNameRefusal = (pinned: unknown, current: string | undefined) => {
+  if (
+    current === undefined ||
+    pinned === undefined ||
+    !isResolved(pinned) ||
+    (pinned as string) === current
+  ) {
+    return undefined;
+  }
+  return `its pinned name ${JSON.stringify(pinned)} would replace the name it is deployed under, ${JSON.stringify(current)}, moving its Durable Object namespaces to a new script; keep the name ${JSON.stringify(current)}, or remove the Worker, which deletes its data, and deploy it again as ${JSON.stringify(pinned)}`;
 };
 
 /**
