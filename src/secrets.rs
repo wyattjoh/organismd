@@ -92,6 +92,32 @@ pub fn load_identity(settings: &SecretsConfig) -> anyhow::Result<age::x25519::Id
     read_identity(&path)
 }
 
+/// The secrets identity as the modules that encrypt with it use it: the
+/// broker's secret sets, the storage-credentials `Vault` and sealed State
+/// values. It never logs, displays or serializes what it encrypts, nor the
+/// identity itself.
+#[derive(Clone)]
+pub struct Sealer {
+    identity: age::x25519::Identity,
+}
+
+impl Sealer {
+    pub fn new(identity: age::x25519::Identity) -> Self {
+        Self { identity }
+    }
+
+    /// `plaintext`, age-encrypted to the identity's recipient; every call
+    /// gives different bytes.
+    pub fn seal(&self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        age::encrypt(&self.identity.to_public(), plaintext).context("age-encrypt")
+    }
+
+    /// What [`Sealer::seal`] encrypted as `ciphertext`.
+    pub fn open(&self, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        age::decrypt(&self.identity, ciphertext).context("age-decrypt")
+    }
+}
+
 /// The file the identity is read from, when one is configured.
 pub fn identity_file(settings: &SecretsConfig) -> Option<PathBuf> {
     identity_path(
@@ -145,7 +171,7 @@ pub struct Broker {
     /// Fenced by the Bucket lease; every write runs under its fence.
     bucket: Bucket,
     /// Unset when the daemon runs without a secret broker.
-    identity: Option<age::x25519::Identity>,
+    sealer: Option<Sealer>,
     /// The secrets endpoint's origin, such as `http://127.0.0.1:7443`.
     origin: Option<String>,
     /// One lock per App name, held across each change to that App's secrets
@@ -185,14 +211,10 @@ struct TokenHash {
 }
 
 impl Broker {
-    pub fn new(
-        bucket: Bucket,
-        identity: Option<age::x25519::Identity>,
-        origin: Option<String>,
-    ) -> Self {
+    pub fn new(bucket: Bucket, sealer: Option<Sealer>, origin: Option<String>) -> Self {
         Self {
             bucket,
-            identity,
+            sealer,
             origin,
             locks: Mutex::default(),
         }
@@ -200,7 +222,7 @@ impl Broker {
 
     /// Whether the daemon was given an identity to broker secrets with.
     pub fn configured(&self) -> bool {
-        self.identity.is_some()
+        self.sealer.is_some()
     }
 
     /// The URL `app`'s Workers fetch their secrets from.
@@ -379,7 +401,7 @@ impl Broker {
     /// Issues a new App token for `app`; a `managed` one belongs to a
     /// Commit's Deployment.
     pub async fn issue(&self, _held: &Held, app: &str, managed: bool) -> anyhow::Result<Issued> {
-        self.identity()?;
+        self.sealer()?;
         let id = hex(&random::<TOKEN_ID_BYTES>()?);
         let token = format!("{id}.{}", BASE64URL.encode(random::<TOKEN_SECRET_BYTES>()?));
         let mut tokens = self.tokens(app).await?;
@@ -398,7 +420,7 @@ impl Broker {
 
     /// Revokes the App token `id`; `false` when the App has no such token.
     pub async fn revoke(&self, _held: &Held, app: &str, id: &str) -> anyhow::Result<bool> {
-        self.identity()?;
+        self.sealer()?;
         let mut tokens = self.tokens(app).await?;
         let before = tokens.tokens.len();
         tokens.tokens.retain(|held| held.id != id);
@@ -418,7 +440,7 @@ impl Broker {
         app: &str,
         keep: &[String],
     ) -> anyhow::Result<usize> {
-        self.identity()?;
+        self.sealer()?;
         let mut tokens = self.tokens(app).await?;
         let before = tokens.tokens.len();
         tokens
@@ -456,7 +478,7 @@ impl Broker {
         created: u64,
         token: &str,
     ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
-        self.identity()?;
+        self.sealer()?;
         let Some((id, _)) = token.split_once('.') else {
             return Ok(None);
         };
@@ -494,9 +516,8 @@ impl Broker {
 
     /// A secret set, encrypted to the broker's identity.
     fn seal(&self, secrets: &BTreeMap<String, String>) -> anyhow::Result<Vec<u8>> {
-        let identity = self.identity()?;
         let plaintext = serde_json::to_vec(secrets)?;
-        age::encrypt(&identity.to_public(), &plaintext).context("encrypt the App's secrets")
+        (self.sealer()?.seal(&plaintext)).context("encrypt the App's secrets")
     }
 
     /// The secret set [`Broker::seal`] encrypted as `ciphertext`; `decrypt`
@@ -507,12 +528,12 @@ impl Broker {
         decrypt: impl FnOnce() -> String,
         parse: impl FnOnce() -> String,
     ) -> anyhow::Result<BTreeMap<String, String>> {
-        let plaintext = age::decrypt(self.identity()?, ciphertext).with_context(decrypt)?;
+        let plaintext = self.sealer()?.open(ciphertext).with_context(decrypt)?;
         serde_json::from_slice(&plaintext).with_context(parse)
     }
 
-    fn identity(&self) -> anyhow::Result<&age::x25519::Identity> {
-        self.identity
+    fn sealer(&self) -> anyhow::Result<&Sealer> {
+        self.sealer
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!(not_configured()))
     }
@@ -595,6 +616,21 @@ fn tokens_key(app: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sealer_round_trips() {
+        let (identity, _) = generated();
+        let sealer = Sealer::new(identity);
+        let sealed = sealer.seal(b"sk-live-1").unwrap();
+        assert_ne!(
+            sealer.seal(b"sk-live-1").unwrap(),
+            sealed,
+            "age is randomized"
+        );
+        assert_eq!(sealer.open(&sealed).unwrap(), b"sk-live-1");
+        let stranger = Sealer::new(age::x25519::Identity::generate());
+        assert!(stranger.open(&sealed).is_err());
+    }
 
     #[test]
     fn validates_secret_names() {

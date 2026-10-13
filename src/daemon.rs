@@ -78,12 +78,12 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         ),
     }
     let credentials = Credentials::from_env()?;
-    let identity = config
+    let sealer = config
         .secrets
         .as_ref()
-        .map(secrets::load_identity)
+        .map(|settings| secrets::load_identity(settings).map(secrets::Sealer::new))
         .transpose()?;
-    let app_credentials = AppCredentials::new(&config, &credentials, identity.as_ref())?;
+    let app_credentials = AppCredentials::new(&config, &credentials, sealer.as_ref())?;
     match &config.storage_credentials {
         None => eprintln!(
             "organismd: storageCredentials is unset, so every App's Nodes hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state; set storageCredentials.mode to \"prefix\", or to \"shared\" to keep this"
@@ -134,7 +134,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         sandbox: sandbox_view,
         tailscaled,
         public,
-        identity,
+        sealer,
     };
     let served = serve(
         &config,
@@ -158,7 +158,8 @@ struct Checked {
     sandbox: SandboxView,
     tailscaled: Option<Arc<Tailscaled>>,
     public: Option<Arc<Public>>,
-    identity: Option<age::x25519::Identity>,
+    /// The secrets identity, when the config has a `secrets` section.
+    sealer: Option<secrets::Sealer>,
 }
 
 /// Runs the Organism while organismd holds the Bucket lease. The moment the
@@ -177,7 +178,7 @@ async fn serve(
         sandbox: sandbox_view,
         tailscaled,
         public,
-        identity,
+        sealer,
     } = checked;
     let fence = lease.fence();
     let remote = match config.api.listen {
@@ -210,7 +211,7 @@ async fn serve(
         Some(listener) => Some(format!("http://{}", listener.local_addr()?)),
         None => None,
     };
-    let secrets = Arc::new(Broker::new(bucket.clone(), identity, origin));
+    let secrets = Arc::new(Broker::new(bucket.clone(), sealer, origin));
     // As bound, so a kernel-picked port counts too.
     let reserved = (remote.iter().map(|(listener, _)| listener))
         .chain(&broker_listener)
