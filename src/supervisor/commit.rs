@@ -844,7 +844,7 @@ impl Supervisor {
             return;
         };
         // Built before the `apps` lock is taken again, as every spawn path's.
-        let base = self.sandbox_base().await;
+        let base = self.node_base(name, created).await;
         let mut apps = self.apps.lock().unwrap();
         // Started, held again, or gone meanwhile.
         let waiting = apps.get(name).is_some_and(|entry| {
@@ -1112,8 +1112,8 @@ impl Supervisor {
     /// The Fleet's selector, celld's `deploy/current.json` in the App's
     /// Prefix; `None` before any deploy.
     async fn read_selector(&self, name: &str) -> anyhow::Result<Option<Selector>> {
-        let Some(pointer) = self
-            .bucket
+        let Some(pointer) = (self.celld.credentials())
+            .prefix_bucket(name, &self.bucket)?
             .get(&format!("{name}/deploy/current.json"))
             .await?
         else {
@@ -1143,8 +1143,8 @@ impl Supervisor {
         else {
             return Ok(None);
         };
-        let manifest = self
-            .bucket
+        let manifest = (self.celld.credentials())
+            .prefix_bucket(name, &self.bucket)?
             .get(&format!("{name}/{prefix}/manifest.json"))
             .await?
             .with_context(|| format!("App {name}'s served Deployment has no manifest"))?;
@@ -1232,7 +1232,10 @@ impl Supervisor {
             (self.write_assets(artifact, project.path()).await).map_err(Error::Internal)?;
             state::check(claim).await?;
             let bucket = self.fleet_bucket(name);
-            let run = self.celld.deploy(project.path(), &bucket);
+            let created = self.live_entry(name, |entry| entry.created)?;
+            let credentials =
+                (self.celld.credentials().ensure(name, created).await).map_err(Error::Internal)?;
+            let run = self.celld.deploy(project.path(), &bucket, &credentials);
             (lease::guard(self.bucket.fence(), run).await).map_err(Error::Internal)
         }
         .await;

@@ -70,6 +70,65 @@ impl Supervisor {
         .map_err(|error| Error::Internal(anyhow!("the change to App failed: {error}")))?
     }
 
+    /// Rotates the App's storage credentials: new ones are issued and
+    /// proved beside the App's, the App is Rolled onto them, and its old
+    /// ones are revoked once the old Node has stopped. A Roll that fails
+    /// leaves the App on its old credentials and revokes the new. Refused
+    /// in `shared` mode, where Apps hold organismd's own.
+    pub async fn rotate_storage_credentials(
+        self: &Arc<Self>,
+        name: &str,
+        claim: Option<Claim>,
+    ) -> Result<AppView, Error> {
+        if !self.celld.credentials().rotates() {
+            return Err(Error::Conflict(format!(
+                "App {name} has no storage credentials of its own to rotate: storageCredentials.mode is shared"
+            )));
+        }
+        let (lock, created, managed_by) = self.live_entry(name, |entry| {
+            (
+                entry.commit.clone(),
+                entry.created,
+                entry.managed_by.clone(),
+            )
+        })?;
+        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
+        let supervisor = self.clone();
+        let app_name = name.to_string();
+        let name = name.to_string();
+        // Its own task, so a caller that goes away can't leave the App
+        // between two credentials.
+        tokio::spawn(async move {
+            let _changing = lock.lock().await;
+            let app = supervisor.live_entry(&name, |entry| {
+                check_incarnation(&name, created, entry.created).map(|()| entry.app.clone())
+            })??;
+            let credentials = supervisor.celld.credentials();
+            let old = (credentials.rotate(&name, created).await).map_err(Error::Internal)?;
+            if let Err(error) = supervisor.roll(&name, app, claim.as_ref()).await {
+                if let Err(restore) = credentials.restore(&name, created, &old).await {
+                    eprintln!(
+                        "organismd: App {name} stays on its old storage credentials, but the rotation could not be undone: {restore:#}"
+                    );
+                }
+                return Err(error);
+            }
+            credentials.retire(&name, &old).await.map_err(|error| {
+                Error::Internal(error.context(format!(
+                    "App {name} runs on its new storage credentials, but its old ones are still live; rotate again to replace them"
+                )))
+            })?;
+            let view = supervisor.live_entry(&name, |entry| entry.view())?;
+            Ok(supervisor.with_service(view))
+        })
+        .await
+        .map_err(|error| {
+            Error::Internal(anyhow!(
+                "the rotation of App {app_name}'s storage credentials failed: {error}"
+            ))
+        })?
+    }
+
     /// Records the change to incarnation `created` of the App, unless its
     /// Node has to be Rolled to run it: then returns the changed App,
     /// unrecorded, for the Roll. A share of the host that only grew because
@@ -166,7 +225,8 @@ impl Supervisor {
         app: App,
         claim: Option<&Claim>,
     ) -> Result<(), Error> {
-        let base = self.sandbox_base().await;
+        let created = self.live_entry(name, |entry| entry.created)?;
+        let base = self.node_base(name, created).await;
         let (incoming, deployed) = {
             let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;

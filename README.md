@@ -6,7 +6,7 @@ This repository contains **organismd** (the daemon), **organismctl** (its comman
 
 ## How it works
 
-An **App** owns one celld **Fleet**, one **Prefix** in a shared bucket, and exactly one **Node** (a celld process). A Node is `<app>.<generation>` with its own data directory under `<dataDir>/apps/<app>/nodes/<generation>` and a loopback public port, both of which `organismctl status` reports (`<app>/<generation>` and `PUBLIC`; `generation` and `publicPort` with `--json`). The App's Registry record keeps the generation and port. A crash restart, a Commit and a daemon restart keep the Node's generation, data directory and port; only a Roll starts a new generation, on a new port. If something else took the port while a Node was down, it starts on a new one, which status shows and the Registry record then keeps. Each App's view also reports its Node's current port as `port`, which an App's Tailscale Service proxies to and an external ingress can follow. organismd never sits in an App's request path. An App's KV, D1, Queue, R2, and Durable Object data stay under its Prefix; binding the same named resource from two Apps does not share their data. All Apps use the same bucket credentials, so this is not a per-App IAM boundary. Every Node runs in its own Landlock domain, which keeps it out of organismd's credentials, other Apps' data directories and Nodes, and the TCP API (see [Sandbox Nodes](#sandbox-nodes)).
+An **App** owns one celld **Fleet**, one **Prefix** in a shared bucket, and exactly one **Node** (a celld process). A Node is `<app>.<generation>` with its own data directory under `<dataDir>/apps/<app>/nodes/<generation>` and a loopback public port, both of which `organismctl status` reports (`<app>/<generation>` and `PUBLIC`; `generation` and `publicPort` with `--json`). The App's Registry record keeps the generation and port. A crash restart, a Commit and a daemon restart keep the Node's generation, data directory and port; only a Roll starts a new generation, on a new port. If something else took the port while a Node was down, it starts on a new one, which status shows and the Registry record then keeps. Each App's view also reports its Node's current port as `port`, which an App's Tailscale Service proxies to and an external ingress can follow. organismd never sits in an App's request path. An App's KV, D1, Queue, R2, and Durable Object data stay under its Prefix; binding the same named resource from two Apps does not share their data. Unless the config scopes them (see [Scope storage credentials](#scope-storage-credentials)), all Apps use the same bucket credentials, so this is not a per-App IAM boundary. Every Node runs in its own Landlock domain, which keeps it out of organismd's credentials, other Apps' data directories and Nodes, and the TCP API (see [Sandbox Nodes](#sandbox-nodes)).
 
 Alchemy builds a Worker into an **Artifact** and stages it with organismd. Its App **Commits** every Worker's Artifact at once by running the pinned, unmodified `celld deploy` against its Prefix. organismd keeps the App **Registry**, staged Artifacts, Alchemy state, and optional Brokered secrets in the same bucket under `_organism/`. A **Bucket lease** prevents two daemons from owning that bucket at once; a **Stack lease** prevents concurrent Alchemy deployments of one stack and stage from interleaving their state changes. A replacement host can restore the Organism from the bucket.
 
@@ -62,7 +62,83 @@ Every Node runs in its own [Landlock](https://docs.kernel.org/userspace-api/land
 
 Under `landlock`, organismd refuses to start without Landlock ABI 9, with a `celld.portRange` overlapping the ephemeral range, with a `readPaths` entry that holds `dataDir` or one of organismd's own credentials (the secrets identity, the tunnel token, the API socket), or when `celld version` fails inside the sandbox. A Worker can't reach the TCP API unless its App is in `apiApps`; the console needs it, since its Worker reads `/events`. Container Apps are refused (409) under `landlock` until Nodes can reach the engine. `organismctl status` prints a `Sandbox:` line (with a warning under `none`), and `GET /status` reports `sandbox: {mode, abi}` and each Node's `sandboxed`.
 
-When a Worker or celld fails on a denied path or port, read the denial from the kernel log: `journalctl -k` (or the audit log) records each one, since Nodes enforce their ruleset with Landlock's audit logging on. Add a path celld needs on your host to `readPaths`. The sandbox doesn't filter UDP or connections to LAN or tailnet hosts, and every Node still holds the shared bucket credentials (see the ADR's residual risks).
+When a Worker or celld fails on a denied path or port, read the denial from the kernel log: `journalctl -k` (or the audit log) records each one, since Nodes enforce their ruleset with Landlock's audit logging on. Add a path celld needs on your host to `readPaths`. The sandbox doesn't filter UDP or connections to LAN or tailnet hosts, and every Node still holds the shared bucket credentials (see the ADR's residual risks) unless [storage credentials are scoped](#scope-storage-credentials).
+
+## Scope storage credentials
+
+By default every App's Nodes, `celld deploy` and celld operator commands hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`; organismd logs a warning at startup while `storageCredentials` is unset. On MinIO, AWS S3 and SeaweedFS, `prefix` mode gives each App credentials of its own that reach only its Prefix:
+
+```jsonc
+"storageCredentials": {
+  "mode": "prefix", // or "shared", the default, or "bucketPerApp" (below)
+  "backend": "minio", // or "aws" or "seaweedfs"; "r2" with "bucketPerApp"
+  // Optional: the admin identity that issues them. Unset, organismd uses its
+  // own AWS_* credentials. The secret lives only in a 0600 file.
+  "adminAccessKeyId": "organism-admin",
+  "adminSecretKeyFile": "/run/secrets/organism-minio-admin"
+}
+```
+
+Before an App's first Node starts, organismd creates a MinIO user and canned policy for it through MinIO's admin API (both named `organism-<16 hex>` from the Organism's id and the App's name), granting `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on `<bucket>/<app>/*` and `s3:ListBucket` on the bucket only for the `<app>/*` prefix. It then proves the key: it must write, read, list and delete inside the Prefix, and be refused writing `_organism/`, a sibling Prefix and the bucket root, reading and deleting under `_organism/` and a sibling Prefix, and listing the whole bucket, a sibling Prefix and `_organism/`. An App whose key fails is not created (or, when an existing Organism switches to `prefix`, stays on organismd's own credentials, below), and the key is removed again. organismd stores the key encrypted to the secrets identity beside the App's Brokered secrets (`_organism/secrets/<app>/<created>/storage-credentials.age`), so a restart or a new lease holder reuses it; `prefix` mode therefore needs the `secrets` section. Deleting an App removes its user and policy after its Prefix; should MinIO refuse, the delete fails and is retried with the App's cleanup backoff, and the stored key goes only once the key is revoked. See [ADR 0015](docs/adr/0015-per-app-storage-credentials.md). The admin identity needs MinIO's `admin:CreateUser`, `admin:DeleteUser`, `admin:CreatePolicy`, `admin:DeletePolicy` and `admin:AttachUserOrGroupPolicy`.
+
+As it starts in `prefix` or `bucketPerApp` mode, after it takes the Bucket lease and before it restores any App, organismd checks the admin identity: it issues, probes and revokes throwaway credentials under the name `organism.startup-check`, which no App can have (an App name holds only lowercase letters, digits and dashes), and on R2 removes their bucket too. If any step fails it refuses to start, naming the store and the step, such as `storageCredentials: the startup check failed to issue throwaway storage credentials on MinIO at http://…`.
+
+To replace an App's key, say after a suspected leak, run `organismctl app rotate-storage-credentials APP_NAME` (`POST /apps/{name}/storage-credentials/rotate`): organismd issues and proves a second key beside the App's, stores it, Rolls the App onto it, and revokes the old key once the old Node has stopped. The second key is, on MinIO, a second user, `organism-<16 hex>-1`, under the same policy (each rotation alternates between the two); on AWS and SeaweedFS, a second access key of the App's user (on AWS, any third key a rotation cut short left is deleted first, since a user holds at most two); and on R2, a second token of the App's name. A Roll that fails leaves the App, and the stored key, on the old one, and revokes the new. An App left on organismd's own credentials by a failed switch from `shared` (below) is issued a key of its own instead, and organismd's own simply stop being used. A rotation in `shared` mode is refused (409).
+
+`GET /status` reports the mode and backend as `storageCredentials` (`{"mode": "prefix", "backend": "minio"}`), and `organismctl status` prints them (`Storage credentials: prefix (minio)`). Each App's view (`GET /apps/{name}`, `/status`, `/events`) reports `storageCredentials`: `state` is `shared` in `shared` mode, else `pending` before the App's key is issued, `issued` once it holds it, `revoking` while its delete revokes it, and `error` when issuing failed, with the last error as `error`; `organismctl app show` prints `STORAGE CREDENTIALS` and `STORAGE CREDENTIALS ERROR`, and `organismctl status` prints the error. Neither ever reports a key, a secret or an access key id.
+
+### Switch an existing Organism from `shared` to `prefix`
+
+No data is copied: each App keeps its Prefix and its Durable Objects, and only the key its Nodes hold changes.
+
+1. Add the `secrets` section if the Organism has none, then the `storageCredentials` section above.
+2. Restart organismd. As it restores the Apps, one at a time, it issues and proves each App's key and starts the App's Node on it, so no App is down longer than any restart takes.
+3. Read the log or `organismctl status`. An App whose key fails the probe logs `App <name> stays on organismd's own storage credentials: <why>`, keeps serving on organismd's own credentials, and its key is removed again; status reports its storage credentials as `error` with that reason. The other Apps still move. Fix the cause, then rotate the App's credentials or restart organismd to move it.
+4. Confirm each App holds its own key: `mc admin user list <alias>` lists one `organism-<16 hex>` user per App.
+
+Switching back to `shared` hands every App organismd's own credentials again but removes no MinIO user; remove them with `mc admin user remove` and `mc admin policy remove`. Switching an Organism that has Apps to `bucketPerApp` is refused at startup (`storageCredentials.mode: bucketPerApp keeps each App in a bucket of its own, but Apps <names> keep their data in Prefixes of this Organism's bucket, and organismd can't copy a Prefix into a bucket yet`), since nothing copies a Prefix into a bucket of its own yet.
+
+On AWS S3, set `"backend": "aws"` (no `endpoint` needed). For each App organismd creates an IAM user under the path `/organism/` (named `organism-<16 hex>` as on MinIO), gives it the same policy as an inline policy named `organism-prefix`, deletes any access key the user already has and creates a new one, all through IAM's global endpoint (`iam.amazonaws.com`). IAM takes a few seconds to honour a new key, so organismd repeats a failing probe for up to about 30 seconds before it gives up. Deleting an App deletes the user's access keys, its policy and the user. The admin identity needs this IAM policy, with your account id:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateUser",
+        "iam:DeleteUser",
+        "iam:PutUserPolicy",
+        "iam:DeleteUserPolicy",
+        "iam:CreateAccessKey",
+        "iam:DeleteAccessKey",
+        "iam:ListAccessKeys"
+      ],
+      "Resource": "arn:aws:iam::<account>:user/organism/organism-*"
+    }
+  ]
+}
+```
+
+`iam:PutUserPolicy` lets whoever holds the admin identity give those users any policy, so keep it confined to the `/organism/` path and out of every Node's reach (organismd never hands it to a celld process).
+
+On SeaweedFS, set `"backend": "seaweedfs"` and point `endpoint` at the S3 gateway. organismd issues each App's key through the embedded IAM API on the S3 port: it deletes any earlier user of that name, then creates the user (`organism-<16 hex>`, as on MinIO), puts the same policy on it as the inline policy `organism-prefix`, and creates its access key; deleting the App deletes the policy and the user with its keys. SeaweedFS must be 4.32 or newer (older releases either refuse listing inside the Prefix or let the key list the whole bucket, so the probe fails every create), and the gateway must run with `-s3.iam.readOnly=false` (`weed s3` or `weed server -s3`; the default `true` refuses every IAM write). The admin identity needs the `Admin` action in the gateway's `-s3.config`. To move an existing Organism over, check the version with `weed version`, upgrade if needed, add the flag, restart SeaweedFS, set `storageCredentials`, and restart organismd.
+
+Cloudflare R2 can't confine a key to a prefix, so on R2 use `bucketPerApp`, which gives each App a bucket of its own and an API token that reaches only that bucket's objects:
+
+```jsonc
+"storageCredentials": {
+  "mode": "bucketPerApp",
+  "backend": "r2",
+  "accountId": "<your Cloudflare account id>",
+  // A 0600 file holding a Cloudflare API token with "Workers R2 Storage
+  // Write" and "Account API Tokens Write" on the account.
+  "apiTokenFile": "/run/secrets/organism-cloudflare-api-token"
+}
+```
+
+organismd's own `AWS_*` credentials (an R2 token's S3 credentials, with `endpoint` `https://<account id>.r2.cloudflarestorage.com` and `region` `auto`) must reach every bucket of the account, since organismd reads and deletes each App's bucket. Each App's bucket and token are named `organism-<16 hex>`; the App's Prefix lives in it under the App's name, and `_organism/` stays in organismd's bucket. The key is proved as in `prefix` mode: inside its bucket it must reach the Prefix, and in organismd's bucket it must be refused. Deleting an App empties and deletes its bucket, then deletes its token. Use `bucketPerApp` only for a new Organism: switching one that has Apps would strand their data in organismd's bucket.
 
 ## Join a tailnet
 
@@ -172,6 +248,7 @@ A change to an App's memory, placement weight, or Node environment **Rolls** it 
 ```sh
 organismctl app update APP_NAME --env RUST_LOG=warn
 organismctl app update APP_NAME --memory-mb auto --placement-weight auto --clear-env
+organismctl app rotate-storage-credentials APP_NAME  # new storage key, Rolled onto, old one revoked
 organismctl app delete APP_NAME        # type the exact App name to confirm
 organismctl app delete APP_NAME --yes  # explicit confirmation for automation
 ```

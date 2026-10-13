@@ -180,21 +180,28 @@ pub fn check(config: &PublicConfig) -> anyhow::Result<()> {
 /// the tunnel.
 fn check_token_file(path: &Path) -> anyhow::Result<()> {
     let what = format!("public.tunnelTokenFile {}", path.display());
+    let metadata = check_private_file(path, &what)?;
+    if metadata.len() == 0 {
+        bail!("{what} is empty; it must hold the Cloudflare Tunnel's token");
+    }
+    Ok(())
+}
+
+/// Refuses a credential file, the setting `what`, unless it is a regular
+/// file owned by organismd's uid that no one else may read.
+pub fn check_private_file(path: &Path, what: &str) -> anyhow::Result<std::fs::Metadata> {
     let metadata = std::fs::metadata(path).with_context(|| format!("read {what}"))?;
     if !metadata.is_file() {
         bail!("{what} is not a file");
     }
-    check_owned_by_us(&metadata, &what)?;
+    check_owned_by_us(&metadata, what)?;
     if metadata.mode() & 0o077 != 0 {
         bail!(
             "refusing {what}: its mode is {:o}, but only organismd's user may read it; chmod 600 it",
             metadata.mode() & 0o777
         );
     }
-    if metadata.len() == 0 {
-        bail!("{what} is empty; it must hold the Cloudflare Tunnel's token");
-    }
-    Ok(())
+    Ok(metadata)
 }
 
 /// Refuses a `cloudflared` that doesn't run.

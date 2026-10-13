@@ -24,6 +24,7 @@ use crate::registry::Registry;
 use crate::sandbox::{self, Sandbox, SandboxView};
 use crate::secrets::{self, Broker};
 use crate::state::Stacks;
+use crate::storage::{self, AppCredentials};
 use crate::supervisor::Supervisor;
 use crate::tailscale::{self, Tailscaled};
 
@@ -82,6 +83,16 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         .as_ref()
         .map(secrets::load_identity)
         .transpose()?;
+    let app_credentials = AppCredentials::new(&config, &credentials, identity.as_ref())?;
+    match &config.storage_credentials {
+        None => eprintln!(
+            "organismd: storageCredentials is unset, so every App's Nodes hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state; set storageCredentials.mode to \"prefix\", or to \"shared\" to keep this"
+        ),
+        Some(settings) => println!(
+            "organismd: storage credentials: {}",
+            serde_json::to_string(&settings.mode).unwrap_or_default()
+        ),
+    }
     let tailscaled = match &config.tailscale {
         Some(settings) => {
             let secret = tailscale::secret_from_env()?;
@@ -113,9 +124,13 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     .await?;
     // From the moment the lease is taken, so a slow startup can't outlive it.
     let renewal = lease.spawn_renewal();
-    let celld = Celld::new(&config, celld_path, credentials)?;
+    // Issued credentials are kept, under the lease, beside the Brokered
+    // secrets.
+    let app_credentials = Arc::new(app_credentials.stored_in(bucket.clone().fenced(lease.fence())));
+    let celld = Celld::new(&config, celld_path, app_credentials.clone())?;
     let checked = Checked {
         celld,
+        credentials: app_credentials,
         sandbox: sandbox_view,
         tailscaled,
         public,
@@ -138,6 +153,8 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
 /// What [`run`] checked and built before it took the Bucket lease.
 struct Checked {
     celld: Celld,
+    /// The same as `celld`'s, for the startup check.
+    credentials: Arc<AppCredentials>,
     sandbox: SandboxView,
     tailscaled: Option<Arc<Tailscaled>>,
     public: Option<Arc<Public>>,
@@ -156,6 +173,7 @@ async fn serve(
 ) -> anyhow::Result<()> {
     let Checked {
         celld,
+        credentials,
         sandbox: sandbox_view,
         tailscaled,
         public,
@@ -279,6 +297,12 @@ async fn serve(
 
     let served = async {
         let records = registry.load().await?;
+        let existing: Vec<_> = (records.iter())
+            .filter(|record| !record.deleted)
+            .map(|record| record.app.name.clone())
+            .collect();
+        storage::check_existing_apps(config.storage().mode, &existing)?;
+        credentials.check().await?;
         lease.check()?;
         tokio::select! {
             _ = supervisor.restore(records) => {}
