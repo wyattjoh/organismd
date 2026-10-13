@@ -12,15 +12,21 @@ version=$(bun -e 'console.log(require("./package.json").version)')
 test "$RELEASE_TAG" = "organism-alchemy-v$version"
 bun -e 'const p = require("./package.json"); if (p.name !== "@wyattjoh/organism-alchemy" || p.publishConfig.registry !== process.argv[1]) process.exit(1)' "$registry"
 
+# Forgejo serves no per-version document, so read the package's document and
+# look for the version in it; a 404 means the package was never published.
 # Authentication and server failures are not evidence that a version is absent.
+metadata=$(mktemp)
+trap 'rm -f "$metadata"' EXIT
 status=$(curl --silent --show-error --connect-timeout 15 --max-time 60 \
   --header "Authorization: Bearer $NPM_TOKEN" \
-  --output /dev/null --write-out '%{http_code}' \
-  "${registry}@wyattjoh%2Forganism-alchemy/$version")
+  --output "$metadata" --write-out '%{http_code}' \
+  "${registry}@wyattjoh%2forganism-alchemy")
 case "$status" in
   200)
-    echo "@wyattjoh/organism-alchemy@$version is already published; skipping."
-    exit 0
+    if bun -e 'const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.exit(Object.hasOwn(d.versions ?? {}, process.argv[2]) ? 0 : 1)' "$metadata" "$version"; then
+      echo "@wyattjoh/organism-alchemy@$version is already published; skipping."
+      exit 0
+    fi
     ;;
   404) ;;
   *)
