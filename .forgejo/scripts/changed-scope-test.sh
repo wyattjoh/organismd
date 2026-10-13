@@ -126,6 +126,24 @@ check alchemy-stacks-and-commit pull_request $'tests/alchemy_stacks.rs\ntests/co
 check deleted-stack pull_request 'packages/alchemy/test/stack/gone.test.ts' '' \
   "$skip" "$skip" "$skip" "$checks_only" "$skip" "$skip"
 
+# rust-1 owns a binary of its own, so it runs that binary with its lint and unit tests.
+check supervision-only pull_request 'tests/supervision.rs' '' \
+  'run=true narrowed=true rust_tests=--test supervision stack_files= checks_only=false' \
+  "$skip" "$skip" "$skip" "$skip" "$skip"
+
+# Stack files owned by different shards each run only where they are owned.
+check queues-and-worker pull_request $'packages/alchemy/test/stack/queues.test.ts\npackages/alchemy/test/stack/worker.test.ts' '' \
+  "$skip" "$skip" "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/queues.test.ts checks_only=false' \
+  "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/worker.test.ts checks_only=false'
+
+# The console override keeps console.test.ts in stacks-1 even when that file itself changed.
+check console-src-and-test pull_request $'packages/console/src/x.ts\npackages/alchemy/test/stack/console.test.ts' '' \
+  "$skip" "$skip" "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/console.test.ts checks_only=false' \
+  "$skip" "$skip"
+
 # An unknown base must widen the run rather than skip it.
 unknown_base=$(env -u BASE_SHA -u GITHUB_BASE_REF -u ORGANISM_SCOPE_CHANGED_FILES \
   GITHUB_EVENT_NAME=pull_request ORGANISM_SCOPE_BASE=no-such-ref-for-scope \

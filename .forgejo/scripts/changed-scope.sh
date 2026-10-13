@@ -180,7 +180,7 @@ main() {
         stack_files="$stack_files $file"
       done
       if [[ "$shard" == stacks-1 ]]; then
-        # Checks run for any change here; stack files only when the half owns one.
+        # Checks run for any change here; stack files only when this shard owns one.
         if (( checks == 0 )) && [[ -z "$stack_changed" ]]; then
           narrow false "" "" false
           return 0
