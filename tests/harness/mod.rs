@@ -172,6 +172,36 @@ impl TestBucket {
         assert_success("mc mirror", &output);
     }
 
+    /// A MinIO user named after this bucket, with MinIO's `readwrite`
+    /// policy: every bucket's objects, but no admin API. Removed when the
+    /// guard is dropped.
+    pub fn user_without_admin(&self) -> MinioUser {
+        let user = MinioUser {
+            access_key: format!("{}-rw", self.name),
+            secret_key: format!("{}-rw-secret", self.name),
+        };
+        let output = mc(&[
+            "admin",
+            "user",
+            "add",
+            MC_ALIAS,
+            &user.access_key,
+            &user.secret_key,
+        ]);
+        assert_success("mc admin user add", &output);
+        let output = mc(&[
+            "admin",
+            "policy",
+            "attach",
+            MC_ALIAS,
+            "readwrite",
+            "--user",
+            &user.access_key,
+        ]);
+        assert_success("mc admin policy attach", &output);
+        user
+    }
+
     /// Every MinIO user organismd issued for this bucket, by access key,
     /// with the resources its policy grants: those whose `organism-` policy
     /// names the bucket.
@@ -194,6 +224,11 @@ impl TestBucket {
                 continue;
             }
             let output = mc(&["admin", "policy", "info", MC_ALIAS, policy, "--json"]);
+            // Another test's daemon may remove its user's policy, such as
+            // its startup check's, between the listing and now.
+            if String::from_utf8_lossy(&output.stdout).contains("XMinioAdminNoSuchPolicy") {
+                continue;
+            }
             assert_success("mc admin policy info", &output);
             let info: serde_json::Value =
                 serde_json::from_slice(&output.stdout).expect("mc prints JSON");
@@ -421,6 +456,18 @@ fn mc_as(access_key: &str, secret_key: &str, args: &[&str], input: &[u8]) -> Out
         .write_all(input)
         .expect("write to mc stdin");
     child.wait_with_output().expect("wait for mc")
+}
+
+/// A MinIO user a test created, removed when dropped.
+pub struct MinioUser {
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl Drop for MinioUser {
+    fn drop(&mut self) {
+        let _ = mc(&["admin", "user", "remove", MC_ALIAS, &self.access_key]);
+    }
 }
 
 fn assert_success(what: &str, output: &Output) {

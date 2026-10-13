@@ -157,6 +157,14 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
         bucket.keys("shop").is_empty(),
         "the Prefix is deleted first"
     );
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(view["storageCredentials"]["state"], "revoking", "{view}");
+    assert!(
+        view["storageCredentials"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("revoke App shop's storage credentials")),
+        "{view}"
+    );
     assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/still-here"));
 
     proxy.refuse_matching(None);
@@ -268,6 +276,55 @@ fn a_rotation_whose_roll_fails_leaves_the_app_on_its_old_key() {
     // A Commit still runs on the old key.
     daemon.commit_artifact("shop", greeter("hello again"));
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello again".into()));
+}
+
+/// The App's view, as `GET /apps/{name}` answers it.
+fn view_of(daemon: &Daemon, app: &str) -> Value {
+    let (status, view) = daemon.request("GET", &format!("/apps/{app}"), None);
+    assert_eq!(status, 200, "{view}");
+    view
+}
+
+#[test]
+fn status_reports_the_mode_and_each_apps_credential_state_but_never_a_key() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, prefix_mode());
+    daemon.create_app("shop");
+    let (access, secret, _) = node_key(&daemon, "shop");
+
+    let (status, body) = daemon.request("GET", "/status", None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["storageCredentials"],
+        json!({ "mode": "prefix", "backend": "minio" })
+    );
+    assert_eq!(
+        body["apps"][0]["storageCredentials"],
+        json!({ "state": "issued" })
+    );
+    let view = view_of(&daemon, "shop");
+    assert_eq!(view["storageCredentials"], json!({ "state": "issued" }));
+
+    let printed = daemon.organismctl(&["status"]);
+    let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
+    assert!(
+        printed.contains("Storage credentials: prefix (minio)"),
+        "{printed}"
+    );
+    let shown = daemon.organismctl(&["app", "show", "shop"]);
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown
+            .lines()
+            .any(|line| line.starts_with("STORAGE CREDENTIALS") && line.ends_with("issued")),
+        "{shown}"
+    );
+    for text in [body.to_string(), view.to_string(), printed, shown] {
+        for key in [&access, &secret, &harness.minio.access_key] {
+            assert!(!text.contains(key.as_str()), "{text}");
+        }
+    }
 }
 
 #[test]
@@ -440,6 +497,26 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() 
         daemon.logs()
     );
 
+    // Status reports it as an error, and why.
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
+    assert!(
+        view["storageCredentials"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("stays on organismd's own storage credentials")),
+        "{view}"
+    );
+    assert_eq!(
+        view_of(&daemon, "shop-2")["storageCredentials"],
+        json!({ "state": "issued" })
+    );
+    let shown = daemon.organismctl(&["app", "show", "shop"]);
+    let shown = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        shown.contains("STORAGE CREDENTIALS") && shown.contains("stays on organismd's own"),
+        "{shown}"
+    );
+
     // It stays on them through a Roll.
     proxy.refuse_matching(None);
     let (status, body) = daemon.request(
@@ -450,6 +527,31 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() 
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
+    // A rotation moves it onto a key of its own, and only stops using
+    // organismd's, which keep working.
+    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(
+        body["storageCredentials"],
+        json!({ "state": "issued" }),
+        "{body}"
+    );
+    let (access, secret, _) = node_key(&daemon, "shop");
+    assert_ne!(access, harness.minio.access_key);
+    assert!(bucket.allows(
+        &access,
+        &secret,
+        KeyAccess::Read,
+        "shop/deploy/current.json"
+    ));
+    assert!(bucket.allows(
+        &harness.minio.access_key,
+        &harness.minio.secret_key,
+        KeyAccess::Write,
+        "_organism/still-organismds"
+    ));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
+    assert_eq!(bucket.scoped_users().len(), 2);
 }
 
 #[test]
@@ -544,6 +646,15 @@ fn shared_mode_hands_every_app_organismds_own_credentials() {
         let daemon = daemon(&harness, &bucket, storage.clone());
         daemon.create_app("shop");
         assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
+        let (_, status) = daemon.request("GET", "/status", None);
+        assert_eq!(
+            status["storageCredentials"],
+            json!({ "mode": "shared", "backend": null })
+        );
+        assert_eq!(
+            view_of(&daemon, "shop")["storageCredentials"],
+            json!({ "state": "shared" })
+        );
         let warned = daemon
             .logs()
             .contains("every App's Nodes hold organismd's own bucket credentials");
@@ -552,4 +663,92 @@ fn shared_mode_hands_every_app_organismds_own_credentials() {
         assert_eq!(status, 204, "{body}");
     }
     assert!(bucket.scoped_users().is_empty());
+}
+
+/// A 0600 file holding `secret`, as `adminSecretKeyFile` and
+/// `apiTokenFile` must be.
+fn private_file(dir: &tempfile::TempDir, name: &str, secret: &str) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = dir.path().join(name);
+    std::fs::write(&path, secret).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn an_admin_identity_without_admin_rights_is_refused_at_startup() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    // It reaches every object, but not MinIO's admin API.
+    let user = bucket.user_without_admin();
+    let dir = tempfile::tempdir().unwrap();
+    let secret = private_file(&dir, "admin-secret", &user.secret_key);
+    let output = harness.daemon_refusal(
+        &bucket,
+        DaemonConfig {
+            storage_credentials: Some(json!({
+                "mode": "prefix",
+                "backend": "minio",
+                "adminAccessKeyId": user.access_key,
+                "adminSecretKeyFile": secret,
+            })),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("storageCredentials: the startup check failed to issue throwaway storage credentials on MinIO at http://"),
+        "{stderr}"
+    );
+    assert!(bucket.scoped_users().is_empty());
+}
+
+#[test]
+fn bucket_per_app_is_refused_at_startup_while_apps_keep_their_data_in_prefixes() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let data = tempfile::TempDir::new().unwrap();
+    let identity = identity();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            data_dir: Some(data.path().to_path_buf()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.create_app("shop-2");
+    daemon.stop();
+
+    // Refused before organismd ever calls Cloudflare.
+    let dir = tempfile::tempdir().unwrap();
+    let token = private_file(&dir, "cloudflare-token", "unused-token");
+    let output = harness.daemon_refusal(
+        &bucket,
+        DaemonConfig {
+            data_dir: Some(data.path().to_path_buf()),
+            storage_credentials: Some(json!({
+                "mode": "bucketPerApp",
+                "backend": "r2",
+                "accountId": "acct",
+                "apiTokenFile": token,
+            })),
+            secrets_identity: Some(identity),
+            ..DaemonConfig::default()
+        },
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The Registry lists the Apps in no particular order.
+    let refused = ["shop, shop-2", "shop-2, shop"].iter().any(|apps| {
+        stderr.contains(&format!(
+            "storageCredentials.mode: bucketPerApp keeps each App in a bucket of its own, but Apps {apps} keep their data in Prefixes of this Organism's bucket, and organismd can't copy a Prefix into a bucket yet; keep mode \"prefix\" or \"shared\", or delete these Apps first"
+        ))
+    });
+    assert!(refused, "{stderr}");
 }
