@@ -345,7 +345,7 @@ pub(super) fn app_path(name: &str) -> String {
     format!("/apps/{}", utf8_percent_encode(name, NON_ALPHANUMERIC))
 }
 
-async fn request(
+pub(super) async fn request(
     socket: &Path,
     timeout: Duration,
     method: Method,

@@ -14,7 +14,8 @@ use axum::routing::{delete, get, post};
 use serde_json::json;
 
 use super::state::Leased;
-use super::{JsonBody, bearer, error, no_content, respond, unauthorized};
+use super::{JsonBody, bearer, error, no_content, respond, scope_of, unauthorized};
+use crate::access::Principal;
 use crate::state::Stacks;
 use crate::supervisor::Supervisor;
 
@@ -60,8 +61,14 @@ async fn issue(State(supervisor): Shared, Path(name): Path<String>) -> Response 
 
 /// Revokes the tokens Commits issued for Deployments the App no longer
 /// serves, once every Node serves its last Commit's Version.
-async fn cleanup(State(supervisor): Shared, Path(name): Path<String>) -> Response {
-    let revoked = supervisor.clean_up_tokens(&name).await;
+async fn cleanup(
+    State(supervisor): Shared,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+) -> Response {
+    let revoked = supervisor
+        .clean_up_tokens(&name, scope_of(&principal))
+        .await;
     respond(revoked.map(|revoked| json!({ "revoked": revoked })))
 }
 

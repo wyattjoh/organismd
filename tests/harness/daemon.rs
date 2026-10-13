@@ -379,13 +379,30 @@ impl Daemon {
         token: Option<&str>,
         body: Option<Value>,
     ) -> (u16, Value) {
+        self.remote_request_with(method, path, token, &[], body)
+    }
+
+    /// Like [`Daemon::remote_request`], with extra `(name, value)` headers,
+    /// such as a Stack lease's.
+    pub fn remote_request_with(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let address = self.remote.expect("the daemon serves no TCP API");
         let stream = TcpStream::connect(address).expect("connect to organismd over TCP");
         stream.set_read_timeout(Some(self.request_timeout)).unwrap();
         let auth = token
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
-        exchange(stream, method, path, &auth, body)
+        let headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        exchange(stream, method, path, &format!("{auth}{headers}"), body)
     }
 
     /// Sends `GET path` to the secret broker, as a Worker would, with

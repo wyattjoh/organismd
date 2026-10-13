@@ -302,6 +302,18 @@ export class StackLeaseError extends Data.TaggedError("StackLeaseError")<{
 }
 
 /**
+ * organismd refused a request (403) because the API token's role or Scope
+ * doesn't reach it: a deploy token reaches only the Apps, State and Stack
+ * leases of its one stack's stages, and creates or deletes Apps only when
+ * its Scope allows it.
+ */
+export class OrganismScopeError extends Data.TaggedError("OrganismScopeError")<{
+  readonly message: string;
+}> {
+  readonly [UserFacing] = true;
+}
+
+/**
  * Guards a deploy's organismd requests with its Stack lease.
  */
 export type Fence = {
@@ -426,20 +438,26 @@ export const make = (
     }).pipe(
       Effect.catchTag("StackLeaseError", (error) => Effect.die(error)),
       fence.guard,
-      Effect.flatMap((response) =>
-        accept(response.status)
-          ? Effect.succeed(response as { status: number; body: T })
-          : Effect.fail(
-              new OrganismApiError({
-                method,
-                path,
-                status: response.status,
-                message:
-                  (response.body as { error?: string } | undefined)?.error ??
-                  `HTTP ${response.status}`,
-              }),
-            ),
-      ),
+      Effect.flatMap((response) => {
+        if (accept(response.status)) {
+          return Effect.succeed(response as { status: number; body: T });
+        }
+        const message =
+          (response.body as { error?: string } | undefined)?.error ?? `HTTP ${response.status}`;
+        // No retry or fallback can help a token refused its route or App,
+        // so the deploy stops with organismd's reason, which names the
+        // token's Scope.
+        if (response.status === 403) {
+          return Effect.die(
+            new OrganismScopeError({
+              message: `Organism: ${method} ${path} was refused to this API token: ${message}`,
+            }),
+          );
+        }
+        return Effect.fail(
+          new OrganismApiError({ method, path, status: response.status, message }),
+        );
+      }),
     );
   const app = (name: string) => `/apps/${encodeURIComponent(name)}`;
   // Each stack and stage's digest key, which never changes for an Organism.

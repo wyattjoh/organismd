@@ -55,6 +55,7 @@ use serde_json::Value;
 use tokio::sync::{RwLock, watch};
 
 pub use self::reseal::{Reseal, ResealView};
+use crate::access::{self, Scope};
 use crate::app::ManagedBy;
 use crate::bucket::{self, Bucket};
 use crate::lease::now_ms;
@@ -1243,6 +1244,9 @@ pub struct Claim {
     stacks: Arc<Stacks>,
     pub managed_by: ManagedBy,
     token: String,
+    /// The Scope of the deploy token that presented the lease, whose Apps
+    /// are the only ones it reaches (ADR 0016); `None` for an admin.
+    scope: Option<Arc<Scope>>,
 }
 
 impl Claim {
@@ -1252,7 +1256,32 @@ impl Claim {
             stacks,
             managed_by,
             token,
+            scope: None,
         })
+    }
+
+    /// The claim as a deploy token of `scope` presents it, refused unless
+    /// the lease is one of the Scope's stages.
+    pub fn scoped(self, scope: Arc<Scope>) -> Result<Self, Error> {
+        let ManagedBy { stack, stage } = &self.managed_by;
+        access::reach_stage(Some(&scope), stack, stage)?;
+        Ok(Self {
+            scope: Some(scope),
+            ..self
+        })
+    }
+
+    /// Refuses a takeover of App `app`, now managed by `managed_by`, unless
+    /// the lease is live and, for a deploy token, the App is already in its
+    /// Scope: a deploy token may move an App between its own stages, never
+    /// take one from another stack.
+    pub async fn check_takeover(
+        &self,
+        app: &str,
+        managed_by: Option<&ManagedBy>,
+    ) -> Result<(), Error> {
+        access::reach_app(self.scope.as_deref(), app, managed_by)?;
+        self.check().await
     }
 
     /// Refuses unless the lease is live.
@@ -1274,8 +1303,11 @@ impl Claim {
     }
 
     /// Refuses unless the lease is live and belongs to the stack and stage
-    /// that manage App `app`, when any do.
+    /// that manage App `app`, when any do; for a deploy token, some must.
     pub async fn check_for(&self, app: &str, managed_by: Option<&ManagedBy>) -> Result<(), Error> {
+        // A deploy token reaches only Apps a stage of its Scope manages, so
+        // never one that none does.
+        access::reach_app(self.scope.as_deref(), app, managed_by)?;
         if let Some(managed_by) = managed_by
             && *managed_by != self.managed_by
         {

@@ -26,7 +26,7 @@ For a throwaway example inside the organismd checkout, install with `bun install
 
 ## Connect to an existing Organism
 
-The application deployment process needs only `ORGANISM_URL` and `ORGANISM_API_TOKEN`, not the daemon's bucket credentials. Supply these through the user's environment or secret manager. `ORGANISM_URL` is the API base URL, without `/status` or another route suffix. It is not an App's URL.
+The application deployment process needs only `ORGANISM_URL` and `ORGANISM_API_TOKEN`, not the daemon's bucket credentials. For CI, the token is a deploy API token for that one stack and its stages, which the operator mints with `organismctl token create --name <repo>-ci --stack <Stack> --stage prod` (add `--allow create` for a first deploy or preview stages that create Apps, and `--allow delete` for a destroy); it reaches nothing of any other stack (ADR 0016). Supply these through the user's environment or secret manager. `ORGANISM_URL` is the API base URL, without `/status` or another route suffix. It is not an App's URL.
 
 A live Organism deployment does not need Cloudflare credentials. `alchemy dev` is different: it runs Alchemy's stock local workerd provider and Alchemy's local state store, not organismd, so it needs no Organism credentials or profile. It still needs placeholder `CLOUDFLARE_ACCOUNT_ID` (32 hex digits) and `CLOUDFLARE_API_TOKEN`, or a Cloudflare profile. Local-dev success is not deployment verification.
 
@@ -48,7 +48,7 @@ A minimal `organism.jsonc` for the currently pinned celld:
 }
 ```
 
-Choose the bucket, addresses, budget, and celld version for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and `ORGANISM_API_TOKEN` in the daemon's environment, never in this file.
+Choose the bucket, addresses, budget, and celld version for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and the optional break-glass admin token `ORGANISM_API_TOKEN` in the daemon's environment, never in this file; day-to-day clients use API tokens minted with `organismctl token create`.
 
 Nodes take their loopback ports from `celld.portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`; the sandbox refuses an overlap), clear of `api.listen` and `secrets.listen`, and large enough for one block of four ports per App. Under the sandbox no Worker can connect to a port in the range, or to the TCP API's port, on any host, so keep it narrow and clear of ports Workers fetch from.
 

@@ -2,6 +2,7 @@
 
 mod secrets;
 mod state;
+mod tokens;
 
 pub use secrets::broker;
 
@@ -12,7 +13,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,6 +28,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
+use crate::access::{self, ApiTokens, Principal, Scope};
 use crate::app::{NewApp, Patch, Retired};
 use crate::artifact::Artifact;
 use crate::registry::Deployed;
@@ -45,7 +47,9 @@ const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 /// The largest asset body the API accepts, celld's limit for one asset.
 const MAX_ASSET_BYTES: usize = crate::artifact::assets::MAX_FILE_BYTES as usize;
 
-pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
+/// The API, every route behind [`authorize`]. Serve it through [`local`] or
+/// [`remote`], which say who sent each request.
+pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiTokens>) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/events", get(events))
@@ -75,22 +79,48 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>) -> Router {
         .with_state(supervisor.clone())
         .merge(secrets::router(supervisor, stacks.clone()))
         .merge(state::router(stacks))
+        .merge(tokens::router(tokens))
+        .layer(middleware::from_fn(authorize))
 }
 
-/// The API as the TCP listener serves it: every request needs `token` as a
-/// bearer token. The Unix socket relies on filesystem permissions instead.
-pub fn remote(router: Router, token: String) -> Router {
-    router.layer(middleware::from_fn_with_state(
-        Arc::<str>::from(token),
-        authorize,
-    ))
+/// The API as the Unix socket serves it: every request is an admin's, since
+/// filesystem permissions guard the socket.
+pub fn local(router: Router) -> Router {
+    router.layer(Extension(Principal::Admin))
 }
 
-async fn authorize(State(token): State<Arc<str>>, request: Request, next: Next) -> Response {
-    if !bearer(request.headers())
-        .is_some_and(|presented| crate::token::same_secret(presented.as_bytes(), token.as_bytes()))
-    {
+/// The API as the TCP listener serves it: every request needs an API token,
+/// or the break-glass admin token, as its bearer token.
+pub fn remote(router: Router, tokens: Arc<ApiTokens>) -> Router {
+    router.layer(middleware::from_fn_with_state(tokens, authenticate))
+}
+
+/// Resolves the bearer token to the principal it authenticates as, or
+/// refuses the request with a 401.
+async fn authenticate(
+    State(tokens): State<Arc<ApiTokens>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let Some(principal) = bearer(request.headers()).and_then(|bearer| tokens.authenticate(bearer))
+    else {
         return unauthorized("a valid bearer token is required");
+    };
+    request.extensions_mut().insert(principal);
+    next.run(request).await
+}
+
+/// Refuses, with a 403, a principal the route's entry in
+/// [`access::ROUTES`] doesn't let through; a route without one is an
+/// admin's alone. The route checks a deploy token's Scope itself.
+async fn authorize(request: Request, next: Next) -> Response {
+    let Some(principal) = request.extensions().get::<Principal>() else {
+        return unauthorized("a valid bearer token is required");
+    };
+    let matched = request.extensions().get::<MatchedPath>();
+    let method = request.method().as_str();
+    if let Err(refused) = access::authorize(principal, method, matched.map(MatchedPath::as_str)) {
+        return refused.into_response();
     }
     next.run(request).await
 }
@@ -160,10 +190,11 @@ impl Frame {
 async fn run_celld(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(Stopping(stopping)): Extension<Stopping>,
+    Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
     JsonBody(command): JsonBody<OperatorCommand>,
 ) -> Response {
-    let operator = match supervisor.operator(&name, &command.args) {
+    let operator = match supervisor.operator(&name, &command.args, scope_of(&principal)) {
         Ok(operator) => operator,
         Err(failure) => return failure.into_response(),
     };
@@ -295,12 +326,50 @@ async fn events(
         .into_response()
 }
 
-async fn status(State(supervisor): State<Arc<Supervisor>>) -> Response {
-    Json(supervisor.status().await).into_response()
+async fn status(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let status = supervisor.status().await;
+    let Some(scope) = principal.scope() else {
+        return Json(status).into_response();
+    };
+    match serde_json::to_value(status) {
+        Ok(status) => Json(scoped_status(status, scope)).into_response(),
+        Err(failure) => error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    }
+}
+
+/// What a deploy token sees of the Organism's status: the Organism-wide
+/// facts a deploy needs, and the Apps of its Scope alone.
+fn scoped_status(status: Value, scope: &Scope) -> Value {
+    let pick = |section: &Value, fields: &[&str]| -> Value {
+        (fields.iter())
+            .filter_map(|field| Some((field.to_string(), section.get(*field)?.clone())))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let in_scope = |app: &&Value| {
+        serde_json::from_value::<crate::app::ManagedBy>(app["managedBy"].clone())
+            .is_ok_and(|managed_by| scope.covers(&managed_by))
+    };
+    let apps: Vec<Value> = (status["apps"].as_array().into_iter().flatten())
+        .filter(in_scope)
+        .cloned()
+        .collect();
+    json!({
+        "id": status["id"],
+        "apps": apps,
+        "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix"]),
+        "public": pick(&status["public"], &["enabled", "domains"]),
+        "sandbox": pick(&status["sandbox"], &["mode"]),
+        "storageCredentials": pick(&status["storageCredentials"], &["mode"]),
+    })
 }
 
 async fn create_app(
     State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
     Leased(claim): Leased,
     JsonBody(app): JsonBody<NewApp>,
 ) -> Response {
@@ -308,24 +377,43 @@ async fn create_app(
         Ok(app) => app,
         Err(refused) => return supervisor::Error::Invalid(refused).into_response(),
     };
+    if let Some(scope) = principal.scope()
+        && !scope.takes_name(&app.name)
+    {
+        return supervisor::Error::Forbidden(format!(
+            "the deploy token's Scope ({}) does not let a create take the name {}",
+            scope.describe(),
+            app.name
+        ))
+        .into_response();
+    }
     match supervisor.create(app, claim).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(failure) => failure.into_response(),
     }
 }
 
-async fn get_app(State(supervisor): State<Arc<Supervisor>>, Path(name): Path<String>) -> Response {
-    match supervisor.get(&name) {
-        Some(view) => Json(view).into_response(),
-        None => error(StatusCode::NOT_FOUND, format!("App {name} does not exist")),
-    }
+async fn get_app(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+) -> Response {
+    respond(supervisor.get_for(&name, scope_of(&principal)))
+}
+
+/// The Scope a deploy token's requests are confined to, if any.
+pub(super) fn scope_of(principal: &Principal) -> Option<&Scope> {
+    principal.scope().map(|scope| &**scope)
 }
 
 async fn app_config(
     State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
 ) -> Response {
-    let committed = supervisor.committed_config(&name).await;
+    let committed = supervisor
+        .committed_config(&name, scope_of(&principal))
+        .await;
     respond(committed.map(|committed| {
         json!({
             "app": name,
@@ -341,9 +429,12 @@ async fn app_config(
 /// stored.
 async fn app_workers(
     State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
 ) -> Response {
-    let committed = supervisor.committed_workers(&name).await;
+    let committed = supervisor
+        .committed_workers(&name, scope_of(&principal))
+        .await;
     respond(committed.map(|committed| {
         AppWorkers {
             app: name,
@@ -539,6 +630,7 @@ impl IntoResponse for supervisor::Error {
     fn into_response(self) -> Response {
         match self {
             Self::Invalid(message) => error(StatusCode::BAD_REQUEST, message),
+            Self::Forbidden(message) => error(StatusCode::FORBIDDEN, message),
             Self::NotFound(message) => error(StatusCode::NOT_FOUND, message),
             Self::Conflict(message) => error(StatusCode::CONFLICT, message),
             Self::Internal(failure) => {

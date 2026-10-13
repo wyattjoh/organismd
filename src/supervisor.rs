@@ -25,6 +25,7 @@ use tokio::process::Child;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{self, Scope};
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
@@ -76,6 +77,9 @@ const PORT_COLLISION_RESTARTS: u32 = 3;
 
 pub enum Error {
     Invalid(String),
+    /// An authenticated API token whose role or Scope doesn't reach what it
+    /// asked for (ADR 0016).
+    Forbidden(String),
     NotFound(String),
     Conflict(String),
     Internal(anyhow::Error),
@@ -980,9 +984,16 @@ impl Supervisor {
         }
     }
 
-    pub fn get(&self, name: &str) -> Option<AppView> {
-        let view = self.apps.lock().unwrap().get(name).map(Entry::view);
-        view.map(|view| self.with_service(view))
+    /// The App's view, refused to a deploy token whose `scope` doesn't
+    /// reach it, checked against the entry it answers from.
+    pub fn get_for(&self, name: &str, scope: Option<&Scope>) -> Result<AppView, Error> {
+        let view = {
+            let apps = self.apps.lock().unwrap();
+            let entry = apps.get(name).ok_or_else(|| not_found(name))?;
+            access::reach_app(scope, name, entry.managed_by.as_ref())?;
+            entry.view()
+        };
+        Ok(self.with_service(view))
     }
 
     /// Tells the tailnet node which Apps are live, so each, and only those,
@@ -1510,14 +1521,21 @@ impl Supervisor {
         Ok(read(live_in_mut(&mut apps, name)?))
     }
 
-    /// Starts a celld operator command against the App's Fleet.
-    pub fn operator(&self, name: &str, args: &[String]) -> Result<Operator, Error> {
+    /// Starts a celld operator command against the App's Fleet, refused to
+    /// a deploy token whose `scope` doesn't reach the App it runs against.
+    pub fn operator(
+        &self,
+        name: &str,
+        args: &[String],
+        scope: Option<&Scope>,
+    ) -> Result<Operator, Error> {
         crate::celld::check_operator_args(args).map_err(Error::Invalid)?;
         let apps = self.apps.lock().unwrap();
         // Under the lock `close` sets it with, so a command either starts
         // before a fence cancels every App's commands or not at all.
         self.refuse_while_closing()?;
         let entry = live_in(&apps, name)?;
+        access::reach_app(scope, name, entry.managed_by.as_ref())?;
         let credentials = self.app_credentials(name).map_err(|error| {
             Error::Conflict(format!("App {name} can't run celld commands yet: {error}"))
         })?;
@@ -1968,9 +1986,10 @@ impl Supervisor {
 impl Error {
     pub fn message(&self) -> String {
         match self {
-            Self::Invalid(message) | Self::NotFound(message) | Self::Conflict(message) => {
-                message.clone()
-            }
+            Self::Invalid(message)
+            | Self::Forbidden(message)
+            | Self::NotFound(message)
+            | Self::Conflict(message) => message.clone(),
             Self::Internal(error) => format!("{error:#}"),
         }
     }

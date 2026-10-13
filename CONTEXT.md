@@ -132,6 +132,16 @@ _Avoid_: S3 key, bucket token, IAM user
 The claim that lets exactly one Alchemy deploy of a given stack and stage change its state at a time.
 _Avoid_: state lock, deploy lock
 
+### Access
+
+**API token**:
+A bearer credential for the Organism's TCP API, minted by organismd and kept only as a hash, with a role: admin (everything), observer (read-only, for the console) or deploy (one Scope).
+_Avoid_: App token, deploy key, API key
+
+**Scope**:
+What a deploy API token reaches: the Apps one Alchemy stack's listed stages manage, those stages' State and Stack leases, and the capabilities it is allowed beyond deploying.
+_Avoid_: permissions, ACL, project
+
 ### Tailnet
 
 **Tailnet node**:

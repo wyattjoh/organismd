@@ -1,3 +1,4 @@
+mod access;
 mod api;
 mod app;
 mod artifact;
@@ -60,6 +61,17 @@ enum Command {
         #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
     },
+    /// Mint, list, or revoke the TCP API's tokens.
+    Token {
+        #[command(subcommand)]
+        command: client::tokens::Command,
+        /// organismd's API socket.
+        #[arg(long, global = true, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
+        socket: PathBuf,
+        /// Maximum seconds for each API request.
+        #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_seconds: u64,
+    },
     /// Run a celld operator command (cell, d1, diagnose, kv, queue, r2)
     /// against an App's Fleet, e.g. `organismctl celld shop -- kv list ns`.
     Celld {
@@ -85,6 +97,17 @@ async fn main() -> ExitCode {
             socket,
             timeout_seconds,
         } => client::apps::run(
+            &socket,
+            std::time::Duration::from_secs(timeout_seconds),
+            command,
+        )
+        .await
+        .map(|()| 0),
+        Command::Token {
+            command,
+            socket,
+            timeout_seconds,
+        } => client::tokens::run(
             &socket,
             std::time::Duration::from_secs(timeout_seconds),
             command,

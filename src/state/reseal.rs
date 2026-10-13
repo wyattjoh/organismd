@@ -35,7 +35,10 @@ use crate::supervisor::Error;
 fn anyhow_of(error: Error) -> anyhow::Error {
     match error {
         Error::Internal(error) => error,
-        Error::Invalid(message) | Error::NotFound(message) | Error::Conflict(message) => {
+        Error::Invalid(message)
+        | Error::NotFound(message)
+        | Error::Conflict(message)
+        | Error::Forbidden(message) => {
             anyhow::anyhow!(message)
         }
     }
