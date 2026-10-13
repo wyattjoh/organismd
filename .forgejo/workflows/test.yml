@@ -31,21 +31,29 @@ jobs:
 
       # Decides from the changed files whether this shard runs and what it
       # runs; a pull request that changes nothing it needs skips the rest of
-      # the job. Pushes always run everything. See changed-scope.sh.
+      # the job. Pushes always run everything. See changed-scope.sh. The
+      # decision goes to a file first, so a crashing script fails this step
+      # instead of leaving the outputs empty; later steps run unless run is
+      # exactly false, so a missing output still runs the full shard.
       - name: Scope
         id: scope
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: bash .forgejo/scripts/changed-scope.sh ${{ matrix.shard }} | tee -a "$GITHUB_OUTPUT"
+        run: |
+          set -eo pipefail
+          decision=$(mktemp)
+          bash .forgejo/scripts/changed-scope.sh ${{ matrix.shard }} > "$decision"
+          cat "$decision"
+          cat "$decision" >> "$GITHUB_OUTPUT"
 
       - uses: ./.forgejo/actions/devenv
-        if: ${{ steps.scope.outputs.run == 'true' }}
+        if: ${{ steps.scope.outputs.run != 'false' }}
         with:
           agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
 
       # devenv points CARGO_HOME and BUN_INSTALL into .devenv/state.
       - uses: actions/cache@v4
-        if: ${{ steps.scope.outputs.run == 'true' }}
+        if: ${{ steps.scope.outputs.run != 'false' }}
         with:
           path: |
             .devenv/state/cargo/registry
@@ -58,7 +66,7 @@ jobs:
             cargo-${{ runner.os }}-
 
       - uses: actions/cache@v4
-        if: ${{ steps.scope.outputs.run == 'true' }}
+        if: ${{ steps.scope.outputs.run != 'false' }}
         with:
           path: .devenv/state/bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
@@ -68,7 +76,7 @@ jobs:
       # where the kernel (and the job's seccomp profile) allows Landlock ABI
       # 9; this says which this runner did, without building anything.
       - name: Report the Landlock ABI
-        if: ${{ steps.scope.outputs.run == 'true' }}
+        if: ${{ steps.scope.outputs.run != 'false' }}
         run: |
           # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
           perl -e 'my $abi = syscall(444, 0, 0, 1);
@@ -80,7 +88,7 @@ jobs:
       # Run the shard directly against MinIO instead of through `devenv test`,
       # which would repeat the checks in every shard.
       - name: Test ${{ matrix.shard }}
-        if: ${{ steps.scope.outputs.run == 'true' }}
+        if: ${{ steps.scope.outputs.run != 'false' }}
         # celld samples the shared job cgroup. A replacement temporarily
         # splits this budget across two Apps; each Node needs headroom above
         # the runner's ~4 GiB working set to become healthy.
@@ -108,7 +116,7 @@ jobs:
       # Every job restores this store; see the devenv action. One shard saves
       # it once its shell is built, whatever its tests did.
       - name: Save Nix store
-        if: ${{ !cancelled() && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' && steps.scope.outputs.run == 'true' }}
+        if: ${{ !cancelled() && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' && steps.scope.outputs.run != 'false' }}
         uses: actions/cache/save@v4
         with:
           path: |
