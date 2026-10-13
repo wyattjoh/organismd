@@ -13,6 +13,7 @@ import {
   countingProxy,
   expectSuccess,
   keys,
+  memoryBudgetMb,
   nodeAddress,
   pollUntil,
   stack,
@@ -410,6 +411,10 @@ export default Alchemy.Stack(
 });
 
 describe("`organism` settings on the Workers of an App", () => {
+  // Explicit limits sized to the host budget: in CI celld measures the whole
+  // job cgroup, so a fixed small limit would leave the Node shedding load.
+  const memoryMb = memoryBudgetMb / 2;
+  const changedMemoryMb = (memoryBudgetMb * 3) / 8;
   /**
    * The source of an `alchemy.run.ts` declaring a Worker `Api` that binds
    * the Worker `Greeter`, whose props carry `greeter`, returning the App's
@@ -441,7 +446,7 @@ export default Alchemy.Stack(
 `;
   const shop = stack({
     "alchemy.run.ts": source(
-      `organism: { memoryMb: 1024, nodeEnv: { ORGANISM_TEST: "greeter" }, tailscale: { tags: ["tag:greeter"] } },`,
+      `organism: { memoryMb: ${memoryMb}, nodeEnv: { ORGANISM_TEST: "greeter" }, tailscale: { tags: ["tag:greeter"] } },`,
     ),
     "api.js": API,
     "greeter.js": greeterSource("hello"),
@@ -478,7 +483,7 @@ export default Alchemy.Stack(
       name = (await attributes(shop.stage, "Api")).workerName;
       greeter = (await attributes(shop.stage, "Greeter")).workerName;
       const view = (await api("GET", `/apps/${name}`)).body;
-      expect(view.memoryMb).toBe(1024);
+      expect(view.memoryMb).toBe(memoryMb);
       expect(view.env).toEqual({ ORGANISM_TEST: "greeter" });
       expect(
         (await api("GET", `/state/stacks/OrganismTest/stages/${shop.stage}/output`)).body.app,
@@ -509,7 +514,7 @@ export default Alchemy.Stack(
     async () => {
       shop.write(
         "alchemy.run.ts",
-        source(`organism: { memoryMb: 768, tailscale: { tags: ["tag:web"] } },`),
+        source(`organism: { memoryMb: ${changedMemoryMb}, tailscale: { tags: ["tag:web"] } },`),
       );
       const plan = await shop.plan();
       expectSuccess("alchemy plan", plan);
@@ -517,7 +522,7 @@ export default Alchemy.Stack(
       expect(plan.output).not.toContain("replace");
       expectSuccess("alchemy deploy", await shop.deploy());
       const view = (await api("GET", `/apps/${name}`)).body;
-      expect(view.memoryMb).toBe(768);
+      expect(view.memoryMb).toBe(changedMemoryMb);
       expect(view.env ?? {}).toEqual({});
       if (tailscaleEnabled) {
         expect((await tagsOf())[greeter]).toEqual(["tag:web"]);
