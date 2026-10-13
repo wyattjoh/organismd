@@ -116,6 +116,10 @@ pub fn router(stacks: Arc<Stacks>) -> Router {
             "/state/stacks/{stack}/stages/{stage}/lease",
             axum::routing::post(acquire).put(renew).delete(release),
         )
+        .route(
+            "/state/stacks/{stack}/stages/{stage}/digest-key",
+            get(digest_key),
+        )
         .with_state(stacks)
 }
 
@@ -252,6 +256,23 @@ async fn renew(
     headers: HeaderMap,
 ) -> Response {
     respond(stacks.renew(&stack, &stage, token(&headers)).await)
+}
+
+/// The key a deploy holding the stage's live Stack lease keys its secrets
+/// digests with; never cached.
+async fn digest_key(
+    State(stacks): Shared,
+    Path((stack, stage)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    match stacks.digest_key(&stack, &stage, token(&headers)).await {
+        Ok(key) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "key": key })),
+        )
+            .into_response(),
+        Err(failure) => failure.into_response(),
+    }
 }
 
 async fn release(

@@ -16,4 +16,6 @@ cargo test
 
 Detailed, file-scoped guidance lives in `.claude/rules/`: `tooling.md`, `integration-tests.md`, `celld-version.md`, `daemon.md`, `containers.md`, `alchemy.md`, `console.md`, `assets.md`, `state.md`, `secrets.md`, `tailscale.md`, `sandbox.md`, `public.md`, and `storage.md`. Load the rules matching the paths you touch.
 
+Never let a Redacted value reach the bucket in plaintext: the State service seals it (ADR 0017, `state.md`).
+
 Never cite a cap on the number of Tailscale Services as a constraint or motivation; it doesn't bind this project. Weigh Service designs on routing, Funnel, TLS, and isolation instead.

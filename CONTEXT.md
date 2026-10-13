@@ -112,6 +112,10 @@ _Avoid_: redeploy, recreate, migration
 A secret value that organismd holds for an App and hands to its Workers at runtime instead of writing it into a Deployment.
 _Avoid_: env secret, secret var, vault secret
 
+**Sealed value**:
+A Redacted value in Alchemy State, encrypted with the secrets identity and bound to the stack, stage, State key and field it belongs to, which the State API opens again before answering.
+_Avoid_: encrypted state, hidden secret
+
 **App token**:
 The revocable credential a Worker presents to organismd to fetch its App's Brokered secrets.
 _Avoid_: API key, secret token

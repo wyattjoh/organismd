@@ -64,6 +64,17 @@ Under `landlock`, organismd refuses to start without Landlock ABI 9, with a `cel
 
 When a Worker or celld fails on a denied path or port, read the denial from the kernel log: `journalctl -k` (or the audit log) records each one, since Nodes enforce their ruleset with Landlock's audit logging on. Add a path celld needs on your host to `readPaths`. The sandbox doesn't filter UDP or connections to LAN or tailnet hosts, and every Node still holds the shared bucket credentials (see the ADR's residual risks) unless [storage credentials are scoped](#scope-storage-credentials).
 
+## Sealed State and rotating secrets
+
+organismd seals every Redacted value in the Alchemy State it keeps (a Worker's Brokered secrets among them) with the secrets identity, so the bucket and its backups never hold them in plaintext ([ADR 0017](docs/adr/0017-seal-redacted-values-in-alchemy-state.md)). The identity therefore protects State too: keep its backup, since without it reads and deploys of stacks with secrets fail. An Organism without a `secrets` section refuses State holding a Redacted value.
+
+After upgrading from a release that stored them in plaintext:
+
+1. Deploy organismd. In the background it reseals the existing State in place; `organismctl status` shows `State reseal: running`, then `done`.
+2. Run `organismctl status --json` and read `stateReseal.rotate`: each stack and stage, its Apps, and the names of the secrets that sat in plaintext.
+3. Rotate each listed secret at its source (Doppler, `.env`, …) and run `alchemy deploy`; the entry clears once the stage no longer holds the old value. Rotate the daemon's `ORGANISM_API_TOKEN` too when a console carries it. The first deploy of each Worker with secrets after upgrading updates it once, since its secrets digest is now keyed.
+4. Once a backup taken after the reseal is verified, forget the backup snapshots taken before it, and compact the storage (for SeaweedFS, `volume.vacuum`) so overwritten objects are gone.
+
 ## Scope storage credentials
 
 By default every App's Nodes, `celld deploy` and celld operator commands hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`; organismd logs a warning at startup while `storageCredentials` is unset. On MinIO, AWS S3 and SeaweedFS, `prefix` mode gives each App credentials of its own that reach only its Prefix:

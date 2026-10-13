@@ -543,6 +543,7 @@ export const consumersWithin = (fqn: string, script: string, within: Duration.In
  * {@link build}).
  */
 const buildWithBindings = Effect.fn(function* (
+  client: Client.Client,
   fqn: string,
   props: Props,
   rows: readonly BindingRow[],
@@ -558,7 +559,10 @@ const buildWithBindings = Effect.fn(function* (
   });
   const site: SiteAssets | undefined = yield* siteOf(props, configured);
   const built = site === undefined ? configured : withAssets(configured, site);
-  return { ...(yield* assetOnlyDeploy(fqn, withSecrets(built, env.secrets))), site };
+  // Keyed for the stack and stage, so the digest Alchemy records reveals
+  // nothing about the secrets.
+  const key = Object.keys(env.secrets).length === 0 ? undefined : yield* client.digestKey();
+  return { ...(yield* assetOnlyDeploy(fqn, withSecrets(built, env.secrets, key))), site };
 });
 
 /**
@@ -717,6 +721,7 @@ export const WorkerLive = () =>
           );
         }
         const built = yield* buildWithBindings(
+          client,
           fqn,
           props,
           rows,
@@ -924,11 +929,11 @@ export const WorkerLive = () =>
           // build an Organism can't deploy fails the plan.
           const planned = !isWebsite(props)
             ? undefined
-            : yield* buildWithBindings(fqn, props, rows, script, consumers, selfUrl, true);
+            : yield* buildWithBindings(client, fqn, props, rows, script, consumers, selfUrl, true);
           const built =
             planned !== undefined && planned.digest === output?.hash?.input
               ? planned
-              : yield* buildWithBindings(fqn, props, rows, script, consumers, selfUrl);
+              : yield* buildWithBindings(client, fqn, props, rows, script, consumers, selfUrl);
           yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
           if (ownAppOf(output) === undefined) {
