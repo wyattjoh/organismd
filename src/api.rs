@@ -117,12 +117,10 @@ async fn authorize(request: Request, next: Next) -> Response {
     let Some(principal) = request.extensions().get::<Principal>() else {
         return unauthorized("a valid bearer token is required");
     };
-    // Only an unmatched path, which answers 404 whoever asks, has none.
-    if let Some(path) = request.extensions().get::<MatchedPath>() {
-        let reach = access::reach(request.method().as_str(), path.as_str());
-        if let Err(refused) = principal.permits(reach) {
-            return refused.into_response();
-        }
+    let matched = request.extensions().get::<MatchedPath>();
+    let method = request.method().as_str();
+    if let Err(refused) = access::authorize(principal, method, matched.map(MatchedPath::as_str)) {
+        return refused.into_response();
     }
     next.run(request).await
 }

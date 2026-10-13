@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Extension, FromRequestParts, Path, Query, Request, State};
+use axum::extract::{Extension, FromRequestParts, MatchedPath, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -144,15 +144,25 @@ pub fn router(stacks: Arc<Stacks>) -> Router {
 /// outside its Scope, before the route reads, writes or leases anything.
 async fn stage_in_scope(
     Extension(principal): Extension<Principal>,
+    matched: MatchedPath,
     params: Option<Path<HashMap<String, String>>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let scope = principal.scope().map(|scope| &**scope);
+    let Some(scope) = principal.scope() else {
+        return next.run(request).await;
+    };
     let params = params.map(|Path(params)| params).unwrap_or_default();
-    if let (Some(stack), Some(stage)) = (params.get("stack"), params.get("stage"))
-        && let Err(refused) = access::reach_stage(scope, stack, stage)
-    {
+    let named = matched.as_str().contains("{stage}");
+    let checked = match (params.get("stack"), params.get("stage")) {
+        (Some(stack), Some(stage)) => access::reach_stage(Some(scope), stack, stage),
+        // Fails closed: a stage route whose names didn't read is refused.
+        _ if named => Err(Error::Forbidden(
+            "the stack and stage of this route could not be read".to_string(),
+        )),
+        _ => Ok(()),
+    };
+    if let Err(refused) = checked {
         return refused.into_response();
     }
     next.run(request).await

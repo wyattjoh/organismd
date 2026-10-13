@@ -338,6 +338,25 @@ pub fn reach(method: &str, path: &str) -> Reach {
         .map_or(Reach::Admins, |(_, _, reach)| *reach)
 }
 
+/// Refuses `principal` the request `method` on the route template
+/// `matched`, or on no route at all when `None`. Fails closed: a route
+/// missing from [`ROUTES`], or an unmatched path, is an admin's alone, and
+/// an observer never gets past a read whatever the table says.
+pub fn authorize(principal: &Principal, method: &str, matched: Option<&str>) -> Result<(), Error> {
+    if matches!(principal, Principal::Admin) {
+        return Ok(());
+    }
+    let Some(path) = matched else {
+        return Err(Error::NotFound("no such route".to_string()));
+    };
+    if matches!(principal, Principal::Observer) && method != "GET" {
+        return Err(Error::Forbidden(
+            "an observer token may only read".to_string(),
+        ));
+    }
+    principal.permits(reach(method, path))
+}
+
 /// One API token as stored: its hash, never its value.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -541,11 +560,19 @@ impl ApiTokens {
             token,
             view: view(&grant, None),
         };
-        self.write(|grants| {
-            grants.insert(id.clone(), grant);
-            true
-        })
-        .await?;
+        // Never replace another token, whatever its role, should the random
+        // id repeat one.
+        let written = self
+            .write(|grants| match grants.contains_key(&id) {
+                true => false,
+                false => grants.insert(id.clone(), grant).is_none(),
+            })
+            .await?;
+        if !written {
+            return Err(Error::Conflict(format!(
+                "API token id {id} is taken; mint again"
+            )));
+        }
         Ok(minted)
     }
 
@@ -816,6 +843,51 @@ mod tests {
             }
             .expired(u64::MAX)
         );
+    }
+
+    /// Review finding: authorization must fail closed for anything the
+    /// table doesn't name, and an observer must never write.
+    #[test]
+    fn authorization_fails_closed() {
+        let deploy = Principal::Deploy(Arc::new(scope(&["prod"])));
+        for principal in [&deploy, &Principal::Observer] {
+            // An unmatched path, a method the table doesn't list for a
+            // route, and HEAD are all refused.
+            assert!(matches!(
+                authorize(principal, "GET", None),
+                Err(Error::NotFound(_))
+            ));
+            assert!(authorize(principal, "POST", Some("/status")).is_err());
+            assert!(authorize(principal, "HEAD", Some("/status")).is_err());
+            for route in [
+                "/api-tokens",
+                "/apps/{name}/tokens",
+                "/apps/{name}/storage-credentials/rotate",
+            ] {
+                assert!(
+                    authorize(principal, "POST", Some(route)).is_err(),
+                    "{route}"
+                );
+            }
+            assert!(authorize(principal, "GET", Some("/api-tokens")).is_err());
+            assert!(authorize(principal, "DELETE", Some("/api-tokens/{id}")).is_err());
+            assert!(authorize(principal, "DELETE", Some("/apps/{name}/tokens/{id}")).is_err());
+        }
+        // An observer reaches no write, even one deploy tokens may make.
+        for (method, route, reach) in ROUTES {
+            let observed = authorize(&Principal::Observer, method, Some(route));
+            if *method != "GET" {
+                assert!(observed.is_err(), "observer {method} {route}");
+            }
+            if *reach == Reach::Admins {
+                assert!(
+                    authorize(&deploy, method, Some(route)).is_err(),
+                    "{method} {route}"
+                );
+            }
+        }
+        assert!(authorize(&Principal::Admin, "POST", Some("/api-tokens")).is_ok());
+        assert!(authorize(&Principal::Admin, "GET", None).is_ok());
     }
 
     #[test]
