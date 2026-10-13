@@ -275,6 +275,9 @@ pub struct AppView {
     /// A Roll in progress, or the last one, should it have failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roll: Option<RollView>,
+    /// Where the App's storage credentials stand; never the credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_credentials: Option<crate::storage::CredentialView>,
 }
 
 /// An App's Roll in its view.
@@ -483,6 +486,7 @@ impl Supervisor {
                 .unwrap_or_else(|| public.config().default_hostname(&view.name));
             view.public = Some(AppPublicView::new(hostname));
         }
+        view.storage_credentials = Some(self.celld.credentials().app_view(&view.name));
         view
     }
 
@@ -2266,6 +2270,8 @@ impl Entry {
                     .and_then(|node| env_setting(&node.env, celld::MAX_RSS_ENV)),
                 error: roll.error.clone(),
             }),
+            // Filled in by `Supervisor::with_service`, which holds them.
+            storage_credentials: None,
         }
     }
 }

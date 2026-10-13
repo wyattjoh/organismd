@@ -251,6 +251,12 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
         ]);
         fields.push(["PUBLIC URL".into(), super::optional(public.url.as_deref())]);
     }
+    if let Some(storage) = &app.storage_credentials {
+        fields.push(["STORAGE CREDENTIALS".into(), storage.state.clone()]);
+        if let Some(error) = &storage.error {
+            fields.push(["STORAGE CREDENTIALS ERROR".into(), error.clone()]);
+        }
+    }
     if let Some(error) = &app.start_error {
         fields.push(["START ERROR".into(), error.clone()]);
     }
