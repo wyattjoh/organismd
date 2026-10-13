@@ -55,7 +55,7 @@ organismd keeps reading Registry records written before per-Worker Commits, deli
 
 ## Pinned names
 
-ADR 0007's Replacement can no longer happen from a stack. Changing a deployed Worker's pinned `name` is refused at plan time and again in reconcile, naming the Worker, its current name and the new one. Its App's Prefix would stay, but the Worker's Durable Object namespaces move to the new script name, which celld keys them by, so its data would be stranded. To change the name, keep the old one, or remove the Worker, which deletes its data, and deploy it again under the new name.
+ADR 0007's Replacement can no longer happen from a stack. Changing a deployed Worker's pinned `name` is refused at plan time and again in reconcile, naming the Worker, its current name and the new one. This includes a first pin on a Worker deployed under its generated name, unless the pin is that name; removing a pin keeps the name the Worker has. Its App's Prefix would stay, but the Worker's Durable Object namespaces move to the new script name, which celld keys them by, so its data would be stranded. To change the name, keep the old one, or remove the Worker, which deletes its data, and deploy it again under the new name.
 
 ## Known gaps
 
