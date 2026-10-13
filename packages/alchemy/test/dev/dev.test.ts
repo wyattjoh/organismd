@@ -109,7 +109,9 @@ const devCase = (
         for (const [route, body] of responses) {
           const response = await pollUntil(
             () => fetchText(`${base}${route}`),
-            (value) => value?.status === 200,
+            // A Worker's service binding can answer before its callee is
+            // registered with the dev server, so wait for the body too.
+            (value) => value?.status === 200 && value.body.includes(body),
             { timeoutMs: READY_TIMEOUT, intervalMs: 500 },
           );
           if (response?.status !== 200 || !response.body.includes(body)) {
