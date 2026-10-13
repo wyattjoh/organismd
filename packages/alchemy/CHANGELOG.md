@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.1](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.6.0...organism-alchemy-v0.6.1) (2026-10-13)
+
+
+### Bug Fixes
+
+* **alchemy:** let a legacy Organism.App's primary pin the App's name ([14fd038](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/14fd038ff852eb6be1f28e282fbf8cf152fd6214))
+* **alchemy:** let a legacy Organism.App's primary pin the App's name ([3075ee6](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/3075ee689fb8d40f435e8e32f382a5c91b615dba))
+
 ## [0.6.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.5.0...organism-alchemy-v0.6.0) (2026-10-13)
 
 
