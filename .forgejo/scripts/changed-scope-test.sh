@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+scope="$(dirname "$0")/changed-scope.sh"
+
+# Prints one shard's decision on a single line, for the given event and files.
+decide() {
+  local shard=$1 event=$2 files=$3 package_diff=$4
+  env -u BASE_SHA -u GITHUB_BASE_REF GITHUB_EVENT_NAME="$event" \
+    ORGANISM_SCOPE_CHANGED_FILES="$files" ORGANISM_SCOPE_PACKAGE_JSON_DIFF="$package_diff" \
+    bash "$scope" "$shard" 2>/dev/null | paste -sd' ' -
+}
+
+# check <name> <event> <files> <package.json diff> then the expected decision
+# of rust-1, rust-2, stacks-1 and stacks-2 in that order.
+check() {
+  local name=$1 event=$2 files=$3 package_diff=$4 shard want got
+  shift 4
+  for shard in rust-1 rust-2 stacks-1 stacks-2; do
+    want=$1
+    shift
+    got=$(decide "$shard" "$event" "$files" "$package_diff")
+    if [[ "$got" != "$want" ]]; then
+      echo "$name: $shard: expected [$want], got [$got]" >&2
+      exit 1
+    fi
+  done
+}
+
+full='run=true narrowed=false'
+skip='run=false narrowed=true rust_tests= stack_files= checks_only=false'
+checks_only='run=true narrowed=true rust_tests= stack_files= checks_only=true'
+version_diff='diff --git a/packages/alchemy/package.json b/packages/alchemy/package.json
+--- a/packages/alchemy/package.json
++++ b/packages/alchemy/package.json
+@@ -1,3 +1,3 @@
+   "name": "organism-alchemy",
+-  "version": "0.6.0",
++  "version": "0.7.0",
+   "type": "module",'
+dependency_diff='diff --git a/packages/alchemy/package.json b/packages/alchemy/package.json
+--- a/packages/alchemy/package.json
++++ b/packages/alchemy/package.json
+@@ -1,3 +1,3 @@
+   "name": "organism-alchemy",
+-  "version": "0.6.0",
++  "version": "0.7.0",
++  "effect": "4.0.0-rc.118",'
+release_please=$'.release-please-manifest.json\npackages/alchemy/CHANGELOG.md\npackages/alchemy/package.json'
+
+check src pull_request 'src/main.rs' '' \
+  "$full" "$full" "$full" "$full"
+
+check commit-only pull_request 'tests/commit.rs' '' \
+  'run=true narrowed=true rust_tests= stack_files= checks_only=false' \
+  'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
+  "$skip" "$skip"
+
+check commit-and-tailscale pull_request $'tests/commit.rs\ntests/tailscale.rs' '' \
+  'run=true narrowed=true rust_tests=--test tailscale stack_files= checks_only=false' \
+  'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
+  "$skip" "$skip"
+
+check alchemy-src pull_request 'packages/alchemy/src/x.ts' '' \
+  "$skip" "$skip" "$full" "$full"
+
+check vite-stack pull_request 'packages/alchemy/test/stack/vite.test.ts' '' \
+  "$skip" "$skip" "$checks_only" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/vite.test.ts checks_only=false'
+
+check console-src pull_request 'packages/console/src/x.ts' '' \
+  "$skip" "$skip" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/console.test.ts checks_only=false' \
+  "$skip"
+
+check docs-only pull_request $'docs/guide.md\nREADME.md' '' \
+  "$skip" "$skip" "$checks_only" "$skip"
+
+check release-please-version pull_request "$release_please" "$version_diff" \
+  "$skip" "$skip" "$checks_only" "$skip"
+
+check release-please-dependency pull_request "$release_please" "$dependency_diff" \
+  "$skip" "$skip" "$full" "$full"
+
+check unknown-path pull_request 'Makefile' '' \
+  "$full" "$full" "$full" "$full"
+
+check empty-list pull_request '' '' \
+  "$full" "$full" "$full" "$full"
+
+check push-docs-only push $'docs/guide.md\nREADME.md' '' \
+  "$full" "$full" "$full" "$full"
+
+check alchemy-harness pull_request 'packages/alchemy/test/stack/harness.ts' '' \
+  "$skip" "$skip" "$full" "$full"
+
+check rust-and-stack pull_request $'tests/commit.rs\npackages/alchemy/test/stack/vite.test.ts' '' \
+  'run=true narrowed=true rust_tests= stack_files= checks_only=false' \
+  'run=true narrowed=true rust_tests=--test commit stack_files= checks_only=false' \
+  "$checks_only" \
+  'run=true narrowed=true rust_tests= stack_files=test/stack/vite.test.ts checks_only=false'
+
+check deleted-stack pull_request 'packages/alchemy/test/stack/gone.test.ts' '' \
+  "$skip" "$skip" "$checks_only" "$skip"
+
+# An unknown base must widen the run rather than skip it.
+unknown_base=$(env -u BASE_SHA -u GITHUB_BASE_REF -u ORGANISM_SCOPE_CHANGED_FILES \
+  GITHUB_EVENT_NAME=pull_request ORGANISM_SCOPE_BASE=no-such-ref-for-scope \
+  bash "$scope" stacks-1 2>/dev/null | paste -sd' ' -)
+if [[ "$unknown_base" != "$full" ]]; then
+  echo "unknown base: expected [$full], got [$unknown_base]" >&2
+  exit 1
+fi
+
+if bash "$scope" no-such-shard >/dev/null 2>&1; then
+  echo 'an unknown shard must fail' >&2
+  exit 1
+fi
+
+echo 'change-scoped shard decisions passed'

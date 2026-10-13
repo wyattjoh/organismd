@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Runs one shard of the full suite inside `devenv shell`, with MinIO already
 # up. The integration tests run one at a time (RUST_TEST_THREADS=1), so CI
-# splits them across parallel jobs instead.
+# splits them across parallel jobs instead. A pull request's run can be
+# narrowed to the files it changes by changed-scope.sh, which sets the
+# ORGANISM_SCOPE_* variables this script honours; see integration-tests.md.
 #
 # RUST_FIRST names the Rust test binaries of rust-1; every other binary runs
 # in rust-2. STACKS_FIRST (stacks-1) and STACKS_REST (stacks-2) together name
@@ -87,9 +89,34 @@ stack_files() {
   done
 }
 
+# changed-scope.sh narrows a pull request's run and sets the ORGANISM_SCOPE_*
+# variables; they apply only to a narrowed run, since a full run sets them empty.
+scoped() {
+  [[ "${ORGANISM_SCOPE_NARROWED:-}" == true ]]
+}
+
+# Prints the Rust test args of a half: the scope's list when narrowed.
+rust_test_args() {
+  if scoped; then printf '%s\n' "${ORGANISM_SCOPE_RUST_TESTS-}"; else rust_args "$1"; fi
+}
+
+# Prints the stack files of a half: the scope's list when narrowed.
+stack_test_files() {
+  if scoped; then printf '%s\n' "${ORGANISM_SCOPE_STACK_FILES-}"; else stack_files "$1"; fi
+}
+
+# Runs the Alchemy stack files of a half; a narrowed shard may have none.
+run_stacks() {
+  local files
+  files=$(stack_test_files "$1")
+  if [[ -z "$files" ]]; then return 0; fi
+  ORGANISM_STACK_TESTS=$files cargo test --test alchemy_stacks -- --nocapture
+}
+
 # The formatting and package checks, which need neither MinIO nor a build.
 checks() {
   cargo fmt --check
+  bash .forgejo/scripts/changed-scope-test.sh
   bun install --cwd packages --frozen-lockfile
   bash .forgejo/scripts/publish-alchemy-test.sh
   local package
@@ -118,20 +145,23 @@ main() {
   wait_for_minio
   case "$shard" in
     rust-1)
+      local tests
       cargo clippy --all-targets -- -D warnings
-      # shellcheck disable=SC2046
-      cargo test $(rust_args first)
+      tests=$(rust_test_args first)
+      # shellcheck disable=SC2086
+      [[ -z "$tests" ]] || cargo test $tests
       ;;
     rust-2)
       # shellcheck disable=SC2046
-      cargo test --bins $(rust_args rest)
+      cargo test --bins $(rust_test_args rest)
       ;;
     stacks-1)
       checks
-      ORGANISM_STACK_TESTS=$(stack_files first) cargo test --test alchemy_stacks -- --nocapture
+      if scoped && [[ "${ORGANISM_SCOPE_CHECKS_ONLY:-}" == 1 ]]; then return 0; fi
+      run_stacks first
       ;;
     stacks-2)
-      ORGANISM_STACK_TESTS=$(stack_files rest) cargo test --test alchemy_stacks -- --nocapture
+      run_stacks rest
       ;;
     *)
       echo "unknown shard: $shard" >&2
@@ -140,4 +170,7 @@ main() {
   esac
 }
 
-main "$@"
+# Sourced by changed-scope.sh for its helpers, without running a shard.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

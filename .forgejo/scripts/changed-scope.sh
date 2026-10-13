@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Decides which parts of one CI shard a pull request needs, from the files it
+# changes. Prints run= and narrowed= and, when narrowed, rust_tests=,
+# stack_files= and checks_only= as $GITHUB_OUTPUT lines; reasons go to stderr.
+# A path that no narrower rule places widens its shard back to the full run,
+# so a shard only skips what is proven out of scope. Only pull_request events
+# narrow; a push always runs everything.
+set -euo pipefail
+
+# shellcheck source=.forgejo/scripts/test-shard.sh
+source "$(dirname "$0")/test-shard.sh"
+
+base=""
+
+log() { echo "scope: $*" >&2; }
+
+# Prints a full run of the shard.
+full() {
+  log "full run: $1"
+  printf 'run=true\nnarrowed=false\n'
+}
+
+# Prints a narrowed run: run, rust_tests, stack_files, checks_only.
+narrow() {
+  printf 'run=%s\nnarrowed=true\nrust_tests=%s\nstack_files=%s\nchecks_only=%s\n' "$@"
+}
+
+# Prints the merge base of the base ref and HEAD. The ref is ORGANISM_SCOPE_BASE
+# when set, else origin/$GITHUB_BASE_REF; BASE_SHA is the fallback.
+merge_base() {
+  local ref=${ORGANISM_SCOPE_BASE:-}
+  if [[ -z "$ref" && -n "${GITHUB_BASE_REF:-}" ]]; then ref=origin/$GITHUB_BASE_REF; fi
+  if [[ -n "$ref" ]] && git merge-base "$ref" HEAD 2>/dev/null; then return 0; fi
+  if [[ -n "${BASE_SHA:-}" ]] && git merge-base "$BASE_SHA" HEAD 2>/dev/null; then return 0; fi
+  return 1
+}
+
+# Prints the changed paths: the ORGANISM_SCOPE_CHANGED_FILES override when set,
+# else the diff from the merge base. --no-renames lists both sides of a rename.
+changed_files() {
+  if [[ -n ${ORGANISM_SCOPE_CHANGED_FILES+x} ]]; then
+    printf '%s\n' "$ORGANISM_SCOPE_CHANGED_FILES"
+  else
+    git diff --name-only --no-renames "$base" HEAD
+  fi | sed '/^$/d'
+}
+
+# Prints checks when packages/alchemy/package.json changes only its version
+# line, else alchemy. Without a diff to read, it is alchemy.
+package_json_scope() {
+  local diff changed
+  if [[ -n ${ORGANISM_SCOPE_PACKAGE_JSON_DIFF+x} ]]; then
+    diff=$ORGANISM_SCOPE_PACKAGE_JSON_DIFF
+  else
+    diff=$(git diff "$base" HEAD -- packages/alchemy/package.json 2>/dev/null) || diff=""
+  fi
+  changed=$(grep -E '^[+-]' <<< "$diff" | grep -vE '^(\+\+\+|---)' || true)
+  if [[ -n "$changed" ]] && ! grep -qvE '"version":' <<< "$changed"; then
+    echo checks
+  else
+    echo alchemy
+  fi
+}
+
+# Prints the scope one changed path needs: full, checks, alchemy, console,
+# stack (an Alchemy stack test file) or rust (a tests/<name>.rs binary). The
+# order matters: the first matching rule wins.
+classify() {
+  case "$1" in
+    src/* | Cargo.toml | Cargo.lock | build.rs | tests/harness/* | tests/fixtures/* | tests/*/* | nix/* | devenv.nix | devenv.yaml | devenv.lock | .forgejo/* | packages/bun.lock | packages/package.json | packages/bunfig.toml | rust-toolchain* | .cargo/*)
+      echo full ;;
+    # The release-please changelog joins its trio as checks-only.
+    packages/alchemy/CHANGELOG.md) echo checks ;;
+    packages/alchemy/test/stack/*/* | packages/alchemy/test/stack/harness.ts) echo alchemy ;;
+    packages/alchemy/test/stack/*.test.ts) echo stack ;;
+    tests/alchemy_stacks.rs) echo alchemy ;;
+    tests/*.rs) echo rust ;;
+    packages/alchemy/package.json) package_json_scope ;;
+    packages/alchemy/*) echo alchemy ;;
+    packages/console/*) echo console ;;
+    *.md | docs/* | .claude/* | skills/* | LICENSE | .gitignore | .editorconfig | lefthook.yml | .release-please-manifest.json | release-please-config.json)
+      echo checks ;;
+    *) echo full ;;
+  esac
+}
+
+# Prints the half (first or rest) that a Rust test binary belongs to.
+half_of() {
+  if contains "$1" "${RUST_FIRST[@]}"; then echo first; else echo rest; fi
+}
+
+main() {
+  local shard=$1 changed path scope name file owner half
+  local alchemy=0 checks=0 console=0
+  local stack_changed="" rust_changed="" stack_files="" rust_tests=""
+
+  case "$shard" in
+    rust-1 | rust-2 | stacks-1 | stacks-2) ;;
+    *)
+      echo "unknown shard: $shard" >&2
+      return 2
+      ;;
+  esac
+  if [[ "${GITHUB_EVENT_NAME:-}" != pull_request ]]; then
+    full "event is ${GITHUB_EVENT_NAME:-unset}, not pull_request"
+    return 0
+  fi
+
+  base=$(merge_base) || base=""
+  if [[ -z ${ORGANISM_SCOPE_CHANGED_FILES+x} && -z "$base" ]]; then
+    full "the base of this pull request is unknown"
+    return 0
+  fi
+  changed=$(changed_files) || {
+    full "the changed files cannot be listed"
+    return 0
+  }
+  if [[ -z "$changed" ]]; then
+    full "the pull request changes no files"
+    return 0
+  fi
+
+  while IFS= read -r path; do
+    # Paths are split and globbed below, so anything unusual widens the run.
+    case "$path" in
+      *[[:space:]]* | *\** | *\?* | *\[*)
+        full "$path has characters this script does not handle"
+        return 0
+        ;;
+    esac
+    scope=$(classify "$path")
+    log "$path -> $scope"
+    case "$scope" in
+      full)
+        full "$path is outside every narrower scope"
+        return 0
+        ;;
+      alchemy) alchemy=1 ;;
+      checks) checks=1 ;;
+      console) console=1 ;;
+      stack) stack_changed="$stack_changed ${path#packages/alchemy/}" ;;
+      rust) rust_changed="$rust_changed $path" ;;
+    esac
+  done <<< "$changed"
+
+  half=rest
+  if [[ "$shard" == *-1 ]]; then half=first; fi
+
+  case "$shard" in
+    rust-*)
+      if [[ -z "$rust_changed" ]]; then
+        narrow false "" "" false
+        return 0
+      fi
+      for path in $rust_changed; do
+        name=$(basename "$path" .rs)
+        [[ -f "$path" && "$(half_of "$name")" == "$half" ]] || continue
+        rust_tests="$rust_tests --test $name"
+      done
+      narrow true "${rust_tests# }" "" false
+      ;;
+    stacks-*)
+      if (( alchemy )); then
+        full "packages/alchemy changed, so every stack file runs"
+        return 0
+      fi
+      # packages/console runs its stack test in stacks-1, whichever half owns it.
+      if (( console )); then stack_changed="$stack_changed test/stack/console.test.ts"; fi
+      for file in $stack_changed; do
+        [[ -f "packages/alchemy/$file" ]] || continue
+        owner=$(stack_half "$file")
+        if [[ "$file" == test/stack/console.test.ts ]] && (( console )); then owner=first; fi
+        [[ "$owner" == "$half" ]] || continue
+        case " $stack_files " in *" $file "*) continue ;; esac
+        stack_files="$stack_files $file"
+      done
+      if [[ "$shard" == stacks-1 ]]; then
+        # Checks run for any change here; stack files only when the half owns one.
+        if (( checks == 0 )) && [[ -z "$stack_changed" ]]; then
+          narrow false "" "" false
+          return 0
+        fi
+        if [[ -z "$stack_files" ]]; then
+          narrow true "" "" true
+        else
+          narrow true "" "${stack_files# }" false
+        fi
+      else
+        if [[ -z "$stack_files" ]]; then
+          narrow false "" "" false
+          return 0
+        fi
+        narrow true "" "${stack_files# }" false
+      fi
+      ;;
+  esac
+}
+
+main "$@"

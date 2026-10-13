@@ -25,12 +25,27 @@ jobs:
         shard: [rust-1, rust-2, stacks-1, stacks-2]
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The scope diffs the pull request against its base, so it needs history.
+          fetch-depth: 0
+
+      # Decides from the changed files whether this shard runs and what it
+      # runs; a pull request that changes nothing it needs skips the rest of
+      # the job. Pushes always run everything. See changed-scope.sh.
+      - name: Scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash .forgejo/scripts/changed-scope.sh ${{ matrix.shard }} | tee -a "$GITHUB_OUTPUT"
+
       - uses: ./.forgejo/actions/devenv
+        if: ${{ steps.scope.outputs.run == 'true' }}
         with:
           agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
 
       # devenv points CARGO_HOME and BUN_INSTALL into .devenv/state.
       - uses: actions/cache@v4
+        if: ${{ steps.scope.outputs.run == 'true' }}
         with:
           path: |
             .devenv/state/cargo/registry
@@ -43,6 +58,7 @@ jobs:
             cargo-${{ runner.os }}-
 
       - uses: actions/cache@v4
+        if: ${{ steps.scope.outputs.run == 'true' }}
         with:
           path: .devenv/state/bun/install/cache
           key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
@@ -52,6 +68,7 @@ jobs:
       # where the kernel (and the job's seccomp profile) allows Landlock ABI
       # 9; this says which this runner did, without building anything.
       - name: Report the Landlock ABI
+        if: ${{ steps.scope.outputs.run == 'true' }}
         run: |
           # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
           perl -e 'my $abi = syscall(444, 0, 0, 1);
@@ -63,6 +80,7 @@ jobs:
       # Run the shard directly against MinIO instead of through `devenv test`,
       # which would repeat the checks in every shard.
       - name: Test ${{ matrix.shard }}
+        if: ${{ steps.scope.outputs.run == 'true' }}
         # celld samples the shared job cgroup. A replacement temporarily
         # splits this budget across two Apps; each Node needs headroom above
         # the runner's ~4 GiB working set to become healthy.
@@ -73,6 +91,12 @@ jobs:
           # Set the repository variable to 1 once a runner allows Landlock,
           # so `tests/sandbox.rs` fails rather than skips without it.
           ORGANISM_REQUIRE_SANDBOX: ${{ vars.ORGANISM_REQUIRE_SANDBOX }}
+          # The narrowed scope from the Scope step; test-shard.sh applies the
+          # rest only when narrowed is true, so a full run ignores them.
+          ORGANISM_SCOPE_NARROWED: ${{ steps.scope.outputs.narrowed }}
+          ORGANISM_SCOPE_RUST_TESTS: ${{ steps.scope.outputs.rust_tests }}
+          ORGANISM_SCOPE_STACK_FILES: ${{ steps.scope.outputs.stack_files }}
+          ORGANISM_SCOPE_CHECKS_ONLY: ${{ steps.scope.outputs.checks_only == 'true' && '1' || '0' }}
         run: |
           # Build the shell first: on a cold store that alone outlasts the
           # timeout on starting MinIO.
@@ -84,7 +108,7 @@ jobs:
       # Every job restores this store; see the devenv action. One shard saves
       # it once its shell is built, whatever its tests did.
       - name: Save Nix store
-        if: ${{ !cancelled() && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' }}
+        if: ${{ !cancelled() && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' && steps.scope.outputs.run == 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
