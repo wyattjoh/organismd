@@ -35,7 +35,7 @@
     "@varlock/1password-plugin": "2.0.5",
     "@vitejs/plugin-react": "6.1.1",
     "@wyattjoh/organism-alchemy": "workspace:*",
-    "alchemy": "2.0.0-beta.81",
+    "alchemy": "2.0.0-beta.83",
     "oxfmt": "0.71.0",
     "oxlint": "1.86.0",
     "tailwindcss": "4.3.3",

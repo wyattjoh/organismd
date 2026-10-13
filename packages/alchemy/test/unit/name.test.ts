@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { InstanceId } from "alchemy/InstanceId";
+import { ResourceContext } from "alchemy/ResourceContext";
 import { Stack } from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import * as Effect from "effect/Effect";
@@ -33,7 +33,12 @@ const generated = (stack: string, stage: string, id: string, instanceId = "00".r
     defaultScriptName(id, instanceId).pipe(
       Effect.provideService(Stack, { name: stack, stage } as any),
       Effect.provideService(Stage, stage),
-      Effect.provideService(InstanceId, instanceId),
+      Effect.provideService(ResourceContext, {
+        logicalId: id,
+        fqn: id,
+        instanceId,
+        type: "Cloudflare.Worker",
+      }),
     ),
   );
 
