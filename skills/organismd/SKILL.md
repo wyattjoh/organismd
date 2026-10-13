@@ -30,7 +30,7 @@ Read [prerequisites](references/prerequisites.md) when installing the private pr
 
 Identify:
 
-- **API URL**: `ORGANISM_URL`, pointing to organismd's authenticated TCP API, with `ORGANISM_API_TOKEN` supplied separately. Read `GET /status` before planning to confirm the Organism's id and existing Apps.
+- **API URL**: `ORGANISM_URL`, pointing to organismd's authenticated TCP API, with `ORGANISM_API_TOKEN` supplied separately: in CI a deploy API token scoped to the stack and its stages (`organismctl token create --stack <Stack> --stage <stage>`, minted by the operator), which gets 403 for any other stack's Apps or State. Read `GET /status` before planning to confirm the Organism's id and existing Apps.
 - **How clients reach a Worker**: with Tailscale, its own Service at `https://<script>.<tailnet>.ts.net` unless its `workersDev` is `false`; without it, only its App's Node's loopback port, which an operator's own ingress fronts; and, when it sets `domain` on an Organism whose `GET /status` reports `public.enabled`, `https://<domain>` through Cloudflare. The Worker's `url` output picks the first of public hostname, Service URL and loopback. The API address is not an application URL.
 - **Sandbox**: `GET /status` reports `sandbox.mode`. Under `landlock`, the default, a Worker can't connect to the daemon's `celld.portRange` or TCP API ports on any host, only Apps in the daemon's `sandbox.apiApps` reach the API, and container Commits are refused. Changing the sandbox is the operator's decision, not a deploy step.
 - **Stack and stage**: use an explicit `--stage` on every command; a changed stage creates separate state and Apps.
