@@ -25,7 +25,7 @@ use serde_json::Value;
 use super::seal::{self, Found};
 use super::{
     BASELINES, GENERATION_MAGIC, JOURNAL, STATE, Stacks, StateGeneration, StateSnapshot,
-    StateValue, decode, state_key,
+    StateValue, decode, journal_path, scope, state_key,
 };
 use crate::app::ManagedBy;
 use crate::bucket;
@@ -417,11 +417,12 @@ impl Stacks {
             return;
         }
         let mut current = BTreeSet::new();
+        let stage_root = journal_path(stack, stage, "");
         for (key, entry) in &snapshot.values {
             if entry.deleted {
                 continue;
             }
-            match seal::secrets(key, &entry.value, sealer) {
+            match seal::secrets(scope(&stage_root, key), &entry.value, sealer) {
                 Ok(found) => current.extend(
                     found
                         .iter()
@@ -458,7 +459,7 @@ fn resealed(
             Some(encoded) => {
                 let mut generation: StateGeneration =
                     serde_json::from_slice(encoded).context("parse a State generation")?;
-                let sealed = seal::seal(&key, &mut generation.value, sealer, found)?;
+                let sealed = seal::seal(scope(path, &key), &mut generation.value, sealer, found)?;
                 let mut bytes = GENERATION_MAGIC.to_vec();
                 bytes.extend(serde_json::to_vec(&generation)?);
                 (sealed, bytes)
@@ -466,14 +467,14 @@ fn resealed(
             None => {
                 let mut value: Value =
                     serde_json::from_slice(body).context("parse legacy State")?;
-                let sealed = seal::seal(&key, &mut value, sealer, found)?;
+                let sealed = seal::seal(scope(path, &key), &mut value, sealer, found)?;
                 (sealed, serde_json::to_vec(&value)?)
             }
         },
         BASELINES => {
             let mut baseline: StateValue =
                 serde_json::from_slice(body).context("parse a State baseline")?;
-            let sealed = seal::seal(&key, &mut baseline.value, sealer, found)?;
+            let sealed = seal::seal(scope(path, &key), &mut baseline.value, sealer, found)?;
             (sealed, serde_json::to_vec(&baseline)?)
         }
         _ => {
@@ -481,7 +482,7 @@ fn resealed(
                 serde_json::from_slice(body).context("parse a State snapshot")?;
             let mut sealed = 0;
             for (key, entry) in &mut snapshot.values {
-                sealed += seal::seal(key, &mut entry.value, sealer, found)?;
+                sealed += seal::seal(scope(path, key), &mut entry.value, sealer, found)?;
             }
             (sealed, serde_json::to_vec(&snapshot)?)
         }

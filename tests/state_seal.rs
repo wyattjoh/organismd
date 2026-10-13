@@ -453,6 +453,64 @@ fn an_interrupted_reseal_finishes_on_the_next_start() {
     assert_eq!(stacks, ["alpha", "beta"]);
 }
 
+#[test]
+fn a_sealed_value_copied_to_another_state_key_never_opens() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, sealing(&identity()));
+    let token = acquire(&daemon, "dev");
+    let (status, _) = put(
+        &daemon,
+        &format!("{STAGE}/resources/Api"),
+        &token,
+        &worker_row("canary-copied-1"),
+    );
+    assert_eq!(status, 200);
+    // The sealed row as the bucket holds it, from the stage's snapshot.
+    let sealed = (bucket.keys("_organism/state-journal/shop/dev").iter())
+        .filter_map(|key| serde_json::from_str::<Value>(&bucket.get(key)?).ok())
+        .find_map(|snapshot| {
+            let value = snapshot["values"]["resources/Api.json"]["value"].clone();
+            (!value.is_null()).then_some(value)
+        })
+        .expect("a snapshot holds the sealed row");
+    assert!(sealed.to_string().contains("__organism_sealed__"));
+
+    // Planted, as anyone with bucket access could, under another stack,
+    // another stage and another resource of the same stage.
+    for (key, path) in [
+        (
+            "_organism/state/evil/dev/resources/Api.json",
+            "/state/stacks/evil/stages/dev/resources/Api",
+        ),
+        (
+            "_organism/state/shop/prod/resources/Api.json",
+            "/state/stacks/shop/stages/prod/resources/Api",
+        ),
+        (
+            "_organism/state/shop/dev/resources/Copy.json",
+            "/state/stacks/shop/stages/dev/resources/Copy",
+        ),
+    ] {
+        bucket.put(key, &sealed.to_string());
+        let (status, body) = daemon.request("GET", path, None);
+        assert_eq!(status, 500, "{path}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("sealed for another"),
+            "{body}"
+        );
+        assert!(!body.to_string().contains("canary-copied-1"));
+    }
+    // Where it was sealed, it still opens.
+    assert_eq!(
+        daemon.request("GET", &format!("{STAGE}/resources/Api"), None),
+        (200, worker_row("canary-copied-1"))
+    );
+}
+
 fn status_of(daemon: &Daemon) -> Value {
     status_body(daemon)["stateReseal"].clone()
 }

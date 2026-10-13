@@ -247,11 +247,12 @@ impl Stacks {
         Ok(token::hex(&sealer.derive(purpose.as_bytes())))
     }
 
-    /// `value` as it is stored at `key`: every Redacted value sealed.
+    /// `value` as it is stored at `path`: every Redacted value sealed.
     /// Refuses a value holding the envelope key, and, without a secrets
     /// identity, one holding a Redacted value, which would otherwise be
     /// stored in plaintext.
-    fn sealed(&self, key: &str, value: &Value) -> Result<Value, Error> {
+    fn sealed(&self, path: &Path, value: &Value) -> Result<Value, Error> {
+        let key = state_key(path);
         if seal::reserved(value) {
             return Err(Error::Invalid(format!(
                 "a State value may not hold the key {}, which only organismd writes",
@@ -261,7 +262,8 @@ impl Stacks {
         let mut sealed = value.clone();
         match &self.sealer {
             Some(sealer) => {
-                seal::seal(key, &mut sealed, sealer, &mut Vec::new()).map_err(Error::Internal)?;
+                seal::seal(scope(path, &key), &mut sealed, sealer, &mut Vec::new())
+                    .map_err(Error::Internal)?;
             }
             None if seal::unsealed(&sealed) => {
                 return Err(Error::Conflict(format!(
@@ -274,10 +276,10 @@ impl Stacks {
         Ok(sealed)
     }
 
-    /// Seals what can be sealed of a value about to be stored at `key`.
-    fn seal_stored(&self, key: &str, value: &mut Value) -> anyhow::Result<()> {
+    /// Seals what can be sealed of a value about to be stored for `scope`.
+    fn seal_stored(&self, scope: seal::Scope, value: &mut Value) -> anyhow::Result<()> {
         if let Some(sealer) = &self.sealer {
-            seal::seal(key, value, sealer, &mut Vec::new())?;
+            seal::seal(scope, value, sealer, &mut Vec::new())?;
         }
         Ok(())
     }
@@ -393,7 +395,7 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
-        let value = self.sealed(&state_key(&path), value)?;
+        let value = self.sealed(&path, value)?;
         self.write(
             stack,
             stage,
@@ -433,7 +435,7 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = output(stack, stage)?;
-        let value = self.sealed(&state_key(&path), value)?;
+        let value = self.sealed(&path, value)?;
         self.write(
             stack,
             stage,
@@ -941,7 +943,7 @@ impl Stacks {
             _ => anyhow::anyhow!("read the State baseline"),
         })?;
         if let Some(value) = &mut value {
-            self.seal_stored(&state_key(path), value)?;
+            self.seal_stored(scope(path, &state_key(path)), value)?;
         }
         let body = serde_json::to_vec(&StateValue::new(value))?;
         let created = (self.bucket)
@@ -1050,8 +1052,9 @@ impl Stacks {
                     .insert(key.clone(), StateValue::new(value.cloned()));
             }
             // Seals what an older, unsealed snapshot carried over.
+            let stage_root = journal_path(stack, stage, "");
             for (key, entry) in &mut snapshot.values {
-                self.seal_stored(key, &mut entry.value)?;
+                self.seal_stored(scope(&stage_root, key), &mut entry.value)?;
             }
             let id = new_token()?;
             let bytes = serde_json::to_vec(&snapshot)?;
@@ -1162,7 +1165,7 @@ impl Stacks {
         let Some(mut value) = value else {
             return Ok(None);
         };
-        seal::open(&key, &mut value, self.sealer.as_ref()).map_err(Error::Internal)?;
+        seal::open(scope(path, &key), &mut value, self.sealer.as_ref()).map_err(Error::Internal)?;
         Ok(Some(value))
     }
 
@@ -1436,6 +1439,17 @@ fn state_key(path: &Path) -> String {
         .skip(4)
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// The scope a value at `key` of the stage `path` lies in (a State,
+/// baseline or journal path), its stack and stage as their encoded segments.
+fn scope<'a>(path: &'a Path, key: &'a str) -> seal::Scope<'a> {
+    let mut segments = path.as_ref().split('/').skip(2);
+    seal::Scope {
+        stack: segments.next().unwrap_or_default(),
+        stage: segments.next().unwrap_or_default(),
+        key,
+    }
 }
 
 fn journal_path(stack: &str, stage: &str, id: &str) -> Path {

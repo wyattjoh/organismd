@@ -13,10 +13,17 @@
 //!   `keyJwk` of a `secret_key` one, which producers unwrap to plain strings.
 //!
 //! Each becomes `{"__organism_sealed__": {"v": 1, "age": "<base64>"}}`, whose
-//! ciphertext holds `{"k": <State key>, "v": <subtree>}`: age has no
-//! associated data, so the State key it belongs to rides inside it, and a
-//! sealed value copied to another key doesn't open there. Sealing skips
-//! what is sealed already, so it is idempotent and leaves those bytes
+//! ciphertext holds `{"at": {"stack", "stage", "key", "path"}, "v": <subtree>}`.
+//! age has no associated data, so where the subtree belongs rides inside the
+//! ciphertext, as JSON (whose strings can't be forged into another field):
+//! the stack and stage (as their percent-encoded path segments), the State
+//! key (`resources/<fqn>.json` or `output.json`) and the JSON path inside the
+//! value (object keys as strings, array indices as numbers). Opening refuses
+//! a ciphertext whose binding differs in any of them, so a sealed value
+//! copied to another stack, stage, resource or field never opens there and
+//! organismd never answers its plaintext to whoever can read that State.
+//! There is one version, and no envelope opens without its binding. Sealing
+//! skips what is sealed already, so it is idempotent and leaves those bytes
 //! unchanged; opening passes unsealed subtrees through.
 
 use anyhow::{Context as _, bail};
@@ -50,11 +57,51 @@ struct Envelope {
     age: String,
 }
 
-/// The sealed plaintext: the subtree, bound to its State key.
+/// The State value a subtree belongs to: its stack and stage, as their
+/// percent-encoded path segments, and its State key.
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    pub stack: &'a str,
+    pub stage: &'a str,
+    pub key: &'a str,
+}
+
+impl std::fmt::Display for Scope<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} of stack {} stage {}",
+            self.key, self.stack, self.stage
+        )
+    }
+}
+
+/// Where a sealed subtree belongs, as it rides in the ciphertext.
+#[derive(PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct At {
+    stack: String,
+    stage: String,
+    key: String,
+    path: Vec<Value>,
+}
+
+impl At {
+    fn of(scope: Scope, path: &[Value]) -> Self {
+        Self {
+            stack: scope.stack.to_string(),
+            stage: scope.stage.to_string(),
+            key: scope.key.to_string(),
+            path: path.to_vec(),
+        }
+    }
+}
+
+/// The sealed plaintext: the subtree, bound to where it belongs.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bound {
-    k: String,
+    at: At,
     v: Value,
 }
 
@@ -88,26 +135,32 @@ fn is_envelope(value: &Value) -> bool {
         .is_some_and(|object| object.len() == 1 && object.contains_key(SEALED))
 }
 
-/// Calls `on` with every sensitive subtree of `value` not sealed yet, and
-/// the name it goes by: the nearest object key above it, or a binding
-/// item's `name`.
+/// What [`visit`] calls with each sensitive subtree, its name and its path.
+type OnSensitive<'a> = dyn FnMut(&mut Value, &str, &[Value]) -> anyhow::Result<()> + 'a;
+
+/// Calls `on` with every sensitive subtree of `value` not sealed yet, the
+/// name it goes by (the nearest object key above it, or a binding item's
+/// `name`) and its JSON path in the value.
 fn visit(
     value: &mut Value,
     name: &str,
-    on: &mut dyn FnMut(&mut Value, &str) -> anyhow::Result<()>,
+    path: &mut Vec<Value>,
+    on: &mut OnSensitive,
 ) -> anyhow::Result<()> {
     if is_envelope(value) {
         return Ok(());
     }
     match value {
         Value::Array(items) => {
-            for item in items {
-                visit(item, name, on)?;
+            for (index, item) in items.iter_mut().enumerate() {
+                path.push(Value::from(index));
+                visit(item, name, path, on)?;
+                path.pop();
             }
             Ok(())
         }
         Value::Object(object) => match sensitive(object) {
-            Some(Sensitive::Whole) => on(value, name),
+            Some(Sensitive::Whole) => on(value, name, path),
             Some(Sensitive::Fields(fields)) => {
                 let name = (object.get("name").and_then(Value::as_str))
                     .unwrap_or(name)
@@ -116,14 +169,18 @@ fn visit(
                     if let Some(inner) = object.get_mut(*field)
                         && !is_envelope(inner)
                     {
-                        on(inner, &name)?;
+                        path.push(Value::from(*field));
+                        on(inner, &name, path)?;
+                        path.pop();
                     }
                 }
                 Ok(())
             }
             None => {
                 for (key, inner) in object.iter_mut() {
-                    visit(inner, key, on)?;
+                    path.push(Value::from(key.as_str()));
+                    visit(inner, key, path, on)?;
+                    path.pop();
                 }
                 Ok(())
             }
@@ -164,19 +221,19 @@ fn leaves(subtree: &Value, name: &str, found: &mut Vec<Found>) {
 }
 
 /// Seals every sensitive subtree of `value` not sealed yet, bound to
-/// `key`, adding the plaintext it held to `found`. Returns how many it
-/// sealed.
+/// `scope` and its path in `value`, adding the plaintext it held to
+/// `found`. Returns how many it sealed.
 pub fn seal(
-    key: &str,
+    scope: Scope,
     value: &mut Value,
     sealer: &Sealer,
     found: &mut Vec<Found>,
 ) -> anyhow::Result<usize> {
     let mut sealed = 0;
-    visit(value, "", &mut |subtree, name| {
+    visit(value, "", &mut Vec::new(), &mut |subtree, name, path| {
         leaves(subtree, name, found);
         let bound = Bound {
-            k: key.to_string(),
+            at: At::of(scope, path),
             v: subtree.take(),
         };
         let ciphertext = sealer
@@ -203,12 +260,26 @@ fn envelope(ciphertext: &[u8]) -> Value {
 }
 
 /// Replaces every sealed subtree of `value` with what was sealed, refusing
-/// one sealed for another key than `key`. Unsealed subtrees pass through.
-pub fn open(key: &str, value: &mut Value, sealer: Option<&Sealer>) -> anyhow::Result<()> {
+/// one sealed for anywhere but `scope` and the path it sits at. Unsealed
+/// subtrees pass through.
+pub fn open(scope: Scope, value: &mut Value, sealer: Option<&Sealer>) -> anyhow::Result<()> {
+    open_at(scope, value, &mut Vec::new(), sealer)
+}
+
+fn open_at(
+    scope: Scope,
+    value: &mut Value,
+    path: &mut Vec<Value>,
+    sealer: Option<&Sealer>,
+) -> anyhow::Result<()> {
+    let key = scope;
     match value {
-        Value::Array(items) => items
-            .iter_mut()
-            .try_for_each(|item| open(key, item, sealer)),
+        Value::Array(items) => items.iter_mut().enumerate().try_for_each(|(index, item)| {
+            path.push(Value::from(index));
+            let opened = open_at(scope, item, path, sealer);
+            path.pop();
+            opened
+        }),
         Value::Object(object) if object.len() == 1 && object.contains_key(SEALED) => {
             let Some(sealer) = sealer else {
                 bail!(
@@ -232,15 +303,18 @@ pub fn open(key: &str, value: &mut Value, sealer: Option<&Sealer>) -> anyhow::Re
                 .with_context(|| format!("open a sealed value of State value {key}"))?;
             let bound: Bound = serde_json::from_slice(&plaintext)
                 .with_context(|| format!("read an opened value of State value {key}"))?;
-            if bound.k != key {
-                bail!("State value {key} holds a value sealed for another State value");
+            if bound.at != At::of(scope, path) {
+                bail!("State value {key} holds a value sealed for another State value or field");
             }
             *value = bound.v;
             Ok(())
         }
-        Value::Object(object) => object
-            .values_mut()
-            .try_for_each(|inner| open(key, inner, sealer)),
+        Value::Object(object) => object.iter_mut().try_for_each(|(field, inner)| {
+            path.push(Value::from(field.as_str()));
+            let opened = open_at(scope, inner, path, sealer);
+            path.pop();
+            opened
+        }),
         _ => Ok(()),
     }
 }
@@ -259,7 +333,7 @@ pub fn reserved(value: &Value) -> bool {
 pub fn unsealed(value: &Value) -> bool {
     let mut copy = value.clone();
     let mut any = false;
-    let _ = visit(&mut copy, "", &mut |_, _| {
+    let _ = visit(&mut copy, "", &mut Vec::new(), &mut |_, _, _| {
         any = true;
         Ok(())
     });
@@ -268,11 +342,11 @@ pub fn unsealed(value: &Value) -> bool {
 
 /// The plaintext secrets `value` holds, sealed or not, opening sealed ones
 /// with `sealer`.
-pub fn secrets(key: &str, value: &Value, sealer: &Sealer) -> anyhow::Result<Vec<Found>> {
+pub fn secrets(scope: Scope, value: &Value, sealer: &Sealer) -> anyhow::Result<Vec<Found>> {
     let mut opened = value.clone();
-    open(key, &mut opened, Some(sealer))?;
+    open(scope, &mut opened, Some(sealer))?;
     let mut found = Vec::new();
-    visit(&mut opened, "", &mut |subtree, name| {
+    visit(&mut opened, "", &mut Vec::new(), &mut |subtree, name, _| {
         leaves(subtree, name, &mut found);
         Ok(())
     })?;
@@ -286,6 +360,14 @@ mod tests {
     use super::*;
 
     const CANARY: &str = "sk-live-canary-7f3a";
+
+    fn at(key: &str) -> Scope<'_> {
+        Scope {
+            stack: "shop",
+            stage: "dev",
+            key,
+        }
+    }
 
     fn sealer() -> Sealer {
         Sealer::new(age::x25519::Identity::generate())
@@ -319,7 +401,7 @@ mod tests {
         let original = row();
         let mut value = original.clone();
         let mut found = Vec::new();
-        let sealed = seal("resources/Api.json", &mut value, &sealer, &mut found).unwrap();
+        let sealed = seal(at("resources/Api.json"), &mut value, &sealer, &mut found).unwrap();
         assert_eq!(sealed, 6);
         let text = value.to_string();
         assert!(!text.contains(CANARY), "{text}");
@@ -337,7 +419,7 @@ mod tests {
                 "API_KEY", "API_KEY", "API_KEY", "OTHER", "SIGNING", "SIGNING", "TOKEN"
             ]
         );
-        open("resources/Api.json", &mut value, Some(&sealer)).unwrap();
+        open(at("resources/Api.json"), &mut value, Some(&sealer)).unwrap();
         assert_eq!(value, original);
     }
 
@@ -345,10 +427,13 @@ mod tests {
     fn sealing_is_idempotent_and_leaves_sealed_bytes_alone() {
         let sealer = sealer();
         let mut value = row();
-        seal("output", &mut value, &sealer, &mut Vec::new()).unwrap();
+        seal(at("output"), &mut value, &sealer, &mut Vec::new()).unwrap();
         let once = value.to_string();
         let mut found = Vec::new();
-        assert_eq!(seal("output", &mut value, &sealer, &mut found).unwrap(), 0);
+        assert_eq!(
+            seal(at("output"), &mut value, &sealer, &mut found).unwrap(),
+            0
+        );
         assert!(found.is_empty());
         assert_eq!(value.to_string(), once);
         assert!(!unsealed(&value));
@@ -358,10 +443,10 @@ mod tests {
     #[test]
     fn open_passes_unsealed_values_through() {
         let mut value = row();
-        open("output", &mut value, None).unwrap();
+        open(at("output"), &mut value, None).unwrap();
         assert_eq!(value, row());
         let mut plain = json!({ "a": [1, "b", null], "c": { "d": true } });
-        seal("output", &mut plain, &sealer(), &mut Vec::new()).unwrap();
+        seal(at("output"), &mut plain, &sealer(), &mut Vec::new()).unwrap();
         assert_eq!(plain, json!({ "a": [1, "b", null], "c": { "d": true } }));
     }
 
@@ -369,13 +454,24 @@ mod tests {
     fn refuses_a_value_sealed_for_another_key() {
         let sealer = sealer();
         let mut value = row();
-        seal("resources/Api.json", &mut value, &sealer, &mut Vec::new()).unwrap();
-        let error = open("resources/Other.json", &mut value.clone(), Some(&sealer)).unwrap_err();
+        seal(
+            at("resources/Api.json"),
+            &mut value,
+            &sealer,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let error = open(
+            at("resources/Other.json"),
+            &mut value.clone(),
+            Some(&sealer),
+        )
+        .unwrap_err();
         assert!(
             format!("{error:#}").contains("sealed for another"),
             "{error:#}"
         );
-        let error = open("resources/Api.json", &mut value, None).unwrap_err();
+        let error = open(at("resources/Api.json"), &mut value, None).unwrap_err();
         assert!(
             format!("{error:#}").contains("no secrets identity"),
             "{error:#}"
@@ -384,10 +480,81 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_value_opens_nowhere_but_where_it_was_sealed() {
+        let sealer = sealer();
+        let mut value = row();
+        let key = "resources/Api.json";
+        seal(at(key), &mut value, &sealer, &mut Vec::new()).unwrap();
+        // The same bytes under another stack, stage, State key or output.
+        for scope in [
+            Scope {
+                stack: "other",
+                stage: "dev",
+                key,
+            },
+            Scope {
+                stack: "shop",
+                stage: "prod",
+                key,
+            },
+            Scope {
+                stack: "shop",
+                stage: "dev",
+                key: "resources/Other.json",
+            },
+            Scope {
+                stack: "shop",
+                stage: "dev",
+                key: "output.json",
+            },
+            // An encoded segment can't be shifted into its neighbour.
+            Scope {
+                stack: "shop/dev",
+                stage: "",
+                key,
+            },
+        ] {
+            let error = open(scope, &mut value.clone(), Some(&sealer)).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("sealed for another"),
+                "{error:#}"
+            );
+        }
+        // Moved to another field of the same value.
+        let mut moved = value.clone();
+        moved["attr"]["url"] = moved["props"]["env"]["API_KEY"].take();
+        moved["props"]["env"]["API_KEY"] = json!("x");
+        let error = open(at(key), &mut moved, Some(&sealer)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("another State value or field"),
+            "{error:#}"
+        );
+        // Where it was sealed, it opens.
+        open(at(key), &mut value, Some(&sealer)).unwrap();
+        assert_eq!(value, row());
+    }
+
+    #[test]
+    fn an_envelope_of_another_version_or_shape_never_opens() {
+        let sealer = sealer();
+        let mut value = json!({ "t": { "__redacted__": CANARY } });
+        seal(at("output.json"), &mut value, &sealer, &mut Vec::new()).unwrap();
+        let mut downgraded = value.clone();
+        downgraded["t"][SEALED]["v"] = json!(0);
+        assert!(open(at("output.json"), &mut downgraded, Some(&sealer)).is_err());
+        // A ciphertext of a bare subtree, without its binding, is refused.
+        let bare = sealer
+            .seal(&serde_json::to_vec(&json!({ "v": CANARY })).unwrap())
+            .unwrap();
+        let mut unbound = json!({ "t": envelope(&bare) });
+        assert!(open(at("output.json"), &mut unbound, Some(&sealer)).is_err());
+    }
+
+    #[test]
     fn another_identity_cannot_open() {
         let mut value = row();
-        seal("output", &mut value, &sealer(), &mut Vec::new()).unwrap();
-        assert!(open("output", &mut value, Some(&sealer())).is_err());
+        seal(at("output"), &mut value, &sealer(), &mut Vec::new()).unwrap();
+        assert!(open(at("output"), &mut value, Some(&sealer())).is_err());
     }
 
     #[test]
@@ -401,8 +568,8 @@ mod tests {
     fn lists_the_secrets_a_sealed_value_holds() {
         let sealer = sealer();
         let mut value = row();
-        seal("output", &mut value, &sealer, &mut Vec::new()).unwrap();
-        let found = secrets("output", &value, &sealer).unwrap();
+        seal(at("output"), &mut value, &sealer, &mut Vec::new()).unwrap();
+        let found = secrets(at("output"), &value, &sealer).unwrap();
         assert_eq!(found.len(), 7);
         assert!(
             found
