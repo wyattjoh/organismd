@@ -26,6 +26,19 @@ struct Status {
     sandbox: Option<Sandbox>,
     #[serde(default)]
     storage_credentials: Option<Storage>,
+    #[serde(default)]
+    state_reseal: Option<StateReseal>,
+}
+
+/// The State reseal pass and the stacks whose secrets to rotate.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StateReseal {
+    state: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    rotate: Vec<serde_json::Value>,
 }
 
 /// Which bucket credentials Apps hold.
@@ -331,11 +344,17 @@ fn render(status: &Status) -> String {
         .as_ref()
         .map(render_storage)
         .unwrap_or_default();
+    let reseal = status
+        .state_reseal
+        .as_ref()
+        .map(render_reseal)
+        .unwrap_or_default();
     if status.apps.is_empty() {
         return [
             "No Apps.\n".to_string(),
             sandbox,
             storage,
+            reseal,
             tailscale,
             public,
         ]
@@ -380,6 +399,7 @@ fn render(status: &Status) -> String {
         cleanup,
         sandbox,
         storage,
+        reseal,
         tailscale,
         public,
     ]
@@ -387,6 +407,23 @@ fn render(status: &Status) -> String {
     .filter(|section| !section.is_empty())
     .collect::<Vec<_>>()
     .join("\n")
+}
+
+/// Where the State reseal pass stands and how many stacks' secrets to
+/// rotate; `--json` names them.
+fn render_reseal(reseal: &StateReseal) -> String {
+    let mut text = match reseal.rotate.len() {
+        0 => format!("State reseal: {}\n", reseal.state),
+        stacks => format!(
+            "State reseal: {}; rotate the secrets of {stacks} stack{} (organismctl status --json for names)\n",
+            reseal.state,
+            if stacks == 1 { "" } else { "s" }
+        ),
+    };
+    if let Some(error) = &reseal.error {
+        text.push_str(&format!("  State reseal error: {error}\n"));
+    }
+    text
 }
 
 /// The public endpoint: where Pingap listens, each process's pid (or that

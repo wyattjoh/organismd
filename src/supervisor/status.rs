@@ -9,6 +9,7 @@ use super::{AppView, Supervisor};
 use crate::celld::Node;
 use crate::public::PublicView;
 use crate::sandbox::SandboxView;
+use crate::state::ResealView;
 use crate::storage::StorageView;
 use crate::tailscale::TailscaleView;
 
@@ -26,6 +27,9 @@ pub struct Status {
     pub sandbox: SandboxView,
     /// Which bucket credentials Apps hold: the mode and its backend.
     pub storage_credentials: StorageView,
+    /// The State reseal pass, and the stacks whose secrets to rotate, by
+    /// name only.
+    pub state_reseal: Option<ResealView>,
 }
 
 #[derive(Serialize)]
@@ -89,7 +93,22 @@ impl Supervisor {
                     });
                 AppStatus { app, converged }
             })
-            .collect();
+            .collect::<Vec<AppStatus>>();
+        let state_reseal = self.reseal.as_ref().map(|reseal| {
+            let mut view = reseal.view();
+            for rotate in &mut view.rotate {
+                rotate.apps = (apps.iter())
+                    .filter(|app| {
+                        app.app
+                            .managed_by
+                            .as_ref()
+                            .is_some_and(|by| by.stack == rotate.stack && by.stage == rotate.stage)
+                    })
+                    .map(|app| app.app.name.clone())
+                    .collect();
+            }
+            view
+        });
         Status {
             id: self.organism_id.clone(),
             apps,
@@ -100,6 +119,7 @@ impl Supervisor {
             },
             sandbox: self.sandbox_view,
             storage_credentials: self.celld.credentials().view(),
+            state_reseal,
         }
     }
 }

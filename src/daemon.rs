@@ -206,7 +206,7 @@ async fn serve(
     };
     let listener = bind_socket(&config.api.socket)?;
     let registry = Registry::new(bucket.clone());
-    let stacks = Arc::new(Stacks::new(bucket.clone()));
+    let stacks = Arc::new(Stacks::new(bucket.clone(), sealer.clone()));
     let origin = match &broker_listener {
         Some(listener) => Some(format!("http://{}", listener.local_addr()?)),
         None => None,
@@ -249,7 +249,8 @@ async fn serve(
         .with_sandbox(sandbox, sandbox_view)
         .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
         .with_tailscale(tailscaled.clone())
-        .with_public(public.clone()),
+        .with_public(public.clone())
+        .with_state_reseal(stacks.resealing()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.
     // Its Apps' services proxy straight to their Nodes.
@@ -305,11 +306,28 @@ async fn serve(
         storage::check_existing_apps(config.storage().mode, &existing)?;
         credentials.check().await?;
         lease.check()?;
+        let managers: Vec<_> = (records.iter())
+            .filter(|record| !record.deleted)
+            .filter_map(|record| Some((record.app.name.clone(), record.managed_by.clone()?)))
+            .collect();
         tokio::select! {
             _ = supervisor.restore(records) => {}
             _ = fence.cancelled() => {}
         }
         lease.check()?;
+        // Seals State written before Redacted values were sealed, in the
+        // background so a large journal doesn't hold up the API; its
+        // writes are fenced like every other.
+        let resealing = tokio::spawn({
+            let stacks = stacks.clone();
+            let fence = fence.clone();
+            async move {
+                tokio::select! {
+                    () = stacks.reseal(managers) => {}
+                    () = fence.cancelled() => {}
+                }
+            }
+        });
         println!(
             "organismd: celld {} on bucket {}, API on {}",
             config.celld.version,
@@ -369,6 +387,7 @@ async fn serve(
             () = abandon => Ok(()),
         };
         health_checks.abort();
+        resealing.abort();
         served
     }
     .await;

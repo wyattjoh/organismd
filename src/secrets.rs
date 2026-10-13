@@ -116,6 +116,28 @@ impl Sealer {
     pub fn open(&self, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
         age::decrypt(&self.identity, ciphertext).context("age-decrypt")
     }
+
+    /// A 32-byte key for `purpose`, derived with HKDF-SHA256 from the
+    /// identity, so it changes only with the identity and never needs
+    /// storing. Distinct purposes give independent keys.
+    pub fn derive(&self, purpose: &[u8]) -> [u8; 32] {
+        use age::secrecy::ExposeSecret as _;
+        use ring::hkdf;
+        let secret = self.identity.to_string();
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"organism secrets identity")
+            .extract(secret.expose_secret().as_bytes());
+        let mut key = [0; 32];
+        prk.expand(&[purpose], hkdf::HKDF_SHA256)
+            .and_then(|okm| okm.fill(&mut key))
+            .expect("HKDF-SHA256 expands to 32 bytes");
+        key
+    }
+
+    /// The hex HMAC-SHA256 of `message` under `key`.
+    pub fn mac(key: &[u8; 32], message: &[u8]) -> String {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+        hex(ring::hmac::sign(&key, message).as_ref())
+    }
 }
 
 /// The file the identity is read from, when one is configured.
@@ -618,9 +640,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_sealer_round_trips() {
-        let (identity, _) = generated();
-        let sealer = Sealer::new(identity);
+    fn a_sealer_round_trips_and_derives_independent_keys() {
+        let (identity, key) = generated();
+        let sealer = Sealer::new(identity.clone());
         let sealed = sealer.seal(b"sk-live-1").unwrap();
         assert_ne!(
             sealer.seal(b"sk-live-1").unwrap(),
@@ -630,6 +652,17 @@ mod tests {
         assert_eq!(sealer.open(&sealed).unwrap(), b"sk-live-1");
         let stranger = Sealer::new(age::x25519::Identity::generate());
         assert!(stranger.open(&sealed).is_err());
+
+        // The same identity derives the same key, another purpose another.
+        assert_eq!(sealer.derive(b"a"), Sealer::new(identity).derive(b"a"));
+        assert_ne!(sealer.derive(b"a"), sealer.derive(b"b"));
+        assert_ne!(sealer.derive(b"a"), stranger.derive(b"a"));
+        let derived = hex(&sealer.derive(b"a"));
+        assert!(!key.to_lowercase().contains(&derived[..16]));
+        let mac = Sealer::mac(&sealer.derive(b"a"), b"value");
+        assert_eq!(mac, Sealer::mac(&sealer.derive(b"a"), b"value"));
+        assert_ne!(mac, Sealer::mac(&sealer.derive(b"b"), b"value"));
+        assert_eq!(mac.len(), 64);
     }
 
     #[test]
