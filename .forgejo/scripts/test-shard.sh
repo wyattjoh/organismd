@@ -159,6 +159,8 @@ main() {
     stacks-1)
       checks
       if scoped && [[ "${ORGANISM_SCOPE_CHECKS_ONLY:-}" == 1 ]]; then return 0; fi
+      # `alchemy dev` over the fixtures needs the package but no organismd.
+      bun run --cwd packages/alchemy test:dev
       run_stacks first
       ;;
     stacks-2)
