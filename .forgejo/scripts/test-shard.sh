@@ -48,6 +48,7 @@ STACKS_SHARD_3=(
   test/stack/websockets.test.ts
   test/stack/plain.test.ts
   test/stack/roll.test.ts
+  test/stack/scopes.test.ts
 )
 
 contains() {
