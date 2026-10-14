@@ -1000,11 +1000,24 @@ impl Supervisor {
     }
 
     /// The App's recent Node output, for a principal confined to `scope`
-    /// when it is a deploy token's.
-    pub fn logs_for(&self, name: &str, scope: Option<&Scope>) -> Result<Arc<AppLogs>, Error> {
+    /// when it is a deploy token's; with a `worker`, only while the App has
+    /// that Worker.
+    pub fn logs_for(
+        &self,
+        name: &str,
+        scope: Option<&Scope>,
+        worker: Option<&str>,
+    ) -> Result<Arc<AppLogs>, Error> {
         let apps = self.apps.lock().unwrap();
         let entry = apps.get(name).ok_or_else(|| not_found(name))?;
         access::reach_app(scope, name, entry.managed_by.as_ref())?;
+        if let Some(worker) = worker
+            && !entry.logs.knows(worker)
+        {
+            return Err(Error::NotFound(format!(
+                "App {name} has no Worker {worker}"
+            )));
+        }
         Ok(entry.logs.clone())
     }
 
@@ -2118,14 +2131,17 @@ impl Drop for Entry {
 }
 
 /// The scripts `deployed` deploys its Workers under, which their console
-/// tags name (ADR 0018).
+/// tags name (ADR 0018), the router's among them.
 pub(crate) fn deployed_scripts<'a>(
     deployed: impl IntoIterator<Item = &'a Deployed>,
 ) -> impl Iterator<Item = String> {
     deployed
         .into_iter()
         .flat_map(|deployed| deployed.workers.iter())
-        .filter_map(|worker| worker.script.clone())
+        .filter_map(|worker| match worker.router {
+            true => Some(commit::ROUTER_SCRIPT.to_owned()),
+            false => worker.script.clone(),
+        })
 }
 
 impl Entry {

@@ -12,7 +12,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -328,10 +328,11 @@ async fn events(
 }
 
 /// `GET /apps/{name}/logs`'s query: `worker` narrows the lines to that
-/// script's and the Node's.
+/// script's and the Node's, and `tail` the backlog to its last lines.
 #[derive(Deserialize)]
 struct LogsQuery {
     worker: Option<String>,
+    tail: Option<usize>,
 }
 
 /// An App's recent Node output as NDJSON, one [`crate::log::Line`] per
@@ -339,15 +340,23 @@ struct LogsQuery {
 /// until the App is deleted, organismd stops or the client goes away. A
 /// reader too slow for the live lines skips the ones it missed. With
 /// `?worker=<script>`, only that Worker's lines and the Node's, which no
-/// Worker printed.
+/// Worker printed (404 when the App has no such Worker); with `?tail=<n>`,
+/// only the last `n` lines of the backlog.
 async fn app_logs(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(Stopping(stopping)): Extension<Stopping>,
     Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
-    Query(LogsQuery { worker }): Query<LogsQuery>,
+    query: Result<Query<LogsQuery>, QueryRejection>,
 ) -> Response {
-    let logs = match supervisor.logs_for(&name, scope_of(&principal)) {
+    let Query(LogsQuery { worker, tail }) = match query {
+        Ok(query) => query,
+        Err(rejection) => {
+            let why = format!("query: {}", rejection.body_text());
+            return supervisor::Error::Invalid(why).into_response();
+        }
+    };
+    let logs = match supervisor.logs_for(&name, scope_of(&principal), worker.as_deref()) {
         Ok(logs) => logs,
         Err(failure) => return failure.into_response(),
     };
@@ -358,9 +367,12 @@ async fn app_logs(
         Ok::<_, Infallible>(Bytes::from(bytes))
     };
     let shown = move |kept: &crate::log::Line| kept.shown_for(worker.as_deref());
-    let backlog = (backlog.iter().filter(|kept| shown(kept)))
+    let mut backlog = (backlog.iter().filter(|kept| shown(kept)))
         .map(|kept| line(kept))
         .collect::<Vec<_>>();
+    if let Some(tail) = tail {
+        backlog.drain(..backlog.len().saturating_sub(tail));
+    }
     let backlog = futures::stream::iter(backlog);
     let live = futures::stream::unfold((live, logs), move |(mut live, logs)| {
         let mut stopping = stopping.clone();

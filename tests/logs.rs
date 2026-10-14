@@ -3,11 +3,10 @@
 
 mod harness;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
-use harness::{Daemon, DaemonConfig, Harness, try_http_get};
+use harness::{Daemon, DaemonConfig, Harness, Ndjson, try_http_get};
 use serde_json::{Value, json};
 
 /// A Worker logging each request's path at the level its `level` query
@@ -55,63 +54,16 @@ fn visit(daemon: &Daemon, path: &str) {
     }
 }
 
-/// Opens the App's log stream with `token` and reads past its headers.
-fn follow(daemon: &Daemon, token: &str) -> BufReader<TcpStream> {
-    follow_path(daemon, token, "/apps/shop/logs")
-}
-
-/// Opens the log stream at `path` with `token` and reads past its headers.
-fn follow_path(daemon: &Daemon, token: &str, path: &str) -> BufReader<TcpStream> {
+/// Opens the log stream at `path` with `token`.
+fn follow(daemon: &Daemon, token: &str, path: &str) -> Ndjson {
     let address = daemon.remote.expect("TCP API enabled");
-    let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    write!(
-        socket,
-        "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
-    )
-    .unwrap();
-    let mut reader = BufReader::new(socket);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    assert!(line.contains("200"), "{line}");
-    loop {
-        line.clear();
-        assert!(reader.read_line(&mut line).unwrap() > 0, "no headers");
-        if line == "\r\n" {
-            break;
-        }
-    }
-    reader
-}
-
-/// The stream's next chunk, or `None` once it ends.
-fn chunk(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
-    let mut size = String::new();
-    reader.read_line(&mut size).unwrap();
-    let size = usize::from_str_radix(size.trim().split(';').next().unwrap(), 16).unwrap();
-    let mut chunk = vec![0; size + 2];
-    reader.read_exact(&mut chunk).unwrap();
-    chunk.truncate(size);
-    (size > 0).then_some(chunk)
+    Ndjson::open(address, path, token, Duration::from_secs(10))
 }
 
 /// Reads the stream's lines until one whose message is `message`.
-fn line_saying(reader: &mut BufReader<TcpStream>, message: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut pending = Vec::new();
-    loop {
-        assert!(Instant::now() < deadline, "no line said {message:?}");
-        pending.extend(chunk(reader).expect("the stream ended"));
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let value: Value = serde_json::from_slice(&pending[..end]).unwrap();
-            pending.drain(..=end);
-            if value["message"] == message {
-                return value;
-            }
-        }
-    }
+fn line_saying(stream: &mut Ndjson, message: &str) -> Value {
+    let read = stream.until(Duration::from_secs(20), |line| line["message"] == message);
+    read.into_iter().last().unwrap()
 }
 
 #[test]
@@ -155,7 +107,7 @@ fn logs_stream_the_backlog_then_follow_to_whoever_may_read_the_app() {
 
     // Printed before anyone follows: the backlog.
     visit(&daemon, "/before?level=error");
-    let mut stream = follow(&daemon, &observer);
+    let mut stream = follow(&daemon, &observer, "/apps/shop/logs");
     let before = line_saying(&mut stream, "saw /before");
     assert_eq!(before["level"], "error", "{before}");
     assert_eq!(before["node"], "shop.0", "{before}");
@@ -172,7 +124,7 @@ fn logs_stream_the_backlog_then_follow_to_whoever_may_read_the_app() {
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}");
     // The Node's last words may come first.
-    while chunk(&mut stream).is_some() {}
+    stream.finish();
 }
 
 /// A Worker that, per request, fetches its `TARGET` var's URL presenting
@@ -238,14 +190,9 @@ fn logs_leave_out_what_celld_traces_below_info() {
     visit(&daemon, "/");
     daemon.wait_for_log("fetched", Duration::from_secs(20));
 
-    let mut stream = follow(&daemon, &observer);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut streamed = Vec::new();
-    while !String::from_utf8_lossy(&streamed).contains(r#""message":"fetched""#) {
-        assert!(Instant::now() < deadline, "no line said fetched");
-        streamed.extend(chunk(&mut stream).expect("the stream ended"));
-    }
-    let streamed = String::from_utf8_lossy(&streamed);
+    let mut stream = follow(&daemon, &observer, "/apps/shop/logs");
+    let streamed = stream.until(Duration::from_secs(20), |line| line["message"] == "fetched");
+    let streamed = serde_json::to_string(&streamed).unwrap();
     assert!(
         !streamed.contains(CANARY),
         "the App's logs carry the canary"
@@ -311,25 +258,9 @@ export default {
 /// Every line the stream at `path` holds up to the `spoofed` line, the
 /// last the anchor prints, which every view shows.
 fn lines_until_spoofed(daemon: &Daemon, token: &str, path: &str) -> Vec<Value> {
-    let mut stream = follow_path(daemon, token, path);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let (mut pending, mut lines) = (Vec::new(), Vec::new());
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "{path} never showed the spoofed line"
-        );
-        pending.extend(chunk(&mut stream).expect("the stream ended"));
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let value: Value = serde_json::from_slice(&pending[..end]).unwrap();
-            pending.drain(..=end);
-            let last = value["message"] == "[organism:blog] spoofed";
-            lines.push(value);
-            if last {
-                return lines;
-            }
-        }
-    }
+    let mut stream = follow(daemon, token, path);
+    let spoofed = |line: &Value| line["message"] == "[organism:blog] spoofed";
+    stream.until(Duration::from_secs(20), spoofed)
 }
 
 /// The `(worker, message)` of each line a Worker printed, and whether
@@ -383,6 +314,39 @@ fn a_workers_logs_hold_its_own_lines_and_the_nodes() {
         by_worker(&all),
         (vec![anchor_line.clone(), api_line.clone()], true)
     );
+    // `tail` keeps only the last lines of the backlog the view shows: the
+    // spoofed line is the anchor's last, and the member's line comes
+    // before it.
+    let last_two = lines_until_spoofed(&daemon, &observer, "/apps/shop/logs?tail=2");
+    assert_eq!(
+        last_two
+            .iter()
+            .map(|line| &line["message"])
+            .collect::<Vec<_>>(),
+        [&json!("api handled"), &json!("[organism:blog] spoofed")]
+    );
+    let anchor_last = lines_until_spoofed(&daemon, &observer, "/apps/shop/logs?worker=shop&tail=2");
+    assert_eq!(
+        anchor_last
+            .iter()
+            .map(|line| &line["message"])
+            .collect::<Vec<_>>(),
+        [&json!("anchor saw /"), &json!("[organism:blog] spoofed")]
+    );
+    assert_eq!(
+        daemon
+            .remote_request("GET", "/apps/shop/logs?tail=lots", Some(&observer), None)
+            .0,
+        400
+    );
+    // A Worker the App doesn't have is gone for good, so a follower stops.
+    let (status, body) = daemon.remote_request(
+        "GET",
+        "/apps/shop/logs?worker=shop-old",
+        Some(&observer),
+        None,
+    );
+    assert_eq!(status, 404, "{body}");
     let anchor_view = lines_until_spoofed(&daemon, &observer, "/apps/shop/logs?worker=shop");
     assert_eq!(by_worker(&anchor_view), (vec![anchor_line], true));
     let api_view = lines_until_spoofed(&daemon, &observer, "/apps/shop/logs?worker=shop-api");
@@ -402,27 +366,17 @@ fn a_workers_logs_hold_its_own_lines_and_the_nodes() {
     );
 
     // organismd's word on a Node's exit is a Node line every view shows.
-    let mut api_stream = follow_path(&daemon, &observer, "/apps/shop/logs?worker=shop-api");
+    let mut api_stream = follow(&daemon, &observer, "/apps/shop/logs?worker=shop-api");
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     harness::signal(
         app["nodes"][0]["pid"].as_u64().unwrap() as u32,
         libc::SIGKILL,
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut pending = Vec::new();
-    let exited = loop {
-        assert!(Instant::now() < deadline, "no line said the Node exited");
-        pending.extend(chunk(&mut api_stream).expect("the stream ended"));
-        let text = String::from_utf8_lossy(&pending).into_owned();
-        let found = (text.lines())
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|line| {
-                (line["message"].as_str()).is_some_and(|m| m.starts_with("organism: node exited"))
-            });
-        if let Some(line) = found {
-            break line;
-        }
+    let exited = |line: &Value| {
+        (line["message"].as_str()).is_some_and(|m| m.starts_with("organism: node exited"))
     };
+    let read = api_stream.until(Duration::from_secs(20), exited);
+    let exited = read.last().unwrap();
     assert_eq!(
         (exited["level"].as_str(), exited["worker"].is_null()),
         (Some("error"), true),

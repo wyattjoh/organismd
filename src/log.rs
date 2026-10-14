@@ -48,7 +48,10 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// How many live lines a slow reader may fall behind before it skips some.
-const LIVE_CAPACITY: usize = 1024;
+/// The lines its lag holds stay alive after the ring drops them, so this
+/// bounds them to `LIVE_CAPACITY * MAX_MESSAGE_BYTES` (1 MiB) beside the
+/// ring's [`MAX_BYTES`].
+pub const LIVE_CAPACITY: usize = 128;
 
 /// Which of a Node's outputs a line came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -247,6 +250,11 @@ impl AppLogs {
     /// is a Node line (ADR 0018).
     pub fn set_scripts(&self, scripts: impl IntoIterator<Item = String>) {
         *self.scripts.lock().unwrap() = scripts.into_iter().collect();
+    }
+
+    /// Whether `script` is one of the App's Workers.
+    pub fn knows(&self, script: &str) -> bool {
+        self.scripts.lock().unwrap().contains(script)
     }
 
     /// Keeps a line of `node`'s output, read now. A tag naming none of the
