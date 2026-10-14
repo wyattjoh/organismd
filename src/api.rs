@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Path, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -61,6 +61,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         .route("/apps/{name}/commit", post(commit))
         .route("/apps/{name}/config", get(app_config))
         .route("/apps/{name}/workers", get(app_workers))
+        .route("/apps/{name}/logs", get(app_logs))
         .route("/apps/{name}/celld", post(run_celld))
         .route(
             "/apps/{name}/storage-credentials/rotate",
@@ -322,6 +323,93 @@ async fn events(
             (header::CACHE_CONTROL, "no-store"),
         ],
         Body::from_stream(body),
+    )
+        .into_response()
+}
+
+/// `GET /apps/{name}/logs`'s query: `worker` narrows the lines to that
+/// script's and the Node's, and `tail` the backlog to its last lines.
+#[derive(Deserialize)]
+struct LogsQuery {
+    worker: Option<String>,
+    tail: Option<usize>,
+}
+
+/// An App's recent Node output as NDJSON, one [`crate::log::Line`] per
+/// line: the buffered backlog, then each new line as its Node prints it,
+/// until the App is deleted, organismd stops or the client goes away. A
+/// reader too slow for the live lines skips the ones it missed. With
+/// `?worker=<script>`, only that Worker's lines and the Node's, which no
+/// Worker printed (404 when the App has no such Worker); with `?tail=<n>`,
+/// only the last `n` lines of the backlog.
+async fn app_logs(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(Stopping(stopping)): Extension<Stopping>,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+    uri: Uri,
+) -> Response {
+    // Every principal meets the App's Scope check before its query is read,
+    // so a refused one learns nothing from a malformed or unknown query.
+    let logs = match supervisor.logs_for(&name, scope_of(&principal)) {
+        Ok(logs) => logs,
+        Err(failure) => return failure.into_response(),
+    };
+    let Query(LogsQuery { worker, tail }) = match Query::try_from_uri(&uri) {
+        Ok(query) => query,
+        Err(rejection) => {
+            let why = format!("query: {}", rejection.body_text());
+            return supervisor::Error::Invalid(why).into_response();
+        }
+    };
+    if let Some(worker) = worker.as_deref()
+        && !logs.knows(worker)
+    {
+        let why = format!("App {name} has no Worker {worker}");
+        return supervisor::Error::NotFound(why).into_response();
+    }
+    let (backlog, live) = logs.follow();
+    let line = |line: &crate::log::Line| {
+        let mut bytes = serde_json::to_vec(line).expect("a log line serializes");
+        bytes.push(b'\n');
+        Ok::<_, Infallible>(Bytes::from(bytes))
+    };
+    let shown = move |kept: &crate::log::Line| kept.shown_for(worker.as_deref());
+    let mut backlog = (backlog.iter().filter(|kept| shown(kept)))
+        .map(|kept| line(kept))
+        .collect::<Vec<_>>();
+    if let Some(tail) = tail {
+        backlog.drain(..backlog.len().saturating_sub(tail));
+    }
+    let backlog = futures::stream::iter(backlog);
+    let live = futures::stream::unfold((live, logs), move |(mut live, logs)| {
+        let mut stopping = stopping.clone();
+        let shown = shown.clone();
+        async move {
+            loop {
+                if *stopping.borrow() {
+                    return None;
+                }
+                let next = tokio::select! {
+                    next = live.recv() => next,
+                    _ = logs.closed() => return None,
+                    _ = stopping.wait_for(|stopping| *stopping) => return None,
+                };
+                match next {
+                    Ok(next) if shown(&next) => return Some((line(&next), (live, logs))),
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(futures::StreamExt::chain(backlog, live)),
     )
         .into_response()
 }

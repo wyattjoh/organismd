@@ -2,11 +2,13 @@
 // pass, against an organismd with no `tailscale` config; the first pass's
 // Organism has Tailscale, so it skips here.
 import { afterAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   DEPLOY_TIMEOUT,
   api,
   attributes,
   expectSuccess,
+  pollUntil,
   stack,
   stackSource,
   tailscaleEnabled,
@@ -37,6 +39,53 @@ describe.skipIf(tailscaleEnabled)("an App on an Organism without Tailscale", () 
         status: 200,
         body: "hello",
       });
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe.skipIf(tailscaleEnabled)("a deployed Worker's console output", () => {
+  const logger = stack({
+    "alchemy.run.ts": stackSource({}),
+    "worker.ts": `
+console.log("module evaluated");
+
+export default {
+  fetch() {
+    console.error("request failed\\nat line two");
+    return new Response("logged");
+  },
+};
+`,
+  });
+  afterAll(() => logger.dispose(), DEPLOY_TIMEOUT);
+
+  test.skipIf(process.env.ORGANISM_TEST_DAEMON_LOG === undefined)(
+    "reaches organismd's log tagged with the Worker's script, line by line",
+    async () => {
+      expectSuccess("alchemy deploy", await logger.deploy());
+      const attrs = await attributes(logger.stage, "Api");
+      expect(await (await fetch(attrs.url)).text()).toBe("logged");
+      const tag = `[organism:${attrs.workerName}] `;
+      // organismd forwards each Node line as `[<app>/<node>] <celld line>`.
+      const tagged = () =>
+        Promise.resolve(
+          readFileSync(process.env.ORGANISM_TEST_DAEMON_LOG!, "utf8")
+            .split("\n")
+            .filter((line) => line.startsWith(`[${attrs.organism.app}/`) && line.includes(tag))
+            .map((line) => line.slice(line.indexOf("cell_console: ") + "cell_console: ".length)),
+        );
+      const lines = await pollUntil(tagged, (found) => found.length >= 3, {
+        timeoutMs: 30_000,
+        intervalMs: 250,
+      });
+      expect(lines).toEqual(
+        expect.arrayContaining([
+          `${tag}module evaluated`,
+          `ERROR ${tag}request failed`,
+          `ERROR ${tag}at line two`,
+        ]),
+      );
     },
     DEPLOY_TIMEOUT,
   );

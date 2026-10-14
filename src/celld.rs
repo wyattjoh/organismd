@@ -22,7 +22,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 use crate::config::{Config, Credentials};
-use crate::log::{log_line, pass_through};
+use crate::log::{self, AppLogs, Level, Parsed, Parser, log_line, pass_through};
 use crate::sandbox::landlock::Ruleset;
 use crate::storage::AppCredentials;
 
@@ -367,6 +367,9 @@ pub struct NodeSpec {
     /// The Node's Landlock ruleset, which it enforces on itself before it
     /// execs celld; `None` runs it unconfined (`sandbox.mode` `none`).
     pub sandbox: Option<Ruleset>,
+    /// Where the Node's output is kept for `GET /apps/{name}/logs`: its
+    /// App's.
+    pub logs: Arc<AppLogs>,
 }
 
 impl Celld {
@@ -559,7 +562,13 @@ impl Celld {
         let stderr = child.stderr.take().expect("stderr is piped");
         // stdout includes arbitrary Worker console messages. It is only a
         // log stream, never a source of control-plane addresses.
-        let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, |_| {}));
+        let (out_logs, out_node, mut out_parser) =
+            (spec.logs.clone(), spec.id.clone(), Parser::default());
+        let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
+            if let Some(parsed) = out_parser.parse(line) {
+                out_logs.push(&out_node, log::Stream::Stdout, parsed);
+            }
+        }));
         // celld binds its public listener as it starts, so a port that was
         // free when organismd picked it can be taken by then. Name that
         // failure instead of leaving a bare exit code.
@@ -572,14 +581,29 @@ impl Celld {
         );
         let (failure_sink, lost_sink) = (failure.clone(), lost_public_port.clone());
         let failure_prefix = prefix.clone();
+        let (err_logs, err_node, mut err_parser) =
+            (spec.logs.clone(), spec.id.clone(), Parser::default());
         let stderr = tokio::spawn(pass_through(stderr, prefix.clone(), true, move |line| {
+            if let Some(parsed) = err_parser.parse(line) {
+                err_logs.push(&err_node, log::Stream::Stderr, parsed);
+            }
             if line == bind_error {
-                log_line(true, &failure_prefix, &format!("organism: {taken}"));
+                let message = format!("organism: {taken}");
+                let stream = log::Stream::Stderr;
+                log_lifecycle(
+                    &err_logs,
+                    &failure_prefix,
+                    &err_node,
+                    stream,
+                    Level::Error,
+                    message,
+                );
                 *failure_sink.lock().unwrap() = Some(taken.clone());
                 lost_sink.store(true, Ordering::SeqCst);
             }
         }));
         let exit_prefix = prefix.clone();
+        let (exit_logs, exit_node) = (spec.logs.clone(), spec.id.clone());
         tokio::spawn(async move {
             let status = child.wait().await;
             // Publish the exit only once the Node's last words are read, so a
@@ -590,18 +614,25 @@ impl Celld {
                 let _ = stderr.await;
             })
             .await;
-            match &status {
-                Ok(status) => log_line(
-                    false,
-                    &exit_prefix,
-                    &format!("organism: node exited ({status})"),
+            // Every exit goes to stdout, a lost Node to stderr, as before;
+            // only the App's logs grade an exit by how it ended.
+            let (stream, level, message) = match &status {
+                Ok(status) => (
+                    log::Stream::Stdout,
+                    if status.success() {
+                        Level::Info
+                    } else {
+                        Level::Error
+                    },
+                    format!("organism: node exited ({status})"),
                 ),
-                Err(error) => log_line(
-                    true,
-                    &exit_prefix,
-                    &format!("organism: lost the node: {error}"),
+                Err(error) => (
+                    log::Stream::Stderr,
+                    Level::Error,
+                    format!("organism: lost the node: {error}"),
                 ),
-            }
+            };
+            log_lifecycle(&exit_logs, &exit_prefix, &exit_node, stream, level, message);
             let _ = exit_tx.send(Some(status.ok()));
             discovery.abort();
         });
@@ -630,6 +661,29 @@ impl Celld {
             sandboxed,
         })
     }
+}
+
+/// Logs organismd's word on a Node's lifecycle, its exit or a lost port,
+/// to the journal as it always has, on stderr or stdout, and keeps it among
+/// the App's logs as a Node line.
+fn log_lifecycle(
+    logs: &AppLogs,
+    prefix: &str,
+    node: &str,
+    stream: log::Stream,
+    level: Level,
+    message: String,
+) {
+    log_line(stream == log::Stream::Stderr, prefix, &message);
+    logs.push(
+        node,
+        stream,
+        Parsed {
+            level,
+            message,
+            worker: None,
+        },
+    );
 }
 
 /// One running (or exited) celld process.

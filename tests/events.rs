@@ -2,69 +2,22 @@
 
 mod harness;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use harness::{Daemon, DaemonConfig, Harness};
+use harness::{Daemon, DaemonConfig, Harness, Ndjson};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "test-event-stream-token";
 
-fn connect(daemon: &Daemon) -> BufReader<TcpStream> {
+fn connect(daemon: &Daemon) -> Ndjson {
     let address = daemon.remote.expect("TCP API enabled");
-    let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(4)))
-        .unwrap();
-    socket
-        .set_write_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    write!(
-        socket,
-        "GET /events HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
-    )
-    .unwrap();
-    let mut reader = BufReader::new(socket);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    assert!(line.contains("200"), "{line}");
-    loop {
-        line.clear();
-        assert!(
-            reader.read_line(&mut line).unwrap() > 0,
-            "response ended before its headers"
-        );
-        if line == "\r\n" {
-            break;
-        }
-    }
-    reader
+    Ndjson::open(address, "/events", TOKEN, Duration::from_secs(4))
 }
 
-fn snapshot(reader: &mut BufReader<TcpStream>, accept: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let mut pending = Vec::new();
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "event did not arrive before the sampling interval"
-        );
-        let mut size = String::new();
-        reader.read_line(&mut size).unwrap();
-        let size = usize::from_str_radix(size.trim().split(';').next().unwrap(), 16).unwrap();
-        assert!(size > 0, "stream ended");
-        let mut chunk = vec![0; size + 2];
-        reader.read_exact(&mut chunk).unwrap();
-        pending.extend_from_slice(&chunk[..size]);
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let value: Value = serde_json::from_slice(&pending[..end]).unwrap();
-            pending.drain(..=end);
-            if accept(&value) {
-                return value;
-            }
-        }
-    }
+/// The first snapshot `accept` takes, before the sampling interval passes.
+fn snapshot(stream: &mut Ndjson, accept: impl Fn(&Value) -> bool) -> Value {
+    let read = stream.until(Duration::from_secs(4), accept);
+    read.into_iter().last().unwrap()
 }
 
 #[test]
@@ -134,8 +87,7 @@ fn idle_event_streams_end_without_holding_daemon_shutdown_open() {
     let mut stream = connect(&daemon);
     snapshot(&mut stream, |_| true);
     assert!(daemon.stop().success());
-    let mut rest = Vec::new();
-    stream.read_to_end(&mut rest).unwrap();
+    let rest = stream.rest();
     assert!(
         rest.ends_with(b"0\r\n\r\n"),
         "the stream terminates its chunked body"

@@ -1,6 +1,8 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { createConnection } from "./connection.ts";
 import type { AppWorkers } from "./config.ts";
+import type { LogTarget } from "./feed.ts";
+import type { LogLine } from "./messages.ts";
 import { sameArtifacts, type AppStatus, type Status } from "./status.ts";
 
 const connection = createConnection(() => {
@@ -66,4 +68,25 @@ export const configNotice = (
   if (workers.isError) return { text: `${wording.failed}: ${String(workers.error)}`, failed: true };
   if (workers.data === null) return { text: wording.none, failed: false };
   return undefined;
+};
+
+/**
+ * Follows `target`'s logs over the shared WebSocket while mounted, nothing
+ * while it is `undefined`: the recent lines, oldest first, and the
+ * position of the first, or `undefined` until the first logs frame for
+ * them arrives.
+ */
+export const useAppLogs = (
+  target: LogTarget | undefined,
+): { lines: readonly LogLine[]; offset: number } | undefined => {
+  const state = useConnection();
+  const app = target?.app;
+  const worker = target?.worker;
+  useEffect(() => {
+    if (app === undefined || worker === undefined) return;
+    return connection.followLogs({ app, worker });
+  }, [app, worker]);
+  const logs = state.logs;
+  const current = logs !== undefined && logs.app === app && logs.worker === worker;
+  return current ? logs : undefined;
 };

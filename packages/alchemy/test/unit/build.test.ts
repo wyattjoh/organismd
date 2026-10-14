@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -19,6 +20,7 @@ const fixture = (file: string) => path.join(import.meta.dirname, "fixtures", fil
 
 const input = (overrides: Partial<BuildInput>): BuildInput => ({
   fqn: "Api",
+  script: "shop-api",
   main: fixture("plain-worker.ts"),
   external: true,
   durableObjects: [],
@@ -30,6 +32,46 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
   output: undefined,
   ...overrides,
 });
+
+/**
+ * Runs a built ordinary Worker's module in a fresh Bun process whose console
+ * records each call as celld's would see it, then fetches it once.
+ */
+const consoleCalls = async (module: string): Promise<unknown[][]> => {
+  const dir = mkdtempSync(path.join(tmpdir(), "organism-console-"));
+  try {
+    writeFileSync(path.join(dir, "entry.mjs"), module);
+    writeFileSync(
+      path.join(dir, "run.mjs"),
+      [
+        "const calls = [];",
+        "const record = (level) => (...args) => { calls.push([level, ...args]); };",
+        'globalThis.console = Object.fromEntries(["debug", "error", "info", "log", "warn"].map((level) => [level, record(level)]));',
+        'const worker = (await import("./entry.mjs")).default;',
+        'await worker.fetch(new Request("http://worker/"), {}, {});',
+        "process.stdout.write(JSON.stringify(calls));",
+      ].join("\n"),
+    );
+    const child = Bun.spawn(["bun", path.join(dir, "run.mjs")], { stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (code !== 0) {
+      throw new Error(`the built Worker failed (${code}): ${stderr}`);
+    }
+    return JSON.parse(stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+/**
+ * The minified module's call tagging its console as `shop-api` (strings
+ * quoted with backticks).
+ */
+const TAG_CALL = /tagConsole\(globalThis\.console,\s*["`]shop-api["`]\)/;
 
 // Building an Effect-native Worker bundles effect and alchemy's runtime.
 const BUILD_TIMEOUT = 60_000;
@@ -173,6 +215,7 @@ describe("buildWorker", () => {
         );
         expect(built.artifact.config.triggers).toBeUndefined();
         expect(built.artifact.module!.content).toContain("__OrganismScheduled");
+        expect(built.artifact.module!.content).toMatch(TAG_CALL);
         expect(built.artifact.module!.content).toContain("from a lazily imported module");
       },
       BUILD_TIMEOUT,
@@ -257,6 +300,7 @@ describe("buildWorker", () => {
       );
       expect(built.artifact.module!.content).toContain("from a lazily imported module");
       expect(built.artifact.module!.content).not.toContain("import(");
+      expect(built.artifact.module!.content).toMatch(TAG_CALL);
       const client = readdirSync(path.join(built.assets!, "assets"));
       const script = client.find((file) => file.endsWith(".js"))!;
       const code = readFileSync(path.join(built.assets!, "assets", script), "utf8");
@@ -390,6 +434,7 @@ describe("buildWorker", () => {
       // Astro's island runtime, inlined as text for the client, keeps its own
       // `import(url)`; no import of another server file remains.
       expect(built.artifact.module!.content).not.toMatch(/\bimport\(\s*["'`]\.\.?\//);
+      expect(built.artifact.module!.content).toMatch(TAG_CALL);
       expect(readFileSync(path.join(built.assets!, "hello.txt"), "utf8")).toBe("a static file\n");
       expect(await Effect.runPromise(sourceInputHash(site))).toBe(
         await Effect.runPromise(sourceInputHash(site)),
@@ -398,12 +443,86 @@ describe("buildWorker", () => {
     VITE_TIMEOUT,
   );
 
+  for (const wrap of [false, true]) {
+    test(
+      `tags the console output of an ordinary Worker ${wrap ? "with" : "without"} the env wrapper, from module scope on`,
+      async () => {
+        const built = await Effect.runPromise(
+          buildWorker(input({ fqn: `Console${wrap}`, main: fixture("console-worker.ts"), wrap })),
+        );
+        expect(await consoleCalls(built.artifact.module!.content)).toEqual([
+          ["log", "[organism:shop-api] module evaluated"],
+          ["error", "[organism:shop-api] request failed"],
+          ["error", "[organism:shop-api] at line two"],
+          ["warn", "[organism:shop-api] slow"],
+        ]);
+      },
+      BUILD_TIMEOUT,
+    );
+  }
+
+  test(
+    "tags the console output of a routed Worker serving its assets first",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "ConsoleAssetsFirst",
+            main: fixture("console-worker.ts"),
+            assetsFirst: true,
+          }),
+        ),
+      );
+      expect(await consoleCalls(built.artifact.module!.content)).toEqual([
+        ["log", "[organism:shop-api] module evaluated"],
+        ["error", "[organism:shop-api] request failed"],
+        ["error", "[organism:shop-api] at line two"],
+        ["warn", "[organism:shop-api] slow"],
+      ]);
+    },
+    BUILD_TIMEOUT,
+  );
+
+  test("refuses a script name celld wouldn't accept, which the tag carries", async () => {
+    for (const script of ["Shop", "shop api", "shop]", "-shop", ""]) {
+      const exit = await Effect.runPromiseExit(buildWorker(input({ fqn: "BadScript", script })));
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(String(exit)).toContain(
+        `Worker BadScript has the script name ${JSON.stringify(script)}`,
+      );
+    }
+  });
+
+  test(
+    "tags an Effect-native Worker's console before the stdin shim and its own modules run",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "EffectConsole",
+            main: fixture("effect-worker.ts"),
+            external: false,
+            compatibility: compatibility({ date: "2026-09-01" }, false),
+          }),
+        ),
+      );
+      const module = built.artifact.module!.content;
+      const tagged = module.search(TAG_CALL);
+      expect(tagged).toBeGreaterThan(-1);
+      expect(tagged).toBeLessThan(module.indexOf("globalThis.process?.stdin"));
+      expect(tagged).toBeLessThan(module.indexOf("from a lazily imported module"));
+    },
+    BUILD_TIMEOUT,
+  );
+
   test("the digest follows the content", async () => {
     const a = await Effect.runPromise(buildWorker(input({ fqn: "A" })));
     const b = await Effect.runPromise(buildWorker(input({ fqn: "B" })));
     const c = await Effect.runPromise(buildWorker(input({ fqn: "C", crons: ["0 * * * *"] })));
     expect(a.digest).toBe(b.digest);
     expect(c.digest).not.toBe(a.digest);
+    const renamed = await Effect.runPromise(buildWorker(input({ fqn: "D", script: "other" })));
+    expect(renamed.digest).not.toBe(a.digest);
   });
 });
 

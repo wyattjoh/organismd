@@ -9,9 +9,11 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { CommittedWorkers } from "./config.ts";
+import type { LogTarget } from "./feed.ts";
 
 /**
- * A client for organismd's `GET /events` and `GET /apps/{name}/workers`.
+ * A client for organismd's `GET /events`, `GET /apps/{name}/workers` and
+ * `GET /apps/{name}/logs`.
  */
 export const Organism = Effect.sync(() => {
   // Resolve at request time from the Worker's explicit env bindings, not
@@ -43,6 +45,38 @@ export const Organism = Effect.sync(() => {
             Effect.try(() => JSON.parse(line) as unknown).pipe(Effect.flatMap(onStatus)),
           ),
         );
+      }).pipe(Effect.scoped),
+    /**
+     * Follows `target`'s log stream, its backlog then live lines (with a
+     * `worker`, only its lines and the Node's): `onOpen` once organismd
+     * answers, then `onLines` with each chunk's parsed lines. Succeeds with
+     * `ended` when the stream ends, as it does when the App goes, and with
+     * `gone` for a 404, an App or Worker organismd doesn't have. The stream
+     * may stay quiet for long, so only connecting has a timeout.
+     */
+    logs: (
+      { app, worker }: LogTarget,
+      onOpen: Effect.Effect<void>,
+      onLines: (raw: readonly unknown[]) => Effect.Effect<void, unknown>,
+    ) =>
+      Effect.gen(function* () {
+        const query = worker === null ? "" : `?worker=${encodeURIComponent(worker)}`;
+        const response = yield* (yield* client)
+          .get(`/apps/${encodeURIComponent(app)}/logs${query}`)
+          .pipe(Effect.timeout("15 seconds"));
+        if (response.status === 404) return "gone" as const;
+        const ok = yield* HttpClientResponse.filterStatusOk(response);
+        yield* onOpen;
+        yield* ok.stream.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.runForEachArray((lines) =>
+            Effect.try(() => lines.map((line) => JSON.parse(line) as unknown)).pipe(
+              Effect.flatMap(onLines),
+            ),
+          ),
+        );
+        return "ended" as const;
       }).pipe(Effect.scoped),
     /**
      * Every Worker of an App's last Commit with its config, or `undefined`

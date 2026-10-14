@@ -6,6 +6,7 @@ test("the live Worker and Durable Object bundle into one celld-compatible module
   const built = await Effect.runPromise(
     buildWorker({
       fqn: "ConsoleLiveBuildTest",
+      script: "console-live",
       main: new URL("./worker.ts", import.meta.url).href,
       external: false,
       durableObjects: ["ConsoleLive"],

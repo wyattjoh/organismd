@@ -31,7 +31,7 @@ use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
 use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
-use crate::log::log_line;
+use crate::log::{AppLogs, log_line};
 use crate::public::{Public, Route};
 use crate::registry::{Deployed, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
@@ -198,6 +198,9 @@ struct Entry {
     /// Held for the whole of a Commit or a change to the App's Nodes, so
     /// none of them overlap.
     commit: Arc<tokio::sync::Mutex<()>>,
+    /// The App's recent Node output, across its Nodes; closed when the
+    /// entry goes, so followers' streams end with the App.
+    logs: Arc<AppLogs>,
     /// Tells the App's running operator commands to stop; each holds a
     /// receiver until its process is reaped.
     operators: watch::Sender<bool>,
@@ -994,6 +997,15 @@ impl Supervisor {
             entry.view()
         };
         Ok(self.with_service(view))
+    }
+
+    /// The App's recent Node output, for a principal confined to `scope`
+    /// when it is a deploy token's.
+    pub fn logs_for(&self, name: &str, scope: Option<&Scope>) -> Result<Arc<AppLogs>, Error> {
+        let apps = self.apps.lock().unwrap();
+        let entry = apps.get(name).ok_or_else(|| not_found(name))?;
+        access::reach_app(scope, name, entry.managed_by.as_ref())?;
+        Ok(entry.logs.clone())
     }
 
     /// Tells the tailnet node which Apps are live, so each, and only those,
@@ -1855,6 +1867,8 @@ impl Supervisor {
             (Some(_), Some(base)) => Some(base.for_node(&app.name, &data_dir, public.port())?),
             (Some(_), None) => bail!("the sandbox has no ruleset for the Node"),
         };
+        let logs = (apps.get(&app.name).map(|entry| entry.logs.clone()))
+            .context("the App is not tracked")?;
         let mut node = self.celld.spawn(NodeSpec {
             app: app.name.clone(),
             // Stable across restarts, so celld can reload cleanly, and unique
@@ -1868,6 +1882,7 @@ impl Supervisor {
             env: self.node_env(apps, app)?,
             credentials: self.app_credentials(&app.name)?,
             sandbox,
+            logs,
             name: node,
         })?;
         node.restarts = restarts;
@@ -2096,8 +2111,30 @@ fn service_conflict(apps: &BTreeMap<String, Entry>, app: &App) -> Result<(), Err
     Ok(())
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.logs.close();
+    }
+}
+
+/// The scripts `deployed` deploys its Workers under, which their console
+/// tags name (ADR 0018), the router's among them.
+pub(crate) fn deployed_scripts<'a>(
+    deployed: impl IntoIterator<Item = &'a Deployed>,
+) -> impl Iterator<Item = String> {
+    deployed
+        .into_iter()
+        .flat_map(|deployed| deployed.workers.iter())
+        .filter_map(|worker| match worker.router {
+            true => Some(commit::ROUTER_SCRIPT.to_owned()),
+            false => worker.script.clone(),
+        })
+}
+
 impl Entry {
     fn new(record: Record) -> Self {
+        let logs = Arc::new(AppLogs::default());
+        logs.set_scripts(deployed_scripts(&record.deployed));
         Self {
             app: record.app,
             managed_by: record.managed_by,
@@ -2125,6 +2162,7 @@ impl Entry {
             rollback_generation: 0,
             stored: record.stored,
             commit: Arc::default(),
+            logs,
             operators: watch::Sender::new(false),
             retry: Backoff::default(),
             cleanup_failures: 0,

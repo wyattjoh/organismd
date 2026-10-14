@@ -13,3 +13,4 @@ celld has no secret binding, and a Worker can't see its Node's process environme
 
 - A Durable Object constructor runs before any await, so it can't read Brokered secrets. Wrapped Durable Object methods can, and constructor-time reads fail with a clear error.
 - Rotating a secret changes the Alchemy input, so it redeploys the Worker.
+- [ADR 0018](0018-workers-tag-their-console-output.md) amends this one: every Worker gets the generated entry, which tags its console output with its script name. The env view, the secret fetch and the Durable Object wrapping still apply only to a Worker with Brokered secrets or `json` env values.

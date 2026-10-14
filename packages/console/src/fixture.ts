@@ -3,6 +3,7 @@
 // `managedBy`) the real daemon returns, so the Worker's redaction is exercised.
 import type { CommittedWorkers } from "./config.ts";
 import type { WorkerRole } from "./status.ts";
+import type { LogLine } from "./messages.ts";
 
 const MB = 1024 * 1024;
 
@@ -498,4 +499,44 @@ export const fixtureCommittedWorkers = (name: string): CommittedWorkers | undefi
     version: app.version,
     workers: app.version ? (fixtureWorkers[name] ?? []) : [],
   };
+};
+
+// What the fixture's Workers print, in turn.
+const SAMPLE_LOGS: { level: LogLine["level"]; message: (script: string) => string }[] = [
+  { level: "log", message: (script) => `${script} answered GET / 200 in 4ms` },
+  { level: "info", message: (script) => `${script} is handling a queue batch of 3` },
+  { level: "log", message: (script) => `${script} answered GET /api/posts 200 in 12ms` },
+  { level: "warn", message: (script) => `${script} ran a slow query: 840ms` },
+  {
+    level: "error",
+    message: (script) => `${script}: TypeError: Cannot read properties of undefined (reading 'id')`,
+  },
+  { level: "log", message: (script) => `${script} missed the cache for /api/posts/42` },
+];
+
+// What the fixture's Nodes print, in turn, no Worker's.
+const NODE_LOGS: { level: LogLine["level"]; message: string }[] = [
+  { level: "info", message: "celld::fleet: cell lease renewed" },
+  { level: "warn", message: "celld::actor: ownership renewal slow" },
+];
+
+/**
+ * The `n`th sample log line of App `name`'s first Node, printed at `ts`,
+ * as `GET /apps/{name}/logs` streams one: its Workers (all but the router,
+ * which tags nothing) and its Node take turns.
+ */
+export const fixtureLogLine = (name: string, n: number, ts: number): LogLine => {
+  const scripts = (fixtureWorkers[name] ?? [])
+    .filter((worker) => worker.role !== "router")
+    .map((worker) => worker.script);
+  const speakers = [...scripts, null];
+  const worker = speakers[n % speakers.length] ?? null;
+  const turn = Math.floor(n / speakers.length);
+  const { level, message } =
+    worker === null
+      ? NODE_LOGS[turn % NODE_LOGS.length]!
+      : (({ level, message }) => ({ level, message: message(worker) }))(
+          SAMPLE_LOGS[turn % SAMPLE_LOGS.length]!,
+        );
+  return { ts, node: `${name}.0`, stream: "stdout", level, worker, message };
 };

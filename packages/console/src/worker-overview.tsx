@@ -661,6 +661,18 @@ const ColumnLabel = ({ children }: { children: ReactNode }) => (
 );
 
 /**
+ * The Worker `worker` names among `workers`, else the anchor, else the
+ * first: the one the App Overview focuses.
+ */
+export const focusedWorker = <W extends { script: string; role: string }>(
+  workers: readonly W[],
+  worker: string | undefined,
+): W | undefined =>
+  workers.find((w) => w.script === worker) ??
+  workers.find((w) => w.role === "anchor") ??
+  workers[0];
+
+/**
  * Renders the App's request-flow map above the selected Worker's inputs,
  * deployment facts and bindings. Unknown focus falls back to the anchor.
  *
@@ -685,10 +697,7 @@ export const WorkerOverview = ({
     return { script, label: found ? label(found) : script };
   };
 
-  const focused =
-    workers.find((w) => w.script === worker) ??
-    workers.find((w) => w.role === "anchor") ??
-    workers[0];
+  const focused = focusedWorker(workers, worker);
   const entryScript = ordered[0]?.script;
   const select = (script: string) => {
     const anchor = workers.find((w) => w.role === "anchor")?.script;

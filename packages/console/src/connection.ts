@@ -1,5 +1,12 @@
 import * as Schema from "effect/Schema";
-import { ServerMessage, type Snapshot } from "./messages.ts";
+import type { LogTarget } from "./feed.ts";
+import {
+  keepRecent,
+  ServerMessage,
+  type LogLine,
+  type Snapshot,
+  type Subscribe,
+} from "./messages.ts";
 
 /**
  * Browser feed state. Old data stays visible during a failed connection,
@@ -10,11 +17,21 @@ export type ConnectionState = {
   error: Error | undefined;
   connected: boolean;
   updatedAt: number;
+  /**
+   * The followed target's log lines, oldest first and within
+   * `keepRecent`'s caps, once a logs frame for it arrived; `undefined`
+   * while nothing is followed. `offset` counts the lines dropped from the
+   * front since the view started over, so a line's position, `offset`
+   * plus its index, stays the same as lines come and go.
+   */
+  logs: (LogTarget & { lines: readonly LogLine[]; offset: number }) | undefined;
 };
 
 /**
  * Owns a single reconnecting WebSocket for all subscribers. The transport
  * factory is injected to test disconnects, malformed frames and cleanup.
+ * It also follows at most one App's (or Worker's) logs, subscribing on
+ * every connection.
  */
 export const createConnection = (open: () => WebSocket) => {
   let state: ConnectionState = {
@@ -22,12 +39,26 @@ export const createConnection = (open: () => WebSocket) => {
     error: undefined,
     connected: false,
     updatedAt: 0,
+    logs: undefined,
   };
   const listeners = new Set<() => void>();
   let socket: WebSocket | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let retry = 1_000;
+  let followed: LogTarget | undefined;
+  const isFollowed = ({ app, worker }: LogTarget) =>
+    followed?.app === app && followed.worker === worker;
+
+  const subscribeLogs = (target: WebSocket) => {
+    if (target.readyState !== WebSocket.OPEN) return;
+    const subscription: Subscribe = {
+      type: "subscribe",
+      app: followed?.app ?? null,
+      worker: followed?.worker ?? null,
+    };
+    target.send(JSON.stringify(subscription));
+  };
 
   const update = (next: ConnectionState) => {
     state = next;
@@ -63,6 +94,10 @@ export const createConnection = (open: () => WebSocket) => {
       }, 30_000);
     };
     armDeadline();
+    current.onopen = () => {
+      if (socket !== current || followed === undefined) return;
+      subscribeLogs(current);
+    };
     current.onmessage = (event) => {
       if (socket !== current) return;
       try {
@@ -72,8 +107,24 @@ export const createConnection = (open: () => WebSocket) => {
           failed(message.message);
           return;
         }
+        if (message.type === "logs") {
+          const { app, worker } = message;
+          if (!isFollowed({ app, worker })) return;
+          const before = message.replace || state.logs === undefined ? undefined : state.logs;
+          const lines = keepRecent(before?.lines ?? [], message.lines);
+          const dropped = (before?.lines.length ?? 0) + message.lines.length - lines.length;
+          const offset = (before?.offset ?? 0) + dropped;
+          update({ ...state, logs: { app, worker, lines, offset } });
+          return;
+        }
         retry = 1_000;
-        update({ snapshot: message, connected: true, error: undefined, updatedAt: Date.now() });
+        update({
+          ...state,
+          snapshot: message,
+          connected: true,
+          error: undefined,
+          updatedAt: Date.now(),
+        });
       } catch {
         failed("Invalid Organism update");
         current.close(1002, "Invalid update");
@@ -95,6 +146,24 @@ export const createConnection = (open: () => WebSocket) => {
 
   return {
     getSnapshot: () => state,
+    /**
+     * Follows `target`'s logs, only its Worker's and the Node's unless its
+     * `worker` is `null`, in place of whatever was followed before; the
+     * returned function stops, unless something else is followed by then.
+     */
+    followLogs(target: LogTarget) {
+      if (!isFollowed(target)) {
+        followed = target;
+        update({ ...state, logs: undefined });
+        if (socket !== undefined) subscribeLogs(socket);
+      }
+      return () => {
+        if (!isFollowed(target)) return;
+        followed = undefined;
+        update({ ...state, logs: undefined });
+        if (socket !== undefined) subscribeLogs(socket);
+      };
+    },
     subscribe(listener: () => void) {
       listeners.add(listener);
       if (listeners.size === 1) connect();

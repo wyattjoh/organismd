@@ -1,8 +1,17 @@
 import { expect, test } from "bun:test";
 import * as Schema from "effect/Schema";
-import { createFeed, type Viewer } from "./feed.ts";
+import { createFeed, MAX_LOG_FOLLOWS, type Viewer } from "./feed.ts";
 import { fixtureCommittedWorkers, fixtureStatus } from "./fixture.ts";
-import { ServerMessage } from "./messages.ts";
+import { LOG_BYTES_KEPT, ServerMessage, type LogLine } from "./messages.ts";
+
+type Follow = {
+  app: string;
+  worker: string | null;
+  open: () => void;
+  onLines: (raw: readonly unknown[]) => void;
+  signal: AbortSignal;
+  end: (outcome?: "ended" | "gone") => void;
+};
 
 const harness = () => {
   const messages: string[] = [];
@@ -12,6 +21,8 @@ const harness = () => {
   let signal: AbortSignal | undefined;
   let watches = 0;
   let workers = fixtureCommittedWorkers;
+  // Every upstream log stream opened, newest last.
+  const follows: Follow[] = [];
   const feed = createFeed(
     {
       watch: (callback, active) => {
@@ -26,6 +37,13 @@ const harness = () => {
         lookups.push(app);
         return workers(app);
       },
+      logs: ({ app, worker }, { onOpen, onLines }, active) => {
+        const ended = Promise.withResolvers<"ended" | "gone">();
+        active.addEventListener("abort", () => ended.resolve("ended"), { once: true });
+        const end = (outcome: "ended" | "gone" = "ended") => ended.resolve(outcome);
+        follows.push({ app, worker, open: onOpen, onLines, signal: active, end });
+        return ended.promise;
+      },
     },
     (promise) => work.push(promise),
     () => {},
@@ -37,6 +55,8 @@ const harness = () => {
     viewer,
     messages,
     lookups,
+    follows,
+    work,
     emit: async (raw: unknown) => {
       if (emit === undefined) throw new Error("not watching");
       await emit(raw);
@@ -306,6 +326,7 @@ test("upstream reconnects resynchronize viewers instead of replaying stale snaps
         );
       },
       workers: async (app) => fixtureCommittedWorkers(app),
+      logs: async () => "ended" as const,
     },
     (promise) => work.push(promise),
     () => {},
@@ -342,6 +363,7 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
         throw new Error("http://private-daemon token=secret");
       },
       workers: async () => undefined,
+      logs: async () => "ended" as const,
     },
     (promise) => {
       work = promise;
@@ -354,4 +376,288 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
   expect(messages).toEqual([JSON.stringify({ type: "error", message: "Couldn't reach Organism" })]);
   feed.remove(viewer);
   await work;
+});
+
+const line = (
+  message: string,
+  level: LogLine["level"] = "log",
+  worker: string | null = null,
+): LogLine => ({
+  ts: 1_760_000_000_000,
+  node: "blog-91be.0",
+  stream: "stdout",
+  level,
+  worker,
+  message,
+});
+
+const logFrames = (messages: readonly string[]) =>
+  messages.flatMap((message) => {
+    const decoded = Schema.decodeUnknownSync(ServerMessage)(JSON.parse(message));
+    return decoded.type === "logs" ? [decoded] : [];
+  });
+
+test("an App's log stream opens on its first subscriber and closes after its last", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const messages: string[] = [];
+  const second = { send: (message: string) => messages.push(message), close: () => {} };
+  h.feed.add(second);
+  try {
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: null });
+    expect(h.follows.map((follow) => follow.app)).toEqual(["blog-91be"]);
+    h.follows[0]!.onLines([line("first"), line("broke", "error")]);
+    // A later subscriber shares the stream and starts from the lines so far.
+    h.feed.subscribe(second, { app: "blog-91be", worker: null });
+    expect(h.follows).toHaveLength(1);
+    expect(logFrames(messages)).toEqual([
+      {
+        type: "logs",
+        app: "blog-91be",
+        worker: null,
+        replace: true,
+        lines: [line("first"), line("broke", "error")],
+      },
+    ]);
+    h.follows[0]!.onLines([line("second")]);
+    for (const received of [h.messages, messages]) {
+      expect(logFrames(received).at(-1)).toEqual({
+        type: "logs",
+        app: "blog-91be",
+        worker: null,
+        replace: false,
+        lines: [line("second")],
+      });
+    }
+    h.feed.subscribe(h.viewer, null);
+    expect(h.follows[0]!.signal.aborted).toBe(false);
+    h.feed.remove(second);
+    expect(h.follows[0]!.signal.aborted).toBe(true);
+  } finally {
+    h.feed.remove(second);
+    await h.stop();
+  }
+});
+
+test("switching Apps moves a viewer's only log stream, and leaving closes it", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: null });
+    h.feed.subscribe(h.viewer, { app: "jobs-2d9c", worker: null });
+    expect(h.follows.map((follow) => [follow.app, follow.signal.aborted])).toEqual([
+      ["blog-91be", true],
+      ["jobs-2d9c", false],
+    ]);
+    // Lines of an App the viewer left reach nobody.
+    const before = h.messages.length;
+    h.follows[0]!.onLines([line("late")]);
+    expect(h.messages).toHaveLength(before);
+    h.feed.remove(h.viewer);
+    expect(h.follows[1]!.signal.aborted).toBe(true);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("log lines are validated and a reconnected stream starts the view over", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: null });
+    h.follows[0]!.onLines([line("kept"), { message: "not a line" }, { ...line("extra"), env: 1 }]);
+    expect(logFrames(h.messages).at(-1)?.lines).toEqual([line("kept"), line("extra")]);
+    expect(h.messages.at(-1)).not.toContain('"env"');
+    // The upstream ends; the feed reconnects after its backoff, and starts
+    // the view over only once the stream is open again.
+    h.follows[0]!.open();
+    h.follows[0]!.end();
+    await Bun.sleep(1_100);
+    expect(h.follows).toHaveLength(2);
+    expect(logFrames(h.messages).at(-1)?.replace).toBe(false);
+    h.follows[1]!.open();
+    expect(logFrames(h.messages).at(-1)).toEqual({
+      type: "logs",
+      app: "blog-91be",
+      worker: null,
+      replace: true,
+      lines: [],
+    });
+  } finally {
+    await h.stop();
+  }
+}, 5_000);
+
+test("selecting another Worker resubscribes and closes the old Worker's stream", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const peer: string[] = [];
+  const other = { send: (message: string) => peer.push(message), close: () => {} };
+  h.feed.add(other);
+  try {
+    h.feed.subscribe(h.viewer, { app: "store-4b7e", worker: "store-4b7e" });
+    h.feed.subscribe(other, { app: "store-4b7e", worker: "store-api" });
+    // Each Worker of an App is its own upstream stream.
+    expect(h.follows.map((follow) => [follow.app, follow.worker])).toEqual([
+      ["store-4b7e", "store-4b7e"],
+      ["store-4b7e", "store-api"],
+    ]);
+    h.follows[1]!.onLines([line("api says", "log", "store-api"), line("node says")]);
+    expect(logFrames(peer).at(-1)).toEqual({
+      type: "logs",
+      app: "store-4b7e",
+      worker: "store-api",
+      replace: false,
+      lines: [line("api says", "log", "store-api"), line("node says")],
+    });
+    // The first viewer moves to the member: the anchor's stream closes, and it
+    // joins the member's, starting from its lines so far.
+    h.feed.subscribe(h.viewer, { app: "store-4b7e", worker: "store-api" });
+    expect(h.follows.map((follow) => follow.signal.aborted)).toEqual([true, false]);
+    expect(h.follows).toHaveLength(2);
+    expect(logFrames(h.messages).at(-1)).toEqual({
+      type: "logs",
+      app: "store-4b7e",
+      worker: "store-api",
+      replace: true,
+      lines: [line("api says", "log", "store-api"), line("node says")],
+    });
+    h.feed.remove(other);
+    h.feed.subscribe(h.viewer, null);
+    expect(h.follows.every((follow) => follow.signal.aborted)).toBe(true);
+  } finally {
+    h.feed.remove(other);
+    await h.stop();
+  }
+});
+
+test("a stream whose App or Worker is gone stops without starting the view over", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  try {
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: "blog-91be" });
+    h.follows[0]!.open();
+    h.follows[0]!.onLines([line("last words")]);
+    const before = h.messages.length;
+    h.follows[0]!.end("gone");
+    await Bun.sleep(1_100);
+    // No retry, and the viewer keeps what it saw.
+    expect(h.follows).toHaveLength(1);
+    expect(h.messages).toHaveLength(before);
+    // Subscribing again, say once the App is back, starts a new stream.
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: "blog-91be" });
+    expect(h.follows).toHaveLength(2);
+    expect(logFrames(h.messages).at(-1)?.lines).toEqual([]);
+  } finally {
+    await h.stop();
+  }
+}, 5_000);
+
+test("a failing stream retries without starting the view over each time", async () => {
+  const frames: string[] = [];
+  const work: Promise<void>[] = [];
+  let attempts = 0;
+  const feed = createFeed(
+    {
+      watch: async (onStatus, active) => {
+        await onStatus(fixtureStatus);
+        await new Promise<void>((resolve) =>
+          active.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      },
+      workers: async (app) => fixtureCommittedWorkers(app),
+      logs: async () => {
+        attempts++;
+        throw new Error("upstream unreachable");
+      },
+    },
+    (promise) => work.push(promise),
+    () => {},
+  );
+  const viewer = { send: (message: string) => frames.push(message), close: () => {} };
+  feed.add(viewer);
+  try {
+    await Bun.sleep(10);
+    feed.subscribe(viewer, { app: "blog-91be", worker: null });
+    await Bun.sleep(1_100);
+    expect(attempts).toBe(2);
+    expect(logFrames(frames)).toHaveLength(1);
+  } finally {
+    feed.remove(viewer);
+    await Promise.all(work);
+  }
+}, 5_000);
+
+test("the lines kept for late viewers stay within the byte cap", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const late: string[] = [];
+  const viewer = { send: (message: string) => late.push(message), close: () => {} };
+  h.feed.add(viewer);
+  try {
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: null });
+    const big = "x".repeat(8 * 1024);
+    h.follows[0]!.onLines(Array.from({ length: 200 }, (_, n) => line(`${n}${big}`)));
+    h.feed.subscribe(viewer, { app: "blog-91be", worker: null });
+    const kept = logFrames(late).at(-1)!.lines;
+    const bytes = kept.reduce((total, line) => total + line.message.length, 0);
+    expect(bytes).toBeLessThanOrEqual(LOG_BYTES_KEPT);
+    expect(kept.length).toBeGreaterThan(100);
+    expect(kept.at(-1)?.message.startsWith("199")).toBe(true);
+  } finally {
+    h.feed.remove(viewer);
+    await h.stop();
+  }
+});
+
+test("a subscription waits for a snapshot, then must name one of its Apps and Workers", async () => {
+  const h = harness();
+  try {
+    // Before the first snapshot nothing is known, so the subscription waits.
+    h.feed.subscribe(h.viewer, { app: "store-4b7e", worker: "store-api" });
+    expect(h.follows).toHaveLength(0);
+    await h.emit(fixtureStatus);
+    expect(h.follows.map((follow) => [follow.app, follow.worker])).toEqual([
+      ["store-4b7e", "store-api"],
+    ]);
+    // An App or Worker the snapshot lacks is refused, and leaves the viewer
+    // following nothing.
+    for (const target of [
+      { app: "nowhere", worker: null },
+      { app: "store-4b7e", worker: "nowhere" },
+      { app: "blog-91be", worker: "store-api" },
+    ]) {
+      h.feed.subscribe(h.viewer, target);
+      expect(h.follows).toHaveLength(1);
+      expect(h.follows[0]!.signal.aborted).toBe(true);
+    }
+  } finally {
+    await h.stop();
+  }
+});
+
+test("the feed follows at most MAX_LOG_FOLLOWS targets at once", async () => {
+  const h = harness();
+  await h.emit(fixtureStatus);
+  const targets = fixtureStatus.apps.flatMap((app) => [
+    { app: app.name, worker: null },
+    ...app.workers.map((worker) => ({ app: app.name, worker: worker.script })),
+  ]);
+  expect(targets.length).toBeGreaterThan(MAX_LOG_FOLLOWS);
+  const viewers = targets.map(() => ({ send: () => {}, close: () => {} }));
+  try {
+    targets.forEach((target, index) => {
+      h.feed.add(viewers[index]!);
+      h.feed.subscribe(viewers[index]!, target);
+    });
+    expect(h.follows).toHaveLength(MAX_LOG_FOLLOWS);
+    // One closing makes room for another.
+    h.feed.remove(viewers[0]!);
+    h.feed.subscribe(viewers.at(-1)!, targets.at(-1)!);
+    expect(h.follows).toHaveLength(MAX_LOG_FOLLOWS + 1);
+    expect(h.follows.filter((follow) => !follow.signal.aborted)).toHaveLength(MAX_LOG_FOLLOWS);
+  } finally {
+    for (const viewer of viewers) h.feed.remove(viewer);
+    await h.stop();
+  }
 });

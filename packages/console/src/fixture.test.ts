@@ -18,7 +18,7 @@ const receive = (socket: WebSocket) =>
     };
   });
 
-test("vite fixtures speak the production snapshot protocol over WebSockets", async () => {
+test("vite fixtures speak the production snapshot and logs protocol over WebSockets", async () => {
   const server = await createServer({
     configFile: new URL("../vite.config.ts", import.meta.url).pathname,
     root: new URL("..", import.meta.url).pathname,
@@ -48,6 +48,21 @@ test("vite fixtures speak the production snapshot protocol over WebSockets", asy
     const serialized = JSON.stringify(message);
     expect(serialized).not.toContain('"managedBy"');
     expect(serialized).not.toContain('"owner"');
+    // Each Worker of a multi-Worker App shows its own lines and the Node's.
+    for (const worker of ["store-api", "store-4b7e"]) {
+      socket.send(JSON.stringify({ type: "subscribe", app: "store-4b7e", worker }));
+      const logs = await receive(socket);
+      if (logs.type !== "logs") throw new Error("expected logs");
+      expect([logs.app, logs.worker, logs.replace]).toEqual(["store-4b7e", worker, true]);
+      expect(new Set(logs.lines.map((line) => line.worker))).toEqual(new Set([worker, null]));
+      expect(new Set(logs.lines.map((line) => line.level))).toContain("error");
+    }
+    socket.send(JSON.stringify({ type: "subscribe", app: "store-4b7e", worker: null }));
+    const all = await receive(socket);
+    if (all.type !== "logs") throw new Error("expected logs");
+    expect(new Set(all.lines.map((line) => line.worker))).toEqual(
+      new Set(["store-api", "store-email", "store-4b7e", null]),
+    );
   } finally {
     socket?.close();
     await server.close();
