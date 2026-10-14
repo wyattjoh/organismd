@@ -1209,7 +1209,7 @@ impl Tailscaled {
             .arg("--tun=userspace-networking")
             .arg(format!("--statedir={}", self.state_dir.display()))
             .arg(format!("--socket={}", self.local.socket.display()))
-            .arg("--port=0")
+            .arg(format!("--port={}", self.config.port))
             .arg("--no-logs-no-support")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
