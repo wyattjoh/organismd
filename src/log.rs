@@ -11,6 +11,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::app;
+
 /// Copies a child's output to organismd's, one prefixed line at a time,
 /// showing each line to `inspect` first.
 pub async fn pass_through(
@@ -121,13 +123,8 @@ fn worker_tag(message: &str) -> Option<(&str, &str)> {
         None if text.is_empty() => text,
         None => return None,
     };
-    let bytes = script.as_bytes();
-    let edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
-    let valid = (1..=63).contains(&bytes.len())
-        && bytes.first().is_some_and(edge)
-        && bytes.last().is_some_and(edge)
-        && bytes.iter().all(|byte| edge(byte) || *byte == b'-');
-    valid.then_some((script, text))
+    // A script name follows App names' rules (ADR 0018).
+    app::validate_name(script).is_ok().then_some((script, text))
 }
 
 /// Recovers each line's level and message from one of a Node's outputs.
@@ -178,8 +175,8 @@ impl Parser {
     }
 }
 
-/// A line celld's tracing wrote, `<timestamp> <LEVEL> [<spans>: ]<target>:
-/// <message>`: a Worker's console line (target `cell_console`) as its
+/// A line celld's tracing wrote, `<timestamp> <LEVEL> <target>: <message>`:
+/// a Worker's console line (target `cell_console`, at INFO) as its
 /// message with its level recovered from the `ERROR `/`WARN ` prefix celld
 /// gives it, any other as `<target>: <message>` at its tracing level; and
 /// whether it was a Worker's.
@@ -196,10 +193,12 @@ fn celld_line(line: &str) -> Option<(Level, String, bool)> {
         "ERROR" => Level::Error,
         _ => return None,
     };
-    let console = rest.strip_prefix("cell_console:").or_else(|| {
-        rest.split_once(": cell_console:")
-            .map(|(_, message)| message)
-    });
+    // celld writes a Worker's console output at INFO with the target first:
+    // it opens no tracing span, so nothing comes before it. A target found
+    // anywhere else is text, such as a request header a TRACE line dumps.
+    let console = (level == Level::Info)
+        .then(|| rest.strip_prefix("cell_console:"))
+        .flatten();
     let Some(message) = console else {
         return Some((level, rest.to_owned(), false));
     };
@@ -322,11 +321,7 @@ mod tests {
 
     /// A line no Worker claims, as the parser keeps it.
     fn untagged(level: Level, message: &str) -> Option<Parsed> {
-        Some(Parsed {
-            level,
-            message: message.to_owned(),
-            worker: None,
-        })
+        Some(node_line(level, message))
     }
 
     fn node_line(level: Level, message: impl Into<String>) -> Parsed {
@@ -360,10 +355,6 @@ mod tests {
             (
                 "2026-10-14T18:00:00.123456Z  INFO cell_console: WARN [organism:a] careful",
                 tagged(Level::Warn, "a", "careful"),
-            ),
-            (
-                "2026-10-14T18:00:00.123456Z  INFO req{id=1}: cell_console: [organism:x9] in a span",
-                tagged(Level::Log, "x9", "in a span"),
             ),
             // An empty message, or the empty last line of one, is a tag alone.
             (
@@ -490,11 +481,6 @@ mod tests {
                 "careful",
             ),
             (
-                "2026-10-14T18:00:00.123456Z  INFO request{id=7}: cell_console: WARN in a span",
-                Level::Warn,
-                "in a span",
-            ),
-            (
                 "2026-10-14T18:00:00.123456Z  INFO cell_console: ",
                 Level::Log,
                 "",
@@ -513,6 +499,36 @@ mod tests {
         for (line, level, message) in cases {
             assert_eq!(parser.parse(line), untagged(level, message), "{line}");
         }
+    }
+
+    #[test]
+    fn only_celld_s_console_target_at_info_is_a_workers_line() {
+        // A Worker controls its outgoing headers, so a TRACE line dumping
+        // them can hold the console target's text, and an App token too.
+        let mut parser = Parser::default();
+        let dropped = [
+            "2026-10-14T18:00:00.123456Z TRACE hyper::proto::h1::role: x-spoof: cell_console: [organism:shop] hi authorization: Bearer 0123456789abcdef.secret",
+            "    authorization: Bearer 0123456789abcdef.secret",
+            "2026-10-14T18:00:00.123456Z DEBUG cell_console: not at INFO",
+        ];
+        for line in dropped {
+            assert_eq!(parser.parse(line), None, "{line}");
+        }
+        // At INFO or above the text is kept, but only as celld's own line,
+        // with no Worker and no level read from it.
+        assert_eq!(
+            parser.parse(
+                "2026-10-14T18:00:00.123456Z  INFO object_store: key x: cell_console: ERROR [organism:shop] no"
+            ),
+            untagged(
+                Level::Info,
+                "object_store: key x: cell_console: ERROR [organism:shop] no"
+            )
+        );
+        assert_eq!(
+            parser.parse("2026-10-14T18:00:00.123456Z  WARN cell_console: [organism:shop] at WARN"),
+            untagged(Level::Warn, "cell_console: [organism:shop] at WARN")
+        );
     }
 
     #[test]
