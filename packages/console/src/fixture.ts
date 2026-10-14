@@ -3,6 +3,7 @@
 // `managedBy`) the real daemon returns, so the Worker's redaction is exercised.
 import type { CommittedWorkers } from "./config.ts";
 import type { WorkerRole } from "./status.ts";
+import type { LogLine } from "./messages.ts";
 
 const MB = 1024 * 1024;
 
@@ -497,5 +498,31 @@ export const fixtureCommittedWorkers = (name: string): CommittedWorkers | undefi
     app: name,
     version: app.version,
     workers: app.version ? (fixtureWorkers[name] ?? []) : [],
+  };
+};
+
+// What the fixture's Workers print, in turn.
+const SAMPLE_LOGS: { level: LogLine["level"]; message: string }[] = [
+  { level: "log", message: "GET / 200 in 4ms" },
+  { level: "info", message: "celld::fleet: cell lease renewed" },
+  { level: "log", message: "GET /api/posts 200 in 12ms" },
+  { level: "warn", message: "slow query: 840ms" },
+  { level: "error", message: "TypeError: Cannot read properties of undefined (reading 'id')" },
+  { level: "log", message: "cache miss for /api/posts/42" },
+];
+
+/**
+ * The `n`th sample log line of App `name`'s first Node, printed at `ts`,
+ * as `GET /apps/{name}/logs` streams one.
+ */
+export const fixtureLogLine = (name: string, n: number, ts: number): LogLine => {
+  const sample = SAMPLE_LOGS[n % SAMPLE_LOGS.length]!;
+  return {
+    ts,
+    node: `${name}.0`,
+    stream: "stdout",
+    level: sample.level,
+    worker: null,
+    message: sample.message,
   };
 };

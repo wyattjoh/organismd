@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { createConnection } from "./connection.ts";
+import type { LogLine } from "./messages.ts";
 
 const snapshot = JSON.stringify({
   type: "snapshot",
@@ -74,4 +75,78 @@ test("subscribers share one WebSocket, retain stale data, reconnect, and clean u
     await server.stop(true);
   }
   expect(connection.getSnapshot().connected).toBe(false);
+}, 8_000);
+
+const logLine = (message: string): LogLine => ({
+  ts: 1_760_000_000_000,
+  node: "blog.0",
+  stream: "stdout",
+  level: "log",
+  worker: null,
+  message,
+});
+
+test("following an App's logs subscribes on every connection and keeps its lines", async () => {
+  let accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
+  let received = Promise.withResolvers<string>();
+  const server = Bun.serve<undefined>({
+    port: 0,
+    fetch(request, server) {
+      if (server.upgrade(request)) return;
+      return new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      open(socket) {
+        accepted.resolve(socket);
+      },
+      message(_, message) {
+        received.resolve(String(message));
+      },
+    },
+  });
+  const connection = createConnection(() => new WebSocket(`ws://127.0.0.1:${server.port}`));
+  const unfollow = connection.followLogs("blog");
+  let changed = Promise.withResolvers<void>();
+  const unsubscribe = connection.subscribe(() => changed.resolve());
+  const logs = () => connection.getSnapshot().logs;
+  try {
+    const socket = await deadline(accepted.promise);
+    expect(JSON.parse(await deadline(received.promise))).toEqual({
+      type: "subscribe",
+      app: "blog",
+    });
+    socket.send(
+      JSON.stringify({ type: "logs", app: "blog", replace: true, lines: [logLine("one")] }),
+    );
+    await deadline(changed.promise);
+    changed = Promise.withResolvers<void>();
+    socket.send(
+      JSON.stringify({ type: "logs", app: "blog", replace: false, lines: [logLine("two")] }),
+    );
+    await deadline(changed.promise);
+    expect(logs()).toEqual({ app: "blog", lines: [logLine("one"), logLine("two")] });
+    // Another App's lines, from a subscription since replaced, are ignored.
+    changed = Promise.withResolvers<void>();
+    socket.send(
+      JSON.stringify({ type: "logs", app: "jobs", replace: false, lines: [logLine("x")] }),
+    );
+    socket.send(snapshot);
+    await deadline(changed.promise);
+    expect(logs()?.lines.map((line) => line.message)).toEqual(["one", "two"]);
+    // A new connection subscribes again.
+    accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
+    received = Promise.withResolvers<string>();
+    socket.close();
+    const replacement = await deadline(accepted.promise);
+    expect(JSON.parse(await deadline(received.promise)).app).toBe("blog");
+    received = Promise.withResolvers<string>();
+    unfollow();
+    expect(JSON.parse(await deadline(received.promise))).toEqual({ type: "subscribe", app: null });
+    expect(logs()).toBeUndefined();
+    replacement.close();
+  } finally {
+    unfollow();
+    unsubscribe();
+    await server.stop(true);
+  }
 }, 8_000);

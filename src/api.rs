@@ -61,6 +61,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         .route("/apps/{name}/commit", post(commit))
         .route("/apps/{name}/config", get(app_config))
         .route("/apps/{name}/workers", get(app_workers))
+        .route("/apps/{name}/logs", get(app_logs))
         .route("/apps/{name}/celld", post(run_celld))
         .route(
             "/apps/{name}/storage-credentials/rotate",
@@ -322,6 +323,57 @@ async fn events(
             (header::CACHE_CONTROL, "no-store"),
         ],
         Body::from_stream(body),
+    )
+        .into_response()
+}
+
+/// An App's recent Node output as NDJSON, one [`crate::log::Line`] per
+/// line: the buffered backlog, then each new line as its Node prints it,
+/// until the App is deleted, organismd stops or the client goes away. A
+/// reader too slow for the live lines skips the ones it missed.
+async fn app_logs(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(Stopping(stopping)): Extension<Stopping>,
+    Extension(principal): Extension<Principal>,
+    Path(name): Path<String>,
+) -> Response {
+    let logs = match supervisor.logs_for(&name, scope_of(&principal)) {
+        Ok(logs) => logs,
+        Err(failure) => return failure.into_response(),
+    };
+    let (backlog, live) = logs.follow();
+    let line = |line: &crate::log::Line| {
+        let mut bytes = serde_json::to_vec(line).expect("a log line serializes");
+        bytes.push(b'\n');
+        Ok::<_, Infallible>(Bytes::from(bytes))
+    };
+    let backlog = futures::stream::iter(backlog.iter().map(|kept| line(kept)).collect::<Vec<_>>());
+    let live = futures::stream::unfold((live, logs), move |(mut live, logs)| {
+        let mut stopping = stopping.clone();
+        async move {
+            loop {
+                if *stopping.borrow() {
+                    return None;
+                }
+                let next = tokio::select! {
+                    next = live.recv() => next,
+                    _ = logs.closed() => return None,
+                    _ = stopping.wait_for(|stopping| *stopping) => return None,
+                };
+                match next {
+                    Ok(next) => return Some((line(&next), (live, logs))),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(futures::StreamExt::chain(backlog, live)),
     )
         .into_response()
 }

@@ -11,7 +11,8 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { CommittedWorkers } from "./config.ts";
 
 /**
- * A client for organismd's `GET /events` and `GET /apps/{name}/workers`.
+ * A client for organismd's `GET /events`, `GET /apps/{name}/workers` and
+ * `GET /apps/{name}/logs`.
  */
 export const Organism = Effect.sync(() => {
   // Resolve at request time from the Worker's explicit env bindings, not
@@ -41,6 +42,26 @@ export const Organism = Effect.sync(() => {
           Stream.timeout("15 seconds"),
           Stream.runForEach((line) =>
             Effect.try(() => JSON.parse(line) as unknown).pipe(Effect.flatMap(onStatus)),
+          ),
+        );
+      }).pipe(Effect.scoped),
+    /**
+     * Follows an App's log stream, its backlog then live lines, handing over
+     * each chunk's parsed lines. The stream may stay quiet for long, so
+     * only connecting has a timeout; it ends when the App goes.
+     */
+    logs: (name: string, onLines: (raw: readonly unknown[]) => Effect.Effect<void, unknown>) =>
+      Effect.gen(function* () {
+        const response = yield* (yield* client)
+          .get(`/apps/${encodeURIComponent(name)}/logs`)
+          .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.timeout("15 seconds"));
+        yield* response.stream.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.runForEachArray((lines) =>
+            Effect.try(() => lines.map((line) => JSON.parse(line) as unknown)).pipe(
+              Effect.flatMap(onLines),
+            ),
           ),
         );
       }).pipe(Effect.scoped),
