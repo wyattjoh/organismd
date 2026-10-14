@@ -21,6 +21,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as rolldown from "rolldown";
 import type { Artifact, AssetEntry } from "./client.ts";
+import { isScriptName } from "./name.ts";
 import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 
 /**
@@ -773,6 +774,13 @@ const writeServerOutput = (output: Bundle.BundleOutput, dir: string) => {
  * @returns An Effect producing the built Artifact and its digest.
  */
 export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: BuildInput) {
+  // The console tag carries the script name, and organismd parses it back
+  // by celld's script-name rules (ADR 0018).
+  if (!isScriptName(input.script)) {
+    return yield* new WorkerBuildError({
+      message: `Organism: Worker ${input.fqn} has the script name ${JSON.stringify(input.script)}, which celld doesn't accept; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`,
+    });
+  }
   const dir = path.resolve(".alchemy", "organism", input.fqn.replace(/[^A-Za-z0-9._-]/g, "_"));
   const sourceDir = path.join(dir, "source");
   const outDir = path.join(dir, "dist");
