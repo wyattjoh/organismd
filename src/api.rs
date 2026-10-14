@@ -12,9 +12,9 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -347,19 +347,27 @@ async fn app_logs(
     Extension(Stopping(stopping)): Extension<Stopping>,
     Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
-    query: Result<Query<LogsQuery>, QueryRejection>,
+    uri: Uri,
 ) -> Response {
-    let Query(LogsQuery { worker, tail }) = match query {
+    // Every principal meets the App's Scope check before its query is read,
+    // so a refused one learns nothing from a malformed or unknown query.
+    let logs = match supervisor.logs_for(&name, scope_of(&principal)) {
+        Ok(logs) => logs,
+        Err(failure) => return failure.into_response(),
+    };
+    let Query(LogsQuery { worker, tail }) = match Query::try_from_uri(&uri) {
         Ok(query) => query,
         Err(rejection) => {
             let why = format!("query: {}", rejection.body_text());
             return supervisor::Error::Invalid(why).into_response();
         }
     };
-    let logs = match supervisor.logs_for(&name, scope_of(&principal), worker.as_deref()) {
-        Ok(logs) => logs,
-        Err(failure) => return failure.into_response(),
-    };
+    if let Some(worker) = worker.as_deref()
+        && !logs.knows(worker)
+    {
+        let why = format!("App {name} has no Worker {worker}");
+        return supervisor::Error::NotFound(why).into_response();
+    }
     let (backlog, live) = logs.follow();
     let line = |line: &crate::log::Line| {
         let mut bytes = serde_json::to_vec(line).expect("a log line serializes");

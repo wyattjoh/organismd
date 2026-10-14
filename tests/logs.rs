@@ -383,3 +383,71 @@ fn a_workers_logs_hold_its_own_lines_and_the_nodes() {
         "{exited}"
     );
 }
+
+#[test]
+fn every_principal_meets_the_scope_check_before_the_query_is_read() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            api_token: Some(String::new()),
+            ..DaemonConfig::default()
+        },
+    );
+    let deploy = |name: &str, stack: &str| {
+        let scope = json!({ "stack": stack, "stages": ["prod"], "allow": ["create"] });
+        mint(
+            &daemon,
+            json!({ "name": name, "role": "deploy", "scope": scope }),
+        )
+    };
+    let (inside, outside) = (deploy("shop-ci", "shop"), deploy("blog-ci", "blog"));
+    // The App is managed by the `shop` stack's `prod` stage.
+    let (status, lease) = daemon.remote_request(
+        "POST",
+        "/state/stacks/shop/stages/prod/lease",
+        Some(&inside),
+        Some(json!({ "holder": "a test deploy" })),
+    );
+    assert_eq!(status, 201, "{lease}");
+    let lease = lease["token"].as_str().unwrap();
+    let headers = [
+        ("Organism-Stack-Lease", lease),
+        ("Organism-Stack", "shop"),
+        ("Organism-Stage", "prod"),
+    ];
+    let (status, body) = daemon.remote_request_with(
+        "POST",
+        "/apps",
+        Some(&inside),
+        &headers,
+        Some(json!({ "name": "shop" })),
+    );
+    assert_eq!(status, 201, "{body}");
+
+    // A deploy token whose Scope reaches the App follows its logs.
+    let address = daemon.remote.expect("TCP API enabled");
+    drop(Ndjson::open(
+        address,
+        "/apps/shop/logs?tail=0",
+        &inside,
+        Duration::from_secs(10),
+    ));
+    let (status, body) =
+        daemon.remote_request("GET", "/apps/shop/logs?worker=nope", Some(&inside), None);
+    assert_eq!(status, 404, "{body}");
+    // One whose Scope doesn't is refused before its query is read, so a bad
+    // `tail` or an unknown `worker` tells it nothing.
+    for path in [
+        "/apps/shop/logs",
+        "/apps/shop/logs?tail=lots",
+        "/apps/shop/logs?worker=nope",
+    ] {
+        let (status, body) = daemon.remote_request("GET", path, Some(&outside), None);
+        assert_eq!(status, 403, "{path}: {body}");
+    }
+    // An admin, on the socket, reaches the query.
+    let (status, body) = daemon.request("GET", "/apps/shop/logs?worker=nope", None);
+    assert_eq!(status, 404, "{body}");
+}

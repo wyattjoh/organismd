@@ -1000,24 +1000,11 @@ impl Supervisor {
     }
 
     /// The App's recent Node output, for a principal confined to `scope`
-    /// when it is a deploy token's; with a `worker`, only while the App has
-    /// that Worker.
-    pub fn logs_for(
-        &self,
-        name: &str,
-        scope: Option<&Scope>,
-        worker: Option<&str>,
-    ) -> Result<Arc<AppLogs>, Error> {
+    /// when it is a deploy token's.
+    pub fn logs_for(&self, name: &str, scope: Option<&Scope>) -> Result<Arc<AppLogs>, Error> {
         let apps = self.apps.lock().unwrap();
         let entry = apps.get(name).ok_or_else(|| not_found(name))?;
         access::reach_app(scope, name, entry.managed_by.as_ref())?;
-        if let Some(worker) = worker
-            && !entry.logs.knows(worker)
-        {
-            return Err(Error::NotFound(format!(
-                "App {name} has no Worker {worker}"
-            )));
-        }
         Ok(entry.logs.clone())
     }
 
