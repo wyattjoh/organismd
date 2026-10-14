@@ -130,14 +130,21 @@ fn worker_tag(message: &str) -> Option<(&str, &str)> {
     app::validate_name(script).is_ok().then_some((script, text))
 }
 
-/// Recovers each line's level and message from one of a Node's outputs.
-/// A line not in celld's format continues the line before it, as the rest
-/// of a multi-line message does, and takes its level.
+/// Recovers each line's level and message from one of a Node's outputs,
+/// after taking out any ANSI escape. It fails closed:
 ///
-/// A line celld writes below INFO is left to the journal, with its rest:
-/// an App's `RUST_LOG` can raise celld's dependencies to DEBUG or TRACE,
-/// where HTTP clients print request headers, such as the `Authorization`
-/// carrying an App token or a storage session token.
+/// - A line celld writes below INFO is left to the journal, with its rest:
+///   an App's `RUST_LOG` can raise celld's dependencies to DEBUG or TRACE,
+///   where HTTP clients print request headers, such as the `Authorization`
+///   carrying an App token or a storage session token.
+/// - So is a line shaped like tracing output that doesn't parse as
+///   celld's (a time first, a level among its first three words, or a `{`
+///   first):
+///   a changed format must not let what it carries through.
+/// - Any other line, not in celld's format, is kept only as the rest of the
+///   line before when that line was kept, taking its level, or when it
+///   comes before any other line (raw stderr as a Node starts, such as a
+///   panic or the allocator's warning).
 #[derive(Default)]
 pub struct Parser {
     last: Option<Level>,
@@ -148,13 +155,15 @@ impl Parser {
     /// The line's level, message and tagged Worker, or `None` for one kept
     /// out of the App's logs. Only a Worker's console line can carry a tag.
     pub fn parse(&mut self, line: &str) -> Option<Parsed> {
-        let Some((level, message, console)) = celld_line(line) else {
+        let line = without_escapes(line);
+        let Some((level, message, console)) = celld_line(&line) else {
+            self.dropping |= tracing_shaped(&line);
             if self.dropping {
                 return None;
             }
             return Some(Parsed {
                 level: self.last.unwrap_or(Level::Log),
-                message: line.to_owned(),
+                message: line.into_owned(),
                 worker: None,
             });
         };
@@ -176,6 +185,43 @@ impl Parser {
             worker: None,
         })
     }
+}
+
+/// `line` without ANSI escapes: CSI sequences (`ESC [` … a final byte) and
+/// any other `ESC` with the byte after it.
+fn without_escapes(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains('\x1b') {
+        return line.into();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out.into()
+}
+
+/// Whether a line celld's format doesn't read is still shaped like a
+/// tracing line, whose rest may be anything: structured output, a time
+/// first (a word starting the line with a digit and holding a `:`), or a
+/// level among its first three words. An indented line, such as a
+/// backtrace frame's `  0: …`, is not.
+fn tracing_shaped(line: &str) -> bool {
+    const LEVELS: [&str; 5] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
+    let first = line.split(char::is_whitespace).next().unwrap_or_default();
+    line.trim_start().starts_with('{')
+        || (first.starts_with(|c: char| c.is_ascii_digit()) && first.contains(':'))
+        || (line.split_whitespace().take(3)).any(|word| LEVELS.contains(&word))
 }
 
 /// A line celld's tracing wrote, `<timestamp> <LEVEL> <target>: <message>`:
@@ -577,11 +623,70 @@ mod tests {
             parser.parse("  second line"),
             untagged(Level::Error, "  second line")
         );
-        // A Worker logging "ERROR" text with `console.log` is indistinguishable;
-        // only celld's prefix after the target counts.
+    }
+
+    #[test]
+    fn output_before_any_line_is_kept_and_continues_only_a_kept_line() {
+        // Raw stderr at the start, such as a panic or the allocator's
+        // warning, is kept, and so is what follows it.
+        let mut parser = Parser::default();
+        for line in [
+            "<jemalloc>: option background_thread",
+            "thread 'main' panicked",
+            "   0: celld::main",
+        ] {
+            assert_eq!(parser.parse(line), untagged(Level::Log, line), "{line}");
+        }
+        // After a dropped line nothing unformatted is kept, until celld
+        // writes a line it may.
+        parser.parse("2026-10-14T18:00:00.123456Z DEBUG celld::js: compiled");
+        for line in ["  more", "thread 'main' panicked", "{\"note\": 1}"] {
+            assert_eq!(parser.parse(line), None, "{line}");
+        }
+        parser.parse("2026-10-14T18:00:00.123456Z  INFO cell_console: back");
+        assert_eq!(parser.parse("  more"), untagged(Level::Log, "  more"));
+    }
+
+    #[test]
+    fn a_line_shaped_like_tracing_that_doesnt_parse_is_dropped_with_its_rest() {
+        // A changed format, another timestamp, structured output, or text
+        // naming a level up front: none is read, and what follows is
+        // dropped too.
+        let shaped = [
+            "14:00:00.123  INFO cell_console: another timestamp",
+            "TRACE hyper::proto: no timestamp, authorization: Bearer secret",
+            "2026-10-14T18:00:00Z VERBOSE celld: an unknown level",
+            "{\"level\":\"TRACE\",\"fields\":{\"authorization\":\"Bearer secret\"}}",
+            "ERROR not celld's",
+        ];
+        for line in shaped {
+            let mut parser = Parser::default();
+            parser.parse("2026-10-14T18:00:00.123456Z  INFO cell_console: kept");
+            assert_eq!(parser.parse(line), None, "{line}");
+            assert_eq!(
+                parser.parse("    authorization: Bearer secret"),
+                None,
+                "after {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn colour_codes_are_read_through() {
+        let mut parser = Parser::default();
+        let dropped = [
+            "\x1b[2m2026-10-14T18:00:00.123456Z\x1b[0m \x1b[35mTRACE\x1b[0m \x1b[2mhyper::proto::h1::role\x1b[0m\x1b[2m:\x1b[0m authorization: Bearer 0123456789abcdef.secret",
+            "    \x1b[3mx-amz-security-token\x1b[0m: FwoGZXIvYXdzEJr",
+            "\x1b[1m}\x1b[0m",
+        ];
+        for line in dropped {
+            assert_eq!(parser.parse(line), None, "{line:?}");
+        }
         assert_eq!(
-            parser.parse("ERROR not celld's"),
-            untagged(Level::Error, "ERROR not celld's")
+            parser.parse(
+                "\x1b[2m2026-10-14T18:00:00.123456Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mcell_console\x1b[0m\x1b[2m:\x1b[0m \x1b[31mERROR\x1b[0m red"
+            ),
+            untagged(Level::Error, "red")
         );
     }
 
