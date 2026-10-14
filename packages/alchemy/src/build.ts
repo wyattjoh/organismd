@@ -402,12 +402,14 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
         ]
       : [`export default ${wrapped(expression)};`];
   const website = isWebsite(input);
-  const consoleTag = `import ${JSON.stringify(CONSOLE_TAG_PREFIX + input.script)};`;
+  // The first import, so the Worker's console is tagged before any of its
+  // modules evaluate (ADR 0018).
+  const tagImport = `import ${JSON.stringify(CONSOLE_TAG_PREFIX + input.script)};`;
   if (input.external && !input.wrap && !input.scheduled && !website && input.assetsFirst !== true) {
-    return `${consoleTag}\nexport * from ${main};\nexport { default } from ${main};\n`;
+    return `${tagImport}\nexport * from ${main};\nexport { default } from ${main};\n`;
   }
   return [
-    consoleTag,
+    tagImport,
     ...(effect ? [`import ${JSON.stringify(STDIN_SHIM_ID)};`] : []),
     ...(website ? [`import ${JSON.stringify(RESPONSE_CLONE_ID)};`] : []),
     ...(input.scheduled ? [`import { WorkerEntrypoint } from "cloudflare:workers";`] : []),
