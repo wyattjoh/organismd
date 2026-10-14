@@ -100,16 +100,27 @@ export const Subscribe = Schema.Struct({
   worker: Schema.NullOr(Schema.String),
 });
 
+// An App or script name as organismd's `app::validate_name` allows it:
+// 1 to 63 lowercase letters, digits or dashes, starting and ending with a
+// letter or digit.
+const NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
 /**
  * Decodes a viewer's frame, or `undefined` for anything but a valid
- * {@link Subscribe}.
+ * {@link Subscribe}: its `app` and `worker` must be valid names, so nothing a
+ * viewer sends can reach organismd's request as a path or query, and a
+ * `worker` needs an `app`.
  */
 export const decodeSubscribe = (raw: unknown): Subscribe | undefined => {
+  let frame: Subscribe;
   try {
-    return Schema.decodeUnknownSync(Subscribe)(typeof raw === "string" ? JSON.parse(raw) : raw);
+    frame = Schema.decodeUnknownSync(Subscribe)(typeof raw === "string" ? JSON.parse(raw) : raw);
   } catch {
     return undefined;
   }
+  const { app, worker } = frame;
+  if (app === null) return worker === null ? frame : undefined;
+  return NAME.test(app) && (worker === null || NAME.test(worker)) ? frame : undefined;
 };
 
 /**

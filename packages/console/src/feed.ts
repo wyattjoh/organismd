@@ -32,6 +32,12 @@ export type FeedSource = {
   ) => Promise<"ended" | "gone">;
 };
 
+/**
+ * The most upstream log streams the feed holds open at once, across every
+ * viewer; a viewer follows one target at a time.
+ */
+export const MAX_LOG_FOLLOWS = 8;
+
 const failure = JSON.stringify({
   type: "error",
   message: "Couldn't reach Organism",
@@ -126,6 +132,11 @@ export const createFeed = (
   let controller: AbortController | undefined;
   const follows = new Map<string, LogFollow>();
   const subscriptions = new Map<Viewer, string>();
+  // Each App's Worker scripts in the latest snapshot, the only targets a
+  // viewer may follow; `undefined` before the first.
+  let known: Map<string, Set<string>> | undefined;
+  // Subscriptions sent before the first snapshot, checked once it arrives.
+  const pending = new Map<Viewer, LogTarget>();
 
   const unsubscribe = (viewer: Viewer) => {
     const key = subscriptions.get(viewer);
@@ -141,11 +152,13 @@ export const createFeed = (
 
   const remove = (viewer: Viewer) => {
     unsubscribe(viewer);
+    pending.delete(viewer);
     viewers.delete(viewer);
     if (viewers.size !== 0) return;
     controller?.abort();
     controller = undefined;
     latest = undefined;
+    known = undefined;
     cache.clear();
   };
 
@@ -229,6 +242,44 @@ export const createFeed = (
     }
   };
 
+  // Has a connected viewer follow `target`'s logs, in place of whatever it
+  // followed before, or nothing with `null`. Before the first snapshot it
+  // waits for one; then `target` must name an App and Worker the snapshot
+  // holds, and a new upstream stream must fit under MAX_LOG_FOLLOWS, or the
+  // viewer follows nothing. It first receives the lines kept so far, as a
+  // frame that starts its view over.
+  const subscribe = (viewer: Viewer, target: LogTarget | null) => {
+    if (!viewers.has(viewer)) return;
+    pending.delete(viewer);
+    const key = target === null ? undefined : targetKey(target);
+    if (subscriptions.get(viewer) !== key) unsubscribe(viewer);
+    if (target === null || key === undefined) return;
+    if (known === undefined) {
+      pending.set(viewer, target);
+      return;
+    }
+    const scripts = known.get(target.app);
+    if (scripts === undefined || (target.worker !== null && !scripts.has(target.worker))) return;
+    const existing = follows.get(key);
+    if (existing !== undefined) {
+      subscriptions.set(viewer, key);
+      existing.viewers.add(viewer);
+      send(viewer, logsFrame(target, true, existing.lines));
+      return;
+    }
+    if (follows.size >= MAX_LOG_FOLLOWS) return;
+    subscriptions.set(viewer, key);
+    const follow: LogFollow = {
+      target,
+      viewers: new Set([viewer]),
+      lines: [],
+      controller: new AbortController(),
+    };
+    follows.set(key, follow);
+    send(viewer, logsFrame(target, true, []));
+    waitUntil(runLogs(follow));
+  };
+
   const run = async (active: AbortController) => {
     const retry = backoff();
     while (!active.signal.aborted) {
@@ -262,12 +313,16 @@ export const createFeed = (
           }
           if (active.signal.aborted) return;
           cache = next;
+          known = new Map(
+            status.apps.map((app) => [app.name, new Set(app.workers.map(({ script }) => script))]),
+          );
           latest = snapshotFrame(
             status,
             Object.fromEntries([...next].map(([app, value]) => [app, value.workers])),
           );
           broadcast(latest);
           retry.reset();
+          for (const [viewer, target] of pending) subscribe(viewer, target);
         }, active.signal);
         if (!active.signal.aborted) throw new Error("Organism event stream ended");
       } catch (error) {
@@ -292,32 +347,6 @@ export const createFeed = (
       waitUntil(run(controller));
     },
     remove,
-    /**
-     * Has a connected viewer follow `target`'s logs, in place of whatever it
-     * followed before, or nothing with `null`. It first receives the lines
-     * kept so far, as a frame that starts its view over.
-     */
-    subscribe(viewer: Viewer, target: LogTarget | null) {
-      if (!viewers.has(viewer)) return;
-      const key = target === null ? undefined : targetKey(target);
-      if (subscriptions.get(viewer) !== key) unsubscribe(viewer);
-      if (target === null || key === undefined) return;
-      subscriptions.set(viewer, key);
-      const existing = follows.get(key);
-      if (existing !== undefined) {
-        existing.viewers.add(viewer);
-        send(viewer, logsFrame(target, true, existing.lines));
-        return;
-      }
-      const follow: LogFollow = {
-        target,
-        viewers: new Set([viewer]),
-        lines: [],
-        controller: new AbortController(),
-      };
-      follows.set(key, follow);
-      send(viewer, logsFrame(target, true, []));
-      waitUntil(runLogs(follow));
-    },
+    subscribe,
   };
 };
