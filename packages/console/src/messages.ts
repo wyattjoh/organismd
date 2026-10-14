@@ -22,9 +22,57 @@ export const FeedError = Schema.Struct({
 });
 
 /**
+ * One line of an App's Node output, as organismd's `GET /apps/{name}/logs`
+ * streams it: when organismd read it (Unix milliseconds), the Node, its
+ * output, the level recovered from celld's text, the Worker that printed it
+ * (`null` for a line no Worker claims) and the message.
+ */
+export const LogLine = Schema.Struct({
+  ts: Schema.Number,
+  node: Schema.String,
+  stream: Schema.Literals(["stdout", "stderr"]),
+  level: Schema.Literals(["debug", "info", "log", "warn", "error"]),
+  worker: Schema.NullOr(Schema.String),
+  message: Schema.String,
+});
+
+/**
+ * Lines of the App a viewer subscribed to: `replace` starts its view over
+ * with `lines` (on subscribing and after the upstream reconnects), otherwise
+ * `lines` follow the ones before.
+ */
+export const Logs = Schema.Struct({
+  type: Schema.Literal("logs"),
+  app: Schema.String,
+  replace: Schema.Boolean,
+  lines: Schema.Array(LogLine),
+});
+
+/**
  * Validated frames shared by production, fixtures and the browser.
  */
-export const ServerMessage = Schema.Union([Snapshot, FeedError]);
+export const ServerMessage = Schema.Union([Snapshot, FeedError, Logs]);
+
+/**
+ * The one frame a viewer sends: follow `app`'s logs in place of any App
+ * before, or none with `null`.
+ */
+export const Subscribe = Schema.Struct({
+  type: Schema.Literal("subscribe"),
+  app: Schema.NullOr(Schema.String),
+});
+
+/**
+ * Decodes a viewer's frame, or `undefined` for anything but a valid
+ * {@link Subscribe}.
+ */
+export const decodeSubscribe = (raw: unknown): Subscribe | undefined => {
+  try {
+    return Schema.decodeUnknownSync(Subscribe)(typeof raw === "string" ? JSON.parse(raw) : raw);
+  } catch {
+    return undefined;
+  }
+};
 
 /**
  * The decoded public snapshot sent over the WebSocket.
@@ -35,3 +83,18 @@ export type Snapshot = typeof Snapshot.Type;
  * The decoded failure frame.
  */
 export type FeedError = typeof FeedError.Type;
+
+/**
+ * The decoded log line.
+ */
+export type LogLine = typeof LogLine.Type;
+
+/**
+ * The decoded logs frame.
+ */
+export type Logs = typeof Logs.Type;
+
+/**
+ * The decoded subscribe frame.
+ */
+export type Subscribe = typeof Subscribe.Type;

@@ -18,7 +18,7 @@ const receive = (socket: WebSocket) =>
     };
   });
 
-test("vite fixtures speak the production snapshot protocol over WebSockets", async () => {
+test("vite fixtures speak the production snapshot and logs protocol over WebSockets", async () => {
   const server = await createServer({
     configFile: new URL("../vite.config.ts", import.meta.url).pathname,
     root: new URL("..", import.meta.url).pathname,
@@ -48,6 +48,13 @@ test("vite fixtures speak the production snapshot protocol over WebSockets", asy
     const serialized = JSON.stringify(message);
     expect(serialized).not.toContain('"managedBy"');
     expect(serialized).not.toContain('"owner"');
+    socket.send(JSON.stringify({ type: "subscribe", app: "blog-91be" }));
+    const logs = await receive(socket);
+    if (logs.type !== "logs") throw new Error("expected logs");
+    expect(logs.app).toBe("blog-91be");
+    expect(logs.replace).toBe(true);
+    expect(logs.lines.length).toBeGreaterThan(0);
+    expect(new Set(logs.lines.map((line) => line.level))).toContain("error");
   } finally {
     socket?.close();
     await server.close();

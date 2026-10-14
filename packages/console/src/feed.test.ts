@@ -2,7 +2,14 @@ import { expect, test } from "bun:test";
 import * as Schema from "effect/Schema";
 import { createFeed, type Viewer } from "./feed.ts";
 import { fixtureCommittedWorkers, fixtureStatus } from "./fixture.ts";
-import { ServerMessage } from "./messages.ts";
+import { ServerMessage, type LogLine } from "./messages.ts";
+
+type Follow = {
+  app: string;
+  onLines: (raw: readonly unknown[]) => void;
+  signal: AbortSignal;
+  end: () => void;
+};
 
 const harness = () => {
   const messages: string[] = [];
@@ -12,6 +19,8 @@ const harness = () => {
   let signal: AbortSignal | undefined;
   let watches = 0;
   let workers = fixtureCommittedWorkers;
+  // Every upstream log stream opened, newest last.
+  const follows: Follow[] = [];
   const feed = createFeed(
     {
       watch: (callback, active) => {
@@ -26,6 +35,12 @@ const harness = () => {
         lookups.push(app);
         return workers(app);
       },
+      logs: (app, onLines, active) => {
+        const ended = Promise.withResolvers<void>();
+        active.addEventListener("abort", () => ended.resolve(), { once: true });
+        follows.push({ app, onLines, signal: active, end: ended.resolve });
+        return ended.promise;
+      },
     },
     (promise) => work.push(promise),
     () => {},
@@ -37,6 +52,8 @@ const harness = () => {
     viewer,
     messages,
     lookups,
+    follows,
+    work,
     emit: async (raw: unknown) => {
       if (emit === undefined) throw new Error("not watching");
       await emit(raw);
@@ -306,6 +323,7 @@ test("upstream reconnects resynchronize viewers instead of replaying stale snaps
         );
       },
       workers: async (app) => fixtureCommittedWorkers(app),
+      logs: async () => {},
     },
     (promise) => work.push(promise),
     () => {},
@@ -342,6 +360,7 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
         throw new Error("http://private-daemon token=secret");
       },
       workers: async () => undefined,
+      logs: async () => {},
     },
     (promise) => {
       work = promise;
@@ -355,3 +374,99 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
   feed.remove(viewer);
   await work;
 });
+
+const line = (message: string, level: LogLine["level"] = "log"): LogLine => ({
+  ts: 1_760_000_000_000,
+  node: "blog-91be.0",
+  stream: "stdout",
+  level,
+  worker: null,
+  message,
+});
+
+const logFrames = (messages: readonly string[]) =>
+  messages.flatMap((message) => {
+    const decoded = Schema.decodeUnknownSync(ServerMessage)(JSON.parse(message));
+    return decoded.type === "logs" ? [decoded] : [];
+  });
+
+test("an App's log stream opens on its first subscriber and closes after its last", async () => {
+  const h = harness();
+  const messages: string[] = [];
+  const second = { send: (message: string) => messages.push(message), close: () => {} };
+  h.feed.add(second);
+  try {
+    h.feed.subscribe(h.viewer, "blog-91be");
+    expect(h.follows.map((follow) => follow.app)).toEqual(["blog-91be"]);
+    h.follows[0]!.onLines([line("first"), line("broke", "error")]);
+    // A later subscriber shares the stream and starts from the lines so far.
+    h.feed.subscribe(second, "blog-91be");
+    expect(h.follows).toHaveLength(1);
+    expect(logFrames(messages)).toEqual([
+      {
+        type: "logs",
+        app: "blog-91be",
+        replace: true,
+        lines: [line("first"), line("broke", "error")],
+      },
+    ]);
+    h.follows[0]!.onLines([line("second")]);
+    for (const received of [h.messages, messages]) {
+      expect(logFrames(received).at(-1)).toEqual({
+        type: "logs",
+        app: "blog-91be",
+        replace: false,
+        lines: [line("second")],
+      });
+    }
+    h.feed.subscribe(h.viewer, null);
+    expect(h.follows[0]!.signal.aborted).toBe(false);
+    h.feed.remove(second);
+    expect(h.follows[0]!.signal.aborted).toBe(true);
+  } finally {
+    h.feed.remove(second);
+    await h.stop();
+  }
+});
+
+test("switching Apps moves a viewer's only log stream, and leaving closes it", async () => {
+  const h = harness();
+  try {
+    h.feed.subscribe(h.viewer, "blog-91be");
+    h.feed.subscribe(h.viewer, "jobs-2d9c");
+    expect(h.follows.map((follow) => [follow.app, follow.signal.aborted])).toEqual([
+      ["blog-91be", true],
+      ["jobs-2d9c", false],
+    ]);
+    // Lines of an App the viewer left reach nobody.
+    const before = h.messages.length;
+    h.follows[0]!.onLines([line("late")]);
+    expect(h.messages).toHaveLength(before);
+    h.feed.remove(h.viewer);
+    expect(h.follows[1]!.signal.aborted).toBe(true);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("log lines are validated and a reconnected stream starts the view over", async () => {
+  const h = harness();
+  try {
+    h.feed.subscribe(h.viewer, "blog-91be");
+    h.follows[0]!.onLines([line("kept"), { message: "not a line" }, { ...line("extra"), env: 1 }]);
+    expect(logFrames(h.messages).at(-1)?.lines).toEqual([line("kept"), line("extra")]);
+    expect(h.messages.at(-1)).not.toContain('"env"');
+    // The upstream ends; the feed reconnects after its backoff.
+    h.follows[0]!.end();
+    await Bun.sleep(1_100);
+    expect(h.follows).toHaveLength(2);
+    expect(logFrames(h.messages).at(-1)).toEqual({
+      type: "logs",
+      app: "blog-91be",
+      replace: true,
+      lines: [],
+    });
+  } finally {
+    await h.stop();
+  }
+}, 5_000);
