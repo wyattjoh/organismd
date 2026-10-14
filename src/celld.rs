@@ -22,7 +22,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 use crate::config::{Config, Credentials};
-use crate::log::{log_line, pass_through};
+use crate::log::{self, AppLogs, Parser, log_line, pass_through};
 use crate::sandbox::landlock::Ruleset;
 use crate::storage::AppCredentials;
 
@@ -367,6 +367,9 @@ pub struct NodeSpec {
     /// The Node's Landlock ruleset, which it enforces on itself before it
     /// execs celld; `None` runs it unconfined (`sandbox.mode` `none`).
     pub sandbox: Option<Ruleset>,
+    /// Where the Node's output is kept for `GET /apps/{name}/logs`: its
+    /// App's.
+    pub logs: Arc<AppLogs>,
 }
 
 impl Celld {
@@ -559,7 +562,11 @@ impl Celld {
         let stderr = child.stderr.take().expect("stderr is piped");
         // stdout includes arbitrary Worker console messages. It is only a
         // log stream, never a source of control-plane addresses.
-        let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, |_| {}));
+        let (out_logs, out_node, mut out_parser) =
+            (spec.logs.clone(), spec.id.clone(), Parser::default());
+        let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
+            out_logs.push(&out_node, log::Stream::Stdout, out_parser.parse(line));
+        }));
         // celld binds its public listener as it starts, so a port that was
         // free when organismd picked it can be taken by then. Name that
         // failure instead of leaving a bare exit code.
@@ -572,7 +579,10 @@ impl Celld {
         );
         let (failure_sink, lost_sink) = (failure.clone(), lost_public_port.clone());
         let failure_prefix = prefix.clone();
+        let (err_logs, err_node, mut err_parser) =
+            (spec.logs.clone(), spec.id.clone(), Parser::default());
         let stderr = tokio::spawn(pass_through(stderr, prefix.clone(), true, move |line| {
+            err_logs.push(&err_node, log::Stream::Stderr, err_parser.parse(line));
             if line == bind_error {
                 log_line(true, &failure_prefix, &format!("organism: {taken}"));
                 *failure_sink.lock().unwrap() = Some(taken.clone());
