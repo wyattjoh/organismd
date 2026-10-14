@@ -6,6 +6,7 @@ import { ServerMessage, type LogLine } from "./messages.ts";
 
 type Follow = {
   app: string;
+  worker: string | null;
   onLines: (raw: readonly unknown[]) => void;
   signal: AbortSignal;
   end: () => void;
@@ -35,10 +36,10 @@ const harness = () => {
         lookups.push(app);
         return workers(app);
       },
-      logs: (app, onLines, active) => {
+      logs: (app, worker, onLines, active) => {
         const ended = Promise.withResolvers<void>();
         active.addEventListener("abort", () => ended.resolve(), { once: true });
-        follows.push({ app, onLines, signal: active, end: ended.resolve });
+        follows.push({ app, worker, onLines, signal: active, end: ended.resolve });
         return ended.promise;
       },
     },
@@ -375,12 +376,16 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
   await work;
 });
 
-const line = (message: string, level: LogLine["level"] = "log"): LogLine => ({
+const line = (
+  message: string,
+  level: LogLine["level"] = "log",
+  worker: string | null = null,
+): LogLine => ({
   ts: 1_760_000_000_000,
   node: "blog-91be.0",
   stream: "stdout",
   level,
-  worker: null,
+  worker,
   message,
 });
 
@@ -396,16 +401,17 @@ test("an App's log stream opens on its first subscriber and closes after its las
   const second = { send: (message: string) => messages.push(message), close: () => {} };
   h.feed.add(second);
   try {
-    h.feed.subscribe(h.viewer, "blog-91be");
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: null });
     expect(h.follows.map((follow) => follow.app)).toEqual(["blog-91be"]);
     h.follows[0]!.onLines([line("first"), line("broke", "error")]);
     // A later subscriber shares the stream and starts from the lines so far.
-    h.feed.subscribe(second, "blog-91be");
+    h.feed.subscribe(second, { app: "blog-91be", worker: null });
     expect(h.follows).toHaveLength(1);
     expect(logFrames(messages)).toEqual([
       {
         type: "logs",
         app: "blog-91be",
+        worker: null,
         replace: true,
         lines: [line("first"), line("broke", "error")],
       },
@@ -415,6 +421,7 @@ test("an App's log stream opens on its first subscriber and closes after its las
       expect(logFrames(received).at(-1)).toEqual({
         type: "logs",
         app: "blog-91be",
+        worker: null,
         replace: false,
         lines: [line("second")],
       });
@@ -432,8 +439,8 @@ test("an App's log stream opens on its first subscriber and closes after its las
 test("switching Apps moves a viewer's only log stream, and leaving closes it", async () => {
   const h = harness();
   try {
-    h.feed.subscribe(h.viewer, "blog-91be");
-    h.feed.subscribe(h.viewer, "jobs-2d9c");
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: null });
+    h.feed.subscribe(h.viewer, { app: "jobs-2d9c", worker: null });
     expect(h.follows.map((follow) => [follow.app, follow.signal.aborted])).toEqual([
       ["blog-91be", true],
       ["jobs-2d9c", false],
@@ -452,7 +459,7 @@ test("switching Apps moves a viewer's only log stream, and leaving closes it", a
 test("log lines are validated and a reconnected stream starts the view over", async () => {
   const h = harness();
   try {
-    h.feed.subscribe(h.viewer, "blog-91be");
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: null });
     h.follows[0]!.onLines([line("kept"), { message: "not a line" }, { ...line("extra"), env: 1 }]);
     expect(logFrames(h.messages).at(-1)?.lines).toEqual([line("kept"), line("extra")]);
     expect(h.messages.at(-1)).not.toContain('"env"');
@@ -463,6 +470,7 @@ test("log lines are validated and a reconnected stream starts the view over", as
     expect(logFrames(h.messages).at(-1)).toEqual({
       type: "logs",
       app: "blog-91be",
+      worker: null,
       replace: true,
       lines: [],
     });
@@ -470,3 +478,45 @@ test("log lines are validated and a reconnected stream starts the view over", as
     await h.stop();
   }
 }, 5_000);
+
+test("selecting another Worker resubscribes and closes the old Worker's stream", async () => {
+  const h = harness();
+  const peer: string[] = [];
+  const other = { send: (message: string) => peer.push(message), close: () => {} };
+  h.feed.add(other);
+  try {
+    h.feed.subscribe(h.viewer, { app: "store-4b7e", worker: "store-4b7e" });
+    h.feed.subscribe(other, { app: "store-4b7e", worker: "store-api" });
+    // Each Worker of an App is its own upstream stream.
+    expect(h.follows.map((follow) => [follow.app, follow.worker])).toEqual([
+      ["store-4b7e", "store-4b7e"],
+      ["store-4b7e", "store-api"],
+    ]);
+    h.follows[1]!.onLines([line("api says", "log", "store-api"), line("node says")]);
+    expect(logFrames(peer).at(-1)).toEqual({
+      type: "logs",
+      app: "store-4b7e",
+      worker: "store-api",
+      replace: false,
+      lines: [line("api says", "log", "store-api"), line("node says")],
+    });
+    // The first viewer moves to the member: the anchor's stream closes, and it
+    // joins the member's, starting from its lines so far.
+    h.feed.subscribe(h.viewer, { app: "store-4b7e", worker: "store-api" });
+    expect(h.follows.map((follow) => follow.signal.aborted)).toEqual([true, false]);
+    expect(h.follows).toHaveLength(2);
+    expect(logFrames(h.messages).at(-1)).toEqual({
+      type: "logs",
+      app: "store-4b7e",
+      worker: "store-api",
+      replace: true,
+      lines: [line("api says", "log", "store-api"), line("node says")],
+    });
+    h.feed.remove(other);
+    h.feed.subscribe(h.viewer, null);
+    expect(h.follows.every((follow) => follow.signal.aborted)).toBe(true);
+  } finally {
+    h.feed.remove(other);
+    await h.stop();
+  }
+});

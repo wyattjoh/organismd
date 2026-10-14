@@ -3,7 +3,10 @@ import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import { createFeed, type Viewer } from "./feed.ts";
-import { decodeSubscribe } from "./messages.ts";
+import { decodeSubscribe, type Subscribe } from "./messages.ts";
+
+// What a viewer's subscribe frame asks to follow, if anything.
+const target = ({ app, worker }: Subscribe) => (app === null ? null : { app, worker });
 import { Organism } from "./organism.ts";
 
 /**
@@ -30,10 +33,10 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
             ),
           workers: (app, signal) =>
             Effect.runPromise(organism.workers(app).pipe(Effect.provide(context)), { signal }),
-          logs: (app, onLines, signal) =>
+          logs: (app, worker, onLines, signal) =>
             Effect.runPromise(
               organism
-                .logs(app, (lines) => Effect.sync(() => onLines(lines)))
+                .logs(app, worker, (lines) => Effect.sync(() => onLines(lines)))
                 .pipe(Effect.provide(context)),
               { signal },
             ),
@@ -64,7 +67,7 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
         const subscription = decodeSubscribe(socket.deserializeAttachment());
         const viewer = viewers.get(socket.ws);
         if (subscription !== undefined && viewer !== undefined) {
-          feed.subscribe(viewer, subscription.app);
+          feed.subscribe(viewer, target(subscription));
         }
       }
       return {
@@ -85,7 +88,7 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
               return;
             }
             socket.serializeAttachment(subscription);
-            feed.subscribe(viewer, subscription.app);
+            feed.subscribe(viewer, target(subscription));
           }),
         webSocketClose: (socket: Cloudflare.WebSocket) =>
           Effect.sync(() => {

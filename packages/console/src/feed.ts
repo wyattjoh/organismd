@@ -21,10 +21,12 @@ export type FeedSource = {
   workers: (app: string, signal: AbortSignal) => Promise<CommittedWorkers | undefined>;
   /**
    * Follows an App's log stream, its backlog then live lines, handing over
-   * the lines of each chunk read; resolves when the stream ends.
+   * the lines of each chunk read; resolves when the stream ends. A
+   * `worker` narrows it to that Worker's lines and the Node's.
    */
   logs: (
     app: string,
+    worker: string | null,
     onLines: (raw: readonly unknown[]) => void,
     signal: AbortSignal,
   ) => Promise<void>;
@@ -42,14 +44,23 @@ const failure = JSON.stringify({
 
 // One App's upstream log stream, open while any viewer subscribes to it,
 // and the lines it has read since it last connected.
+/**
+ * What a viewer follows: an App's logs, all of them or one Worker's and
+ * the Node's.
+ */
+export type LogTarget = { app: string; worker: string | null };
+
+const targetKey = ({ app, worker }: LogTarget) => JSON.stringify([app, worker]);
+
 type LogFollow = {
+  target: LogTarget;
   viewers: Set<Viewer>;
   lines: LogLine[];
   controller: AbortController;
 };
 
-const logsFrame = (app: string, replace: boolean, lines: readonly LogLine[]) =>
-  JSON.stringify({ type: "logs", app, replace, lines } satisfies Logs);
+const logsFrame = ({ app, worker }: LogTarget, replace: boolean, lines: readonly LogLine[]) =>
+  JSON.stringify({ type: "logs", app, worker, replace, lines } satisfies Logs);
 
 const decodeLine = Schema.decodeUnknownOption(LogLine);
 
@@ -92,8 +103,8 @@ const sameWorkers = (committed: CommittedWorkers, app: AppStatus) =>
  * public data, refreshes configs when a Worker list changes, and disconnects the
  * upstream when the last viewer leaves. Each reconnect receives a full
  * snapshot, so neither side needs a replay cursor. Likewise each viewer may
- * follow one App's logs: one upstream log stream per App, open only while a
- * viewer subscribes to it.
+ * follow one App's logs, or one Worker's: one upstream log stream per App
+ * and Worker, open only while a viewer subscribes to it.
  */
 export const createFeed = (
   source: FeedSource,
@@ -108,15 +119,15 @@ export const createFeed = (
   const subscriptions = new Map<Viewer, string>();
 
   const unsubscribe = (viewer: Viewer) => {
-    const app = subscriptions.get(viewer);
-    if (app === undefined) return;
+    const key = subscriptions.get(viewer);
+    if (key === undefined) return;
     subscriptions.delete(viewer);
-    const follow = follows.get(app);
+    const follow = follows.get(key);
     if (follow === undefined) return;
     follow.viewers.delete(viewer);
     if (follow.viewers.size !== 0) return;
     follow.controller.abort();
-    follows.delete(app);
+    follows.delete(key);
   };
 
   const remove = (viewer: Viewer) => {
@@ -153,19 +164,21 @@ export const createFeed = (
   // Follows `app`'s log stream until its last viewer leaves, reconnecting
   // with a backoff. Each reconnect starts the viewers' view over, since the
   // stream begins again with its backlog.
-  const runLogs = async (app: string, follow: LogFollow) => {
+  const runLogs = async (follow: LogFollow) => {
     const { signal } = follow.controller;
+    const { target } = follow;
     let retry = 1_000;
     let connected = false;
     while (!signal.aborted) {
       if (connected) {
         follow.lines = [];
-        broadcastLogs(follow, logsFrame(app, true, []));
+        broadcastLogs(follow, logsFrame(target, true, []));
       }
       connected = true;
       try {
         await source.logs(
-          app,
+          target.app,
+          target.worker,
           (raw) => {
             if (signal.aborted) return;
             const lines = raw.flatMap((line) => {
@@ -174,7 +187,7 @@ export const createFeed = (
             });
             if (lines.length === 0) return;
             follow.lines = [...follow.lines, ...lines].slice(-RETAINED_LOG_LINES);
-            broadcastLogs(follow, logsFrame(app, false, lines));
+            broadcastLogs(follow, logsFrame(target, false, lines));
             retry = 1_000;
           },
           signal,
@@ -254,29 +267,31 @@ export const createFeed = (
     },
     remove,
     /**
-     * Has a connected viewer follow `app`'s logs, in place of any App it
-     * followed before, or none with `null`. It first receives the lines kept
-     * so far, as a frame that starts its view over.
+     * Has a connected viewer follow `target`'s logs, in place of whatever it
+     * followed before, or nothing with `null`. It first receives the lines
+     * kept so far, as a frame that starts its view over.
      */
-    subscribe(viewer: Viewer, app: string | null) {
+    subscribe(viewer: Viewer, target: LogTarget | null) {
       if (!viewers.has(viewer)) return;
-      if (subscriptions.get(viewer) !== app) unsubscribe(viewer);
-      if (app === null) return;
-      subscriptions.set(viewer, app);
-      const existing = follows.get(app);
+      const key = target === null ? undefined : targetKey(target);
+      if (subscriptions.get(viewer) !== key) unsubscribe(viewer);
+      if (target === null || key === undefined) return;
+      subscriptions.set(viewer, key);
+      const existing = follows.get(key);
       if (existing !== undefined) {
         existing.viewers.add(viewer);
-        send(viewer, logsFrame(app, true, existing.lines));
+        send(viewer, logsFrame(target, true, existing.lines));
         return;
       }
       const follow: LogFollow = {
+        target,
         viewers: new Set([viewer]),
         lines: [],
         controller: new AbortController(),
       };
-      follows.set(app, follow);
-      send(viewer, logsFrame(app, true, []));
-      waitUntil(runLogs(app, follow));
+      follows.set(key, follow);
+      send(viewer, logsFrame(target, true, []));
+      waitUntil(runLogs(follow));
     },
   };
 };

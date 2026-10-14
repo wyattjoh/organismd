@@ -47,13 +47,19 @@ export const Organism = Effect.sync(() => {
       }).pipe(Effect.scoped),
     /**
      * Follows an App's log stream, its backlog then live lines, handing over
-     * each chunk's parsed lines. The stream may stay quiet for long, so
+     * each chunk's parsed lines; with a `worker`, only its lines and the
+     * Node's. The stream may stay quiet for long, so
      * only connecting has a timeout; it ends when the App goes.
      */
-    logs: (name: string, onLines: (raw: readonly unknown[]) => Effect.Effect<void, unknown>) =>
+    logs: (
+      name: string,
+      worker: string | null,
+      onLines: (raw: readonly unknown[]) => Effect.Effect<void, unknown>,
+    ) =>
       Effect.gen(function* () {
+        const query = worker === null ? "" : `?worker=${encodeURIComponent(worker)}`;
         const response = yield* (yield* client)
-          .get(`/apps/${encodeURIComponent(name)}/logs`)
+          .get(`/apps/${encodeURIComponent(name)}/logs${query}`)
           .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.timeout("15 seconds"));
         yield* response.stream.pipe(
           Stream.decodeText(),

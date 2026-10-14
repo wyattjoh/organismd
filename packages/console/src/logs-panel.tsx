@@ -1,5 +1,7 @@
-// An App's live Node output beneath its Worker overview: monospace lines
-// toned by level, following the newest line until the viewer scrolls up.
+// An App's live Node output beneath its Worker overview: the focused
+// Worker's lines and the Node's, which no Worker printed and are labelled
+// so, in monospace toned by level, following the newest line until the
+// viewer scrolls up.
 import { useLayoutEffect, useRef } from "react";
 import { useAppLogs } from "./data.ts";
 import type { LogLine } from "./messages.ts";
@@ -50,6 +52,7 @@ export const LogsView = ({ lines }: { lines: readonly LogLine[] | undefined }) =
             <div key={index} className="flex gap-3 whitespace-pre">
               <span className="shrink-0 text-white/40">{time(line.ts)}</span>
               <span className="shrink-0 text-white/40">{line.node}</span>
+              {line.worker === null && <span className="shrink-0 text-info">Node</span>}
               <span className={cn(LEVEL_TONE[line.level])}>{line.message}</span>
             </div>
           ))}
@@ -60,6 +63,9 @@ export const LogsView = ({ lines }: { lines: readonly LogLine[] | undefined }) =
 };
 
 /**
- * Follows `app`'s logs live for as long as it is shown.
+ * Follows `app`'s logs live for as long as it is shown: `worker`'s and the
+ * Node's, or every line when `worker` is `null`.
  */
-export const AppLogs = ({ app }: { app: string }) => <LogsView lines={useAppLogs(app)} />;
+export const AppLogs = ({ app, worker }: { app: string; worker: string | null }) => (
+  <LogsView lines={useAppLogs(app, worker)} />
+);

@@ -70,11 +70,13 @@ export const configNotice = (
 };
 
 /**
- * Follows `app`'s logs over the shared WebSocket while mounted: its recent
- * lines, oldest first, or `undefined` until the first logs frame arrives.
+ * Follows `app`'s logs over the shared WebSocket while mounted, only
+ * `worker`'s and the Node's unless it is `null`: the recent lines, oldest
+ * first, or `undefined` until the first logs frame for them arrives.
  */
-export const useAppLogs = (app: string): readonly LogLine[] | undefined => {
+export const useAppLogs = (app: string, worker: string | null): readonly LogLine[] | undefined => {
   const state = useConnection();
-  useEffect(() => connection.followLogs(app), [app]);
-  return state.logs?.app === app ? state.logs.lines : undefined;
+  useEffect(() => connection.followLogs(app, worker), [app, worker]);
+  const current = state.logs?.app === app && state.logs.worker === worker;
+  return current ? state.logs?.lines : undefined;
 };

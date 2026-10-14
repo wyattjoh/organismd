@@ -86,7 +86,7 @@ const logLine = (message: string): LogLine => ({
   message,
 });
 
-test("following an App's logs subscribes on every connection and keeps its lines", async () => {
+test("following a Worker's logs subscribes on every connection and on each new selection", async () => {
   let accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
   let received = Promise.withResolvers<string>();
   const server = Bun.serve<undefined>({
@@ -105,47 +105,71 @@ test("following an App's logs subscribes on every connection and keeps its lines
     },
   });
   const connection = createConnection(() => new WebSocket(`ws://127.0.0.1:${server.port}`));
-  const unfollow = connection.followLogs("blog");
+  const unfollowApi = connection.followLogs("blog", "blog-api");
   let changed = Promise.withResolvers<void>();
   const unsubscribe = connection.subscribe(() => changed.resolve());
   const logs = () => connection.getSnapshot().logs;
+  const frame = (worker: string | null, replace: boolean, message: string) =>
+    JSON.stringify({ type: "logs", app: "blog", worker, replace, lines: [logLine(message)] });
+  let unfollowAnchor = () => {};
   try {
     const socket = await deadline(accepted.promise);
     expect(JSON.parse(await deadline(received.promise))).toEqual({
       type: "subscribe",
       app: "blog",
+      worker: "blog-api",
     });
-    socket.send(
-      JSON.stringify({ type: "logs", app: "blog", replace: true, lines: [logLine("one")] }),
-    );
+    socket.send(frame("blog-api", true, "one"));
     await deadline(changed.promise);
     changed = Promise.withResolvers<void>();
-    socket.send(
-      JSON.stringify({ type: "logs", app: "blog", replace: false, lines: [logLine("two")] }),
-    );
+    socket.send(frame("blog-api", false, "two"));
     await deadline(changed.promise);
-    expect(logs()).toEqual({ app: "blog", lines: [logLine("one"), logLine("two")] });
-    // Another App's lines, from a subscription since replaced, are ignored.
+    expect(logs()).toEqual({
+      app: "blog",
+      worker: "blog-api",
+      lines: [logLine("one"), logLine("two")],
+    });
+    // Lines for another selection, such as one since replaced, are ignored.
     changed = Promise.withResolvers<void>();
+    socket.send(frame("blog", false, "x"));
     socket.send(
-      JSON.stringify({ type: "logs", app: "jobs", replace: false, lines: [logLine("x")] }),
+      JSON.stringify({ type: "logs", app: "jobs", worker: "blog-api", replace: false, lines: [] }),
     );
     socket.send(snapshot);
     await deadline(changed.promise);
     expect(logs()?.lines.map((line) => line.message)).toEqual(["one", "two"]);
+    // Selecting another Worker subscribes again and drops the old lines.
+    received = Promise.withResolvers<string>();
+    unfollowAnchor = connection.followLogs("blog", "blog");
+    expect(JSON.parse(await deadline(received.promise))).toEqual({
+      type: "subscribe",
+      app: "blog",
+      worker: "blog",
+    });
+    expect(logs()).toBeUndefined();
+    // The old selection's cleanup no longer unsubscribes the new one.
+    unfollowApi();
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("blog", true, "anchor"));
+    await deadline(changed.promise);
+    expect(logs()?.lines.map((line) => line.message)).toEqual(["anchor"]);
     // A new connection subscribes again.
     accepted = Promise.withResolvers<ServerWebSocket<undefined>>();
     received = Promise.withResolvers<string>();
     socket.close();
     const replacement = await deadline(accepted.promise);
-    expect(JSON.parse(await deadline(received.promise)).app).toBe("blog");
+    expect(JSON.parse(await deadline(received.promise))).toMatchObject({ worker: "blog" });
     received = Promise.withResolvers<string>();
-    unfollow();
-    expect(JSON.parse(await deadline(received.promise))).toEqual({ type: "subscribe", app: null });
+    unfollowAnchor();
+    expect(JSON.parse(await deadline(received.promise))).toEqual({
+      type: "subscribe",
+      app: null,
+      worker: null,
+    });
     expect(logs()).toBeUndefined();
     replacement.close();
   } finally {
-    unfollow();
+    unfollowAnchor();
     unsubscribe();
     await server.stop(true);
   }

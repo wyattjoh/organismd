@@ -16,16 +16,18 @@ export type ConnectionState = {
   connected: boolean;
   updatedAt: number;
   /**
-   * The followed App's log lines, oldest first, once a logs frame for it
-   * arrived; `undefined` while no App is followed.
+   * The followed App's log lines (one Worker's and the Node's, when a
+   * Worker is followed), oldest first, once a logs frame for it arrived;
+   * `undefined` while nothing is followed.
    */
-  logs: { app: string; lines: readonly LogLine[] } | undefined;
+  logs: { app: string; worker: string | null; lines: readonly LogLine[] } | undefined;
 };
 
 /**
  * Owns a single reconnecting WebSocket for all subscribers. The transport
  * factory is injected to test disconnects, malformed frames and cleanup.
- * It also follows at most one App's logs, subscribing on every connection.
+ * It also follows at most one App's (or Worker's) logs, subscribing on
+ * every connection.
  */
 export const createConnection = (open: () => WebSocket) => {
   let state: ConnectionState = {
@@ -40,11 +42,18 @@ export const createConnection = (open: () => WebSocket) => {
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let retry = 1_000;
-  let followed: string | undefined;
+  let followed: { app: string; worker: string | null } | undefined;
+  const isFollowed = (app: string, worker: string | null) =>
+    followed?.app === app && followed.worker === worker;
 
   const subscribeLogs = (target: WebSocket) => {
     if (target.readyState !== WebSocket.OPEN) return;
-    target.send(JSON.stringify({ type: "subscribe", app: followed ?? null } satisfies Subscribe));
+    const subscription: Subscribe = {
+      type: "subscribe",
+      app: followed?.app ?? null,
+      worker: followed?.worker ?? null,
+    };
+    target.send(JSON.stringify(subscription));
   };
 
   const update = (next: ConnectionState) => {
@@ -95,10 +104,10 @@ export const createConnection = (open: () => WebSocket) => {
           return;
         }
         if (message.type === "logs") {
-          if (message.app !== followed) return;
+          if (!isFollowed(message.app, message.worker)) return;
           const before = message.replace ? [] : (state.logs?.lines ?? []);
           const lines = [...before, ...message.lines].slice(-MAX_LOG_LINES);
-          update({ ...state, logs: { app: message.app, lines } });
+          update({ ...state, logs: { app: message.app, worker: message.worker, lines } });
           return;
         }
         retry = 1_000;
@@ -131,17 +140,18 @@ export const createConnection = (open: () => WebSocket) => {
   return {
     getSnapshot: () => state,
     /**
-     * Follows `app`'s logs in place of any App before; the returned function
-     * stops, unless another App is followed by then.
+     * Follows `app`'s logs, only `worker`'s and the Node's unless it is
+     * `null`, in place of whatever was followed before; the returned
+     * function stops, unless something else is followed by then.
      */
-    followLogs(app: string) {
-      if (followed !== app) {
-        followed = app;
+    followLogs(app: string, worker: string | null) {
+      if (!isFollowed(app, worker)) {
+        followed = { app, worker };
         update({ ...state, logs: undefined });
         if (socket !== undefined) subscribeLogs(socket);
       }
       return () => {
-        if (followed !== app) return;
+        if (!isFollowed(app, worker)) return;
         followed = undefined;
         update({ ...state, logs: undefined });
         if (socket !== undefined) subscribeLogs(socket);

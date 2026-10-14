@@ -37,13 +37,14 @@ export const LogLine = Schema.Struct({
 });
 
 /**
- * Lines of the App a viewer subscribed to: `replace` starts its view over
+ * Lines of the App, and Worker, a viewer subscribed to: `replace` starts its view over
  * with `lines` (on subscribing and after the upstream reconnects), otherwise
  * `lines` follow the ones before.
  */
 export const Logs = Schema.Struct({
   type: Schema.Literal("logs"),
   app: Schema.String,
+  worker: Schema.NullOr(Schema.String),
   replace: Schema.Boolean,
   lines: Schema.Array(LogLine),
 });
@@ -55,11 +56,13 @@ export const ServerMessage = Schema.Union([Snapshot, FeedError, Logs]);
 
 /**
  * The one frame a viewer sends: follow `app`'s logs in place of any App
- * before, or none with `null`.
+ * before, or none with `null`. With a `worker`, only that Worker's lines
+ * and the Node's, which no Worker printed; with `null`, every line.
  */
 export const Subscribe = Schema.Struct({
   type: Schema.Literal("subscribe"),
   app: Schema.NullOr(Schema.String),
+  worker: Schema.NullOr(Schema.String),
 });
 
 /**

@@ -42,17 +42,27 @@ const fixtureFeed = (): Plugin => ({
       });
     };
     server.httpServer?.on("upgrade", upgrade);
-    // The App each socket follows, and how many sample lines it has had.
-    const following = new Map<import("ws").WebSocket, { app: string; sent: number }>();
-    const logs = (app: string, replace: boolean, from: number, count: number) =>
-      JSON.stringify({
+    // What each socket follows, and the next sample line to consider.
+    type Following = { app: string; worker: string | null; next: number };
+    const following = new Map<import("ws").WebSocket, Following>();
+    // The next `count` sample lines `follow` shows, from its `next` on.
+    const logs = (follow: Following, replace: boolean, count: number) => {
+      const lines = [];
+      while (lines.length < count) {
+        const line = fixtureLogLine(follow.app, follow.next++, 0);
+        if (follow.worker === null || line.worker === null || line.worker === follow.worker) {
+          lines.push(line);
+        }
+      }
+      const now = Date.now();
+      return JSON.stringify({
         type: "logs",
-        app,
+        app: follow.app,
+        worker: follow.worker,
         replace,
-        lines: Array.from({ length: count }, (_, index) =>
-          fixtureLogLine(app, from + index, Date.now() - (count - index) * 1_000),
-        ),
+        lines: lines.map((line, index) => ({ ...line, ts: now - (count - index) * 1_000 })),
       });
+    };
     sockets.on("connection", (socket) => {
       socket.send(snapshot());
       socket.on("message", (data) => {
@@ -65,8 +75,9 @@ const fixtureFeed = (): Plugin => ({
           following.delete(socket);
           return;
         }
-        following.set(socket, { app: subscription.app, sent: 12 });
-        socket.send(logs(subscription.app, true, 0, 12));
+        const follow = { app: subscription.app, worker: subscription.worker, next: 0 };
+        following.set(socket, follow);
+        socket.send(logs(follow, true, 12));
       });
       socket.on("close", () => following.delete(socket));
       socket.on("error", () => socket.terminate());
@@ -81,8 +92,7 @@ const fixtureFeed = (): Plugin => ({
     const logTimer = setInterval(() => {
       for (const [socket, follow] of following) {
         if (socket.readyState !== socket.OPEN) continue;
-        socket.send(logs(follow.app, false, follow.sent, 1));
-        follow.sent++;
+        socket.send(logs(follow, false, 1));
       }
     }, 1_500);
     server.httpServer?.once("close", () => {
