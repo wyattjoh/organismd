@@ -39,6 +39,11 @@ export type BuildInput = {
    */
   fqn: string;
   /**
+   * The Worker's script name, which tags every line its console prints
+   * (ADR 0018).
+   */
+  script: string;
+  /**
    * The user's entry module: a path relative to the working directory, or a
    * `file:` URL. A Website has none; its source names the entry.
    */
@@ -74,8 +79,10 @@ export type BuildInput = {
    */
   exports?: Cloudflare.WorkerProps["exports"] | undefined;
   /**
-   * Whether to wrap the Worker in the Entry wrapper, which it needs for
-   * Brokered secrets and `json` env values (ADR 0005).
+   * Whether to wrap the Worker's exports and `env` in the Entry wrapper's
+   * env view, which it needs for Brokered secrets and `json` env values
+   * (ADR 0005). Every Worker gets the generated entry and its console tag
+   * either way (ADR 0018).
    */
   wrap: boolean;
   compatibility: { date: string; flags: string[] };
@@ -329,6 +336,21 @@ const RUNTIME_ID = "organism:runtime";
 const RUNTIME_PATH = fileURLToPath(new URL("./runtime.ts", import.meta.url));
 
 /**
+ * The prefix of the module that tags the console of the Worker whose script
+ * name follows it (`tagConsole` in the runtime). The second pass's entry
+ * imports it before anything else, so even the Worker's module-scope output
+ * is tagged.
+ */
+const CONSOLE_TAG_PREFIX = "\0organism:console-tag:";
+
+const consoleTagSource = (id: string) =>
+  [
+    `import { tagConsole } from ${JSON.stringify(RUNTIME_ID)};`,
+    `tagConsole(globalThis.console, ${JSON.stringify(id.slice(CONSOLE_TAG_PREFIX.length))});`,
+    "",
+  ].join("\n");
+
+/**
  * The module holding {@link STDIN_SHIM}, which the second pass's entry
  * imports first, so it runs before anything the source build evaluates.
  */
@@ -344,7 +366,8 @@ const RESPONSE_CLONE_ID = "\0organism:response-clone";
  * The second pass's generated entry over the source build's entry module
  * `source`. It passes an ordinary Worker straight through and adjusts an
  * Effect-native one, which Alchemy's own entry bridges, for where celld
- * differs from workerd. A Worker with Brokered secrets or `json` env values
+ * differs from workerd. Every Worker's entry first tags its console with its
+ * script name (ADR 0018). A Worker with Brokered secrets or `json` env values
  * also gets the Entry wrapper (ADR 0005) around its default export and each
  * Durable Object class of `classes`, and a Worker whose crons its App's
  * router fires exports the reserved scheduled entrypoint over its default
@@ -378,10 +401,12 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
         ]
       : [`export default ${wrapped(expression)};`];
   const website = isWebsite(input);
+  const consoleTag = `import ${JSON.stringify(CONSOLE_TAG_PREFIX + input.script)};`;
   if (input.external && !input.wrap && !input.scheduled && !website && input.assetsFirst !== true) {
-    return `export * from ${main};\nexport { default } from ${main};\n`;
+    return `${consoleTag}\nexport * from ${main};\nexport { default } from ${main};\n`;
   }
   return [
+    consoleTag,
     ...(effect ? [`import ${JSON.stringify(STDIN_SHIM_ID)};`] : []),
     ...(website ? [`import ${JSON.stringify(RESPONSE_CLONE_ID)};`] : []),
     ...(input.scheduled ? [`import { WorkerEntrypoint } from "cloudflare:workers";`] : []),
@@ -479,12 +504,17 @@ const secondPass = (source: string): rolldown.Plugin => ({
   resolveId: (id, importer) =>
     id === RUNTIME_ID
       ? RUNTIME_PATH
-      : id === STDIN_SHIM_ID
+      : id === STDIN_SHIM_ID || id.startsWith(CONSOLE_TAG_PREFIX)
         ? id
         : importer === undefined || id === source || importer === RUNTIME_PATH
           ? null
           : { id, external: true },
-  load: (id) => (id === STDIN_SHIM_ID ? STDIN_SHIM : null),
+  load: (id) =>
+    id === STDIN_SHIM_ID
+      ? STDIN_SHIM
+      : id.startsWith(CONSOLE_TAG_PREFIX)
+        ? consoleTagSource(id)
+        : null,
 });
 
 const isRelative = (id: string) => id.startsWith("./") || id.startsWith("../");
@@ -508,7 +538,7 @@ const websiteSecondPass: rolldown.Plugin = {
   resolveId: (id, importer) =>
     id === RUNTIME_ID
       ? RUNTIME_PATH
-      : id === RESPONSE_CLONE_ID
+      : id === RESPONSE_CLONE_ID || id.startsWith(CONSOLE_TAG_PREFIX)
         ? id
         : importer === undefined || importer === RUNTIME_PATH || path.isAbsolute(id)
           ? null
@@ -520,7 +550,12 @@ const websiteSecondPass: rolldown.Plugin = {
               // only for them (React's `import "node:module"`, which celld
               // has no stub for) is dropped.
               { id, external: true, moduleSideEffects: !id.startsWith("node:") },
-  load: (id) => (id === RESPONSE_CLONE_ID ? RESPONSE_CLONE : null),
+  load: (id) =>
+    id === RESPONSE_CLONE_ID
+      ? RESPONSE_CLONE
+      : id.startsWith(CONSOLE_TAG_PREFIX)
+        ? consoleTagSource(id)
+        : null,
 };
 
 /**

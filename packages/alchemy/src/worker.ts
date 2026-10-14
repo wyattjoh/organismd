@@ -222,7 +222,8 @@ const runWorkerFirstOf = (props: Props) => {
 const builds = new Map<string, Built>();
 
 /**
- * Builds the Worker, its `Worker.URL` bindings holding `selfUrl`. A
+ * Builds the Worker under the script name `script`, which tags its console
+ * output, its `Worker.URL` bindings holding `selfUrl`. A
  * Website's digest covers its source's input digest in place of its module
  * and assets, so with `planned` it isn't built at all: a plan compares that
  * digest first and builds only a Website that changed.
@@ -231,6 +232,7 @@ const build = Effect.fn(function* (
   fqn: string,
   props: Props,
   bindings: readonly BindingRow[],
+  script: string,
   selfUrl: string | undefined,
   planned = false,
 ) {
@@ -242,6 +244,7 @@ const build = Effect.fn(function* (
   const env = workerEnv(props.env, bindings, selfUrl);
   const input: BuildInput = {
     fqn,
+    script,
     main: props.main,
     vite: props.vite,
     source: props.source,
@@ -547,13 +550,13 @@ const buildWithBindings = Effect.fn(function* (
   fqn: string,
   props: Props,
   rows: readonly BindingRow[],
-  script: string | undefined,
+  script: string,
   consumers: readonly Record<string, unknown>[],
   selfUrl: string | undefined,
   planned = false,
 ) {
   const env = workerEnv(props.env, rows, selfUrl);
-  const configured = withConfig(yield* build(fqn, props, rows, selfUrl, planned), {
+  const configured = withConfig(yield* build(fqn, props, rows, script, selfUrl, planned), {
     ...bindingConfig(rows, script, consumers),
     ...envConfig(env),
   });
@@ -852,10 +855,13 @@ export const WorkerLive = () =>
           const script = yield* scriptName(id, instanceId, props, output);
           yield* validate(fqn, props, rows, script, classesOf(output));
           yield* validateUrls(fqn, props, rows);
+          // A pinned name not resolved yet builds under the physical name,
+          // for checking alone; the reconcile builds under the real one.
           const built = yield* build(
             fqn,
             props,
             rows,
+            script ?? (yield* knownScriptName(id, instanceId, props, output)),
             script === undefined ? undefined : yield* selfUrlFor(props, rows, script),
           );
           const site = yield* siteOf(props, built);

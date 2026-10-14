@@ -1,10 +1,13 @@
-// The Entry wrapper's runtime (ADR 0005), bundled into every Worker that has
-// Brokered secrets or `json` env values. It runs inside celld, so it imports
-// nothing.
+// The Entry wrapper's runtime (ADRs 0005 and 0018), bundled into every
+// Worker. It runs inside celld, so it imports nothing.
 //
-// Every `env` a Worker sees (handler arguments, `this.env`, and the
-// importable `env` of `cloudflare:workers`) is a view over celld's own: the
-// reserved vars are hidden, each `json` var appears parsed under its own
+// Every Worker's console output carries a tag naming its script (see
+// `tagConsole`), installed before the Worker's own modules evaluate.
+//
+// For a Worker with Brokered secrets or `json` env values, every `env` it
+// sees (handler arguments, `this.env`, and the importable `env` of
+// `cloudflare:workers`) is a view over celld's own: the reserved vars are
+// hidden, each `json` var appears parsed under its own
 // name, and each secret appears once this isolate has fetched them. Every
 // handler and Durable Object method waits for that fetch, which happens once
 // per isolate, before it runs.
@@ -37,6 +40,67 @@ export const SECRETS_URL_VAR = `${RESERVED_PREFIX}SECRETS_URL`;
  * with.
  */
 export const SECRETS_TOKEN_VAR = `${RESERVED_PREFIX}SECRETS_TOKEN`;
+
+/**
+ * The console methods celld writes to its journal, the ones the tag covers.
+ */
+const CONSOLE_METHODS = ["debug", "error", "info", "log", "warn"] as const;
+
+/**
+ * The tag starting each line a Worker's `console` prints: `[organism:` and
+ * the Worker's script name (celld's script-name rules: 1 to 63 bytes of
+ * `[a-z0-9-]`, starting and ending with a letter or digit), then `] `. celld
+ * puts `ERROR ` or `WARN ` ahead of it for `console.error` and
+ * `console.warn`, so a line's message is `[ERROR |WARN ]<tag><text>`.
+ *
+ * @param script - The Worker's script name.
+ * @returns The tag, its trailing space included.
+ */
+export const consoleTag = (script: string) => `[organism:${script}] `;
+
+/**
+ * One console argument as celld's console prints it: a string as it is, an
+ * Error as its stack, anything else as JSON, else as a string.
+ */
+const formatted = (value: unknown): unknown => {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (value instanceof Error) {
+    return value.stack || `${value.name}: ${value.message}`;
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+};
+
+/**
+ * Patches `target`'s `debug`, `error`, `info`, `log` and `warn` so each line
+ * they print starts with {@link consoleTag}, which lets organismd tell which
+ * Worker printed it. The arguments are formatted as celld would, and each
+ * line of the message (split on `\n` or `\r\n`) goes to the original method
+ * as a call of its own, so every journal line carries both celld's level
+ * prefix and the tag. Other methods are left as they are.
+ *
+ * @param target - The console to patch, `globalThis.console` in a Worker.
+ * @param script - The Worker's script name.
+ */
+export const tagConsole = (target: Record<string, unknown>, script: string): void => {
+  const tag = consoleTag(script);
+  for (const method of CONSOLE_METHODS) {
+    const original = target[method];
+    if (typeof original !== "function") {
+      continue;
+    }
+    target[method] = (...args: unknown[]) => {
+      for (const line of args.map(formatted).join(" ").split(/\r?\n/)) {
+        original.call(target, `${tag}${line}`);
+      }
+    };
+  }
+};
 
 type Env = Record<PropertyKey, unknown>;
 
