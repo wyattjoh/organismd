@@ -508,7 +508,7 @@ const SAMPLE_LOGS: { level: LogLine["level"]; message: string }[] = [
   { level: "log", message: "GET /api/posts 200 in 12ms" },
   { level: "warn", message: "slow query: 840ms" },
   { level: "error", message: "TypeError: Cannot read properties of undefined (reading 'id')" },
-  { level: "debug", message: "celld::js: module cache hit" },
+  { level: "log", message: "cache miss for /api/posts/42" },
 ];
 
 /**

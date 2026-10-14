@@ -169,3 +169,93 @@ fn logs_stream_the_backlog_then_follow_to_whoever_may_read_the_app() {
     // The Node's last words may come first.
     while chunk(&mut stream).is_some() {}
 }
+
+/// A Worker that, per request, fetches its `TARGET` var's URL presenting
+/// `CANARY` as a bearer token, then logs `fetched`.
+fn bearer() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+export default {
+  async fetch(request, env) {
+    const response = await fetch(env.TARGET, { headers: { authorization: `Bearer ${env.CANARY}` } });
+    await response.text();
+    console.log("fetched");
+    return new Response("fetched");
+  },
+};
+"#,
+        },
+        "config": { "compatibility_date": "2026-09-01", "vars": { "TARGET": "", "CANARY": "" } },
+    })
+}
+
+/// Answers every connection on a free loopback port with an empty 200,
+/// and returns the port.
+fn answer_everything() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    port
+}
+
+#[test]
+fn logs_leave_out_what_celld_traces_below_info() {
+    const CANARY: &str = "canary-bearer-7f3a91";
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            api_token: Some(String::new()),
+            ..DaemonConfig::default()
+        },
+    );
+    // A deployer can raise celld's dependencies to TRACE, where an HTTP
+    // client may print the headers of a Worker's outgoing request.
+    daemon.create_app_with(json!({ "name": "shop", "env": { "RUST_LOG": "trace" } }));
+    let mut worker = bearer();
+    worker["config"]["vars"] = json!({
+        "TARGET": format!("http://127.0.0.1:{}/", answer_everything()),
+        "CANARY": CANARY,
+    });
+    daemon.commit_artifact("shop", worker);
+    let observer = mint(&daemon, json!({ "name": "console", "role": "observer" }));
+    visit(&daemon, "/");
+    daemon.wait_for_log("fetched", Duration::from_secs(20));
+
+    let mut stream = follow(&daemon, &observer);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut streamed = Vec::new();
+    while !String::from_utf8_lossy(&streamed).contains(r#""message":"fetched""#) {
+        assert!(Instant::now() < deadline, "no line said fetched");
+        streamed.extend(chunk(&mut stream).expect("the stream ended"));
+    }
+    let streamed = String::from_utf8_lossy(&streamed);
+    assert!(
+        !streamed.contains(CANARY),
+        "the App's logs carry the canary"
+    );
+    assert!(
+        !streamed.contains(r#""level":"debug""#),
+        "a DEBUG line was kept"
+    );
+    assert!(
+        !streamed.contains("hyper"),
+        "an HTTP client's line was kept"
+    );
+    // The journal still has them.
+    assert!(
+        daemon.logs().contains(" TRACE hyper"),
+        "celld traced no HTTP"
+    );
+}

@@ -58,7 +58,8 @@ pub enum Stream {
 
 /// A line's level. A Worker's `console.error` and `console.warn` are
 /// `error` and `warn`; its other `console` methods are all `log`, since
-/// celld prints them alike. celld's own lines keep their tracing level.
+/// celld prints them alike. celld's own lines keep their tracing level,
+/// though [`Parser`] keeps none below INFO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -92,27 +93,42 @@ impl Line {
 /// Recovers each line's level and message from one of a Node's outputs.
 /// A line not in celld's format continues the line before it, as the rest
 /// of a multi-line message does, and takes its level.
+///
+/// A line celld writes below INFO is left to the journal, with its rest:
+/// an App's `RUST_LOG` can raise celld's dependencies to DEBUG or TRACE,
+/// where HTTP clients print request headers, such as the `Authorization`
+/// carrying an App token or a storage session token.
 #[derive(Default)]
 pub struct Parser {
     last: Option<Level>,
+    dropping: bool,
 }
 
 impl Parser {
-    pub fn parse(&mut self, line: &str) -> (Level, String) {
-        let (level, message) = match celld_line(line) {
-            Some(parsed) => parsed,
-            None => (self.last.unwrap_or(Level::Log), line.to_owned()),
+    /// The line's level and message, or `None` for one kept out of the
+    /// App's logs.
+    pub fn parse(&mut self, line: &str) -> Option<(Level, String)> {
+        let Some((level, message, console)) = celld_line(line) else {
+            if self.dropping {
+                return None;
+            }
+            return Some((self.last.unwrap_or(Level::Log), line.to_owned()));
         };
+        self.dropping = !console && level == Level::Debug;
+        if self.dropping {
+            return None;
+        }
         self.last = Some(level);
-        (level, message)
+        Some((level, message))
     }
 }
 
 /// A line celld's tracing wrote, `<timestamp> <LEVEL> [<spans>: ]<target>:
 /// <message>`: a Worker's console line (target `cell_console`) as its
 /// message with its level recovered from the `ERROR `/`WARN ` prefix celld
-/// gives it, any other as `<target>: <message>` at its tracing level.
-fn celld_line(line: &str) -> Option<(Level, String)> {
+/// gives it, any other as `<target>: <message>` at its tracing level; and
+/// whether it was a Worker's.
+fn celld_line(line: &str) -> Option<(Level, String, bool)> {
     let (timestamp, rest) = line.split_once(' ')?;
     if !timestamp.starts_with(|c: char| c.is_ascii_digit()) || !timestamp.contains('T') {
         return None;
@@ -130,15 +146,15 @@ fn celld_line(line: &str) -> Option<(Level, String)> {
             .map(|(_, message)| message)
     });
     let Some(message) = console else {
-        return Some((level, rest.to_owned()));
+        return Some((level, rest.to_owned(), false));
     };
     let message = message.strip_prefix(' ').unwrap_or(message);
     Some(if let Some(message) = message.strip_prefix("ERROR ") {
-        (Level::Error, message.to_owned())
+        (Level::Error, message.to_owned(), true)
     } else if let Some(message) = message.strip_prefix("WARN ") {
-        (Level::Warn, message.to_owned())
+        (Level::Warn, message.to_owned(), true)
     } else {
-        (Level::Log, message.to_owned())
+        (Level::Log, message.to_owned(), true)
     })
 }
 
@@ -267,15 +283,40 @@ mod tests {
                 Level::Error,
                 "celld: bucket unreachable",
             ),
-            (
-                "2026-10-14T18:00:00.123456Z DEBUG celld::js: compiled",
-                Level::Debug,
-                "celld::js: compiled",
-            ),
         ];
         for (line, level, message) in cases {
-            assert_eq!(parser.parse(line), (level, message.to_owned()), "{line}");
+            assert_eq!(
+                parser.parse(line),
+                Some((level, message.to_owned())),
+                "{line}"
+            );
         }
+    }
+
+    #[test]
+    fn debug_and_trace_lines_stay_in_the_journal() {
+        // An App's `RUST_LOG` can raise celld's dependencies to DEBUG or
+        // TRACE, where an HTTP client dumps request headers: an App token's
+        // `Authorization` or a storage session token.
+        let mut parser = Parser::default();
+        let dropped = [
+            "2026-10-14T18:00:00.123456Z TRACE hyper::proto::h1::role: headers authorization: Bearer 0123456789abcdef.secret",
+            // The rest of a dropped line goes with it.
+            "    x-amz-security-token: FwoGZXIvYXdzEJr",
+            "2026-10-14T18:00:00.123456Z DEBUG celld::js: compiled",
+        ];
+        for line in dropped {
+            assert_eq!(parser.parse(line), None, "{line}");
+        }
+        // The next line celld writes at INFO or above is kept again.
+        assert_eq!(
+            parser.parse("2026-10-14T18:00:00.123456Z  INFO cell_console: back"),
+            Some((Level::Log, "back".to_owned()))
+        );
+        assert_eq!(
+            parser.parse("  and its rest"),
+            Some((Level::Log, "  and its rest".to_owned()))
+        );
     }
 
     #[test]
@@ -283,18 +324,18 @@ mod tests {
         let mut parser = Parser::default();
         assert_eq!(
             parser.parse("thread 'main' panicked"),
-            (Level::Log, "thread 'main' panicked".to_owned())
+            Some((Level::Log, "thread 'main' panicked".to_owned()))
         );
         parser.parse("2026-10-14T18:00:00.123456Z  INFO cell_console: ERROR first");
         assert_eq!(
             parser.parse("  second line"),
-            (Level::Error, "  second line".to_owned())
+            Some((Level::Error, "  second line".to_owned()))
         );
         // A Worker logging "ERROR" text with `console.log` is indistinguishable;
         // only celld's prefix after the target counts.
         assert_eq!(
             parser.parse("ERROR not celld's"),
-            (Level::Error, "ERROR not celld's".to_owned())
+            Some((Level::Error, "ERROR not celld's".to_owned()))
         );
     }
 

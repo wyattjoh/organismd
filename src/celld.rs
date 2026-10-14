@@ -565,7 +565,9 @@ impl Celld {
         let (out_logs, out_node, mut out_parser) =
             (spec.logs.clone(), spec.id.clone(), Parser::default());
         let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
-            out_logs.push(&out_node, log::Stream::Stdout, out_parser.parse(line));
+            if let Some(parsed) = out_parser.parse(line) {
+                out_logs.push(&out_node, log::Stream::Stdout, parsed);
+            }
         }));
         // celld binds its public listener as it starts, so a port that was
         // free when organismd picked it can be taken by then. Name that
@@ -582,7 +584,9 @@ impl Celld {
         let (err_logs, err_node, mut err_parser) =
             (spec.logs.clone(), spec.id.clone(), Parser::default());
         let stderr = tokio::spawn(pass_through(stderr, prefix.clone(), true, move |line| {
-            err_logs.push(&err_node, log::Stream::Stderr, err_parser.parse(line));
+            if let Some(parsed) = err_parser.parse(line) {
+                err_logs.push(&err_node, log::Stream::Stderr, parsed);
+            }
             if line == bind_error {
                 log_line(true, &failure_prefix, &format!("organism: {taken}"));
                 *failure_sink.lock().unwrap() = Some(taken.clone());
