@@ -125,6 +125,7 @@ fn joins_with_a_minted_key_and_keeps_the_node_across_restarts() {
         .collect();
     assert!(args.contains(&"--no-logs-no-support"), "{args:?}");
     assert!(args.contains(&"--tun=userspace-networking"), "{args:?}");
+    assert!(args.contains(&"--port=0"), "{args:?}");
     let state_dir = data.path().join("tailscale");
     assert!(
         args.contains(&format!("--statedir={}", state_dir.display()).as_str()),
@@ -225,6 +226,26 @@ fn joins_with_a_minted_key_and_keeps_the_node_across_restarts() {
         let body = bucket.get(&key).unwrap_or_default();
         assert!(!body.contains(CLIENT_SECRET), "{key}");
     }
+}
+
+#[test]
+fn a_configured_port_reaches_tailscaled() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let mut config = tailnet(&fake, &api, runtime.path(), data.path());
+    config.tailscale.as_mut().unwrap()["port"] = json!(41642);
+    let daemon = harness.daemon_with(&bucket, config);
+
+    running(&daemon, None);
+    let args = &fake.events_named("spawn")[0]["args"];
+    assert!(
+        args.as_array().unwrap().contains(&json!("--port=41642")),
+        "{args}"
+    );
 }
 
 #[test]

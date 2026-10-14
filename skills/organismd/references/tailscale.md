@@ -32,7 +32,7 @@ organismd automates none of these; confirm them with the user before relying on 
 
 2. **OAuth client** with only the `auth_keys` and `services` scopes, holding only `tag:organism`. It needs no `devices:core` scope. Its secret goes in the daemon's `ORGANISM_TAILSCALE_CLIENT_SECRET`, never the config file or a stack.
 
-3. **Config.** The daemon config's `tailscale` section (`hostname`, `tags`, `serviceTags`) matches the policy. The optional `apiService` serves the Organism API as `svc:<apiService>` over HTTPS 443, proxying to `api.listen` (required with it); it carries the required `apiServiceTags`, never the `serviceTags`, so it needs its own `tagOwners`, `autoApprovers.services` and grant rules, and requests still need `ORGANISM_API_TOKEN`. No App may take its name.
+3. **Config.** The daemon config's `tailscale` section (`hostname`, `tags`, `serviceTags`) matches the policy. The optional `apiService` serves the Organism API as `svc:<apiService>` over HTTPS 443, proxying to `api.listen` (required with it); it carries the required `apiServiceTags`, never the `serviceTags`, so it needs its own `tagOwners`, `autoApprovers.services` and grant rules, and requests still need `ORGANISM_API_TOKEN`. No App may take its name. Set `port` to a fixed UDP port and open it in the host's firewall; with the default random port, a firewall that drops unsolicited UDP keeps every client on a DERP relay, slow and high-latency.
 
 ## Reading a service's state
 

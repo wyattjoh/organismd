@@ -416,6 +416,11 @@ pub struct TailscaleConfig {
     /// from its grants to the Apps; a tag the node holds must own them.
     #[serde(default)]
     pub api_service_tags: Option<Vec<String>>,
+    /// tailscaled's UDP port for peer traffic; 0, the default, picks a
+    /// random one. Fix it and open it in the host's firewall so peers reach
+    /// the node directly instead of through DERP.
+    #[serde(default)]
+    pub port: u16,
 }
 
 impl TailscaleConfig {
