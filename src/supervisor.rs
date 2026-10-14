@@ -2117,8 +2117,21 @@ impl Drop for Entry {
     }
 }
 
+/// The scripts `deployed` deploys its Workers under, which their console
+/// tags name (ADR 0018).
+pub(crate) fn deployed_scripts<'a>(
+    deployed: impl IntoIterator<Item = &'a Deployed>,
+) -> impl Iterator<Item = String> {
+    deployed
+        .into_iter()
+        .flat_map(|deployed| deployed.workers.iter())
+        .filter_map(|worker| worker.script.clone())
+}
+
 impl Entry {
     fn new(record: Record) -> Self {
+        let logs = Arc::new(AppLogs::default());
+        logs.set_scripts(deployed_scripts(&record.deployed));
         Self {
             app: record.app,
             managed_by: record.managed_by,
@@ -2146,7 +2159,7 @@ impl Entry {
             rollback_generation: 0,
             stored: record.stored,
             commit: Arc::default(),
-            logs: Arc::default(),
+            logs,
             operators: watch::Sender::new(false),
             retry: Backoff::default(),
             cleanup_failures: 0,

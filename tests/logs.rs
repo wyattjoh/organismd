@@ -57,6 +57,11 @@ fn visit(daemon: &Daemon, path: &str) {
 
 /// Opens the App's log stream with `token` and reads past its headers.
 fn follow(daemon: &Daemon, token: &str) -> BufReader<TcpStream> {
+    follow_path(daemon, token, "/apps/shop/logs")
+}
+
+/// Opens the log stream at `path` with `token` and reads past its headers.
+fn follow_path(daemon: &Daemon, token: &str, path: &str) -> BufReader<TcpStream> {
     let address = daemon.remote.expect("TCP API enabled");
     let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
     socket
@@ -64,7 +69,7 @@ fn follow(daemon: &Daemon, token: &str) -> BufReader<TcpStream> {
         .unwrap();
     write!(
         socket,
-        "GET /apps/shop/logs HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
     )
     .unwrap();
     let mut reader = BufReader::new(socket);
@@ -257,5 +262,170 @@ fn logs_leave_out_what_celld_traces_below_info() {
     assert!(
         daemon.logs().contains(" TRACE hyper"),
         "celld traced no HTTP"
+    );
+}
+
+/// The member `shop-api`, which tags what it logs as its Entry wrapper
+/// would (ADR 0018).
+fn api_member() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+export default {
+  fetch() {
+    console.log("[organism:shop-api] api handled");
+    return new Response("api");
+  },
+};
+"#,
+        },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+/// The anchor `shop`, which logs tagged, calls `shop-api`, then prints a
+/// tag naming no Worker of the App.
+fn tagging_anchor() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+export default {
+  async fetch(request, env) {
+    console.error("[organism:shop] anchor saw " + new URL(request.url).pathname);
+    await (await env.API.fetch(request)).text();
+    console.warn("[organism:blog] spoofed");
+    return new Response("done");
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "services": [{ "binding": "API", "service": "shop-api" }],
+        },
+    })
+}
+
+/// Every line the stream at `path` holds up to the `spoofed` line, the
+/// last the anchor prints, which every view shows.
+fn lines_until_spoofed(daemon: &Daemon, token: &str, path: &str) -> Vec<Value> {
+    let mut stream = follow_path(daemon, token, path);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (mut pending, mut lines) = (Vec::new(), Vec::new());
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "{path} never showed the spoofed line"
+        );
+        pending.extend(chunk(&mut stream).expect("the stream ended"));
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let value: Value = serde_json::from_slice(&pending[..end]).unwrap();
+            pending.drain(..=end);
+            let last = value["message"] == "[organism:blog] spoofed";
+            lines.push(value);
+            if last {
+                return lines;
+            }
+        }
+    }
+}
+
+/// The `(worker, message)` of each line a Worker printed, and whether
+/// any of them are Node lines.
+fn by_worker(lines: &[Value]) -> (Vec<(String, String)>, bool) {
+    let workers = lines
+        .iter()
+        .filter_map(|line| {
+            Some((
+                line["worker"].as_str()?.to_owned(),
+                line["message"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    (workers, lines.iter().any(|line| line["worker"].is_null()))
+}
+
+#[test]
+fn a_workers_logs_hold_its_own_lines_and_the_nodes() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            api_token: Some(String::new()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let api = daemon.stage(api_member());
+    let anchor = daemon.stage(tagging_anchor());
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "workers": [
+                { "artifact": api, "script": "shop-api", "service": null, "public": null },
+                { "artifact": anchor, "script": "shop", "service": null, "public": null },
+            ],
+            "defaultScript": "shop",
+        })),
+    );
+    assert_eq!(status, 200, "commit: {body}");
+    let observer = mint(&daemon, json!({ "name": "console", "role": "observer" }));
+    visit(&daemon, "/");
+
+    let anchor_line = ("shop".to_owned(), "anchor saw /".to_owned());
+    let api_line = ("shop-api".to_owned(), "api handled".to_owned());
+    let all = lines_until_spoofed(&daemon, &observer, "/apps/shop/logs");
+    assert_eq!(
+        by_worker(&all),
+        (vec![anchor_line.clone(), api_line.clone()], true)
+    );
+    let anchor_view = lines_until_spoofed(&daemon, &observer, "/apps/shop/logs?worker=shop");
+    assert_eq!(by_worker(&anchor_view), (vec![anchor_line], true));
+    let api_view = lines_until_spoofed(&daemon, &observer, "/apps/shop/logs?worker=shop-api");
+    assert_eq!(by_worker(&api_view), (vec![api_line], true));
+
+    // celld's level prefix comes before the tag; a tag naming no Worker of
+    // the App leaves a Node line with its text intact.
+    let saw = all
+        .iter()
+        .find(|line| line["message"] == "anchor saw /")
+        .unwrap();
+    assert_eq!(saw["level"], "error", "{saw}");
+    let spoofed = all.last().unwrap();
+    assert_eq!(
+        (spoofed["level"].as_str(), spoofed["worker"].is_null()),
+        (Some("warn"), true)
+    );
+
+    // organismd's word on a Node's exit is a Node line every view shows.
+    let mut api_stream = follow_path(&daemon, &observer, "/apps/shop/logs?worker=shop-api");
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    harness::signal(
+        app["nodes"][0]["pid"].as_u64().unwrap() as u32,
+        libc::SIGKILL,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut pending = Vec::new();
+    let exited = loop {
+        assert!(Instant::now() < deadline, "no line said the Node exited");
+        pending.extend(chunk(&mut api_stream).expect("the stream ended"));
+        let text = String::from_utf8_lossy(&pending).into_owned();
+        let found = (text.lines())
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|line| {
+                (line["message"].as_str()).is_some_and(|m| m.starts_with("organism: node exited"))
+            });
+        if let Some(line) = found {
+            break line;
+        }
+    };
+    assert_eq!(
+        (exited["level"].as_str(), exited["worker"].is_null()),
+        (Some("error"), true),
+        "{exited}"
     );
 }

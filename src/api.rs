@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -327,15 +327,25 @@ async fn events(
         .into_response()
 }
 
+/// `GET /apps/{name}/logs`'s query: `worker` narrows the lines to that
+/// script's and the Node's.
+#[derive(Deserialize)]
+struct LogsQuery {
+    worker: Option<String>,
+}
+
 /// An App's recent Node output as NDJSON, one [`crate::log::Line`] per
 /// line: the buffered backlog, then each new line as its Node prints it,
 /// until the App is deleted, organismd stops or the client goes away. A
-/// reader too slow for the live lines skips the ones it missed.
+/// reader too slow for the live lines skips the ones it missed. With
+/// `?worker=<script>`, only that Worker's lines and the Node's, which no
+/// Worker printed.
 async fn app_logs(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(Stopping(stopping)): Extension<Stopping>,
     Extension(principal): Extension<Principal>,
     Path(name): Path<String>,
+    Query(LogsQuery { worker }): Query<LogsQuery>,
 ) -> Response {
     let logs = match supervisor.logs_for(&name, scope_of(&principal)) {
         Ok(logs) => logs,
@@ -347,9 +357,14 @@ async fn app_logs(
         bytes.push(b'\n');
         Ok::<_, Infallible>(Bytes::from(bytes))
     };
-    let backlog = futures::stream::iter(backlog.iter().map(|kept| line(kept)).collect::<Vec<_>>());
+    let shown = move |kept: &crate::log::Line| kept.shown_for(worker.as_deref());
+    let backlog = (backlog.iter().filter(|kept| shown(kept)))
+        .map(|kept| line(kept))
+        .collect::<Vec<_>>();
+    let backlog = futures::stream::iter(backlog);
     let live = futures::stream::unfold((live, logs), move |(mut live, logs)| {
         let mut stopping = stopping.clone();
+        let shown = shown.clone();
         async move {
             loop {
                 if *stopping.borrow() {
@@ -361,7 +376,8 @@ async fn app_logs(
                     _ = stopping.wait_for(|stopping| *stopping) => return None,
                 };
                 match next {
-                    Ok(next) => return Some((line(&next), (live, logs))),
+                    Ok(next) if shown(&next) => return Some((line(&next), (live, logs))),
+                    Ok(_) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                 }

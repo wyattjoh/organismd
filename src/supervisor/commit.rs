@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use super::backoff::Backoff;
 use super::{
-    Deletion, Entry, Error, Supervisor, check_incarnation, cleanup_log_reason, exposure,
-    held_starts, not_found,
+    Deletion, Entry, Error, Supervisor, check_incarnation, cleanup_log_reason, deployed_scripts,
+    exposure, held_starts, not_found,
 };
 use crate::access::{self, Scope};
 use crate::app::{self, ManagedBy};
@@ -555,6 +555,12 @@ impl Supervisor {
         // What the Commit drops stops being exposed before its first deploy;
         // what it adds is exposed once its record holds it.
         self.expose(name, commit)?;
+        // A Worker the Commit adds may log as it loads, before the record
+        // names it.
+        self.live_entry(name, |entry| {
+            let scripts = deployed_scripts(entry.deployed.iter().chain([commit]));
+            entry.logs.set_scripts(scripts);
+        })?;
         let version = async {
             let mut deployed_vars = vars.clone();
             if let Some(secrets) = secrets {
@@ -606,6 +612,9 @@ impl Supervisor {
             Ok(version) => version,
             Err(failure) => {
                 self.exposed(name);
+                let _ = self.live_entry(name, |entry| {
+                    entry.logs.set_scripts(deployed_scripts(&entry.deployed));
+                });
                 return Err(failure);
             }
         };
@@ -622,6 +631,7 @@ impl Supervisor {
             entry.version = Some(version.clone());
             entry.artifact = Some(served.artifact.clone());
             entry.deployed = Some(commit.clone());
+            entry.logs.set_scripts(deployed_scripts(&entry.deployed));
             entry.exposing = None;
             // The App's legacy exposure settings gave way to its Workers'
             // (REGISTRY-COMPAT (ADR 0013)).

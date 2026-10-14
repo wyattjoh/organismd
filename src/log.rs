@@ -1,7 +1,7 @@
 //! organismd's log lines, the forwarding of a child process's output into
 //! them, and each App's recent Node output, kept for `GET /apps/{name}/logs`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,6 +88,46 @@ impl Line {
     fn bytes(&self) -> usize {
         self.node.len() + self.message.len() + self.worker.as_ref().map_or(0, String::len)
     }
+
+    /// Whether the view of `worker` shows the line: every line without a
+    /// Worker, all of them, else the Worker's own and the Node's.
+    pub fn shown_for(&self, worker: Option<&str>) -> bool {
+        match (worker, &self.worker) {
+            (None, _) | (_, None) => true,
+            (Some(wanted), Some(printed)) => wanted == printed,
+        }
+    }
+}
+
+/// A line of a Node's output as [`Parser`] read it, before its App checks
+/// the Worker it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parsed {
+    pub level: Level,
+    pub message: String,
+    /// The script a Worker's console line is tagged with (ADR 0018), its
+    /// tag taken off `message`.
+    pub worker: Option<String>,
+}
+
+/// A Worker's console message as its Entry wrapper tags it (ADR 0018),
+/// `[organism:<script>] <text>`: the script and the text, or `None` for a
+/// message without a well-formed tag.
+fn worker_tag(message: &str) -> Option<(&str, &str)> {
+    let rest = message.strip_prefix("[organism:")?;
+    let (script, text) = rest.split_once(']')?;
+    let text = match text.strip_prefix(' ') {
+        Some(text) => text,
+        None if text.is_empty() => text,
+        None => return None,
+    };
+    let bytes = script.as_bytes();
+    let edge = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let valid = (1..=63).contains(&bytes.len())
+        && bytes.first().is_some_and(edge)
+        && bytes.last().is_some_and(edge)
+        && bytes.iter().all(|byte| edge(byte) || *byte == b'-');
+    valid.then_some((script, text))
 }
 
 /// Recovers each line's level and message from one of a Node's outputs.
@@ -105,21 +145,36 @@ pub struct Parser {
 }
 
 impl Parser {
-    /// The line's level and message, or `None` for one kept out of the
-    /// App's logs.
-    pub fn parse(&mut self, line: &str) -> Option<(Level, String)> {
+    /// The line's level, message and tagged Worker, or `None` for one kept
+    /// out of the App's logs. Only a Worker's console line can carry a tag.
+    pub fn parse(&mut self, line: &str) -> Option<Parsed> {
         let Some((level, message, console)) = celld_line(line) else {
             if self.dropping {
                 return None;
             }
-            return Some((self.last.unwrap_or(Level::Log), line.to_owned()));
+            return Some(Parsed {
+                level: self.last.unwrap_or(Level::Log),
+                message: line.to_owned(),
+                worker: None,
+            });
         };
         self.dropping = !console && level == Level::Debug;
         if self.dropping {
             return None;
         }
         self.last = Some(level);
-        Some((level, message))
+        if console && let Some((script, text)) = worker_tag(&message) {
+            return Some(Parsed {
+                level,
+                worker: Some(script.to_owned()),
+                message: text.to_owned(),
+            });
+        }
+        Some(Parsed {
+            level,
+            message,
+            worker: None,
+        })
     }
 }
 
@@ -164,6 +219,9 @@ fn celld_line(line: &str) -> Option<(Level, String, bool)> {
 /// dropped with the App.
 pub struct AppLogs {
     ring: Mutex<Ring>,
+    /// The scripts of the App's Workers, the only ones a line's tag may
+    /// name.
+    scripts: Mutex<BTreeSet<String>>,
     live: broadcast::Sender<Arc<Line>>,
     closed: CancellationToken,
 }
@@ -178,6 +236,7 @@ impl Default for AppLogs {
     fn default() -> Self {
         Self {
             ring: Mutex::default(),
+            scripts: Mutex::default(),
             live: broadcast::channel(LIVE_CAPACITY).0,
             closed: CancellationToken::new(),
         }
@@ -185,8 +244,25 @@ impl Default for AppLogs {
 }
 
 impl AppLogs {
-    /// Keeps a line of `node`'s output, read now.
-    pub fn push(&self, node: &str, stream: Stream, (level, mut message): (Level, String)) {
+    /// Sets the scripts of the App's Workers; a line tagged with any other
+    /// is a Node line (ADR 0018).
+    pub fn set_scripts(&self, scripts: impl IntoIterator<Item = String>) {
+        *self.scripts.lock().unwrap() = scripts.into_iter().collect();
+    }
+
+    /// Keeps a line of `node`'s output, read now. A tag naming none of the
+    /// App's Workers stays in the message.
+    pub fn push(&self, node: &str, stream: Stream, parsed: Parsed) {
+        let Parsed {
+            level,
+            mut message,
+            mut worker,
+        } = parsed;
+        if let Some(script) =
+            worker.take_if(|script| !self.scripts.lock().unwrap().contains(script))
+        {
+            message = format!("[organism:{script}] {message}");
+        }
         if message.len() > MAX_MESSAGE_BYTES {
             let mut end = MAX_MESSAGE_BYTES;
             while !message.is_char_boundary(end) {
@@ -202,7 +278,7 @@ impl AppLogs {
             node: node.to_owned(),
             stream,
             level,
-            worker: None,
+            worker,
             message,
         });
     }
@@ -243,6 +319,156 @@ impl AppLogs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line no Worker claims, as the parser keeps it.
+    fn untagged(level: Level, message: &str) -> Option<Parsed> {
+        Some(Parsed {
+            level,
+            message: message.to_owned(),
+            worker: None,
+        })
+    }
+
+    fn node_line(level: Level, message: impl Into<String>) -> Parsed {
+        Parsed {
+            level,
+            message: message.into(),
+            worker: None,
+        }
+    }
+
+    fn tagged(level: Level, worker: &str, message: &str) -> Option<Parsed> {
+        Some(Parsed {
+            level,
+            message: message.to_owned(),
+            worker: Some(worker.to_owned()),
+        })
+    }
+
+    #[test]
+    fn a_workers_tag_names_it_and_leaves_the_message() {
+        let mut parser = Parser::default();
+        let cases = [
+            (
+                "2026-10-14T18:00:00.123456Z  INFO cell_console: [organism:shop-api] hello",
+                tagged(Level::Log, "shop-api", "hello"),
+            ),
+            (
+                "2026-10-14T18:00:00.123456Z  INFO cell_console: ERROR [organism:shop-api] it broke",
+                tagged(Level::Error, "shop-api", "it broke"),
+            ),
+            (
+                "2026-10-14T18:00:00.123456Z  INFO cell_console: WARN [organism:a] careful",
+                tagged(Level::Warn, "a", "careful"),
+            ),
+            (
+                "2026-10-14T18:00:00.123456Z  INFO req{id=1}: cell_console: [organism:x9] in a span",
+                tagged(Level::Log, "x9", "in a span"),
+            ),
+            // An empty message, or the empty last line of one, is a tag alone.
+            (
+                "2026-10-14T18:00:00.123456Z  INFO cell_console: [organism:shop] ",
+                tagged(Level::Log, "shop", ""),
+            ),
+            (
+                "2026-10-14T18:00:00.123456Z  INFO cell_console: [organism:shop]",
+                tagged(Level::Log, "shop", ""),
+            ),
+            // Only the first `]` ends the tag; the text may hold more.
+            (
+                "2026-10-14T18:00:00.123456Z  INFO cell_console: [organism:shop] [organism:other] x",
+                tagged(Level::Log, "shop", "[organism:other] x"),
+            ),
+        ];
+        for (line, parsed) in cases {
+            assert_eq!(parser.parse(line), parsed, "{line}");
+        }
+    }
+
+    #[test]
+    fn text_that_isnt_a_workers_tag_stays_a_node_line() {
+        let mut parser = Parser::default();
+        let long = "a".repeat(64);
+        let not_tags = [
+            "[organism:Shop] upper case".to_owned(),
+            "[organism:-shop] leading dash".to_owned(),
+            "[organism:shop-] trailing dash".to_owned(),
+            "[organism:] empty".to_owned(),
+            "[organism:shop api] a space".to_owned(),
+            "[organism:shop]no space".to_owned(),
+            "[organism:shop unclosed".to_owned(),
+            format!("[organism:{long}] too long"),
+            " [organism:shop] not first".to_owned(),
+        ];
+        for text in not_tags {
+            let line = format!("2026-10-14T18:00:00.123456Z  INFO cell_console: {text}");
+            assert_eq!(parser.parse(&line), untagged(Level::Log, &text), "{line}");
+        }
+        // celld's own lines and raw output are never a Worker's.
+        assert_eq!(
+            parser.parse("2026-10-14T18:00:00.123456Z  WARN celld: [organism:shop] spoof"),
+            untagged(Level::Warn, "celld: [organism:shop] spoof")
+        );
+        assert_eq!(
+            parser.parse("[organism:shop] written straight to stdout"),
+            untagged(Level::Warn, "[organism:shop] written straight to stdout")
+        );
+        let longest = "a".repeat(63);
+        assert_eq!(
+            parser.parse(&format!(
+                "2026-10-14T18:00:00.123456Z  INFO cell_console: [organism:{longest}] ok"
+            )),
+            tagged(Level::Log, &longest, "ok")
+        );
+    }
+
+    fn line(worker: Option<&str>) -> Line {
+        Line {
+            ts: 0,
+            node: "app.0".into(),
+            stream: Stream::Stdout,
+            level: Level::Log,
+            worker: worker.map(str::to_owned),
+            message: "m".into(),
+        }
+    }
+
+    #[test]
+    fn a_tag_naming_no_worker_of_the_app_is_a_node_line() {
+        let logs = AppLogs::default();
+        logs.set_scripts(["shop".to_owned(), "shop-api".to_owned()]);
+        let mut parser = Parser::default();
+        for text in ["[organism:shop-api] mine", "[organism:blog] not ours"] {
+            let parsed = parser
+                .parse(&format!(
+                    "2026-10-14T18:00:00.123456Z  INFO cell_console: {text}"
+                ))
+                .unwrap();
+            logs.push("app.0", Stream::Stdout, parsed);
+        }
+        let kept = logs.follow().0;
+        assert_eq!(
+            (kept[0].worker.as_deref(), kept[0].message.as_str()),
+            (Some("shop-api"), "mine")
+        );
+        assert_eq!(
+            (kept[1].worker.as_deref(), kept[1].message.as_str()),
+            (None, "[organism:blog] not ours")
+        );
+    }
+
+    #[test]
+    fn a_workers_view_holds_its_own_lines_and_the_nodes() {
+        let all = [line(Some("shop")), line(Some("shop-api")), line(None)];
+        let shown = |worker| {
+            all.iter()
+                .map(|line| line.shown_for(worker))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(None), [true, true, true]);
+        assert_eq!(shown(Some("shop-api")), [false, true, true]);
+        assert_eq!(shown(Some("blog")), [false, false, true]);
+    }
 
     #[test]
     fn worker_console_lines_recover_their_level() {
@@ -285,11 +511,7 @@ mod tests {
             ),
         ];
         for (line, level, message) in cases {
-            assert_eq!(
-                parser.parse(line),
-                Some((level, message.to_owned())),
-                "{line}"
-            );
+            assert_eq!(parser.parse(line), untagged(level, message), "{line}");
         }
     }
 
@@ -311,11 +533,11 @@ mod tests {
         // The next line celld writes at INFO or above is kept again.
         assert_eq!(
             parser.parse("2026-10-14T18:00:00.123456Z  INFO cell_console: back"),
-            Some((Level::Log, "back".to_owned()))
+            untagged(Level::Log, "back")
         );
         assert_eq!(
             parser.parse("  and its rest"),
-            Some((Level::Log, "  and its rest".to_owned()))
+            untagged(Level::Log, "  and its rest")
         );
     }
 
@@ -324,18 +546,18 @@ mod tests {
         let mut parser = Parser::default();
         assert_eq!(
             parser.parse("thread 'main' panicked"),
-            Some((Level::Log, "thread 'main' panicked".to_owned()))
+            untagged(Level::Log, "thread 'main' panicked")
         );
         parser.parse("2026-10-14T18:00:00.123456Z  INFO cell_console: ERROR first");
         assert_eq!(
             parser.parse("  second line"),
-            Some((Level::Error, "  second line".to_owned()))
+            untagged(Level::Error, "  second line")
         );
         // A Worker logging "ERROR" text with `console.log` is indistinguishable;
         // only celld's prefix after the target counts.
         assert_eq!(
             parser.parse("ERROR not celld's"),
-            Some((Level::Error, "ERROR not celld's".to_owned()))
+            untagged(Level::Error, "ERROR not celld's")
         );
     }
 
@@ -351,7 +573,11 @@ mod tests {
     fn the_oldest_lines_go_past_the_line_cap() {
         let logs = AppLogs::default();
         for n in 0..MAX_LINES + 5 {
-            logs.push("app.0", Stream::Stdout, (Level::Log, n.to_string()));
+            logs.push(
+                "app.0",
+                Stream::Stdout,
+                node_line(Level::Log, n.to_string()),
+            );
         }
         let kept = messages(&logs);
         assert_eq!(kept.len(), MAX_LINES);
@@ -370,7 +596,7 @@ mod tests {
         let fits = MAX_BYTES / line;
         for n in 0..fits + 3 {
             let message = format!("{n:0>width$}", width = MAX_MESSAGE_BYTES);
-            logs.push("app.0", Stream::Stdout, (Level::Log, message));
+            logs.push("app.0", Stream::Stdout, node_line(Level::Log, message));
         }
         let kept = messages(&logs);
         assert_eq!(kept.len(), fits);
@@ -383,7 +609,7 @@ mod tests {
         logs.push(
             "app.0",
             Stream::Stderr,
-            (Level::Log, "é".repeat(MAX_MESSAGE_BYTES)),
+            node_line(Level::Log, "é".repeat(MAX_MESSAGE_BYTES)),
         );
         let kept = messages(&logs);
         assert_eq!(kept[0].len(), MAX_MESSAGE_BYTES);
@@ -393,9 +619,9 @@ mod tests {
     #[test]
     fn followers_get_the_backlog_then_each_new_line_once() {
         let logs = AppLogs::default();
-        logs.push("app.0", Stream::Stdout, (Level::Log, "before".into()));
+        logs.push("app.0", Stream::Stdout, node_line(Level::Log, "before"));
         let (backlog, mut live) = logs.follow();
-        logs.push("app.1", Stream::Stderr, (Level::Warn, "after".into()));
+        logs.push("app.1", Stream::Stderr, node_line(Level::Warn, "after"));
         assert_eq!(backlog.len(), 1);
         assert_eq!(backlog[0].message, "before");
         let next = live.try_recv().expect("a live line");
