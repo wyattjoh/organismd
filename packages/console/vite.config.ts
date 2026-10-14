@@ -5,7 +5,8 @@ import { defineConfig, type Plugin } from "vite";
 import { WebSocketServer } from "ws";
 import { publicAppWorkers, publicStatus, snapshotFrame } from "./src/api.ts";
 import { fixtureCommittedWorkers, fixtureLogLine, fixtureStatus } from "./src/fixture.ts";
-import { decodeSubscribe } from "./src/messages.ts";
+import type { LogTarget } from "./src/feed.ts";
+import { decodeSubscribe, shownFor } from "./src/messages.ts";
 
 /**
  * Serves the production WebSocket protocol from fixtures during vite dev,
@@ -43,16 +44,14 @@ const fixtureFeed = (): Plugin => ({
     };
     server.httpServer?.on("upgrade", upgrade);
     // What each socket follows, and the next sample line to consider.
-    type Following = { app: string; worker: string | null; next: number };
+    type Following = LogTarget & { next: number };
     const following = new Map<import("ws").WebSocket, Following>();
     // The next `count` sample lines `follow` shows, from its `next` on.
     const logs = (follow: Following, replace: boolean, count: number) => {
       const lines = [];
       while (lines.length < count) {
         const line = fixtureLogLine(follow.app, follow.next++, 0);
-        if (follow.worker === null || line.worker === null || line.worker === follow.worker) {
-          lines.push(line);
-        }
+        if (shownFor(line, follow.worker)) lines.push(line);
       }
       const now = Date.now();
       return JSON.stringify({

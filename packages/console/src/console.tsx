@@ -27,8 +27,8 @@ import {
   StatusDot,
   Tag,
 } from "./ui/ui.tsx";
-import { focusedWorker, WorkerOverview } from "./worker-overview.tsx";
-import { AppLogs } from "./logs-panel.tsx";
+import { WorkerOverview } from "./worker-overview.tsx";
+import { AppLogs, logTarget } from "./logs-panel.tsx";
 import { configNotice, useAppWorkers, useStatus } from "./data.ts";
 
 type Section = "overview" | "apps";
@@ -349,10 +349,7 @@ const AppOverview = ({ app }: { app: AppStatus }) => {
           navigate({ search: (prev) => ({ ...prev, worker }), replace: true })
         }
       />
-      <AppLogs
-        app={app.name}
-        worker={focusedWorker(workers.data?.workers ?? [], search.worker)?.script ?? null}
-      />
+      <AppLogs target={logTarget(app.name, workers, search.worker)} />
       <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
         <Row label="Version">
           <span className="font-mono text-[13px]">{version(app.version)}</span>

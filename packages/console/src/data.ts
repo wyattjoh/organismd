@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { createConnection } from "./connection.ts";
 import type { AppWorkers } from "./config.ts";
+import type { LogTarget } from "./feed.ts";
 import type { LogLine } from "./messages.ts";
 import { sameArtifacts, type AppStatus, type Status } from "./status.ts";
 
@@ -70,13 +71,22 @@ export const configNotice = (
 };
 
 /**
- * Follows `app`'s logs over the shared WebSocket while mounted, only
- * `worker`'s and the Node's unless it is `null`: the recent lines, oldest
- * first, or `undefined` until the first logs frame for them arrives.
+ * Follows `target`'s logs over the shared WebSocket while mounted, nothing
+ * while it is `undefined`: the recent lines, oldest first, and the
+ * position of the first, or `undefined` until the first logs frame for
+ * them arrives.
  */
-export const useAppLogs = (app: string, worker: string | null): readonly LogLine[] | undefined => {
+export const useAppLogs = (
+  target: LogTarget | undefined,
+): { lines: readonly LogLine[]; offset: number } | undefined => {
   const state = useConnection();
-  useEffect(() => connection.followLogs(app, worker), [app, worker]);
-  const current = state.logs?.app === app && state.logs.worker === worker;
-  return current ? state.logs?.lines : undefined;
+  const app = target?.app;
+  const worker = target?.worker;
+  useEffect(() => {
+    if (app === undefined || worker === undefined) return;
+    return connection.followLogs({ app, worker });
+  }, [app, worker]);
+  const logs = state.logs;
+  const current = logs !== undefined && logs.app === app && logs.worker === worker;
+  return current ? logs : undefined;
 };
