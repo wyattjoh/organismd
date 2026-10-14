@@ -589,7 +589,15 @@ impl Celld {
             }
             if line == bind_error {
                 let message = format!("organism: {taken}");
-                lifecycle(&err_logs, &failure_prefix, &err_node, Level::Error, message);
+                let stream = log::Stream::Stderr;
+                log_lifecycle(
+                    &err_logs,
+                    &failure_prefix,
+                    &err_node,
+                    stream,
+                    Level::Error,
+                    message,
+                );
                 *failure_sink.lock().unwrap() = Some(taken.clone());
                 lost_sink.store(true, Ordering::SeqCst);
             }
@@ -606,14 +614,25 @@ impl Celld {
                 let _ = stderr.await;
             })
             .await;
-            let (level, message) = match &status {
-                Ok(status) if status.success() => {
-                    (Level::Info, format!("organism: node exited ({status})"))
-                }
-                Ok(status) => (Level::Error, format!("organism: node exited ({status})")),
-                Err(error) => (Level::Error, format!("organism: lost the node: {error}")),
+            // Every exit goes to stdout, a lost Node to stderr, as before;
+            // only the App's logs grade an exit by how it ended.
+            let (stream, level, message) = match &status {
+                Ok(status) => (
+                    log::Stream::Stdout,
+                    if status.success() {
+                        Level::Info
+                    } else {
+                        Level::Error
+                    },
+                    format!("organism: node exited ({status})"),
+                ),
+                Err(error) => (
+                    log::Stream::Stderr,
+                    Level::Error,
+                    format!("organism: lost the node: {error}"),
+                ),
             };
-            lifecycle(&exit_logs, &exit_prefix, &exit_node, level, message);
+            log_lifecycle(&exit_logs, &exit_prefix, &exit_node, stream, level, message);
             let _ = exit_tx.send(Some(status.ok()));
             discovery.abort();
         });
@@ -645,24 +664,24 @@ impl Celld {
 }
 
 /// Logs organismd's word on a Node's lifecycle, its exit or a lost port,
-/// and keeps it among the App's logs as a Node line. An error goes to
-/// stderr, anything else to stdout.
-fn lifecycle(logs: &AppLogs, prefix: &str, node: &str, level: Level, message: String) {
-    let stderr = level == Level::Error;
-    log_line(stderr, prefix, &message);
-    let stream = if stderr {
-        log::Stream::Stderr
-    } else {
-        log::Stream::Stdout
-    };
-    let worker = None;
+/// to the journal as it always has, on stderr or stdout, and keeps it among
+/// the App's logs as a Node line.
+fn log_lifecycle(
+    logs: &AppLogs,
+    prefix: &str,
+    node: &str,
+    stream: log::Stream,
+    level: Level,
+    message: String,
+) {
+    log_line(stream == log::Stream::Stderr, prefix, &message);
     logs.push(
         node,
         stream,
         Parsed {
             level,
             message,
-            worker,
+            worker: None,
         },
     );
 }
