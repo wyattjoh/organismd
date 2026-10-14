@@ -132,6 +132,16 @@ _Avoid_: S3 key, bucket token, IAM user
 The claim that lets exactly one Alchemy deploy of a given stack and stage change its state at a time.
 _Avoid_: state lock, deploy lock
 
+### Logs
+
+**Console tag**:
+The `[organism:<script>] ` prefix a Worker's Entry wrapper puts on each line of its console output, naming the Worker that printed it (ADR 0018).
+_Avoid_: log prefix, worker marker
+
+**Node line**:
+A line of an App's logs that no Worker of the App printed: celld's own output, untagged output, a tag naming no Worker of the App, and organismd's word on the Node's lifecycle. Every Worker's view of the logs shows them.
+_Avoid_: system log, daemon line
+
 ### Access
 
 **API token**:
