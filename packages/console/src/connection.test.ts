@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { createConnection } from "./connection.ts";
-import type { LogLine } from "./messages.ts";
+import { LOG_LINES_KEPT, type LogLine } from "./messages.ts";
 
 const snapshot = JSON.stringify({
   type: "snapshot",
@@ -105,7 +105,7 @@ test("following a Worker's logs subscribes on every connection and on each new s
     },
   });
   const connection = createConnection(() => new WebSocket(`ws://127.0.0.1:${server.port}`));
-  const unfollowApi = connection.followLogs("blog", "blog-api");
+  const unfollowApi = connection.followLogs({ app: "blog", worker: "blog-api" });
   let changed = Promise.withResolvers<void>();
   const unsubscribe = connection.subscribe(() => changed.resolve());
   const logs = () => connection.getSnapshot().logs;
@@ -127,8 +127,32 @@ test("following a Worker's logs subscribes on every connection and on each new s
     expect(logs()).toEqual({
       app: "blog",
       worker: "blog-api",
+      offset: 0,
       lines: [logLine("one"), logLine("two")],
     });
+    // Past the cap the oldest lines go, and `offset` counts them, so each
+    // line keeps its position.
+    changed = Promise.withResolvers<void>();
+    const many = Array.from({ length: LOG_LINES_KEPT }, (_, n) => logLine(`many ${n}`));
+    socket.send(
+      JSON.stringify({
+        type: "logs",
+        app: "blog",
+        worker: "blog-api",
+        replace: false,
+        lines: many,
+      }),
+    );
+    await deadline(changed.promise);
+    expect(logs()?.offset).toBe(2);
+    expect(logs()?.lines[0]?.message).toBe("many 0");
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("blog-api", true, "one"));
+    await deadline(changed.promise);
+    changed = Promise.withResolvers<void>();
+    socket.send(frame("blog-api", false, "two"));
+    await deadline(changed.promise);
+    expect(logs()?.offset).toBe(0);
     // Lines for another selection, such as one since replaced, are ignored.
     changed = Promise.withResolvers<void>();
     socket.send(frame("blog", false, "x"));
@@ -140,7 +164,7 @@ test("following a Worker's logs subscribes on every connection and on each new s
     expect(logs()?.lines.map((line) => line.message)).toEqual(["one", "two"]);
     // Selecting another Worker subscribes again and drops the old lines.
     received = Promise.withResolvers<string>();
-    unfollowAnchor = connection.followLogs("blog", "blog");
+    unfollowAnchor = connection.followLogs({ app: "blog", worker: "blog" });
     expect(JSON.parse(await deadline(received.promise))).toEqual({
       type: "subscribe",
       app: "blog",

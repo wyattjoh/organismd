@@ -37,6 +37,41 @@ export const LogLine = Schema.Struct({
 });
 
 /**
+ * Whether the view of `worker` shows `line`, as organismd's `?worker=`
+ * decides: every line without a Worker, all of them, else that Worker's
+ * and the Node's.
+ */
+export const shownFor = (line: LogLine, worker: string | null) =>
+  worker === null || line.worker === null || line.worker === worker;
+
+/**
+ * The most lines the Durable Object keeps per followed App or Worker, and
+ * the browser for the one it follows: organismd's own cap.
+ */
+export const LOG_LINES_KEPT = 2_000;
+
+/**
+ * The most message text, in UTF-16 code units, kept beside
+ * {@link LOG_LINES_KEPT}: organismd's 1 MiB.
+ */
+export const LOG_BYTES_KEPT = 1024 * 1024;
+
+/**
+ * `before` then `added`, dropping the oldest lines past
+ * {@link LOG_LINES_KEPT} or {@link LOG_BYTES_KEPT}.
+ */
+export const keepRecent = (before: readonly LogLine[], added: readonly LogLine[]): LogLine[] => {
+  const lines = [...before, ...added].slice(-LOG_LINES_KEPT);
+  let bytes = 0;
+  let start = lines.length;
+  while (start > 0 && bytes + lines[start - 1]!.message.length <= LOG_BYTES_KEPT) {
+    start--;
+    bytes += lines[start]!.message.length;
+  }
+  return lines.slice(start);
+};
+
+/**
  * Lines of the App, and Worker, a viewer subscribed to: `replace` starts its view over
  * with `lines` (on subscribing and after the upstream reconnects), otherwise
  * `lines` follow the ones before.

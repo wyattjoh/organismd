@@ -2,14 +2,15 @@ import { expect, test } from "bun:test";
 import * as Schema from "effect/Schema";
 import { createFeed, type Viewer } from "./feed.ts";
 import { fixtureCommittedWorkers, fixtureStatus } from "./fixture.ts";
-import { ServerMessage, type LogLine } from "./messages.ts";
+import { LOG_BYTES_KEPT, ServerMessage, type LogLine } from "./messages.ts";
 
 type Follow = {
   app: string;
   worker: string | null;
+  open: () => void;
   onLines: (raw: readonly unknown[]) => void;
   signal: AbortSignal;
-  end: () => void;
+  end: (outcome?: "ended" | "gone") => void;
 };
 
 const harness = () => {
@@ -36,10 +37,11 @@ const harness = () => {
         lookups.push(app);
         return workers(app);
       },
-      logs: (app, worker, onLines, active) => {
-        const ended = Promise.withResolvers<void>();
-        active.addEventListener("abort", () => ended.resolve(), { once: true });
-        follows.push({ app, worker, onLines, signal: active, end: ended.resolve });
+      logs: ({ app, worker }, { onOpen, onLines }, active) => {
+        const ended = Promise.withResolvers<"ended" | "gone">();
+        active.addEventListener("abort", () => ended.resolve("ended"), { once: true });
+        const end = (outcome: "ended" | "gone" = "ended") => ended.resolve(outcome);
+        follows.push({ app, worker, open: onOpen, onLines, signal: active, end });
         return ended.promise;
       },
     },
@@ -324,7 +326,7 @@ test("upstream reconnects resynchronize viewers instead of replaying stale snaps
         );
       },
       workers: async (app) => fixtureCommittedWorkers(app),
-      logs: async () => {},
+      logs: async () => "ended" as const,
     },
     (promise) => work.push(promise),
     () => {},
@@ -361,7 +363,7 @@ test("upstream errors expose no address, credentials or raw failure to viewers",
         throw new Error("http://private-daemon token=secret");
       },
       workers: async () => undefined,
-      logs: async () => {},
+      logs: async () => "ended" as const,
     },
     (promise) => {
       work = promise;
@@ -463,10 +465,14 @@ test("log lines are validated and a reconnected stream starts the view over", as
     h.follows[0]!.onLines([line("kept"), { message: "not a line" }, { ...line("extra"), env: 1 }]);
     expect(logFrames(h.messages).at(-1)?.lines).toEqual([line("kept"), line("extra")]);
     expect(h.messages.at(-1)).not.toContain('"env"');
-    // The upstream ends; the feed reconnects after its backoff.
+    // The upstream ends; the feed reconnects after its backoff, and starts
+    // the view over only once the stream is open again.
+    h.follows[0]!.open();
     h.follows[0]!.end();
     await Bun.sleep(1_100);
     expect(h.follows).toHaveLength(2);
+    expect(logFrames(h.messages).at(-1)?.replace).toBe(false);
+    h.follows[1]!.open();
     expect(logFrames(h.messages).at(-1)).toEqual({
       type: "logs",
       app: "blog-91be",
@@ -517,6 +523,80 @@ test("selecting another Worker resubscribes and closes the old Worker's stream",
     expect(h.follows.every((follow) => follow.signal.aborted)).toBe(true);
   } finally {
     h.feed.remove(other);
+    await h.stop();
+  }
+});
+
+test("a stream whose App or Worker is gone stops without starting the view over", async () => {
+  const h = harness();
+  try {
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: "blog-91be" });
+    h.follows[0]!.open();
+    h.follows[0]!.onLines([line("last words")]);
+    const before = h.messages.length;
+    h.follows[0]!.end("gone");
+    await Bun.sleep(1_100);
+    // No retry, and the viewer keeps what it saw.
+    expect(h.follows).toHaveLength(1);
+    expect(h.messages).toHaveLength(before);
+    // Subscribing again, say once the App is back, starts a new stream.
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: "blog-91be" });
+    expect(h.follows).toHaveLength(2);
+    expect(logFrames(h.messages).at(-1)?.lines).toEqual([]);
+  } finally {
+    await h.stop();
+  }
+}, 5_000);
+
+test("a failing stream retries without starting the view over each time", async () => {
+  const frames: string[] = [];
+  const work: Promise<void>[] = [];
+  let attempts = 0;
+  const feed = createFeed(
+    {
+      watch: (_, active) =>
+        new Promise<void>((resolve) =>
+          active.addEventListener("abort", () => resolve(), { once: true }),
+        ),
+      workers: async () => undefined,
+      logs: async () => {
+        attempts++;
+        throw new Error("upstream unreachable");
+      },
+    },
+    (promise) => work.push(promise),
+    () => {},
+  );
+  const viewer = { send: (message: string) => frames.push(message), close: () => {} };
+  feed.add(viewer);
+  try {
+    feed.subscribe(viewer, { app: "blog-91be", worker: null });
+    await Bun.sleep(1_100);
+    expect(attempts).toBe(2);
+    expect(logFrames(frames)).toHaveLength(1);
+  } finally {
+    feed.remove(viewer);
+    await Promise.all(work);
+  }
+}, 5_000);
+
+test("the lines kept for late viewers stay within the byte cap", async () => {
+  const h = harness();
+  const late: string[] = [];
+  const viewer = { send: (message: string) => late.push(message), close: () => {} };
+  h.feed.add(viewer);
+  try {
+    h.feed.subscribe(h.viewer, { app: "blog-91be", worker: null });
+    const big = "x".repeat(8 * 1024);
+    h.follows[0]!.onLines(Array.from({ length: 200 }, (_, n) => line(`${n}${big}`)));
+    h.feed.subscribe(viewer, { app: "blog-91be", worker: null });
+    const kept = logFrames(late).at(-1)!.lines;
+    const bytes = kept.reduce((total, line) => total + line.message.length, 0);
+    expect(bytes).toBeLessThanOrEqual(LOG_BYTES_KEPT);
+    expect(kept.length).toBeGreaterThan(100);
+    expect(kept.at(-1)?.message.startsWith("199")).toBe(true);
+  } finally {
+    h.feed.remove(viewer);
     await h.stop();
   }
 });

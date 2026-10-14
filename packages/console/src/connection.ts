@@ -1,10 +1,12 @@
 import * as Schema from "effect/Schema";
-import { ServerMessage, type LogLine, type Snapshot, type Subscribe } from "./messages.ts";
-
-/**
- * The most log lines the browser keeps for the followed App.
- */
-export const MAX_LOG_LINES = 1_000;
+import type { LogTarget } from "./feed.ts";
+import {
+  keepRecent,
+  ServerMessage,
+  type LogLine,
+  type Snapshot,
+  type Subscribe,
+} from "./messages.ts";
 
 /**
  * Browser feed state. Old data stays visible during a failed connection,
@@ -16,11 +18,13 @@ export type ConnectionState = {
   connected: boolean;
   updatedAt: number;
   /**
-   * The followed App's log lines (one Worker's and the Node's, when a
-   * Worker is followed), oldest first, once a logs frame for it arrived;
-   * `undefined` while nothing is followed.
+   * The followed target's log lines, oldest first and within
+   * `keepRecent`'s caps, once a logs frame for it arrived; `undefined`
+   * while nothing is followed. `offset` counts the lines dropped from the
+   * front since the view started over, so a line's position, `offset`
+   * plus its index, stays the same as lines come and go.
    */
-  logs: { app: string; worker: string | null; lines: readonly LogLine[] } | undefined;
+  logs: (LogTarget & { lines: readonly LogLine[]; offset: number }) | undefined;
 };
 
 /**
@@ -42,8 +46,8 @@ export const createConnection = (open: () => WebSocket) => {
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let retry = 1_000;
-  let followed: { app: string; worker: string | null } | undefined;
-  const isFollowed = (app: string, worker: string | null) =>
+  let followed: LogTarget | undefined;
+  const isFollowed = ({ app, worker }: LogTarget) =>
     followed?.app === app && followed.worker === worker;
 
   const subscribeLogs = (target: WebSocket) => {
@@ -104,10 +108,13 @@ export const createConnection = (open: () => WebSocket) => {
           return;
         }
         if (message.type === "logs") {
-          if (!isFollowed(message.app, message.worker)) return;
-          const before = message.replace ? [] : (state.logs?.lines ?? []);
-          const lines = [...before, ...message.lines].slice(-MAX_LOG_LINES);
-          update({ ...state, logs: { app: message.app, worker: message.worker, lines } });
+          const { app, worker } = message;
+          if (!isFollowed({ app, worker })) return;
+          const before = message.replace || state.logs === undefined ? undefined : state.logs;
+          const lines = keepRecent(before?.lines ?? [], message.lines);
+          const dropped = (before?.lines.length ?? 0) + message.lines.length - lines.length;
+          const offset = (before?.offset ?? 0) + dropped;
+          update({ ...state, logs: { app, worker, lines, offset } });
           return;
         }
         retry = 1_000;
@@ -140,18 +147,18 @@ export const createConnection = (open: () => WebSocket) => {
   return {
     getSnapshot: () => state,
     /**
-     * Follows `app`'s logs, only `worker`'s and the Node's unless it is
-     * `null`, in place of whatever was followed before; the returned
-     * function stops, unless something else is followed by then.
+     * Follows `target`'s logs, only its Worker's and the Node's unless its
+     * `worker` is `null`, in place of whatever was followed before; the
+     * returned function stops, unless something else is followed by then.
      */
-    followLogs(app: string, worker: string | null) {
-      if (!isFollowed(app, worker)) {
-        followed = { app, worker };
+    followLogs(target: LogTarget) {
+      if (!isFollowed(target)) {
+        followed = target;
         update({ ...state, logs: undefined });
         if (socket !== undefined) subscribeLogs(socket);
       }
       return () => {
-        if (!isFollowed(app, worker)) return;
+        if (!isFollowed(target)) return;
         followed = undefined;
         update({ ...state, logs: undefined });
         if (socket !== undefined) subscribeLogs(socket);

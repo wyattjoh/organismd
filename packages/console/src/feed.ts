@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import { publicAppWorkers, publicStatus, snapshotFrame } from "./api.ts";
 import type { CommittedWorkers } from "./config.ts";
 import { sameArtifacts, workerArtifacts, type AppStatus } from "./status.ts";
-import { LogLine, type FeedError, type Logs, type Snapshot } from "./messages.ts";
+import { keepRecent, LogLine, type FeedError, type Logs, type Snapshot } from "./messages.ts";
 
 /**
  * A viewer transport; the Durable Object owns the actual WebSocket.
@@ -20,30 +20,23 @@ export type FeedSource = {
   watch: (onStatus: (raw: unknown) => Promise<void>, signal: AbortSignal) => Promise<void>;
   workers: (app: string, signal: AbortSignal) => Promise<CommittedWorkers | undefined>;
   /**
-   * Follows an App's log stream, its backlog then live lines, handing over
-   * the lines of each chunk read; resolves when the stream ends. A
-   * `worker` narrows it to that Worker's lines and the Node's.
+   * Follows `target`'s log stream, its backlog then live lines: `onOpen`
+   * once organismd answers, then `onLines` with the lines of each chunk
+   * read. Resolves `ended` when the stream ends, and `gone` when organismd
+   * has no such App or Worker (404), which no retry changes.
    */
   logs: (
-    app: string,
-    worker: string | null,
-    onLines: (raw: readonly unknown[]) => void,
+    target: LogTarget,
+    handlers: { onOpen: () => void; onLines: (raw: readonly unknown[]) => void },
     signal: AbortSignal,
-  ) => Promise<void>;
+  ) => Promise<"ended" | "gone">;
 };
-
-/**
- * The most lines the feed keeps per followed App for late subscribers.
- */
-export const RETAINED_LOG_LINES = 1_000;
 
 const failure = JSON.stringify({
   type: "error",
   message: "Couldn't reach Organism",
 } satisfies FeedError);
 
-// One App's upstream log stream, open while any viewer subscribes to it,
-// and the lines it has read since it last connected.
 /**
  * What a viewer follows: an App's logs, all of them or one Worker's and
  * the Node's.
@@ -52,6 +45,8 @@ export type LogTarget = { app: string; worker: string | null };
 
 const targetKey = ({ app, worker }: LogTarget) => JSON.stringify([app, worker]);
 
+// One upstream log stream, open while any viewer subscribes to its target,
+// and the lines it has read since it last connected.
 type LogFollow = {
   target: LogTarget;
   viewers: Set<Viewer>;
@@ -75,6 +70,20 @@ const pause = (ms: number, signal: AbortSignal) =>
     const timer = setTimeout(done, ms);
     signal.addEventListener("abort", done, { once: true });
   });
+
+// A reconnect delay from 1 s, doubling to 30 s, until reset.
+const backoff = () => {
+  let delay = 1_000;
+  return {
+    reset: () => {
+      delay = 1_000;
+    },
+    wait: async (signal: AbortSignal) => {
+      await pause(delay, signal);
+      delay = Math.min(delay * 2, 30_000);
+    },
+  };
+};
 
 // An App's public Workers, kept until its Worker list or deleting state
 // changes.
@@ -161,49 +170,67 @@ export const createFeed = (
     for (const viewer of follow.viewers) send(viewer, message);
   };
 
-  // Follows `app`'s log stream until its last viewer leaves, reconnecting
-  // with a backoff. Each reconnect starts the viewers' view over, since the
-  // stream begins again with its backlog.
+  // Forgets `follow`, whose App or Worker is gone, so a viewer subscribing
+  // again starts a new stream; its viewers keep the lines they have.
+  const forget = (follow: LogFollow) => {
+    const key = targetKey(follow.target);
+    if (follows.get(key) === follow) follows.delete(key);
+    for (const viewer of follow.viewers) {
+      if (subscriptions.get(viewer) === key) subscriptions.delete(viewer);
+    }
+    follow.controller.abort();
+  };
+
+  // Follows a target's log stream until its last viewer leaves or it is
+  // gone, reconnecting with a backoff. Each reconnect starts the viewers'
+  // view over once the stream is open again, since it begins again with
+  // its backlog.
   const runLogs = async (follow: LogFollow) => {
     const { signal } = follow.controller;
-    const { target } = follow;
-    let retry = 1_000;
-    let connected = false;
+    const retry = backoff();
+    let opened = false;
     while (!signal.aborted) {
-      if (connected) {
-        follow.lines = [];
-        broadcastLogs(follow, logsFrame(target, true, []));
-      }
-      connected = true;
       try {
-        await source.logs(
-          target.app,
-          target.worker,
-          (raw) => {
-            if (signal.aborted) return;
-            const lines = raw.flatMap((line) => {
-              const decoded = decodeLine(line);
-              return decoded._tag === "Some" ? [decoded.value] : [];
-            });
-            if (lines.length === 0) return;
-            follow.lines = [...follow.lines, ...lines].slice(-RETAINED_LOG_LINES);
-            broadcastLogs(follow, logsFrame(target, false, lines));
-            retry = 1_000;
+        const outcome = await source.logs(
+          follow.target,
+          {
+            onOpen: () => {
+              if (signal.aborted) return;
+              if (opened) {
+                follow.lines = [];
+                broadcastLogs(follow, logsFrame(follow.target, true, []));
+              }
+              opened = true;
+              retry.reset();
+            },
+            onLines: (raw) => {
+              if (signal.aborted) return;
+              const lines = raw.flatMap((line) => {
+                const decoded = decodeLine(line);
+                return decoded._tag === "Some" ? [decoded.value] : [];
+              });
+              if (lines.length === 0) return;
+              follow.lines = keepRecent(follow.lines, lines);
+              broadcastLogs(follow, logsFrame(follow.target, false, lines));
+            },
           },
           signal,
         );
+        if (outcome === "gone") {
+          forget(follow);
+          return;
+        }
       } catch (error) {
         if (signal.aborted) return;
         logError(error);
       }
       if (signal.aborted) return;
-      await pause(retry, signal);
-      retry = Math.min(retry * 2, 30_000);
+      await retry.wait(signal);
     }
   };
 
   const run = async (active: AbortController) => {
-    let retry = 1_000;
+    const retry = backoff();
     while (!active.signal.aborted) {
       try {
         await source.watch(async (raw) => {
@@ -240,7 +267,7 @@ export const createFeed = (
             Object.fromEntries([...next].map(([app, value]) => [app, value.workers])),
           );
           broadcast(latest);
-          retry = 1_000;
+          retry.reset();
         }, active.signal);
         if (!active.signal.aborted) throw new Error("Organism event stream ended");
       } catch (error) {
@@ -252,8 +279,7 @@ export const createFeed = (
         broadcast(failure);
       }
       if (active.signal.aborted) return;
-      await pause(retry, active.signal);
-      retry = Math.min(retry * 2, 30_000);
+      await retry.wait(active.signal);
     }
   };
 

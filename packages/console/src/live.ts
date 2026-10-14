@@ -4,10 +4,10 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import { createFeed, type Viewer } from "./feed.ts";
 import { decodeSubscribe, type Subscribe } from "./messages.ts";
+import { Organism } from "./organism.ts";
 
 // What a viewer's subscribe frame asks to follow, if anything.
 const target = ({ app, worker }: Subscribe) => (app === null ? null : { app, worker });
-import { Organism } from "./organism.ts";
 
 /**
  * The console App's singleton live feed: one authenticated organismd
@@ -33,10 +33,10 @@ export default class ConsoleLive extends Cloudflare.DurableObject<ConsoleLive>()
             ),
           workers: (app, signal) =>
             Effect.runPromise(organism.workers(app).pipe(Effect.provide(context)), { signal }),
-          logs: (app, worker, onLines, signal) =>
+          logs: (target, { onOpen, onLines }, signal) =>
             Effect.runPromise(
               organism
-                .logs(app, worker, (lines) => Effect.sync(() => onLines(lines)))
+                .logs(target, Effect.sync(onOpen), (lines) => Effect.sync(() => onLines(lines)))
                 .pipe(Effect.provide(context)),
               { signal },
             ),
