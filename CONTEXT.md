@@ -142,6 +142,28 @@ _Avoid_: log prefix, worker marker
 A line of an App's logs that no Worker of the App printed: celld's own output, untagged output, a tag naming no Worker of the App, and organismd's word on the Node's lifecycle. Every Worker's view of the logs shows them.
 _Avoid_: system log, daemon line
 
+### Node load
+
+**Ceiling**:
+The memory a Node may use, in MiB: its App's explicit limit or automatic share, which organismd hands celld as `CELLD_MAX_RSS_MB` and against which celld weighs the Node's in-use memory.
+_Avoid_: quota, cap, memory limit (an App's explicit one only)
+
+**Pressure**:
+celld's verdict, from its latest load sample, that a Node's memory has passed a watermark below its Ceiling.
+_Avoid_: overload, OOM
+
+**Shedding**:
+celld releasing a pressured Node's coldest cells, giving its reason while it lasts, to bring the Node back under its Ceiling.
+_Avoid_: eviction (for this specifically), throttling
+
+**Paged cell**:
+A cell, celld's database for one Durable Object, that a Node restored paged: it serves at once from a sparse local file and reads each page from the bucket on first use instead of downloading its whole cut first.
+_Avoid_: D1 cell, lazy restore
+
+**Hydration**:
+celld's background fill of a Paged cell's remaining pages at the Node's `CELLD_LTX_HYDRATE_MBPS`, one cell at a time per Node, until it holds its whole cut. organismd reads it from celld's lines as hydrating, complete, disabled, stopped or closed.
+_Avoid_: D1 hydration, warm-up, sync
+
 ### Access
 
 **API token**:
