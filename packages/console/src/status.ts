@@ -14,7 +14,13 @@ const optionalFigure = <S extends Schema.Top>(schema: S) =>
  * its whole cut, off for the Node (`CELLD_LTX_HYDRATE_MBPS` `0`), or given
  * up by celld.
  */
-export const HydrationStatus = Schema.Literals(["hydrating", "complete", "disabled", "stopped"]);
+export const HydrationStatus = Schema.Literals([
+  "hydrating",
+  "complete",
+  "disabled",
+  "stopped",
+  "closed",
+]);
 
 /**
  * Decoded type of {@link HydrationStatus}.

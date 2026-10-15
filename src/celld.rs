@@ -5,6 +5,7 @@
 //! group, a parent-death signal, a daemon-selected loopback operator port,
 //! and a handoff-preserving shutdown before any signal.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt as _;
@@ -759,6 +760,8 @@ pub struct NodeState {
     pub activating: Option<u64>,
     /// Requests queued until a cell may become resident.
     pub capacity_waiting: Option<u64>,
+    /// The cells resident on the Node now.
+    pub residents: Option<BTreeSet<String>>,
 }
 
 /// Decodes celld's `GET /state` answer.
@@ -784,6 +787,7 @@ fn parse_state(body: &[u8]) -> serde_json::Result<NodeState> {
         restoring: Option<u64>,
         activating: Option<u64>,
         capacity_waiting: Option<u64>,
+        residents: Option<BTreeSet<String>>,
     }
     let snapshot: Snapshot = serde_json::from_slice(body)?;
     let load = snapshot.node_load;
@@ -804,6 +808,7 @@ fn parse_state(body: &[u8]) -> serde_json::Result<NodeState> {
         restoring: snapshot.restoring,
         activating: snapshot.activating,
         capacity_waiting: snapshot.capacity_waiting,
+        residents: snapshot.residents,
     })
 }
 
@@ -896,9 +901,10 @@ impl Node {
             })
     }
 
-    /// The Node's paged cells and their hydration, read from its own lines.
-    pub fn hydration(&self) -> Vec<CellHydration> {
-        self.hydration.view()
+    /// The Node's paged cells and their hydration, read from its own lines
+    /// and checked against its `residents` when its state reads.
+    pub fn hydration(&self, residents: Option<&BTreeSet<String>>) -> Vec<CellHydration> {
+        self.hydration.view(residents)
     }
 
     /// Records that organismd starts this exited Node's replacement after
@@ -1322,6 +1328,7 @@ mod tests {
         assert_eq!(state.restoring, Some(2));
         assert_eq!(state.activating, Some(1));
         assert_eq!(state.capacity_waiting, Some(4));
+        assert_eq!(state.residents, Some(BTreeSet::from(["a".to_string()])));
     }
 
     /// An older or partial `GET /state` still reads, without the figures it
@@ -1341,6 +1348,7 @@ mod tests {
         assert_eq!(state.restoring, None);
         assert_eq!(state.activating, None);
         assert_eq!(state.capacity_waiting, None);
+        assert_eq!(state.residents, None);
         assert!(parse_state(b"not json").is_err());
     }
 

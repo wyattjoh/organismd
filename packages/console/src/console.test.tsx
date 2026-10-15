@@ -139,8 +139,8 @@ test("the App overview shows the computed memory share, not only that it is auto
     text(renderToStaticMarkup(<AppFacts app={status} />)).match(
       /Memory per Node (.*) Placement/,
     )?.[1];
-  expect(memory(app(undefined, [node(undefined, 1365)]))).toBe("1365 MB (automatic share)");
-  expect(memory(app(512, [node(undefined, 512)]))).toBe("512 MB");
+  expect(memory(app(undefined, [node(undefined, 1365)]))).toBe("1365 MiB (automatic share)");
+  expect(memory(app(512, [node(undefined, 512)]))).toBe("512 MiB");
   expect(memory(app(undefined, []))).toBe("Automatic share");
 });
 
@@ -171,7 +171,7 @@ test("the Apps table shows each App's memory as its highest Node's percent of ce
     ),
   );
   expect(shown).toEqual([
-    "blog Healthy v1 2 / 2 healthy 40% 512 MB",
+    "blog Healthy v1 2 / 2 healthy 40% 512 MiB",
     "shop Healthy v1 1 / 1 healthy 90% auto",
     "idle Healthy v1 1 / 1 healthy — auto",
     "jobs Healthy v1 1 / 1 healthy 25% auto",

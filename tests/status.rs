@@ -207,18 +207,21 @@ export default {
 }
 
 /// Creates App `shop` paging every restore, fills its database with about
-/// 4 MiB, then Rolls it with `CELLD_LTX_HYDRATE_MBPS` at `rate`, so its new
-/// Node, with an empty data directory, restores the database paged once
-/// the first request after the Roll reaches it. Returns the new Node's
-/// view once it lists the cell's hydration.
-fn roll_into_a_paged_restore(daemon: &Daemon, rate: &str) -> Value {
+/// `fill` MiB, then Rolls it with `CELLD_LTX_HYDRATE_MBPS` at `rate` and the
+/// rest of `env`, so its new Node, with an empty data directory, restores
+/// the database paged once the first request after the Roll reaches it.
+/// Returns the new Node's view once it lists the cell's hydration.
+fn roll_into_a_paged_restore(daemon: &Daemon, fill: u64, rate: &str, env: Value) -> Value {
     let paged = json!({ "CELLD_LTX_PAGED_MIN_MB": "0" });
     daemon.create_app_with(json!({ "name": "shop", "env": paged }));
     daemon.commit_artifact("shop", filler());
-    let (code, body) = daemon.app_get("shop", "/?fill=4");
-    assert_eq!((code, body.as_str()), (200, "16"));
+    let rows = (fill * 4).to_string();
+    let (code, body) = daemon.app_get("shop", &format!("/?fill={fill}"));
+    assert_eq!((code, body.as_str()), (200, rows.as_str()));
 
-    let env = json!({ "CELLD_LTX_PAGED_MIN_MB": "0", "CELLD_LTX_HYDRATE_MBPS": rate });
+    let mut env = env;
+    env["CELLD_LTX_PAGED_MIN_MB"] = json!("0");
+    env["CELLD_LTX_HYDRATE_MBPS"] = json!(rate);
     let (code, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "env": env })));
     assert_eq!(code, 200, "{body}\n{}", daemon.logs());
     // celld pages a restore only once its Fleet sampler has seen every
@@ -233,7 +236,7 @@ fn roll_into_a_paged_restore(daemon: &Daemon, rate: &str) -> Value {
             .then_some(())
     });
     let (code, body) = daemon.app_get("shop", "/");
-    assert_eq!((code, body.as_str()), (200, "16"));
+    assert_eq!((code, body.as_str()), (200, rows.as_str()));
     wait_until("the new Node to list its hydration", NODE_TIMEOUT, || {
         let status = status(daemon);
         let node = app(&status, "shop")["nodes"][0].clone();
@@ -250,7 +253,7 @@ fn a_paged_restore_reports_its_hydration_until_it_completes() {
 
     // At 1 MiB/s each 1 MiB step waits a second, so 4 MiB hydrate for a
     // few seconds.
-    let node = roll_into_a_paged_restore(&daemon, "1");
+    let node = roll_into_a_paged_restore(&daemon, 4, "1", json!({}));
     let cell = &node["celld"]["hydration"][0];
     assert_eq!(cell["status"], "hydrating", "{node}");
     assert!(cell["cell"].is_string(), "{node}");
@@ -279,6 +282,29 @@ fn a_paged_restore_reports_its_hydration_until_it_completes() {
 }
 
 #[test]
+fn a_cell_evicted_while_hydrating_reports_it_closed() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+
+    // 16 MiB at 1 MiB/s hydrate for about 16 seconds, while celld evicts a
+    // cell idle for a second within a sample or two.
+    let idle = json!({ "CELLD_IDLE_EVICT_S": "1" });
+    let node = roll_into_a_paged_restore(&daemon, 16, "1", idle);
+    let cell = node["celld"]["hydration"][0]["cell"].clone();
+
+    let closed = wait_until("the evicted cell to close", NODE_TIMEOUT, || {
+        let status = status(&daemon);
+        let closed = app(&status, "shop")["nodes"][0]["celld"]["hydration"][0].clone();
+        (closed["status"] == "closed").then_some(closed)
+    });
+    assert_eq!(closed["cell"], cell, "{closed}");
+    assert_eq!(closed["completed"], Value::Null, "{closed}");
+    // celld deleted the paged file with the activation.
+    assert_eq!(closed["loadedRatio"], Value::Null, "{closed}");
+}
+
+#[test]
 fn a_paged_restore_without_hydration_reports_it_disabled() {
     const TOKEN: &str = "test-status-hydration-token";
     let harness = Harness::start();
@@ -291,7 +317,7 @@ fn a_paged_restore_without_hydration_reports_it_disabled() {
         },
     );
 
-    let node = roll_into_a_paged_restore(&daemon, "0");
+    let node = roll_into_a_paged_restore(&daemon, 4, "0", json!({}));
     let cell = &node["celld"]["hydration"][0];
     assert_eq!(cell["status"], "disabled", "{node}");
     assert_eq!(cell["rateMbps"], 0, "{node}");

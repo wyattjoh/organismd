@@ -68,7 +68,7 @@ const pagedCell = (cell: string, agoMs: number, overrides: Record<string, unknow
 
 /**
  * Each `blog-91be` Node's paged cells, one of every hydration status, the
- * disabled and stopped ones warning.
+ * disabled and stopped ones warning and the closed one not.
  */
 const blogHydration = [
   [
@@ -82,7 +82,10 @@ const blogHydration = [
     }),
   ],
   [pagedCell("D1:posts", 3 * 3_600_000, { status: "disabled", rateMbps: 0, loadedRatio: 0.08 })],
-  [pagedCell("D1:posts", 12 * 60_000, { status: "stopped", loadedRatio: null })],
+  [
+    pagedCell("D1:posts", 12 * 60_000, { status: "stopped", loadedRatio: null }),
+    pagedCell("D1:media", 111 * 60_000, { status: "closed", loadedRatio: null }),
+  ],
 ];
 
 const SECRETS = "__ORGANISM_SECRET_NAMES";

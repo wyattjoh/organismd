@@ -386,7 +386,7 @@ export const AppsTable = ({
             {shedding && <Tag tone="red">Shedding: {shedding}</Tag>}
           </span>
           <span role="cell" className="flex items-center px-5 text-white/60 tabular-nums">
-            {app.memoryMb ? `${app.memoryMb} MB` : "auto"}
+            {app.memoryMb ? `${app.memoryMb} MiB` : "auto"}
           </span>
         </button>
       );
@@ -469,9 +469,9 @@ const AppOverview = ({ app }: { app: AppStatus }) => {
  * Node started with.
  */
 const memoryPerNode = (app: AppStatus): string => {
-  if (app.memoryMb) return `${app.memoryMb} MB`;
+  if (app.memoryMb) return `${app.memoryMb} MiB`;
   const share = app.nodes[0]?.memoryMb;
-  return share ? `${share} MB (automatic share)` : "Automatic share";
+  return share ? `${share} MiB (automatic share)` : "Automatic share";
 };
 
 /**

@@ -1,9 +1,10 @@
 //! A Node's paged restores and their background hydration, read from
 //! celld's own lines: celld 0.6.0 reports neither in `GET /state`, and logs
-//! only a paged restore's start and plan, its completion, and why it
-//! stopped (ADR 0001: stock celld only).
+//! only a paged restore's start and plan, its completion, why it stopped,
+//! and an eviction; `GET /state`'s residents tell of any other departure
+//! (ADR 0001: stock celld only).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -24,6 +25,11 @@ const DEFAULT_RATE_MBPS: u64 = 16;
 /// may lower that.
 const MAX_CELLS: usize = 64;
 
+/// How long after its restore a paged cell may still be activating, so not
+/// yet among `GET /state`'s residents: celld logs the restore partway
+/// through the activation.
+const RESIDENCY_GRACE_MS: u64 = 60_000;
+
 /// The target celld's restore and hydration lines carry.
 const TARGET: &str = "celld::ltx_repl: ";
 
@@ -37,6 +43,9 @@ pub enum State {
     Disabled,
     /// celld gave up hydrating it, or couldn't open it to start.
     Stopped,
+    /// No longer resident before it held its whole cut: celld cancels the
+    /// fill without a line and deletes the paged file.
+    Closed,
 }
 
 /// celld's summary of a cell that holds its whole cut.
@@ -71,6 +80,19 @@ pub struct CellHydration {
     /// for a name that would leave the watch directory.
     #[serde(skip)]
     file: Option<PathBuf>,
+    /// The epoch the cell restored at, which its eviction names.
+    #[serde(skip)]
+    epoch: Option<u64>,
+}
+
+impl CellHydration {
+    /// Marks a cell that left the Node closed, unless its fill had already
+    /// ended.
+    fn close(&mut self) {
+        if matches!(self.status, State::Hydrating | State::Disabled) {
+            self.status = State::Closed;
+        }
+    }
 }
 
 /// The paged cells of one Node process. A new Node, a Roll's or a crash
@@ -154,6 +176,7 @@ impl Hydration {
                         completed: None,
                         loaded_ratio: None,
                         file: number("to").and_then(|epoch| self.file(cell, epoch)),
+                        epoch: number("to"),
                     },
                 );
             }
@@ -182,13 +205,38 @@ impl Hydration {
                     entry.status = State::Stopped;
                 }
             }
+            (Level::Info, Some("eviction_durability_barrier")) => {
+                if let Some(entry) = cells.get_mut(cell)
+                    && entry.epoch.is_some()
+                    && entry.epoch == number("epoch")
+                {
+                    entry.close();
+                }
+            }
             _ => {}
         }
     }
 
     /// Every paged cell, by name, with how much of its file is loaded now.
-    pub fn view(&self) -> Vec<CellHydration> {
-        let mut cells: Vec<CellHydration> = self.cells.lock().unwrap().values().cloned().collect();
+    /// A cell still filling that isn't among the Node's `residents` from
+    /// `GET /state`, once its activation has had time to finish, is closed:
+    /// celld cancels a fill without a line when a cell leaves other than by
+    /// eviction.
+    pub fn view(&self, residents: Option<&BTreeSet<String>>) -> Vec<CellHydration> {
+        self.view_at(residents, now_ms())
+    }
+
+    fn view_at(&self, residents: Option<&BTreeSet<String>>, now: u64) -> Vec<CellHydration> {
+        let mut cells = self.cells.lock().unwrap();
+        if let Some(residents) = residents {
+            for cell in cells.values_mut() {
+                let activated = now.saturating_sub(cell.started_at) > RESIDENCY_GRACE_MS;
+                if activated && !residents.contains(&cell.cell) {
+                    cell.close();
+                }
+            }
+        }
+        let mut cells: Vec<CellHydration> = cells.values().cloned().collect();
         for cell in &mut cells {
             cell.loaded_ratio = cell.file.as_deref().and_then(loaded_ratio);
         }
@@ -267,6 +315,7 @@ mod tests {
     const PLAN: &str = r#"2026-10-15T18:00:00.200000Z  INFO celld::ltx_repl: computed restore plan event="restore_plan" cell="do:shop/Filler/7f3a" epoch=0 to=1 objects=3 bytes=4200000 levels=L0:3 total_us=900 source_lookup_us=10 plan_us=20 map_us=30 download_us=0 apply_us=0 paged=true db_open_us=5"#;
     const DONE: &str = r#"2026-10-15T18:00:04.000000Z  INFO celld::ltx_repl: paged cell holds its whole cut event="paged_hydrated" cell="do:shop/Filler/7f3a" epoch=1 pages=1030 faults=12 steps=5 elapsed_ms=4100"#;
     const STOPPED: &str = r#"2026-10-15T18:00:02.000000Z  WARN celld::ltx_repl: paged hydration stopped cell="do:shop/Filler/7f3a" epoch=1 error=disk I/O error cell="other""#;
+    const EVICTED: &str = r#"2026-10-15T18:00:03.000000Z  INFO celld::ltx_repl: final durability barrier passed event="eviction_durability_barrier" cell="do:shop/Filler/7f3a" epoch=1 artifact=L0Chain elapsed_ms=40"#;
 
     /// A watch directory with no cell files in it.
     const NO_WATCH: &str = "/nonexistent";
@@ -278,7 +327,7 @@ mod tests {
     }
 
     fn only(hydration: &Hydration) -> CellHydration {
-        let view = hydration.view();
+        let view = hydration.view(None);
         assert_eq!(view.len(), 1, "{view:?}");
         view[0].clone()
     }
@@ -351,11 +400,53 @@ mod tests {
         );
         hydration.read(&START.replace("celld::ltx_repl", "celld::other"));
         hydration.read(&DONE.replace("INFO", "DEBUG"));
-        assert_eq!(hydration.view(), vec![]);
+        assert_eq!(hydration.view(None), vec![]);
         // A completion or stop for a cell it never saw restore is ignored.
         hydration.read(DONE);
         hydration.read(STOPPED);
-        assert_eq!(hydration.view(), vec![]);
+        assert_eq!(hydration.view(None), vec![]);
+    }
+
+    #[test]
+    fn a_cell_evicted_while_hydrating_is_closed() {
+        let hydration = Hydration::new(&env(None), Path::new(NO_WATCH));
+        hydration.read(START);
+        // An eviction of the cell's earlier epoch leaves it hydrating.
+        hydration.read(&EVICTED.replace("epoch=1", "epoch=0"));
+        assert_eq!(only(&hydration).status, State::Hydrating);
+        hydration.read(EVICTED);
+        assert_eq!(only(&hydration).status, State::Closed);
+
+        // A cell that finished hydrating keeps its summary.
+        let hydration = Hydration::new(&env(None), Path::new(NO_WATCH));
+        hydration.read(START);
+        hydration.read(DONE);
+        hydration.read(EVICTED);
+        assert_eq!(only(&hydration).status, State::Complete);
+    }
+
+    #[test]
+    fn a_hydrating_cell_the_node_no_longer_holds_is_closed() {
+        let hydration = Hydration::new(&env(None), Path::new(NO_WATCH));
+        hydration.read(START);
+        let started_at = only(&hydration).started_at;
+        let resident = BTreeSet::from(["do:shop/Filler/7f3a".to_string()]);
+        let gone = BTreeSet::from(["do:shop/Other/1".to_string()]);
+        let status = |residents, now| {
+            let view = hydration.view_at(residents, now);
+            assert_eq!(view.len(), 1, "{view:?}");
+            view[0].status
+        };
+
+        let later = started_at + RESIDENCY_GRACE_MS + 1;
+        assert_eq!(status(Some(&resident), later), State::Hydrating);
+        // Unread residents say nothing.
+        assert_eq!(status(None, later), State::Hydrating);
+        // A restore still activating isn't resident yet.
+        assert_eq!(status(Some(&gone), started_at + 1_000), State::Hydrating);
+        assert_eq!(status(Some(&gone), later), State::Closed);
+        // Closed stays closed when the state can't be read.
+        assert_eq!(status(None, later), State::Closed);
     }
 
     #[test]
@@ -409,7 +500,7 @@ mod tests {
         for n in 0..=MAX_CELLS {
             hydration.read(&START.replace("7f3a", &format!("{n:04}")));
         }
-        let view = hydration.view();
+        let view = hydration.view(None);
         assert_eq!(view.len(), MAX_CELLS);
         assert!(
             view.iter()

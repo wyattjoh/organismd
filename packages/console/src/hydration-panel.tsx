@@ -11,15 +11,10 @@ const STATUS: Record<HydrationStatus, { tone: Tone; label: string }> = {
   complete: { tone: "green", label: "Complete" },
   disabled: { tone: "neutral", label: "Disabled" },
   stopped: { tone: "red", label: "Stopped" },
+  closed: { tone: "neutral", label: "Closed" },
 };
 
 const cellClass = "flex items-center bg-raise px-3 py-2";
-
-/**
- * Time since the restore started, or celld's own fill time once complete.
- */
-const elapsedSeconds = (cell: CellHydration, now: number) =>
-  (cell.completed ? cell.completed.elapsedMs : now - cell.startedAt) / 1000;
 
 /**
  * How long a fill may run before it looks stuck.
@@ -29,11 +24,13 @@ const SLOW_HYDRATION_MS = 15 * 60_000;
 /**
  * Why a cell needs a look, if it does: a fill running long, hydration off
  * with most of the cell still in the bucket, or a fill celld gave up on.
+ * celld logs no fill start and fills one cell at a time per Node, so a
+ * fill's time runs from its restore and counts the wait behind the others.
  */
 const warning = (cell: CellHydration, now: number): string | null => {
   if (cell.status === "stopped") return "Hydration stopped";
   if (cell.status === "hydrating" && now - cell.startedAt > SLOW_HYDRATION_MS)
-    return "Hydrating longer than 15 minutes";
+    return "Hydrating longer than 15 minutes since its restore, including any wait behind other fills on the Node";
   if (cell.status === "disabled" && cell.loadedRatio != null && cell.loadedRatio < 0.5)
     return "Hydration off with under 50% loaded";
   return null;
@@ -87,7 +84,7 @@ export const HydrationPanel = ({
                   {cell.loadedRatio == null ? "—" : `${Math.round(cell.loadedRatio * 100)}%`}
                 </span>
                 <span role="cell" className={cellClass}>
-                  {duration(elapsedSeconds(cell, now))}
+                  {duration((now - cell.startedAt) / 1000)}
                 </span>
                 <span role="cell" className={cellClass}>
                   {cell.rateMbps === 0 ? "off" : `${cell.rateMbps} MiB/s`}
@@ -96,8 +93,8 @@ export const HydrationPanel = ({
               {cell.completed && (
                 <div role="row" className="contents">
                   <span role="cell" className={cn(cellClass, "col-span-7 text-white/40")}>
-                    {cell.completed.pages} pages · {cell.completed.faults} faults ·{" "}
-                    {cell.completed.steps} steps
+                    Filled in {duration(cell.completed.elapsedMs / 1000)} · {cell.completed.pages}{" "}
+                    pages · {cell.completed.faults} faults · {cell.completed.steps} steps
                   </span>
                 </div>
               )}

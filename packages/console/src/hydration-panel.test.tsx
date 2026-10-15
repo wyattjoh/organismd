@@ -36,7 +36,7 @@ test("a hydrating cell shows its size, objects, status, time since its restore a
   expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Hydrating 31% 2m 5s 16 MiB/s");
 });
 
-test("a complete cell shows celld's elapsed time and its summary", () => {
+test("a complete cell shows the time since its restore and its summary with celld's fill time", () => {
   const shown = rows([
     cell({
       status: "complete",
@@ -47,8 +47,16 @@ test("a complete cell shows celld's elapsed time and its summary", () => {
       startedAt: NOW - 3_600_000,
     }),
   ]);
-  expect(shown).toContain("Filler:2357e3df 600 MiB 12 Complete 100% 18m 30s 16 MiB/s");
-  expect(shown).toContain("344471 pages · 1204 faults · 1346 steps");
+  expect(shown).toContain("Filler:2357e3df 600 MiB 12 Complete 100% 1h 0m 16 MiB/s");
+  expect(shown).toContain("Filled in 18m 30s · 344471 pages · 1204 faults · 1346 steps");
+  expect(shown).not.toMatch(/stopped|longer than|under 50%/i);
+});
+
+test("a cell closed before its fill finished shows it closed without a warning", () => {
+  const shown = rows([
+    cell({ status: "closed", startedAt: NOW - 111 * 60_000, loadedRatio: null }),
+  ]);
+  expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Closed — 1h 51m 16 MiB/s");
   expect(shown).not.toMatch(/stopped|longer than|under 50%/i);
 });
 
@@ -70,7 +78,11 @@ test("a cell hydrating longer than 15 minutes warns", () => {
   expect(rows([cell({ startedAt: NOW - 14 * 60_000 })])).not.toContain("longer than");
   const shown = rows([cell({ startedAt: NOW - 16 * 60_000 })]);
   expect(shown).toContain("Hydrating 31% 16m 0s 16 MiB/s");
-  expect(shown).toContain("Hydrating longer than 15 minutes");
+  // celld logs no fill start, so the clock runs from the restore and counts
+  // a wait behind the Node's other fills.
+  expect(shown).toContain(
+    "Hydrating longer than 15 minutes since its restore, including any wait behind other fills on the Node",
+  );
 });
 
 test("a disabled cell under half loaded warns", () => {
@@ -107,5 +119,5 @@ test("the status Schema keeps each cell's hydration, and an older organismd deco
     (app) => app.name === "blog-91be",
   );
   const statuses = blog?.nodes.flatMap((node) => node.celld?.hydration ?? []).map((c) => c.status);
-  expect(statuses?.toSorted()).toEqual(["complete", "disabled", "hydrating", "stopped"]);
+  expect(statuses?.toSorted()).toEqual(["closed", "complete", "disabled", "hydrating", "stopped"]);
 });

@@ -159,11 +159,11 @@ async fn report(node: &Node) -> CelldView {
             capacity_waiting: state.capacity_waiting,
             version: state.version,
             error: None,
-            hydration: node.hydration(),
+            hydration: node.hydration(state.residents.as_ref()),
         },
         Err(error) => CelldView {
             error: Some(format!("{error:#}")),
-            hydration: node.hydration(),
+            hydration: node.hydration(None),
             ..CelldView::default()
         },
     }
