@@ -16,7 +16,16 @@ import {
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
-import { bytes, cpu, duration, ofCeiling, version } from "./format.ts";
+import {
+  bytes,
+  ceilingBytes,
+  cpu,
+  duration,
+  ofCeiling,
+  percent,
+  shareOfCeiling,
+  version,
+} from "./format.ts";
 import {
   appHealth,
   healthyNodes,
@@ -245,6 +254,8 @@ type SortableColumn = { label: string; sort: AppSort | null; onSort: () => void 
 const appColumns =
   "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(260px,1.2fr)_minmax(100px,0.6fr)]";
 
+const headerClass = "flex items-center px-5 text-[14px] text-white/50 text-etched";
+
 const TableFrame = ({
   label,
   columns,
@@ -262,11 +273,7 @@ const TableFrame = ({
         {head.map((column) => {
           if (typeof column === "string") {
             return (
-              <span
-                key={column}
-                role="columnheader"
-                className="flex items-center px-5 text-[14px] text-white/50 text-etched"
-              >
+              <span key={column} role="columnheader" className={headerClass}>
                 {column}
               </span>
             );
@@ -277,7 +284,7 @@ const TableFrame = ({
               key={column.label}
               role="columnheader"
               aria-sort={column.sort ?? undefined}
-              className="flex items-center px-5 text-[14px] text-white/50 text-etched"
+              className={headerClass}
             >
               <button
                 type="button"
@@ -302,9 +309,8 @@ const TableFrame = ({
  */
 export const memoryUse = (app: AppStatus): number | null =>
   app.nodes.reduce<number | null>((highest, node) => {
-    const inUse = node.celld?.inUseBytes;
-    if (inUse === null || inUse === undefined || !node.memoryMb) return highest;
-    const share = inUse / (node.memoryMb * 1024 * 1024);
+    const share = shareOfCeiling(node.celld?.inUseBytes, node.memoryMb);
+    if (share === null) return highest;
     return highest === null || share > highest ? share : highest;
   }, null);
 
@@ -324,6 +330,22 @@ const sortApps = (apps: readonly AppStatus[], sort: AppSort | null): readonly Ap
 };
 
 /**
+ * celld's memory pressure and shedding as tags, or nothing for a calm Node.
+ */
+const PressureTags = ({
+  pressured,
+  shedding,
+}: {
+  pressured: boolean | null | undefined;
+  shedding: string | null | undefined;
+}) => (
+  <>
+    {pressured && <Tag tone="amber">Pressured</Tag>}
+    {shedding && <Tag tone="red">Shedding: {shedding}</Tag>}
+  </>
+);
+
+/**
  * The Apps table: each App's health, Version, Nodes and memory use, flagged
  * when any of its Nodes is pressured or shedding.
  */
@@ -335,7 +357,7 @@ export const AppsTable = ({
 }: {
   apps: readonly AppStatus[];
   sort: AppSort | null;
-  onSort: (sort: AppSort | null) => void;
+  onSort: (sort: AppSort) => void;
   onSelect: (app: string) => void;
 }) => (
   <TableFrame
@@ -352,7 +374,6 @@ export const AppsTable = ({
   >
     {sortApps(apps, sort).map((app) => {
       const health = HEALTH[appHealth(app)];
-      const use = memoryUse(app);
       const pressured = app.nodes.some((node) => node.celld?.pressured);
       const shedding = app.nodes.find((node) => node.celld?.shedding)?.celld?.shedding;
       return (
@@ -381,9 +402,8 @@ export const AppsTable = ({
             <span className="text-white/50">/ {app.nodes.length} healthy</span>
           </span>
           <span role="cell" className="flex items-center gap-2 px-5 tabular-nums">
-            {use === null ? "—" : `${Math.round(use * 100)}%`}
-            {pressured && <Tag tone="amber">Pressured</Tag>}
-            {shedding && <Tag tone="red">Shedding: {shedding}</Tag>}
+            {percent(memoryUse(app))}
+            <PressureTags pressured={pressured} shedding={shedding} />
           </span>
           <span role="cell" className="flex items-center px-5 text-white/60 tabular-nums">
             {app.memoryMb ? `${app.memoryMb} MiB` : "auto"}
@@ -503,15 +523,14 @@ export const NodeCard = ({ node }: { node: NodeView }) => {
         <StatusDot tone={health.tone} />
         <span className="font-[550]">{node.name}</span>
         <span className="ml-auto flex items-center gap-2">
-          {celld?.pressured && <Tag tone="amber">Pressured</Tag>}
-          {celld?.shedding && <Tag tone="red">Shedding: {celld.shedding}</Tag>}
+          <PressureTags pressured={celld?.pressured} shedding={celld?.shedding} />
           <Tag tone={health.tone}>{health.label}</Tag>
         </span>
       </div>
       <div className="grid grid-cols-3 gap-px overflow-hidden rounded-[8px] bg-black/40 text-[12px]">
         {[
           ["Uptime", duration(node.uptimeSeconds)],
-          ["Ceiling", node.memoryMb ? bytes(node.memoryMb * 1024 * 1024) : "—"],
+          ["Ceiling", bytes(ceilingBytes(node.memoryMb))],
           ["CPU", cpu(celld?.cpuPercent)],
           ["In use", ofCeiling(celld?.inUseBytes, node.memoryMb)],
           ["RSS", ofCeiling(celld?.rssBytes, node.memoryMb)],

@@ -8,6 +8,30 @@ export const bytes = (value: number | null | undefined): string => {
 };
 
 /**
+ * Formats a fraction as a whole percent, such as `75%`, or `—` without one.
+ */
+export const percent = (ratio: number | null | undefined): string =>
+  ratio === null || ratio === undefined ? "—" : `${Math.round(ratio * 100)}%`;
+
+/**
+ * A memory ceiling given in MiB, as bytes, or `null` without one.
+ */
+export const ceilingBytes = (ceilingMb: number | null | undefined): number | null =>
+  ceilingMb ? ceilingMb * 1024 * 1024 : null;
+
+/**
+ * A byte count as a fraction of a memory ceiling given in MiB, or `null`
+ * when either is missing.
+ */
+export const shareOfCeiling = (
+  value: number | null | undefined,
+  ceilingMb: number | null | undefined,
+): number | null => {
+  const ceiling = ceilingBytes(ceilingMb);
+  return value === null || value === undefined || ceiling === null ? null : value / ceiling;
+};
+
+/**
  * Formats a byte count with its share of a memory ceiling given in MiB, such
  * as `768 MiB · 75%`, or just the bytes without a ceiling.
  */
@@ -15,8 +39,8 @@ export const ofCeiling = (
   value: number | null | undefined,
   ceilingMb: number | null | undefined,
 ): string => {
-  if (value === null || value === undefined || !ceilingMb) return bytes(value);
-  return `${bytes(value)} · ${Math.round((value / (ceilingMb * 1024 * 1024)) * 100)}%`;
+  const share = shareOfCeiling(value, ceilingMb);
+  return share === null ? bytes(value) : `${bytes(value)} · ${percent(share)}`;
 };
 
 /**

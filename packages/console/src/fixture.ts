@@ -2,10 +2,10 @@
 // console must render. It keeps the private fields (`env`, `owner`,
 // `managedBy`) the real daemon returns, so the Worker's redaction is exercised.
 import type { CommittedWorkers } from "./config.ts";
-import type { WorkerRole } from "./status.ts";
+import type { CellHydration, WorkerRole } from "./status.ts";
 import type { LogLine } from "./messages.ts";
 
-const MB = 1024 * 1024;
+const MiB = 1024 * 1024;
 
 const node = (
   app: string,
@@ -32,8 +32,8 @@ const node = (
     : {
         celld: {
           ownedCells: 120 + index * 37,
-          rssBytes: (180 + index * 41) * MB,
-          inUseBytes: (150 + index * 35) * MB,
+          rssBytes: (180 + index * 41) * MiB,
+          inUseBytes: (150 + index * 35) * MiB,
           cpuPercent: 2.4 + index * 1.3,
           pressured: false,
           memoryHeadroom: true,
@@ -51,15 +51,19 @@ const node = (
 });
 
 /**
- * A paged D1 cell of `blog-91be`'s, restored `agoMs` before the fixture
+ * A paged cell of `blog-91be`'s, restored `agoMs` before the fixture
  * loads.
  */
-const pagedCell = (cell: string, agoMs: number, overrides: Record<string, unknown>) => ({
+const pagedCell = (
+  cell: string,
+  agoMs: number,
+  overrides: Partial<CellHydration>,
+): CellHydration => ({
   cell,
   status: "hydrating",
   startedAt: Date.now() - agoMs,
   restoreObjects: 1785,
-  restoreBytes: 7.9 * 1024 * MB,
+  restoreBytes: 7.9 * 1024 * MiB,
   rateMbps: 4,
   completed: null,
   loadedRatio: 0.21,
@@ -72,19 +76,25 @@ const pagedCell = (cell: string, agoMs: number, overrides: Record<string, unknow
  */
 const blogHydration = [
   [
-    pagedCell("D1:posts", 6 * 60_000, {}),
-    pagedCell("D1:comments", 40 * 60_000, {
+    pagedCell("do:blog-91be/Posts/4e1a", 6 * 60_000, {}),
+    pagedCell("do:blog-91be/Comments/9c07", 40 * 60_000, {
       status: "complete",
       restoreObjects: 212,
-      restoreBytes: 640 * MB,
+      restoreBytes: 640 * MiB,
       completed: { pages: 344_471, faults: 1_204, steps: 1_346, elapsedMs: 1_110_000 },
       loadedRatio: 1,
     }),
   ],
-  [pagedCell("D1:posts", 3 * 3_600_000, { status: "disabled", rateMbps: 0, loadedRatio: 0.08 })],
   [
-    pagedCell("D1:posts", 12 * 60_000, { status: "stopped", loadedRatio: null }),
-    pagedCell("D1:media", 111 * 60_000, { status: "closed", loadedRatio: null }),
+    pagedCell("do:blog-91be/Posts/4e1a", 3 * 3_600_000, {
+      status: "disabled",
+      rateMbps: 0,
+      loadedRatio: 0.08,
+    }),
+  ],
+  [
+    pagedCell("do:blog-91be/Posts/4e1a", 12 * 60_000, { status: "stopped", loadedRatio: null }),
+    pagedCell("do:blog-91be/Media/22b8", 111 * 60_000, { status: "closed", loadedRatio: null }),
   ],
 ];
 
@@ -480,8 +490,8 @@ export const fixtureStatus = {
           { restarts: 1, memoryMb: 1_365 },
           {
             ownedCells: 902,
-            rssBytes: 1_410 * MB,
-            inUseBytes: 1_380 * MB,
+            rssBytes: 1_410 * MiB,
+            inUseBytes: 1_380 * MiB,
             cpuPercent: 186.4,
             pressured: true,
             memoryHeadroom: false,

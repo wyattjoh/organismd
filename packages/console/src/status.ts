@@ -11,8 +11,8 @@ const optionalFigure = <S extends Schema.Top>(schema: S) =>
 
 /**
  * Where a paged cell's background hydration stands: still filling, holding
- * its whole cut, off for the Node (`CELLD_LTX_HYDRATE_MBPS` `0`), or given
- * up by celld.
+ * its whole cut, off for the Node (`CELLD_LTX_HYDRATE_MBPS` `0`), given up
+ * by celld, or closed with the cell before its fill finished.
  */
 export const HydrationStatus = Schema.Literals([
   "hydrating",
@@ -49,7 +49,7 @@ export const CellHydration = Schema.Struct({
       elapsedMs: Schema.Number,
     }),
   ),
-  loadedRatio: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  loadedRatio: optionalFigure(Schema.Number),
 });
 
 /**

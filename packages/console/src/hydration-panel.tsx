@@ -1,8 +1,8 @@
-// A Node's D1 hydration: each cell it restored paged, how big the restore
+// A Node's cell hydration: each cell it restored paged, how big the restore
 // was, how much of it is loaded, and where celld's background fill of it
 // stands.
 import { Fragment } from "react";
-import { bytes, duration } from "./format.ts";
+import { bytes, duration, percent } from "./format.ts";
 import type { CellHydration, HydrationStatus } from "./status.ts";
 import { cn, Tag, type Tone } from "./ui/ui.tsx";
 
@@ -22,17 +22,22 @@ const cellClass = "flex items-center bg-raise px-3 py-2";
 const SLOW_HYDRATION_MS = 15 * 60_000;
 
 /**
+ * The loaded share under which a cell with hydration off warns.
+ */
+const LOW_LOADED_RATIO = 0.5;
+
+/**
  * Why a cell needs a look, if it does: a fill running long, hydration off
  * with most of the cell still in the bucket, or a fill celld gave up on.
  * celld logs no fill start and fills one cell at a time per Node, so a
  * fill's time runs from its restore and counts the wait behind the others.
  */
-const warning = (cell: CellHydration, now: number): string | null => {
+const warning = (cell: CellHydration, sinceRestore: number): string | null => {
   if (cell.status === "stopped") return "Hydration stopped";
-  if (cell.status === "hydrating" && now - cell.startedAt > SLOW_HYDRATION_MS)
-    return "Hydrating longer than 15 minutes since its restore, including any wait behind other fills on the Node";
-  if (cell.status === "disabled" && cell.loadedRatio != null && cell.loadedRatio < 0.5)
-    return "Hydration off with under 50% loaded";
+  if (cell.status === "hydrating" && sinceRestore > SLOW_HYDRATION_MS)
+    return `Hydrating longer than ${SLOW_HYDRATION_MS / 60_000} minutes since its restore, including any wait behind other fills on the Node`;
+  if (cell.status === "disabled" && cell.loadedRatio != null && cell.loadedRatio < LOW_LOADED_RATIO)
+    return `Hydration off with under ${percent(LOW_LOADED_RATIO)} loaded`;
   return null;
 };
 
@@ -49,10 +54,10 @@ export const HydrationPanel = ({
   if (cells.length === 0) return null;
   return (
     <div className="flex flex-col gap-1.5 text-[12px]">
-      <span className="text-white/40">D1 hydration</span>
+      <span className="text-white/40">Cell hydration</span>
       <div
         role="table"
-        aria-label="D1 hydration"
+        aria-label="Cell hydration"
         className="grid grid-cols-[minmax(0,1.6fr)_repeat(6,minmax(0,1fr))] gap-px overflow-hidden rounded-[8px] bg-black/40"
       >
         <div role="row" className="contents">
@@ -64,7 +69,8 @@ export const HydrationPanel = ({
         </div>
         {cells.map((cell) => {
           const status = STATUS[cell.status];
-          const warned = warning(cell, now);
+          const sinceRestore = now - cell.startedAt;
+          const notice = warning(cell, sinceRestore);
           return (
             <Fragment key={cell.cell}>
               <div role="row" className="contents font-mono text-white/90">
@@ -81,10 +87,10 @@ export const HydrationPanel = ({
                   <Tag tone={status.tone}>{status.label}</Tag>
                 </span>
                 <span role="cell" className={cellClass}>
-                  {cell.loadedRatio == null ? "—" : `${Math.round(cell.loadedRatio * 100)}%`}
+                  {percent(cell.loadedRatio)}
                 </span>
                 <span role="cell" className={cellClass}>
-                  {duration((now - cell.startedAt) / 1000)}
+                  {duration(sinceRestore / 1000)}
                 </span>
                 <span role="cell" className={cellClass}>
                   {cell.rateMbps === 0 ? "off" : `${cell.rateMbps} MiB/s`}
@@ -98,10 +104,10 @@ export const HydrationPanel = ({
                   </span>
                 </div>
               )}
-              {warned && (
+              {notice && (
                 <div role="row" className="contents">
                   <span role="cell" className={cn(cellClass, "col-span-7 text-warn")}>
-                    {warned}
+                    {notice}
                   </span>
                 </div>
               )}

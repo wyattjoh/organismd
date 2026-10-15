@@ -31,7 +31,7 @@ const rows = (cells: CellHydration[]) =>
 
 test("a hydrating cell shows its size, objects, status, time since its restore and rate", () => {
   const shown = rows([cell({})]);
-  expect(shown).toContain("D1 hydration");
+  expect(shown).toContain("Cell hydration");
   expect(shown).toContain("Cell Size Objects Status Loaded Elapsed Rate");
   expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Hydrating 31% 2m 5s 16 MiB/s");
 });
