@@ -511,8 +511,49 @@ export const AppFacts = ({ app }: { app: AppStatus }) => (
 );
 
 /**
- * One Node: its health, memory against its ceiling, CPU, celld's pressure and
- * shedding, and the cells and requests still warming up.
+ * A memory bar's fill: red while celld sheds, amber while it's pressured.
+ */
+const memoryFill = (celld: NodeView["celld"]): string =>
+  celld?.shedding ? "bg-err" : celld?.pressured ? "bg-warn" : "bg-ok";
+
+/**
+ * A Node's in-use memory drawn over its RSS, each a meter against the Node's
+ * ceiling, or nothing without a ceiling or either figure. A meter stops at
+ * the ceiling; its text still says how far past it the Node is.
+ */
+const MemoryBar = ({ node }: { node: NodeView }) => {
+  const ceilingMb = node.memoryMb;
+  const ceiling = ceilingBytes(ceilingMb);
+  const fill = memoryFill(node.celld);
+  const figures = [
+    { label: "In use", value: node.celld?.inUseBytes, fill: cn("z-10", fill) },
+    { label: "RSS", value: node.celld?.rssBytes, fill: cn("opacity-30", fill) },
+  ].flatMap(({ value, ...figure }) =>
+    value === null || value === undefined ? [] : [{ ...figure, value }],
+  );
+  if (ceilingMb === null || ceiling === null || figures.length === 0) return null;
+  return (
+    <div className="relative h-1.5 overflow-hidden rounded-full bg-white/5">
+      {figures.map(({ label, value, fill }) => (
+        <div
+          key={label}
+          role="meter"
+          aria-label={label}
+          aria-valuemin={0}
+          aria-valuemax={ceilingMb}
+          aria-valuenow={Math.min(Math.round(value / (1024 * 1024)), ceilingMb)}
+          aria-valuetext={ofCeiling(value, ceilingMb)}
+          className={cn("absolute inset-y-0 left-0 rounded-full", fill)}
+          style={{ width: `${Math.min(value / ceiling, 1) * 100}%` }}
+        />
+      ))}
+    </div>
+  );
+};
+
+/**
+ * One Node: its health, memory against its ceiling as a bar and figures, CPU,
+ * celld's pressure and shedding, and the cells and requests still warming up.
  */
 export const NodeCard = ({ node }: { node: NodeView }) => {
   const health = NODE_HEALTH[nodeHealth(node)];
@@ -527,6 +568,7 @@ export const NodeCard = ({ node }: { node: NodeView }) => {
           <Tag tone={health.tone}>{health.label}</Tag>
         </span>
       </div>
+      <MemoryBar node={node} />
       <div className="grid grid-cols-3 gap-px overflow-hidden rounded-[8px] bg-black/40 text-[12px]">
         {[
           ["Uptime", duration(node.uptimeSeconds)],
