@@ -116,240 +116,241 @@ pkgs.testers.runNixOSTest {
     };
   };
   testScript = ''
-        import json
-        import shlex
-        import urllib.parse
-        import time
+    import json
+    import shlex
+    import urllib.parse
+    import time
 
-        start_all()
-        machine.wait_for_unit("multi-user.target")
-        machine.succeed("systemctl start fixture-store.service", timeout=160)
+    start_all()
+    machine.wait_for_unit("multi-user.target")
+    machine.succeed("systemctl start fixture-store.service", timeout=160)
 
-        with subtest("missing runtime environment file fails closed"):
-            machine.succeed("mv /run/fixtures/organism.env /run/fixtures/organism.env.saved")
-            machine.fail("systemctl start organism.service")
-            # Stopping cancels auto-restart and may unload the failed unit;
-            # no reset-failed is needed (or valid after it has been unloaded).
-            machine.succeed("systemctl stop organism.service")
-            machine.succeed("mv /run/fixtures/organism.env.saved /run/fixtures/organism.env")
+    with subtest("missing runtime environment file fails closed"):
+        machine.succeed("mv /run/fixtures/organism.env /run/fixtures/organism.env.saved")
+        machine.fail("systemctl start organism.service")
+        # Stopping cancels auto-restart and may unload the failed unit;
+        # no reset-failed is needed (or valid after it has been unloaded).
+        machine.succeed("systemctl stop organism.service")
+        machine.succeed("mv /run/fixtures/organism.env.saved /run/fixtures/organism.env")
 
-        with subtest("missing age credential fails closed"):
-            machine.succeed("mv /run/fixtures/identity /run/fixtures/identity.saved")
-            # Type=simple may report success before child credential setup fails.
-            # Assert the eventual specific systemd credential failure, not that race.
-            code, _ = machine.execute("systemctl start organism.service")
-            assert code in [0, 1], code
-            machine.wait_until_succeeds("test $(systemctl show -p ExecMainStatus --value organism.service) = 243", timeout=15)
-            machine.succeed("test ! -S /run/organism/organismd.sock")
-            machine.succeed("systemctl stop organism.service")
-            machine.succeed("mv /run/fixtures/identity.saved /run/fixtures/identity")
+    with subtest("missing age credential fails closed"):
+        machine.succeed("mv /run/fixtures/identity /run/fixtures/identity.saved")
+        # Type=simple may report success before child credential setup fails.
+        # Assert the eventual specific systemd credential failure, not that race.
+        code, _ = machine.execute("systemctl start organism.service")
+        assert code in [0, 1], code
+        machine.wait_until_succeeds("test $(systemctl show -p ExecMainStatus --value organism.service) = 243", timeout=15)
+        machine.succeed("test ! -S /run/organism/organismd.sock")
+        machine.succeed("systemctl stop organism.service")
+        machine.succeed("mv /run/fixtures/identity.saved /run/fixtures/identity")
 
-        machine.succeed("systemctl start organism.service")
-        socket = "/run/organism/organismd.sock"
-        def api(method, path, body=None, expected=200, headers=None):
-            args = ["curl", "--silent", "--show-error", "--max-time", "120", "--unix-socket", socket,
-                    "-X", method, "-H", "Content-Type: application/json", "-w", "\\n%{http_code}"]
-            for key, value in (headers or {}).items():
-                args += ["-H", key + ": " + value]
-            if body is not None:
-                args += ["--data-binary", json.dumps(body)]
-            args += ["http://localhost" + path]
-            output = machine.succeed(shlex.join(args), timeout=130)
-            payload, code = output.rsplit("\n", 1)
-            assert int(code) == expected, (code, payload)
-            return json.loads(payload) if payload else None
+    machine.succeed("systemctl start organism.service")
+    socket = "/run/organism/organismd.sock"
+    def api(method, path, body=None, expected=200, headers=None):
+        args = ["curl", "--silent", "--show-error", "--max-time", "120", "--unix-socket", socket,
+                "-X", method, "-H", "Content-Type: application/json", "-w", "\\n%{http_code}"]
+        for key, value in (headers or {}).items():
+            args += ["-H", key + ": " + value]
+        if body is not None:
+            args += ["--data-binary", json.dumps(body)]
+        args += ["http://localhost" + path]
+        output = machine.succeed(shlex.join(args), timeout=130)
+        payload, code = output.rsplit("\n", 1)
+        assert int(code) == expected, (code, payload)
+        return json.loads(payload) if payload else None
 
+    machine.wait_until_succeeds("curl --fail --silent --max-time 3 --unix-socket " + socket + " http://localhost/status >/dev/null", timeout=120)
+    with subtest("strict Landlock prerequisites and private admin socket"):
+        status = api("GET", "/status")
+        assert status["sandbox"]["mode"] == "landlock", status
+        assert status["sandbox"]["abi"] >= 9, status
+        machine.succeed("test $(stat -c %a /run/organism) = 700 && test $(stat -c %a /var/lib/organism) = 700 && test $(stat -c %a " + socket + ") = 600")
+        machine.fail("su -s /bin/sh outsider -c 'curl --fail --max-time 3 --unix-socket " + socket + " http://localhost/status'")
+        assert machine.succeed("curl --silent --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
+        assert machine.succeed("curl --silent --max-time 3 -H 'Authorization: Bearer invalid-test-token' -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
+
+    # Same probe Worker as tests/sandbox.rs, deployed through the public API.
+    worker = {"module": {"name": "worker.js", "content": """
+    export default { async fetch(request) {
+      if (new URL(request.url).pathname === "/slow") {
+        console.log("installed slow request accepted");
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        return new Response("finished in flight");
+      }
+      const url = new URL(request.url).searchParams.get("url");
+      if (!url) return new Response("confined Worker");
+      try {
+        const response = await fetch(url, {signal: AbortSignal.timeout(5000)});
+        return new Response("reached " + response.status);
+      } catch (error) { return new Response("failed " + error); }
+    }};
+    """}, "config": {"compatibility_date": "2026-09-01"}}
+
+    apps = {}
+    with subtest("real celld Nodes deploy and serve under the installed hardening"):
+        for name in ["alpha", "beta"]:
+            api("POST", "/apps", {"name": name}, expected=201)
+            artifact = api("POST", "/artifacts", worker, expected=201)["id"]
+            api("POST", "/apps/" + name + "/commit", {
+                "workers": [{"script": name, "artifact": artifact, "service": None, "public": None}],
+                "defaultScript": name})
+            app = api("GET", "/apps/" + name)
+            assert app["storageCredentials"]["state"] == "issued", app
+            assert len(app["nodes"]) == 1, app
+            node = app["nodes"][0]
+            assert node["sandboxed"] and node["running"], app
+            pid = str(node["pid"])
+            machine.succeed("grep -q '^NoNewPrivs:[[:space:]]*1' /proc/" + pid + "/status")
+            # Check names only; never expose child environment values.
+            env_names = machine.succeed("python3 -c " + shlex.quote("from pathlib import Path; print('\\n'.join(x.split(b'=')[0].decode() for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x))"))
+            assert "ORGANISM_SECRETS_IDENTITY" not in env_names
+            assert "ORGANISM_TAILSCALE_CLIENT_SECRET" not in env_names
+            assert "ORGANISM_API_TOKEN" not in env_names
+            assert "ORGANISM_VM_PRIVATE_SENTINEL" not in env_names
+            assert "CREDENTIALS_DIRECTORY" not in env_names
+            assert "AWS_SESSION_TOKEN" not in env_names
+            # Compare in the guest without returning any credential values.
+            credential_check = "from pathlib import Path; import json; node = dict(x.split(b'=', 1) for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x); admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]; assert node.get(b'AWS_ACCESS_KEY_ID') and node[b'AWS_ACCESS_KEY_ID'] != admin['accessKey'].encode(); assert node.get(b'AWS_SECRET_ACCESS_KEY') and node[b'AWS_SECRET_ACCESS_KEY'] != admin['secretKey'].encode()"
+            machine.succeed("python3 -c " + shlex.quote(credential_check))
+            machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=60)
+            apps[name] = app
+
+    def probe(target):
+        url = "http://127.0.0.1:" + str(apps["alpha"]["port"]) + "/?url=" + urllib.parse.quote(target, safe="")
+        return machine.succeed("curl --fail --silent --max-time 15 " + shlex.quote(url), timeout=20)
+
+    with subtest("confinement denies other Apps and TCP API but permits broker"):
+        assert probe("http://127.0.0.1:3005/apps/alpha/secrets") == "reached 401"
+        for port in [apps["beta"]["port"], apps["beta"]["port"] + 1, 3004]:
+            assert probe("http://127.0.0.1:" + str(port) + "/status").startswith("failed")
+
+    with subtest("fixture credential bytes never enter generated store artifacts"):
+        machine.succeed("python3 - <<'PY'\nfrom pathlib import Path\nimport json, subprocess\nsecret = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]['secretKey'].encode()\nidentity = next(x for x in Path('/run/fixtures/identity').read_bytes().splitlines() if x.startswith(b'AGE-SECRET-KEY-'))\nunit = subprocess.check_output(['systemctl', 'cat', 'organism.service'])\nenv = subprocess.check_output(['systemctl', 'show', '-p', 'Environment', '--value', 'organism.service']).decode()\nconfig = next(x.split('=', 1)[1] for x in env.split() if x.startswith('ORGANISM_CONFIG='))\nfor content in [unit, Path(config).read_bytes()]:\n    assert secret not in content and identity not in content\nPY")
+
+    def ready():
         machine.wait_until_succeeds("curl --fail --silent --max-time 3 --unix-socket " + socket + " http://localhost/status >/dev/null", timeout=120)
-        with subtest("strict Landlock prerequisites and private admin socket"):
-            status = api("GET", "/status")
-            assert status["sandbox"]["mode"] == "landlock", status
-            assert status["sandbox"]["abi"] >= 9, status
-            machine.succeed("test $(stat -c %a /run/organism) = 700 && test $(stat -c %a /var/lib/organism) = 700 && test $(stat -c %a " + socket + ") = 600")
-            machine.fail("su -s /bin/sh outsider -c 'curl --fail --max-time 3 --unix-socket " + socket + " http://localhost/status'")
-            assert machine.succeed("curl --silent --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
-            assert machine.succeed("curl --silent --max-time 3 -H 'Authorization: Bearer invalid-test-token' -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
 
-        # Same probe Worker as tests/sandbox.rs, deployed through the public API.
-        worker = {"module": {"name": "worker.js", "content": """
-        export default { async fetch(request) {
-          if (new URL(request.url).pathname === "/slow") {
-            console.log("installed slow request accepted");
-            await new Promise(resolve => setTimeout(resolve, 1000));
-            return new Response("finished in flight");
-          }
-          const url = new URL(request.url).searchParams.get("url");
-          if (!url) return new Response("confined Worker");
-          try {
-            const response = await fetch(url, {signal: AbortSignal.timeout(5000)});
-            return new Response("reached " + response.status);
-          } catch (error) { return new Response("failed " + error); }
-        }};
-        """}, "config": {"compatibility_date": "2026-09-01"}}
+    def managed_network():
+        machine.wait_until_succeeds("curl --fail --silent --max-time 3 --unix-socket " + socket + " http://localhost/status | jq -e '.tailscale.pid > 0 and .tailscale.state == \"NeedsLogin\"'", timeout=60)
+        network = api("GET", "/status")["tailscale"]
+        pid = str(network["pid"])
+        # Actual packaged daemon, not a protocol fake or host tailscale unit.
+        command = machine.succeed("tr '\\0' '\\n' </proc/" + pid + "/cmdline")
+        assert "--tun=userspace-networking" in command, command
+        assert "--statedir=/var/lib/organism/tailscale" in command, command
+        assert "--socket=/run/organism/organism-" in command, command
+        machine.succeed("test $(stat -c %U /var/lib/organism/tailscale) = organism")
+        return int(pid)
 
-        apps = {}
-        with subtest("real celld Nodes deploy and serve under the installed hardening"):
-            for name in ["alpha", "beta"]:
-                api("POST", "/apps", {"name": name}, expected=201)
-                artifact = api("POST", "/artifacts", worker, expected=201)["id"]
-                api("POST", "/apps/" + name + "/commit", {
-                    "workers": [{"script": name, "artifact": artifact, "service": None, "public": None}],
-                    "defaultScript": name})
-                app = api("GET", "/apps/" + name)
-                assert app["storageCredentials"]["state"] == "issued", app
-                assert len(app["nodes"]) == 1, app
-                node = app["nodes"][0]
-                assert node["sandboxed"] and node["running"], app
-                pid = str(node["pid"])
-                machine.succeed("grep -q '^NoNewPrivs:[[:space:]]*1' /proc/" + pid + "/status")
-                # Check names only; never expose child environment values.
-                env_names = machine.succeed("python3 -c " + shlex.quote("from pathlib import Path; print('\\n'.join(x.split(b'=')[0].decode() for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x))"))
-                assert "ORGANISM_SECRETS_IDENTITY" not in env_names
-                assert "ORGANISM_TAILSCALE_CLIENT_SECRET" not in env_names
-                assert "ORGANISM_API_TOKEN" not in env_names
-                assert "ORGANISM_VM_PRIVATE_SENTINEL" not in env_names
-                assert "CREDENTIALS_DIRECTORY" not in env_names
-                assert "AWS_SESSION_TOKEN" not in env_names
-                # Compare in the guest without returning any credential values.
-                credential_check = "from pathlib import Path; import json; node = dict(x.split(b'=', 1) for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x); admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]; assert node.get(b'AWS_ACCESS_KEY_ID') and node[b'AWS_ACCESS_KEY_ID'] != admin['accessKey'].encode(); assert node.get(b'AWS_SECRET_ACCESS_KEY') and node[b'AWS_SECRET_ACCESS_KEY'] != admin['secretKey'].encode()"
-                machine.succeed("python3 -c " + shlex.quote(credential_check))
-                machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=60)
-                apps[name] = app
+    with subtest("packaged managed tailscaled and AF_NETLINK work without capabilities"):
+        network_pid = managed_network()
+        machine.succeed("grep -q '^CapEff:[[:space:]]*0000000000000000' /proc/" + str(network_pid) + "/status")
+        machine.fail("systemctl is-active tailscaled.service")
+        machine.succeed("test $(systemctl show -p RestartUSec --value organism.service) = 19s")
 
-        def probe(target):
-            url = "http://127.0.0.1:" + str(apps["alpha"]["port"]) + "/?url=" + urllib.parse.quote(target, safe="")
-            return machine.succeed("curl --fail --silent --max-time 15 " + shlex.quote(url), timeout=20)
+    with subtest("write durable Brokered secrets and sealed Alchemy State through APIs"):
+        secret = {"LIFECYCLE": "fixture-brokered-retained"}
+        api("PUT", "/apps/alpha/secrets", secret)
+        app_token = api("POST", "/apps/alpha/tokens", expected=201)
+        stage = "/state/stacks/lifecycle/stages/test"
+        lease = api("POST", stage + "/lease", {"holder": "installed-test"}, expected=201)["token"]
+        resource = {"status": "created", "logicalId": "Api", "props": {"key": {"__redacted__": "fixture-state-retained"}}}
+        api("PUT", stage + "/resources/Api", resource, headers={"Organism-Stack-Lease": lease})
+        api("DELETE", stage + "/lease", expected=204, headers={"Organism-Stack-Lease": lease})
+        original = {name: api("GET", "/apps/" + name) for name in apps}
 
-        with subtest("confinement denies other Apps and TCP API but permits broker"):
-            assert probe("http://127.0.0.1:3005/apps/alpha/secrets") == "reached 401"
-            for port in [apps["beta"]["port"], apps["beta"]["port"] + 1, 3004]:
-                assert probe("http://127.0.0.1:" + str(port) + "/status").startswith("failed")
+    def retained():
+        for name in apps:
+            app = api("GET", "/apps/" + name)
+            assert app["nodes"][0]["sandboxed"], app
+            assert app["artifact"] == original[name]["artifact"], app
+            assert app["workers"] == original[name]["workers"], app
+            assert app["version"] == original[name]["version"], app
+            assert app["storageCredentials"]["state"] == "issued", app
+            machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=90)
+        assert api("GET", stage + "/resources/Api") == resource
+        body = machine.succeed(shlex.join(["curl", "--fail", "--silent", "--max-time", "10", "-H", "Authorization: Bearer " + app_token["token"], app_token["url"]]))
+        assert json.loads(body) == {"secrets": secret}
 
-        with subtest("fixture credential bytes never enter generated store artifacts"):
-            machine.succeed("python3 - <<'PY'\nfrom pathlib import Path\nimport json, subprocess\nsecret = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]['secretKey'].encode()\nidentity = next(x for x in Path('/run/fixtures/identity').read_bytes().splitlines() if x.startswith(b'AGE-SECRET-KEY-'))\nunit = subprocess.check_output(['systemctl', 'cat', 'organism.service'])\nenv = subprocess.check_output(['systemctl', 'show', '-p', 'Environment', '--value', 'organism.service']).decode()\nconfig = next(x.split('=', 1)[1] for x in env.split() if x.startswith('ORGANISM_CONFIG='))\nfor content in [unit, Path(config).read_bytes()]:\n    assert secret not in content and identity not in content\nPY")
+    with subtest("clean stop finishes real in-flight Node traffic before cgroup cleanup"):
+        pids = [original[name]["nodes"][0]["pid"] for name in apps] + [network_pid]
+        # The request is accepted before the stop, not merely launched nearby.
+        machine.succeed("curl --fail --silent --max-time 15 http://127.0.0.1:" + str(apps["alpha"]["port"]) + "/slow >/run/slow-response &")
+        machine.wait_until_succeeds("journalctl -u organism.service --no-pager | grep -q 'installed slow request accepted'", timeout=10)
+        started = time.monotonic()
+        machine.succeed("systemctl stop organism.service", timeout=195)
+        assert time.monotonic() - started < 180
+        machine.succeed("grep -qx 'finished in flight' /run/slow-response")
+        for pid in pids:
+            machine.succeed("test ! -e /proc/" + str(pid))
+        machine.succeed("test ! -e /sys/fs/cgroup/system.slice/organism.service/cgroup.procs || test ! -s /sys/fs/cgroup/system.slice/organism.service/cgroup.procs")
+        machine.succeed("systemctl start organism.service")
+        ready()
+        retained()
 
-        def ready():
-            machine.wait_until_succeeds("curl --fail --silent --max-time 3 --unix-socket " + socket + " http://localhost/status >/dev/null", timeout=120)
+    with subtest("API drain is bounded even when a client never finishes its body"):
+        # A partial Artifact request stays in its body extractor until the 60s
+        # API deadline; Node drains begin only after that deadline.
+        machine.succeed("python3 - <<'PY' >/run/held-api.log 2>&1 &\nimport socket, time\ns=socket.socket(socket.AF_UNIX); s.connect('/run/organism/organismd.sock'); s.sendall(b'POST /artifacts HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: 1000000\\r\\n\\r\\n{'); open('/run/api-held','w').close(); time.sleep(90)\nPY")
+        machine.wait_until_succeeds("test -e /run/api-held", timeout=5)
+        started = time.monotonic()
+        machine.succeed("systemctl stop organism.service", timeout=195)
+        elapsed = time.monotonic() - started
+        assert 55 <= elapsed < 180, elapsed
+        machine.succeed("systemctl start organism.service")
+        ready()
+        retained()
 
-        def managed_network():
-            machine.wait_until_succeeds("curl --fail --silent --max-time 3 --unix-socket " + socket + " http://localhost/status | jq -e '.tailscale.pid > 0 and .tailscale.state == \"NeedsLogin\"'", timeout=60)
-            network = api("GET", "/status")["tailscale"]
-            pid = str(network["pid"])
-            # Actual packaged daemon, not a protocol fake or host tailscale unit.
-            command = machine.succeed("tr '\\0' '\\n' </proc/" + pid + "/cmdline")
-            assert "--tun=userspace-networking" in command, command
-            assert "--statedir=/var/lib/organism/tailscale" in command, command
-            assert "--socket=/run/organism/organism-" in command, command
-            machine.succeed("test $(stat -c %U /var/lib/organism/tailscale) = organism")
-            return int(pid)
+    with subtest("abrupt parent failure cleans every Node and managed network child then waits for lease"):
+        network_pid = managed_network()
+        pids = [api("GET", "/apps/" + name)["nodes"][0]["pid"] for name in apps] + [network_pid]
+        parent = int(machine.succeed("systemctl show -p MainPID --value organism.service"))
+        # Capture the current cgroup before killing only its parent.
+        members = machine.succeed("cat /sys/fs/cgroup/system.slice/organism.service/cgroup.procs").split()
+        assert str(network_pid) in members and all(str(p) in members for p in pids), members
+        # The public installed command refuses an early duplicate owner. Use
+        # separate local paths so it cannot disturb the service's API socket.
+        machine.succeed("python3 - <<'PY'\nimport json, subprocess\nenv=subprocess.check_output(['systemctl','show','-p','Environment','--value','organism.service']).decode(); path=next(v.split('=',1)[1] for v in env.split() if v.startswith('ORGANISM_CONFIG=')); c=json.load(open(path)); c['dataDir']='/var/lib/duplicate-organism'; c['api']={'socket':'/run/duplicate-organism.sock'}; c.pop('tailscale'); c.pop('secrets'); json.dump(c,open('/run/fixtures/duplicate.json','w'))\nPY")
+        started = time.monotonic()
+        machine.succeed("kill -KILL " + str(parent))
+        machine.fail("set -a; . /run/fixtures/organism.env; unset ORGANISM_SECRETS_IDENTITY; timeout 8 organismctl daemon --config /run/fixtures/duplicate.json >/run/duplicate.log 2>&1")
+        machine.succeed("grep -q 'leased by another organismd' /run/duplicate.log")
+        # tailscaled has no parent-death signal: parent exit alone is not
+        # cleanup evidence. mixed-mode systemd must reap the remaining cgroup
+        # at its configured stop deadline before scheduling the restart.
+        for pid in pids:
+            machine.wait_until_succeeds("test ! -e /proc/" + str(pid), timeout=195)
+        ready()
+        assert time.monotonic() - started >= 19
+        machine.succeed("test $(systemctl show -p MainPID --value organism.service) != " + str(parent))
+        retained()
+        managed_network()
 
-        with subtest("packaged managed tailscaled and AF_NETLINK work without capabilities"):
-            network_pid = managed_network()
-            machine.succeed("grep -q '^CapEff:[[:space:]]*0000000000000000' /proc/" + str(network_pid) + "/status")
-            machine.fail("systemctl is-active tailscaled.service")
-            machine.succeed("test $(systemctl show -p RestartUSec --value organism.service) = 19s")
-
-        with subtest("write durable Brokered secrets and sealed Alchemy State through APIs"):
-            secret = {"LIFECYCLE": "fixture-brokered-retained"}
-            api("PUT", "/apps/alpha/secrets", secret)
-            app_token = api("POST", "/apps/alpha/tokens", expected=201)
-            stage = "/state/stacks/lifecycle/stages/test"
-            lease = api("POST", stage + "/lease", {"holder": "installed-test"}, expected=201)["token"]
-            resource = {"status": "created", "logicalId": "Api", "props": {"key": {"__redacted__": "fixture-state-retained"}}}
-            api("PUT", stage + "/resources/Api", resource, headers={"Organism-Stack-Lease": lease})
-            api("DELETE", stage + "/lease", expected=204, headers={"Organism-Stack-Lease": lease})
-            original = {name: api("GET", "/apps/" + name) for name in apps}
-
-        def retained():
-            for name in apps:
-                app = api("GET", "/apps/" + name)
-                assert app["nodes"][0]["sandboxed"], app
-                assert app["artifact"] == original[name]["artifact"], app
-                assert app["workers"] == original[name]["workers"], app
-                assert app["version"] == original[name]["version"], app
-                assert app["storageCredentials"]["state"] == "issued", app
-                machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=90)
-            assert api("GET", stage + "/resources/Api") == resource
-            body = machine.succeed(shlex.join(["curl", "--fail", "--silent", "--max-time", "10", "-H", "Authorization: Bearer " + app_token["token"], app_token["url"]]))
-            assert json.loads(body) == {"secrets": secret}
-
-        with subtest("clean stop finishes real in-flight Node traffic before cgroup cleanup"):
-            pids = [original[name]["nodes"][0]["pid"] for name in apps] + [network_pid]
-            # The request is accepted before the stop, not merely launched nearby.
-            machine.succeed("curl --fail --silent --max-time 15 http://127.0.0.1:" + str(apps["alpha"]["port"]) + "/slow >/run/slow-response &")
-            machine.wait_until_succeeds("journalctl -u organism.service --no-pager | grep -q 'installed slow request accepted'", timeout=10)
-            started = time.monotonic()
-            machine.succeed("systemctl stop organism.service", timeout=195)
-            assert time.monotonic() - started < 180
-            machine.succeed("grep -qx 'finished in flight' /run/slow-response")
-            for pid in pids:
-                machine.succeed("test ! -e /proc/" + str(pid))
-            machine.succeed("test ! -e /sys/fs/cgroup/system.slice/organism.service/cgroup.procs || test ! -s /sys/fs/cgroup/system.slice/organism.service/cgroup.procs")
-            machine.succeed("systemctl start organism.service")
-            ready()
-            retained()
-
-        with subtest("API drain is bounded even when a client never finishes its body"):
-            # A partial Artifact request stays in its body extractor until the 60s
-            # API deadline; Node drains begin only after that deadline.
-            machine.succeed("python3 - <<'PY' >/run/held-api.log 2>&1 &\nimport socket, time\ns=socket.socket(socket.AF_UNIX); s.connect('/run/organism/organismd.sock'); s.sendall(b'POST /artifacts HTTP/1.1\\r\\nHost: localhost\\r\\nContent-Type: application/json\\r\\nContent-Length: 1000000\\r\\n\\r\\n{'); open('/run/api-held','w').close(); time.sleep(90)\nPY")
-            machine.wait_until_succeeds("test -e /run/api-held", timeout=5)
-            started = time.monotonic()
-            machine.succeed("systemctl stop organism.service", timeout=195)
-            elapsed = time.monotonic() - started
-            assert 55 <= elapsed < 180, elapsed
-            machine.succeed("systemctl start organism.service")
-            ready()
-            retained()
-
-        with subtest("abrupt parent failure cleans every Node and managed network child then waits for lease"):
-            network_pid = managed_network()
-            pids = [api("GET", "/apps/" + name)["nodes"][0]["pid"] for name in apps] + [network_pid]
-            parent = int(machine.succeed("systemctl show -p MainPID --value organism.service"))
-            # Capture the current cgroup before killing only its parent.
-            members = machine.succeed("cat /sys/fs/cgroup/system.slice/organism.service/cgroup.procs").split()
-            assert str(network_pid) in members and all(str(p) in members for p in pids), members
-            # The public installed command refuses an early duplicate owner. Use
-            # separate local paths so it cannot disturb the service's API socket.
-            machine.succeed("python3 - <<'PY'\nimport json, subprocess\nenv=subprocess.check_output(['systemctl','show','-p','Environment','--value','organism.service']).decode(); path=next(v.split('=',1)[1] for v in env.split() if v.startswith('ORGANISM_CONFIG=')); c=json.load(open(path)); c['dataDir']='/var/lib/duplicate-organism'; c['api']={'socket':'/run/duplicate-organism.sock'}; c.pop('tailscale'); c.pop('secrets'); json.dump(c,open('/run/fixtures/duplicate.json','w'))\nPY")
-            started = time.monotonic()
-            machine.succeed("kill -KILL " + str(parent))
-            machine.fail("set -a; . /run/fixtures/organism.env; unset ORGANISM_SECRETS_IDENTITY; timeout 8 organismctl daemon --config /run/fixtures/duplicate.json >/run/duplicate.log 2>&1")
-            machine.succeed("grep -q 'leased by another organismd' /run/duplicate.log")
-            # tailscaled has no parent-death signal: parent exit alone is not
-            # cleanup evidence. mixed-mode systemd must reap the remaining cgroup
-            # at its configured stop deadline before scheduling the restart.
-            for pid in pids:
-                machine.wait_until_succeeds("test ! -e /proc/" + str(pid), timeout=195)
-            ready()
-            assert time.monotonic() - started >= 19
-            machine.succeed("test $(systemctl show -p MainPID --value organism.service) != " + str(parent))
-            retained()
-            managed_network()
-
-        with subtest("disable preserves the entire Bucket and local state without recreating Apps"):
-            enabled_system = machine.succeed("readlink -f /run/current-system").strip()
-            machine.succeed("systemctl stop organism.service", timeout=195)
-            snapshot = """import boto3, hashlib, json
-    from pathlib import Path
-    env=dict(line.split('=',1) for line in Path('/run/fixtures/organism.env').read_text().splitlines())
-    s=boto3.client('s3',endpoint_url='http://127.0.0.1:8333',region_name='us-east-1',aws_access_key_id=env['AWS_ACCESS_KEY_ID'],aws_secret_access_key=env['AWS_SECRET_ACCESS_KEY'])
-    objects={}
-    for page in s.get_paginator('list_objects_v2').paginate(Bucket='organism-test'):
-        for obj in page.get('Contents',[]):
-            k=obj['Key']; objects[k]=hashlib.sha256(s.get_object(Bucket='organism-test',Key=k)['Body'].read()).hexdigest()
-    assert any(k.startswith('alpha/') for k in objects), objects.keys()
-    assert any(k.startswith('_organism/') for k in objects), objects.keys()
-    print(json.dumps(objects,sort_keys=True))
-    """
-            before = machine.succeed("python3 -c " + shlex.quote(snapshot), timeout=60)
-            machine.succeed(enabled_system + "/specialisation/disabled/bin/switch-to-configuration test", timeout=120)
-            machine.fail("systemctl is-active organism.service")
-            machine.succeed("test -d /var/lib/organism/tailscale && test -f /run/fixtures/identity")
-            assert machine.succeed("python3 -c " + shlex.quote(snapshot), timeout=60) == before
-            machine.succeed(enabled_system + "/bin/switch-to-configuration test", timeout=120)
-            machine.succeed("systemctl start organism.service")
-            ready()
-            retained()
-            managed_network()
+    with subtest("disable preserves the entire Bucket and local state without recreating Apps"):
+        enabled_system = machine.succeed("readlink -f /run/current-system").strip()
+        machine.succeed("systemctl stop organism.service", timeout=195)
+        snapshot = "\n".join([
+            "import boto3, hashlib, json",
+            "from pathlib import Path",
+            "env=dict(line.split('=',1) for line in Path('/run/fixtures/organism.env').read_text().splitlines())",
+            "s=boto3.client('s3',endpoint_url='http://127.0.0.1:8333',region_name='us-east-1',aws_access_key_id=env['AWS_ACCESS_KEY_ID'],aws_secret_access_key=env['AWS_SECRET_ACCESS_KEY'])",
+            "objects={}",
+            "for page in s.get_paginator('list_objects_v2').paginate(Bucket='organism-test'):",
+            "    for obj in page.get('Contents',[]):",
+            "        k=obj['Key']; objects[k]=hashlib.sha256(s.get_object(Bucket='organism-test',Key=k)['Body'].read()).hexdigest()",
+            "assert any(k.startswith('alpha/') for k in objects), objects.keys()",
+            "assert any(k.startswith('_organism/') for k in objects), objects.keys()",
+            "print(json.dumps(objects,sort_keys=True))",
+        ])
+        before = machine.succeed("python3 -c " + shlex.quote(snapshot), timeout=60)
+        machine.succeed(enabled_system + "/specialisation/disabled/bin/switch-to-configuration test", timeout=120)
+        machine.fail("systemctl is-active organism.service")
+        machine.succeed("test -d /var/lib/organism/tailscale && test -f /run/fixtures/identity")
+        assert machine.succeed("python3 -c " + shlex.quote(snapshot), timeout=60) == before
+        machine.succeed(enabled_system + "/bin/switch-to-configuration test", timeout=120)
+        machine.succeed("systemctl start organism.service")
+        ready()
+        retained()
+        managed_network()
   '';
 }
