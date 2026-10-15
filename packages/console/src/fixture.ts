@@ -2,10 +2,10 @@
 // console must render. It keeps the private fields (`env`, `owner`,
 // `managedBy`) the real daemon returns, so the Worker's redaction is exercised.
 import type { CommittedWorkers } from "./config.ts";
-import type { WorkerRole } from "./status.ts";
+import type { CellHydration, WorkerRole } from "./status.ts";
 import type { LogLine } from "./messages.ts";
 
-const MB = 1024 * 1024;
+const MiB = 1024 * 1024;
 
 const node = (
   app: string,
@@ -32,14 +32,71 @@ const node = (
     : {
         celld: {
           ownedCells: 120 + index * 37,
-          rssBytes: (180 + index * 41) * MB,
+          rssBytes: (180 + index * 41) * MiB,
+          inUseBytes: (150 + index * 35) * MiB,
+          cpuPercent: 2.4 + index * 1.3,
+          pressured: false,
+          memoryHeadroom: true,
+          shedding: null,
+          restoring: 0,
+          activating: 0,
+          capacityWaiting: 0,
           version: "v7f3a91c2",
           error: null,
+          hydration: [],
           ...celld,
         },
       }),
   ...overrides,
 });
+
+/**
+ * A paged cell of `blog-91be`'s, restored `agoMs` before the fixture
+ * loads.
+ */
+const pagedCell = (
+  cell: string,
+  agoMs: number,
+  overrides: Partial<CellHydration>,
+): CellHydration => ({
+  cell,
+  status: "hydrating",
+  startedAt: Date.now() - agoMs,
+  restoreObjects: 1785,
+  restoreBytes: 7.9 * 1024 * MiB,
+  rateMbps: 4,
+  completed: null,
+  loadedRatio: 0.21,
+  ...overrides,
+});
+
+/**
+ * Each `blog-91be` Node's paged cells, one of every hydration status, the
+ * disabled and stopped ones warning and the closed one not.
+ */
+const blogHydration = [
+  [
+    pagedCell("do:blog-91be/Posts/4e1a", 6 * 60_000, {}),
+    pagedCell("do:blog-91be/Comments/9c07", 40 * 60_000, {
+      status: "complete",
+      restoreObjects: 212,
+      restoreBytes: 640 * MiB,
+      completed: { pages: 344_471, faults: 1_204, steps: 1_346, elapsedMs: 1_110_000 },
+      loadedRatio: 1,
+    }),
+  ],
+  [
+    pagedCell("do:blog-91be/Posts/4e1a", 3 * 3_600_000, {
+      status: "disabled",
+      rateMbps: 0,
+      loadedRatio: 0.08,
+    }),
+  ],
+  [
+    pagedCell("do:blog-91be/Posts/4e1a", 12 * 60_000, { status: "stopped", loadedRatio: null }),
+    pagedCell("do:blog-91be/Media/22b8", 111 * 60_000, { status: "closed", loadedRatio: null }),
+  ],
+];
 
 const SECRETS = "__ORGANISM_SECRET_NAMES";
 
@@ -402,7 +459,9 @@ export const fixtureStatus = {
     app("blog-91be", {
       memoryMb: 1024,
       version: "v5c88b014",
-      nodes: [0, 1, 2].map((i) => node("blog-91be", i, {}, { version: "v5c88b014" })),
+      nodes: [0, 1, 2].map((i) =>
+        node("blog-91be", i, {}, { version: "v5c88b014", hydration: blogHydration[i] }),
+      ),
     }),
     app("shop-1c2d", {
       version: "v3e0b7d55",
@@ -425,7 +484,23 @@ export const fixtureStatus = {
       placementWeight: 2,
       converged: false,
       nodes: [
-        node("chat-07aa", 0, { restarts: 1 }, { ownedCells: 902, rssBytes: 1_210 * MB }),
+        node(
+          "chat-07aa",
+          0,
+          { restarts: 1, memoryMb: 1_365 },
+          {
+            ownedCells: 902,
+            rssBytes: 1_410 * MiB,
+            inUseBytes: 1_380 * MiB,
+            cpuPercent: 186.4,
+            pressured: true,
+            memoryHeadroom: false,
+            shedding: "memory",
+            restoring: 14,
+            activating: 4,
+            capacityWaiting: 23,
+          },
+        ),
         node(
           "chat-07aa",
           1,
@@ -452,6 +527,14 @@ export const fixtureStatus = {
           {
             ownedCells: null,
             rssBytes: null,
+            inUseBytes: null,
+            cpuPercent: null,
+            pressured: null,
+            memoryHeadroom: null,
+            shedding: null,
+            restoring: null,
+            activating: null,
+            capacityWaiting: null,
             version: null,
             error: "GET /state: timed out after 2s",
           },

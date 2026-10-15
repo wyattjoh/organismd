@@ -4,13 +4,80 @@
 import * as Schema from "effect/Schema";
 
 /**
- * What celld's own `GET /state` reports about one Node.
+ * A figure an older organismd leaves out and an unreadable celld state nulls.
+ */
+const optionalFigure = <S extends Schema.Top>(schema: S) =>
+  Schema.optionalKey(Schema.NullOr(schema));
+
+/**
+ * Where a paged cell's background hydration stands: still filling, holding
+ * its whole cut, off for the Node (`CELLD_LTX_HYDRATE_MBPS` `0`), given up
+ * by celld, or closed with the cell before its fill finished.
+ */
+export const HydrationStatus = Schema.Literals([
+  "hydrating",
+  "complete",
+  "disabled",
+  "stopped",
+  "closed",
+]);
+
+/**
+ * Decoded type of {@link HydrationStatus}.
+ */
+export type HydrationStatus = typeof HydrationStatus.Type;
+
+/**
+ * One cell a Node restored paged, as organismd reads it from celld's lines:
+ * when the restore started (Unix ms), the storage objects and bytes its plan
+ * maps, the Node's hydration rate in MiB/s, celld's summary once the cell
+ * holds its whole cut, and the allocated share of the cell's sparse file
+ * (`null` when organismd can't stat it; an older organismd leaves it out).
+ */
+export const CellHydration = Schema.Struct({
+  cell: Schema.String,
+  status: HydrationStatus,
+  startedAt: Schema.Number,
+  restoreObjects: Schema.Number,
+  restoreBytes: Schema.Number,
+  rateMbps: Schema.Number,
+  completed: Schema.NullOr(
+    Schema.Struct({
+      pages: Schema.Number,
+      faults: Schema.Number,
+      steps: Schema.Number,
+      elapsedMs: Schema.Number,
+    }),
+  ),
+  loadedRatio: optionalFigure(Schema.Number),
+});
+
+/**
+ * Decoded type of {@link CellHydration}.
+ */
+export type CellHydration = typeof CellHydration.Type;
+
+/**
+ * What celld's own `GET /state` reports about one Node: memory in use (RSS
+ * less allocator slack, what celld sheds on against the Node's `memoryMb`),
+ * CPU in percent of one core, pressure, the shed reason while shedding, and
+ * the cells and requests still warming up; and its paged cells' hydration,
+ * which an older organismd leaves out.
  */
 export const CelldView = Schema.Struct({
   ownedCells: Schema.NullOr(Schema.Number),
   rssBytes: Schema.NullOr(Schema.Number),
+  inUseBytes: optionalFigure(Schema.Number),
+  cpuPercent: optionalFigure(Schema.Number),
+  pressured: optionalFigure(Schema.Boolean),
+  memoryHeadroom: optionalFigure(Schema.Boolean),
+  shedding: optionalFigure(Schema.String),
+  restoring: optionalFigure(Schema.Number),
+  activating: optionalFigure(Schema.Number),
+  capacityWaiting: optionalFigure(Schema.Number),
   version: Schema.NullOr(Schema.String),
   error: Schema.NullOr(Schema.String),
+  hydration: Schema.optionalKey(Schema.Array(CellHydration)),
 });
 
 /**

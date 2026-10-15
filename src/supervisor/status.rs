@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::{AppView, Supervisor};
-use crate::celld::Node;
+use crate::celld::{CellHydration, Node, NodeLoad};
 use crate::public::PublicView;
 use crate::sandbox::SandboxView;
 use crate::state::ResealView;
@@ -43,15 +43,20 @@ pub struct AppStatus {
 }
 
 /// A Node as celld's `GET /state` reports it.
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CelldView {
     pub owned_cells: Option<u64>,
     pub rss_bytes: Option<u64>,
+    #[serde(flatten)]
+    pub load: NodeLoad,
     /// The Version of the Deployment the Node serves.
     pub version: Option<String>,
     /// Why celld's state couldn't be read.
     pub error: Option<String>,
+    /// The Node's paged cells and their hydration, read from its lines, so
+    /// listed even when its state can't be read.
+    pub hydration: Vec<CellHydration>,
 }
 
 impl Supervisor {
@@ -133,14 +138,15 @@ async fn report(node: &Node) -> CelldView {
         Ok(state) => CelldView {
             owned_cells: Some(state.owned_cells),
             rss_bytes: Some(state.rss_bytes),
+            load: state.load,
             version: state.version,
             error: None,
+            hydration: node.hydration(state.residents.as_ref()),
         },
         Err(error) => CelldView {
-            owned_cells: None,
-            rss_bytes: None,
-            version: None,
             error: Some(format!("{error:#}")),
+            hydration: node.hydration(None),
+            ..CelldView::default()
         },
     }
 }

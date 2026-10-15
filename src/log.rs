@@ -229,7 +229,7 @@ fn tracing_shaped(line: &str) -> bool {
 /// message with its level recovered from the `ERROR `/`WARN ` prefix celld
 /// gives it, any other as `<target>: <message>` at its tracing level; and
 /// whether it was a Worker's.
-fn celld_line(line: &str) -> Option<(Level, String, bool)> {
+pub(crate) fn celld_line(line: &str) -> Option<(Level, String, bool)> {
     let (timestamp, rest) = line.split_once(' ')?;
     if !timestamp.starts_with(|c: char| c.is_ascii_digit()) || !timestamp.contains('T') {
         return None;

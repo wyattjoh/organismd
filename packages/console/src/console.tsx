@@ -2,11 +2,30 @@
 // with breadcrumb topbar, stat cards, an Apps table, and an App detail with
 // segmented tabs, its Overview tab opening on a wired strip of the App's
 // committed bindings.
-import { Boxes, Cpu, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Boxes,
+  Cpu,
+  LayoutGrid,
+  Layers,
+  Server,
+  TriangleAlert,
+} from "lucide-react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
-import { bytes, duration, version } from "./format.ts";
+import {
+  bytes,
+  ceilingBytes,
+  cpu,
+  duration,
+  ofCeiling,
+  percent,
+  shareOfCeiling,
+  version,
+} from "./format.ts";
 import {
   appHealth,
   healthyNodes,
@@ -29,6 +48,7 @@ import {
 } from "./ui/ui.tsx";
 import { WorkerOverview } from "./worker-overview.tsx";
 import { AppLogs, logTarget } from "./logs-panel.tsx";
+import { HydrationPanel } from "./hydration-panel.tsx";
 import { configNotice, useAppWorkers, useStatus } from "./data.ts";
 
 type Section = "overview" | "apps";
@@ -186,6 +206,7 @@ const Overview = ({
   const nodes = status.apps.reduce((n, app) => n + app.nodes.length, 0);
   const healthy = status.apps.reduce((n, app) => n + healthyNodes(app), 0);
   const converged = status.apps.filter((app) => app.converged).length;
+  const [sort, setSort] = useState<AppSort | null>(null);
 
   return (
     <div className="flex animate-fade-in flex-col gap-5">
@@ -206,13 +227,34 @@ const Overview = ({
           />
         </div>
       )}
-      <AppsTable status={status} onSelect={onSelect} />
+      <AppsTable apps={status.apps} sort={sort} onSort={setSort} onSelect={onSelect} />
     </div>
   );
 };
 
+/**
+ * The direction the Apps table sorts its memory use column in.
+ */
+export type AppSort = "ascending" | "descending";
+
+/**
+ * The sort a click on the memory use header switches to: the heaviest App
+ * first, then reversed on each further click.
+ */
+export const nextSort = (sort: AppSort | null): AppSort =>
+  sort === "descending" ? "ascending" : "descending";
+
+const SORT_ICON = { ascending: ArrowUp, descending: ArrowDown } as const;
+
+/**
+ * A column a table can sort by, with its current direction.
+ */
+type SortableColumn = { label: string; sort: AppSort | null; onSort: () => void };
+
 const appColumns =
-  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(100px,0.6fr)]";
+  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(260px,1.2fr)_minmax(100px,0.6fr)]";
+
+const headerClass = "flex items-center px-5 text-[14px] text-white/50 text-etched";
 
 const TableFrame = ({
   label,
@@ -222,35 +264,118 @@ const TableFrame = ({
 }: {
   label: string;
   columns: string;
-  head: string[];
+  head: (string | SortableColumn)[];
   children: ReactNode;
 }) => (
   <div className="relative overflow-x-auto rounded-[12px] shadow-frame">
     <div role="table" aria-label={label} className="min-w-[900px] bg-panel">
       <div role="row" className={cn(columns, "h-11 bg-header")}>
-        {head.map((column) => (
-          <span
-            key={column}
-            role="columnheader"
-            className="flex items-center px-5 text-[14px] text-white/50 text-etched"
-          >
-            {column}
-          </span>
-        ))}
+        {head.map((column) => {
+          if (typeof column === "string") {
+            return (
+              <span key={column} role="columnheader" className={headerClass}>
+                {column}
+              </span>
+            );
+          }
+          const Icon = column.sort ? SORT_ICON[column.sort] : ArrowUpDown;
+          return (
+            <span
+              key={column.label}
+              role="columnheader"
+              aria-sort={column.sort ?? undefined}
+              className={headerClass}
+            >
+              <button
+                type="button"
+                onClick={column.onSort}
+                className="flex cursor-pointer items-center gap-1.5 transition-colors hover:text-white/70"
+              >
+                {column.label}
+                <Icon className="size-3.5" />
+              </button>
+            </span>
+          );
+        })}
       </div>
       {children}
     </div>
   </div>
 );
 
-const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: string) => void }) => (
+/**
+ * An App's memory use: its fullest Node's in-use bytes as a fraction of that
+ * Node's ceiling, or `null` when no Node reports both.
+ */
+export const memoryUse = (app: AppStatus): number | null =>
+  app.nodes.reduce<number | null>((highest, node) => {
+    const share = shareOfCeiling(node.celld?.inUseBytes, node.memoryMb);
+    if (share === null) return highest;
+    return highest === null || share > highest ? share : highest;
+  }, null);
+
+/**
+ * Orders Apps by memory use in the given direction, keeping status order
+ * between equals and Apps without a figure last.
+ */
+const sortApps = (apps: readonly AppStatus[], sort: AppSort | null): readonly AppStatus[] => {
+  if (!sort) return apps;
+  const direction = sort === "ascending" ? 1 : -1;
+  return apps.toSorted((a, b) => {
+    const left = memoryUse(a);
+    const right = memoryUse(b);
+    if (left === null || right === null) return (left === null ? 1 : 0) - (right === null ? 1 : 0);
+    return (left - right) * direction;
+  });
+};
+
+/**
+ * celld's memory pressure and shedding as tags, or nothing for a calm Node.
+ */
+const PressureTags = ({
+  pressured,
+  shedding,
+}: {
+  pressured: boolean | null | undefined;
+  shedding: string | null | undefined;
+}) => (
+  <>
+    {pressured && <Tag tone="amber">Pressured</Tag>}
+    {shedding && <Tag tone="red">Shedding: {shedding}</Tag>}
+  </>
+);
+
+/**
+ * The Apps table: each App's health, Version, Nodes and memory use, flagged
+ * when any of its Nodes is pressured or shedding.
+ */
+export const AppsTable = ({
+  apps,
+  sort,
+  onSort,
+  onSelect,
+}: {
+  apps: readonly AppStatus[];
+  sort: AppSort | null;
+  onSort: (sort: AppSort) => void;
+  onSelect: (app: string) => void;
+}) => (
   <TableFrame
     label="Apps"
     columns={appColumns}
-    head={["App", "Status", "Version", "Nodes", "Memory"]}
+    head={[
+      "App",
+      "Status",
+      "Version",
+      "Nodes",
+      { label: "Memory use", sort, onSort: () => onSort(nextSort(sort)) },
+      "Limit",
+    ]}
   >
-    {status.apps.map((app) => {
+    {sortApps(apps, sort).map((app) => {
       const health = HEALTH[appHealth(app)];
+      const pressured = app.nodes.some((node) => node.celld?.pressured);
+      const shedding = app.nodes.find((node) => node.celld?.shedding)?.celld?.shedding;
       return (
         <button
           type="button"
@@ -276,8 +401,12 @@ const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: strin
             <span className="font-[550] tabular-nums">{healthyNodes(app)}</span>
             <span className="text-white/50">/ {app.nodes.length} healthy</span>
           </span>
+          <span role="cell" className="flex items-center gap-2 px-5 tabular-nums">
+            {percent(memoryUse(app))}
+            <PressureTags pressured={pressured} shedding={shedding} />
+          </span>
           <span role="cell" className="flex items-center px-5 text-white/60 tabular-nums">
-            {app.memoryMb ? `${app.memoryMb} MB` : "auto"}
+            {app.memoryMb ? `${app.memoryMb} MiB` : "auto"}
           </span>
         </button>
       );
@@ -350,39 +479,68 @@ const AppOverview = ({ app }: { app: AppStatus }) => {
         }
       />
       <AppLogs target={logTarget(app.name, workers, search.worker)} />
-      <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
-        <Row label="Version">
-          <span className="font-mono text-[13px]">{version(app.version)}</span>
-        </Row>
-        <Row label="Converged">
-          <ConvergedTag converged={app.converged} />
-        </Row>
-        <Row label="Memory per Node">{app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}</Row>
-        <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
-      </div>
+      <AppFacts app={app} />
     </div>
   );
 };
 
-const NodeCard = ({ node }: { node: NodeView }) => {
+/**
+ * An App's memory per Node: its explicit limit, else the automatic share its
+ * Node started with.
+ */
+const memoryPerNode = (app: AppStatus): string => {
+  if (app.memoryMb) return `${app.memoryMb} MiB`;
+  const share = app.nodes[0]?.memoryMb;
+  return share ? `${share} MiB (automatic share)` : "Automatic share";
+};
+
+/**
+ * The App Overview's facts: Version, convergence and limits.
+ */
+export const AppFacts = ({ app }: { app: AppStatus }) => (
+  <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
+    <Row label="Version">
+      <span className="font-mono text-[13px]">{version(app.version)}</span>
+    </Row>
+    <Row label="Converged">
+      <ConvergedTag converged={app.converged} />
+    </Row>
+    <Row label="Memory per Node">{memoryPerNode(app)}</Row>
+    <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
+  </div>
+);
+
+/**
+ * One Node: its health, memory against its ceiling, CPU, celld's pressure and
+ * shedding, and the cells and requests still warming up.
+ */
+export const NodeCard = ({ node }: { node: NodeView }) => {
   const health = NODE_HEALTH[nodeHealth(node)];
+  const celld = node.celld;
   return (
     <div className="flex flex-col gap-3 rounded-[12px] bg-card p-4 shadow-card">
       <div className="flex items-center gap-2.5">
         <StatusDot tone={health.tone} />
         <span className="font-[550]">{node.name}</span>
-        <Tag tone={health.tone} className="ml-auto">
-          {health.label}
-        </Tag>
+        <span className="ml-auto flex items-center gap-2">
+          <PressureTags pressured={celld?.pressured} shedding={celld?.shedding} />
+          <Tag tone={health.tone}>{health.label}</Tag>
+        </span>
       </div>
       <div className="grid grid-cols-3 gap-px overflow-hidden rounded-[8px] bg-black/40 text-[12px]">
         {[
           ["Uptime", duration(node.uptimeSeconds)],
-          ["RSS", bytes(node.celld?.rssBytes)],
-          ["Cells", node.celld?.ownedCells ?? "—"],
+          ["Ceiling", bytes(ceilingBytes(node.memoryMb))],
+          ["CPU", cpu(celld?.cpuPercent)],
+          ["In use", ofCeiling(celld?.inUseBytes, node.memoryMb)],
+          ["RSS", ofCeiling(celld?.rssBytes, node.memoryMb)],
+          ["Cells", celld?.ownedCells ?? "—"],
+          ["Restoring", celld?.restoring ?? "—"],
+          ["Activating", celld?.activating ?? "—"],
+          ["Capacity waits", celld?.capacityWaiting ?? "—"],
           ["Restarts", node.restarts],
           ["PID", node.pid],
-          ["Serves", version(node.celld?.version)],
+          ["Serves", version(celld?.version)],
         ].map(([label, value]) => (
           <div key={label} className="flex flex-col gap-0.5 bg-raise px-3 py-2">
             <span className="text-white/40">{label}</span>
@@ -390,6 +548,7 @@ const NodeCard = ({ node }: { node: NodeView }) => {
           </div>
         ))}
       </div>
+      <HydrationPanel cells={celld?.hydration ?? []} />
       {(node.error || node.celld?.error) && (
         <p className="font-mono text-[12px] text-err">{node.error ?? node.celld?.error}</p>
       )}
