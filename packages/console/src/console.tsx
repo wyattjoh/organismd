@@ -6,7 +6,7 @@ import { Boxes, Cpu, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-re
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
-import { bytes, duration, version } from "./format.ts";
+import { bytes, cpu, duration, ofCeiling, version } from "./format.ts";
 import {
   appHealth,
   healthyNodes,
@@ -350,39 +350,69 @@ const AppOverview = ({ app }: { app: AppStatus }) => {
         }
       />
       <AppLogs target={logTarget(app.name, workers, search.worker)} />
-      <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
-        <Row label="Version">
-          <span className="font-mono text-[13px]">{version(app.version)}</span>
-        </Row>
-        <Row label="Converged">
-          <ConvergedTag converged={app.converged} />
-        </Row>
-        <Row label="Memory per Node">{app.memoryMb ? `${app.memoryMb} MB` : "Automatic share"}</Row>
-        <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
-      </div>
+      <AppFacts app={app} />
     </div>
   );
 };
 
-const NodeCard = ({ node }: { node: NodeView }) => {
+/**
+ * An App's memory per Node: its explicit limit, else the automatic share its
+ * Node started with.
+ */
+const memoryPerNode = (app: AppStatus): string => {
+  if (app.memoryMb) return `${app.memoryMb} MB`;
+  const share = app.nodes[0]?.memoryMb;
+  return share ? `${share} MB (automatic share)` : "Automatic share";
+};
+
+/**
+ * The App Overview's facts: Version, convergence and limits.
+ */
+export const AppFacts = ({ app }: { app: AppStatus }) => (
+  <div className="max-w-3xl divide-y divide-black/40 rounded-[12px] bg-card shadow-card">
+    <Row label="Version">
+      <span className="font-mono text-[13px]">{version(app.version)}</span>
+    </Row>
+    <Row label="Converged">
+      <ConvergedTag converged={app.converged} />
+    </Row>
+    <Row label="Memory per Node">{memoryPerNode(app)}</Row>
+    <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
+  </div>
+);
+
+/**
+ * One Node: its health, memory against its ceiling, CPU, celld's pressure and
+ * shedding, and the cells and requests still warming up.
+ */
+export const NodeCard = ({ node }: { node: NodeView }) => {
   const health = NODE_HEALTH[nodeHealth(node)];
+  const celld = node.celld;
   return (
     <div className="flex flex-col gap-3 rounded-[12px] bg-card p-4 shadow-card">
       <div className="flex items-center gap-2.5">
         <StatusDot tone={health.tone} />
         <span className="font-[550]">{node.name}</span>
-        <Tag tone={health.tone} className="ml-auto">
-          {health.label}
-        </Tag>
+        <span className="ml-auto flex items-center gap-2">
+          {celld?.pressured && <Tag tone="amber">Pressured</Tag>}
+          {celld?.shedding && <Tag tone="red">Shedding: {celld.shedding}</Tag>}
+          <Tag tone={health.tone}>{health.label}</Tag>
+        </span>
       </div>
       <div className="grid grid-cols-3 gap-px overflow-hidden rounded-[8px] bg-black/40 text-[12px]">
         {[
           ["Uptime", duration(node.uptimeSeconds)],
-          ["RSS", bytes(node.celld?.rssBytes)],
-          ["Cells", node.celld?.ownedCells ?? "—"],
+          ["Ceiling", node.memoryMb ? bytes(node.memoryMb * 1024 * 1024) : "—"],
+          ["CPU", cpu(celld?.cpuPercent)],
+          ["In use", ofCeiling(celld?.inUseBytes, node.memoryMb)],
+          ["RSS", ofCeiling(celld?.rssBytes, node.memoryMb)],
+          ["Cells", celld?.ownedCells ?? "—"],
+          ["Restoring", celld?.restoring ?? "—"],
+          ["Activating", celld?.activating ?? "—"],
+          ["Capacity waits", celld?.capacityWaiting ?? "—"],
           ["Restarts", node.restarts],
           ["PID", node.pid],
-          ["Serves", version(node.celld?.version)],
+          ["Serves", version(celld?.version)],
         ].map(([label, value]) => (
           <div key={label} className="flex flex-col gap-0.5 bg-raise px-3 py-2">
             <span className="text-white/40">{label}</span>

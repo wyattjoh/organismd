@@ -8,6 +8,24 @@ export const bytes = (value: number | null | undefined): string => {
 };
 
 /**
+ * Formats a byte count with its share of a memory ceiling given in MiB, such
+ * as `768 MiB · 75%`, or just the bytes without a ceiling.
+ */
+export const ofCeiling = (
+  value: number | null | undefined,
+  ceilingMb: number | null | undefined,
+): string => {
+  if (value === null || value === undefined || !ceilingMb) return bytes(value);
+  return `${bytes(value)} · ${Math.round((value / (ceilingMb * 1024 * 1024)) * 100)}%`;
+};
+
+/**
+ * Formats CPU use in percent of one core, such as `97.5%`.
+ */
+export const cpu = (percent: number | null | undefined): string =>
+  percent === null || percent === undefined ? "—" : `${percent.toFixed(1)}%`;
+
+/**
  * Formats seconds as a short duration such as `3d 4h` or `42s`.
  */
 export const duration = (seconds: number | null | undefined): string => {

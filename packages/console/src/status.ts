@@ -4,11 +4,28 @@
 import * as Schema from "effect/Schema";
 
 /**
- * What celld's own `GET /state` reports about one Node.
+ * A figure an older organismd leaves out and an unreadable celld state nulls.
+ */
+const optionalFigure = <S extends Schema.Top>(schema: S) =>
+  Schema.optionalKey(Schema.NullOr(schema));
+
+/**
+ * What celld's own `GET /state` reports about one Node: memory in use (RSS
+ * less allocator slack, what celld sheds on against the Node's `memoryMb`),
+ * CPU in percent of one core, pressure, the shed reason while shedding, and
+ * the cells and requests still warming up.
  */
 export const CelldView = Schema.Struct({
   ownedCells: Schema.NullOr(Schema.Number),
   rssBytes: Schema.NullOr(Schema.Number),
+  inUseBytes: optionalFigure(Schema.Number),
+  cpuPercent: optionalFigure(Schema.Number),
+  pressured: optionalFigure(Schema.Boolean),
+  memoryHeadroom: optionalFigure(Schema.Boolean),
+  shedding: optionalFigure(Schema.String),
+  restoring: optionalFigure(Schema.Number),
+  activating: optionalFigure(Schema.Number),
+  capacityWaiting: optionalFigure(Schema.Number),
   version: Schema.NullOr(Schema.String),
   error: Schema.NullOr(Schema.String),
 });

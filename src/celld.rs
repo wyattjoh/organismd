@@ -728,12 +728,74 @@ pub struct Node {
     restart: Mutex<Option<(Instant, Duration)>>,
 }
 
-/// What a Node reports about itself on celld's `GET /state`.
+/// What a Node reports about itself on celld's `GET /state`. Every figure
+/// past the first two is optional, so an older or partial answer still reads.
 pub struct NodeState {
     pub owned_cells: u64,
     pub rss_bytes: u64,
     /// The Version of the Deployment the Node serves.
     pub version: Option<String>,
+    /// RSS less the allocator's slack: what celld sheds on.
+    pub in_use_bytes: Option<u64>,
+    /// The process's CPU use, in percent of one core.
+    pub cpu_percent: Option<f64>,
+    /// Whether celld's last load sample put the Node under memory pressure.
+    pub pressured: Option<bool>,
+    /// Whether every memory measurement is below its low watermark.
+    pub memory_headroom: Option<bool>,
+    /// Why celld is shedding cells, while it is.
+    pub shedding: Option<String>,
+    /// Cells waiting to activate, and activating now.
+    pub restoring: Option<u64>,
+    pub activating: Option<u64>,
+    /// Requests queued until a cell may become resident.
+    pub capacity_waiting: Option<u64>,
+}
+
+/// Decodes celld's `GET /state` answer.
+fn parse_state(body: &[u8]) -> serde_json::Result<NodeState> {
+    #[derive(serde::Deserialize)]
+    struct Deployment {
+        version: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Load {
+        cpu_percent_x100: Option<u64>,
+        pressured: Option<bool>,
+        memory_headroom: Option<bool>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Snapshot {
+        owned_cells: u64,
+        rss_bytes: u64,
+        deployment: Option<Deployment>,
+        in_use_bytes: Option<u64>,
+        node_load: Option<Load>,
+        shedding: Option<String>,
+        restoring: Option<u64>,
+        activating: Option<u64>,
+        capacity_waiting: Option<u64>,
+    }
+    let snapshot: Snapshot = serde_json::from_slice(body)?;
+    let load = snapshot.node_load;
+    let load = load.as_ref();
+    Ok(NodeState {
+        owned_cells: snapshot.owned_cells,
+        rss_bytes: snapshot.rss_bytes,
+        version: snapshot
+            .deployment
+            .and_then(|deployment| deployment.version),
+        in_use_bytes: snapshot.in_use_bytes,
+        cpu_percent: load
+            .and_then(|load| load.cpu_percent_x100)
+            .map(|cpu| cpu as f64 / 100.0),
+        pressured: load.and_then(|load| load.pressured),
+        memory_headroom: load.and_then(|load| load.memory_headroom),
+        shedding: snapshot.shedding,
+        restoring: snapshot.restoring,
+        activating: snapshot.activating,
+        capacity_waiting: snapshot.capacity_waiting,
+    })
 }
 
 impl Node {
@@ -814,17 +876,7 @@ impl Node {
             .context("its operator listener isn't up yet")?;
         let (status, body) =
             operator_request(self.pid, operator, Method::GET, "/state", STATE_TIMEOUT).await?;
-        #[derive(serde::Deserialize)]
-        struct Deployment {
-            version: Option<String>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Snapshot {
-            owned_cells: u64,
-            rss_bytes: u64,
-            deployment: Option<Deployment>,
-        }
-        let snapshot: Snapshot = serde_json::from_slice(&body)
+        parse_state(&body)
             .ok()
             .filter(|_| status.is_success())
             .with_context(|| {
@@ -832,14 +884,7 @@ impl Node {
                     "GET /state answered {status}: {}",
                     String::from_utf8_lossy(&body)
                 )
-            })?;
-        Ok(NodeState {
-            owned_cells: snapshot.owned_cells,
-            rss_bytes: snapshot.rss_bytes,
-            version: snapshot
-                .deployment
-                .and_then(|deployment| deployment.version),
-        })
+            })
     }
 
     /// Records that organismd starts this exited Node's replacement after
@@ -1239,6 +1284,51 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
     use super::*;
+
+    /// celld 0.6.0's `GET /state`, trimmed to what organismd reads and a
+    /// few fields it ignores.
+    #[test]
+    fn a_node_s_state_carries_its_memory_cpu_and_pressure() {
+        let state = parse_state(
+            br#"{"ownership":"active","owned_cells":3,"restoring":2,"activating":1,
+                "activation_waiting":0,"capacity_waiting":4,"shedding":"memory",
+                "rss_bytes":2000,"in_use_bytes":1500,"cgroup_working_set_bytes":null,
+                "node_load":{"sampled_ms":1,"rss_bytes":2000,"cpu_percent_x100":12345,
+                "pressured":true,"memory_headroom":false,"shed_cells":2,"restoring":2},
+                "deployment":{"version":"v1"},"residents":["a"]}"#,
+        )
+        .unwrap();
+        assert_eq!((state.owned_cells, state.rss_bytes), (3, 2000));
+        assert_eq!(state.version.as_deref(), Some("v1"));
+        assert_eq!(state.in_use_bytes, Some(1500));
+        assert_eq!(state.cpu_percent, Some(123.45));
+        assert_eq!(state.pressured, Some(true));
+        assert_eq!(state.memory_headroom, Some(false));
+        assert_eq!(state.shedding.as_deref(), Some("memory"));
+        assert_eq!(state.restoring, Some(2));
+        assert_eq!(state.activating, Some(1));
+        assert_eq!(state.capacity_waiting, Some(4));
+    }
+
+    /// An older or partial `GET /state` still reads, without the figures it
+    /// leaves out.
+    #[test]
+    fn a_node_s_state_without_the_newer_fields_still_reads() {
+        let state =
+            parse_state(br#"{"owned_cells":1,"rss_bytes":10,"shedding":null,"node_load":null}"#)
+                .unwrap();
+        assert_eq!((state.owned_cells, state.rss_bytes), (1, 10));
+        assert_eq!(state.version, None);
+        assert_eq!(state.in_use_bytes, None);
+        assert_eq!(state.cpu_percent, None);
+        assert_eq!(state.pressured, None);
+        assert_eq!(state.memory_headroom, None);
+        assert_eq!(state.shedding, None);
+        assert_eq!(state.restoring, None);
+        assert_eq!(state.activating, None);
+        assert_eq!(state.capacity_waiting, None);
+        assert!(parse_state(b"not json").is_err());
+    }
 
     /// celld 0.6.0's pointer watcher (`start_pointer_watcher`) builds its
     /// interval as `interval_at(Instant::now() + period, period)` and delays

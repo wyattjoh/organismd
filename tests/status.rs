@@ -6,7 +6,7 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, Harness, counter, signal, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, Ndjson, counter, signal, wait_until};
 use serde_json::Value;
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,6 +97,77 @@ fn a_healthy_app_reports_its_version_and_converged_nodes() {
         "{text}"
     );
     assert!(row(&text, "shop/0").contains("healthy"), "{text}");
+}
+
+#[test]
+fn a_running_node_reports_its_memory_against_its_ceiling_cpu_and_pressure() {
+    const TOKEN: &str = "test-status-pressure-token";
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            api_token: Some(TOKEN.to_string()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+
+    // Without a Deployment celld's state can't be read, yet the Node still
+    // appears, with its error and none of celld's figures.
+    let before = status(&daemon);
+    let celld = &app(&before, "shop")["nodes"][0]["celld"];
+    assert!(celld["error"].is_string(), "{before}");
+    for field in [
+        "inUseBytes",
+        "cpuPercent",
+        "pressured",
+        "memoryHeadroom",
+        "shedding",
+        "restoring",
+        "activating",
+        "capacityWaiting",
+    ] {
+        assert_eq!(celld[field], Value::Null, "{field}: {before}");
+    }
+
+    daemon.commit_artifact("shop", counter());
+    let (code, body) = daemon.app_get("shop", "/?name=a");
+    assert_eq!((code, body.as_str()), (200, "1"));
+
+    // Alone on the Organism, the App's automatic share is the whole budget,
+    // which is the Node's memory ceiling.
+    let ceiling = Harness::memory_budget_mb();
+    let reported = |status: &Value| {
+        let node = &app(status, "shop")["nodes"][0];
+        assert_eq!(node["memoryMb"], ceiling, "{node}");
+        let celld = &node["celld"];
+        assert_eq!(celld["error"], Value::Null, "{node}");
+        let rss = celld["rssBytes"].as_u64().unwrap();
+        let in_use = celld["inUseBytes"].as_u64().unwrap();
+        assert!(in_use > 0 && in_use <= rss, "{node}");
+        assert!(celld["cpuPercent"].as_f64().unwrap() >= 0.0, "{node}");
+        assert_eq!(celld["pressured"], false, "{node}");
+        assert!(celld["memoryHeadroom"].is_boolean(), "{node}");
+        assert_eq!(celld["shedding"], Value::Null, "{node}");
+        for field in ["restoring", "activating", "capacityWaiting"] {
+            assert!(celld[field].is_u64(), "{field}: {node}");
+        }
+    };
+    let status = wait_until("the Node to report its owned cell", NODE_TIMEOUT, || {
+        let status = status(&daemon);
+        (app(&status, "shop")["nodes"][0]["celld"]["ownedCells"].as_u64() >= Some(1))
+            .then_some(status)
+    });
+    reported(&status);
+
+    // `/events` carries the same figures.
+    let address = daemon.remote.expect("TCP API enabled");
+    let mut events = Ndjson::open(address, "/events", TOKEN, Duration::from_secs(4));
+    let snapshots = events.until(Duration::from_secs(4), |status| {
+        status["apps"][0]["nodes"][0]["celld"]["inUseBytes"].is_u64()
+    });
+    reported(snapshots.last().unwrap());
 }
 
 #[test]
