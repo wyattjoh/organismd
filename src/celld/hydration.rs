@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::log::{Level, celld_line};
 
 /// The Node env key setting the hydration rate in MiB/s; `0` turns it off.
-pub const HYDRATE_ENV: &str = "CELLD_LTX_HYDRATE_MBPS";
+const HYDRATE_ENV: &str = "CELLD_LTX_HYDRATE_MBPS";
 
 /// celld's rate when [`HYDRATE_ENV`] is unset or doesn't read.
 const DEFAULT_RATE_MBPS: u64 = 16;
@@ -35,7 +35,7 @@ const TARGET: &str = "celld::ltx_repl: ";
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub enum State {
+enum HydrationStatus {
     Hydrating,
     Complete,
     /// Restored paged with hydration off ([`HYDRATE_ENV`] `0`): the cell
@@ -51,31 +51,31 @@ pub enum State {
 /// celld's summary of a cell that holds its whole cut.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct Completed {
-    pub pages: u64,
-    pub faults: u64,
-    pub steps: u64,
-    pub elapsed_ms: u64,
+struct Completed {
+    pages: u64,
+    faults: u64,
+    steps: u64,
+    elapsed_ms: u64,
 }
 
 /// One paged cell of a Node, as `GET /status` reports it.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellHydration {
-    pub cell: String,
-    pub status: State,
+    cell: String,
+    status: HydrationStatus,
     /// When organismd read the restore's start, in Unix milliseconds.
-    pub started_at: u64,
+    started_at: u64,
     /// The storage objects and bytes the restore plan maps.
-    pub restore_objects: u64,
-    pub restore_bytes: u64,
+    restore_objects: u64,
+    restore_bytes: u64,
     /// The Node's [`HYDRATE_ENV`].
-    pub rate_mbps: u64,
-    pub completed: Option<Completed>,
+    rate_mbps: u64,
+    completed: Option<Completed>,
     /// The share of the cell's sparse database file on disk, allocated
     /// bytes over its size, read as the status is; `None` while the file
     /// can't be read. A stand-in until celld reports its fill progress.
-    pub loaded_ratio: Option<f64>,
+    loaded_ratio: Option<f64>,
     /// The cell's database file, from its name and restored epoch; `None`
     /// for a name that would leave the watch directory.
     #[serde(skip)]
@@ -89,8 +89,11 @@ impl CellHydration {
     /// Marks a cell that left the Node closed, unless its fill had already
     /// ended.
     fn close(&mut self) {
-        if matches!(self.status, State::Hydrating | State::Disabled) {
-            self.status = State::Closed;
+        if matches!(
+            self.status,
+            HydrationStatus::Hydrating | HydrationStatus::Disabled
+        ) {
+            self.status = HydrationStatus::Closed;
         }
     }
 }
@@ -166,8 +169,8 @@ impl Hydration {
                     CellHydration {
                         cell: cell.to_owned(),
                         status: match self.rate_mbps {
-                            0 => State::Disabled,
-                            _ => State::Hydrating,
+                            0 => HydrationStatus::Disabled,
+                            _ => HydrationStatus::Hydrating,
                         },
                         started_at: now_ms(),
                         restore_objects: 0,
@@ -188,7 +191,7 @@ impl Hydration {
             }
             (Level::Info, Some("paged_hydrated")) => {
                 if let Some(entry) = cells.get_mut(cell) {
-                    entry.status = State::Complete;
+                    entry.status = HydrationStatus::Complete;
                     entry.completed = Some(Completed {
                         pages: number("pages").unwrap_or_default(),
                         faults: number("faults").unwrap_or_default(),
@@ -202,7 +205,7 @@ impl Hydration {
                     || message.starts_with("paged hydration could not open the cell ") =>
             {
                 if let Some(entry) = cells.get_mut(cell) {
-                    entry.status = State::Stopped;
+                    entry.status = HydrationStatus::Stopped;
                 }
             }
             (Level::Info, Some("eviction_durability_barrier")) => {
@@ -339,7 +342,7 @@ mod tests {
         hydration.read(PLAN);
         let cell = only(&hydration);
         assert_eq!(cell.cell, "do:shop/Filler/7f3a");
-        assert_eq!(cell.status, State::Hydrating);
+        assert_eq!(cell.status, HydrationStatus::Hydrating);
         assert!(cell.started_at > 0);
         assert_eq!((cell.restore_objects, cell.restore_bytes), (3, 4_200_000));
         assert_eq!(cell.rate_mbps, 16, "celld's default rate");
@@ -347,7 +350,7 @@ mod tests {
 
         hydration.read(DONE);
         let done = only(&hydration);
-        assert_eq!(done.status, State::Complete);
+        assert_eq!(done.status, HydrationStatus::Complete);
         assert_eq!(done.started_at, cell.started_at);
         assert_eq!(
             done.completed,
@@ -366,12 +369,12 @@ mod tests {
         hydration.read(START);
         hydration.read(STOPPED);
         let cell = only(&hydration);
-        assert_eq!((cell.status, cell.rate_mbps), (State::Stopped, 4));
+        assert_eq!((cell.status, cell.rate_mbps), (HydrationStatus::Stopped, 4));
 
         let hydration = Hydration::new(&env(Some("4")), Path::new(NO_WATCH));
         hydration.read(START);
         hydration.read(r#"2026-10-15T18:00:02.000000Z  WARN celld::ltx_repl: paged hydration could not open the cell cell="do:shop/Filler/7f3a" epoch=1 error=gone"#);
-        assert_eq!(only(&hydration).status, State::Stopped);
+        assert_eq!(only(&hydration).status, HydrationStatus::Stopped);
     }
 
     #[test]
@@ -380,7 +383,10 @@ mod tests {
         hydration.read(START);
         hydration.read(PLAN);
         let cell = only(&hydration);
-        assert_eq!((cell.status, cell.rate_mbps), (State::Disabled, 0));
+        assert_eq!(
+            (cell.status, cell.rate_mbps),
+            (HydrationStatus::Disabled, 0)
+        );
         assert_eq!(cell.restore_bytes, 4_200_000);
     }
 
@@ -413,16 +419,16 @@ mod tests {
         hydration.read(START);
         // An eviction of the cell's earlier epoch leaves it hydrating.
         hydration.read(&EVICTED.replace("epoch=1", "epoch=0"));
-        assert_eq!(only(&hydration).status, State::Hydrating);
+        assert_eq!(only(&hydration).status, HydrationStatus::Hydrating);
         hydration.read(EVICTED);
-        assert_eq!(only(&hydration).status, State::Closed);
+        assert_eq!(only(&hydration).status, HydrationStatus::Closed);
 
         // A cell that finished hydrating keeps its summary.
         let hydration = Hydration::new(&env(None), Path::new(NO_WATCH));
         hydration.read(START);
         hydration.read(DONE);
         hydration.read(EVICTED);
-        assert_eq!(only(&hydration).status, State::Complete);
+        assert_eq!(only(&hydration).status, HydrationStatus::Complete);
     }
 
     #[test]
@@ -439,14 +445,17 @@ mod tests {
         };
 
         let later = started_at + RESIDENCY_GRACE_MS + 1;
-        assert_eq!(status(Some(&resident), later), State::Hydrating);
+        assert_eq!(status(Some(&resident), later), HydrationStatus::Hydrating);
         // Unread residents say nothing.
-        assert_eq!(status(None, later), State::Hydrating);
+        assert_eq!(status(None, later), HydrationStatus::Hydrating);
         // A restore still activating isn't resident yet.
-        assert_eq!(status(Some(&gone), started_at + 1_000), State::Hydrating);
-        assert_eq!(status(Some(&gone), later), State::Closed);
+        assert_eq!(
+            status(Some(&gone), started_at + 1_000),
+            HydrationStatus::Hydrating
+        );
+        assert_eq!(status(Some(&gone), later), HydrationStatus::Closed);
         // Closed stays closed when the state can't be read.
-        assert_eq!(status(None, later), State::Closed);
+        assert_eq!(status(None, later), HydrationStatus::Closed);
     }
 
     #[test]
@@ -456,7 +465,10 @@ mod tests {
         hydration.read(DONE);
         hydration.read(START);
         let cell = only(&hydration);
-        assert_eq!((cell.status, cell.completed), (State::Hydrating, None));
+        assert_eq!(
+            (cell.status, cell.completed),
+            (HydrationStatus::Hydrating, None)
+        );
     }
 
     #[test]

@@ -28,12 +28,13 @@ use crate::sandbox::landlock::Ruleset;
 use crate::storage::AppCredentials;
 
 mod container_env;
-pub mod hydration;
+mod hydration;
 mod process_group;
 
-use hydration::{CellHydration, Hydration};
+use hydration::Hydration;
 
 pub use container_env::ContainerEnv;
+pub use hydration::CellHydration;
 
 /// celld's default bound on a draining Node (`CELLD_SHUTDOWN_TOTAL_MS`).
 const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
@@ -745,7 +746,18 @@ pub struct NodeState {
     pub rss_bytes: u64,
     /// The Version of the Deployment the Node serves.
     pub version: Option<String>,
-    /// RSS less the allocator's slack: what celld sheds on.
+    pub load: NodeLoad,
+    /// The cells resident on the Node now.
+    pub residents: Option<BTreeSet<String>>,
+}
+
+/// A Node's memory, CPU and pressure, and the cells and requests still
+/// warming up, as `GET /state` reports them and `/status` passes them on.
+#[derive(serde::Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeLoad {
+    /// RSS less the allocator's slack, which celld sheds on against the
+    /// Node's `memoryMb` ceiling.
     pub in_use_bytes: Option<u64>,
     /// The process's CPU use, in percent of one core.
     pub cpu_percent: Option<f64>,
@@ -760,8 +772,6 @@ pub struct NodeState {
     pub activating: Option<u64>,
     /// Requests queued until a cell may become resident.
     pub capacity_waiting: Option<u64>,
-    /// The cells resident on the Node now.
-    pub residents: Option<BTreeSet<String>>,
 }
 
 /// Decodes celld's `GET /state` answer.
@@ -771,7 +781,7 @@ fn parse_state(body: &[u8]) -> serde_json::Result<NodeState> {
         version: Option<String>,
     }
     #[derive(serde::Deserialize)]
-    struct Load {
+    struct Sample {
         cpu_percent_x100: Option<u64>,
         pressured: Option<bool>,
         memory_headroom: Option<bool>,
@@ -782,7 +792,7 @@ fn parse_state(body: &[u8]) -> serde_json::Result<NodeState> {
         rss_bytes: u64,
         deployment: Option<Deployment>,
         in_use_bytes: Option<u64>,
-        node_load: Option<Load>,
+        node_load: Option<Sample>,
         shedding: Option<String>,
         restoring: Option<u64>,
         activating: Option<u64>,
@@ -790,24 +800,26 @@ fn parse_state(body: &[u8]) -> serde_json::Result<NodeState> {
         residents: Option<BTreeSet<String>>,
     }
     let snapshot: Snapshot = serde_json::from_slice(body)?;
-    let load = snapshot.node_load;
-    let load = load.as_ref();
+    let sample = snapshot.node_load;
+    let sample = sample.as_ref();
     Ok(NodeState {
         owned_cells: snapshot.owned_cells,
         rss_bytes: snapshot.rss_bytes,
         version: snapshot
             .deployment
             .and_then(|deployment| deployment.version),
-        in_use_bytes: snapshot.in_use_bytes,
-        cpu_percent: load
-            .and_then(|load| load.cpu_percent_x100)
-            .map(|cpu| cpu as f64 / 100.0),
-        pressured: load.and_then(|load| load.pressured),
-        memory_headroom: load.and_then(|load| load.memory_headroom),
-        shedding: snapshot.shedding,
-        restoring: snapshot.restoring,
-        activating: snapshot.activating,
-        capacity_waiting: snapshot.capacity_waiting,
+        load: NodeLoad {
+            in_use_bytes: snapshot.in_use_bytes,
+            cpu_percent: sample
+                .and_then(|sample| sample.cpu_percent_x100)
+                .map(|cpu| cpu as f64 / 100.0),
+            pressured: sample.and_then(|sample| sample.pressured),
+            memory_headroom: sample.and_then(|sample| sample.memory_headroom),
+            shedding: snapshot.shedding,
+            restoring: snapshot.restoring,
+            activating: snapshot.activating,
+            capacity_waiting: snapshot.capacity_waiting,
+        },
         residents: snapshot.residents,
     })
 }
@@ -1320,14 +1332,14 @@ mod tests {
         .unwrap();
         assert_eq!((state.owned_cells, state.rss_bytes), (3, 2000));
         assert_eq!(state.version.as_deref(), Some("v1"));
-        assert_eq!(state.in_use_bytes, Some(1500));
-        assert_eq!(state.cpu_percent, Some(123.45));
-        assert_eq!(state.pressured, Some(true));
-        assert_eq!(state.memory_headroom, Some(false));
-        assert_eq!(state.shedding.as_deref(), Some("memory"));
-        assert_eq!(state.restoring, Some(2));
-        assert_eq!(state.activating, Some(1));
-        assert_eq!(state.capacity_waiting, Some(4));
+        assert_eq!(state.load.in_use_bytes, Some(1500));
+        assert_eq!(state.load.cpu_percent, Some(123.45));
+        assert_eq!(state.load.pressured, Some(true));
+        assert_eq!(state.load.memory_headroom, Some(false));
+        assert_eq!(state.load.shedding.as_deref(), Some("memory"));
+        assert_eq!(state.load.restoring, Some(2));
+        assert_eq!(state.load.activating, Some(1));
+        assert_eq!(state.load.capacity_waiting, Some(4));
         assert_eq!(state.residents, Some(BTreeSet::from(["a".to_string()])));
     }
 
@@ -1340,14 +1352,14 @@ mod tests {
                 .unwrap();
         assert_eq!((state.owned_cells, state.rss_bytes), (1, 10));
         assert_eq!(state.version, None);
-        assert_eq!(state.in_use_bytes, None);
-        assert_eq!(state.cpu_percent, None);
-        assert_eq!(state.pressured, None);
-        assert_eq!(state.memory_headroom, None);
-        assert_eq!(state.shedding, None);
-        assert_eq!(state.restoring, None);
-        assert_eq!(state.activating, None);
-        assert_eq!(state.capacity_waiting, None);
+        assert_eq!(state.load.in_use_bytes, None);
+        assert_eq!(state.load.cpu_percent, None);
+        assert_eq!(state.load.pressured, None);
+        assert_eq!(state.load.memory_headroom, None);
+        assert_eq!(state.load.shedding, None);
+        assert_eq!(state.load.restoring, None);
+        assert_eq!(state.load.activating, None);
+        assert_eq!(state.load.capacity_waiting, None);
         assert_eq!(state.residents, None);
         assert!(parse_state(b"not json").is_err());
     }

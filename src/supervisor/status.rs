@@ -6,8 +6,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::{AppView, Supervisor};
-use crate::celld::Node;
-use crate::celld::hydration::CellHydration;
+use crate::celld::{CellHydration, Node, NodeLoad};
 use crate::public::PublicView;
 use crate::sandbox::SandboxView;
 use crate::state::ResealView;
@@ -49,18 +48,8 @@ pub struct AppStatus {
 pub struct CelldView {
     pub owned_cells: Option<u64>,
     pub rss_bytes: Option<u64>,
-    /// RSS less the allocator's slack, which celld sheds on against the
-    /// Node's `memoryMb` ceiling.
-    pub in_use_bytes: Option<u64>,
-    /// CPU use in percent of one core.
-    pub cpu_percent: Option<f64>,
-    pub pressured: Option<bool>,
-    pub memory_headroom: Option<bool>,
-    /// Why celld is shedding cells, while it is.
-    pub shedding: Option<String>,
-    pub restoring: Option<u64>,
-    pub activating: Option<u64>,
-    pub capacity_waiting: Option<u64>,
+    #[serde(flatten)]
+    pub load: NodeLoad,
     /// The Version of the Deployment the Node serves.
     pub version: Option<String>,
     /// Why celld's state couldn't be read.
@@ -149,14 +138,7 @@ async fn report(node: &Node) -> CelldView {
         Ok(state) => CelldView {
             owned_cells: Some(state.owned_cells),
             rss_bytes: Some(state.rss_bytes),
-            in_use_bytes: state.in_use_bytes,
-            cpu_percent: state.cpu_percent,
-            pressured: state.pressured,
-            memory_headroom: state.memory_headroom,
-            shedding: state.shedding,
-            restoring: state.restoring,
-            activating: state.activating,
-            capacity_waiting: state.capacity_waiting,
+            load: state.load,
             version: state.version,
             error: None,
             hydration: node.hydration(state.residents.as_ref()),
