@@ -43,11 +43,44 @@ const node = (
           capacityWaiting: 0,
           version: "v7f3a91c2",
           error: null,
+          hydration: [],
           ...celld,
         },
       }),
   ...overrides,
 });
+
+/**
+ * A paged D1 cell of `blog-91be`'s, restored `agoMs` before the fixture
+ * loads.
+ */
+const pagedCell = (cell: string, agoMs: number, overrides: Record<string, unknown>) => ({
+  cell,
+  status: "hydrating",
+  startedAt: Date.now() - agoMs,
+  restoreObjects: 1785,
+  restoreBytes: 7.9 * 1024 * MB,
+  rateMbps: 4,
+  completed: null,
+  ...overrides,
+});
+
+/**
+ * Each `blog-91be` Node's paged cells, one of every hydration status.
+ */
+const blogHydration = [
+  [
+    pagedCell("D1:posts", 6 * 60_000, {}),
+    pagedCell("D1:comments", 40 * 60_000, {
+      status: "complete",
+      restoreObjects: 212,
+      restoreBytes: 640 * MB,
+      completed: { pages: 344_471, faults: 1_204, steps: 1_346, elapsedMs: 1_110_000 },
+    }),
+  ],
+  [pagedCell("D1:posts", 3 * 3_600_000, { status: "disabled", rateMbps: 0 })],
+  [pagedCell("D1:posts", 12 * 60_000, { status: "stopped" })],
+];
 
 const SECRETS = "__ORGANISM_SECRET_NAMES";
 
@@ -410,7 +443,9 @@ export const fixtureStatus = {
     app("blog-91be", {
       memoryMb: 1024,
       version: "v5c88b014",
-      nodes: [0, 1, 2].map((i) => node("blog-91be", i, {}, { version: "v5c88b014" })),
+      nodes: [0, 1, 2].map((i) =>
+        node("blog-91be", i, {}, { version: "v5c88b014", hydration: blogHydration[i] }),
+      ),
     }),
     app("shop-1c2d", {
       version: "v3e0b7d55",

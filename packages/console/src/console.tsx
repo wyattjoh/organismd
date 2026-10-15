@@ -29,6 +29,7 @@ import {
 } from "./ui/ui.tsx";
 import { WorkerOverview } from "./worker-overview.tsx";
 import { AppLogs, logTarget } from "./logs-panel.tsx";
+import { HydrationPanel } from "./hydration-panel.tsx";
 import { configNotice, useAppWorkers, useStatus } from "./data.ts";
 
 type Section = "overview" | "apps";
@@ -420,6 +421,7 @@ export const NodeCard = ({ node }: { node: NodeView }) => {
           </div>
         ))}
       </div>
+      <HydrationPanel cells={celld?.hydration ?? []} />
       {(node.error || node.celld?.error) && (
         <p className="font-mono text-[12px] text-err">{node.error ?? node.celld?.error}</p>
       )}

@@ -104,6 +104,36 @@ test("a Node card whose celld state is unreadable shows its error and no figures
   );
 });
 
+test("a Node card lists its paged cells' hydration, even while celld's state is unreadable", () => {
+  const shown = text(
+    renderToStaticMarkup(
+      <NodeCard
+        node={node({
+          ownedCells: null,
+          rssBytes: null,
+          version: null,
+          error: "timed out",
+          hydration: [
+            {
+              cell: "Filler:ab",
+              status: "disabled",
+              startedAt: Date.now() - 60_000,
+              restoreObjects: 1,
+              restoreBytes: 4 * MiB,
+              rateMbps: 0,
+              completed: null,
+            },
+          ],
+        })}
+      />,
+    ),
+  );
+  expect(shown).toContain(
+    "Serves none D1 hydration Cell Size Objects Status Elapsed Rate Filler:ab 4 MiB 1 Disabled",
+  );
+  expect(shown).toEndWith("off timed out");
+});
+
 test("the App overview shows the computed memory share, not only that it is automatic", () => {
   const memory = (status: AppStatus) =>
     text(renderToStaticMarkup(<AppFacts app={status} />)).match(

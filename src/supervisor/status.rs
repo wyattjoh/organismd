@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::{AppView, Supervisor};
 use crate::celld::Node;
+use crate::celld::hydration::CellHydration;
 use crate::public::PublicView;
 use crate::sandbox::SandboxView;
 use crate::state::ResealView;
@@ -64,6 +65,9 @@ pub struct CelldView {
     pub version: Option<String>,
     /// Why celld's state couldn't be read.
     pub error: Option<String>,
+    /// The Node's paged cells and their hydration, read from its lines, so
+    /// listed even when its state can't be read.
+    pub hydration: Vec<CellHydration>,
 }
 
 impl Supervisor {
@@ -155,9 +159,11 @@ async fn report(node: &Node) -> CelldView {
             capacity_waiting: state.capacity_waiting,
             version: state.version,
             error: None,
+            hydration: node.hydration(),
         },
         Err(error) => CelldView {
             error: Some(format!("{error:#}")),
+            hydration: node.hydration(),
             ..CelldView::default()
         },
     }

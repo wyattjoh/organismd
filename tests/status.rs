@@ -7,7 +7,7 @@ mod harness;
 use std::time::Duration;
 
 use harness::{Daemon, DaemonConfig, Harness, Ndjson, counter, signal, wait_until};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -168,6 +168,141 @@ fn a_running_node_reports_its_memory_against_its_ceiling_cpu_and_pressure() {
         status["apps"][0]["nodes"][0]["celld"]["inUseBytes"].is_u64()
     });
     reported(snapshots.last().unwrap());
+}
+
+/// A Worker whose one Durable Object holds a database of about `?fill=` MiB
+/// of random rows, so a restore of it has pages to hydrate, and answers its
+/// row count.
+fn filler() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+export class Filler {
+  constructor(state) {
+    this.sql = state.storage.sql;
+    this.sql.exec("CREATE TABLE IF NOT EXISTS rows (data BLOB)");
+  }
+  async fetch(request) {
+    const fill = Number(new URL(request.url).searchParams.get("fill") ?? 0);
+    for (let i = 0; i < fill * 4; i++) {
+      this.sql.exec("INSERT INTO rows VALUES (randomblob(262144))");
+    }
+    return new Response(String(this.sql.exec("SELECT count(*) AS n FROM rows").one().n));
+  }
+}
+export default {
+  fetch(request, env) {
+    return env.FILLER.get(env.FILLER.idFromName("db")).fetch(request);
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "durable_objects": { "bindings": [{ "name": "FILLER", "class_name": "Filler" }] },
+            "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Filler"] }],
+        },
+    })
+}
+
+/// Creates App `shop` paging every restore, fills its database with about
+/// 4 MiB, then Rolls it with `CELLD_LTX_HYDRATE_MBPS` at `rate`, so its new
+/// Node, with an empty data directory, restores the database paged once
+/// the first request after the Roll reaches it. Returns the new Node's
+/// view once it lists the cell's hydration.
+fn roll_into_a_paged_restore(daemon: &Daemon, rate: &str) -> Value {
+    let paged = json!({ "CELLD_LTX_PAGED_MIN_MB": "0" });
+    daemon.create_app_with(json!({ "name": "shop", "env": paged }));
+    daemon.commit_artifact("shop", filler());
+    let (code, body) = daemon.app_get("shop", "/?fill=4");
+    assert_eq!((code, body.as_str()), (200, "16"));
+
+    let env = json!({ "CELLD_LTX_PAGED_MIN_MB": "0", "CELLD_LTX_HYDRATE_MBPS": rate });
+    let (code, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "env": env })));
+    assert_eq!(code, 200, "{body}\n{}", daemon.logs());
+    // celld pages a restore only once its Fleet sampler has seen every
+    // live lease read paged epochs.
+    wait_until("the new Node to open its paged gate", NODE_TIMEOUT, || {
+        (daemon.logs().lines())
+            .any(|line| {
+                line.contains("[shop/1]")
+                    && line.contains("paged_gate")
+                    && line.contains("open=true")
+            })
+            .then_some(())
+    });
+    let (code, body) = daemon.app_get("shop", "/");
+    assert_eq!((code, body.as_str()), (200, "16"));
+    wait_until("the new Node to list its hydration", NODE_TIMEOUT, || {
+        let status = status(daemon);
+        let node = app(&status, "shop")["nodes"][0].clone();
+        (node["generation"] == 1 && node["celld"]["hydration"].as_array()?.len() == 1)
+            .then_some(node)
+    })
+}
+
+#[test]
+fn a_paged_restore_reports_its_hydration_until_it_completes() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+
+    // At 1 MiB/s each 1 MiB step waits a second, so 4 MiB hydrate for a
+    // few seconds.
+    let node = roll_into_a_paged_restore(&daemon, "1");
+    let cell = &node["celld"]["hydration"][0];
+    assert_eq!(cell["status"], "hydrating", "{node}");
+    assert!(cell["cell"].is_string(), "{node}");
+    assert!(cell["startedAt"].as_u64().unwrap() > 0, "{node}");
+    assert!(cell["restoreObjects"].as_u64().unwrap() >= 1, "{node}");
+    assert!(cell["restoreBytes"].as_u64().unwrap() > 0, "{node}");
+    assert_eq!(cell["rateMbps"], 1, "{node}");
+    assert_eq!(cell["completed"], Value::Null, "{node}");
+
+    let done = wait_until("the cell to hydrate", NODE_TIMEOUT, || {
+        let status = status(&daemon);
+        let done = app(&status, "shop")["nodes"][0]["celld"]["hydration"][0].clone();
+        (done["status"] == "complete").then_some(done)
+    });
+    assert_eq!(done["cell"], cell["cell"], "{done}");
+    assert_eq!(done["startedAt"], cell["startedAt"], "{done}");
+    let completed = &done["completed"];
+    assert!(completed["pages"].as_u64().unwrap() >= 1024, "{done}");
+    // More than one step, each after a second's pause.
+    assert!(completed["steps"].as_u64().unwrap() >= 2, "{done}");
+    assert!(completed["faults"].is_u64(), "{done}");
+    assert!(completed["elapsedMs"].as_u64().unwrap() >= 1000, "{done}");
+}
+
+#[test]
+fn a_paged_restore_without_hydration_reports_it_disabled() {
+    const TOKEN: &str = "test-status-hydration-token";
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            api_token: Some(TOKEN.to_string()),
+            ..DaemonConfig::default()
+        },
+    );
+
+    let node = roll_into_a_paged_restore(&daemon, "0");
+    let cell = &node["celld"]["hydration"][0];
+    assert_eq!(cell["status"], "disabled", "{node}");
+    assert_eq!(cell["rateMbps"], 0, "{node}");
+    assert!(cell["restoreBytes"].as_u64().unwrap() > 0, "{node}");
+    assert_eq!(cell["completed"], Value::Null, "{node}");
+
+    // `/events` carries the same hydration.
+    let address = daemon.remote.expect("TCP API enabled");
+    let mut events = Ndjson::open(address, "/events", TOKEN, Duration::from_secs(4));
+    let snapshots = events.until(Duration::from_secs(4), |status| {
+        status["apps"][0]["nodes"][0]["celld"]["hydration"][0]["status"] == "disabled"
+    });
+    let streamed = &snapshots.last().unwrap()["apps"][0]["nodes"][0]["celld"]["hydration"][0];
+    assert_eq!(streamed["cell"], cell["cell"], "{streamed}");
 }
 
 #[test]

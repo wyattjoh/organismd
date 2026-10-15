@@ -27,7 +27,10 @@ use crate::sandbox::landlock::Ruleset;
 use crate::storage::AppCredentials;
 
 mod container_env;
+pub mod hydration;
 mod process_group;
+
+use hydration::{CellHydration, Hydration};
 
 pub use container_env::ContainerEnv;
 
@@ -564,7 +567,10 @@ impl Celld {
         // log stream, never a source of control-plane addresses.
         let (out_logs, out_node, mut out_parser) =
             (spec.logs.clone(), spec.id.clone(), Parser::default());
+        let hydration = Arc::new(Hydration::new(&spec.env));
+        let out_hydration = hydration.clone();
         let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
+            out_hydration.read(line);
             if let Some(parsed) = out_parser.parse(line) {
                 out_logs.push(&out_node, log::Stream::Stdout, parsed);
             }
@@ -659,6 +665,7 @@ impl Celld {
             health: Mutex::new((0, false)),
             restart: Mutex::new(None),
             sandboxed,
+            hydration,
         })
     }
 }
@@ -726,6 +733,8 @@ pub struct Node {
     /// When organismd starts this exited Node's replacement, and the backoff
     /// it waits out until then.
     restart: Mutex<Option<(Instant, Duration)>>,
+    /// Its paged cells, fed by its stdout, where celld logs.
+    hydration: Arc<Hydration>,
 }
 
 /// What a Node reports about itself on celld's `GET /state`. Every figure
@@ -885,6 +894,11 @@ impl Node {
                     String::from_utf8_lossy(&body)
                 )
             })
+    }
+
+    /// The Node's paged cells and their hydration, read from its own lines.
+    pub fn hydration(&self) -> Vec<CellHydration> {
+        self.hydration.view()
     }
 
     /// Records that organismd starts this exited Node's replacement after
