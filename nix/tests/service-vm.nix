@@ -120,7 +120,12 @@ pkgs.testers.runNixOSTest {
 
     with subtest("missing age credential fails closed"):
         machine.succeed("mv /run/fixtures/identity /run/fixtures/identity.saved")
-        machine.fail("systemctl start organism.service")
+        # Type=simple may report success before child credential setup fails.
+        # Assert the eventual specific systemd credential failure, not that race.
+        code, _ = machine.execute("systemctl start organism.service")
+        assert code in [0, 1], code
+        machine.wait_until_succeeds("test $(systemctl show -p ExecMainStatus --value organism.service) = 243", timeout=15)
+        machine.succeed("test ! -S /run/organism/organismd.sock")
         machine.succeed("systemctl stop organism.service")
         machine.succeed("mv /run/fixtures/identity.saved /run/fixtures/identity")
 
