@@ -142,7 +142,7 @@ pkgs.testers.runNixOSTest {
         status = api("GET", "/status")
         assert status["sandbox"]["mode"] == "landlock", status
         assert status["sandbox"]["abi"] >= 9, status
-        machine.succeed("test $(stat -c %a /run/organism) = 700; test $(stat -c %a /var/lib/organism) = 700; test $(stat -c %a " + socket + ") = 600")
+        machine.succeed("test $(stat -c %a /run/organism) = 700 && test $(stat -c %a /var/lib/organism) = 700 && test $(stat -c %a " + socket + ") = 600")
         machine.fail("su -s /bin/sh outsider -c 'curl --fail --max-time 3 --unix-socket " + socket + " http://localhost/status'")
         assert machine.succeed("curl --silent --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
         assert machine.succeed("curl --silent --max-time 3 -H 'Authorization: Bearer invalid-test-token' -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
@@ -204,7 +204,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl stop organism.service", timeout=210)
         for app in apps.values():
             machine.succeed("test ! -e /proc/" + str(app["nodes"][0]["pid"]))
-        machine.succeed("test -d /var/lib/organism; systemctl start organism.service")
+        machine.succeed("test -d /var/lib/organism && systemctl start organism.service")
         machine.wait_until_succeeds("curl --fail --silent --max-time 3 --unix-socket " + socket + " http://localhost/status >/dev/null", timeout=120)
         for name in apps:
             app = api("GET", "/apps/" + name)
