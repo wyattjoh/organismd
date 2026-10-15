@@ -1,0 +1,70 @@
+# Relocatable: consumers may callPackage this file from an unpacked source release.
+{
+  lib,
+  rustPlatform,
+  callPackage,
+  cmake,
+  perl,
+  sourceRevision ? null,
+}:
+let
+  manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
+  celld = callPackage ./celld.nix { };
+  src = lib.cleanSourceWith {
+    src = ../.;
+    # Include the unit-test fixture closure, but no developer inputs, reference
+    # submodules, JavaScript, checkout metadata, or integration-test targets.
+    filter =
+      path: _type:
+      let
+        relative = lib.removePrefix (toString ../. + "/") (toString path);
+      in
+      relative == "Cargo.toml"
+      || relative == "Cargo.lock"
+      || relative == "src"
+      || lib.hasPrefix "src/" relative
+      || relative == "tests"
+      || relative == "tests/fixtures"
+      || relative == "tests/fixtures/container-rules.json";
+  };
+  sourceInfo = {
+    revision = sourceRevision;
+    source = toString src;
+    inherit (manifest.package) version;
+    celldVersion = celld.version;
+  };
+in
+rustPlatform.buildRustPackage {
+  pname = "organismctl";
+  inherit (manifest.package) version;
+  inherit src;
+  cargoLock.lockFile = ../Cargo.lock;
+
+  # aws-lc-sys builds rustls' native crypto backend with CMake and Perl.
+  nativeBuildInputs = [
+    cmake
+    perl
+  ];
+
+  # Unit tests use temporary files/processes; full integration tests need
+  # storage, kernel facilities and Bun and remain in the existing CI lane.
+  cargoTestFlags = [
+    "--bin"
+    "organismctl"
+  ];
+
+  postInstall = ''
+    mkdir -p "$out/nix-support"
+    printf '%s\n' ${lib.escapeShellArg (builtins.toJSON sourceInfo)} > "$out/nix-support/source-info.json"
+  '';
+
+  passthru = {
+    inherit celld sourceRevision sourceInfo;
+  };
+  meta = {
+    description = "Run several celld applications side by side on one host";
+    license = lib.licenses.mit;
+    mainProgram = "organismctl";
+    platforms = [ "x86_64-linux" ];
+  };
+}

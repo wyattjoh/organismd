@@ -9,6 +9,7 @@ devenv shell          # enter the pinned Rust/tooling environment
 devenv test           # fmt check, clippy, package checks, and every test
 cargo build
 cargo test
+nix flake check --option sandbox true  # distribution packages/checks; x86_64-linux builder
 organismctl token create --name <repo>-ci --stack <Stack> --stage prod  # a deploy API token (ADR 0016)
 
 ```

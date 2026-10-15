@@ -12,6 +12,10 @@ Alchemy builds a Worker into an **Artifact** and stages it with organismd. Its A
 
 The provider supports Workers, Durable Objects, KV, D1, R2, Queues, Cron Triggers, static assets, and registry-backed containers (experimental). The Worker is the deploy unit: Workers joined by service bindings (`bindWorker`, `Fetch`, or a Worker in `env`) are one App, sharing its Node and data, and the App is named after its anchor Worker. An App with more than one Worker gets a generated router, and each Worker has a Service name of its own, its script name, unless its `workersDev` is off (see [Join a tailnet](#join-a-tailnet)). For the domain terms and design trade-offs, see [CONTEXT.md](CONTEXT.md) and the [architecture decisions](docs/adr/).
 
+## Nix packages
+
+Build organismctl and its matched stock celld on x86_64-linux through the [distribution flake or ordinary package imports](docs/nix.md). The distribution build is independent of the development shell; source-release access and daemon runtime prerequisites still apply.
+
 ## Run an Organism
 
 Use the repository's [devenv](https://devenv.sh/) shell for the pinned Rust toolchain and celld binary. organismd runs its Nodes in a Landlock sandbox by default, which needs Linux with Landlock ABI 9 (Linux 7.1 or newer, with `landlock` among the kernel's LSMs); on any other host, including macOS, set `"sandbox": { "mode": "none" }` (see [Sandbox Nodes](#sandbox-nodes)). You need an existing S3 bucket and credentials with permission to read, write, list, and delete objects and to perform conditional writes. Destructive App cleanup also requires strongly consistent LIST and HEAD results after writes and deletes: an empty LIST is how organismd confirms a Prefix is gone, and HEAD confirms each batch makes deletion progress. LIST key ordering is not required. AWS S3 general-purpose buckets and the local MinIO test service provide this; eventually consistent LIST backends cannot safely confirm cleanup. For an S3-compatible store, set `endpoint` and `region` as appropriate; without `endpoint`, organismd uses AWS S3.

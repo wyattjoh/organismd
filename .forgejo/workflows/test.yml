@@ -12,6 +12,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Always run, including Nix-only pull requests. Do not enter devenv: this
+  # distribution lane has only the flake's public locked nixpkgs input.
+  nix-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Nix
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /nix
+          sudo chown "$(id -u):$(id -g)" /nix
+          curl -sSfL https://releases.nixos.org/nix/nix-2.34.8/install | sh -s -- --no-daemon --yes
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+      - name: Check clean distribution source
+        env:
+          NIX_CONFIG: |
+            experimental-features = nix-command flakes
+            build-users-group =
+            sandbox = true
+        run: |
+          set -euo pipefail
+          # No .git, reference submodules, private development inputs, or JS.
+          source=$(mktemp -d)
+          trap 'rm -rf "$source"' EXIT
+          git archive HEAD Cargo.toml Cargo.lock src nix flake.nix flake.lock \
+            tests/fixtures/container-rules.json | tar -x -C "$source"
+          timeout 55m nix flake check "path:$source" --system x86_64-linux --print-build-logs
+
   # The integration tests run one at a time, so they are split across
   # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files, rust-1
   # also runs the formatting check and clippy, and stacks-1 also runs the
@@ -193,9 +222,9 @@ jobs:
             timeout 25m cargo test --test alchemy_stacks -- --nocapture
           '
 
-  # One stable check only passes when every shard passes.
+  # One stable check only passes when every shard and distribution check passes.
   ci-complete:
-    needs: [test]
+    needs: [test, nix-package]
     runs-on: ubuntu-latest
     steps:
       - run: echo "all required CI jobs passed"
