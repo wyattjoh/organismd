@@ -2,7 +2,17 @@
 // with breadcrumb topbar, stat cards, an Apps table, and an App detail with
 // segmented tabs, its Overview tab opening on a wired strip of the App's
 // committed bindings.
-import { Boxes, Cpu, LayoutGrid, Layers, Server, TriangleAlert } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Boxes,
+  Cpu,
+  LayoutGrid,
+  Layers,
+  Server,
+  TriangleAlert,
+} from "lucide-react";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { Tooltip } from "radix-ui";
 import { useState, type ReactNode } from "react";
@@ -187,6 +197,7 @@ const Overview = ({
   const nodes = status.apps.reduce((n, app) => n + app.nodes.length, 0);
   const healthy = status.apps.reduce((n, app) => n + healthyNodes(app), 0);
   const converged = status.apps.filter((app) => app.converged).length;
+  const [sort, setSort] = useState<AppSort | null>(null);
 
   return (
     <div className="flex animate-fade-in flex-col gap-5">
@@ -207,13 +218,32 @@ const Overview = ({
           />
         </div>
       )}
-      <AppsTable status={status} onSelect={onSelect} />
+      <AppsTable apps={status.apps} sort={sort} onSort={setSort} onSelect={onSelect} />
     </div>
   );
 };
 
+/**
+ * The direction the Apps table sorts its memory use column in.
+ */
+export type AppSort = "ascending" | "descending";
+
+/**
+ * The sort a click on the memory use header switches to: the heaviest App
+ * first, then reversed on each further click.
+ */
+export const nextSort = (sort: AppSort | null): AppSort =>
+  sort === "descending" ? "ascending" : "descending";
+
+const SORT_ICON = { ascending: ArrowUp, descending: ArrowDown } as const;
+
+/**
+ * A column a table can sort by, with its current direction.
+ */
+type SortableColumn = { label: string; sort: AppSort | null; onSort: () => void };
+
 const appColumns =
-  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(100px,0.6fr)]";
+  "grid grid-cols-[minmax(180px,1.2fr)_minmax(120px,0.8fr)_minmax(120px,0.8fr)_minmax(140px,1fr)_minmax(260px,1.2fr)_minmax(100px,0.6fr)]";
 
 const TableFrame = ({
   label,
@@ -223,35 +253,108 @@ const TableFrame = ({
 }: {
   label: string;
   columns: string;
-  head: string[];
+  head: (string | SortableColumn)[];
   children: ReactNode;
 }) => (
   <div className="relative overflow-x-auto rounded-[12px] shadow-frame">
     <div role="table" aria-label={label} className="min-w-[900px] bg-panel">
       <div role="row" className={cn(columns, "h-11 bg-header")}>
-        {head.map((column) => (
-          <span
-            key={column}
-            role="columnheader"
-            className="flex items-center px-5 text-[14px] text-white/50 text-etched"
-          >
-            {column}
-          </span>
-        ))}
+        {head.map((column) => {
+          if (typeof column === "string") {
+            return (
+              <span
+                key={column}
+                role="columnheader"
+                className="flex items-center px-5 text-[14px] text-white/50 text-etched"
+              >
+                {column}
+              </span>
+            );
+          }
+          const Icon = column.sort ? SORT_ICON[column.sort] : ArrowUpDown;
+          return (
+            <span
+              key={column.label}
+              role="columnheader"
+              aria-sort={column.sort ?? undefined}
+              className="flex items-center px-5 text-[14px] text-white/50 text-etched"
+            >
+              <button
+                type="button"
+                onClick={column.onSort}
+                className="flex cursor-pointer items-center gap-1.5 transition-colors hover:text-white/70"
+              >
+                {column.label}
+                <Icon className="size-3.5" />
+              </button>
+            </span>
+          );
+        })}
       </div>
       {children}
     </div>
   </div>
 );
 
-const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: string) => void }) => (
+/**
+ * An App's memory use: its fullest Node's in-use bytes as a fraction of that
+ * Node's ceiling, or `null` when no Node reports both.
+ */
+export const memoryUse = (app: AppStatus): number | null =>
+  app.nodes.reduce<number | null>((highest, node) => {
+    const inUse = node.celld?.inUseBytes;
+    if (inUse === null || inUse === undefined || !node.memoryMb) return highest;
+    const share = inUse / (node.memoryMb * 1024 * 1024);
+    return highest === null || share > highest ? share : highest;
+  }, null);
+
+/**
+ * Orders Apps by memory use in the given direction, keeping status order
+ * between equals and Apps without a figure last.
+ */
+const sortApps = (apps: readonly AppStatus[], sort: AppSort | null): readonly AppStatus[] => {
+  if (!sort) return apps;
+  const direction = sort === "ascending" ? 1 : -1;
+  return apps.toSorted((a, b) => {
+    const left = memoryUse(a);
+    const right = memoryUse(b);
+    if (left === null || right === null) return (left === null ? 1 : 0) - (right === null ? 1 : 0);
+    return (left - right) * direction;
+  });
+};
+
+/**
+ * The Apps table: each App's health, Version, Nodes and memory use, flagged
+ * when any of its Nodes is pressured or shedding.
+ */
+export const AppsTable = ({
+  apps,
+  sort,
+  onSort,
+  onSelect,
+}: {
+  apps: readonly AppStatus[];
+  sort: AppSort | null;
+  onSort: (sort: AppSort | null) => void;
+  onSelect: (app: string) => void;
+}) => (
   <TableFrame
     label="Apps"
     columns={appColumns}
-    head={["App", "Status", "Version", "Nodes", "Memory"]}
+    head={[
+      "App",
+      "Status",
+      "Version",
+      "Nodes",
+      { label: "Memory use", sort, onSort: () => onSort(nextSort(sort)) },
+      "Limit",
+    ]}
   >
-    {status.apps.map((app) => {
+    {sortApps(apps, sort).map((app) => {
       const health = HEALTH[appHealth(app)];
+      const use = memoryUse(app);
+      const pressured = app.nodes.some((node) => node.celld?.pressured);
+      const shedding = app.nodes.find((node) => node.celld?.shedding)?.celld?.shedding;
       return (
         <button
           type="button"
@@ -276,6 +379,11 @@ const AppsTable = ({ status, onSelect }: { status: Status; onSelect: (app: strin
           <span role="cell" className="flex items-center gap-1 px-5">
             <span className="font-[550] tabular-nums">{healthyNodes(app)}</span>
             <span className="text-white/50">/ {app.nodes.length} healthy</span>
+          </span>
+          <span role="cell" className="flex items-center gap-2 px-5 tabular-nums">
+            {use === null ? "—" : `${Math.round(use * 100)}%`}
+            {pressured && <Tag tone="amber">Pressured</Tag>}
+            {shedding && <Tag tone="red">Shedding: {shedding}</Tag>}
           </span>
           <span role="cell" className="flex items-center px-5 text-white/60 tabular-nums">
             {app.memoryMb ? `${app.memoryMb} MB` : "auto"}
