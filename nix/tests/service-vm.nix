@@ -76,7 +76,7 @@ pkgs.testers.runNixOSTest {
         secret=$(openssl rand -hex 32)
         printf 'AWS_ACCESS_KEY_ID=organism-test\nAWS_SECRET_ACCESS_KEY=%s\n' "$secret" >/run/fixtures/organism.env
         # Legacy transport must be removed by the unit, not reach the daemon.
-        printf 'ORGANISM_SECRETS_IDENTITY=obsolete-transport\n' >>/run/fixtures/organism.env
+        printf 'ORGANISM_SECRETS_IDENTITY=obsolete-transport\nCELLD_SHUTDOWN_TOTAL_MS=999999\n' >>/run/fixtures/organism.env
         printf 'ORGANISM_VM_PRIVATE_SENTINEL=%s\nORGANISM_TAILSCALE_CLIENT_SECRET=%s\n' "$secret" "$secret" >>/run/fixtures/organism.env
         jq -n --arg secret "$secret" '{identities:[{name:"organism-test",credentials:[{accessKey:"organism-test",secretKey:$secret}],actions:["Read","Write","List","Admin"]}]}' >/run/fixtures/s3.json
         age-keygen -o /run/fixtures/identity 2>/dev/null
@@ -211,7 +211,7 @@ pkgs.testers.runNixOSTest {
             assert "CREDENTIALS_DIRECTORY" not in env_names
             assert "AWS_SESSION_TOKEN" not in env_names
             # Compare in the guest without returning any credential values.
-            credential_check = "from pathlib import Path; import json; node = dict(x.split(b'=', 1) for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x); admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]; assert node.get(b'AWS_ACCESS_KEY_ID') and node[b'AWS_ACCESS_KEY_ID'] != admin['accessKey'].encode(); assert node.get(b'AWS_SECRET_ACCESS_KEY') and node[b'AWS_SECRET_ACCESS_KEY'] != admin['secretKey'].encode()"
+            credential_check = "from pathlib import Path; import json; node = dict(x.split(b'=', 1) for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x); admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]; assert node[b'CELLD_SHUTDOWN_TOTAL_MS'] == b'40000'; assert node.get(b'AWS_ACCESS_KEY_ID') and node[b'AWS_ACCESS_KEY_ID'] != admin['accessKey'].encode(); assert node.get(b'AWS_SECRET_ACCESS_KEY') and node[b'AWS_SECRET_ACCESS_KEY'] != admin['secretKey'].encode()"
             machine.succeed("python3 -c " + shlex.quote(credential_check))
             machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=60)
             apps[name] = app
@@ -284,7 +284,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("grep -qx 'finished in flight' /run/slow-response")
         for pid in pids:
             machine.succeed("test ! -e /proc/" + str(pid))
-        machine.succeed("test ! -e /sys/fs/cgroup/system.slice/organism.service/cgroup.procs || test ! -s /sys/fs/cgroup/system.slice/organism.service/cgroup.procs")
+        machine.succeed("test -z \"$(cat /sys/fs/cgroup/system.slice/organism.service/cgroup.procs 2>/dev/null)\"")
         machine.succeed("systemctl start organism.service")
         ready()
         retained()
@@ -312,15 +312,18 @@ pkgs.testers.runNixOSTest {
         # The public installed command refuses an early duplicate owner. Use
         # separate local paths so it cannot disturb the service's API socket.
         machine.succeed("python3 - <<'PY'\nimport json, subprocess\nenv=subprocess.check_output(['systemctl','show','-p','Environment','--value','organism.service']).decode(); path=next(v.split('=',1)[1] for v in env.split() if v.startswith('ORGANISM_CONFIG=')); c=json.load(open(path)); c['dataDir']='/var/lib/duplicate-organism'; c['api']={'socket':'/run/duplicate-organism.sock'}; c.pop('tailscale'); c.pop('secrets'); c['storageCredentials']={'mode':'shared'}; json.dump(c,open('/run/fixtures/duplicate.json','w'))\nPY")
+        duplicate = "set -a; . /run/fixtures/organism.env; unset ORGANISM_SECRETS_IDENTITY; timeout 8 organismctl daemon --config /run/fixtures/duplicate.json >/run/duplicate.log 2>&1"
+        machine.fail(duplicate)
+        machine.succeed("grep -q 'leased by another organismd' /run/duplicate.log")
         started = time.monotonic()
         machine.succeed("kill -KILL " + str(parent))
-        machine.fail("set -a; . /run/fixtures/organism.env; unset ORGANISM_SECRETS_IDENTITY; timeout 8 organismctl daemon --config /run/fixtures/duplicate.json >/run/duplicate.log 2>&1")
+        machine.fail(duplicate)
         machine.succeed("grep -q 'leased by another organismd' /run/duplicate.log")
         # tailscaled has no parent-death signal: parent exit alone is not
         # cleanup evidence. systemd must reap the remaining cgroup before
         # scheduling the restart; it need not wait for TimeoutStopSec.
-        for pid in pids:
-            machine.wait_until_succeeds("test ! -e /proc/" + str(pid), timeout=195)
+        for pid in members:
+            machine.wait_until_succeeds("test ! -e /proc/" + pid, timeout=195)
         ready()
         assert time.monotonic() - started >= 19
         machine.succeed("test $(systemctl show -p MainPID --value organism.service) != " + str(parent))
@@ -344,10 +347,12 @@ pkgs.testers.runNixOSTest {
             "print(json.dumps(objects,sort_keys=True))",
         ])
         before = machine.succeed("python3 -c " + shlex.quote(snapshot), timeout=60)
+        local_before = machine.succeed("cd /var/lib/organism && tar --sort=name -cf - . | sha256sum", timeout=30)
         machine.succeed(enabled_system + "/specialisation/disabled/bin/switch-to-configuration test", timeout=120)
         machine.fail("systemctl is-active organism.service")
         machine.succeed("test -d /var/lib/organism/tailscale && test -f /run/fixtures/identity")
         assert machine.succeed("python3 -c " + shlex.quote(snapshot), timeout=60) == before
+        assert machine.succeed("cd /var/lib/organism && tar --sort=name -cf - . | sha256sum", timeout=30) == local_before
         machine.succeed(enabled_system + "/bin/switch-to-configuration test", timeout=120)
         machine.succeed("systemctl start organism.service")
         ready()

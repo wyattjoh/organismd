@@ -51,6 +51,21 @@ assert base.systemd.services.organism.serviceConfig.MemoryDenyWriteExecute == fa
 assert lib.elem "AF_NETLINK" base.systemd.services.organism.serviceConfig.RestrictAddressFamilies;
 assert base.networking.firewall.allowedTCPPorts == [ ];
 assert base.networking.firewall.allowedUDPPorts == [ ];
+assert !base.services.tailscale.enable;
+assert
+  (enabled {
+    settings = {
+      bucket = "fixture";
+      tailscale.port = 41642;
+    };
+  }).networking.firewall.allowedUDPPorts == [ ];
+assert rejects "Tailscale" (enabled {
+  openTailscaleFirewall = true;
+  settings = {
+    bucket = "fixture";
+    tailscale.port = 0;
+  };
+});
 assert base.systemd.services.organism.serviceConfig.KillMode == "mixed";
 assert base.systemd.services.organism.serviceConfig.TimeoutStopSec == "180s";
 assert base.systemd.services.organism.serviceConfig.RestartSec == "40s";
@@ -135,4 +150,13 @@ assert
       tailscale.port = 41642;
     };
   }).networking.firewall.allowedUDPPorts == [ 41642 ];
+assert
+  (enabled {
+    openTailscaleFirewall = true;
+    settings = {
+      bucket = "fixture";
+      tailscale.port = 41642;
+      api.listen = "0.0.0.0:3004";
+    };
+  }).networking.firewall.allowedTCPPorts == [ ];
 true
