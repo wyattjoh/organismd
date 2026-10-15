@@ -11,4 +11,7 @@ assert flake.apps.${system}.organismctl.program == "${package}/bin/organismctl";
 assert flake.formatter.${system}.type == "derivation";
 assert flake.checks.${system}.package.drvPath == package.drvPath;
 assert flake.checks.${system}.versions.type == "derivation";
+assert flake.nixosModules.default == flake.nixosModules.organism;
+assert flake.checks.${system}.module-eval.type == "derivation";
+assert flake.nixosTests.${system}.organism.type == "derivation";
 true

@@ -14,6 +14,12 @@
       };
     in
     {
+      nixosModules = {
+        organism = ./nix/module.nix;
+        default = self.nixosModules.organism;
+      };
+      # Separate strict KVM lane: rootless container CI cannot execute this.
+      nixosTests.${system}.organism = import ./nix/tests/service-vm.nix { inherit pkgs; };
       packages.${system} = {
         inherit organismctl;
         inherit (organismctl) celld;
@@ -29,6 +35,9 @@
       };
       formatter.${system} = pkgs.nixfmt;
       checks.${system} = {
+        module-eval =
+          assert import ./nix/tests/module-eval.nix { inherit pkgs; };
+          pkgs.runCommand "organism-module-eval" { } "touch $out";
         package = organismctl;
         package-import =
           assert import ./nix/tests/package-eval.nix { inherit pkgs; } != "";

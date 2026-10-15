@@ -53,6 +53,53 @@ organismctl daemon --config /path/to/organism.jsonc
 
 This package does not provision a bucket, credentials, system account, service, network policy or optional managed-network binaries. Never put secret values in package arguments or Nix-generated configuration.
 
+## NixOS service
+
+Import `nixosModules.organism` (also `nixosModules.default`) or the same ordinary module from an unpacked release. The module uses the **consumer's** `pkgs`, without an overlay or flake-specific arguments:
+
+```nix
+{ pkgs, ... }:
+{
+  imports = [ "${source}/nix/module.nix" ];
+  services.organism = {
+    enable = true;
+    # Optional: the exact package imported from the same source archive.
+    package = pkgs.callPackage "${source}/nix/package.nix" { };
+    environmentFiles = [ "/run/credentials/organism-s3.env" ];
+    secretsIdentityEncryptedFile = "/etc/credstore.encrypted/organism-secrets-identity";
+    settings = {
+      bucket = "existing-organism-bucket";
+      endpoint = "https://s3.example.net";
+      region = "us-east-1";
+      budget = { memoryMb = 8192; placementWeight = 8; };
+      secrets.listen = "127.0.0.1:3005";
+      # Deliberate storage policy, not implicitly selected by this module.
+      storageCredentials = { mode = "prefix"; backend = "seaweedfs"; };
+    };
+  };
+}
+```
+
+`source` above is the consumer's hash-pinned unpacked source, not a private fetch performed by the module. Provision the existing bucket, compatible storage/admin identity and runtime credential files **separately** before starting `organism.service`. S3 uses the current `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN` environment contract; managed Tailscale uses `ORGANISM_TAILSCALE_CLIENT_SECRET`. `EnvironmentFile` supplies these variables. Loading a systemd credential does **not** export environment variables. Pass runtime string paths, never Nix path literals or secret values that would enter the world-readable store.
+
+The optional broker reads its age identity only from the systemd credential `organism-secrets-identity`: use either `secretsIdentityFile` (`LoadCredential`) or `secretsIdentityEncryptedFile` (`LoadCredentialEncrypted`), not both. Externally provisioned systemd credentials can also be added to the unit. `settings.secrets.identityFile` is rejected to keep one authority; the obsolete `ORGANISM_SECRETS_IDENTITY` environment transport is removed by the unit, and the daemon still rejects that transport when run directly. The TCP API is optional (`settings.api.listen`); stored scoped tokens work without setting a new break-glass `ORGANISM_API_TOKEN`.
+
+### Ownership and host policy
+
+The stable unit/account defaults are `organism.service`, user/group `organism`, `/var/lib/organism`, `/run/organism`, and `/run/organism/organismd.sock`. Set `uid`/`gid` for a fixed host identity (Strix uses 972); otherwise NixOS allocates them. `stateDirectory` and `runtimeDirectory` customize the directory **names** under `/var/lib` and `/run`. `socketPath` may choose a filename directly inside that runtime directory. Both directories are mode 0700; the daemon enforces a private mode-0600 socket. Disabling the service never deletes its persistent state or external bucket.
+
+`settings` is extensible JSON with typed unit-coupled fields. The default `settings.dataDir`, `settings.api.socket` and `settings.celld.version` derive from module paths and selected runtime. Conflicting values fail module assertions rather than silently disagreeing with the unit. `celldPackage` defaults to `package.celld`; explicit compatible runtime overrides must preserve its version. The daemon also checks the actual runtime binary at startup. Rust remains authoritative for all other settings and credential/kernel validation; evaluation never starts a daemon or takes a Bucket lease.
+
+Landlock is fail-closed by default and needs **ABI 9 or newer plus an enabled Landlock LSM**. The module does not replace the host kernel or silently disable confinement. Container engines and weaker Sandbox policy are never provisioned. `sandbox.apiApps` grants, `sandbox.readPaths`, storage credential mode and all application settings are explicit operator policy. Unset storage credentials retain the daemon's warning-bearing shared mode; select prefix credentials intentionally with a compatible backend/admin key.
+
+The unit supplies a CA bundle and selected celld on PATH. Add optional child tools through `extraPackages` (for example `pkgs.tailscale` >=1.98.9 for managed Tailscale). organismd owns managed tailscaled's lease-bound lifecycle; the module does not enable or reuse the host Tailscale service. No API/Node TCP ports open automatically. `openTailscaleFirewall = true` opens **only** the explicit nonzero `settings.tailscale.port` UDP port; host interfaces, UID fences, egress, sidecars, grants, media-proxy exceptions, storage provisioning and backups remain downstream.
+
+The foreground unit uses empty capabilities, strict filesystem protection, private temporary/device namespaces and compatible syscall/address-family restrictions. V8 executable mappings and `@pkey` remain allowed, as do Landlock and `AF_NETLINK` for managed tailscaled. Do not add `MemoryDenyWriteExecute=true` through a shared hardening layer. There is no service memory cap equal to the Node budget: Rolls and daemon/network overhead require extra headroom. Extend `systemd.services.organism` for host ordering and policy using normal NixOS merging; extensions must preserve these contracts.
+
+Shutdown uses `KillMode=mixed`, eventual systemd cgroup cleanup and a conservative 180-second timeout (API drain up to 60s, parallel Node drains up to 45s, managed Tailscale drain/stop up to 20s, public child stops up to 20s, plus cleanup). `RestartSec` derives from the configured lease TTL plus its one-sixth takeover margin and five seconds of headroom (40s for the 30s default). If overriding lifecycle settings, keep those bounds and any explicit daemon drain override in mind. `active` alone does not prove Registry restoration or Node readiness.
+
+Module evaluation runs in `checks.x86_64-linux.module-eval`. The separate mandatory real-Node Linux/KVM command and exact coverage are documented in [service acceptance](../nix/tests/README.md); static evaluation and package checks do not establish that acceptance.
+
 ## Source identity and updates
 
 Cargo's version (and `organismctl --version`) is not a source revision: several source snapshots can share it. Packaging leaves that runtime interface unchanged. The installed `nix-support/source-info.json` records the Cargo version, selected celld version, filtered Nix source path, and optional revision. The flake supplies its clean or dirty Git revision when available; ordinary imports and archives default to JSON `null`, rather than inventing a commit. Release producers should pass the archive's verified full revision explicitly.
