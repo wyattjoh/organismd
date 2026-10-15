@@ -66,6 +66,9 @@ let
   };
   rendered = json.generate "organism.json" cfg.settings;
   identityName = "organism-secrets-identity";
+  # Sequential API + concurrent Nodes (operator request + grace) + managed
+  # Tailscale + public children, then 15s for scheduling/lease/I/O cleanup.
+  minimumStopSeconds = 60 + builtins.div (cfg.nodeDrainTimeoutMs + 999) 1000 + 7 + 20 + 20 + 15;
 in
 {
   options.services.organism = {
@@ -140,10 +143,24 @@ in
       default = [ ];
       description = "Optional child tools (tailscale, pingap, cloudflared, engine CLI). Managed tailscaled remains owned by organismd.";
     };
+    nodeDrainTimeoutMs = mkOption {
+      type = types.ints.positive;
+      default = 40000;
+      description = "celld shutdown bound in milliseconds; owns CELLD_SHUTDOWN_TOTAL_MS even over environment files.";
+    };
+    shutdownTimeoutSeconds = mkOption {
+      type = types.ints.positive;
+      default = lib.max 180 minimumStopSeconds;
+      description = "systemd stop deadline; must accommodate API, parallel Nodes and managed-network drains plus cleanup.";
+    };
     openTailscaleFirewall = mkEnableOption "the explicitly configured managed Tailscale UDP port only";
   };
   config = mkIf cfg.enable {
     assertions = [
+      {
+        assertion = cfg.shutdownTimeoutSeconds >= minimumStopSeconds;
+        message = "services.organism.shutdownTimeoutSeconds must be at least ${toString minimumStopSeconds}s for the configured Node and managed-network drains.";
+      }
       {
         assertion = cfg.user != "root" && cfg.group != "root" && cfg.uid != 0 && cfg.gid != 0;
         message = "services.organism requires a dedicated unprivileged account.";
@@ -221,11 +238,12 @@ in
         ) "${identityName}:${cfg.secretsIdentityEncryptedFile}";
         # Do not let a legacy environment file restore the obsolete transport.
         UnsetEnvironment = [ "ORGANISM_SECRETS_IDENTITY" ];
-        ExecStart = "${cfg.package}/bin/organismctl daemon --config ${rendered}";
+        # env execs the daemon in place: foreground PID and signal semantics
+        # are unchanged, but EnvironmentFile cannot extend its drain silently.
+        ExecStart = "${pkgs.coreutils}/bin/env CELLD_SHUTDOWN_TOTAL_MS=${toString cfg.nodeDrainTimeoutMs} ${cfg.package}/bin/organismctl daemon --config ${rendered}";
         KillMode = "mixed";
-        # API <=60s + concurrent Nodes <=45s + Tailscale drain/stop <=20s
-        # + both public children <=20s, with room for lease/I/O cleanup.
-        TimeoutStopSec = "180s";
+        # Includes managed-network drains even when they are enabled later.
+        TimeoutStopSec = "${toString cfg.shutdownTimeoutSeconds}s";
         Restart = "on-failure";
         RestartSec = "${
           toString (cfg.settings.lease.ttlSeconds + builtins.div (cfg.settings.lease.ttlSeconds + 5) 6 + 5)

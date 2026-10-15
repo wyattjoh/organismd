@@ -51,6 +51,27 @@ assert base.systemd.services.organism.serviceConfig.MemoryDenyWriteExecute == fa
 assert lib.elem "AF_NETLINK" base.systemd.services.organism.serviceConfig.RestrictAddressFamilies;
 assert base.networking.firewall.allowedTCPPorts == [ ];
 assert base.networking.firewall.allowedUDPPorts == [ ];
+assert base.systemd.services.organism.serviceConfig.KillMode == "mixed";
+assert base.systemd.services.organism.serviceConfig.TimeoutStopSec == "180s";
+assert base.systemd.services.organism.serviceConfig.RestartSec == "40s";
+assert !(base.systemd.services.organism.serviceConfig ? MemoryMax);
+assert
+  (enabled {
+    settings = {
+      bucket = "fixture";
+      lease.ttlSeconds = 7;
+    };
+  }).systemd.services.organism.serviceConfig.RestartSec == "14s";
+assert rejects "shutdownTimeoutSeconds" (enabled {
+  shutdownTimeoutSeconds = 100;
+});
+assert rejects "shutdownTimeoutSeconds" (enabled {
+  nodeDrainTimeoutMs = 120000;
+  shutdownTimeoutSeconds = 180;
+});
+assert
+  (enabled { nodeDrainTimeoutMs = 120000; }).systemd.services.organism.serviceConfig.TimeoutStopSec
+  == "242s";
 assert failures custom == [ ];
 assert custom.services.organism.settings.dataDir == "/var/lib/custom-organism";
 assert custom.services.organism.settings.api.socket == "/run/custom-organism/api.sock";
