@@ -273,6 +273,9 @@ fn a_paged_restore_reports_its_hydration_until_it_completes() {
     assert!(completed["steps"].as_u64().unwrap() >= 2, "{done}");
     assert!(completed["faults"].is_u64(), "{done}");
     assert!(completed["elapsedMs"].as_u64().unwrap() >= 1000, "{done}");
+    // Every page of the cut is on disk.
+    let loaded = done["loadedRatio"].as_f64().unwrap();
+    assert!((0.99..=1.0).contains(&loaded), "{done}");
 }
 
 #[test]
@@ -294,6 +297,9 @@ fn a_paged_restore_without_hydration_reports_it_disabled() {
     assert_eq!(cell["rateMbps"], 0, "{node}");
     assert!(cell["restoreBytes"].as_u64().unwrap() > 0, "{node}");
     assert_eq!(cell["completed"], Value::Null, "{node}");
+    // Only the pages the request read are on disk.
+    let loaded = cell["loadedRatio"].as_f64().unwrap();
+    assert!((0.0..1.0).contains(&loaded), "{node}");
 
     // `/events` carries the same hydration.
     let address = daemon.remote.expect("TCP API enabled");

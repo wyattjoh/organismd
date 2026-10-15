@@ -1,5 +1,6 @@
 // A Node's D1 hydration: each cell it restored paged, how big the restore
-// was, and where celld's background fill of it stands.
+// was, how much of it is loaded, and where celld's background fill of it
+// stands.
 import { Fragment } from "react";
 import { bytes, duration } from "./format.ts";
 import type { CellHydration, HydrationStatus } from "./status.ts";
@@ -21,6 +22,24 @@ const elapsedSeconds = (cell: CellHydration, now: number) =>
   (cell.completed ? cell.completed.elapsedMs : now - cell.startedAt) / 1000;
 
 /**
+ * How long a fill may run before it looks stuck.
+ */
+const SLOW_HYDRATION_MS = 15 * 60_000;
+
+/**
+ * Why a cell needs a look, if it does: a fill running long, hydration off
+ * with most of the cell still in the bucket, or a fill celld gave up on.
+ */
+const warning = (cell: CellHydration, now: number): string | null => {
+  if (cell.status === "stopped") return "Hydration stopped";
+  if (cell.status === "hydrating" && now - cell.startedAt > SLOW_HYDRATION_MS)
+    return "Hydrating longer than 15 minutes";
+  if (cell.status === "disabled" && cell.loadedRatio != null && cell.loadedRatio < 0.5)
+    return "Hydration off with under 50% loaded";
+  return null;
+};
+
+/**
  * The Node's paged cells as a table, or nothing when it restored none paged.
  */
 export const HydrationPanel = ({
@@ -37,10 +56,10 @@ export const HydrationPanel = ({
       <div
         role="table"
         aria-label="D1 hydration"
-        className="grid grid-cols-[minmax(0,1.6fr)_repeat(5,minmax(0,1fr))] gap-px overflow-hidden rounded-[8px] bg-black/40"
+        className="grid grid-cols-[minmax(0,1.6fr)_repeat(6,minmax(0,1fr))] gap-px overflow-hidden rounded-[8px] bg-black/40"
       >
         <div role="row" className="contents">
-          {["Cell", "Size", "Objects", "Status", "Elapsed", "Rate"].map((column) => (
+          {["Cell", "Size", "Objects", "Status", "Loaded", "Elapsed", "Rate"].map((column) => (
             <span key={column} role="columnheader" className={cn(cellClass, "text-white/40")}>
               {column}
             </span>
@@ -48,6 +67,7 @@ export const HydrationPanel = ({
         </div>
         {cells.map((cell) => {
           const status = STATUS[cell.status];
+          const warned = warning(cell, now);
           return (
             <Fragment key={cell.cell}>
               <div role="row" className="contents font-mono text-white/90">
@@ -64,6 +84,9 @@ export const HydrationPanel = ({
                   <Tag tone={status.tone}>{status.label}</Tag>
                 </span>
                 <span role="cell" className={cellClass}>
+                  {cell.loadedRatio == null ? "—" : `${Math.round(cell.loadedRatio * 100)}%`}
+                </span>
+                <span role="cell" className={cellClass}>
                   {duration(elapsedSeconds(cell, now))}
                 </span>
                 <span role="cell" className={cellClass}>
@@ -72,9 +95,16 @@ export const HydrationPanel = ({
               </div>
               {cell.completed && (
                 <div role="row" className="contents">
-                  <span role="cell" className={cn(cellClass, "col-span-6 text-white/40")}>
+                  <span role="cell" className={cn(cellClass, "col-span-7 text-white/40")}>
                     {cell.completed.pages} pages · {cell.completed.faults} faults ·{" "}
                     {cell.completed.steps} steps
+                  </span>
+                </div>
+              )}
+              {warned && (
+                <div role="row" className="contents">
+                  <span role="cell" className={cn(cellClass, "col-span-7 text-warn")}>
+                    {warned}
                   </span>
                 </div>
               )}

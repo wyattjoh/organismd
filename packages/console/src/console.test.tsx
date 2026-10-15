@@ -129,7 +129,7 @@ test("a Node card lists its paged cells' hydration, even while celld's state is 
     ),
   );
   expect(shown).toContain(
-    "Serves none D1 hydration Cell Size Objects Status Elapsed Rate Filler:ab 4 MiB 1 Disabled",
+    "Serves none D1 hydration Cell Size Objects Status Loaded Elapsed Rate Filler:ab 4 MiB 1 Disabled",
   );
   expect(shown).toEndWith("off timed out");
 });

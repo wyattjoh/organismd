@@ -4,6 +4,8 @@
 //! stopped (ADR 0001: stock celld only).
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -48,7 +50,7 @@ pub struct Completed {
 }
 
 /// One paged cell of a Node, as `GET /status` reports it.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CellHydration {
     pub cell: String,
@@ -61,26 +63,51 @@ pub struct CellHydration {
     /// The Node's [`HYDRATE_ENV`].
     pub rate_mbps: u64,
     pub completed: Option<Completed>,
+    /// The share of the cell's sparse database file on disk, allocated
+    /// bytes over its size, read as the status is; `None` while the file
+    /// can't be read. A stand-in until celld reports its fill progress.
+    pub loaded_ratio: Option<f64>,
+    /// The cell's database file, from its name and restored epoch; `None`
+    /// for a name that would leave the watch directory.
+    #[serde(skip)]
+    file: Option<PathBuf>,
 }
 
 /// The paged cells of one Node process. A new Node, a Roll's or a crash
 /// restart's, starts empty: the hydrations of the one before ended with it.
 pub struct Hydration {
     rate_mbps: u64,
+    /// The Node's `CELLD_WATCH`, where celld keeps each cell's files.
+    watch: PathBuf,
     cells: Mutex<BTreeMap<String, CellHydration>>,
 }
 
 impl Hydration {
-    /// For a Node started with `env`, the App's own environment.
-    pub fn new(env: &[(String, String)]) -> Self {
+    /// For a Node started with `env`, the App's own environment, keeping its
+    /// cells under `watch`.
+    pub fn new(env: &[(String, String)], watch: &Path) -> Self {
         let rate_mbps = (env.iter())
             .find(|(key, _)| key == HYDRATE_ENV)
             .and_then(|(_, value)| value.parse().ok())
             .unwrap_or(DEFAULT_RATE_MBPS);
         Self {
             rate_mbps,
+            watch: watch.to_owned(),
             cells: Mutex::default(),
         }
+    }
+
+    /// Where celld 0.6.0 restores `cell` at `epoch`
+    /// (`<watch>/<cell>/ltx/e<epoch>/db.sqlite`), unless the cell's name
+    /// would reach outside the watch directory.
+    fn file(&self, cell: &str, epoch: u64) -> Option<PathBuf> {
+        let cell = Path::new(cell);
+        let contained = (cell.components()).all(|part| matches!(part, Component::Normal(_)));
+        contained.then(|| {
+            (self.watch.join(cell).join("ltx"))
+                .join(format!("e{epoch}"))
+                .join("db.sqlite")
+        })
     }
 
     /// Takes in one line of the Node's output. Only celld's own INFO and
@@ -125,6 +152,8 @@ impl Hydration {
                         restore_bytes: 0,
                         rate_mbps: self.rate_mbps,
                         completed: None,
+                        loaded_ratio: None,
+                        file: number("to").and_then(|epoch| self.file(cell, epoch)),
                     },
                 );
             }
@@ -157,10 +186,26 @@ impl Hydration {
         }
     }
 
-    /// Every paged cell, by name.
+    /// Every paged cell, by name, with how much of its file is loaded now.
     pub fn view(&self) -> Vec<CellHydration> {
-        self.cells.lock().unwrap().values().cloned().collect()
+        let mut cells: Vec<CellHydration> = self.cells.lock().unwrap().values().cloned().collect();
+        for cell in &mut cells {
+            cell.loaded_ratio = cell.file.as_deref().and_then(loaded_ratio);
+        }
+        cells
     }
+}
+
+/// The allocated share of a sparse file: its blocks on disk over its size.
+/// Only a stat, never an open: celld's paged VFS owns the file.
+fn loaded_ratio(file: &Path) -> Option<f64> {
+    let metadata = std::fs::metadata(file).ok()?;
+    if metadata.size() == 0 {
+        return None;
+    }
+    // `st_blocks` counts 512-byte units whatever the filesystem's block.
+    let allocated = metadata.blocks() * 512;
+    Some((allocated as f64 / metadata.size() as f64).min(1.0))
 }
 
 fn now_ms() -> u64 {
@@ -223,6 +268,9 @@ mod tests {
     const DONE: &str = r#"2026-10-15T18:00:04.000000Z  INFO celld::ltx_repl: paged cell holds its whole cut event="paged_hydrated" cell="do:shop/Filler/7f3a" epoch=1 pages=1030 faults=12 steps=5 elapsed_ms=4100"#;
     const STOPPED: &str = r#"2026-10-15T18:00:02.000000Z  WARN celld::ltx_repl: paged hydration stopped cell="do:shop/Filler/7f3a" epoch=1 error=disk I/O error cell="other""#;
 
+    /// A watch directory with no cell files in it.
+    const NO_WATCH: &str = "/nonexistent";
+
     fn env(rate: Option<&str>) -> Vec<(String, String)> {
         rate.map(|rate| (HYDRATE_ENV.to_string(), rate.to_string()))
             .into_iter()
@@ -237,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_paged_restore_hydrates_until_celld_reports_its_whole_cut() {
-        let hydration = Hydration::new(&env(None));
+        let hydration = Hydration::new(&env(None), Path::new(NO_WATCH));
         hydration.read(START);
         hydration.read(PLAN);
         let cell = only(&hydration);
@@ -265,13 +313,13 @@ mod tests {
 
     #[test]
     fn a_stopped_hydration_is_stopped() {
-        let hydration = Hydration::new(&env(Some("4")));
+        let hydration = Hydration::new(&env(Some("4")), Path::new(NO_WATCH));
         hydration.read(START);
         hydration.read(STOPPED);
         let cell = only(&hydration);
         assert_eq!((cell.status, cell.rate_mbps), (State::Stopped, 4));
 
-        let hydration = Hydration::new(&env(Some("4")));
+        let hydration = Hydration::new(&env(Some("4")), Path::new(NO_WATCH));
         hydration.read(START);
         hydration.read(r#"2026-10-15T18:00:02.000000Z  WARN celld::ltx_repl: paged hydration could not open the cell cell="do:shop/Filler/7f3a" epoch=1 error=gone"#);
         assert_eq!(only(&hydration).status, State::Stopped);
@@ -279,7 +327,7 @@ mod tests {
 
     #[test]
     fn hydration_turned_off_is_disabled() {
-        let hydration = Hydration::new(&env(Some("0")));
+        let hydration = Hydration::new(&env(Some("0")), Path::new(NO_WATCH));
         hydration.read(START);
         hydration.read(PLAN);
         let cell = only(&hydration);
@@ -289,14 +337,14 @@ mod tests {
 
     #[test]
     fn a_rate_celld_cannot_read_is_its_default() {
-        let hydration = Hydration::new(&env(Some("fast")));
+        let hydration = Hydration::new(&env(Some("fast")), Path::new(NO_WATCH));
         hydration.read(START);
         assert_eq!(only(&hydration).rate_mbps, 16);
     }
 
     #[test]
     fn a_cloned_restore_or_a_worker_s_line_is_no_paged_cell() {
-        let hydration = Hydration::new(&env(None));
+        let hydration = Hydration::new(&env(None), Path::new(NO_WATCH));
         hydration.read(&PLAN.replace("paged=true", "paged=false"));
         hydration.read(
             r#"2026-10-15T18:00:00.123456Z  INFO cell_console: celld::ltx_repl: paged remote replica cell="fake""#,
@@ -312,7 +360,7 @@ mod tests {
 
     #[test]
     fn a_cell_restored_again_starts_over() {
-        let hydration = Hydration::new(&env(None));
+        let hydration = Hydration::new(&env(None), Path::new(NO_WATCH));
         hydration.read(START);
         hydration.read(DONE);
         hydration.read(START);
@@ -321,8 +369,43 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_is_as_loaded_as_its_sparse_file_is_allocated() {
+        let watch = tempfile::tempdir().unwrap();
+        let hydration = Hydration::new(&env(None), watch.path());
+        hydration.read(START);
+        assert_eq!(only(&hydration).loaded_ratio, None, "no file yet");
+
+        let dir = watch.path().join("do:shop/Filler/7f3a/ltx/e1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::File::create(dir.join("db.sqlite")).unwrap();
+        // Past 32 MiB, since APFS fills in a smaller file's holes on a write.
+        file.set_len(64 << 20).unwrap();
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(&[1; 4096], 0).unwrap();
+        file.sync_all().unwrap();
+        let sparse = only(&hydration).loaded_ratio.unwrap();
+        assert!(sparse < 0.5, "{sparse}");
+
+        file.write_all_at(&vec![1; 64 << 20], 0).unwrap();
+        file.sync_all().unwrap();
+        let loaded = only(&hydration).loaded_ratio.unwrap();
+        assert!((0.99..=1.0).contains(&loaded), "{loaded}");
+    }
+
+    #[test]
+    fn a_cell_outside_the_watch_directory_has_no_loaded_ratio() {
+        let watch = tempfile::tempdir().unwrap();
+        let hydration = Hydration::new(&env(None), &watch.path().join("watch"));
+        let outside = watch.path().join("ltx/e1");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("db.sqlite"), [1; 4096]).unwrap();
+        hydration.read(&START.replace("do:shop/Filler/7f3a", ".."));
+        assert_eq!(only(&hydration).loaded_ratio, None);
+    }
+
+    #[test]
     fn a_node_keeps_its_latest_cells() {
-        let hydration = Hydration::new(&env(None));
+        let hydration = Hydration::new(&env(None), Path::new(NO_WATCH));
         for n in 0..=MAX_CELLS {
             hydration.read(&START.replace("7f3a", &format!("{n:04}")));
         }

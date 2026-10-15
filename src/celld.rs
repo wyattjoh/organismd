@@ -567,7 +567,7 @@ impl Celld {
         // log stream, never a source of control-plane addresses.
         let (out_logs, out_node, mut out_parser) =
             (spec.logs.clone(), spec.id.clone(), Parser::default());
-        let hydration = Arc::new(Hydration::new(&spec.env));
+        let hydration = Arc::new(Hydration::new(&spec.env, &watch_dir));
         let out_hydration = hydration.clone();
         let stdout = tokio::spawn(pass_through(stdout, prefix.clone(), false, move |line| {
             out_hydration.read(line);

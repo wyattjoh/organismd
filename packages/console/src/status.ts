@@ -24,8 +24,9 @@ export type HydrationStatus = typeof HydrationStatus.Type;
 /**
  * One cell a Node restored paged, as organismd reads it from celld's lines:
  * when the restore started (Unix ms), the storage objects and bytes its plan
- * maps, the Node's hydration rate in MiB/s, and celld's summary once the cell
- * holds its whole cut.
+ * maps, the Node's hydration rate in MiB/s, celld's summary once the cell
+ * holds its whole cut, and the allocated share of the cell's sparse file
+ * (`null` when organismd can't stat it; an older organismd leaves it out).
  */
 export const CellHydration = Schema.Struct({
   cell: Schema.String,
@@ -42,6 +43,7 @@ export const CellHydration = Schema.Struct({
       elapsedMs: Schema.Number,
     }),
   ),
+  loadedRatio: Schema.optionalKey(Schema.NullOr(Schema.Number)),
 });
 
 /**

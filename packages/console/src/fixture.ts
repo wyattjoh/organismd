@@ -62,11 +62,13 @@ const pagedCell = (cell: string, agoMs: number, overrides: Record<string, unknow
   restoreBytes: 7.9 * 1024 * MB,
   rateMbps: 4,
   completed: null,
+  loadedRatio: 0.21,
   ...overrides,
 });
 
 /**
- * Each `blog-91be` Node's paged cells, one of every hydration status.
+ * Each `blog-91be` Node's paged cells, one of every hydration status, the
+ * disabled and stopped ones warning.
  */
 const blogHydration = [
   [
@@ -76,10 +78,11 @@ const blogHydration = [
       restoreObjects: 212,
       restoreBytes: 640 * MB,
       completed: { pages: 344_471, faults: 1_204, steps: 1_346, elapsedMs: 1_110_000 },
+      loadedRatio: 1,
     }),
   ],
-  [pagedCell("D1:posts", 3 * 3_600_000, { status: "disabled", rateMbps: 0 })],
-  [pagedCell("D1:posts", 12 * 60_000, { status: "stopped" })],
+  [pagedCell("D1:posts", 3 * 3_600_000, { status: "disabled", rateMbps: 0, loadedRatio: 0.08 })],
+  [pagedCell("D1:posts", 12 * 60_000, { status: "stopped", loadedRatio: null })],
 ];
 
 const SECRETS = "__ORGANISM_SECRET_NAMES";

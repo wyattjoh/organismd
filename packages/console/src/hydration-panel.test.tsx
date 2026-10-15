@@ -22,6 +22,7 @@ const cell = (overrides: Partial<CellHydration>): CellHydration => ({
   restoreBytes: 7.9 * 1024 * MiB,
   rateMbps: 16,
   completed: null,
+  loadedRatio: 0.314,
   ...overrides,
 });
 
@@ -31,8 +32,8 @@ const rows = (cells: CellHydration[]) =>
 test("a hydrating cell shows its size, objects, status, time since its restore and rate", () => {
   const shown = rows([cell({})]);
   expect(shown).toContain("D1 hydration");
-  expect(shown).toContain("Cell Size Objects Status Elapsed Rate");
-  expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Hydrating 2m 5s 16 MiB/s");
+  expect(shown).toContain("Cell Size Objects Status Loaded Elapsed Rate");
+  expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Hydrating 31% 2m 5s 16 MiB/s");
 });
 
 test("a complete cell shows celld's elapsed time and its summary", () => {
@@ -42,20 +43,46 @@ test("a complete cell shows celld's elapsed time and its summary", () => {
       restoreBytes: 600 * MiB,
       restoreObjects: 12,
       completed: { pages: 344_471, faults: 1_204, steps: 1_346, elapsedMs: 1_110_000 },
+      loadedRatio: 1,
+      startedAt: NOW - 3_600_000,
     }),
   ]);
-  expect(shown).toContain("Filler:2357e3df 600 MiB 12 Complete 18m 30s 16 MiB/s");
+  expect(shown).toContain("Filler:2357e3df 600 MiB 12 Complete 100% 18m 30s 16 MiB/s");
   expect(shown).toContain("344471 pages · 1204 faults · 1346 steps");
+  expect(shown).not.toMatch(/stopped|longer than|under 50%/i);
 });
 
 test("a disabled cell shows hydration off", () => {
-  const shown = rows([cell({ status: "disabled", rateMbps: 0, startedAt: NOW - 7_200_000 })]);
-  expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Disabled 2h 0m off");
+  const shown = rows([
+    cell({ status: "disabled", rateMbps: 0, startedAt: NOW - 7_200_000, loadedRatio: 0.62 }),
+  ]);
+  expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Disabled 62% 2h 0m off");
+  expect(shown).not.toContain("under 50%");
 });
 
 test("a stopped cell shows it stopped", () => {
   const shown = rows([cell({ status: "stopped", rateMbps: 4, startedAt: NOW - 42_000 })]);
-  expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Stopped 42s 4 MiB/s");
+  expect(shown).toContain("Filler:2357e3df 7.90 GiB 1785 Stopped 31% 42s 4 MiB/s");
+  expect(shown).toContain("Hydration stopped");
+});
+
+test("a cell hydrating longer than 15 minutes warns", () => {
+  expect(rows([cell({ startedAt: NOW - 14 * 60_000 })])).not.toContain("longer than");
+  const shown = rows([cell({ startedAt: NOW - 16 * 60_000 })]);
+  expect(shown).toContain("Hydrating 31% 16m 0s 16 MiB/s");
+  expect(shown).toContain("Hydrating longer than 15 minutes");
+});
+
+test("a disabled cell under half loaded warns", () => {
+  const shown = rows([cell({ status: "disabled", rateMbps: 0, loadedRatio: 0.12 })]);
+  expect(shown).toContain("Disabled 12%");
+  expect(shown).toContain("Hydration off with under 50% loaded");
+});
+
+test("a cell whose file organismd can't read shows no percent loaded", () => {
+  expect(rows([cell({ loadedRatio: null })])).toContain("Hydrating — 2m 5s");
+  const { loadedRatio: _, ...older } = cell({});
+  expect(rows([older])).toContain("Hydrating — 2m 5s");
 });
 
 test("a Node without paged cells shows no hydration panel", () => {
