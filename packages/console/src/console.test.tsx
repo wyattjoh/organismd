@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as Schema from "effect/Schema";
-import { AppFacts, NodeCard } from "./console.tsx";
+import { AppFacts, AppsTable, NodeCard, nextSort, type AppSort } from "./console.tsx";
 import { fixtureStatus } from "./fixture.ts";
 import { Status, type AppStatus, type NodeView } from "./status.ts";
 
@@ -112,6 +112,92 @@ test("the App overview shows the computed memory share, not only that it is auto
   expect(memory(app(undefined, [node(undefined, 1365)]))).toBe("1365 MB (automatic share)");
   expect(memory(app(512, [node(undefined, 512)]))).toBe("512 MB");
   expect(memory(app(undefined, []))).toBe("Automatic share");
+});
+
+const named = (name: string, memoryMb: number | undefined, nodes: NodeView[]): AppStatus => ({
+  ...app(memoryMb, nodes),
+  name,
+});
+
+const usage = (inUseMb: number, ceilingMb = 1000) =>
+  node({ inUseBytes: inUseMb * MiB, pressured: false, shedding: null }, ceilingMb);
+
+const rows = (markup: string) =>
+  [...markup.matchAll(/<button[^>]*role="row"[^>]*>(.*?)<\/button>/g)].map(([, row]) =>
+    text(row ?? ""),
+  );
+
+const apps = [
+  named("blog", 512, [usage(100), usage(400)]),
+  named("shop", undefined, [usage(900)]),
+  named("idle", undefined, [node({ inUseBytes: null })]),
+  named("jobs", undefined, [usage(250)]),
+];
+
+test("the Apps table shows each App's memory as its highest Node's percent of ceiling", () => {
+  const shown = rows(
+    renderToStaticMarkup(
+      <AppsTable apps={apps} sort={null} onSort={() => {}} onSelect={() => {}} />,
+    ),
+  );
+  expect(shown).toEqual([
+    "blog Healthy v1 2 / 2 healthy 40% 512 MB",
+    "shop Healthy v1 1 / 1 healthy 90% auto",
+    "idle Healthy v1 1 / 1 healthy — auto",
+    "jobs Healthy v1 1 / 1 healthy 25% auto",
+  ]);
+});
+
+test("the Apps table sorts by memory use either way, Apps without a figure last", () => {
+  const order = (sort: AppSort) =>
+    rows(
+      renderToStaticMarkup(
+        <AppsTable apps={apps} sort={sort} onSort={() => {}} onSelect={() => {}} />,
+      ),
+    ).map((row) => row.split(" ")[0]);
+  expect(order("descending")).toEqual(["shop", "blog", "jobs", "idle"]);
+  expect(order("ascending")).toEqual(["jobs", "blog", "shop", "idle"]);
+});
+
+test("the memory use header says how the table is sorted and which way it sorts next", () => {
+  const header = (sort: AppSort | null) =>
+    renderToStaticMarkup(
+      <AppsTable apps={apps} sort={sort} onSort={() => {}} onSelect={() => {}} />,
+    ).match(/<span role="columnheader"( aria-sort="\w+")?[^>]*><button[^>]*>Memory use/)?.[1];
+  expect(header(null)).toBeUndefined();
+  expect(header("descending")).toBe(' aria-sort="descending"');
+  expect(header("ascending")).toBe(' aria-sort="ascending"');
+  expect(nextSort(null)).toBe("descending");
+  expect(nextSort("descending")).toBe("ascending");
+  expect(nextSort("ascending")).toBe("descending");
+});
+
+test("the Apps table flags an App with a pressured or shedding Node", () => {
+  const shown = rows(
+    renderToStaticMarkup(
+      <AppsTable
+        apps={[
+          named("chat", undefined, [
+            usage(300),
+            node({ inUseBytes: 1100 * MiB, pressured: true, shedding: "memory" }, 1000),
+          ]),
+          named("blog", undefined, [
+            usage(200),
+            node({ inUseBytes: 950 * MiB, pressured: true }, 1000),
+          ]),
+          named("shop", undefined, [usage(400)]),
+        ]}
+        sort={null}
+        onSort={() => {}}
+        onSelect={() => {}}
+      />,
+    ),
+  );
+  expect(shown).toEqual([
+    "chat Healthy v1 2 / 2 healthy 110% Pressured Shedding: memory auto",
+    "blog Healthy v1 2 / 2 healthy 95% Pressured auto",
+    "shop Healthy v1 1 / 1 healthy 40% auto",
+  ]);
 });
 
 test("the status Schema keeps each Node's pressure figures", () => {
