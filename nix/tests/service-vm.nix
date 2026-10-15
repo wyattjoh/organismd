@@ -139,7 +139,7 @@ pkgs.testers.runNixOSTest {
         # Assert the eventual specific systemd credential failure, not that race.
         code, _ = machine.execute("systemctl start organism.service")
         assert code in [0, 1], code
-        machine.wait_until_succeeds("test $(systemctl show -p ExecMainStatus --value organism.service) = 243", timeout=15)
+        machine.wait_until_succeeds("systemctl show -p ExecStartPre --value organism.service | grep -q 'status=243'", timeout=15)
         machine.succeed("test ! -S /run/organism/organismd.sock")
         machine.succeed("systemctl stop organism.service")
         machine.succeed("mv /run/fixtures/identity.saved /run/fixtures/identity")
