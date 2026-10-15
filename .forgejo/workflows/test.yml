@@ -14,6 +14,8 @@ concurrency:
 jobs:
   # Always run, including Nix-only pull requests. Do not enter devenv: this
   # distribution lane has only the flake's public locked nixpkgs input.
+  # Isolation is the existing rootless Podman job container, NOT a Nix build
+  # sandbox. Strict native sandboxed acceptance is separate; see docs/nix.md.
   nix-package:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -31,9 +33,10 @@ jobs:
           NIX_CONFIG: |
             experimental-features = nix-command flakes
             build-users-group =
-            sandbox = true
+            sandbox = false
         run: |
           set -euo pipefail
+          echo "Distribution checks: rootless container isolation; Nix sandbox disabled."
           # No .git, reference submodules, private development inputs, or JS.
           source=$(mktemp -d)
           trap 'rm -rf "$source"' EXIT

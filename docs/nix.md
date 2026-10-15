@@ -18,7 +18,9 @@ The flake locks only public nixpkgs. It does not enter devenv, fetch private dev
 
 `checks.x86_64-linux` contains the Rust package, an ordinary-import package build, export-contract evaluation, and a check executing **both installed binaries** with exact expected version output. These package checks do not require Landlock ABI 9; the unit tests retain their existing conditional Landlock coverage and ignored host-only test. Real-Node Sandbox acceptance belongs to the service test lane, not this package check.
 
-Upstream CI always runs the distribution job, even for Nix-only changes, against a clean unpacked archive without `.git`. That runner must allow Nix's Linux build sandbox; sandbox failure is a failing check, not permission to fall back to an unsandboxed build. The aggregate `ci-complete` gate requires it as well as existing application tests.
+Upstream CI always runs the distribution job, even for Nix-only changes, against a clean unpacked archive without `.git`. Its isolation boundary is the existing **rootless Podman job container**, with Nix explicitly configured `sandbox = false`. An undeclared-file probe established that this runner's single-user Nix did not enforce filesystem isolation even when configured `sandbox = true`; a flag is not isolation evidence. Container CI checks source/build closure and installed outputs, but is **not Nix-sandboxed acceptance**. The aggregate `ci-complete` gate requires this lane as well as existing application tests.
+
+The approved execution split additionally requires **strict native sandboxed acceptance on Strix for this implementation**, against the exact committed clean-source archive, including every exported package check and installed version output. Record the source commit, actual sandbox isolation evidence, command and complete results separately from container CI. Later service tickets also require the real-Node NixOS VM acceptance; a package/version check does not replace it. No privileged containers, host Nix daemon sockets or runner infrastructure changes are part of this package lane.
 
 ## Ordinary imports
 
