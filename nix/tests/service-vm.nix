@@ -2,7 +2,7 @@
 { pkgs }:
 pkgs.testers.runNixOSTest {
   name = "organism-confined-node";
-  nodes.machine = { lib, ... }: {
+  nodes.machine = { lib, config, ... }: {
     imports = [ ../module.nix ];
     # Test infrastructure only: the module must never replace the host kernel.
     boot.kernelPackages = pkgs.linuxPackages_latest;
@@ -49,11 +49,11 @@ pkgs.testers.runNixOSTest {
       };
     };
     specialisation.disabled.configuration.services.organism.enable = lib.mkForce false;
-    # Run a real AF_NETLINK operation under exactly the installed restrictions.
-    systemd.services.organism.serviceConfig.ExecStartPre = [
-      "${pkgs.python3}/bin/python3 -c 'import socket; s=socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE); s.bind((0,0)); s.close()'"
-    ];
-    systemd.services.organism = {
+    systemd.services.organism = lib.mkIf config.services.organism.enable {
+      # Run a real AF_NETLINK operation under exactly the installed restrictions.
+      serviceConfig.ExecStartPre = [
+        "${pkgs.python3}/bin/python3 -c 'import socket; s=socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE); s.bind((0,0)); s.close()'"
+      ];
       # Explicit start lets acceptance exercise missing credentials first.
       wantedBy = lib.mkForce [ ];
       after = [ "fixture-store.service" ];
@@ -347,12 +347,14 @@ pkgs.testers.runNixOSTest {
             "print(json.dumps(objects,sort_keys=True))",
         ])
         before = machine.succeed("python3 -c " + shlex.quote(snapshot), timeout=60)
-        local_before = machine.succeed("cd /var/lib/organism && tar --sort=name -cf - . | sha256sum", timeout=30)
+        # Numeric owners keep the comparison independent of whether the
+        # disabled specialisation still has the account in /etc/passwd.
+        local_before = machine.succeed("cd /var/lib/organism && tar --sort=name --numeric-owner -cf - . | sha256sum", timeout=30)
         machine.succeed(enabled_system + "/specialisation/disabled/bin/switch-to-configuration test", timeout=120)
         machine.fail("systemctl is-active organism.service")
         machine.succeed("test -d /var/lib/organism/tailscale && test -f /run/fixtures/identity")
         assert machine.succeed("python3 -c " + shlex.quote(snapshot), timeout=60) == before
-        assert machine.succeed("cd /var/lib/organism && tar --sort=name -cf - . | sha256sum", timeout=30) == local_before
+        assert machine.succeed("cd /var/lib/organism && tar --sort=name --numeric-owner -cf - . | sha256sum", timeout=30) == local_before
         machine.succeed(enabled_system + "/bin/switch-to-configuration test", timeout=120)
         machine.succeed("systemctl start organism.service")
         ready()
