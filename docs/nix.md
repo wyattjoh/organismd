@@ -14,7 +14,7 @@ nix flake check --print-build-logs --option sandbox true
 nix fmt
 ```
 
-The flake locks only public nixpkgs. It does not enter devenv, fetch private development inputs or reference submodules, build the console, install JavaScript dependencies, or start a store. Rust crates are pinned by Cargo.lock; CMake and Perl build the native crypto dependency. The package runs the Rust binary's unit tests, including its compile-time container fixture. The existing application/integration CI lane remains separate and unchanged.
+The flake locks only public nixpkgs. It does not enter devenv, fetch private development inputs or reference submodules, build the console, install JavaScript dependencies, or start a store. Rust crates are pinned by Cargo.lock; CMake and Perl build the native crypto dependency. The package runs the Rust binary's unit tests, including its compile-time container fixture. During checks, `SSL_CERT_FILE` explicitly names the consumer package set's `cacert` bundle: the sandbox has no host trust store, and HTTP clients load roots even for loopback HTTP fakes. This check-local environment does not wrap the installed binary or change the daemon's runtime trust policy. The existing application/integration CI lane remains separate and unchanged.
 
 `checks.x86_64-linux` contains the Rust package, an ordinary-import package build, export-contract evaluation, and a check executing **both installed binaries** with exact expected version output. These package checks do not require Landlock ABI 9; the unit tests retain their existing conditional Landlock coverage and ignored host-only test. Real-Node Sandbox acceptance belongs to the service test lane, not this package check.
 

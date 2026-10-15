@@ -3,6 +3,7 @@
   lib,
   rustPlatform,
   callPackage,
+  cacert,
   cmake,
   perl,
   sourceRevision ? null,
@@ -52,6 +53,13 @@ rustPlatform.buildRustPackage {
     "--bin"
     "organismctl"
   ];
+
+  # HTTP clients initialize their system roots even for loopback HTTP fakes.
+  # The build sandbox has no host trust store; keep this input check-local.
+  preCheck = ''
+    export SSL_CERT_FILE=${cacert}/etc/ssl/certs/ca-bundle.crt
+    test -s "$SSL_CERT_FILE"
+  '';
 
   postInstall = ''
     mkdir -p "$out/nix-support"
