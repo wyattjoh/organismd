@@ -12,6 +12,7 @@ pkgs.testers.runNixOSTest {
     virtualisation.diskSize = 8192;
     environment.systemPackages = [
       pkgs.curl
+      (pkgs.callPackage ../celld.nix { })
       (pkgs.python3.withPackages (p: [ p.boto3 ]))
       pkgs.jq
       pkgs.age
@@ -310,14 +311,14 @@ pkgs.testers.runNixOSTest {
         assert str(network_pid) in members and all(str(p) in members for p in pids), members
         # The public installed command refuses an early duplicate owner. Use
         # separate local paths so it cannot disturb the service's API socket.
-        machine.succeed("python3 - <<'PY'\nimport json, subprocess\nenv=subprocess.check_output(['systemctl','show','-p','Environment','--value','organism.service']).decode(); path=next(v.split('=',1)[1] for v in env.split() if v.startswith('ORGANISM_CONFIG=')); c=json.load(open(path)); c['dataDir']='/var/lib/duplicate-organism'; c['api']={'socket':'/run/duplicate-organism.sock'}; c.pop('tailscale'); c.pop('secrets'); json.dump(c,open('/run/fixtures/duplicate.json','w'))\nPY")
+        machine.succeed("python3 - <<'PY'\nimport json, subprocess\nenv=subprocess.check_output(['systemctl','show','-p','Environment','--value','organism.service']).decode(); path=next(v.split('=',1)[1] for v in env.split() if v.startswith('ORGANISM_CONFIG=')); c=json.load(open(path)); c['dataDir']='/var/lib/duplicate-organism'; c['api']={'socket':'/run/duplicate-organism.sock'}; c.pop('tailscale'); c.pop('secrets'); c['storageCredentials']={'mode':'shared'}; json.dump(c,open('/run/fixtures/duplicate.json','w'))\nPY")
         started = time.monotonic()
         machine.succeed("kill -KILL " + str(parent))
         machine.fail("set -a; . /run/fixtures/organism.env; unset ORGANISM_SECRETS_IDENTITY; timeout 8 organismctl daemon --config /run/fixtures/duplicate.json >/run/duplicate.log 2>&1")
         machine.succeed("grep -q 'leased by another organismd' /run/duplicate.log")
         # tailscaled has no parent-death signal: parent exit alone is not
-        # cleanup evidence. mixed-mode systemd must reap the remaining cgroup
-        # at its configured stop deadline before scheduling the restart.
+        # cleanup evidence. systemd must reap the remaining cgroup before
+        # scheduling the restart; it need not wait for TimeoutStopSec.
         for pid in pids:
             machine.wait_until_succeeds("test ! -e /proc/" + str(pid), timeout=195)
         ready()
