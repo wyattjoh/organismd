@@ -62,6 +62,7 @@ pkgs.testers.runNixOSTest {
         printf 'AWS_ACCESS_KEY_ID=organism-test\nAWS_SECRET_ACCESS_KEY=%s\n' "$secret" >/run/fixtures/organism.env
         # Legacy transport must be removed by the unit, not reach the daemon.
         printf 'ORGANISM_SECRETS_IDENTITY=obsolete-transport\n' >>/run/fixtures/organism.env
+        printf 'ORGANISM_VM_PRIVATE_SENTINEL=%s\nORGANISM_TAILSCALE_CLIENT_SECRET=%s\n' "$secret" "$secret" >>/run/fixtures/organism.env
         jq -n --arg secret "$secret" '{identities:[{name:"organism-test",credentials:[{accessKey:"organism-test",secretKey:$secret}],actions:["Read","Write","List","Admin"]}]}' >/run/fixtures/s3.json
         age-keygen -o /run/fixtures/identity 2>/dev/null
       '';
@@ -112,12 +113,16 @@ pkgs.testers.runNixOSTest {
     with subtest("missing runtime environment file fails closed"):
         machine.succeed("mv /run/fixtures/organism.env /run/fixtures/organism.env.saved")
         machine.fail("systemctl start organism.service")
-        machine.succeed("systemctl stop organism.service; mv /run/fixtures/organism.env.saved /run/fixtures/organism.env; systemctl reset-failed organism.service")
+        # Stopping cancels auto-restart and may unload the failed unit;
+        # no reset-failed is needed (or valid after it has been unloaded).
+        machine.succeed("systemctl stop organism.service")
+        machine.succeed("mv /run/fixtures/organism.env.saved /run/fixtures/organism.env")
 
     with subtest("missing age credential fails closed"):
         machine.succeed("mv /run/fixtures/identity /run/fixtures/identity.saved")
         machine.fail("systemctl start organism.service")
-        machine.succeed("systemctl stop organism.service; mv /run/fixtures/identity.saved /run/fixtures/identity; systemctl reset-failed organism.service")
+        machine.succeed("systemctl stop organism.service")
+        machine.succeed("mv /run/fixtures/identity.saved /run/fixtures/identity")
 
     machine.succeed("systemctl start organism.service")
     socket = "/run/organism/organismd.sock"
@@ -163,6 +168,7 @@ pkgs.testers.runNixOSTest {
                 "workers": [{"script": name, "artifact": artifact, "service": None, "public": None}],
                 "defaultScript": name})
             app = api("GET", "/apps/" + name)
+            assert app["storageCredentials"]["state"] == "issued", app
             assert len(app["nodes"]) == 1, app
             node = app["nodes"][0]
             assert node["sandboxed"] and node["running"], app
@@ -173,6 +179,12 @@ pkgs.testers.runNixOSTest {
             assert "ORGANISM_SECRETS_IDENTITY" not in env_names
             assert "ORGANISM_TAILSCALE_CLIENT_SECRET" not in env_names
             assert "ORGANISM_API_TOKEN" not in env_names
+            assert "ORGANISM_VM_PRIVATE_SENTINEL" not in env_names
+            assert "CREDENTIALS_DIRECTORY" not in env_names
+            assert "AWS_SESSION_TOKEN" not in env_names
+            # Compare in the guest without returning any credential values.
+            credential_check = "from pathlib import Path; import json; node = dict(x.split(b'=', 1) for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x); admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]; assert node.get(b'AWS_ACCESS_KEY_ID') and node[b'AWS_ACCESS_KEY_ID'] != admin['accessKey'].encode(); assert node.get(b'AWS_SECRET_ACCESS_KEY') and node[b'AWS_SECRET_ACCESS_KEY'] != admin['secretKey'].encode()"
+            machine.succeed("python3 -c " + shlex.quote(credential_check))
             machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=60)
             apps[name] = app
 
