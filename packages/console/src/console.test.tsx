@@ -91,6 +91,58 @@ test("a Node card badges pressure and shedding with its reason", () => {
   expect(shown).toContain("In use 1.07 GiB · 107%");
 });
 
+/** Each `role="meter"` element's accessible label, values and text, in order. */
+const meters = (markup: string) =>
+  [...markup.matchAll(/<[^>]*role="meter"[^>]*>/g)].map(([tag]) => {
+    const attr = (name: string) => tag.match(new RegExp(`${name}="([^"]*)"`))?.[1];
+    return {
+      label: attr("aria-label"),
+      now: Number(attr("aria-valuenow")),
+      max: Number(attr("aria-valuemax")),
+      text: attr("aria-valuetext")?.replace(/&#x27;/g, "'"),
+    };
+  });
+
+test("a Node card draws in use and RSS as meters against its ceiling", () => {
+  const markup = renderToStaticMarkup(
+    <NodeCard node={node({ inUseBytes: 768 * MiB, rssBytes: 900 * MiB })} />,
+  );
+  expect(meters(markup)).toEqual([
+    { label: "In use", now: 768, max: 1024, text: "768 MiB · 75%" },
+    { label: "RSS", now: 900, max: 1024, text: "900 MiB · 88%" },
+  ]);
+});
+
+test("a Node card's meters stop at the ceiling but say how far past it the Node is", () => {
+  const markup = renderToStaticMarkup(
+    <NodeCard
+      node={node({ inUseBytes: 1100 * MiB, rssBytes: 2600 * MiB, shedding: "memory" }, 1365)}
+    />,
+  );
+  expect(meters(markup)).toEqual([
+    { label: "In use", now: 1100, max: 1365, text: "1.07 GiB · 81%" },
+    { label: "RSS", now: 1365, max: 1365, text: "2.54 GiB · 190%" },
+  ]);
+});
+
+test("a Node card draws no meter without a ceiling or a figure", () => {
+  expect(
+    meters(renderToStaticMarkup(<NodeCard node={node({ inUseBytes: 768 * MiB }, 0)} />)),
+  ).toEqual([]);
+  expect(meters(renderToStaticMarkup(<NodeCard node={node(undefined)} />))).toEqual([]);
+  expect(
+    meters(renderToStaticMarkup(<NodeCard node={node({ rssBytes: null, inUseBytes: null })} />)),
+  ).toEqual([]);
+});
+
+test("a Node card's meter draws only the figures celld reported", () => {
+  expect(
+    meters(renderToStaticMarkup(<NodeCard node={node({ inUseBytes: null })} />)).map(
+      (meter) => meter.label,
+    ),
+  ).toEqual(["RSS"]);
+});
+
 test("a Node card whose celld state is unreadable shows its error and no figures", () => {
   const shown = text(
     renderToStaticMarkup(
