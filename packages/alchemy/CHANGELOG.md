@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.7.0...organism-alchemy-v0.8.0) (2026-10-15)
+
+
+### Features
+
+* **alchemy:** refuse an invalid script name and cover every tagged build path (PRO-542) ([3f00abf](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/3f00abfdb60f0a191714122bcebf9bc6d53cca8d))
+* **alchemy:** tag every Worker's console output with its script (PRO-542) ([6ae14e3](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/6ae14e3cb460295002edff92585d65c3df925c8b))
+* **console:** Node memory bar against its ceiling (PRO-635) ([7f49042](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/7f490424b60d27717aaf74af1eb21d71ad746eb1))
+* Node memory pressure and D1 hydration in the console (PRO-601) ([5396970](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/5396970a02ffdc01d72a07b7ec5d632a4a0570e9))
+* per-Worker logs in the console (PRO-537) ([0e6935a](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/0e6935a16fe319ba61f1748ee263cb5ebfca5efc))
+
 ## [0.7.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.6.2...organism-alchemy-v0.7.0) (2026-10-13)
 
 
