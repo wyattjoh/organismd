@@ -906,7 +906,7 @@ mod tests {
         // comments are allowed
         "bucket": "organism",
         "endpoint": "http://127.0.0.1:9000",
-        "celld": { "version": "0.6.0" },
+        "celld": { "version": "0.6.3" },
         "budget": { "memoryMb": 4096, "placementWeight": 8 },
     }"#;
 
@@ -915,7 +915,7 @@ mod tests {
         let config = Config::parse(VALID).unwrap();
         assert_eq!(config.bucket, "organism");
         assert_eq!(config.region, "us-east-1");
-        assert_eq!(config.celld.version, "0.6.0");
+        assert_eq!(config.celld.version, "0.6.3");
         assert_eq!(config.celld.deploy_timeout_seconds, 600);
         assert_eq!(config.celld.roll_timeout_seconds, 120);
         assert!(config.containers.docker_host.is_none());
@@ -978,8 +978,8 @@ mod tests {
     fn checks_the_roll_timeout() {
         let with = |seconds: u64| {
             VALID.replace(
-                r#""version": "0.6.0""#,
-                &format!(r#""version": "0.6.0", "rollTimeoutSeconds": {seconds}"#),
+                r#""version": "0.6.3""#,
+                &format!(r#""version": "0.6.3", "rollTimeoutSeconds": {seconds}"#),
             )
         };
         assert_eq!(
@@ -1396,8 +1396,8 @@ mod tests {
         let with = |range: &str, extra: &str| {
             VALID
                 .replace(
-                    r#""version": "0.6.0""#,
-                    &format!(r#""version": "0.6.0", "portRange": {range}"#),
+                    r#""version": "0.6.3""#,
+                    &format!(r#""version": "0.6.3", "portRange": {range}"#),
                 )
                 .replace("\"budget\"", &format!("{extra}\"budget\""))
         };

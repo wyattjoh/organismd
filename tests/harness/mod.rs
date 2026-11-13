@@ -48,7 +48,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The celld version organismd is pinned to.
-pub const CELLD_VERSION: &str = "0.6.0";
+pub const CELLD_VERSION: &str = "0.6.3";
 
 /// The `mc` alias the harness defines for the devenv MinIO service.
 const MC_ALIAS: &str = "local";

@@ -1,5 +1,5 @@
 //! A Node's paged restores and their background hydration, read from
-//! celld's own lines: celld 0.6.0 reports neither in `GET /state`, and logs
+//! celld's own lines: celld 0.6.3 reports neither in `GET /state`, and logs
 //! only a paged restore's start and plan, its completion, why it stopped,
 //! and an eviction; `GET /state`'s residents tell of any other departure
 //! (ADR 0001: stock celld only).
@@ -122,7 +122,7 @@ impl Hydration {
         }
     }
 
-    /// Where celld 0.6.0 restores `cell` at `epoch`
+    /// Where celld 0.6.3 restores `cell` at `epoch`
     /// (`<watch>/<cell>/ltx/e<epoch>/db.sqlite`), unless the cell's name
     /// would reach outside the watch directory.
     fn file(&self, cell: &str, epoch: u64) -> Option<PathBuf> {

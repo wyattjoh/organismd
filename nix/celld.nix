@@ -9,19 +9,19 @@
 }:
 
 let
-  version = "0.6.0";
+  version = "0.6.3";
   targets = {
     x86_64-linux = {
       triple = "x86_64-unknown-linux-gnu";
-      sha256 = "1am8pqlmi65zhqh7g974lclrpg6f2d611nnlb5abfji35h3ih7lg";
+      sha256 = "0irhg094qwh56bv1gi93cfjvjayj4kx67b3y39akdw1c8y1s112h";
     };
     aarch64-linux = {
       triple = "aarch64-unknown-linux-gnu";
-      sha256 = "15pz9v8hwb6l8d4954bp1dmf89iwxswpiabzdqmq7imw7bglaj9x";
+      sha256 = "1x9vh1yvlcjdk0f3fsz8r2am7qyqwp6c8dsfdb5477h4kzgpqqbd";
     };
     aarch64-darwin = {
       triple = "aarch64-apple-darwin";
-      sha256 = "1k95qkx2pngxfnzl7mp3dgvxp81m14s41bk1vz6yw5gqqh30qvxz";
+      sha256 = "0w93q8ldy5yvlrsqargl6pxsdjnf68wwzvd5z70vhp9ld61v1xid";
     };
   };
   target =

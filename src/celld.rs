@@ -1317,7 +1317,7 @@ mod tests {
 
     use super::*;
 
-    /// celld 0.6.0's `GET /state`, trimmed to what organismd reads and a
+    /// celld 0.6.3's `GET /state`, trimmed to what organismd reads and a
     /// few fields it ignores.
     #[test]
     fn a_node_s_state_carries_its_memory_cpu_and_pressure() {
@@ -1364,7 +1364,7 @@ mod tests {
         assert!(parse_state(b"not json").is_err());
     }
 
-    /// celld 0.6.0's pointer watcher (`start_pointer_watcher`) builds its
+    /// celld 0.6.3's pointer watcher (`start_pointer_watcher`) builds its
     /// interval as `interval_at(Instant::now() + period, period)` and delays
     /// missed ticks by another `period`; neither may overflow.
     #[tokio::test]

@@ -23,7 +23,7 @@ Create `organism.jsonc` (choose your own bucket and addresses):
   "bucket": "my-organism-bucket",
   "region": "us-east-1",
   "api": { "listen": "127.0.0.1:8081" },
-  "celld": { "version": "0.6.0" },
+  "celld": { "version": "0.6.3" },
   "budget": { "memoryMb": 4096, "placementWeight": 8 },
 }
 ```

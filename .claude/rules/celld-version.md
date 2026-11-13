@@ -12,4 +12,4 @@ When bumping celld, update the version and hashes in `nix/celld.nix`, `CELLD_VER
 
 | Dependency | Version | Path                        |
 | ---------- | ------- | --------------------------- |
-| celld      | 0.6.0   | `.claude/references/celld/` |
+| celld      | 0.6.3   | `.claude/references/celld/` |
