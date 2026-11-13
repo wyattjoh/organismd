@@ -333,12 +333,7 @@ fn pump(
         }
         if let Some((_, refused)) = requests
             && matches(refused, &buffer[..read])
-            && refused
-                .skip
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    (left > 0).then(|| left - 1)
-                })
-                .is_err()
+            && !take_skip(&refused.skip)
         {
             if refused.first_only.load(Ordering::SeqCst) {
                 *refused.needle.lock().unwrap() = None;
@@ -410,4 +405,18 @@ fn wait_while_stalled(stalled: &AtomicBool) {
     while stalled.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Takes one of the requests a refusal lets through first, if any are left.
+/// A compare-exchange loop rather than `fetch_update`, which newer Rust
+/// deprecates for `try_update`, so the harness builds on either.
+fn take_skip(skip: &AtomicUsize) -> bool {
+    let mut left = skip.load(Ordering::SeqCst);
+    while left > 0 {
+        match skip.compare_exchange_weak(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => left = actual,
+        }
+    }
+    false
 }

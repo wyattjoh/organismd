@@ -2,13 +2,13 @@
 inputs:
   nixpkgs:
     url: github:NixOS/nixpkgs/nixpkgs-unstable
+  # nixpkgs removed MinIO, abandoned upstream; it only backs the local
+  # integration harness, never a deployed Organism, so it and its client come
+  # from the last nixpkgs that still had them (devenv.nix).
+  nixpkgs-minio:
+    url: github:NixOS/nixpkgs/79b6d20e55596f80baa35cda2a334da8a1fbf1ea
   agents:
     url: git+ssh://git@github.com/wyattjoh/devenv-agents.git
 imports:
   - agents
 allowUnfree: true
-nixpkgs:
-  # nixpkgs flags MinIO insecure since upstream stopped maintaining it. It only
-  # backs the local integration harness, never a deployed Organism.
-  permitted_insecure_packages:
-    - minio-2025-10-15T17-29-55Z

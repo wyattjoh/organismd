@@ -1,6 +1,15 @@
-{ pkgs, lib, config, ... }:
+{ pkgs, lib, config, inputs, ... }:
 
 let
+  # MinIO and its client, from the pinned nixpkgs-minio input (devenv.yaml),
+  # which flags them insecure since upstream stopped maintaining them.
+  minioPkgs = import inputs.nixpkgs-minio {
+    system = pkgs.stdenv.system;
+    config.permittedInsecurePackages = [
+      "minio-2025-10-15T17-29-55Z"
+      "minio-client-2025-08-13T08-35-41Z"
+    ];
+  };
   # Each checkout gets its own MinIO ports so several worktrees can run
   # `devenv test` or `devenv up` at once. The API port is derived from the
   # checkout path (an even port in 20000-32764) and the console takes the next
@@ -93,6 +102,8 @@ in
   # backend.
   services.minio = {
     enable = true;
+    package = minioPkgs.minio;
+    clientPackage = minioPkgs.minio-client;
     listenAddress = minioAddress minioPort;
     consoleAddress = minioAddress minioConsolePort;
     clientConfig = lib.mkForce {
