@@ -6,7 +6,7 @@ use sha2::{Digest as _, Sha256};
 
 pub fn random<const N: usize>() -> anyhow::Result<[u8; N]> {
     let mut bytes = [0; N];
-    getrandom::getrandom(&mut bytes).context("read random bytes")?;
+    getrandom::fill(&mut bytes).context("read random bytes")?;
     Ok(bytes)
 }
 

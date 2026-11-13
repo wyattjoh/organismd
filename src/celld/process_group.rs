@@ -58,8 +58,11 @@ fn exit_watch(pid: libc::pid_t) -> io::Result<Option<AsyncFd<OwnedFd>>> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the fd was just opened and nothing else owns it.
-    AsyncFd::new(unsafe { OwnedFd::from_raw_fd(fd as i32) }).map(Some)
+    // SAFETY: the fd was just opened and nothing else owns it. The OwnedFd
+    // keeps it open, and always returns it, for the AsyncFd's lifetime.
+    unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fd as i32)) }
+        .map(Some)
+        .map_err(io::Error::from)
 }
 
 /// A kqueue watching `pid` for NOTE_EXIT, readable once the process exits,
@@ -93,7 +96,11 @@ fn exit_watch(pid: libc::pid_t) -> io::Result<Option<AsyncFd<OwnedFd>>> {
         return Err(error);
     }
     // A kqueue is only ever readable; registering it for writes is EINVAL.
-    AsyncFd::with_interest(queue, tokio::io::Interest::READABLE).map(Some)
+    // SAFETY: `queue` owns the kqueue fd, keeping it open, and always
+    // returning it, for the AsyncFd's lifetime.
+    unsafe { AsyncFd::register_with_interest(queue, tokio::io::Interest::READABLE) }
+        .map(Some)
+        .map_err(io::Error::from)
 }
 
 async fn read_all(stream: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
