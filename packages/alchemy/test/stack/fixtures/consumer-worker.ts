@@ -4,7 +4,7 @@
 // dead-letter queue, and records what each queue delivers in KV. It never
 // names the dead-letter queue, so nothing makes it depend on that Queue.
 import { RuntimeContext } from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";

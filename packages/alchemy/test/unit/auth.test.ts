@@ -5,6 +5,7 @@ import * as BunServices from "@effect/platform-bun/BunServices";
 import { AuthProviders, getAuthProvider, ProfileStore, ProfileStoreLive } from "alchemy/Auth";
 import { Interaction, layerNonInteractive } from "alchemy/Interaction";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -41,6 +42,8 @@ const run = <A, E>(
         Layer.mergeAll(OrganismAuth, ProfileStoreLive, layerNonInteractive()).pipe(
           Layer.provideMerge(Layer.succeed(AuthProviders, {})),
           Layer.provideMerge(BunServices.layer),
+          // Alchemy's credentials lock draws its owner token from it.
+          Layer.provideMerge(SecureRandom.layerWebCrypto),
         ),
         { local: true },
       ),
@@ -206,8 +209,8 @@ describe("Organism profiles", () => {
     const details = await run(
       Effect.gen(function* () {
         const auth = yield* getAuthProvider("Organism");
-        const config = yield* (yield* ProfileStore).loadProviderConfig(auth, "redaction");
-        return yield* auth.details("redaction", config);
+        const store = yield* ProfileStore;
+        return yield* auth.details("redaction", store.loadProviderConfig(auth, "redaction"));
       }),
     );
     expect(JSON.stringify(details)).not.toContain(token);

@@ -45,7 +45,7 @@ Reuse stock `Cloudflare.Worker` and `Cloudflare.Website.*` resources and binding
 ```ts
 // alchemy.run.ts
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from "@wyattjoh/organism-alchemy";
 

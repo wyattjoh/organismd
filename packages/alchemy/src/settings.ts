@@ -4,7 +4,7 @@
 // App-wide settings configure the App a Worker is a member of, and may be
 // set on any member; its `tailscale.tags` configure the Worker's own
 // Tailscale Service.
-import type * as Cloudflare from "alchemy/Cloudflare";
+import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { UNRESOLVED } from "./bindings.ts";
 import type * as Client from "./client.ts";
 import { sortedByKey } from "./env.ts";
@@ -44,7 +44,7 @@ export type OrganismWorkerOptions = {
     | undefined;
 };
 
-declare module "alchemy/Cloudflare" {
+declare module "@alchemy.run/cloudflare" {
   interface WorkerProps {
     /**
      * Settings for an Organism (`@wyattjoh/organism-alchemy`), ignored on

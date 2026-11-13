@@ -1,7 +1,7 @@
 // A Worker that consumes the Queue it sends to and runs a cron,
 // recording what the consumer and the cron see in KV so a request can
 // observe them.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";

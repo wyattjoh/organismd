@@ -42,7 +42,7 @@ export default {
  */
 const shopSource = (id: string, pipe?: string) => `
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 

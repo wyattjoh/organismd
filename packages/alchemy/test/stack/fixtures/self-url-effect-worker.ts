@@ -1,6 +1,6 @@
 // An Effect-native Worker answering with its own URL, read at request time
 // through `Cloudflare.Worker.URL`.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 

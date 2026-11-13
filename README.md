@@ -311,7 +311,7 @@ A stack written for Cloudflare deploys to an Organism by swapping `Cloudflare.pr
 ```ts
 // alchemy.run.ts
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from "./src/index.ts";
 
@@ -398,7 +398,7 @@ Known gaps in 0.5 (see ADR 0013):
 - A routed asset-only Worker ignores its bindings at runtime.
 - The 5-minute wait for a root of a multi-root App that never arrives is untested.
 - An interrupted destroy can leave an App behind.
-- A static Astro site (`output: "static"`) deploys as a Website with a server module and a `SESSION` KV namespace, not as an assets-only Worker, so every request runs Worker code.
+- celld refuses a request path ending in `/` other than `/`, so an asset-only Worker's nested `dir/index.html` page answers 404 (`/dir/`, and `/dir` and `/dir/index.html`, which redirect there). A static Astro site (`output: "static"`) deploys asset-only, so its nested pages are affected.
 - A Worker that doesn't Commit its App (a callee, or a root a deploy leaves unchanged) records the App's Version and port as of before that deploy's Commit; its `url` is current.
 - Ordinary changes to a deployed Worker's pinned `name` are now refused in both planning and reconcile to avoid stranding Durable Object data. Only the proven legacy-primary alias correction described above is allowed.
 

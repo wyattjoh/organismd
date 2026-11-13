@@ -1,6 +1,6 @@
 // An Effect-native Worker reaching the Greeter it shares an App with through
 // `bindWorker` (RPC) and `Fetch`.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";

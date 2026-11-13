@@ -95,6 +95,18 @@ describe("buildWorker", () => {
   );
 
   test(
+    "drops a Node built-in imported only for its side effects, which celld may not stub",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(input({ fqn: "NodeImports", main: fixture("node-import-worker.ts") })),
+      );
+      expect(built.artifact.module!.content).not.toContain("node:string_decoder");
+      expect(built.artifact.module!.content).toContain("node:crypto");
+    },
+    BUILD_TIMEOUT,
+  );
+
+  test(
     "names the module as a plan predicts, by its file name alone",
     async () => {
       for (const entryFileNames of ["library/worker.js", "[name].mjs", "out/[name].js"]) {
@@ -125,6 +137,27 @@ describe("buildWorker", () => {
       );
       expect(built.artifact.module!.name).toBe("entry.js");
       expect(built.artifact.module!.content).toContain("from a lazily imported module");
+    },
+    BUILD_TIMEOUT,
+  );
+
+  test(
+    "takes no helper the entry chunk exports for an orphan chunk as a Durable Object class",
+    async () => {
+      // Its Queue consumer pulls in `@distilled.cloud/s3`, whose lazily
+      // imported module rolldown emits as a chunk nothing imports, so the
+      // entry chunk also exports mangled helpers.
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "Queue",
+            main: path.join(import.meta.dirname, "..", "stack", "fixtures", "queue-worker.ts"),
+            external: false,
+            compatibility: compatibility({ date: "2026-09-01" }, false),
+          }),
+        ),
+      );
+      expect(built.artifact.module!.content).not.toContain("extends notThenable(");
     },
     BUILD_TIMEOUT,
   );

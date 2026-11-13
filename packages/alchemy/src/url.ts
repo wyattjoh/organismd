@@ -3,7 +3,7 @@
 // URL is known before the build, so `Worker.URL` (Alchemy's `self_url`
 // binding) is lowered into a plain var holding it, which a `VITE_`-prefixed
 // key inlines into a client bundle as on Cloudflare.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import { type BindingRow, isSet, itemsOf, UNRESOLVED } from "./bindings.ts";
 import type * as Client from "./client.ts";

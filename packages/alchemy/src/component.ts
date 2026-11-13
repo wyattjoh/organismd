@@ -12,7 +12,7 @@
 // (`worker.ts`).
 import { AdoptPolicy } from "alchemy/AdoptPolicy";
 import { AlchemyContext } from "alchemy/AlchemyContext";
-import type * as Cloudflare from "alchemy/Cloudflare";
+import type * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
 import * as Data from "effect/Data";

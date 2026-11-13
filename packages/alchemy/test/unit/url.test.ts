@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import type { BindingRow } from "../../src/bindings.ts";
 import { envConfig, workerEnv } from "../../src/env.ts";
 import {

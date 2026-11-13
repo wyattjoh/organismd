@@ -2,7 +2,7 @@
 // through `worker.bind`, its Queue Consumers, and its string `env` values,
 // translated into celld's `wrangler.json` shapes. What celld can't run is
 // refused by name before anything is written.
-import type * as Cloudflare from "alchemy/Cloudflare";
+import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import { decodeSettings } from "./containers.ts";
 import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";

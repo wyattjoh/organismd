@@ -1,6 +1,6 @@
 // The console's Worker routes live viewers to one Durable Object and serves
 // every other path from its SPA, the Vite Website it binds as `SITE`.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";

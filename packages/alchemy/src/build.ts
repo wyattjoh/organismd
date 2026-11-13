@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import * as Artifacts from "alchemy/Artifacts";
 import * as Bundle from "alchemy/Bundle";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as rolldown from "rolldown";
@@ -137,6 +137,13 @@ export type Built = {
    * source that owns its assets, such as Vite.
    */
   assets?: string | undefined;
+  /**
+   * The asset settings that source gave its build: what the build itself
+   * derives (such as a client-only Foldkit app's SPA fallback) under the
+   * resource's own `assets`. Its `headers` and `redirects` are left out,
+   * since the asset walk reads `_headers` and `_redirects` itself.
+   */
+  assetsConfig?: Record<string, unknown> | undefined;
   /**
    * The digest {@link withSource} gave a Worker whose source's input decides
    * its module and assets, which its digest covers in their place.
@@ -434,7 +441,12 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
  * whose entry exports the name of the reserved scheduled entrypoint, which
  * the generated entry may take, and which would then shadow the Worker's own
  * export without a word. The entry's exports include whatever it re-exports
- * with `export *`.
+ * with `export *`. `exports` keeps only the names its modules export
+ * ({@link moduleExports}): rolldown 1.2.16 can emit a chunk no module imports
+ * even with `codeSplitting: false` (one of `@distilled.cloud/s3`'s lazily
+ * imported modules), and the entry chunk then also exports helpers under
+ * mangled names, which would otherwise read as Durable Object classes. That
+ * chunk never reaches the Artifact.
  */
 const entryExports = (fqn: string, exports: string[]): rolldown.Plugin => ({
   name: "organism:entry-exports",
@@ -448,9 +460,42 @@ const entryExports = (fqn: string, exports: string[]): rolldown.Plugin => ({
         `Worker ${fqn} exports ${SCHEDULED_ENTRYPOINT}, a name organism reserves for the entrypoint its App's router fires crons through; rename the export`,
       );
     }
-    exports.splice(0, exports.length, ...entry.exports);
+    const own =
+      entry.facadeModuleId === null
+        ? undefined
+        : new Set(moduleExports((id) => this.getModuleInfo(id), entry.facadeModuleId));
+    exports.splice(
+      0,
+      exports.length,
+      ...entry.exports.filter((name) => own === undefined || own.has(name)),
+    );
   },
 });
+
+/**
+ * The names module `id` exports, following each `export *` into the modules
+ * it imports (an `export *` passes on no `default`).
+ */
+const moduleExports = (
+  info: (id: string) => rolldown.ModuleInfo | null,
+  id: string,
+  seen: Set<string> = new Set(),
+): string[] => {
+  const module = seen.has(id) ? null : info(id);
+  seen.add(id);
+  if (module === null) {
+    return [];
+  }
+  const named = module.exports.filter((name) => name !== "*");
+  return module.exports.includes("*")
+    ? [
+        ...named,
+        ...module.importedIds.flatMap((imported) =>
+          moduleExports(info, imported, seen).filter((name) => name !== "default"),
+        ),
+      ]
+    : named;
+};
 
 /**
  * Leaves the Entry wrapper's runtime out of the source build, for the second
@@ -500,7 +545,10 @@ const stubPlanOnlyModules: rolldown.Plugin = {
  * The second pass's resolution: the generated entry, the source build's
  * entry module `source` and the Entry wrapper's runtime are bundled, and
  * everything the source build left external (`cloudflare:` and `node:`
- * modules, wasm beside it) stays external, unchanged.
+ * modules, wasm beside it) stays external, unchanged. A `node:` module
+ * imported only for its side effects is dropped, as in a Website's second
+ * pass: Effect's Node platform leaves a bare `import "node:string_decoder"`,
+ * which celld has no stub for.
  */
 const secondPass = (source: string): rolldown.Plugin => ({
   name: "organism:second-pass",
@@ -511,7 +559,7 @@ const secondPass = (source: string): rolldown.Plugin => ({
         ? id
         : importer === undefined || id === source || importer === RUNTIME_PATH
           ? null
-          : { id, external: true },
+          : { id, external: true, moduleSideEffects: !id.startsWith("node:") },
   load: (id) =>
     id === STDIN_SHIM_ID
       ? STDIN_SHIM
@@ -721,10 +769,13 @@ const buildSource = (input: BuildInput, dir: string) =>
       const exports: string[] = [];
       const { source, context } = yield* sourceOf(input, dir, exports);
       const built = yield* source.build(context);
+      const owned = source.ownsAssets ? built.assets : undefined;
+      const { headers: _headers, redirects: _redirects, ...assetsConfig } = owned?.config ?? {};
       return {
         bundle: built.bundle,
         exports,
-        assets: source.ownsAssets ? built.assets?.directory : undefined,
+        assets: owned?.directory,
+        assetsConfig: owned === undefined ? undefined : assetsConfig,
       };
     }),
   );
@@ -795,10 +846,10 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
   // build; its `assets` prop is all it serves.
   const built =
     input.main === undefined && !website
-      ? { bundle: undefined, exports: [], assets: undefined }
+      ? { bundle: undefined, exports: [], assets: undefined, assetsConfig: undefined }
       : yield* buildSource(input, sourceDir);
   if (built.bundle === undefined) {
-    return yield* assetOnly(input, built.assets);
+    return yield* assetOnly(input, built.assets, built.assetsConfig);
   }
   // A Website source's output is its entry first, then the chunks and files
   // (such as server CSS) beside it; only the second pass's output is held to
@@ -861,7 +912,12 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
     })),
     config: celldConfig(input),
   };
-  return { artifact, digest: digestOf(artifact), assets: built.assets } satisfies Built;
+  return {
+    artifact,
+    digest: digestOf(artifact),
+    assets: built.assets,
+    assetsConfig: built.assetsConfig,
+  } satisfies Built;
 });
 
 /**
@@ -870,7 +926,11 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
  * and in a routed App it gets {@link ASSETS_ONLY}. It runs no code of its
  * own, so crons and `runWorkerFirst` are refused, as celld refuses them.
  */
-const assetOnly = (input: BuildInput, assets: string | undefined) => {
+const assetOnly = (
+  input: BuildInput,
+  assets: string | undefined,
+  assetsConfig: Record<string, unknown> | undefined,
+) => {
   const refused =
     input.crons.length > 0
       ? "it has no code for its crons to run; remove its crons"
@@ -889,7 +949,12 @@ const assetOnly = (input: BuildInput, assets: string | undefined) => {
     wasm: [],
     config: celldConfig(input),
   };
-  return Effect.succeed({ artifact, digest: digestOf(artifact), assets } satisfies Built);
+  return Effect.succeed({
+    artifact,
+    digest: digestOf(artifact),
+    assets,
+    assetsConfig,
+  } satisfies Built);
 };
 
 /**

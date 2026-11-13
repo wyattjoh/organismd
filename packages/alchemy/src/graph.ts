@@ -2,7 +2,7 @@
 // components those bindings join into one App each (ADR 0013), and the
 // Workers and Apps the stack's state records, against which a plan that
 // would move a deployed Worker to another App is refused.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Output from "alchemy/Output";
 import { isResourceState, State } from "alchemy/State";
 import * as Effect from "effect/Effect";

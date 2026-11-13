@@ -1,7 +1,7 @@
 // An Effect-native Worker that binds a KV namespace, a D1 database, an R2
 // bucket, a Queue and a Durable Object through the stock binding layers,
 // with one route exercising each.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";

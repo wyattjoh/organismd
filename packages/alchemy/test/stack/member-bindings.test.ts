@@ -20,7 +20,7 @@ import {
  */
 const appSource = (options: { imports?: string; body?: string; root: string }) => `
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 ${options.imports ?? ""}
@@ -154,7 +154,7 @@ test(
     const shared = stack({
       "alchemy.run.ts": `
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 

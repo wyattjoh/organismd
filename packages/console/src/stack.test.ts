@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { Stage } from "alchemy/Stage";
-import * as Test from "alchemy/Test/Bun";
+import * as Test from "@alchemy.run/test/Bun";
 import * as Effect from "effect/Effect";
 import * as Organism from "@wyattjoh/organism-alchemy";
 import ConsoleStack from "../alchemy.run.ts";

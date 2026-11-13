@@ -35,7 +35,7 @@ const EXIT_TIMEOUT = 30_000;
  */
 const stackOf = (declarations: string, root: string, body = "") => `
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 

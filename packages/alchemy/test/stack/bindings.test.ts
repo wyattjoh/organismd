@@ -196,6 +196,16 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
     'R2 bucket Files: jurisdiction "eu" is not supported',
   ],
   [
+    "an R2 bucket with Local Uploads",
+    `yield* Cloudflare.R2.Bucket("Files", { localUploads: true });`,
+    "R2 bucket Files: `localUploads` is not supported by an Organism",
+  ],
+  [
+    "a Queue with a delivery delay",
+    `yield* Cloudflare.Queues.Queue("Jobs", { deliveryDelay: 30 });`,
+    "Queue Jobs: `deliveryDelay` is not supported by an Organism",
+  ],
+  [
     "a Durable Object transfer",
     `yield* worker.bind("Counter", { bindings: [{ type: "durable_object_namespace", name: "Counter", className: "Counter", transferredFrom: "OldApi" }] });`,
     "Durable Object class Counter is transferred from another Worker",

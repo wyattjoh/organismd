@@ -33,7 +33,7 @@ const SUFFIX = "fake-tailnet.ts.net";
  */
 const componentSource = (body = "") => `
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 
@@ -238,7 +238,7 @@ describe("a new callee bound into an App", () => {
    */
   const source = ({ mailer }: { mailer: boolean }) => `
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 
@@ -312,7 +312,7 @@ describe("removing Workers of an App", () => {
    */
   const source = ({ api, leaf }: { api: boolean; leaf: boolean }) => `
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 
@@ -422,7 +422,7 @@ describe("`organism` settings on the Workers of an App", () => {
    */
   const source = (greeter: string) => `
 import * as Alchemy from "alchemy";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
 import * as Organism from ${JSON.stringify(ORGANISM)};
 

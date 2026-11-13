@@ -8,7 +8,7 @@
 // is deployed, and the manifest of its static assets, whose bodies are
 // staged first.
 import { createHash } from "node:crypto";
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
@@ -316,6 +316,8 @@ const siteOf = (props: Props, built: Built) =>
       ? Effect.succeed(undefined)
       : readSiteAssets({
           ...(typeof props.assets === "object" ? props.assets : {}),
+          // What the source's build derived, with the props on top.
+          ...built.assetsConfig,
           directory: built.assets,
         })
     : props.assets === undefined
@@ -843,11 +845,30 @@ export const WorkerLive = () =>
         // is refused here unless the deploy adopts, and the root's
         // reconcile then takes the App over. A
         // destroy recovering an interrupted create also calls `read`; the
-        // Worker isn't declared then, and there is nothing to check.
+        // Worker isn't declared then, and there is nothing to check, but
+        // the App its create left must still be found.
         read: Effect.fn(function* ({ id, fqn, instanceId, olds, output }) {
+          // Alchemy reads an interrupted create back before its destroy, and
+          // deletes only what the read finds. An App of the Worker's name it
+          // owns is the interrupted create's, so the read reports it.
+          const interrupted = Effect.fn(function* (script: string, rows: BindingRow[]) {
+            return output === undefined &&
+              (yield* ownedApp(client, { fqn, instanceId }, script)) !== undefined
+              ? attributesOf(script, rows, yield* client.organismId(), {
+                  tags: undefined,
+                  crons: [],
+                  hash: undefined,
+                  secrets: undefined,
+                })
+              : output;
+          });
           const stack = yield* Stack;
           if (stack.resources[fqn] === undefined) {
-            return output;
+            const script =
+              output === undefined
+                ? yield* scriptName(id, instanceId, olds as Props, undefined)
+                : undefined;
+            return script === undefined ? output : yield* interrupted(script, []);
           }
           yield* refuseUnsupported();
           const props = olds as Props;
@@ -872,20 +893,7 @@ export const WorkerLive = () =>
           );
           if (script !== undefined && ownAppOf(output) === undefined) {
             yield* refuseForeignAppOf(client, { id, fqn, instanceId }, script);
-            // Alchemy reads an interrupted create back before its destroy, and
-            // deletes only what the read finds. An App of the Worker's name it
-            // owns is the interrupted create's, so the read reports it.
-            if (
-              output === undefined &&
-              (yield* ownedApp(client, { fqn, instanceId }, script)) !== undefined
-            ) {
-              return attributesOf(script, rows, yield* client.organismId(), {
-                tags: undefined,
-                crons: [],
-                hash: undefined,
-                secrets: undefined,
-              });
-            }
+            return yield* interrupted(script, rows);
           }
           return output;
         }),

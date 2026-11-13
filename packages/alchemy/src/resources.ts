@@ -5,7 +5,7 @@
 // no-op; the data goes when the App's Prefix does (ADR 0007). Queue Consumers
 // are identity-only too: the consuming Worker's Artifact carries them, and so
 // are Containers: the Worker hosting a Container's class carries it.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import { createPhysicalName } from "alchemy/PhysicalName";
 import * as Provider from "alchemy/Provider";
@@ -232,7 +232,16 @@ export const QueueLive = () =>
       check: QUEUE_CHECK,
       stables: ["queueId", "queueName", "accountId"],
       generate: lowercasePhysicalName,
-      attributes: (name, _props, accountId) => ({ queueId: name, queueName: name, accountId }),
+      // QUEUE_CHECK refuses every setting, so each is Cloudflare's default.
+      attributes: (name, _props, accountId) => ({
+        queueId: name,
+        queueName: name,
+        accountId,
+        jurisdiction: undefined,
+        messageRetentionPeriod: 345600,
+        deliveryDelay: 0,
+        deliveryPaused: false,
+      }),
       nameOf: (attributes) => attributes.queueName,
     },
   );
@@ -255,6 +264,7 @@ export const BucketLive = () =>
       lifecycleRules: [],
       cors: [],
       locks: undefined,
+      localUploads: undefined,
       publicDomain: undefined,
     }),
     nameOf: (attributes) => attributes.bucketName,

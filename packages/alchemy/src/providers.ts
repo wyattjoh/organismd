@@ -2,7 +2,7 @@
 // `Cloudflare.Providers` tag so stock Cloudflare resource types type-check
 // unchanged. Live mode talks to organismd; local mode (`alchemy dev`)
 // delegates to Alchemy's stock workerd providers.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Command from "alchemy/Command";
 import * as ProviderLayer from "alchemy/Local/ProviderLayer";
 import * as Provider from "alchemy/Provider";

@@ -4,7 +4,7 @@
 // Cloudflare's registry, so only an image the host's engine pulls from a
 // registry deploys; the rules here mirror organismd's own
 // (`src/artifact/containers.rs`, `src/supervisor/containers.rs`).
-import type * as Cloudflare from "alchemy/Cloudflare";
+import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import { isSet, UNRESOLVED } from "./bindings.ts";
 import type { Artifact } from "./client.ts";

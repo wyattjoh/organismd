@@ -18,9 +18,11 @@ Install the provider with the Alchemy and Effect versions its released manifest 
 bun add --exact @wyattjoh/organism-alchemy@0.6.1 alchemy@2.0.0-beta.83 effect@4.0.2
 ```
 
+Provider releases after 0.8.0 pin Alchemy 2.0.0-beta.87 or newer, whose Cloudflare providers live in their own package: also install `@alchemy.run/cloudflare` at exactly Alchemy's version, and import `Cloudflare` from it rather than `alchemy/Cloudflare`.
+
 Pin every `@effect/*` package the application resolves to the same Effect version through `overrides` (the template's `package.json` lists them); separate Effect copies can make Redacted secrets unreadable. To move to a newer provider release, read its `packages/alchemy/package.json` at the `organism-alchemy-v<version>` tag of an organismd checkout for the matching pins. Commit the generated lockfile with its registry tarball and integrity.
 
-Adapt the existing package manager and lockfile rather than adding a second one. Confirm the application can import `alchemy`, `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.
+Adapt the existing package manager and lockfile rather than adding a second one. Confirm the application can import `alchemy`, `@alchemy.run/cloudflare` (on the newer releases), `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.
 
 For a throwaway example inside the organismd checkout, install with `bun install --cwd packages --frozen-lockfile`, put the stack and Worker in `packages/alchemy`, and replace the package import with `./src/index.ts`. Run Alchemy from that directory. Keep such examples out of repository commits unless requested.
 

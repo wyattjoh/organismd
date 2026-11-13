@@ -9,7 +9,7 @@
 // stack, checking each Organism resource's props and binding data. Each value
 // is resolved the way Alchemy resolves it, with `Output.evaluate`, and only
 // the values that wait on another resource's output are skipped.
-import * as Cloudflare from "alchemy/Cloudflare";
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
@@ -392,19 +392,26 @@ export const D1_CHECK: DataCheck<Cloudflare.D1.DatabaseProps> = {
 };
 
 /**
- * Queues: named by their name.
+ * Queues: named by their name, without a jurisdiction or any queue-level
+ * retention or delivery settings, which celld has none of.
  */
 export const QUEUE_CHECK: DataCheck<Cloudflare.Queues.QueueProps> = {
   kind: "Queue",
   binding: "queue",
   pinned: (props) => props.name,
   checkName: cellScopeName,
-  checkProps: () => undefined,
+  checkProps: (props) =>
+    jurisdiction(props.jurisdiction) ??
+    unsupportedProp(props as Record<string, unknown>, [
+      "messageRetentionPeriod",
+      "deliveryDelay",
+      "deliveryPaused",
+    ]),
 };
 
 /**
  * R2 buckets: named by their name, without a jurisdiction or any public
- * access, lifecycle or CORS settings.
+ * access, lifecycle, CORS or Local Uploads settings.
  */
 export const R2_CHECK: DataCheck<Cloudflare.R2.BucketProps> = {
   kind: "R2 bucket",
@@ -418,6 +425,7 @@ export const R2_CHECK: DataCheck<Cloudflare.R2.BucketProps> = {
       "publicAccess",
       "lifecycleRules",
       "cors",
+      "localUploads",
     ]),
 };
 
