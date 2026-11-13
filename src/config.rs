@@ -288,6 +288,12 @@ pub struct CelldConfig {
     /// whatever holds it.
     #[serde(default)]
     pub port_range: PortRange,
+    /// celld's epoch GC grace (`CELLD_LTX_RETENTION_SECS`) for every Node
+    /// whose App's `env` doesn't set its own: how old a superseded epoch's
+    /// newest object must be before the cell's owner deletes it. Unset
+    /// leaves epoch GC off, celld's default.
+    #[serde(default)]
+    pub ltx_retention_seconds: Option<u64>,
 }
 
 /// An inclusive range of ports.
@@ -694,6 +700,11 @@ impl Config {
         if self.celld.roll_timeout_seconds == 0 {
             bail!("celld.rollTimeoutSeconds: must be greater than 0");
         }
+        if self.celld.ltx_retention_seconds == Some(0) {
+            bail!(
+                "celld.ltxRetentionSeconds: must be greater than 0; leave it unset for no epoch GC"
+            );
+        }
         let ports = self.celld.port_range;
         if ports.first == 0 || ports.first > ports.last {
             bail!(
@@ -989,6 +1000,32 @@ mod tests {
         let error = Config::parse(&with(0)).unwrap_err();
         assert!(
             error.to_string().starts_with("celld.rollTimeoutSeconds: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn checks_the_ltx_retention() {
+        let with = |seconds: u64| {
+            VALID.replace(
+                r#""version": "0.6.3""#,
+                &format!(r#""version": "0.6.3", "ltxRetentionSeconds": {seconds}"#),
+            )
+        };
+        assert_eq!(
+            Config::parse(VALID).unwrap().celld.ltx_retention_seconds,
+            None
+        );
+        assert_eq!(
+            Config::parse(&with(86400))
+                .unwrap()
+                .celld
+                .ltx_retention_seconds,
+            Some(86400)
+        );
+        let error = Config::parse(&with(0)).unwrap_err();
+        assert!(
+            error.to_string().starts_with("celld.ltxRetentionSeconds: "),
             "{error}"
         );
     }

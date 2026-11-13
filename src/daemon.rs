@@ -250,6 +250,7 @@ async fn serve(
         .with_reserved_ports(reserved)
         .with_sandbox(sandbox, sandbox_view)
         .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
+        .with_ltx_retention(config.celld.ltx_retention_seconds)
         .with_tailscale(tailscaled.clone())
         .with_public(public.clone())
         .with_state_reseal(stacks.resealing()),

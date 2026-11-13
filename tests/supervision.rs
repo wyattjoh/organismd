@@ -549,4 +549,33 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
     );
     assert!(process_env(pid, "CELLD_SHUTDOWN_TOTAL_MS").is_some());
     assert!(process_env(pid, "PATH").is_some());
+    // No `celld.ltxRetentionSeconds`, so epoch GC stays off.
+    assert_eq!(process_env(pid, "CELLD_LTX_RETENTION_SECS"), None);
+}
+
+#[test]
+fn the_daemons_ltx_retention_reaches_every_node_whose_app_sets_none() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            ltx_retention_seconds: Some(86400),
+            ..DaemonConfig::default()
+        },
+    );
+    let default = daemon.create_app_with(json!({ "name": "default" }));
+    let own = daemon.create_app_with(json!({
+        "name": "own",
+        "env": { "CELLD_LTX_RETENTION_SECS": "600" },
+    }));
+
+    assert_eq!(
+        process_env(pids(&default)[0], "CELLD_LTX_RETENTION_SECS").as_deref(),
+        Some("86400")
+    );
+    assert_eq!(
+        process_env(pids(&own)[0], "CELLD_LTX_RETENTION_SECS").as_deref(),
+        Some("600")
+    );
 }

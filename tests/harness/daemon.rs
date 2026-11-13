@@ -58,6 +58,8 @@ pub struct DaemonConfig {
     pub deploy_timeout_seconds: Option<u64>,
     /// `celld.rollTimeoutSeconds`; unset keeps organismd's default.
     pub roll_timeout_seconds: Option<u64>,
+    /// `celld.ltxRetentionSeconds`; unset leaves it out.
+    pub ltx_retention_seconds: Option<u64>,
     /// `celld.portRange` as its first and last port; unset keeps
     /// organismd's default.
     pub port_range: Option<(u16, u16)>,
@@ -99,6 +101,7 @@ impl Default for DaemonConfig {
             containers: None,
             deploy_timeout_seconds: None,
             roll_timeout_seconds: None,
+            ltx_retention_seconds: None,
             port_range: None,
             log_file: None,
             tailscale: None,
@@ -285,6 +288,9 @@ impl Harness {
         }
         if let Some(timeout) = config.roll_timeout_seconds {
             body["celld"]["rollTimeoutSeconds"] = json!(timeout);
+        }
+        if let Some(seconds) = config.ltx_retention_seconds {
+            body["celld"]["ltxRetentionSeconds"] = json!(seconds);
         }
         if let Some((first, last)) = config.port_range {
             body["celld"]["portRange"] = json!({ "first": first, "last": last });

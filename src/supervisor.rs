@@ -99,6 +99,8 @@ pub struct Supervisor {
     reserved: Vec<u16>,
     /// How long a Roll waits for the App's new Node to serve.
     roll_timeout: Duration,
+    /// celld's epoch GC grace for every Node whose App's `env` sets none.
+    ltx_retention_seconds: Option<u64>,
     registry: Registry,
     /// Each App's Brokered secrets and App tokens.
     secrets: Arc<Broker>,
@@ -377,6 +379,7 @@ impl Supervisor {
             port_range: PortRange::default(),
             reserved: Vec::new(),
             roll_timeout: Duration::from_secs(120),
+            ltx_retention_seconds: None,
             registry,
             secrets,
             apps: Mutex::new(BTreeMap::new()),
@@ -415,6 +418,13 @@ impl Supervisor {
     /// Gives a Roll's new Node `timeout` to serve.
     pub fn with_roll_timeout(mut self, timeout: Duration) -> Self {
         self.roll_timeout = timeout;
+        self
+    }
+
+    /// Gives every Node whose App's `env` sets no `CELLD_LTX_RETENTION_SECS`
+    /// that many `seconds` of epoch GC grace; `None` leaves epoch GC off.
+    pub fn with_ltx_retention(mut self, seconds: Option<u64>) -> Self {
+        self.ltx_retention_seconds = seconds;
         self
     }
 
@@ -1975,7 +1985,8 @@ impl Supervisor {
     }
 
     /// The environment a Node of `app` starts with: the App's own, its share
-    /// of the host, and its OTEL service name unless the App names one.
+    /// of the host, and its OTEL service name and the daemon's epoch GC grace
+    /// unless the App sets them.
     fn node_env(
         &self,
         apps: &BTreeMap<String, Entry>,
@@ -1989,6 +2000,10 @@ impl Supervisor {
         let mut env = app.env.clone();
         env.entry("OTEL_SERVICE_NAME".to_string())
             .or_insert_with(|| app.name.clone());
+        if let Some(seconds) = self.ltx_retention_seconds {
+            env.entry(celld::LTX_RETENTION_ENV.to_string())
+                .or_insert_with(|| seconds.to_string());
+        }
         env.insert(celld::MAX_RSS_ENV.to_string(), share.memory_mb.to_string());
         env.insert(
             celld::PLACEMENT_WEIGHT_ENV.to_string(),

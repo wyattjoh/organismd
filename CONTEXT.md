@@ -164,6 +164,10 @@ _Avoid_: D1 cell, lazy restore
 celld's background fill of a Paged cell's remaining pages at the Node's `CELLD_LTX_HYDRATE_MBPS`, one cell at a time per Node, until it holds its whole cut. organismd reads it from celld's lines as hydrating, complete, disabled, stopped or closed.
 _Avoid_: D1 hydration, warm-up, sync
 
+**Epoch GC**:
+celld's deletion of a cell's superseded epoch prefixes, the ones no restore reads, by the cell's owner once they are older than the Node's `CELLD_LTX_RETENTION_SECS`; organismd sets it from `celld.ltxRetentionSeconds` for every App whose Node environment doesn't. Off unless set.
+_Avoid_: compaction, retention policy, pruning
+
 ### Access
 
 **API token**:

@@ -249,6 +249,9 @@ pub fn locate() -> anyhow::Result<PathBuf> {
 pub const MAX_RSS_ENV: &str = "CELLD_MAX_RSS_MB";
 /// A Node's placement weight: its share of the host's cells.
 pub const PLACEMENT_WEIGHT_ENV: &str = "CELLD_PLACEMENT_WEIGHT";
+/// celld's epoch GC grace, in seconds. Not controlled: the daemon config's
+/// `celld.ltxRetentionSeconds` sets it only for an App whose `env` doesn't.
+pub const LTX_RETENTION_ENV: &str = "CELLD_LTX_RETENTION_SECS";
 
 /// How often, in seconds, a Node re-reads the Fleet's selector on its own
 /// (`CELLD_DEPLOY_POLL_S`): about a century, so it never does in practice.
