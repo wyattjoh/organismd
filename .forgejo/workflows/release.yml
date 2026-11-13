@@ -21,10 +21,10 @@ jobs:
       RELEASE_PLEASE_COMMIT: 480a80641ce50ec51d95c31f4f07af9bce4c998a
       RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24"
       - name: Build the immutable Forgejo release-please fork
@@ -77,12 +77,12 @@ jobs:
     timeout-minutes: 45
     steps:
       # Never publish main's potentially newer source under a released version.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release.outputs.tag }}
       # Publication tooling comes from this run's commit, so a rerun or a
       # dispatch on main can publish an existing release with fixed scripts.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: .release-tooling

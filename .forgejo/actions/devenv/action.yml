@@ -34,7 +34,7 @@ runs:
     # run for a cancelled job and store a store without the shell.
     - name: Restore Nix store
       id: nix-store
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: |
           /nix
