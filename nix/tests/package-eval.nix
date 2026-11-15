@@ -6,6 +6,10 @@ in
 assert package.pname == "organismctl";
 assert package.version == (builtins.fromTOML (builtins.readFile ../../Cargo.toml)).package.version;
 assert package.meta.platforms == [ "x86_64-linux" ];
+# Current consumers force system AWS-LC through the Cargo setup hook. Verify
+# actual derivation dependencies, not package source spelling or a build bypass.
+assert builtins.elem (toString (pkgs.lib.getDev pkgs.aws-lc)) (map toString package.buildInputs);
+assert builtins.elem (toString pkgs.pkg-config) (map toString package.nativeBuildInputs);
 assert package.sourceInfo.revision == null;
 assert
   (package.override { sourceRevision = "0123456789abcdef"; }).sourceInfo.revision

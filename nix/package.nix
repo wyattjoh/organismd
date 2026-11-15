@@ -3,9 +3,11 @@
   lib,
   rustPlatform,
   callPackage,
+  aws-lc,
   cacert,
   cmake,
   perl,
+  pkg-config,
   sourceRevision ? null,
 }:
 let
@@ -41,11 +43,14 @@ rustPlatform.buildRustPackage {
   inherit src;
   cargoLock.lockFile = ../Cargo.lock;
 
-  # aws-lc-sys builds rustls' native crypto backend with CMake and Perl.
+  # Current nixpkgs Cargo hooks require system AWS-LC; pkg-config discovers it.
+  # Keep CMake/Perl for consumers whose hooks allow the vendored crypto build.
   nativeBuildInputs = [
     cmake
     perl
+    pkg-config
   ];
+  buildInputs = [ aws-lc ];
 
   # Unit tests use temporary files/processes; full integration tests need
   # storage, kernel facilities and Bun and remain in the existing CI lane.
