@@ -1,6 +1,6 @@
 # Nix service acceptance
 
-`module-eval.nix` tests the public NixOS interface: disabled/enabled, consumer package/account/directory overrides, ownership conflicts, dependency mismatch, and firewall opt-in. It runs as a flake check and from ordinary imports, without running the daemon.
+`module-eval.nix` tests the public NixOS interface: disabled/enabled, consumer package/account/directory overrides, ownership conflicts, dependency mismatch, freeform `celld.ltxRetentionSeconds` preservation without a new default, and firewall opt-in. It runs as a flake check and from ordinary imports, without running the daemon.
 
 `service-vm.nix` is a **strict, separate native Linux/KVM lane** exported as `nixosTests.x86_64-linux.organism`. It boots the installed module using the pinned nixpkgs' latest kernel (currently Landlock ABI 9+), disposable SeaweedFS with writable embedded IAM, runtime-generated credentials, and the real packaged celld. No production endpoint or secrets are needed. There is no unsupported-kernel skip and no fallback to `sandbox.mode = "none"`.
 

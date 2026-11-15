@@ -28,6 +28,12 @@ let
   failures = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
   rejects = fragment: c: lib.any (lib.hasInfix fragment) (failures c);
   base = enabled { };
+  retention = enabled {
+    settings = {
+      bucket = "fixture";
+      celld.ltxRetentionSeconds = 86400;
+    };
+  };
   custom = enabled {
     user = "worker-host";
     group = "worker-host";
@@ -43,6 +49,14 @@ let
 in
 assert !(evaluate { }).systemd.services ? organism;
 assert failures base == [ ];
+# Freeform runtime policy passes through alongside the typed version. Enabling
+# the module must not opt an operator into Epoch GC by inventing a default.
+assert !(base.services.organism.settings.celld ? ltxRetentionSeconds);
+assert failures retention == [ ];
+assert retention.services.organism.settings.celld.ltxRetentionSeconds == 86400;
+assert
+  retention.services.organism.settings.celld.version
+  == retention.services.organism.package.celld.version;
 assert
   base.services.organism.settings.celld.version == base.services.organism.package.celld.version;
 assert base.systemd.services.organism.serviceConfig.User == "organism";
