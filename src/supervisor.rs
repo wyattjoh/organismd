@@ -2332,7 +2332,7 @@ enum Placement {
 /// for an odd one, so a Roll's two Nodes never share one. Its operator port
 /// is the next.
 fn slot(block: u16, generation: u64) -> u16 {
-    block + if generation % 2 == 0 { 0 } else { 2 }
+    block + if generation.is_multiple_of(2) { 0 } else { 2 }
 }
 
 /// Whether an App runs a Roll, whose Node shares its block.

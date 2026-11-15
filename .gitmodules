@@ -1,4 +1,3 @@
 [submodule ".claude/references/celld"]
 	path = .claude/references/celld
 	url = https://github.com/denoland/celld
-	branch = v0.6.3

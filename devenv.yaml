@@ -7,6 +7,11 @@ inputs:
   # from the last nixpkgs that still had them (devenv.nix).
   nixpkgs-minio:
     url: github:NixOS/nixpkgs/79b6d20e55596f80baa35cda2a334da8a1fbf1ea
+  rust-overlay:
+    url: github:oxalica/rust-overlay
+    inputs:
+      nixpkgs:
+        follows: nixpkgs
   agents:
     url: git+ssh://git@github.com/wyattjoh/devenv-agents.git
 imports:

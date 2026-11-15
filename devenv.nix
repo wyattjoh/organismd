@@ -57,7 +57,11 @@ let
   '';
 in
 {
-  languages.rust.enable = true;
+  languages.rust = {
+    enable = true;
+    channel = "stable";
+    version = "1.100.0";
+  };
 
   # Checkouts share compiled dependencies through one sccache daemon and disk
   # cache of their own, so a new worktree doesn't rebuild every crate. Client-side

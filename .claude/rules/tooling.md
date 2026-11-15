@@ -8,7 +8,7 @@ paths:
 
 # Tooling
 
-Keep the pinned devenv toolchain and shared Rust cache behavior when changing build configuration.
+Keep the explicit stable Rust version in `devenv.nix`, its `rust-overlay` input in `devenv.yaml`/`devenv.lock`, and shared Rust cache behavior when changing build configuration. Make `rust-overlay` follow the root nixpkgs input so the toolchain does not introduce another package collection.
 
 The devenv shell provides the pinned celld (packaged from its release binary in `nix/celld.nix`), Bun and Lefthook, the docker CLI `celld deploy` pulls container images with (the engine itself is the host's), `tailscaled` for an Organism that joins a tailnet (organismd requires 1.98.9 or newer; tests use a fake), and MinIO with its `mc` client. Install the JS workspace's pinned Oxlint and Oxfmt binaries with `bun install --cwd packages --frozen-lockfile`; run `lefthook install` explicitly to enable repository hooks.
 

@@ -364,7 +364,7 @@ pub fn node_ports(range: PortRange, public: u16) -> anyhow::Result<[(u16, u64); 
     };
     let block = range.block_of(public).ok_or_else(invalid)?;
     let offset = public - block;
-    if offset % 2 != 0 {
+    if !offset.is_multiple_of(2) {
         return Err(invalid());
     }
     let slot = offset / 2;

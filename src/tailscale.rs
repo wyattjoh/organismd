@@ -1644,10 +1644,10 @@ impl Api {
     /// An access token for the OAuth client, reused until shortly before it
     /// expires.
     async fn token(&self) -> anyhow::Result<Secret> {
-        if let Some((token, until)) = &*self.token.lock().unwrap() {
-            if Instant::now() < *until {
-                return Ok(token.clone());
-            }
+        if let Some((token, until)) = &*self.token.lock().unwrap()
+            && Instant::now() < *until
+        {
+            return Ok(token.clone());
         }
         // The client secret alone identifies the client; no client id.
         let form = format!(
