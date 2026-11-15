@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.8.0...organism-alchemy-v0.9.0) (2026-11-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **alchemy:** Consumers must install @alchemy.run/cloudflare at 2.0.0-beta.87, replace alchemy/Cloudflare imports, and align Alchemy and Effect dependencies and overrides with Effect 4.1.4.
+
+### Miscellaneous Chores
+
+* **alchemy:** document the latest Alchemy compatibility boundary ([d7930ef](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/d7930ef6d6b899f1268cc0d004c6c7167e6da26c))
+
 ## [0.8.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.7.0...organism-alchemy-v0.8.0) (2026-10-15)
 
 
