@@ -438,3 +438,9 @@ bun run --cwd packages/alchemy test
 ```
 
 Run `devenv test` to start MinIO and run Rust formatting, Clippy, Oxfmt, Oxlint, type checking, and all tests, including real Alchemy stack tests. Lefthook checks staged Rust and Alchemy files before commits. The daemon and its tests also build and run on macOS, where the daemon needs `sandbox.mode` `none` and the tests pick it on their own, with two further differences: celld Nodes don't die with an organismd that is killed or crashes (macOS has no parent-death signal, so look for leftover `celld` processes after an interrupted run), and the container tests skip when `docker info` reaches no engine; container serving against Docker Desktop is untested. `git commit --no-verify` bypasses hooks in an emergency, and `lefthook uninstall` removes the installed shims without removing the configuration. Alternatively, run `devenv up` in one terminal and `cargo test` inside `devenv shell` in another. MinIO is for local testing and is not a celld-qualified storage backend. Read [AGENTS.md](AGENTS.md) and the relevant [path-scoped rules](.claude/rules/) before changing code.
+
+## Dependency updates
+
+Renovate runs as the `renovate` bot from `.forgejo/workflows/renovate.yml`, weekly on Mondays at 06:00 UTC and on manual dispatch; its policy is `renovate.json5`. Updates are review-only, with no automerge and no lockfile maintenance.
+
+Checking a box in the bot's open Dependency Dashboard, or in an open bot PR that targets `main`, starts a run only when `wyattjoh` checks it; bot edits never retrigger the job. The job uses the inherited user secrets `RENOVATE_TOKEN` (the bot's PAT) and `RENOVATE_GITHUB_COM_TOKEN` (public GitHub lookups), and the bot needs write access to the repository.
