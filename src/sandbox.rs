@@ -959,8 +959,13 @@ mod linux_tests {
         assert_eq!(in_child(&|| open_errno(&outside, create)), refused);
         let null = c_path(Path::new("/dev/null"));
         assert_eq!(in_child(&|| open_errno(&null, libc::O_WRONLY)), 0);
-        let passwd = c_path(Path::new("/etc/passwd"));
-        assert_eq!(in_child(&|| open_errno(&passwd, libc::O_RDONLY)), refused);
+        let ungranted = dir.path().join("ungranted");
+        std::fs::write(&ungranted, "outside the sandbox grants").unwrap();
+        let ungranted = c_path(&ungranted);
+        assert_eq!(
+            in_child(&|| open_errno(&ungranted, libc::O_RDONLY)),
+            refused
+        );
     }
 
     /// The celld on `PATH`, resolved.
