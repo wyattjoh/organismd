@@ -30,7 +30,7 @@ use crate::storage::AppCredentials;
 mod container_env;
 mod hydration;
 mod process_group;
-pub mod store_diagnosis;
+mod store_diagnosis;
 
 use hydration::Hydration;
 
