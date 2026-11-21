@@ -188,9 +188,7 @@ impl Registry {
                 .and_then(|parsed| {
                     // A key organism now refuses is kept, with a warning.
                     let (app, warnings) = parsed.app.restored()?;
-                    for warning in warnings {
-                        eprintln!("organismd: warning: {warning}");
-                    }
+                    crate::app::log_warnings(&warnings);
                     match record_path(&app.name) == record.location {
                         true => Ok(Record {
                             app,

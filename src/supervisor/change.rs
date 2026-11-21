@@ -14,7 +14,7 @@ use super::{
     AppView, Error, Placement, Roll, Supervisor, check_incarnation, env_setting, held_starts,
     live_in, live_in_mut, remove_dir, start_failed,
 };
-use crate::app::{App, Patch};
+use crate::app::{self, App, Patch};
 use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown};
 use crate::log::log_line;
 use crate::registry::Record;
@@ -166,23 +166,26 @@ impl Supervisor {
             match (takeover, &claim) {
                 // It changes nothing the Node runs, so it never Rolls.
                 (Some(owner), Some(claim)) => {
-                    let app = App {
+                    // A takeover can't carry `env`, so it keeps whatever
+                    // key organism refuses the App's record holds.
+                    let (app, warnings) = App {
                         owner: Some(owner),
                         ..entry.app.clone()
-                    };
+                    }
+                    .restored()
+                    .map_err(Error::Invalid)?;
+                    app::log_warnings(&warnings);
                     Record {
-                        app: app.validated().map_err(Error::Invalid)?,
+                        app,
                         managed_by: Some(claim.managed_by.clone()),
                         previous_owner: entry.app.owner.clone(),
                         ..entry.record()
                     }
                 }
                 _ => {
-                    let app = patch
-                        .apply(&entry.app)
-                        .validated()
-                        .map_err(Error::Invalid)?;
+                    let (app, warnings) = patch.applied(&entry.app).map_err(Error::Invalid)?;
                     self.check_budget(&apps, &app)?;
+                    app::log_warnings(&warnings);
                     if let Some(node) = &entry.node {
                         let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;
                         let exact = Limits {

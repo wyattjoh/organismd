@@ -210,6 +210,20 @@ impl Patch {
         self.memory_mb.is_some() || self.placement_weight.is_some() || self.env.is_some()
     }
 
+    /// The App as it is once this change applies, validated. An `env` key
+    /// organism refuses is refused only when the change's own `env` names
+    /// it: a change without `env` keeps the App's, which a record written
+    /// before the refusal can hold, with a warning for each such key, as
+    /// [`App::restored`] does.
+    pub fn applied(self, app: &App) -> Result<(App, Vec<String>), String> {
+        let names_env = self.env.is_some();
+        let changed = self.apply(app);
+        if names_env {
+            return changed.validated().map(|app| (app, Vec::new()));
+        }
+        changed.restored()
+    }
+
     /// The App as it is once this change applies, not yet validated. The
     /// owner changes only through a takeover.
     pub fn apply(self, app: &App) -> App {
@@ -347,6 +361,13 @@ impl Refused {
     }
 }
 
+/// Logs the warnings [`App::restored`] or [`Patch::applied`] returns.
+pub fn log_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("organismd: warning: {warning}");
+    }
+}
+
 /// Why an App may not set `key`, if it may not.
 fn refused_env(key: &str) -> Option<Refused> {
     if celld::controlled_env(key) {
@@ -480,6 +501,40 @@ mod tests {
             ..app("shop")
         };
         assert!(broken.restored().is_err());
+    }
+
+    #[test]
+    fn a_change_refuses_a_refused_env_key_only_when_its_own_env_names_it() {
+        let stored = App {
+            env: BTreeMap::from([
+                ("CELLD_DURABILITY".to_string(), "fleet".to_string()),
+                ("CELLD_VAR_GREETING".to_string(), "hi".to_string()),
+            ]),
+            ..app("shop")
+        };
+        // A change without `env` keeps the stored keys, warning as a restore
+        // does.
+        let patch: Patch = serde_json::from_str(r#"{ "memoryMb": 256 }"#).unwrap();
+        let (changed, warnings) = patch.applied(&stored).unwrap();
+        assert_eq!(changed.env, stored.env);
+        assert_eq!(changed.memory_mb, Some(256));
+        assert_eq!(warnings, stored.clone().restored().unwrap().1);
+        // One whose `env` names a refused key is refused.
+        for env in [
+            r#"{ "env": { "CELLD_DURABILITY": "fleet" } }"#,
+            r#"{ "env": { "CELLD_VAR_GREETING": "hi", "STAGE": "two" } }"#,
+        ] {
+            let patch: Patch = serde_json::from_str(env).unwrap();
+            assert!(patch.applied(&stored).is_err(), "{env}");
+        }
+        // One whose `env` drops them is accepted with no warning.
+        let patch: Patch = serde_json::from_str(r#"{ "env": { "STAGE": "two" } }"#).unwrap();
+        let (changed, warnings) = patch.applied(&stored).unwrap();
+        assert_eq!(
+            changed.env,
+            BTreeMap::from([("STAGE".to_string(), "two".to_string())])
+        );
+        assert!(warnings.is_empty());
     }
 
     #[test]

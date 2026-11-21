@@ -497,7 +497,7 @@ fn refuses_env_keys_celld_removed_on_create_and_patch() {
 }
 
 #[test]
-fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_drops_them() {
+fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_them() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
@@ -549,6 +549,36 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_drops_them()
     assert_eq!(process_env(pid, "AWS_PROFILE"), None);
     assert_eq!(process_env(pid, "STAGE").as_deref(), Some("one"));
 
+    // A change without `env`, and a takeover, which can't carry one, keep
+    // the keys and warn again as the restore did.
+    let durability = "organismd: warning: App forced env sets CELLD_DURABILITY";
+    let warned = second.logs().matches(durability).count();
+    let rolled = update(&second, "forced", json!({ "memoryMb": 256 }));
+    assert_eq!(rolled["memoryMb"], 256, "{rolled}");
+    assert_eq!(rolled["env"]["CELLD_DURABILITY"], "fleet", "{rolled}");
+    assert_eq!(second.logs().matches(durability).count(), warned + 1);
+    let (status, body) = second.request(
+        "POST",
+        "/state/stacks/shop/stages/prod/lease",
+        Some(json!({ "holder": "a deploy", "ttlSeconds": 60 })),
+    );
+    assert_eq!(status, 201, "acquire: {body}");
+    let token = body["token"].as_str().unwrap().to_string();
+    let (status, body) = second.request_with(
+        "PATCH",
+        "/apps/forced",
+        &[
+            ("Organism-Stack-Lease", &token),
+            ("Organism-Stack", "shop"),
+            ("Organism-Stage", "prod"),
+        ],
+        Some(json!({ "owner": "alchemy:shop", "adopt": true })),
+    );
+    assert_eq!(status, 200, "takeover: {body}");
+    assert_eq!(body["owner"], "alchemy:shop", "{body}");
+    assert_eq!(body["env"]["CELLD_DURABILITY"], "fleet", "{body}");
+    assert_eq!(second.logs().matches(durability).count(), warned + 2);
+
     // celld refuses to start with the removed key.
     assert_eq!(get(&second, "stale")["env"]["CELLD_OUTPUT_GATE"], "1");
     wait_until("celld to refuse CELLD_OUTPUT_GATE", NODE_TIMEOUT, || {
@@ -557,8 +587,19 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_drops_them()
             .contains("CELLD_OUTPUT_GATE is removed")
             .then_some(())
     });
-    // A change that keeps the key is refused, as on any App.
-    let (status, body) = second.request("PATCH", "/apps/stale", Some(json!({ "memoryMb": 256 })));
+    // A change without `env` keeps the key, warning again.
+    let gate = "organismd: warning: App stale env sets CELLD_OUTPUT_GATE";
+    let warned = second.logs().matches(gate).count();
+    let kept = update(&second, "stale", json!({ "memoryMb": 256 }));
+    assert_eq!(kept["memoryMb"], 256, "{kept}");
+    assert_eq!(kept["env"]["CELLD_OUTPUT_GATE"], "1", "{kept}");
+    assert_eq!(second.logs().matches(gate).count(), warned + 1);
+    // A change whose own env names the key is refused, as on any App.
+    let (status, body) = second.request(
+        "PATCH",
+        "/apps/stale",
+        Some(json!({ "env": { "CELLD_OUTPUT_GATE": "1", "STAGE": "two" } })),
+    );
     assert_eq!(status, 400, "{body}");
     assert!(
         body["error"]
