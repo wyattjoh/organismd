@@ -18,7 +18,7 @@ The Primary Worker still deploys under the App's name, before the router. celld 
 
 - **The router under the App's name, the Primary Worker under its own.** The spec's first reading. Needs no change to the Commit, but moves the Primary Worker's Durable Objects to a namespace keyed by another script name, losing their data.
 - **Routing in the Primary Worker's Entry wrapper.** Keeps one script fewer and the Primary Worker's crons, but every Worker's code would carry routing, and a change to the routes would change the Primary Worker's Artifact.
-- **A distinct Serve proxy path per Service.** Only needed had Serve rewritten `Host`; it doesn't.
+- **A distinct Serve proxy path per Service.** Only needed had Serve rewritten `Host`; it doesn't. [ADR 0019](0019-app-workers-share-one-trust-boundary.md) revisits it: since Serve forwards the client's `Host`, an App's Workers share one trust boundary.
 - **Worker Service names under the App's `tailscale` settings.** organismd refuses those without Tailscale, so an Organism behind an external ingress couldn't route by `Host`.
 
 ## Consequences
