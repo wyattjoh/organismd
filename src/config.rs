@@ -294,6 +294,49 @@ pub struct CelldConfig {
     /// leaves epoch GC off, celld's default.
     #[serde(default)]
     pub ltx_retention_seconds: Option<u64>,
+    /// celld's idle eviction (`CELLD_IDLE_EVICT_S`), in seconds, for every
+    /// Node whose App's `env` doesn't set its own. Unset keeps an idle cell
+    /// resident until memory pressure or the residency cap removes it,
+    /// celld's default.
+    #[serde(default)]
+    pub idle_evict_seconds: Option<u64>,
+    /// celld's resident-cell cap (`CELLD_MAX_RESIDENT_CELLS`) for every Node
+    /// whose App's `env` doesn't set its own. Unset leaves residency
+    /// uncapped, celld's default.
+    #[serde(default)]
+    pub max_resident_cells: Option<u64>,
+    /// celld's request body limit (`CELLD_MAX_REQUEST_BODY_BYTES`), in bytes,
+    /// for every Node whose App's `env` doesn't set its own; at most
+    /// [`MAX_REQUEST_BODY_BYTES`]. Unset keeps celld's 1 GiB.
+    #[serde(default)]
+    pub max_request_body_bytes: Option<u64>,
+}
+
+/// celld 0.6.3's default and ceiling for `CELLD_MAX_REQUEST_BODY_BYTES`
+/// (`DEFAULT_MAX_REQUEST_BODY_BYTES`, 1 GiB): a Node given more refuses to
+/// start. Recheck it on a celld bump.
+pub const MAX_REQUEST_BODY_BYTES: u64 = 1 << 30;
+
+impl CelldConfig {
+    /// The celld variables the daemon config's idle eviction, resident-cell
+    /// cap and request body limit set on every Node whose App's `env`
+    /// doesn't: one per key that is set.
+    pub fn node_limits(&self) -> Vec<(&'static str, String)> {
+        [
+            (crate::celld::IDLE_EVICT_ENV, self.idle_evict_seconds),
+            (
+                crate::celld::MAX_RESIDENT_CELLS_ENV,
+                self.max_resident_cells,
+            ),
+            (
+                crate::celld::MAX_REQUEST_BODY_ENV,
+                self.max_request_body_bytes,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?.to_string())))
+        .collect()
+    }
 }
 
 /// An inclusive range of ports.
@@ -705,6 +748,23 @@ impl Config {
                 "celld.ltxRetentionSeconds: must be greater than 0; leave it unset for no epoch GC"
             );
         }
+        if self.celld.idle_evict_seconds == Some(0) {
+            bail!(
+                "celld.idleEvictSeconds: must be greater than 0; leave it unset for no idle eviction"
+            );
+        }
+        if self.celld.max_resident_cells == Some(0) {
+            bail!(
+                "celld.maxResidentCells: must be greater than 0, or a Node admits no cell; leave it unset for no cap"
+            );
+        }
+        if let Some(bytes) = self.celld.max_request_body_bytes
+            && !(1..=MAX_REQUEST_BODY_BYTES).contains(&bytes)
+        {
+            bail!(
+                "celld.maxRequestBodyBytes: must be between 1 and {MAX_REQUEST_BODY_BYTES} (celld's 1 GiB ceiling); got {bytes}"
+            );
+        }
         let ports = self.celld.port_range;
         if ports.first == 0 || ports.first > ports.last {
             bail!(
@@ -1028,6 +1088,59 @@ mod tests {
             error.to_string().starts_with("celld.ltxRetentionSeconds: "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn checks_the_node_limits() {
+        let with = |key: &str, value: u64| {
+            VALID.replace(
+                r#""version": "0.6.3""#,
+                &format!(r#""version": "0.6.3", "{key}": {value}"#),
+            )
+        };
+        let limits = Config::parse(VALID).unwrap().celld;
+        assert_eq!(limits.idle_evict_seconds, None);
+        assert_eq!(limits.max_resident_cells, None);
+        assert_eq!(limits.max_request_body_bytes, None);
+        assert!(limits.node_limits().is_empty());
+
+        let limits = Config::parse(&with("idleEvictSeconds", 600)).unwrap().celld;
+        assert_eq!(limits.idle_evict_seconds, Some(600));
+        assert_eq!(
+            limits.node_limits(),
+            vec![(crate::celld::IDLE_EVICT_ENV, "600".to_string())]
+        );
+        let limits = Config::parse(&with("maxResidentCells", 1000))
+            .unwrap()
+            .celld;
+        assert_eq!(limits.max_resident_cells, Some(1000));
+        assert_eq!(
+            limits.node_limits(),
+            vec![(crate::celld::MAX_RESIDENT_CELLS_ENV, "1000".to_string())]
+        );
+        for bytes in [1, MAX_REQUEST_BODY_BYTES] {
+            let limits = Config::parse(&with("maxRequestBodyBytes", bytes))
+                .unwrap()
+                .celld;
+            assert_eq!(limits.max_request_body_bytes, Some(bytes));
+            assert_eq!(
+                limits.node_limits(),
+                vec![(crate::celld::MAX_REQUEST_BODY_ENV, bytes.to_string())]
+            );
+        }
+
+        for (key, value) in [
+            ("idleEvictSeconds", 0),
+            ("maxResidentCells", 0),
+            ("maxRequestBodyBytes", 0),
+            ("maxRequestBodyBytes", MAX_REQUEST_BODY_BYTES + 1),
+        ] {
+            let error = Config::parse(&with(key, value)).unwrap_err();
+            assert!(
+                error.to_string().starts_with(&format!("celld.{key}: ")),
+                "{key} {value}: {error}"
+            );
+        }
     }
 
     #[test]

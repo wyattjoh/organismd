@@ -254,6 +254,18 @@ pub const PLACEMENT_WEIGHT_ENV: &str = "CELLD_PLACEMENT_WEIGHT";
 /// celld's epoch GC grace, in seconds. Not controlled: the daemon config's
 /// `celld.ltxRetentionSeconds` sets it only for an App whose `env` doesn't.
 pub const LTX_RETENTION_ENV: &str = "CELLD_LTX_RETENTION_SECS";
+/// Seconds after which celld evicts an idle cell, which then hibernates.
+/// Not controlled: the daemon config's `celld.idleEvictSeconds` sets it only
+/// for an App whose `env` doesn't.
+pub const IDLE_EVICT_ENV: &str = "CELLD_IDLE_EVICT_S";
+/// celld's hard cap on resident cells, enforced at admission. Not controlled:
+/// the daemon config's `celld.maxResidentCells` sets it only for an App whose
+/// `env` doesn't.
+pub const MAX_RESIDENT_CELLS_ENV: &str = "CELLD_MAX_RESIDENT_CELLS";
+/// celld's request body limit, in bytes, for a public Worker request or a
+/// direct Durable Object request. Not controlled: the daemon config's
+/// `celld.maxRequestBodyBytes` sets it only for an App whose `env` doesn't.
+pub const MAX_REQUEST_BODY_ENV: &str = "CELLD_MAX_REQUEST_BODY_BYTES";
 
 /// How often, in seconds, a Node re-reads the Fleet's selector on its own
 /// (`CELLD_DEPLOY_POLL_S`): about a century, so it never does in practice.

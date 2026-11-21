@@ -101,6 +101,9 @@ pub struct Supervisor {
     roll_timeout: Duration,
     /// celld's epoch GC grace for every Node whose App's `env` sets none.
     ltx_retention_seconds: Option<u64>,
+    /// celld's idle eviction, resident-cell cap and request body limit for
+    /// every Node whose App's `env` sets none of its own.
+    node_limits: Vec<(&'static str, String)>,
     registry: Registry,
     /// Each App's Brokered secrets and App tokens.
     secrets: Arc<Broker>,
@@ -382,6 +385,7 @@ impl Supervisor {
             reserved: Vec::new(),
             roll_timeout: Duration::from_secs(120),
             ltx_retention_seconds: None,
+            node_limits: Vec::new(),
             registry,
             secrets,
             apps: Mutex::new(BTreeMap::new()),
@@ -428,6 +432,13 @@ impl Supervisor {
     /// that many `seconds` of epoch GC grace; `None` leaves epoch GC off.
     pub fn with_ltx_retention(mut self, seconds: Option<u64>) -> Self {
         self.ltx_retention_seconds = seconds;
+        self
+    }
+
+    /// Gives every Node each of celld's variables in `limits` (idle eviction,
+    /// resident-cell cap, request body limit) its App's `env` doesn't set.
+    pub fn with_node_limits(mut self, limits: Vec<(&'static str, String)>) -> Self {
+        self.node_limits = limits;
         self
     }
 
@@ -2004,8 +2015,9 @@ impl Supervisor {
     }
 
     /// The environment a Node of `app` starts with: the App's own, its share
-    /// of the host, and its OTEL service name and the daemon's epoch GC grace
-    /// unless the App sets them.
+    /// of the host, and its OTEL service name, the daemon's epoch GC grace and
+    /// its idle eviction, resident-cell cap and request body limit unless the
+    /// App sets them.
     fn node_env(
         &self,
         apps: &BTreeMap<String, Entry>,
@@ -2022,6 +2034,9 @@ impl Supervisor {
         if let Some(seconds) = self.ltx_retention_seconds {
             env.entry(celld::LTX_RETENTION_ENV.to_string())
                 .or_insert_with(|| seconds.to_string());
+        }
+        for (key, value) in &self.node_limits {
+            env.entry(key.to_string()).or_insert_with(|| value.clone());
         }
         env.insert(celld::MAX_RSS_ENV.to_string(), share.memory_mb.to_string());
         env.insert(

@@ -60,6 +60,12 @@ pub struct DaemonConfig {
     pub roll_timeout_seconds: Option<u64>,
     /// `celld.ltxRetentionSeconds`; unset leaves it out.
     pub ltx_retention_seconds: Option<u64>,
+    /// `celld.idleEvictSeconds`; unset leaves it out.
+    pub idle_evict_seconds: Option<u64>,
+    /// `celld.maxResidentCells`; unset leaves it out.
+    pub max_resident_cells: Option<u64>,
+    /// `celld.maxRequestBodyBytes`; unset leaves it out.
+    pub max_request_body_bytes: Option<u64>,
     /// `celld.portRange` as its first and last port; unset keeps
     /// organismd's default.
     pub port_range: Option<(u16, u16)>,
@@ -104,6 +110,9 @@ impl Default for DaemonConfig {
             deploy_timeout_seconds: None,
             roll_timeout_seconds: None,
             ltx_retention_seconds: None,
+            idle_evict_seconds: None,
+            max_resident_cells: None,
+            max_request_body_bytes: None,
             port_range: None,
             log_file: None,
             tailscale: None,
@@ -293,6 +302,15 @@ impl Harness {
         }
         if let Some(seconds) = config.ltx_retention_seconds {
             body["celld"]["ltxRetentionSeconds"] = json!(seconds);
+        }
+        if let Some(seconds) = config.idle_evict_seconds {
+            body["celld"]["idleEvictSeconds"] = json!(seconds);
+        }
+        if let Some(cells) = config.max_resident_cells {
+            body["celld"]["maxResidentCells"] = json!(cells);
+        }
+        if let Some(bytes) = config.max_request_body_bytes {
+            body["celld"]["maxRequestBodyBytes"] = json!(bytes);
         }
         if let Some((first, last)) = config.port_range {
             body["celld"]["portRange"] = json!({ "first": first, "last": last });
