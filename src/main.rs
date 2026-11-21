@@ -72,7 +72,7 @@ enum Command {
         #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
     },
-    /// Run a celld operator command (cell, d1, diagnose, kv, queue, r2)
+    /// Run a celld operator command (cell, diagnose, kv, queue, r2)
     /// against an App's Fleet, e.g. `organismctl celld shop -- kv list ns`.
     Celld {
         /// The App to run it against.

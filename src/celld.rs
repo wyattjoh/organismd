@@ -1479,6 +1479,10 @@ mod tests {
         let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
         assert!(check_operator_args(&args(&["kv", "get", "ns", "key"])).is_ok());
         assert!(check_operator_args(&args(&["diagnose", "--json"])).is_ok());
+        assert!(
+            check_operator_args(&args(&["cell", "gc", "--dry-run", "--grace-secs", "3600"]))
+                .is_ok()
+        );
         assert!(check_operator_args(&args(&[])).is_err());
         assert!(check_operator_args(&args(&["deploy", "."])).is_err());
         assert!(check_operator_args(&args(&["kv", "list", "ns", "--bucket", "other"])).is_err());
