@@ -361,34 +361,84 @@ pub fn sandbox_mode() -> String {
     }
 }
 
-/// One free port in 30000-32700, outside MinIO's and the kernel's ranges.
-pub fn free_port() -> u16 {
-    let seed = u64::from(std::process::id())
+/// Where [`free_port`] and, without `ORGANISM_TEST_PORT_RANGE`,
+/// [`free_blocks`] look: outside MinIO's and the kernel's ranges and
+/// organismd's default `celld.portRange`.
+const FREE_PORTS: (u16, u16) = (30000, 32699);
+
+/// `ORGANISM_TEST_PORT_RANGE` (`<first>-<last>`), the loopback ports the
+/// harness gives test Nodes, for a host whose firewall refuses organismd's
+/// default `celld.portRange`; unset keeps today's choices.
+fn test_port_range() -> Option<(u16, u16)> {
+    static RANGE: std::sync::OnceLock<Option<(u16, u16)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let value = env::var("ORGANISM_TEST_PORT_RANGE").ok()?;
+        let parsed = value
+            .split_once('-')
+            .and_then(|(first, last)| Some((first.trim().parse().ok()?, last.trim().parse().ok()?)))
+            .filter(|(first, last): &(u16, u16)| {
+                *first > 0 && last.checked_sub(*first).is_some_and(|span| span >= 15)
+            });
+        Some(parsed.unwrap_or_else(|| {
+            panic!("ORGANISM_TEST_PORT_RANGE must be <first>-<last>, 16 ports or more: {value:?}")
+        }))
+    })
+}
+
+/// The two halves of `ORGANISM_TEST_PORT_RANGE`, each whole blocks: test
+/// daemons' default `celld.portRange` and [`free_blocks`]'s, kept apart so
+/// a default daemon never takes a block a narrow-range test just found free.
+fn test_port_halves() -> Option<((u16, u16), (u16, u16))> {
+    let (first, last) = test_port_range()?;
+    let half = (last - first + 1) / 8 * 4;
+    Some(((first, first + half - 1), (first + half, last)))
+}
+
+/// The `celld.portRange` a test daemon gets unless its config sets one:
+/// the first half of `ORGANISM_TEST_PORT_RANGE`, else organismd's default.
+pub fn daemon_port_range() -> Option<(u16, u16)> {
+    test_port_halves().map(|(daemons, _)| daemons)
+}
+
+fn seed() -> u64 {
+    u64::from(std::process::id())
         ^ u64::from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .subsec_nanos(),
-        );
-    (0..2700)
-        .map(|step| 30000 + ((seed + step) % 2700) as u16)
-        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .expect("a free port in 30000-32700")
+        )
 }
 
-/// The first of `blocks` whole blocks of free ports in 30000-32700, an App's
-/// four each, for a `celld.portRange` of exactly that many.
+/// One free port in 30000-32699, outside MinIO's and the kernel's ranges and
+/// every test Node's `celld.portRange`.
+pub fn free_port() -> u16 {
+    let (first, last) = FREE_PORTS;
+    let count = u64::from(last - first + 1);
+    let seed = seed();
+    let taken = test_port_range();
+    (0..count)
+        .map(|step| first + ((seed + step) % count) as u16)
+        .filter(|port| !taken.is_some_and(|(low, high)| (low..=high).contains(port)))
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port in 30000-32699 outside ORGANISM_TEST_PORT_RANGE")
+}
+
+/// The first of `blocks` whole blocks of free ports, an App's four each, for
+/// a `celld.portRange` of exactly that many: in the second half of
+/// `ORGANISM_TEST_PORT_RANGE` when it is set, else in 30000-32699.
 pub fn free_blocks(blocks: u16) -> u16 {
+    let (first, last) = test_port_halves().map_or(FREE_PORTS, |(_, blocks)| blocks);
     let ports = 4 * blocks;
-    let seed = u64::from(free_port());
-    let starts = 2700 / u64::from(ports);
+    let starts = u64::from(last - first + 1) / u64::from(ports);
+    let seed = seed();
     (0..starts)
-        .map(|step| 30000 + ((seed + step) % starts) as u16 * ports)
+        .map(|step| first + ((seed + step) % starts) as u16 * ports)
         .find(|first| {
             (0..ports)
                 .all(|offset| std::net::TcpListener::bind(("127.0.0.1", first + offset)).is_ok())
         })
-        .expect("free port blocks in 30000-32700")
+        .unwrap_or_else(|| panic!("{blocks} free port blocks in {first}-{last}"))
 }
 
 /// celld's output without the timestamped warnings its allocator logs on

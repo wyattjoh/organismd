@@ -66,8 +66,8 @@ pub struct DaemonConfig {
     pub max_resident_cells: Option<u64>,
     /// `celld.maxRequestBodyBytes`; unset leaves it out.
     pub max_request_body_bytes: Option<u64>,
-    /// `celld.portRange` as its first and last port; unset keeps
-    /// organismd's default.
+    /// `celld.portRange` as its first and last port; unset takes
+    /// [`super::daemon_port_range`], else organismd's default.
     pub port_range: Option<(u16, u16)>,
     /// Also append organismd's log lines to this file, for a process other
     /// than the test, such as the Alchemy stack tests, to read.
@@ -312,7 +312,7 @@ impl Harness {
         if let Some(bytes) = config.max_request_body_bytes {
             body["celld"]["maxRequestBodyBytes"] = json!(bytes);
         }
-        if let Some((first, last)) = config.port_range {
+        if let Some((first, last)) = config.port_range.or_else(super::daemon_port_range) {
             body["celld"]["portRange"] = json!({ "first": first, "last": last });
         }
         if let Some(ttl) = config.lease_ttl_seconds {
