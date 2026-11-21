@@ -303,6 +303,12 @@ pub const MAX_RESIDENT_CELLS_ENV: &str = "CELLD_MAX_RESIDENT_CELLS";
 /// direct Durable Object request. Not controlled: the daemon config's
 /// `celld.maxRequestBodyBytes` sets it only for an App whose `env` doesn't.
 pub const MAX_REQUEST_BODY_ENV: &str = "CELLD_MAX_REQUEST_BODY_BYTES";
+/// A Node's lease lifetime, in milliseconds, which a fenced Node's restart
+/// waits out. Not controlled: an App's `env` may set it.
+pub const TTL_ENV: &str = "CELLD_TTL_MS";
+/// celld's default for [`TTL_ENV`] (`machine.rs` and `actor.rs`,
+/// `positive_or("CELLD_TTL_MS", 10_000)`).
+pub const DEFAULT_TTL: Duration = Duration::from_millis(10_000);
 
 /// How often, in seconds, a Node re-reads the Fleet's selector on its own
 /// (`CELLD_DEPLOY_POLL_S`): about a century, so it never does in practice.

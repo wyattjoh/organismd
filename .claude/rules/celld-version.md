@@ -24,6 +24,7 @@ organismd relies on celld behaviour its docs don't promise (ADR 0001: stock cell
 - `CELLD_CLOUD` and `CELLD_TEST_BUCKET`: controlled (`CONTROLLED_ENV`), so neither the daemon's environment nor an App's `env` can turn on the control plane or a fixture bucket (`main/cli.rs`, `env_vars.rs`).
 - `CELLD_ASSET_CACHE_DIR`: controlled, and set to `<node dir>/assets` by `Celld::spawn` (`assets.rs`).
 - `CELLD_REEXEC_PROBE_SIGNING_KEY` and `CELLD_TEST_DATA_DIR`: in `NODE_ENV`, so no App sets what celld manages across a credential re-exec (`peer_probe.rs` `REEXEC_SIGNER_ENV`) or the data directory, which celld otherwise takes from `CELLD_WATCH` (`main.rs`).
+- `CELLD_TTL_MS`: not controlled, but `celld::TTL_ENV` and `celld::DEFAULT_TTL` (10000 ms) must still be celld's Node lease lifetime in milliseconds and its default (`machine.rs` and `actor.rs` `positive_or("CELLD_TTL_MS", 10_000)`, `env_vars.rs`), since a fenced Node (exit 3) restarts only after it (`Backoff::node_delay`, celld's `docs/guarantees.md` supervisor contract).
 - `CELLD_DEPLOY_POLL_S`: set to `DEPLOY_POLL_S` (about a century) so only organismd's forced `POST /reload` makes a Node adopt a Deployment; still validated as a positive count by `generation.rs`, and `the_deploy_poll_interval_fits_celld_s_pointer_watcher` must still pass. Check that only the pointer watcher reads the selector after boot (see [Daemon](daemon.md)).
 
 **Parsed output.** Each parser must still match what celld writes:

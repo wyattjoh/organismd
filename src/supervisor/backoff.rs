@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::celld::{EXIT_FENCED, EXIT_REEXEC};
+use crate::celld::{DEFAULT_TTL, EXIT_FENCED, EXIT_REEXEC, TTL_ENV};
 
 const FIRST_DELAY: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(60);
@@ -15,10 +15,6 @@ const STABLE_UPTIME: Duration = Duration::from_secs(60);
 /// The fixed pause before restarting a re-exec exit, so a Node that exits
 /// that way at once doesn't restart in a tight loop.
 const REEXEC_DELAY: Duration = Duration::from_millis(250);
-/// celld's Node lease lifetime, in milliseconds, which an App's env may set.
-const TTL_ENV: &str = "CELLD_TTL_MS";
-/// celld's default for [`TTL_ENV`].
-const DEFAULT_TTL: Duration = Duration::from_millis(10_000);
 
 /// One Node place's backoff, carried from each Node to its replacement.
 pub struct Backoff {
