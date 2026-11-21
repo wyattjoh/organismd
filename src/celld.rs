@@ -75,6 +75,43 @@ const CONTROLLED_ENV: &[&str] = &[
     "S3_ENDPOINT",
 ];
 
+/// celld settings that past releases removed, each with the release that
+/// removed it. celld refuses to start a Node whose environment names one,
+/// even set to an empty value or its former default, so an App's `env` may
+/// not name one either ([`removed_env`]). Read from the pinned celld 0.6.3's
+/// `crates/celld/env_vars.rs` (`REMOVED`); its docs' "removed setting"
+/// table lists most of them but names no release. Each was still read at
+/// celld 0.4.1 and refused from 0.5.0 on, per the release tags' source.
+/// Refresh it, and `REMOVED_ENV_PREFIXES`, on every celld bump.
+const REMOVED_ENV: &[(&str, &str)] = &[
+    ("CELLD_AI_BINDING", "0.5.0"),
+    ("CELLD_AI_URL", "0.5.0"),
+    ("CELLD_CLOUD_RESTART_ON_DEPLOY", "0.5.0"),
+    ("CELLD_DRAIN_TOKEN_WAIT_MS", "0.5.0"),
+    ("CELLD_EVICTIONS", "0.5.0"),
+    ("CELLD_LOG_BUNDLE", "0.5.0"),
+    ("CELLD_LOG_CAPTURE_WORKERS", "0.5.0"),
+    ("CELLD_LOG_GROUP_COMMIT_MS", "0.5.0"),
+    ("CELLD_MAX_LOADED_WORKERS", "0.5.0"),
+    ("CELLD_OTEL_SINK", "0.5.0"),
+    ("CELLD_OUTPUT_GATE", "0.5.0"),
+    ("CELLD_PACED_HANDOFF", "0.5.0"),
+    ("CELLD_PRESENCE_SHADOW", "0.5.0"),
+    ("CELLD_QUEUE_PRODUCER_GROUP_MS", "0.5.0"),
+    ("CELLD_REBALANCE_BATCH_CELLS", "0.5.0"),
+    ("CELLD_SHUTDOWN_DRAIN_MS", "0.5.0"),
+    ("CELLD_STORAGE_PROBE", "0.5.0"),
+    ("CELLD_TEST_OTEL_SWEEP_MS", "0.5.0"),
+    // celld ignores an empty value of this one alone, but an App naming it
+    // means to use it, so it is refused whatever its value.
+    ("CELLD_WORKER_LOADER", "0.5.0"),
+    ("CELLD_VARS_FILE", "0.5.0"),
+];
+
+/// Removed families of celld settings, by prefix (celld's `REMOVED_PREFIX`):
+/// `CELLD_VAR_<NAME>` set a Worker var.
+const REMOVED_ENV_PREFIXES: &[(&str, &str)] = &[("CELLD_VAR_", "0.5.0")];
+
 /// celld's per-fleet operator commands, the only ones an App's operator may
 /// run through organismd. The rest would bypass organismd (`deploy`, `dev`)
 /// or act on something other than the App's Fleet (`connect`, `token`, …).
@@ -315,6 +352,16 @@ pub fn controlled_env(key: &str) -> bool {
         || CONTROLLED_ENV.contains(&key)
         || NODE_ENV.contains(&key)
         || container_env::controlled(key)
+}
+
+/// The celld release that removed the setting `key` ([`REMOVED_ENV`]), or
+/// the family it belongs to, if it was removed.
+pub fn removed_env(key: &str) -> Option<&'static str> {
+    REMOVED_ENV
+        .iter()
+        .find(|(name, _)| *name == key)
+        .or_else(|| (REMOVED_ENV_PREFIXES.iter()).find(|(prefix, _)| key.starts_with(prefix)))
+        .map(|(_, release)| *release)
 }
 
 /// Refuses to run against any celld but the pinned release, because the

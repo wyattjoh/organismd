@@ -289,6 +289,11 @@ fn validate_env(key: &str, value: &str) -> Result<(), String> {
             "env: {key} is controlled by organism and can't be set per App"
         ));
     }
+    if let Some(release) = celld::removed_env(key) {
+        return Err(format!(
+            "env: {key} was removed in celld {release}, and celld refuses to start a Node that sets it; remove it from the App's env"
+        ));
+    }
     Ok(())
 }
 
@@ -355,6 +360,36 @@ mod tests {
                 ("RUST_LOG".to_string(), "debug".to_string()),
                 ("OTEL_SERVICE_NAME".to_string(), "shop-api".to_string()),
                 ("CELLD_IDLE_EVICT_S".to_string(), "30".to_string()),
+            ]),
+            ..app("shop")
+        };
+        assert!(app.validated().is_ok());
+    }
+
+    #[test]
+    fn refuses_env_keys_celld_removed_naming_the_release() {
+        for (key, value) in [
+            ("CELLD_OUTPUT_GATE", "1"),
+            ("CELLD_SHUTDOWN_DRAIN_MS", "25000"),
+            ("CELLD_WORKER_LOADER", ""),
+            ("CELLD_VAR_GREETING", "hello"),
+            ("CELLD_VAR_", "x"),
+        ] {
+            let app = App {
+                env: BTreeMap::from([(key.to_string(), value.to_string())]),
+                ..app("shop")
+            };
+            let error = app.validated().unwrap_err();
+            assert!(error.starts_with(&format!("env: {key} ")), "{key}: {error}");
+            assert!(error.contains("celld 0.5.0"), "{key}: {error}");
+            assert!(!error.contains('\n'), "{key}: {error}");
+        }
+        // Names that merely share a stem with a removed one are celld's own.
+        let app = App {
+            env: BTreeMap::from([
+                ("CELLD_VARS".to_string(), "1".to_string()),
+                ("CELLD_OUTPUT_GATES".to_string(), "1".to_string()),
+                ("CELLD_OTEL".to_string(), "1".to_string()),
             ]),
             ..app("shop")
         };

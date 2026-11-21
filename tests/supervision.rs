@@ -459,6 +459,44 @@ fn refuses_env_keys_organism_controls() {
 }
 
 #[test]
+fn refuses_env_keys_celld_removed_on_create_and_patch() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    for key in ["CELLD_OUTPUT_GATE", "CELLD_VAR_GREETING"] {
+        let (status, body) = daemon.request(
+            "POST",
+            "/apps",
+            Some(json!({ "name": "stale", "env": { key: "1" } })),
+        );
+        assert_eq!(status, 400, "{key}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains(key) && error.contains("celld 0.5.0"),
+            "{body}"
+        );
+    }
+    assert!(bucket.keys("_organism/apps").is_empty());
+
+    let app = daemon.create_app_with(json!({ "name": "stale", "env": { "STAGE": "one" } }));
+    let pid = pids(&app)[0];
+    for key in ["CELLD_OUTPUT_GATE", "CELLD_VAR_GREETING"] {
+        let (status, body) =
+            daemon.request("PATCH", "/apps/stale", Some(json!({ "env": { key: "1" } })));
+        assert_eq!(status, 400, "{key}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains(key) && error.contains("celld 0.5.0"),
+            "{body}"
+        );
+    }
+    // The refused change left the App and its Node as they were.
+    let unchanged = get(&daemon, "stale");
+    assert_eq!(unchanged["env"], json!({ "STAGE": "one" }), "{unchanged}");
+    assert_eq!(pids(&unchanged), [pid]);
+}
+
+#[test]
 fn every_node_runs_bucket_durability_which_no_app_may_change() {
     let harness = Harness::start();
     let bucket = harness.bucket();
