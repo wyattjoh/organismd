@@ -553,8 +553,11 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_th
     // the keys and warn again as the restore did.
     let durability = "organismd: warning: App forced env sets CELLD_DURABILITY";
     let warned = second.logs().matches(durability).count();
-    let rolled = update(&second, "forced", json!({ "memoryMb": 256 }));
-    assert_eq!(rolled["memoryMb"], 256, "{rolled}");
+    // Not memoryMb: a small limit would leave the Node shedding on a busy
+    // runner. A changed explicit weight Rolls the Node all the same.
+    let rolled = update(&second, "forced", json!({ "placementWeight": 2 }));
+    assert_eq!(rolled["placementWeight"], 2, "{rolled}");
+    assert_ne!(pids(&rolled), [pid], "{rolled}");
     assert_eq!(rolled["env"]["CELLD_DURABILITY"], "fleet", "{rolled}");
     assert_eq!(second.logs().matches(durability).count(), warned + 1);
     let (status, body) = second.request(
@@ -590,8 +593,8 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_th
     // A change without `env` keeps the key, warning again.
     let gate = "organismd: warning: App stale env sets CELLD_OUTPUT_GATE";
     let warned = second.logs().matches(gate).count();
-    let kept = update(&second, "stale", json!({ "memoryMb": 256 }));
-    assert_eq!(kept["memoryMb"], 256, "{kept}");
+    let kept = update(&second, "stale", json!({ "placementWeight": 2 }));
+    assert_eq!(kept["placementWeight"], 2, "{kept}");
     assert_eq!(kept["env"]["CELLD_OUTPUT_GATE"], "1", "{kept}");
     assert_eq!(second.logs().matches(gate).count(), warned + 1);
     // A change whose own env names the key is refused, as on any App.
