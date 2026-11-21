@@ -227,9 +227,38 @@ impl Patch {
 }
 
 impl App {
-    /// Validates the App's own settings. Its legacy exposure fields were
-    /// checked when they were set.
+    /// Validates the App's own settings, as a create or change sets them.
+    /// Its legacy exposure fields were checked when they were set.
     pub fn validated(self) -> Result<Self, String> {
+        self.check_settings()?;
+        for (key, value) in &self.env {
+            validate_env(key, value)?;
+            if let Some(refused) = refused_env(key) {
+                return Err(refused.refusal(key));
+            }
+        }
+        Ok(self)
+    }
+
+    /// Validates an App its Registry record holds, as [`Self::validated`]
+    /// does, except that it keeps an `env` key organism refuses, which a
+    /// record written before the refusal can hold, and returns a warning for
+    /// each. Its Node never gets a controlled key's value
+    /// (`Supervisor::node_env`), and one naming a removed celld setting
+    /// fails to start until a change drops it.
+    pub fn restored(self) -> Result<(Self, Vec<String>), String> {
+        self.check_settings()?;
+        let mut warnings = Vec::new();
+        for (key, value) in &self.env {
+            validate_env(key, value)?;
+            if let Some(refused) = refused_env(key) {
+                warnings.push(refused.warning(&self.name, key));
+            }
+        }
+        Ok((self, warnings))
+    }
+
+    fn check_settings(&self) -> Result<(), String> {
         validate_name(&self.name)?;
         if self
             .owner
@@ -244,10 +273,7 @@ impl App {
         if self.placement_weight == Some(0) {
             return Err("placementWeight: must be greater than 0".to_string());
         }
-        for (key, value) in &self.env {
-            validate_env(key, value)?;
-        }
-        Ok(self)
+        Ok(())
     }
 
     /// REGISTRY-COMPAT (ADR 0013).
@@ -279,22 +305,54 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// A variable a Node's process can carry, and not one organism controls.
+/// A variable a Node's process can carry.
 fn validate_env(key: &str, value: &str) -> Result<(), String> {
     if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
         return Err(format!("env: {key:?} is not a valid environment variable"));
     }
-    if celld::controlled_env(key) {
-        return Err(format!(
-            "env: {key} is controlled by organism and can't be set per App"
-        ));
-    }
-    if let Some(release) = celld::removed_env(key) {
-        return Err(format!(
-            "env: {key} was removed in celld {release}, and celld refuses to start a Node that sets it; remove it from the App's env"
-        ));
-    }
     Ok(())
+}
+
+/// Why an App may not set an `env` key.
+enum Refused {
+    /// organism sets or withholds it ([`celld::controlled_env`]).
+    Controlled,
+    /// A celld setting removed in that release ([`celld::removed_env`]).
+    Removed(&'static str),
+}
+
+impl Refused {
+    /// A create's or change's 400.
+    fn refusal(&self, key: &str) -> String {
+        match self {
+            Self::Controlled => {
+                format!("env: {key} is controlled by organism and can't be set per App")
+            }
+            Self::Removed(release) => format!(
+                "env: {key} was removed in celld {release}, and celld refuses to start a Node that sets it; remove it from the App's env"
+            ),
+        }
+    }
+
+    /// What a restore logs for a record of App `app` that holds it.
+    fn warning(&self, app: &str, key: &str) -> String {
+        match self {
+            Self::Controlled => format!(
+                "App {app} env sets {key} (controlled by organism; its Node never gets the App's value)"
+            ),
+            Self::Removed(release) => format!(
+                "App {app} env sets {key} (removed in celld {release}); its Node won't start until a PATCH removes it"
+            ),
+        }
+    }
+}
+
+/// Why an App may not set `key`, if it may not.
+fn refused_env(key: &str) -> Option<Refused> {
+    if celld::controlled_env(key) {
+        return Some(Refused::Controlled);
+    }
+    celld::removed_env(key).map(Refused::Removed)
 }
 
 #[cfg(test)]
@@ -394,6 +452,34 @@ mod tests {
             ..app("shop")
         };
         assert!(app.validated().is_ok());
+    }
+
+    #[test]
+    fn a_restored_app_keeps_refused_env_keys_with_a_warning_each() {
+        let stored = App {
+            env: BTreeMap::from([
+                ("CELLD_DURABILITY".to_string(), "fleet".to_string()),
+                ("CELLD_VAR_GREETING".to_string(), "hi".to_string()),
+                ("STAGE".to_string(), "one".to_string()),
+            ]),
+            ..app("shop")
+        };
+        let (restored, warnings) = stored.clone().restored().unwrap();
+        assert_eq!(restored.env, stored.env);
+        assert_eq!(
+            warnings,
+            [
+                "App shop env sets CELLD_DURABILITY (controlled by organism; its Node never gets the App's value)",
+                "App shop env sets CELLD_VAR_GREETING (removed in celld 0.5.0); its Node won't start until a PATCH removes it",
+            ]
+        );
+        assert!(stored.validated().is_err());
+        // What no Node's environment can carry is still refused.
+        let broken = App {
+            env: BTreeMap::from([("A=B".to_string(), "1".to_string())]),
+            ..app("shop")
+        };
+        assert!(broken.restored().is_err());
     }
 
     #[test]

@@ -497,6 +497,91 @@ fn refuses_env_keys_celld_removed_on_create_and_patch() {
 }
 
 #[test]
+fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_drops_them() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = harness.daemon(&bucket);
+    first.create_app("forced");
+    first.create_app("stale");
+    first.stop();
+    // Records written before organismd refused these keys.
+    for (name, env) in [
+        (
+            "forced",
+            json!({ "CELLD_DURABILITY": "fleet", "AWS_PROFILE": "other", "STAGE": "one" }),
+        ),
+        ("stale", json!({ "CELLD_OUTPUT_GATE": "1" })),
+    ] {
+        let key = format!("_organism/apps/{name}.json");
+        let mut record: Value = serde_json::from_str(&bucket.get(&key).unwrap()).unwrap();
+        record["app"]["env"] = env;
+        bucket.put(&key, &record.to_string());
+    }
+
+    let second = harness.daemon(&bucket);
+    // Restored once its Node starts, after every record is read.
+    wait_until("App forced to be restored", NODE_TIMEOUT, || {
+        let (status, _) = second.request("GET", "/apps/forced", None);
+        (status == 200).then_some(())
+    });
+    let logs = second.logs();
+    for warning in [
+        "organismd: warning: App forced env sets AWS_PROFILE (controlled by organism; its Node never gets the App's value)",
+        "organismd: warning: App forced env sets CELLD_DURABILITY (controlled by organism; its Node never gets the App's value)",
+        "organismd: warning: App stale env sets CELLD_OUTPUT_GATE (removed in celld 0.5.0); its Node won't start until a PATCH removes it",
+    ] {
+        assert!(logs.contains(warning), "{warning}\n{logs}");
+    }
+    assert!(!logs.contains("skipping Registry record"), "{logs}");
+
+    // The controlled keys stay in the App's env, but its Node runs with
+    // organism's own values.
+    let forced = wait_until("App forced's Node to run", NODE_TIMEOUT, || {
+        let app = get(&second, "forced");
+        (app["nodes"][0]["running"] == true).then_some(app)
+    });
+    assert_eq!(forced["env"]["CELLD_DURABILITY"], "fleet", "{forced}");
+    let pid = pids(&forced)[0];
+    assert_eq!(
+        process_env(pid, "CELLD_DURABILITY").as_deref(),
+        Some("bucket")
+    );
+    assert_eq!(process_env(pid, "AWS_PROFILE"), None);
+    assert_eq!(process_env(pid, "STAGE").as_deref(), Some("one"));
+
+    // celld refuses to start with the removed key.
+    assert_eq!(get(&second, "stale")["env"]["CELLD_OUTPUT_GATE"], "1");
+    wait_until("celld to refuse CELLD_OUTPUT_GATE", NODE_TIMEOUT, || {
+        second
+            .logs()
+            .contains("CELLD_OUTPUT_GATE is removed")
+            .then_some(())
+    });
+    // A change that keeps the key is refused, as on any App.
+    let (status, body) = second.request("PATCH", "/apps/stale", Some(json!({ "memoryMb": 256 })));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("CELLD_OUTPUT_GATE"),
+        "{body}"
+    );
+    // One that drops it starts the Node.
+    update(&second, "stale", json!({ "env": { "STAGE": "two" } }));
+    let stale = wait_until("App stale's Node to run", NODE_TIMEOUT, || {
+        let app = get(&second, "stale");
+        (app["nodes"][0]["running"] == true).then_some(app)
+    });
+    assert_eq!(stale["env"], json!({ "STAGE": "two" }), "{stale}");
+    let pid = pids(&stale)[0];
+    assert_eq!(process_env(pid, "CELLD_OUTPUT_GATE"), None);
+    assert_eq!(process_env(pid, "STAGE").as_deref(), Some("two"));
+    second.commit_artifact("stale", counter());
+    assert_eq!(count(&second, stale["port"].as_u64().unwrap()), 1);
+}
+
+#[test]
 fn every_node_runs_bucket_durability_which_no_app_may_change() {
     let harness = Harness::start();
     let bucket = harness.bucket();

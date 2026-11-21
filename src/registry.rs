@@ -186,7 +186,11 @@ impl Registry {
             let parsed = serde_json::from_slice::<Record>(&body)
                 .map_err(|error| error.to_string())
                 .and_then(|parsed| {
-                    let app = parsed.app.validated()?;
+                    // A key organism now refuses is kept, with a warning.
+                    let (app, warnings) = parsed.app.restored()?;
+                    for warning in warnings {
+                        eprintln!("organismd: warning: {warning}");
+                    }
                     match record_path(&app.name) == record.location {
                         true => Ok(Record {
                             app,

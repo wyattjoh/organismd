@@ -2014,7 +2014,9 @@ impl Supervisor {
             .collect()
     }
 
-    /// The environment a Node of `app` starts with: the App's own, its share
+    /// The environment a Node of `app` starts with: the App's own, less any
+    /// key organism controls (which only a record restored from before its
+    /// refusal holds; see `App::restored`), its share
     /// of the host, and its OTEL service name, the daemon's epoch GC grace and
     /// its idle eviction, resident-cell cap and request body limit unless the
     /// App sets them.
@@ -2028,7 +2030,10 @@ impl Supervisor {
             .map(|other| if other.name == app.name { app } else { other })
             .collect();
         let share = resources::of(&self.budget, &live, app).map_err(anyhow::Error::msg)?;
-        let mut env = app.env.clone();
+        let mut env: BTreeMap<String, String> = (app.env.iter())
+            .filter(|(key, _)| !celld::controlled_env(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
         env.entry("OTEL_SERVICE_NAME".to_string())
             .or_insert_with(|| app.name.clone());
         if let Some(seconds) = self.ltx_retention_seconds {
