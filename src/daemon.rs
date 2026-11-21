@@ -296,12 +296,29 @@ async fn serve(
         }
     });
 
+    // Before celld's storage test, so a start these refuse writes no probe
+    // objects and waits for none. An error is answered inside `served`, so
+    // everything started above is still taken down.
+    let loaded = async {
+        let records = registry.load().await?;
+        let existing: Vec<_> = (records.iter())
+            .filter(|record| !record.deleted)
+            .map(|record| record.app.name.clone())
+            .collect();
+        storage::check_unset(config.storage_credentials.as_ref(), &existing)?;
+        storage::check_existing_apps(config.storage().mode, &existing)?;
+        anyhow::Ok(records)
+    }
+    .await;
+
     // Before the broker, so its readiness (and the Apps' wait for restore)
     // isn't stretched by it. celld's storage test writes outside the fenced
     // Bucket, so a fence ends it (dropping its process group kills it).
-    tokio::select! {
-        () = supervisor.diagnose_store(&own_credentials) => {}
-        _ = fence.cancelled() => {}
+    if loaded.is_ok() {
+        tokio::select! {
+            () = supervisor.diagnose_store(&own_credentials) => {}
+            _ = fence.cancelled() => {}
+        }
     }
 
     // Served from before the first Node starts until the last one stops, so
@@ -314,16 +331,10 @@ async fn serve(
     });
 
     let served = async {
-        let records = registry.load().await?;
+        let records = loaded?;
         // Before any request is served, so the TCP API never answers with
         // some of its tokens missing.
         let tokens = Arc::new(ApiTokens::load(bucket_for_tokens, admin_token).await?);
-        let existing: Vec<_> = (records.iter())
-            .filter(|record| !record.deleted)
-            .map(|record| record.app.name.clone())
-            .collect();
-        storage::check_unset(config.storage_credentials.as_ref(), &existing)?;
-        storage::check_existing_apps(config.storage().mode, &existing)?;
         credentials.check().await?;
         lease.check()?;
         let managers: Vec<_> = (records.iter())
