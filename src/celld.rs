@@ -30,11 +30,13 @@ use crate::storage::AppCredentials;
 mod container_env;
 mod hydration;
 mod process_group;
+pub mod store_diagnosis;
 
 use hydration::Hydration;
 
 pub use container_env::ContainerEnv;
 pub use hydration::CellHydration;
+pub use store_diagnosis::StoreDiagnosis;
 
 /// celld's default bound on a draining Node (`CELLD_SHUTDOWN_TOTAL_MS`).
 const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
@@ -478,6 +480,51 @@ impl Celld {
             )
         })?;
         Ok(deployed.version)
+    }
+
+    /// Runs `celld diagnose --json` once against `<bucket>/`[`store_diagnosis::PREFIX`]
+    /// with organismd's own `credentials`, unconfined, from the cleared
+    /// environment, bounded by [`store_diagnosis::TIMEOUT`]. Never fails:
+    /// whatever goes wrong is the diagnosis.
+    pub async fn diagnose_store(&self, bucket: &str, credentials: &Credentials) -> StoreDiagnosis {
+        let mut command = celld_command(&self.program);
+        command
+            .arg("diagnose")
+            .arg("--json")
+            .arg("--bucket")
+            .arg(format!("{bucket}/{}", store_diagnosis::PREFIX))
+            .args(["--region", &self.region])
+            .envs(credentials.env())
+            // It bind-checks a Node's listeners; check free ports rather
+            // than celld's defaults, which the host may be using.
+            .env("CELLD_ADDR", "127.0.0.1:0")
+            .env("CELLD_INTERNAL_ADDR", "127.0.0.1:0")
+            .current_dir("/")
+            .stdin(Stdio::null());
+        if let Some(endpoint) = &self.endpoint {
+            command.args(["--endpoint", endpoint]);
+        }
+        supervise(&mut command, None);
+        let output = process_group::output(command, store_diagnosis::TIMEOUT).await;
+        let at = crate::lease::now_ms();
+        match output {
+            Ok(Some(output)) => {
+                let secrets = [
+                    credentials.access_key_id.as_str(),
+                    credentials.secret_access_key.as_str(),
+                    credentials.session_token.as_deref().unwrap_or_default(),
+                ];
+                StoreDiagnosis::from_output(&output, at, &secrets)
+            }
+            Ok(None) => StoreDiagnosis::failed(
+                format!(
+                    "celld diagnose took longer than {}s",
+                    store_diagnosis::TIMEOUT.as_secs()
+                ),
+                at,
+            ),
+            Err(error) => StoreDiagnosis::failed(format!("run celld diagnose: {error:#}"), at),
+        }
     }
 
     /// Starts `celld <args>` against one Fleet, `<bucket>/<app>`, with its

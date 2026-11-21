@@ -132,6 +132,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let checked = Checked {
         celld,
         credentials: app_credentials,
+        own_credentials: credentials,
         sandbox: sandbox_view,
         tailscaled,
         public,
@@ -156,6 +157,8 @@ struct Checked {
     celld: Celld,
     /// The same as `celld`'s, for the startup check.
     credentials: Arc<AppCredentials>,
+    /// organismd's own bucket credentials, for the store diagnosis.
+    own_credentials: Credentials,
     sandbox: SandboxView,
     tailscaled: Option<Arc<Tailscaled>>,
     public: Option<Arc<Public>>,
@@ -176,6 +179,7 @@ async fn serve(
     let Checked {
         celld,
         credentials,
+        own_credentials,
         sandbox: sandbox_view,
         tailscaled,
         public,
@@ -290,6 +294,14 @@ async fn serve(
             );
         }
     });
+
+    // Before the broker, so its readiness (and the Apps' wait for restore)
+    // isn't stretched by it. celld's storage test writes outside the fenced
+    // Bucket, so a fence ends it (dropping its process group kills it).
+    tokio::select! {
+        () = supervisor.diagnose_store(&own_credentials) => {}
+        _ = fence.cancelled() => {}
+    }
 
     // Served from before the first Node starts until the last one stops, so
     // a Worker can fetch its secrets whenever it runs.

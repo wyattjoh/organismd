@@ -383,3 +383,59 @@ fn a_crash_looping_node_reports_its_restarts_and_backoff() {
         assert_eq!(restarted["backoff"], Value::Null, "{restarted}");
     }
 }
+
+#[test]
+fn startup_diagnoses_the_store_and_reports_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+
+    let status = status(&daemon);
+    let diagnosis = &status["storeDiagnose"];
+    assert_eq!(diagnosis["ok"], true, "{status}");
+    assert_eq!(diagnosis["error"], Value::Null, "{status}");
+    assert!(diagnosis["at"].as_u64().unwrap() > 0, "{status}");
+    let text = organismctl_status(&daemon, &[]);
+    assert!(!text.contains("Store diagnosis"), "{text}");
+}
+
+#[test]
+fn a_failing_store_diagnosis_warns_and_the_daemon_still_serves() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    // Only celld diagnose's own requests: organismd's lease, Registry and
+    // Nodes reach the store.
+    proxy.refuse_matching(Some("store-diagnose"));
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.wait_for_log(
+        "organismd: warning: celld diagnose failed on the store",
+        Duration::from_secs(10),
+    );
+
+    let status = status(&daemon);
+    let diagnosis = &status["storeDiagnose"];
+    assert_eq!(diagnosis["ok"], false, "{status}");
+    let error = diagnosis["error"].as_str().unwrap();
+    assert!(!error.is_empty(), "{status}");
+    assert!(!error.contains("<?xml"), "{status}");
+    assert!(diagnosis["at"].as_u64().unwrap() > 0, "{status}");
+
+    let text = organismctl_status(&daemon, &[]);
+    assert!(
+        text.contains(&format!("Store diagnosis: failed: {error}")),
+        "{text}"
+    );
+
+    // Still serving: an App starts and answers.
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", counter());
+    let (code, body) = daemon.app_get("shop", "/?name=a");
+    assert_eq!((code, body.as_str()), (200, "1"));
+}
