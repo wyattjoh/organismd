@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.9.0...organism-alchemy-v0.10.0) (2026-11-21)
+
+
+### Features
+
+* **app:** refuse env keys celld removed at App create and PATCH ([b063272](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/b0632722d056457906fd8522114c72f01e6b0db5))
+
 ## [0.9.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.8.0...organism-alchemy-v0.9.0) (2026-11-15)
 
 
