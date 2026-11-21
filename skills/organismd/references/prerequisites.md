@@ -47,8 +47,12 @@ A minimal `organism.jsonc` for the currently pinned celld:
   "api": { "listen": "127.0.0.1:8081" },
   "celld": { "version": "0.6.3" },
   "budget": { "memoryMb": 4096, "placementWeight": 8 },
+  "secrets": { "listen": "127.0.0.1:3005", "identityFile": "/run/secrets/organism-identity" },
+  "storageCredentials": { "mode": "prefix", "backend": "aws" },
 }
 ```
+
+A fresh install must set `storageCredentials`: with it unset and no App yet, organismd refuses to start, naming the choices (`prefix` with `minio`, `aws` or `seaweedfs`; `bucketPerApp` with `r2`; or `shared`, where every App's Nodes hold organismd's own credentials). `prefix` needs the `secrets` section, whose 0600 age identity encrypts each App's key, and an admin identity allowed to issue keys (README "Scope storage credentials").
 
 Choose the bucket, addresses, budget, and celld version for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and the optional break-glass admin token `ORGANISM_API_TOKEN` in the daemon's environment, never in this file; day-to-day clients use API tokens minted with `organismctl token create`.
 

@@ -79,7 +79,9 @@ pub struct DaemonConfig {
     /// The data directory; unset gives each daemon a fresh one. Pin it
     /// across a restart to keep Node and tailnet state.
     pub data_dir: Option<PathBuf>,
-    /// The config's `storageCredentials` section; unset leaves it out.
+    /// The config's `storageCredentials` section, `shared` by default,
+    /// since organismd refuses a fresh install that leaves it unset;
+    /// `None` leaves it out.
     pub storage_credentials: Option<Value>,
 }
 
@@ -110,7 +112,7 @@ impl Default for DaemonConfig {
             sandbox_read_paths: Vec::new(),
             sandbox_api_apps: Vec::new(),
             data_dir: None,
-            storage_credentials: None,
+            storage_credentials: Some(json!({ "mode": "shared" })),
         }
     }
 }

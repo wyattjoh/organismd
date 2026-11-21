@@ -29,8 +29,12 @@ Create `organism.jsonc` (choose your own bucket and addresses):
   "api": { "listen": "127.0.0.1:8081" },
   "celld": { "version": "0.6.3" },
   "budget": { "memoryMb": 4096, "placementWeight": 8 },
+  "secrets": { "listen": "127.0.0.1:3005", "identityFile": "/run/secrets/organism-identity" },
+  "storageCredentials": { "mode": "prefix", "backend": "aws" },
 }
 ```
+
+`storageCredentials` gives each App's Nodes credentials that reach only the App's Prefix; on MinIO or SeaweedFS set `backend` to `minio` or `seaweedfs`, and see [Scope storage credentials](#scope-storage-credentials) for the admin identity each backend needs. `prefix` mode keeps each App's key encrypted to the age identity in `secrets.identityFile` (a 0600 file, from `age-keygen`). A fresh install must choose: with `storageCredentials` unset and no App in its Registry yet, organismd refuses to start, naming `prefix` with each backend, `bucketPerApp` with `r2`, and `shared`.
 
 `api.listen` enables the TCP API that Alchemy uses; every TCP request needs an API token as its bearer token (below). The local `organismctl` client uses the API's Unix socket instead (by default under `$XDG_RUNTIME_DIR/organism/`, or under the user's state directory), which is an admin's. Keep tokens and bucket credentials in the environment, not the config file.
 
@@ -96,11 +100,11 @@ After upgrading from a release that stored them in plaintext:
 
 ## Scope storage credentials
 
-By default every App's Nodes, `celld deploy` and celld operator commands hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`; organismd logs a warning at startup while `storageCredentials` is unset. On MinIO, AWS S3 and SeaweedFS, `prefix` mode gives each App credentials of its own that reach only its Prefix:
+In `shared` mode every App's Nodes, `celld deploy` and celld operator commands hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`. A fresh install has to choose a mode: while `storageCredentials` is unset and the Registry holds no live App, organismd refuses to start (`storageCredentials: unset on an Organism with no Apps yet; …`), naming the choices. An existing Organism, one with Apps, that leaves it unset keeps running in `shared` mode, as before, and organismd logs a warning at startup; set `"mode": "shared"` to keep that deliberately and silence the warning. On MinIO, AWS S3 and SeaweedFS, `prefix` mode gives each App credentials of its own that reach only its Prefix:
 
 ```jsonc
 "storageCredentials": {
-  "mode": "prefix", // or "shared", the default, or "bucketPerApp" (below)
+  "mode": "prefix", // or "shared", or "bucketPerApp" (below)
   "backend": "minio", // or "aws" or "seaweedfs"; "r2" with "bucketPerApp"
   // Optional: the admin identity that issues them. Unset, organismd uses its
   // own AWS_* credentials. The secret lives only in a 0600 file.

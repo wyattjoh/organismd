@@ -686,6 +686,21 @@ pub fn check_existing_apps(mode: StorageMode, apps: &[String]) -> anyhow::Result
     )
 }
 
+/// Refuses a fresh install, one whose Registry holds no live App, that
+/// leaves `storageCredentials` unset, naming the choices. An existing
+/// install keeps `shared`, the old default, so upgrading never stops it.
+pub fn check_unset(
+    settings: Option<&StorageCredentialsConfig>,
+    apps: &[String],
+) -> anyhow::Result<()> {
+    if settings.is_some() || !apps.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "storageCredentials: unset on an Organism with no Apps yet; choose how each App's Nodes reach the bucket: set storageCredentials.mode to \"prefix\" with backend \"minio\", \"aws\" or \"seaweedfs\" (each App gets credentials reaching only its Prefix; needs the secrets section), \"bucketPerApp\" with backend \"r2\" (a bucket of its own per App), or \"shared\" (every App holds organismd's own credentials, which reach every other App's Prefix and organismd's state)"
+    )
+}
+
 /// The identity that issues credentials: the config's, its secret read from
 /// a private file, or else organismd's own.
 fn admin_credentials(
@@ -1064,6 +1079,21 @@ mod tests {
         check_existing_apps(StorageMode::BucketPerApp, &[]).unwrap();
         check_existing_apps(StorageMode::Prefix, &apps).unwrap();
         check_existing_apps(StorageMode::Shared, &apps).unwrap();
+    }
+
+    #[test]
+    fn an_unset_mode_is_refused_only_on_a_fresh_install() {
+        let error = check_unset(None, &[]).unwrap_err().to_string();
+        for choice in [
+            r#""prefix" with backend "minio", "aws" or "seaweedfs""#,
+            r#""bucketPerApp" with backend "r2""#,
+            r#"or "shared""#,
+        ] {
+            assert!(error.contains(choice), "{choice} in {error}");
+        }
+        check_unset(None, &["shop".to_string()]).unwrap();
+        let shared = StorageCredentialsConfig::default();
+        check_unset(Some(&shared), &[]).unwrap();
     }
 
     #[test]

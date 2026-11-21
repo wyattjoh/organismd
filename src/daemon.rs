@@ -309,6 +309,7 @@ async fn serve(
             .filter(|record| !record.deleted)
             .map(|record| record.app.name.clone())
             .collect();
+        storage::check_unset(config.storage_credentials.as_ref(), &existing)?;
         storage::check_existing_apps(config.storage().mode, &existing)?;
         credentials.check().await?;
         lease.check()?;

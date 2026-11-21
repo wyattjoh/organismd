@@ -331,7 +331,7 @@ fn status_reports_the_mode_and_each_apps_credential_state_but_never_a_key() {
 fn shared_mode_has_no_key_to_rotate() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = daemon(&harness, &bucket, None);
+    let daemon = daemon(&harness, &bucket, Some(json!({ "mode": "shared" })));
     daemon.create_app("shop");
     let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
     assert_eq!(status, 409, "{body}");
@@ -471,7 +471,7 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() 
         secrets_identity: Some(identity.clone()),
         ..DaemonConfig::default()
     };
-    let mut daemon = harness.daemon_with(&bucket, config(None));
+    let mut daemon = harness.daemon_with(&bucket, config(Some(json!({ "mode": "shared" }))));
     daemon.create_app("shop");
     daemon.create_app("shop-2");
     daemon.commit_artifact("shop", greeter("hello"));
@@ -639,29 +639,89 @@ fn prefix_mode_needs_the_secrets_identity() {
 }
 
 #[test]
+fn a_fresh_install_with_storage_credentials_unset_is_refused_naming_the_choices() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let output = harness.daemon_refusal(
+        &bucket,
+        DaemonConfig {
+            storage_credentials: None,
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("storageCredentials: unset on an Organism with no Apps yet"),
+        "{stderr}"
+    );
+    for choice in [
+        r#""prefix" with backend "minio", "aws" or "seaweedfs""#,
+        r#""bucketPerApp" with backend "r2""#,
+        r#""shared""#,
+    ] {
+        assert!(stderr.contains(choice), "{choice} in {stderr}");
+    }
+}
+
+#[test]
+fn an_existing_install_with_storage_credentials_unset_keeps_shared_with_the_warning() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut first = daemon(&harness, &bucket, Some(json!({ "mode": "shared" })));
+    first.create_app("shop");
+    first.stop();
+
+    let daemon = daemon(&harness, &bucket, None);
+    wait_until("App shop to restore", Duration::from_secs(60), || {
+        Some(()).filter(|()| view_of(&daemon, "shop")["nodes"][0]["pid"].is_u64())
+    });
+    assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(
+        status["storageCredentials"],
+        json!({ "mode": "shared", "backend": null })
+    );
+    assert_eq!(
+        view_of(&daemon, "shop")["storageCredentials"],
+        json!({ "state": "shared" })
+    );
+    assert!(
+        daemon
+            .logs()
+            .contains("every App's Nodes hold organismd's own bucket credentials"),
+        "{}",
+        daemon.logs()
+    );
+}
+
+#[test]
 fn shared_mode_hands_every_app_organismds_own_credentials() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    for storage in [None, Some(json!({ "mode": "shared" }))] {
-        let daemon = daemon(&harness, &bucket, storage.clone());
-        daemon.create_app("shop");
-        assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
-        let (_, status) = daemon.request("GET", "/status", None);
-        assert_eq!(
-            status["storageCredentials"],
-            json!({ "mode": "shared", "backend": null })
-        );
-        assert_eq!(
-            view_of(&daemon, "shop")["storageCredentials"],
-            json!({ "state": "shared" })
-        );
-        let warned = daemon
+    let daemon = daemon(&harness, &bucket, Some(json!({ "mode": "shared" })));
+    daemon.create_app("shop");
+    assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
+    let (_, status) = daemon.request("GET", "/status", None);
+    assert_eq!(
+        status["storageCredentials"],
+        json!({ "mode": "shared", "backend": null })
+    );
+    assert_eq!(
+        view_of(&daemon, "shop")["storageCredentials"],
+        json!({ "state": "shared" })
+    );
+    // An explicit shared mode is a choice, so it isn't warned about.
+    assert!(
+        !daemon
             .logs()
-            .contains("every App's Nodes hold organismd's own bucket credentials");
-        assert_eq!(warned, storage.is_none(), "{}", daemon.logs());
-        let (status, body) = daemon.request("DELETE", "/apps/shop", None);
-        assert_eq!(status, 204, "{body}");
-    }
+            .contains("every App's Nodes hold organismd's own bucket credentials"),
+        "{}",
+        daemon.logs()
+    );
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
     assert!(bucket.scoped_users().is_empty());
 }
 
