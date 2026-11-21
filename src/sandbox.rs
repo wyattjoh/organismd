@@ -856,10 +856,19 @@ mod linux_tests {
     }
 
     /// 8 free loopback ports (2 whole blocks) from 21000 up, below the
-    /// ephemeral range the test's other listeners take.
+    /// ephemeral range the test's other listeners take, or within
+    /// `ORGANISM_TEST_PORT_RANGE` (`<first>-<last>`) when set, for a host
+    /// whose firewall refuses loopback 20000-29999 as the harness does.
     fn free_range() -> PortRange {
-        (21000..29000)
-            .step_by(64)
+        let (from, to): (u16, u16) = std::env::var("ORGANISM_TEST_PORT_RANGE")
+            .ok()
+            .and_then(|range| {
+                let (first, last) = range.split_once('-')?;
+                Some((first.trim().parse().ok()?, last.trim().parse().ok()?))
+            })
+            .unwrap_or((21000, 29000));
+        (from..to.saturating_sub(7))
+            .step_by(8)
             .find(|&first| {
                 (first..first + 8)
                     .all(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok())
@@ -868,24 +877,33 @@ mod linux_tests {
                 first,
                 last: first + 7,
             })
-            .expect("8 free ports from 21000")
+            .expect("8 free ports")
     }
 
     #[tokio::test]
-    async fn a_node_reaches_only_its_own_ports_and_directory() {
-        if !has_landlock("a_node_reaches_only_its_own_ports_and_directory") {
+    async fn a_node_reaches_only_the_other_operator_port_and_its_directory() {
+        if !has_landlock("a_node_reaches_only_the_other_operator_port_and_its_directory") {
             return;
         }
         let range = free_range();
         let listen = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
         let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
         let listeners = [
+            listen(range.first + 1),
             listen(range.first + 2),
+            listen(range.first + 3),
             listen(range.first + 4),
             listen(0),
             listen(0),
         ];
-        let [own_other_slot, other_block, api, external] = listeners.each_ref().map(port);
+        let [
+            own_operator,
+            other_public,
+            other_operator,
+            other_block,
+            api,
+            external,
+        ] = listeners.each_ref().map(port);
 
         let dir = tempfile::TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
@@ -919,7 +937,12 @@ mod linux_tests {
         assert_eq!(in_child(&|| connect_errno(other_block)), refused);
         assert_eq!(in_child(&|| connect_errno(api)), refused);
         assert_eq!(in_child(&|| connect_errno(external)), 0);
-        assert_eq!(in_child(&|| connect_errno(own_other_slot)), 0);
+        // Only the other slot's operator port, where a Roll's Nodes peer:
+        // neither the Node's own operator port nor the other public port.
+        assert_eq!(in_child(&|| connect_errno(other_operator)), 0);
+        assert_eq!(in_child(&|| connect_errno(other_public)), refused);
+        assert_eq!(in_child(&|| connect_errno(own_operator)), refused);
+        drop(listeners);
         assert_eq!(in_child(&|| bind_errno(range.first)), 0);
         assert_eq!(in_child(&|| bind_errno(range.first + 1)), 0);
         assert_eq!(in_child(&|| bind_errno(range.first + 3)), refused);
