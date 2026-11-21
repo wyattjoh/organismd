@@ -262,14 +262,24 @@ pub const LTX_RETENTION_ENV: &str = "CELLD_LTX_RETENTION_SECS";
 const DEPLOY_POLL_S: u64 = 100 * 365 * 24 * 60 * 60;
 const DEPLOY_POLL_ENV: &str = "CELLD_DEPLOY_POLL_S";
 
+/// How celld proves a write durable (`CELLD_DURABILITY`): `bucket` always
+/// waits for the bucket. celld's default, `fleet`, adds nothing on a
+/// one-Node Fleet but a "no peer is available" line every 5 minutes, and
+/// during a Roll could leave acknowledged writes on the followers' disks,
+/// whose data directories organismd deletes. A `bucket` Node takes over
+/// from a `fleet` one, so a Node switches at its next start.
+const DURABILITY: &str = "bucket";
+const DURABILITY_ENV: &str = "CELLD_DURABILITY";
+
 /// Further settings organism sets on each Node itself: its resource share,
 /// its shutdown bound, which organismd's own stop grace follows, how often
-/// it polls the selector, and the data directory and re-exec identity celld
-/// manages.
+/// it polls the selector, its durability, and the data directory and
+/// re-exec identity celld manages.
 const NODE_ENV: &[&str] = &[
     MAX_RSS_ENV,
     PLACEMENT_WEIGHT_ENV,
     DEPLOY_POLL_ENV,
+    DURABILITY_ENV,
     "CELLD_REEXEC_PROBE_SIGNING_KEY",
     "CELLD_SHUTDOWN_TOTAL_MS",
     "CELLD_TEST_DATA_DIR",
@@ -546,6 +556,7 @@ impl Celld {
             .env("TMPDIR", &tmp_dir)
             .current_dir(&spec.data_dir)
             .env(DEPLOY_POLL_ENV, DEPLOY_POLL_S.to_string())
+            .env(DURABILITY_ENV, DURABILITY)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

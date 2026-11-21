@@ -459,6 +459,52 @@ fn refuses_env_keys_organism_controls() {
 }
 
 #[test]
+fn every_node_runs_bucket_durability_which_no_app_may_change() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let app = daemon.create_app("durable");
+    let pid = pids(&app)[0];
+    assert_eq!(
+        process_env(pid, "CELLD_DURABILITY").as_deref(),
+        Some("bucket")
+    );
+
+    for (method, path, body) in [
+        (
+            "POST",
+            "/apps",
+            json!({ "name": "fleet", "env": { "CELLD_DURABILITY": "fleet" } }),
+        ),
+        (
+            "PATCH",
+            "/apps/durable",
+            json!({ "env": { "CELLD_DURABILITY": "fleet" } }),
+        ),
+    ] {
+        let (status, body) = daemon.request(method, path, Some(body));
+        assert_eq!(status, 400, "{method} {path}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains("CELLD_DURABILITY") && error.contains("controlled"),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        process_env(pid, "CELLD_DURABILITY").as_deref(),
+        Some("bucket")
+    );
+
+    // Under `fleet`, a lone Node says it has no peer by its first Durable
+    // Object write, and again every 5 minutes.
+    daemon.commit_artifact("durable", counter());
+    assert_eq!(count(&daemon, app["port"].as_u64().unwrap()), 1);
+    std::thread::sleep(Duration::from_secs(2));
+    let logs = daemon.logs();
+    assert!(!logs.contains("fleet durability requested"), "{logs}");
+}
+
+#[test]
 fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
