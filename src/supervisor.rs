@@ -1680,7 +1680,7 @@ impl Supervisor {
                 } else if spawn_failed {
                     backoff.delay(None, Duration::ZERO)
                 } else {
-                    backoff.delay(node.exit_code(), node.started.elapsed())
+                    backoff.node_delay(node.exit_code(), node.started.elapsed(), &node.env)
                 };
                 if !moving {
                     log_line(
