@@ -75,7 +75,7 @@ The daemon's configuration is global; Alchemy supplies each App's Node settings.
 
 ## Sandbox Nodes
 
-Every Node runs in its own [Landlock](https://docs.kernel.org/userspace-api/landlock.html) domain unless the config sets `sandbox.mode` to `none` ([ADR 0011](docs/adr/0011-landlock-node-sandbox-and-public-endpoint.md)). A Node can read and write only its own data directory, read and run celld and the system libraries, read the host files name resolution and TLS need, connect to any TCP port except those in `celld.portRange` and the TCP API's (but to its own App's ports), and bind only its own; it can't signal processes or reach abstract UNIX sockets outside its domain. It runs with `NoNewPrivs`, and with `HOME`, `TMPDIR` and its working directory inside its data directory.
+Every Node runs in its own [Landlock](https://docs.kernel.org/userspace-api/landlock.html) domain unless the config sets `sandbox.mode` to `none` ([ADR 0011](docs/adr/0011-landlock-node-sandbox-and-public-endpoint.md)). A Node can read and write only its own data directory, read and run celld and the system libraries, read the host files name resolution and TLS need, connect to any TCP port except those in `celld.portRange` and the TCP API's, bind only its own two ports, and connect to none of its App's ports but the other slot's operator port, where a Roll's two Nodes peer (so a Worker can't reach its own Node's unauthenticated operator routes, though during a Roll it can reach the other Node's); it can't signal processes or reach abstract UNIX sockets outside its domain. It runs with `NoNewPrivs`, and with `HOME`, `TMPDIR` and its working directory inside its data directory.
 
 ```jsonc
 "sandbox": {

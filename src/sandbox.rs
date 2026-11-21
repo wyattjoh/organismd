@@ -6,8 +6,9 @@
 //! the TCP API port. The ruleset handles every filesystem right, TCP bind
 //! and connect, and the signal and abstract UNIX socket scopes, and allows
 //! only what [`Sandbox`] grants: connecting to any port but `celld.portRange`
-//! and the API's, the Node's own block of ports, its data directory, celld
-//! and the libraries and host files it reads.
+//! and the API's, binding its own slot's ports and connecting to the other
+//! slot's operator port, its data directory, celld and the libraries and
+//! host files it reads.
 //!
 //! What to allow is planned by pure functions ([`connect_ports`],
 //! [`node_ports`], [`path_plan`]); only [`Sandbox::prepare`] and
@@ -271,8 +272,9 @@ pub struct BaseRuleset {
 impl BaseRuleset {
     /// Adds the rules of App `app`'s Node with data directory `node_dir` and
     /// public port `public`: its directory (creating it and its `tmp/` if
-    /// absent), connecting to its App's block of ports and binding its own
-    /// slot's, and connecting to the TCP API when `sandbox.apiApps` names
+    /// absent), binding its own slot's ports and connecting to the other
+    /// slot's operator port ([`node_ports`]), and connecting to the TCP API
+    /// when `sandbox.apiApps` names
     /// the App. The child still adds `/proc/self` and restricts itself.
     pub fn for_node(self, app: &str, node_dir: &Path, public: u16) -> anyhow::Result<Ruleset> {
         let ports = node_ports(self.plan.port_range, public)?;
@@ -351,11 +353,14 @@ pub fn connect_ports(
         .collect())
 }
 
-/// The rules for the Node on public port `public`: connecting to its App's
-/// whole block (`b` to `b + 3`, so the Nodes of a Roll reach each other),
-/// and binding its own slot's public and operator ports too. `public` must
-/// be a slot's public port (`b` or `b + 2`) in a whole block of `range`.
-pub fn node_ports(range: PortRange, public: u16) -> anyhow::Result<[(u16, u64); 4]> {
+/// The rules for the Node on public port `public`, in port order: binding
+/// its own slot's public and operator ports, and connecting only to the
+/// other slot's operator port, where celld 0.6.3 peers with a Roll's other
+/// Node (organismd passes no `--advertise`). It may connect to neither of
+/// its own ports, whose operator routes check no credentials, nor to the
+/// other slot's public port. `public` must be a slot's public port (`b` or
+/// `b + 2`) in a whole block of `range`.
+pub fn node_ports(range: PortRange, public: u16) -> anyhow::Result<[(u16, u64); 3]> {
     let invalid = || {
         anyhow::anyhow!(
             "sandbox: {public} is not a Node's public port in celld.portRange ({range}): each App's block is 4 aligned ports from {}, with public ports at its first and third",
@@ -367,16 +372,16 @@ pub fn node_ports(range: PortRange, public: u16) -> anyhow::Result<[(u16, u64); 
     if !offset.is_multiple_of(2) {
         return Err(invalid());
     }
-    let slot = offset / 2;
-    Ok(std::array::from_fn(|i| {
-        let i = i as u16;
-        let access = if i / 2 == slot {
-            ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
-        } else {
-            ACCESS_NET_CONNECT_TCP
-        };
-        (block + i, access)
-    }))
+    let own = [
+        (public, ACCESS_NET_BIND_TCP),
+        (public + 1, ACCESS_NET_BIND_TCP),
+    ];
+    let other_operator = (block + (offset ^ 2) + 1, ACCESS_NET_CONNECT_TCP);
+    Ok(if offset == 0 {
+        [own[0], own[1], other_operator]
+    } else {
+        [other_operator, own[0], own[1]]
+    })
 }
 
 /// The paths every Node may reach, before symlinks are resolved: celld
@@ -568,28 +573,23 @@ mod tests {
     }
 
     #[test]
-    fn a_node_connects_to_its_block_and_binds_its_slot() {
-        const BOTH: u64 = ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP;
+    fn a_node_binds_its_slot_and_connects_only_to_the_other_operator_port() {
+        const BIND: u64 = ACCESS_NET_BIND_TCP;
         const CONNECT: u64 = ACCESS_NET_CONNECT_TCP;
+        // Slot A: neither its own ports nor slot B's public port.
         assert_eq!(
             node_ports(RANGE, 20004).unwrap(),
-            [
-                (20004, BOTH),
-                (20005, BOTH),
-                (20006, CONNECT),
-                (20007, CONNECT)
-            ]
+            [(20004, BIND), (20005, BIND), (20007, CONNECT)]
         );
+        // Slot B: likewise, mirrored.
         assert_eq!(
             node_ports(RANGE, 20006).unwrap(),
-            [
-                (20004, CONNECT),
-                (20005, CONNECT),
-                (20006, BOTH),
-                (20007, BOTH)
-            ]
+            [(20005, CONNECT), (20006, BIND), (20007, BIND)]
         );
-        assert_eq!(node_ports(RANGE, 20000).unwrap()[0], (20000, BOTH));
+        assert_eq!(
+            node_ports(RANGE, 20000).unwrap(),
+            [(20000, BIND), (20001, BIND), (20003, CONNECT)]
+        );
     }
 
     #[test]
@@ -603,7 +603,10 @@ mod tests {
             first: 65532,
             last: u16::MAX,
         };
-        assert_eq!(node_ports(top, 65534).unwrap()[3].0, u16::MAX);
+        assert_eq!(
+            node_ports(top, 65534).unwrap()[2],
+            (u16::MAX, ACCESS_NET_BIND_TCP)
+        );
     }
 
     fn paths(plan: &[Grant]) -> Vec<&Path> {

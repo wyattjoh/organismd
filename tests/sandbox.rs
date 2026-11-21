@@ -1,7 +1,7 @@
 //! Nodes confined by the Landlock sandbox (ADR 0011): a Worker reaches what
-//! it needs, the secret broker and the outside world, but not another App's
-//! Nodes or organismd's TCP API, and a sandboxed App still Rolls and
-//! restarts. The tests need Landlock ABI 9 and skip, saying so, without it;
+//! it needs, the secret broker and the outside world, but not its own Node,
+//! another App's Nodes or organismd's TCP API, and a sandboxed App still
+//! Rolls and restarts. The tests need Landlock ABI 9 and skip, saying so, without it;
 //! `ORGANISM_REQUIRE_SANDBOX=1` makes a skip a failure.
 
 mod harness;
@@ -185,6 +185,16 @@ fn a_worker_reaches_the_broker_and_the_outside_but_no_other_app_or_the_api() {
     // its bearer token.
     let body = probe_from(&daemon, "beta", &format!("http://{remote}/status"));
     assert_eq!(body, "reached 401");
+
+    // Nor does the Worker's own Node, whose operator routes check no
+    // credentials: it may only bind its slot's ports, and reach the other
+    // slot's operator port, where a Roll's other Node peers.
+    let alpha_port = a["port"].as_u64().unwrap() as u16;
+    for port in [alpha_port, alpha_port + 1] {
+        let target = format!("http://127.0.0.1:{port}/");
+        let body = probe_from(&daemon, "alpha", &target);
+        assert!(body.starts_with("failed"), "{target}: {body}");
+    }
 }
 
 #[test]
