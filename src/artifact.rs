@@ -8,6 +8,7 @@
 
 pub mod assets;
 mod containers;
+pub mod d1;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -46,6 +47,11 @@ pub struct Artifact {
     /// id of an Artifact without assets stays what it was.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<assets::Asset>,
+    /// The D1 migrations of the databases `config.d1_databases` declares,
+    /// each named by its path in the project (see [`d1`]). Left out when
+    /// empty, so the id of an Artifact without them stays what it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub d1_migrations: Vec<Module>,
 }
 
 /// A module file: UTF-8 source for the JavaScript module, base64 for wasm.
@@ -121,7 +127,13 @@ impl Artifact {
         let mut files = names;
         files.push("wrangler.json");
         files.extend(served.iter().map(String::as_str));
+        d1::validate(&self.config, &self.d1_migrations, &files)?;
         containers::validate(&self.config, &files)
+    }
+
+    /// The D1 databases the Artifact gives migrations for (see [`d1`]).
+    pub fn d1_databases(&self) -> Vec<d1::Database> {
+        d1::databases(&self.config, &self.d1_migrations)
     }
 
     /// The memory, in MB, a Node needs for the Artifact's containers: the

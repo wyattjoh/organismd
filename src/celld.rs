@@ -416,6 +416,14 @@ pub async fn check_version(
     Ok(())
 }
 
+/// Why `celld d1 migrations apply` failed: the migration file it was
+/// applying, when known, and celld's error.
+#[derive(Debug)]
+pub struct MigrationFailure {
+    pub file: Option<String>,
+    pub error: String,
+}
+
 /// Spawns and stops Nodes for one Organism.
 pub struct Celld {
     /// celld's absolute path ([`locate`]).
@@ -545,6 +553,66 @@ impl Celld {
             )
         })?;
         Ok(deployed.version)
+    }
+
+    /// Runs `celld d1 migrations apply <database> <project>` against the
+    /// Fleet `bucket` (`<bucket>/<app>`) with its App's `credentials`,
+    /// unconfined and from the cleared environment as `celld deploy` is,
+    /// bounded by `celld.deployTimeoutSeconds`. celld reaches the database
+    /// through one of the App's running Nodes, applying and recording each
+    /// pending file in one transaction. Returns the files it applied; a
+    /// failure names the file celld was applying, from `migrations`, the
+    /// project's file names, when its output does.
+    pub async fn migrate_d1(
+        &self,
+        project: &Path,
+        database: &str,
+        migrations: &[&str],
+        bucket: &str,
+        credentials: &Credentials,
+    ) -> Result<Vec<String>, MigrationFailure> {
+        let mut command = celld_command(&self.program);
+        command
+            .args(["d1", "migrations", "apply", database])
+            .arg(project)
+            .args(["--bucket", bucket, "--region", &self.region]);
+        if let Some(endpoint) = &self.endpoint {
+            command.args(["--endpoint", endpoint]);
+        }
+        command
+            .envs(credentials.env())
+            .current_dir(project)
+            .stdin(Stdio::null());
+        supervise(&mut command, None);
+        let failed = |file: Option<String>, error: String| MigrationFailure { file, error };
+        let output = process_group::output(command, self.deploy_timeout)
+            .await
+            .map_err(|error| failed(None, format!("run celld d1: {error:#}")))?
+            .ok_or_else(|| {
+                failed(
+                    None,
+                    format!(
+                        "celld d1 migrations apply took longer than {}s (celld.deployTimeoutSeconds)",
+                        self.deploy_timeout.as_secs()
+                    ),
+                )
+            })?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let applied: Vec<String> = (stderr.lines())
+            .filter_map(|line| line.trim().strip_prefix("Applied "))
+            .map(str::to_string)
+            .collect();
+        if output.status.success() {
+            return Ok(applied);
+        }
+        // celld's error names the file as `apply <file>`.
+        let file = (migrations.iter())
+            .find(|file| stderr.contains(&format!("apply {file}")))
+            .map(|file| file.to_string());
+        Err(failed(
+            file,
+            format!("celld d1 failed ({}): {}", output.status, stderr.trim()),
+        ))
     }
 
     /// Runs `celld diagnose --json` once against `<bucket>/`[`store_diagnosis::PREFIX`]

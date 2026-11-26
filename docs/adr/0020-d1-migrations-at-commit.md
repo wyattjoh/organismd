@@ -1,0 +1,30 @@
+---
+status: accepted
+---
+
+# D1 migrations are applied at Commit by organismd
+
+A Worker's D1 database needs its schema before the code that reads it serves, and an App's Workers ship as Artifacts that organismd Commits with `celld deploy` (ADR 0004). `celld deploy` never applies migrations; celld applies them only through `celld d1 migrations apply <database> <project>`, which reads the project's `wrangler.json` and its `migrations_dir`, finds a live Node of the Fleet through the bucket's Node leases, and has the database's cell apply and record each pending file in one transaction, in the database's `migrations_table` (`d1_migrations` by default). So organismd applies them itself, as part of the Commit, for every client of its API, not only the Alchemy provider.
+
+## Decision
+
+- **What an Artifact carries.** `d1Migrations` holds the `.sql` files of the databases its `config.d1_databases` declares, each `{name, content}` named by its path in the project, directly inside its database's `migrations_dir` (`migrations` unless the entry sets one), with the numeric prefix celld orders them by. They are part of the Artifact's content address, and left out when empty, so the id of an Artifact without them is unchanged. An entry may set `migrations_dir` and `migrations_table` (a plain identifier); `migrations_pattern` is refused, as celld refuses it. Staging refuses a file outside every declared directory, without the prefix, or not ending in `.sql`.
+- **Once per database.** A database is the cell celld's identity names: its `database_id`, else its `database_name`. Each Worker of a Commit that carries files for a database gives it those migrations; a Worker that binds it with none gives none. The Commit applies each database's migrations once, however many Workers bind it.
+- **Conflicts.** Two Workers of a Commit that give one database different files, contents or `migrations_table` are refused with 400, naming both Workers and the database, before any App token is issued or `celld deploy` runs: a database has one schema history. The Alchemy provider refuses the same at plan time.
+- **Ordering.** The migrations run after the Commit's last `celld deploy` succeeds, its record is written, and every Node serves the new Deployment, since celld reaches a database only through a Node that serves a Deployment binding it. Databases are applied one after another in deploy order; each file applies and records in one transaction, so a repeat Commit with the same files applies nothing and a failed one leaves no half-applied file.
+- **Failure with a last good Commit.** organismd rolls the App back to its last good Commit through the rollback a cut-short multi-Worker Commit takes: its starts are held, `roll_back` deploys the recorded `deployed` again with a fresh App token, and a failed rollback reports `rollbackError` and retries with the cleanup backoff. The Commit fails naming the database and the file. Migrations applied before the failure stay; the next Commit resumes from the failed file.
+- **Failure on a first Commit.** With no recorded Commit there is nothing to roll back to. The App keeps the new Version, the Commit fails, and the App's view records `migrationError` (kept in its Registry record, printed by `organismctl status` and `app show`, and reported not `converged`), cleared by the next Commit that succeeds, so there is something to fix forward.
+- **How it runs.** `celld d1 migrations apply` runs like `celld deploy`: unconfined, from the cleared environment, with the App's own storage credentials (ADR 0015), against `<bucket>/<app>`, bounded by `celld.deployTimeoutSeconds`, on a project directory organismd writes under the App's data directory and removes afterwards. It reaches the database through the App's Node, whose Landlock domain (ADR 0011) is unchanged. The operator route `POST /apps/{name}/celld` still refuses `d1`, which reads files from organismd's host.
+
+## Considered Options
+
+- **Apply before the deploy.** celld reaches a database only through a Node serving a Deployment that binds it, so a first Commit's database can't be reached yet.
+- **Track migrations in Alchemy's `__alchemy_migrations`.** That would mean a second implementation of what celld already records atomically, and only for Alchemy stacks.
+- **Expose `celld d1` through the operator route.** It reads a project directory from disk; the route takes no file arguments.
+- **Fail a first Commit and roll back to nothing.** That leaves the App with no Version to fix forward from.
+
+## Consequences
+
+- Between the Nodes adopting the new Deployment and the migrations finishing, the new code serves against the old schema for a moment; a failure then rolls it back.
+- A daemon crash between the record and the migrations leaves the new Commit recorded with its migrations unapplied; the next Commit applies them.
+- celld retries no migration whose answer it didn't get, so a timed-out file may or may not have applied; its tracking table says which.

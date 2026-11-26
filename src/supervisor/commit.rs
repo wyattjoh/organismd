@@ -456,6 +456,49 @@ fn with_vars(
         .map_err(Error::Invalid)
 }
 
+/// What an App's entry held before a Commit recorded itself, for a
+/// rollback should its migrations fail.
+struct Previous {
+    version: Option<String>,
+    artifact: Option<String>,
+    deployed: Option<Deployed>,
+    app: app::App,
+}
+
+/// The D1 databases `commit`'s Workers, with their loaded `artifacts`,
+/// give migrations for, one per database in deploy order. Two Workers
+/// giving one database different migration files, contents or tracking
+/// tables are refused, naming both (ADR 0020).
+fn migrated_databases(
+    name: &str,
+    commit: &Deployed,
+    artifacts: &[Artifact],
+) -> Result<Vec<artifact::d1::Database>, Error> {
+    let scripts = worker_scripts(name, commit)?;
+    let mut databases: Vec<(&str, artifact::d1::Database)> = Vec::new();
+    for (script, artifact) in scripts.into_iter().zip(artifacts) {
+        for database in artifact.d1_databases() {
+            match databases
+                .iter()
+                .find(|(_, seen)| seen.identity == database.identity)
+            {
+                Some((_, seen)) if seen.same_migrations(&database) => {}
+                Some((first, seen)) => {
+                    return Err(Error::Invalid(format!(
+                        "workers: Workers {first} and {script} give D1 database {} different migrations (files, contents or migrations_table); a database has one schema history",
+                        seen.name
+                    )));
+                }
+                None => databases.push((script, database)),
+            }
+        }
+    }
+    Ok(databases
+        .into_iter()
+        .map(|(_, database)| database)
+        .collect())
+}
+
 /// How long a Commit waits for every Node to serve the new Version. A first
 /// Commit includes the Nodes noticing their first Deployment and starting it.
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -552,6 +595,8 @@ impl Supervisor {
         }
 
         let artifacts = self.load_workers(name, commit).await?;
+        // Refused before any token is issued or deploy runs.
+        let databases = migrated_databases(name, commit, &artifacts)?;
         // What the Commit drops stops being exposed before its first deploy;
         // what it adds is exposed once its record holds it.
         self.expose(name, commit)?;
@@ -627,7 +672,15 @@ impl Supervisor {
         // is live regardless, so nothing is revoked, and a restarted daemon
         // adopts the Version celld serves.
         let served = workers.last().expect("checked by worker_scripts");
+        let mut previous = None;
         let record = self.live_entry(name, |entry| {
+            previous = Some(Previous {
+                version: entry.version.clone(),
+                artifact: entry.artifact.clone(),
+                deployed: entry.deployed.clone(),
+                app: entry.app.clone(),
+            });
+            entry.migration_error = None;
             entry.version = Some(version.clone());
             entry.artifact = Some(served.artifact.clone());
             entry.deployed = Some(commit.clone());
@@ -648,6 +701,14 @@ impl Supervisor {
         // only another member reaches every Node too.
         self.converge(name, &version).await?;
         self.changed.notify_one();
+        // Once every Node serves the new Deployment, which hosts its
+        // databases (ADR 0020).
+        if let Err(failure) = self.migrate(name, &databases).await {
+            let previous = previous.expect("set with the record");
+            return Err(self
+                .migration_failed(name, &version, failure, previous)
+                .await);
+        }
         recorded.map_err(|failure| {
             failure.context(format!(
                 "record Version {version} of App {name} in the Registry"
@@ -1354,6 +1415,144 @@ impl Supervisor {
         serde_json::from_slice(&bytes)
             .with_context(|| format!("decode Artifact {id}"))
             .map_err(Error::Internal)
+    }
+
+    /// Applies the migrations of `databases` with `celld d1 migrations
+    /// apply`, one database after another, through the App's Nodes. celld
+    /// skips what a database's tracking table records, so a repeat applies
+    /// nothing. Stops at the first failure, with an error naming the
+    /// database and, when celld's output does, the file.
+    async fn migrate(
+        &self,
+        name: &str,
+        databases: &[artifact::d1::Database],
+    ) -> Result<(), String> {
+        for database in databases {
+            let db = &database.name;
+            let commits = self.app_dir(name).join("commits");
+            let project = std::fs::create_dir_all(&commits)
+                .with_context(|| format!("create {}", commits.display()))
+                .and_then(|()| {
+                    tempfile::TempDir::new_in(&commits).with_context(|| {
+                        format!("create a project directory in {}", commits.display())
+                    })
+                })
+                .and_then(|project| database.materialize(project.path()).map(|()| project));
+            let project = project.map_err(|error| {
+                format!("D1 migrations of database {db} failed for App {name}: {error:#}")
+            })?;
+            let files: Vec<&str> = (database.files.iter())
+                .map(|(file, _)| file.as_str())
+                .collect();
+            let bucket = self.fleet_bucket(name);
+            let created = self
+                .live_entry(name, |entry| entry.created)
+                .map_err(|error| error.message())?;
+            let applied = async {
+                let credentials = self.celld.credentials().ensure(name, created).await?;
+                let run = self
+                    .celld
+                    .migrate_d1(project.path(), db, &files, &bucket, &credentials);
+                lease::guard(self.bucket.fence(), async { Ok(run.await) }).await
+            }
+            .await;
+            let path = project.path().to_path_buf();
+            if let Err(error) = project.close() {
+                log_line(
+                    true,
+                    &format!("[{name}]"),
+                    &format!("organism: could not remove {}: {error}", path.display()),
+                );
+            }
+            match applied {
+                Ok(Ok(applied)) => {
+                    for file in applied {
+                        log_line(
+                            false,
+                            &format!("[{name}]"),
+                            &format!("organism: applied D1 migration {file} to database {db}"),
+                        );
+                    }
+                }
+                Ok(Err(failure)) => {
+                    return Err(match failure.file {
+                        Some(file) => format!(
+                            "D1 migration {file} of database {db} failed for App {name}: {}",
+                            failure.error
+                        ),
+                        None => format!(
+                            "D1 migrations of database {db} failed for App {name}: {}",
+                            failure.error
+                        ),
+                    });
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "D1 migrations of database {db} failed for App {name}: {error:#}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// After a Commit's migrations failed: rolls the App back to its last
+    /// good Commit, `previous`, through the rollback a cut-short Commit
+    /// takes, or, on a first Commit, which has none, keeps `version` and
+    /// records `failure` as the App's `migrationError` until a Commit
+    /// succeeds. Returns the Commit's error. Runs under the App's Commit lock.
+    async fn migration_failed(
+        self: &Arc<Self>,
+        name: &str,
+        version: &str,
+        failure: String,
+        previous: Previous,
+    ) -> Error {
+        log_line(true, &format!("[{name}]"), &format!("organism: {failure}"));
+        if previous.deployed.is_none() {
+            let record = self.live_entry(name, |entry| {
+                entry.migration_error = Some(failure.clone());
+                entry.record()
+            });
+            self.changed.notify_one();
+            if let Ok(record) = record
+                && let Err(error) = self.write_record(&record, None, record.clone()).await
+            {
+                log_line(
+                    true,
+                    &format!("[{name}]"),
+                    &format!(
+                        "organism: could not record App {name}'s migration error in the Registry: {}",
+                        error.message()
+                    ),
+                );
+            }
+            return Error::Internal(anyhow!(
+                "{failure}; App {name} keeps Version {version}, since it has no earlier Commit to roll back to"
+            ));
+        }
+        let restored = self.live_entry(name, |entry| {
+            entry.version = previous.version;
+            entry.artifact = previous.artifact;
+            entry.deployed = previous.deployed;
+            entry.app = previous.app;
+            entry.logs.set_scripts(deployed_scripts(&entry.deployed));
+        });
+        if restored.is_err() {
+            return Error::Internal(anyhow!("{failure}; App {name} is gone"));
+        }
+        self.publish_services();
+        if let Err(error) = self.hold_starts(name).await {
+            return Error::Internal(anyhow!("{failure}; {}", error.message()));
+        }
+        self.recover(name).await;
+        let rollback = self.live_entry(name, |entry| entry.rollback_error.clone());
+        match rollback.ok().flatten() {
+            None => Error::Internal(anyhow!("{failure}; rolled back to the last good Commit")),
+            Some(error) => Error::Internal(anyhow!(
+                "{failure}; rolling back to the last good Commit failed, and is retried: {error}"
+            )),
+        }
     }
 
     /// Reloads the App's Nodes until each reports `version` and is healthy.

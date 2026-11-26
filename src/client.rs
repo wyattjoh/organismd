@@ -109,6 +109,8 @@ struct App {
     cleanup_retry_remaining_ms: Option<u64>,
     start_error: Option<String>,
     rollback_error: Option<String>,
+    #[serde(default)]
+    migration_error: Option<String>,
     version: Option<String>,
     port: u16,
     #[serde(default)]
@@ -622,6 +624,8 @@ fn node_errors(apps: &[App]) -> String {
                 .map(|error| format!("{}: start failed: {error}\n", app.name));
             let rollback = (app.rollback_error.as_ref())
                 .map(|error| format!("{}: rollback failed: {error}\n", app.name));
+            let migration = (app.migration_error.as_ref())
+                .map(|error| format!("{}: migration failed: {error}\n", app.name));
             let storage = (app.storage_credentials.as_ref()).and_then(|storage| {
                 let error = storage.error.as_ref()?;
                 Some(format!(
@@ -646,6 +650,7 @@ fn node_errors(apps: &[App]) -> String {
             start
                 .into_iter()
                 .chain(rollback)
+                .chain(migration)
                 .chain(storage)
                 .chain(roll)
                 .chain(app.nodes.iter().filter_map(move |node| {

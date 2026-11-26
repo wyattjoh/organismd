@@ -190,6 +190,9 @@ struct Entry {
     /// Why rolling back the App's cut-short Commit failed; retried with the
     /// cleanup backoff while its Node starts stay held.
     rollback_error: Option<String>,
+    /// Why the D1 migrations of the App's first Commit failed, which has
+    /// no earlier Commit to roll back to; see [`Record::migration_error`].
+    migration_error: Option<String>,
     /// How often rolling back has failed since the hold began, and the root
     /// cause last logged, so a retry logs only a changed cause or on
     /// power-of-two attempts, as cleanup does.
@@ -274,6 +277,10 @@ pub struct AppView {
     /// deploy failed; the App's Node starts are held while it is retried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollback_error: Option<String>,
+    /// Why the D1 migrations of the App's first Commit failed, which kept
+    /// its new Version; cleared by the next Commit that succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migration_error: Option<String>,
     /// The Version of the App's last Commit.
     pub version: Option<String>,
     /// The Artifact that Commit deployed; `null` when the Version was
@@ -563,6 +570,7 @@ impl Supervisor {
             artifact: None,
             deployed: None,
             committing: None,
+            migration_error: None,
             created: self.next_created(),
             generation: 0,
             port,
@@ -2211,6 +2219,7 @@ impl Entry {
             exposing: None,
             held: watch::Sender::new(false),
             rollback_error: None,
+            migration_error: record.migration_error,
             rollback_failures: 0,
             rollback_log_reason: None,
             rollback_generation: 0,
@@ -2249,6 +2258,7 @@ impl Entry {
             artifact: self.artifact.clone(),
             deployed: self.deployed.clone(),
             committing: self.committing.clone(),
+            migration_error: self.migration_error.clone(),
             created: self.created,
             generation: self.generation,
             port: self.public_port(),
@@ -2289,6 +2299,7 @@ impl Entry {
             cleanup_retry_remaining_ms,
             start_error: self.start_error.clone(),
             rollback_error: self.rollback_error.clone(),
+            migration_error: self.migration_error.clone(),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             workers: self.worker_views(),

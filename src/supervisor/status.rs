@@ -92,6 +92,7 @@ impl Supervisor {
                 }
                 let converged = app.version.is_some()
                     && app.rollback_error.is_none()
+                    && app.migration_error.is_none()
                     && !app.nodes.is_empty()
                     && app.nodes.iter().all(|node| {
                         node.running

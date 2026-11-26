@@ -50,6 +50,11 @@ pub struct Record {
     /// of it rolls the Commit back rather than adopt half of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committing: Option<String>,
+    /// Why the D1 migrations of the App's first Commit failed: it kept the
+    /// new Version, having no earlier Commit to roll back to, until a later
+    /// Commit succeeds (ADR 0020).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_error: Option<String>,
     /// Identifies this incarnation of the App across restarts, so work begun
     /// for an App that was since deleted and created again never applies to
     /// the new one.
