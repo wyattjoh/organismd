@@ -55,6 +55,12 @@ pub struct Record {
     /// Commit succeeds (ADR 0020).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_error: Option<String>,
+    /// The App is rolling back onto `deployed`, its previous Commit, after a
+    /// later Commit's D1 migrations failed while the Fleet serves that later
+    /// Commit; a restore finding it rolls back again before the App's Node
+    /// starts (ADR 0020).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rolling_back: bool,
     /// Identifies this incarnation of the App across restarts, so work begun
     /// for an App that was since deleted and created again never applies to
     /// the new one.

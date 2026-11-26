@@ -463,6 +463,7 @@ struct Previous {
     artifact: Option<String>,
     deployed: Option<Deployed>,
     app: app::App,
+    migration_error: Option<String>,
 }
 
 /// The D1 databases `commit`'s Workers, with their loaded `artifacts`,
@@ -672,15 +673,14 @@ impl Supervisor {
         // is live regardless, so nothing is revoked, and a restarted daemon
         // adopts the Version celld serves.
         let served = workers.last().expect("checked by worker_scripts");
-        let mut previous = None;
-        let record = self.live_entry(name, |entry| {
-            previous = Some(Previous {
+        let (record, previous) = self.live_entry(name, |entry| {
+            let previous = Previous {
                 version: entry.version.clone(),
                 artifact: entry.artifact.clone(),
                 deployed: entry.deployed.clone(),
                 app: entry.app.clone(),
-            });
-            entry.migration_error = None;
+                migration_error: entry.migration_error.clone(),
+            };
             entry.version = Some(version.clone());
             entry.artifact = Some(served.artifact.clone());
             entry.deployed = Some(commit.clone());
@@ -691,7 +691,7 @@ impl Supervisor {
             entry.app.tailscale = None;
             entry.app.public = None;
             entry.app.worker_services.clear();
-            entry.record()
+            (entry.record(), previous)
         })?;
         self.publish_services();
         self.changed.notify_one();
@@ -699,15 +699,29 @@ impl Supervisor {
         // celld's `POST /reload` always rebuilds the Deployment graph, even
         // when the anchor's Version is unchanged, so a Commit that changed
         // only another member reaches every Node too.
-        self.converge(name, &version).await?;
+        if let Err(failure) = self.converge(name, &version).await {
+            // Its migrations are never attempted; the App says so until a
+            // Commit's migrations succeed (ADR 0020).
+            if !databases.is_empty() {
+                let error = format!(
+                    "the D1 migrations of App {name}'s Version {version} were not applied, since not every Node served it: {}; the next Commit applies them",
+                    failure.message()
+                );
+                self.record_migration_error(name, Some(error)).await;
+            }
+            return Err(failure);
+        }
         self.changed.notify_one();
         // Once every Node serves the new Deployment, which hosts its
-        // databases (ADR 0020).
-        if let Err(failure) = self.migrate(name, &databases).await {
-            let previous = previous.expect("set with the record");
-            return Err(self
-                .migration_failed(name, &version, failure, previous)
-                .await);
+        // databases (ADR 0020). Only migrations that succeed clear the
+        // App's migration error.
+        match self.migrate(name, &databases).await {
+            Ok(()) => self.record_migration_error(name, None).await,
+            Err(failure) => {
+                return Err(self
+                    .migration_failed(name, &version, failure, previous)
+                    .await);
+            }
         }
         recorded.map_err(|failure| {
             failure.context(format!(
@@ -904,6 +918,7 @@ impl Supervisor {
             };
             let held = entry.held.send_replace(false);
             entry.committing = None;
+            entry.rolling_back = false;
             entry.rollback_error = None;
             entry.rollback_failures = 0;
             entry.rollback_log_reason = None;
@@ -1259,7 +1274,9 @@ impl Supervisor {
             (Some(ends_on), Some(script)) => script != ends_on,
             _ => !selector.names_served(&name),
         };
-        if selector.as_ref().is_some_and(cut_short) {
+        // A rollback after failed migrations, unfinished: the Fleet may
+        // serve the failed Commit (ADR 0020).
+        if record.rolling_back || selector.as_ref().is_some_and(cut_short) {
             return true;
         }
         let served = selector.map(|selector| selector.version);
@@ -1427,9 +1444,17 @@ impl Supervisor {
         name: &str,
         databases: &[artifact::d1::Database],
     ) -> Result<(), String> {
+        if databases.is_empty() {
+            return Ok(());
+        }
+        let commits = self.app_dir(name).join("commits");
+        let bucket = self.fleet_bucket(name);
+        let created =
+            (self.live_entry(name, |entry| entry.created)).map_err(|error| error.message())?;
         for database in databases {
             let db = &database.name;
-            let commits = self.app_dir(name).join("commits");
+            let failed =
+                |why: &str| format!("D1 migrations of database {db} failed for App {name}: {why}");
             let project = std::fs::create_dir_all(&commits)
                 .with_context(|| format!("create {}", commits.display()))
                 .and_then(|()| {
@@ -1438,16 +1463,10 @@ impl Supervisor {
                     })
                 })
                 .and_then(|project| database.materialize(project.path()).map(|()| project));
-            let project = project.map_err(|error| {
-                format!("D1 migrations of database {db} failed for App {name}: {error:#}")
-            })?;
+            let project = project.map_err(|error| failed(&format!("{error:#}")))?;
             let files: Vec<&str> = (database.files.iter())
                 .map(|(file, _)| file.as_str())
                 .collect();
-            let bucket = self.fleet_bucket(name);
-            let created = self
-                .live_entry(name, |entry| entry.created)
-                .map_err(|error| error.message())?;
             let applied = async {
                 let credentials = self.celld.credentials().ensure(name, created).await?;
                 let run = self
@@ -1464,43 +1483,68 @@ impl Supervisor {
                     &format!("organism: could not remove {}: {error}", path.display()),
                 );
             }
-            match applied {
-                Ok(Ok(applied)) => {
-                    for file in applied {
-                        log_line(
-                            false,
-                            &format!("[{name}]"),
-                            &format!("organism: applied D1 migration {file} to database {db}"),
-                        );
-                    }
+            let log_applied = |applied: &[String]| {
+                for file in applied {
+                    log_line(
+                        false,
+                        &format!("[{name}]"),
+                        &format!("organism: applied D1 migration {file} to database {db}"),
+                    );
                 }
+            };
+            match applied {
+                Ok(Ok(applied)) => log_applied(&applied),
+                // The files applied before the failure stay applied.
                 Ok(Err(failure)) => {
+                    log_applied(&failure.applied);
                     return Err(match failure.file {
                         Some(file) => format!(
                             "D1 migration {file} of database {db} failed for App {name}: {}",
                             failure.error
                         ),
-                        None => format!(
-                            "D1 migrations of database {db} failed for App {name}: {}",
-                            failure.error
-                        ),
+                        None => failed(&failure.error),
                     });
                 }
-                Err(error) => {
-                    return Err(format!(
-                        "D1 migrations of database {db} failed for App {name}: {error:#}"
-                    ));
-                }
+                Err(error) => return Err(failed(&format!("{error:#}"))),
             }
         }
         Ok(())
     }
 
-    /// After a Commit's migrations failed: rolls the App back to its last
-    /// good Commit, `previous`, through the rollback a cut-short Commit
+    /// Sets or clears the App's `migrationError` and records it in the
+    /// Registry, logging a write that fails. Runs under the App's Commit
+    /// lock.
+    async fn record_migration_error(&self, name: &str, error: Option<String>) {
+        let record = self.live_entry(name, |entry| {
+            (entry.migration_error != error).then(|| {
+                entry.migration_error = error.clone();
+                entry.record()
+            })
+        });
+        let Ok(Some(record)) = record else {
+            return;
+        };
+        self.changed.notify_one();
+        if let Err(failure) = self.write_record(&record, None, record.clone()).await {
+            log_line(
+                true,
+                &format!("[{name}]"),
+                &format!(
+                    "organism: could not record App {name}'s migration error in the Registry: {}",
+                    failure.message()
+                ),
+            );
+        }
+    }
+
+    /// After a Commit's migrations failed: rolls the App back to its
+    /// previous Commit, `previous`, through the rollback a cut-short Commit
     /// takes, or, on a first Commit, which has none, keeps `version` and
-    /// records `failure` as the App's `migrationError` until a Commit
-    /// succeeds. Returns the Commit's error. Runs under the App's Commit lock.
+    /// records `failure` as the App's `migrationError` until a Commit's
+    /// migrations succeed. The rollback is recorded in the Registry
+    /// (`Record::rolling_back`) before it starts, so a restore that finds
+    /// it unfinished rolls back again rather than adopt the failed Commit.
+    /// Returns the Commit's error. Runs under the App's Commit lock.
     async fn migration_failed(
         self: &Arc<Self>,
         name: &str,
@@ -1510,47 +1554,53 @@ impl Supervisor {
     ) -> Error {
         log_line(true, &format!("[{name}]"), &format!("organism: {failure}"));
         if previous.deployed.is_none() {
-            let record = self.live_entry(name, |entry| {
-                entry.migration_error = Some(failure.clone());
-                entry.record()
-            });
-            self.changed.notify_one();
-            if let Ok(record) = record
-                && let Err(error) = self.write_record(&record, None, record.clone()).await
-            {
-                log_line(
-                    true,
-                    &format!("[{name}]"),
-                    &format!(
-                        "organism: could not record App {name}'s migration error in the Registry: {}",
-                        error.message()
-                    ),
-                );
-            }
+            self.record_migration_error(name, Some(failure.clone()))
+                .await;
             return Error::Internal(anyhow!(
                 "{failure}; App {name} keeps Version {version}, since it has no earlier Commit to roll back to"
             ));
         }
+        // The previous Commit keeps its own migration error, should its
+        // migrations have failed too.
+        let failed_before = previous.migration_error.is_some();
         let restored = self.live_entry(name, |entry| {
             entry.version = previous.version;
             entry.artifact = previous.artifact;
             entry.deployed = previous.deployed;
             entry.app = previous.app;
+            entry.migration_error = previous.migration_error;
+            entry.rolling_back = true;
             entry.logs.set_scripts(deployed_scripts(&entry.deployed));
+            entry.record()
         });
-        if restored.is_err() {
+        let Ok(record) = restored else {
             return Error::Internal(anyhow!("{failure}; App {name} is gone"));
-        }
+        };
         self.publish_services();
+        self.changed.notify_one();
+        if let Err(error) = self.write_record(&record, None, record.clone()).await {
+            log_line(
+                true,
+                &format!("[{name}]"),
+                &format!(
+                    "organism: could not record in the Registry that App {name} rolls back: {}",
+                    error.message()
+                ),
+            );
+        }
         if let Err(error) = self.hold_starts(name).await {
             return Error::Internal(anyhow!("{failure}; {}", error.message()));
         }
         self.recover(name).await;
+        let target = match failed_before {
+            false => "the last good Commit",
+            true => "the previous Commit, whose own migrations failed too",
+        };
         let rollback = self.live_entry(name, |entry| entry.rollback_error.clone());
         match rollback.ok().flatten() {
-            None => Error::Internal(anyhow!("{failure}; rolled back to the last good Commit")),
+            None => Error::Internal(anyhow!("{failure}; rolled back to {target}")),
             Some(error) => Error::Internal(anyhow!(
-                "{failure}; rolling back to the last good Commit failed, and is retried: {error}"
+                "{failure}; rolling back to {target} failed, and is retried: {error}"
             )),
         }
     }

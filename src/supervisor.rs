@@ -193,6 +193,8 @@ struct Entry {
     /// Why the D1 migrations of the App's first Commit failed, which has
     /// no earlier Commit to roll back to; see [`Record::migration_error`].
     migration_error: Option<String>,
+    /// See [`Record::rolling_back`]; cleared with `committing`.
+    rolling_back: bool,
     /// How often rolling back has failed since the hold began, and the root
     /// cause last logged, so a retry logs only a changed cause or on
     /// power-of-two attempts, as cleanup does.
@@ -571,6 +573,7 @@ impl Supervisor {
             deployed: None,
             committing: None,
             migration_error: None,
+            rolling_back: false,
             created: self.next_created(),
             generation: 0,
             port,
@@ -719,6 +722,13 @@ impl Supervisor {
             let mut apps = self.apps.lock().unwrap();
             if self.closing.load(Ordering::SeqCst) {
                 return;
+            }
+            if cut_short.contains(&name) && record.rolling_back {
+                eprintln!(
+                    "organismd: App {name} was rolling back after a Commit's D1 migrations failed; rolling it back before its Node starts"
+                );
+                self.schedule_rollback(&mut apps, &name, true);
+                continue;
             }
             if cut_short.contains(&name) {
                 eprintln!(
@@ -2220,6 +2230,7 @@ impl Entry {
             held: watch::Sender::new(false),
             rollback_error: None,
             migration_error: record.migration_error,
+            rolling_back: record.rolling_back,
             rollback_failures: 0,
             rollback_log_reason: None,
             rollback_generation: 0,
@@ -2259,6 +2270,7 @@ impl Entry {
             deployed: self.deployed.clone(),
             committing: self.committing.clone(),
             migration_error: self.migration_error.clone(),
+            rolling_back: self.rolling_back,
             created: self.created,
             generation: self.generation,
             port: self.public_port(),

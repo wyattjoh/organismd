@@ -422,6 +422,8 @@ pub async fn check_version(
 pub struct MigrationFailure {
     pub file: Option<String>,
     pub error: String,
+    /// The files celld applied before it failed, which stay applied.
+    pub applied: Vec<String>,
 }
 
 /// Spawns and stops Nodes for one Organism.
@@ -584,7 +586,11 @@ impl Celld {
             .current_dir(project)
             .stdin(Stdio::null());
         supervise(&mut command, None);
-        let failed = |file: Option<String>, error: String| MigrationFailure { file, error };
+        let failed = |file: Option<String>, error: String| MigrationFailure {
+            file,
+            error,
+            applied: Vec::new(),
+        };
         let output = process_group::output(command, self.deploy_timeout)
             .await
             .map_err(|error| failed(None, format!("run celld d1: {error:#}")))?
@@ -609,10 +615,13 @@ impl Celld {
         let file = (migrations.iter())
             .find(|file| stderr.contains(&format!("apply {file}")))
             .map(|file| file.to_string());
-        Err(failed(
-            file,
-            format!("celld d1 failed ({}): {}", output.status, stderr.trim()),
-        ))
+        Err(MigrationFailure {
+            applied,
+            ..failed(
+                file,
+                format!("celld d1 failed ({}): {}", output.status, stderr.trim()),
+            )
+        })
     }
 
     /// Runs `celld diagnose --json` once against `<bucket>/`[`store_diagnosis::PREFIX`]
