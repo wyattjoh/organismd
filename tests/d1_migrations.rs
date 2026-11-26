@@ -196,7 +196,12 @@ fn conflicting_migrations_are_refused_before_any_deploy() {
 fn a_failing_migration_rolls_back_to_the_last_good_commit() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let data_dir = tempfile::tempdir().unwrap();
+    let config = || DaemonConfig {
+        data_dir: Some(data_dir.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
     daemon.create_app("shop");
 
     let good = daemon.stage(d1_worker("v1", &[("DB", "shop-db", None)], &[CREATE_ITEMS]));
@@ -227,6 +232,22 @@ fn a_failing_migration_rolls_back_to_the_last_good_commit() {
         json!(["0001_items.sql", "0002_more.sql"])
     );
     assert_eq!(json_at(&daemon, "/rows?table=items"), json!([1, 2]));
+
+    // The finished rollback is recorded as finished: a restart restores
+    // the App as it is, without rolling back again.
+    let version = view["version"].clone();
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.wait_restored();
+    assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
+    assert!(
+        !daemon
+            .logs()
+            .contains("rolling it back before its Node starts"),
+        "{}",
+        daemon.logs()
+    );
+    assert_eq!(app(&daemon)["version"], version);
 
     // The next Commit resumes from the failed migration.
     let fixed = ("migrations/0003_bad.sql", "INSERT INTO items VALUES (3);");

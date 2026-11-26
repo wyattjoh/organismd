@@ -1111,6 +1111,7 @@ impl Supervisor {
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
             entry.committing = None;
+            entry.rolling_back = false;
             entry.record()
         })?;
         self.release_starts(name).await;

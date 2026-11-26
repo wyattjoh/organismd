@@ -723,17 +723,16 @@ impl Supervisor {
             if self.closing.load(Ordering::SeqCst) {
                 return;
             }
-            if cut_short.contains(&name) && record.rolling_back {
-                eprintln!(
-                    "organismd: App {name} was rolling back after a Commit's D1 migrations failed; rolling it back before its Node starts"
-                );
-                self.schedule_rollback(&mut apps, &name, true);
-                continue;
-            }
             if cut_short.contains(&name) {
-                eprintln!(
-                    "organismd: App {name}'s last Commit was cut short between its first and last deploy; rolling it back before its Node starts"
-                );
+                let why = match record.rolling_back {
+                    true => {
+                        format!("App {name} was rolling back after a Commit's D1 migrations failed")
+                    }
+                    false => format!(
+                        "App {name}'s last Commit was cut short between its first and last deploy"
+                    ),
+                };
+                eprintln!("organismd: {why}; rolling it back before its Node starts");
                 self.schedule_rollback(&mut apps, &name, true);
                 continue;
             }
