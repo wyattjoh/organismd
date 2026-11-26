@@ -137,12 +137,36 @@ fn hash(text: &str) -> String {
     crate::token::hex(&Sha256::digest(text.as_bytes()))
 }
 
+/// The headers Tailscale Serve sets to name a tailnet caller. Nothing
+/// reaching a Worker through Pingap came through Serve, so each route sets
+/// them empty: Pingap can only overwrite a header, and a client (or a
+/// sibling App's Worker on Pingap's listener) could otherwise forge one.
+const IDENTITY_HEADERS: [&str; 6] = [
+    "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-user-profile-pic",
+    "tailscale-app-capabilities",
+    "tailscale-headers-info",
+    "tailscale-funnel-request",
+];
+
 /// The location proxying `hostname` to the upstream of the same name. The
-/// tunnel speaks plain HTTP to Pingap, so the scheme is set, and a client's
-/// own `X-Forwarded-For` is replaced with the address Cloudflare saw.
+/// tunnel speaks plain HTTP to Pingap, so the scheme is set, a client's own
+/// `X-Forwarded-For` is replaced with the address Cloudflare saw, and the
+/// [`IDENTITY_HEADERS`] are blanked.
 fn location_file(app: &str, name: &str, hostname: &str) -> String {
+    let headers = [
+        "x-forwarded-proto:https",
+        "x-forwarded-for:$http_cf_connecting_ip",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .chain(IDENTITY_HEADERS.iter().map(|header| format!("{header}:")))
+    .map(|header| quote(&header))
+    .collect::<Vec<_>>()
+    .join(", ");
     format!(
-        "# Written by organismd: App {app}, {hostname}.\n[locations.{name}]\nhost = {host}\nupstream = {upstream}\nproxy_set_headers = [\"x-forwarded-proto:https\", \"x-forwarded-for:$http_cf_connecting_ip\"]\n",
+        "# Written by organismd: App {app}, {hostname}.\n[locations.{name}]\nhost = {host}\nupstream = {upstream}\nproxy_set_headers = [{headers}]\n",
         host = quote(hostname),
         upstream = quote(name),
     )
@@ -325,6 +349,20 @@ mod tests {
             std::fs::read_to_string(config.join(format!("locations/{shop}.toml"))).unwrap();
         assert!(
             location.contains("host = \"shop.example.com\""),
+            "{location}"
+        );
+        // Pingap reads `name:` as the header set to an empty value.
+        let headers = location
+            .lines()
+            .find_map(|line| line.strip_prefix("proxy_set_headers = "));
+        assert_eq!(
+            headers,
+            Some(concat!(
+                r#"["x-forwarded-proto:https", "x-forwarded-for:$http_cf_connecting_ip", "#,
+                r#""tailscale-user-login:", "tailscale-user-name:", "#,
+                r#""tailscale-user-profile-pic:", "tailscale-app-capabilities:", "#,
+                r#""tailscale-headers-info:", "tailscale-funnel-request:"]"#,
+            )),
             "{location}"
         );
         let upstream =
