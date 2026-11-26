@@ -6,7 +6,7 @@
 // (`src/artifact/containers.rs`, `src/supervisor/containers.rs`).
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
-import { isSet, UNRESOLVED } from "./bindings.ts";
+import { isIgnoredSet, isSet, UNRESOLVED } from "./bindings.ts";
 import type { Artifact } from "./client.ts";
 
 /**
@@ -66,22 +66,40 @@ export const neededMemoryMb = (instanceType: string | undefined) => {
 
 /**
  * Props that tune Cloudflare's container control plane (placement,
- * scheduling, rollout, logs), which have no effect on an Organism.
+ * scheduling, rollout, logs), which have no effect on an Organism; a plan
+ * warns about them.
  */
-const IGNORED_PROPS = new Set([
-  // Alchemy's marker for a declaration without an Effect implementation.
-  "isExternal",
-  "name",
-  "className",
+const CLOUDFLARE_ONLY_PROPS = [
   "schedulingPolicy",
   "observability",
   "constraints",
   "affinities",
   "rollout",
+] as const;
+
+/**
+ * Props a container may set: those celld honors, Alchemy's own, and the
+ * Cloudflare-only ones it ignores.
+ */
+const IGNORED_PROPS = new Set<string>([
+  // Alchemy's marker for a declaration without an Effect implementation.
+  "isExternal",
+  "name",
+  "className",
   "maxInstances",
   "instanceType",
   "image",
+  ...CLOUDFLARE_ONLY_PROPS,
 ]);
+
+/**
+ * The props of a container that only tune Cloudflare's control plane and
+ * that it sets, for a plan warning.
+ *
+ * @param props - The `Cloudflare.Container`'s props.
+ */
+export const cloudflareOnlyProps = (props: ContainerProps): string[] =>
+  CLOUDFLARE_ONLY_PROPS.filter((key) => isIgnoredSet(props[key as keyof ContainerProps]));
 
 /**
  * Where the Organism's host pulls an image from is the image itself; these

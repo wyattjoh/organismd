@@ -5,6 +5,7 @@ import { Stack } from "alchemy/Stack";
 import { inMemoryState } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import { isRoutedWorker, pinnedNameRefusal, refuseUnsupported } from "../../src/checks.ts";
 import { componentOf, reachedWorkersOf } from "../../src/graph.ts";
@@ -1203,5 +1204,150 @@ describe("pinnedNameRefusal", () => {
     expect(
       pinnedNameRefusal(new Output.PropExpr(Output.of(cache as any), "namespaceId"), "shop-old"),
     ).toBeUndefined();
+  });
+});
+
+describe("plan warnings for props an Organism ignores", () => {
+  /**
+   * The plan warnings the sweep logs for a stack of `declared` resources,
+   * swept `times` times in one command. Each test names its resources
+   * apart, since a warning is logged once per command.
+   */
+  const warningsOf = async (
+    declared: Declared[],
+    bindings: Record<string, unknown[]> = {},
+    times = 1,
+  ) => {
+    const warnings: string[] = [];
+    const capture = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") {
+        warnings.push(([] as unknown[]).concat(message).map(String).join(" "));
+      }
+    });
+    const resources = Object.fromEntries(declared.map(resource).map((r) => [r.FQN, r]));
+    await Effect.runPromise(
+      Effect.repeat(refuseUnsupported(), { times: times - 1 }).pipe(
+        Effect.provide(Logger.layer([capture])),
+        Effect.provide(BunServices.layer),
+        Effect.provide(inMemoryState({ Test: { unit: {} } })),
+        Effect.provideService(Stack, {
+          name: "Test",
+          stage: "unit",
+          resources,
+          bindings,
+          actions: {},
+          output: undefined,
+        } as any),
+      ),
+    );
+    return warnings;
+  };
+
+  const named = (id: string, Props: Record<string, unknown>): Declared => ({
+    Type: "Cloudflare.Worker",
+    id,
+    Props: { main: "./worker.ts", ...Props },
+  });
+
+  test("warns once for a Worker's Cloudflare-only props, naming each", async () => {
+    expect(
+      await warningsOf([
+        named("Tuned", {
+          logpush: true,
+          observability: { enabled: true },
+          cache: { enabled: true },
+          limits: { cpuMs: 50 },
+          placement: { mode: "smart" },
+          codeUpdateStrategy: { mode: "immediate" },
+        }),
+      ]),
+    ).toEqual([
+      "Organism: Worker Tuned sets `logpush`, `observability`, `cache`, `limits`, `placement`, `codeUpdateStrategy`, which have no effect on an Organism",
+    ]);
+  });
+
+  test("warns for cache and observability settings a Worker's layers contribute", async () => {
+    expect(
+      await warningsOf([named("Traced", {})], {
+        Traced: [
+          { sid: "Telemetry", data: { observability: { traces: { enabled: true } } } },
+          { sid: "Cache", data: { cache: { enabled: true } } },
+        ],
+      }),
+    ).toEqual([
+      "Organism: Worker Traced sets `observability`, `cache`, which have no effect on an Organism",
+    ]);
+  });
+
+  test("warns for a Durable Object's storage choice, naming its class", async () => {
+    expect(
+      await warningsOf([named("Stored", {})], {
+        Stored: [
+          {
+            sid: "Ledger",
+            data: {
+              bindings: [
+                {
+                  type: "durable_object_namespace",
+                  name: "LEDGER",
+                  className: "Ledger",
+                  storage: "legacy-kv",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ).toEqual([
+      "Organism: Durable Object class Ledger of Worker Stored sets `storage`, which has no effect on an Organism",
+    ]);
+  });
+
+  test("warns for a Container's scheduling, rollout and affinity settings", async () => {
+    const box: Declared = {
+      Type: "Cloudflare.Container",
+      id: "Scheduled",
+      Props: {
+        image: "docker.io/library/busybox:1.37",
+        schedulingPolicy: "regional",
+        constraints: { tier: 1 },
+        affinities: { colocation: "datacenter" },
+        rollout: { kind: "rolling" },
+        observability: { logs: { enabled: true } },
+      },
+    };
+    const bound = {
+      Host: [
+        {
+          sid: "Scheduled",
+          data: {
+            bindings: [
+              { type: "durable_object_namespace", name: "Scheduled", className: "Scheduled" },
+            ],
+            containers: [
+              {
+                className: "Scheduled",
+                hash: new Output.PropExpr(Output.of(resource(box) as any), "hash"),
+              },
+            ],
+          },
+        },
+      ],
+    };
+    expect(await warningsOf([named("Host", {}), box], bound)).toEqual([
+      "Organism: Container Scheduled sets `schedulingPolicy`, `observability`, `constraints`, `affinities`, `rollout`, which have no effect on an Organism",
+    ]);
+  });
+
+  test("warns about nothing for a stack setting none of them", async () => {
+    expect(
+      await warningsOf([named("Plain", { logpush: false }), bucket({ name: "plain-files" })]),
+    ).toEqual([]);
+  });
+
+  test("logs each warning once per command however often the stack is swept", async () => {
+    expect(await warningsOf([named("Swept", { limits: { cpuMs: 50 } })], {}, 3)).toEqual([
+      "Organism: Worker Swept sets `limits`, which has no effect on an Organism",
+    ]);
   });
 });

@@ -83,6 +83,15 @@ export const isEmpty = (value: unknown) =>
 export const isSet = (value: unknown) => value !== UNRESOLVED && !isEmpty(value);
 
 /**
+ * Whether a declared Cloudflare-only setting is set to something a plan warns
+ * an Organism ignores: {@link isSet} and not `false`, which turns off a
+ * feature an Organism doesn't have anyway.
+ *
+ * @param value - Any declared value.
+ */
+export const isIgnoredSet = (value: unknown) => isSet(value) && value !== false;
+
+/**
  * The longest name celld accepts for a binding or var.
  */
 export const MAX_BINDING_NAME = 128;

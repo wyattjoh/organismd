@@ -23,8 +23,10 @@ import {
   type BindingRow,
   containerItemsOf,
   crossWorkerRefusal,
+  isIgnoredSet,
   type Item,
   isSet,
+  itemsOf,
   refusalOf,
   UNRESOLVED,
 } from "./bindings.ts";
@@ -34,6 +36,7 @@ import {
   CONFIG_FILE,
   CONTAINER_TYPE,
   type ContainerProps,
+  cloudflareOnlyProps,
   containerRefusal,
   imageRefusal,
   NODE_HEADROOM_MB,
@@ -62,6 +65,7 @@ import {
   tagsPropsRefusal,
 } from "./settings.ts";
 import { domainRefusal, selfUrlLabel, selfUrlNames, selfUrlPropsRefusal } from "./url.ts";
+import { ignoredPropsWarning, planWarning } from "./warnings.ts";
 
 /**
  * A Worker that uses something an Organism can't deploy.
@@ -91,6 +95,51 @@ const UNSUPPORTED_WORKER_PROPS = [
   "streamingTailConsumers",
   "rules",
 ] as const satisfies (keyof Cloudflare.WorkerProps)[];
+
+/**
+ * Worker props that tune Cloudflare features an Organism doesn't have, so a
+ * plan warns that they have no effect. A Worker's layers can set `cache` and
+ * `observability` in its binding data too (`Cloudflare.cache()`,
+ * `Cloudflare.Telemetry()`).
+ */
+const CLOUDFLARE_ONLY_WORKER_PROPS = [
+  "logpush",
+  "observability",
+  "cache",
+  "limits",
+  "placement",
+  "codeUpdateStrategy",
+] as const satisfies (keyof Cloudflare.WorkerProps)[];
+
+/**
+ * The plan warnings for the Worker `fqn`: one naming the Cloudflare-only
+ * settings its props or binding data set, and one for each Durable Object
+ * class whose binding chooses a `storage` backend.
+ */
+const workerWarnings = (
+  fqn: string,
+  props: Record<string, unknown>,
+  rows: readonly BindingRow[],
+) => {
+  const ignored = CLOUDFLARE_ONLY_WORKER_PROPS.filter(
+    (key) =>
+      isIgnoredSet(props[key]) ||
+      rows.some((row) => isIgnoredSet((row.data as Record<string, unknown> | undefined)?.[key])),
+  );
+  const stored = new Set(
+    itemsOf(rows)
+      .filter((item) => item.type === "durable_object_namespace" && isSet(item.storage))
+      .map((item) => String(item.className ?? item.name)),
+  );
+  return [
+    ignoredPropsWarning(`Worker ${fqn}`, ignored),
+    ...[...stored]
+      .sort()
+      .map((className) =>
+        ignoredPropsWarning(`Durable Object class ${className} of Worker ${fqn}`, ["storage"]),
+      ),
+  ];
+};
 
 /**
  * The `source` providers (Alchemy's Website kinds beyond Vite) an Organism
@@ -892,7 +941,9 @@ const unsupportedResource = (refusal: string) =>
  * a deployed Worker between Apps, a Container's props or an App too small
  * for its containers, or a data resource's props or pinned name. Values
  * waiting on another resource's output are skipped; the resource's own
- * checks see them once they are resolved.
+ * checks see them once they are resolved. A stack it deploys gets a plan
+ * warning (`warnings.ts`) for each Worker, Durable Object class and
+ * Container setting props an Organism ignores, naming them.
  */
 export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
@@ -906,6 +957,7 @@ export const refuseUnsupported = Effect.fn(function* () {
   if (stackRefusal !== undefined) {
     return yield* unsupportedResource(stackRefusal);
   }
+  const warnings: (string | undefined)[] = [];
   for (const resource of Object.values(stack.resources)) {
     const props = (yield* resolveKnown(resource.Props ?? {})) as Record<string, unknown>;
     if (resource.Type === Cloudflare.Worker.Type) {
@@ -915,11 +967,27 @@ export const refuseUnsupported = Effect.fn(function* () {
           message: `Organism: Worker ${resource.FQN}: ${refusal}`,
         });
       }
+      const rows = (yield* resolveKnown(stack.bindings[resource.FQN] ?? [])) as BindingRow[];
+      warnings.push(...workerWarnings(resource.FQN, props, rows));
       continue;
     }
     const refusal = resourceRefusal(resource, props);
     if (refusal !== undefined) {
       return yield* unsupportedResource(refusal);
+    }
+    if (resource.Type === CONTAINER_TYPE) {
+      warnings.push(
+        ignoredPropsWarning(
+          `Container ${resource.LogicalId}`,
+          cloudflareOnlyProps(props as ContainerProps),
+        ),
+      );
+    }
+  }
+  // A stack an Organism refuses gets its refusal alone.
+  for (const warning of warnings) {
+    if (warning !== undefined) {
+      yield* planWarning(warning);
     }
   }
 });

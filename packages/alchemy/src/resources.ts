@@ -33,6 +33,7 @@ import {
   encodeSettings,
   provisionalSettings,
 } from "./containers.ts";
+import { planWarning } from "./warnings.ts";
 
 /**
  * How one data resource type maps onto an Organism.
@@ -86,8 +87,8 @@ const warnShared = Effect.fn(function* (id: string, kind: string, binding: strin
     .map((component) => component.anchor ?? component.workers[0])
     .sort();
   if (apps.length > 1) {
-    yield* Effect.logWarning(
-      `Organism: ${kind} ${id} is bound from more than one App (${apps.join(", ")}); each App keeps its own copy in its own Prefix, so they don't share data`,
+    yield* planWarning(
+      `${kind} ${id} is bound from more than one App (${apps.join(", ")}); each App keeps its own copy in its own Prefix, so they don't share data`,
     );
   }
 });
