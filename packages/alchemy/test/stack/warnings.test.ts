@@ -78,7 +78,7 @@ test(
         workerProps: `env: {
         Web: Cloudflare.Container("Web", {
           image: "docker.io/library/busybox:1.37",
-          schedulingPolicy: "durable_object",
+          schedulingPolicy: "regional",
           constraints: { tier: 1 },
           affinities: { colocation: "datacenter" },
           rollout: { kind: "rolling" },
