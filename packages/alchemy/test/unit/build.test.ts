@@ -15,6 +15,13 @@ import {
   withConfig,
   withSource,
 } from "../../src/build.ts";
+import {
+  type BindingRow,
+  bindingAliases,
+  bindingConfig,
+  workflowClasses,
+} from "../../src/bindings.ts";
+import { envConfig, needsWrapper } from "../../src/env.ts";
 
 const fixture = (file: string) => path.join(import.meta.dirname, "fixtures", file);
 
@@ -89,6 +96,64 @@ const exportedClass = async (module: string, name: string, method: string) => {
       stdout: "pipe",
       stderr: "pipe",
     });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (code !== 0) {
+      throw new Error(`the built Worker failed (${code}): ${stderr}`);
+    }
+    return JSON.parse(stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+/**
+ * Runs a built ordinary Worker's module in a fresh Bun process under celld's
+ * `raw` env (`cloudflare:workers` stubbed with it as the importable
+ * `env`), and returns what it reports: the default export's `fetch`
+ * response, and what each `[class, method]` of `calls` returns on a new
+ * instance of that class.
+ */
+const runWithEnv = async (
+  module: string,
+  raw: Record<string, unknown>,
+  calls: [string, string][],
+) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "organism-env-"));
+  try {
+    writeFileSync(path.join(dir, "entry.mjs"), module);
+    writeFileSync(
+      path.join(dir, "run.mjs"),
+      [
+        "const raw = JSON.parse(process.argv[2]);",
+        "Bun.plugin({",
+        "  setup(build) {",
+        '    build.module("cloudflare:workers", () => ({',
+        '      loader: "object",',
+        "      exports: {",
+        "        env: raw,",
+        "        WorkflowEntrypoint: class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } },",
+        "        WorkerEntrypoint: class { constructor(ctx, env) { this.ctx = ctx; this.env = env; } },",
+        "      },",
+        "    }));",
+        "  },",
+        "});",
+        'const entry = await import("./entry.mjs");',
+        'const response = await entry.default.fetch(new Request("http://worker/"), raw, {});',
+        "const result = { fetch: await response.json() };",
+        "for (const [name, method] of JSON.parse(process.argv[3])) {",
+        "  result[name] = await new entry[name]({}, raw)[method]();",
+        "}",
+        "process.stdout.write(JSON.stringify(result));",
+      ].join("\n"),
+    );
+    const child = Bun.spawn(
+      ["bun", path.join(dir, "run.mjs"), JSON.stringify(raw), JSON.stringify(calls)],
+      { stdout: "pipe", stderr: "pipe" },
+    );
     const [stdout, stderr, code] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
@@ -399,6 +464,80 @@ describe("buildWorker", () => {
       BUILD_TIMEOUT,
     );
   }
+
+  test(
+    "exports an Effect-native Worker's dotted Workflow class by its dotted name",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "EffectDottedWorkflow",
+            main: fixture("effect-worker.ts"),
+            external: false,
+            wrap: true,
+            compatibility: compatibility({ date: "2026-09-01" }, false),
+            exports: {
+              "Model.DomainBackfill": { kind: "workflow", make: () => undefined } as any,
+            },
+          }),
+        ),
+      );
+      expect(built.artifact.module!.content).toMatch(/\bas\s*["'`]Model\.DomainBackfill["'`]/);
+    },
+    BUILD_TIMEOUT,
+  );
+
+  test(
+    "answers a dotted Workflow binding deployed under an alias in every env, hiding organism's own keys",
+    async () => {
+      const rows: BindingRow[] = [
+        {
+          sid: "Backfill",
+          data: {
+            bindings: [
+              {
+                type: "workflow",
+                name: "Model.DomainBackfill",
+                workflowName: "shop-api-model-domainbackfill-1234abcd",
+                className: "Model.DomainBackfill",
+              },
+            ],
+          },
+        },
+      ];
+      const aliases = bindingAliases(rows);
+      const env = { plain: { GREETING: "hi" }, json: {}, secrets: {} };
+      const [workflow] = bindingConfig(rows, "shop-api").workflows as { binding: string }[];
+      // celld's env: the plain vars, and the Workflow under its deployed name.
+      const raw = {
+        ...(envConfig(env, aliases).vars as Record<string, string>),
+        [workflow!.binding]: { id: "backfill" },
+      };
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "Aliased",
+            main: fixture("aliased-worker.js"),
+            durableObjects: ["Counter", ...workflowClasses(rows)],
+            workflows: workflowClasses(rows),
+            wrap: needsWrapper(env, aliases),
+          }),
+        ),
+      );
+      const seen = { id: "backfill", has: true, keys: ["GREETING", "Model.DomainBackfill"] };
+      expect(
+        await runWithEnv(built.artifact.module!.content, raw, [
+          ["Counter", "seen"],
+          ["Model.DomainBackfill", "run"],
+        ]),
+      ).toEqual({
+        fetch: { handler: seen, imported: seen },
+        Counter: seen,
+        "Model.DomainBackfill": seen,
+      });
+    },
+    BUILD_TIMEOUT,
+  );
 
   test(
     "builds a Vite Website's server output into one module beside its client assets",

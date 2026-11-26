@@ -57,6 +57,21 @@ describe("the Entry wrapper", () => {
     expect("API_KEY" in env).toBe(true);
   });
 
+  test("answers an aliased binding by its own name and hides the safe name", () => {
+    const backfill = { id: "backfill" };
+    const env = envView({
+      GREETING: "hi",
+      __ORGANISM_WF_0123abcd: backfill,
+      __ORGANISM_ALIASES: '{"Model.DomainBackfill":"__ORGANISM_WF_0123abcd"}',
+    });
+    expect(env["Model.DomainBackfill"]).toBe(backfill);
+    expect("Model.DomainBackfill" in env).toBe(true);
+    expect(env.__ORGANISM_WF_0123abcd).toBeUndefined();
+    expect("__ORGANISM_WF_0123abcd" in env).toBe(false);
+    expect(Object.keys(env).sort()).toEqual(["GREETING", "Model.DomainBackfill"]);
+    expect({ ...env }).toEqual({ GREETING: "hi", "Model.DomainBackfill": backfill });
+  });
+
   test("refuses a secret read before the isolate fetched its secrets", () => {
     expect(() => envView(raw()).API_KEY).toThrow("before this isolate fetched its secrets");
   });

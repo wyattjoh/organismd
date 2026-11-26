@@ -28,6 +28,7 @@ import {
   hostedBindings,
   hostedClasses,
   workflowClasses,
+  bindingAliases,
   pendingContainers,
   refusalOf,
   retiredClasses,
@@ -331,7 +332,9 @@ const build = Effect.fn(function* (
       ? [...new Set([...hostedClasses(bindings, undefined), ...workflowClasses(bindings)])].sort()
       : [],
     workflows: workflowClasses(bindings),
-    wrap: needsWrapper(env),
+    // A dotted Workflow binding is deployed under an alias the wrapper's env
+    // view resolves.
+    wrap: needsWrapper(env, bindingAliases(bindings)),
     compatibility: compatibility(props.compatibility, external),
     crons,
     // A Worker of an App with more than one has its crons fired by the
@@ -650,7 +653,7 @@ const buildWithBindings = Effect.fn(function* (
   const configured = withD1Migrations(
     withConfig(yield* build(fqn, props, rows, script, selfUrl, planned), {
       ...bindingConfig(rows, script, consumers),
-      ...envConfig(env),
+      ...envConfig(env, bindingAliases(rows)),
     }),
     yield* d1MigrationsFor(fqn, rows),
   );

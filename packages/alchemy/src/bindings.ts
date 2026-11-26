@@ -2,10 +2,11 @@
 // through `worker.bind`, its Queue Consumers, and its string `env` values,
 // translated into celld's `wrangler.json` shapes. What celld can't run is
 // refused by name before anything is written.
+import { createHash } from "node:crypto";
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import { decodeSettings } from "./containers.ts";
-import { RESERVED_PREFIX, SCHEDULED_ENTRYPOINT } from "./runtime.ts";
+import { RESERVED_PREFIX, SCHEDULED_ENTRYPOINT, WORKFLOW_ALIAS_PREFIX } from "./runtime.ts";
 
 /**
  * One contribution to a Worker's binding data, as `worker.bind` records it.
@@ -107,22 +108,37 @@ const isBindingName = (name: string) =>
  * Why celld can't take `name` for a binding of `type`, or `undefined` when
  * it can. celld checks every binding name but a Durable Object's, which it
  * resolves by string key, so Domain's dotted `<Model>.<View>` names deploy;
- * a Durable Object binding still needs a name outside organism's reserved
- * prefix.
+ * a Workflow binding celld would refuse deploys under a reserved alias
+ * ({@link workflowBindingName}), so Domain's `<Model>.DomainBackfill`
+ * deploys too. Either still needs a name outside organism's reserved prefix.
  */
 const bindingNameRefusal = (type: string, name: string) => {
-  if (type !== "durable_object_namespace") {
+  if (type !== "durable_object_namespace" && type !== "workflow") {
     return isBindingName(name)
       ? undefined
       : `binding name ${JSON.stringify(name)} is not one celld accepts; use a JavaScript identifier of at most ${MAX_BINDING_NAME} characters`;
   }
   if (name === "") {
-    return `binding name "" is empty; name the Durable Object binding`;
+    return `binding name "" is empty; name the ${type === "workflow" ? "Workflow" : "Durable Object"} binding`;
   }
   return name.startsWith(RESERVED_PREFIX)
     ? `binding name ${JSON.stringify(name)} starts with ${RESERVED_PREFIX}, which organism reserves for its own bindings`
     : undefined;
 };
+
+/**
+ * The name celld deploys the Workflow binding `name` under: `name` itself
+ * when celld accepts it, else {@link WORKFLOW_ALIAS_PREFIX} and a short hash
+ * of it, the same every time, which the Entry wrapper's env view answers
+ * under `name` ({@link bindingAliases}).
+ *
+ * @param name - The binding's own name.
+ * @returns The name celld deploys it under.
+ */
+export const workflowBindingName = (name: string) =>
+  isBindingName(name)
+    ? name
+    : `${WORKFLOW_ALIAS_PREFIX}${createHash("sha256").update(name).digest("hex").slice(0, 16)}`;
 
 /**
  * The refusal for a Workflow binding `name` whose class `className` is
@@ -468,7 +484,7 @@ const celldEntry = (item: Item): Record<string, unknown> => {
     case "workflow":
       return {
         name: item.workflowName,
-        binding: item.name,
+        binding: workflowBindingName(item.name),
         class_name: item.className ?? item.name,
       };
     case "service":
@@ -525,6 +541,28 @@ const containerEntries = (rows: readonly BindingRow[]) => {
     String(a.class_name).localeCompare(String(b.class_name)),
   );
 };
+
+/**
+ * Each of the Worker's binding names celld can't take, mapped to the
+ * reserved name it is deployed under: its dotted Workflow bindings. The
+ * Entry wrapper's env view answers each under its own name.
+ *
+ * @param rows - The Worker's binding data.
+ * @returns The aliases, sorted by name; empty when there are none.
+ */
+export const bindingAliases = (rows: readonly BindingRow[]): Record<string, string> =>
+  Object.fromEntries(
+    [
+      ...new Set(
+        itemsOf(rows)
+          .filter((item) => item.type === "workflow")
+          .map((item) => item.name),
+      ),
+    ]
+      .filter((name) => workflowBindingName(name) !== name)
+      .sort()
+      .map((name) => [name, workflowBindingName(name)]),
+  );
 
 /**
  * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1

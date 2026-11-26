@@ -4,11 +4,13 @@
 // Every Worker's console output carries a tag naming its script (see
 // `tagConsole`), installed before the Worker's own modules evaluate.
 //
-// For a Worker with Brokered secrets or `json` env values, every `env` it
+// For a Worker with Brokered secrets, `json` env values or aliased bindings, every `env` it
 // sees (handler arguments, `this.env`, and the importable `env` of
 // `cloudflare:workers`) is a view over celld's own: the reserved vars are
 // hidden, each `json` var appears parsed under its own
-// name, and each secret appears once this isolate has fetched them. Every
+// name, each binding deployed under a reserved alias (a dotted Workflow
+// binding celld can't take) appears under its own name, and each secret
+// appears once this isolate has fetched them. Every
 // handler and Durable Object method waits for that fetch, which happens once
 // per isolate, before it runs.
 //
@@ -40,6 +42,19 @@ export const SECRETS_URL_VAR = `${RESERVED_PREFIX}SECRETS_URL`;
  * with.
  */
 export const SECRETS_TOKEN_VAR = `${RESERVED_PREFIX}SECRETS_TOKEN`;
+
+/**
+ * The var mapping each binding name celld can't take (such as Domain's
+ * dotted `<Model>.DomainBackfill` Workflow binding) to the reserved name it
+ * is deployed under, as a JSON object.
+ */
+export const ALIASES_VAR = `${RESERVED_PREFIX}ALIASES`;
+
+/**
+ * The prefix of the reserved name a Workflow binding celld can't take is
+ * deployed under, followed by a short hash of its own name.
+ */
+export const WORKFLOW_ALIAS_PREFIX = `${RESERVED_PREFIX}WF_`;
 
 /**
  * The console methods celld writes to its journal, the ones the tag covers.
@@ -154,10 +169,14 @@ const fetchSecrets = async (raw: Env): Promise<Record<string, string>> => {
   return body.secrets;
 };
 
-const parsed = new WeakMap<object, { names: Set<string>; json: Map<string, unknown> }>();
+const parsed = new WeakMap<
+  object,
+  { names: Set<string>; json: Map<string, unknown>; aliases: Map<string, string> }
+>();
 
 /**
- * The secret names and parsed `json` values `raw` carries, read once.
+ * The secret names, parsed `json` values and binding aliases `raw`
+ * carries, read once.
  */
 const overlay = (raw: Env) => {
   let found = parsed.get(raw);
@@ -169,9 +188,15 @@ const overlay = (raw: Env) => {
         json.set(key.slice(JSON_VAR_PREFIX.length), JSON.parse(String(raw[key])));
       }
     }
+    const aliases = raw[ALIASES_VAR];
     found = {
       names: new Set(typeof names === "string" ? (JSON.parse(names) as string[]) : []),
       json,
+      aliases: new Map(
+        typeof aliases === "string"
+          ? Object.entries(JSON.parse(aliases) as Record<string, string>)
+          : [],
+      ),
     };
     parsed.set(raw, found);
   }
@@ -209,8 +234,15 @@ export const envView = (raw: Env, guard?: Guard): Env => {
   const visible = (key: PropertyKey) =>
     !(typeof key === "string" && key.startsWith(RESERVED_PREFIX));
   const isSecret = (key: PropertyKey) => typeof key === "string" && overlay(raw).names.has(key);
+  // The reserved name an aliased binding is deployed under, if `key` is one.
+  const aliased = (key: PropertyKey) =>
+    typeof key === "string" ? overlay(raw).aliases.get(key) : undefined;
   const has = (key: PropertyKey) =>
-    visible(key) && (isSecret(key) || overlay(raw).json.has(key as string) || key in raw);
+    visible(key) &&
+    (isSecret(key) ||
+      overlay(raw).json.has(key as string) ||
+      aliased(key) !== undefined ||
+      key in raw);
   const read = (key: PropertyKey): unknown => {
     if (!visible(key)) {
       return undefined;
@@ -230,11 +262,22 @@ export const envView = (raw: Env, guard?: Guard): Env => {
       return secrets[name];
     }
     const { json } = overlay(raw);
-    return typeof key === "string" && json.has(key) ? json.get(key) : raw[key];
+    if (typeof key === "string" && json.has(key)) {
+      return json.get(key);
+    }
+    const target = aliased(key);
+    return target === undefined ? raw[key] : raw[target];
   };
   const keys = () => {
-    const { names, json } = overlay(raw);
-    return [...new Set([...Reflect.ownKeys(raw).filter(visible), ...json.keys(), ...names])];
+    const { names, json, aliases } = overlay(raw);
+    return [
+      ...new Set([
+        ...Reflect.ownKeys(raw).filter(visible),
+        ...json.keys(),
+        ...names,
+        ...aliases.keys(),
+      ]),
+    ];
   };
   const view = new Proxy({} as Env, {
     get: (_, key) => read(key),

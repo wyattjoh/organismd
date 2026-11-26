@@ -13,7 +13,7 @@ import {
   UNRESOLVED,
 } from "./bindings.ts";
 import type { Built } from "./build.ts";
-import { JSON_VAR_PREFIX, RESERVED_PREFIX, SECRET_NAMES_VAR } from "./runtime.ts";
+import { ALIASES_VAR, JSON_VAR_PREFIX, RESERVED_PREFIX, SECRET_NAMES_VAR } from "./runtime.ts";
 import { SELF_URL } from "./url.ts";
 
 /**
@@ -152,10 +152,13 @@ export const envRefusal = (env: WorkerEnv): string | undefined => {
 
 /**
  * Whether the Worker needs the Entry wrapper: it has a secret or a `json`
- * value to put in `env`.
+ * value to put in `env`, or a binding deployed under an alias
+ * (`bindingAliases` in `bindings.ts`).
  */
-export const needsWrapper = (env: WorkerEnv) =>
-  Object.keys(env.secrets).length > 0 || Object.keys(env.json).length > 0;
+export const needsWrapper = (env: WorkerEnv, aliases: Record<string, string> = {}) =>
+  Object.keys(env.secrets).length > 0 ||
+  Object.keys(env.json).length > 0 ||
+  Object.keys(aliases).length > 0;
 
 /**
  * `record` with its keys sorted, so its JSON doesn't depend on their order.
@@ -168,13 +171,18 @@ export const sortedByKey = <T>(record: Record<string, T>) =>
 
 /**
  * The celld `vars` for the Worker's env values: its plain vars, each `json`
- * value as JSON under {@link JSON_VAR_PREFIX}, and the names of its secrets.
- * The secrets' values stay out.
+ * value as JSON under {@link JSON_VAR_PREFIX}, the names of its secrets, and
+ * its binding aliases under {@link ALIASES_VAR}. The secrets' values stay
+ * out.
  *
  * @param env - The Worker's env values.
+ * @param aliases - The Worker's binding aliases (`bindingAliases`).
  * @returns The config keys, empty when the Worker has no env values.
  */
-export const envConfig = (env: WorkerEnv): Record<string, unknown> => {
+export const envConfig = (
+  env: WorkerEnv,
+  aliases: Record<string, string> = {},
+): Record<string, unknown> => {
   const vars: Record<string, string> = { ...env.plain };
   for (const [name, value] of Object.entries(env.json)) {
     vars[`${JSON_VAR_PREFIX}${name}`] = JSON.stringify(value);
@@ -182,6 +190,9 @@ export const envConfig = (env: WorkerEnv): Record<string, unknown> => {
   const secrets = Object.keys(env.secrets).sort();
   if (secrets.length > 0) {
     vars[SECRET_NAMES_VAR] = JSON.stringify(secrets);
+  }
+  if (Object.keys(aliases).length > 0) {
+    vars[ALIASES_VAR] = JSON.stringify(sortedByKey(aliases));
   }
   return Object.keys(vars).length === 0 ? {} : { vars: sortedByKey(vars) };
 };

@@ -172,6 +172,38 @@ describe("an ordinary Worker exporting a WorkflowEntrypoint", () => {
   );
 });
 
+describe("a Workflow bound under a dotted name", () => {
+  const shop = stack({
+    "alchemy.run.ts": stackSource({
+      workerProps: `env: {
+        "Model.DomainBackfill": Cloudflare.Workflow("Model.DomainBackfill", {
+          className: "Model.DomainBackfill",
+        }),
+      },`,
+    }),
+    "worker.ts": fixture("workflow-dotted-worker.ts"),
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "runs an instance reached by its dotted name, hiding organism's reserved names",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const keys = JSON.parse((await serve(shop.stage, "/keys")).body);
+      for (const seen of [keys.handler, keys.imported]) {
+        expect(seen).toContain("Model.DomainBackfill");
+        expect(seen.filter((key: string) => key.startsWith("__ORGANISM_"))).toEqual([]);
+      }
+      expect((await serve(shop.stage, "/start?id=dotted")).body).toBe("dotted");
+      expect(await statusOf(shop.stage, "dotted", (s) => s.status === "complete")).toMatchObject({
+        status: "complete",
+        output: "filled v2",
+      });
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
 describe("Workflow settings celld can't honor", () => {
   for (const [prop, value] of [
     ["limits", "{ steps: 10 }"],
