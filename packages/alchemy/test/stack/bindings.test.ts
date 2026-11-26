@@ -111,6 +111,25 @@ describe("a Worker using the stock data bindings", () => {
 });
 
 test(
+  "serves a Durable Object class bound under a dotted name",
+  async () => {
+    // Domain names each versioned view's class and binding `<Model>.<View>`.
+    const dotted = stack({
+      "alchemy.run.ts": appsSource(["./worker.ts"]),
+      "worker.ts": bindingsWorker.replace('  "Counter",\n', '  "Model.View",\n'),
+    });
+    try {
+      expectSuccess("alchemy deploy", await dotted.deploy());
+      expect(await serve(dotted.stage, "/do")).toEqual({ status: 200, body: "count 1" });
+      expect(await serve(dotted.stage, "/do")).toEqual({ status: 200, body: "count 2" });
+    } finally {
+      await dotted.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test(
   "loads a Dynamic Worker through a Worker Loader binding",
   async () => {
     const loader = stack({
@@ -214,6 +233,11 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
     "a container on a class the Worker doesn't host",
     `yield* worker.bind("Box", { containers: [{ className: "Box" }] });`,
     "Container class Box is not a Durable Object class this Worker hosts",
+  ],
+  [
+    "a binding name celld rejects",
+    `yield* worker.bind("Cache", { bindings: [{ type: "kv_namespace", name: "Model.Cache", namespaceId: "cache" }] });`,
+    'binding name "Model.Cache" is not one celld accepts',
   ],
   [
     "an env name organism reserves",

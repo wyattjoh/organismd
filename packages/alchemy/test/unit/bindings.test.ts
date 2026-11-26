@@ -285,6 +285,47 @@ describe("refusalOf", () => {
     ).toBeUndefined();
   });
 
+  test("deploys a dotted Durable Object class bound under its own name", () => {
+    const view = [
+      row("View", {
+        type: "durable_object_namespace",
+        name: "Model.View",
+        className: "Model.View",
+      }),
+    ];
+    expect(refusal(view)).toBeUndefined();
+    expect(bindingConfig(view, "shop")).toEqual({
+      durable_objects: { bindings: [{ name: "Model.View", class_name: "Model.View" }] },
+      migrations: [{ tag: "class:Model.View", new_sqlite_classes: ["Model.View"] }],
+    });
+  });
+
+  test("refuses an empty or reserved Durable Object binding name", () => {
+    for (const name of ["", "__ORGANISM_Box"]) {
+      expect(
+        refusal([row("Box", { type: "durable_object_namespace", name, className: "Box" })]),
+      ).toContain(`binding name ${JSON.stringify(name)}`);
+    }
+  });
+
+  test("refuses a name celld rejects for every binding type celld checks", () => {
+    const bindings: Record<string, unknown>[] = [
+      { type: "kv_namespace", namespaceId: "cache" },
+      { type: "d1", databaseId: "shop-db" },
+      { type: "r2_bucket", bucketName: "files" },
+      { type: "queue", queueName: "jobs", queueId: "jobs" },
+      { type: "service", service: "api" },
+      { type: "plain_text", text: "p" },
+    ];
+    for (const binding of bindings) {
+      for (const name of ["Model.View", "", "1st", "x".repeat(129)]) {
+        expect(refusal([row("Bad", { ...binding, name })])).toContain(
+          `binding name ${JSON.stringify(name)} is not one celld accepts`,
+        );
+      }
+    }
+  });
+
   test("allows a new Durable Object class next to the existing ones", () => {
     expect(refusal(rows, ["Counter"])).toBeUndefined();
   });

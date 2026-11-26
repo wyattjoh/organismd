@@ -5,7 +5,7 @@
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import { decodeSettings } from "./containers.ts";
-import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
+import { RESERVED_PREFIX, SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 
 /**
  * One contribution to a Worker's binding data, as `worker.bind` records it.
@@ -102,6 +102,27 @@ export const MAX_BINDING_NAME = 128;
  */
 const isBindingName = (name: string) =>
   name.length <= MAX_BINDING_NAME && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+
+/**
+ * Why celld can't take `name` for a binding of `type`, or `undefined` when
+ * it can. celld checks every binding name but a Durable Object's, which it
+ * resolves by string key, so Domain's dotted `<Model>.<View>` names deploy;
+ * a Durable Object binding still needs a name outside organism's reserved
+ * prefix.
+ */
+const bindingNameRefusal = (type: string, name: string) => {
+  if (type !== "durable_object_namespace") {
+    return isBindingName(name)
+      ? undefined
+      : `binding name ${JSON.stringify(name)} is not one celld accepts; use a JavaScript identifier of at most ${MAX_BINDING_NAME} characters`;
+  }
+  if (name === "") {
+    return `binding name "" is empty; name the Durable Object binding`;
+  }
+  return name.startsWith(RESERVED_PREFIX)
+    ? `binding name ${JSON.stringify(name)} starts with ${RESERVED_PREFIX}, which organism reserves for its own bindings`
+    : undefined;
+};
 
 /**
  * One container-backed class in a row's `containers`, as Alchemy's
@@ -256,8 +277,9 @@ export const refusalOf = (
     ) {
       return `binding ${name} has type \`${type}\`, which an Organism does not support`;
     }
-    if (!isBindingName(name)) {
-      return `binding name ${JSON.stringify(name)} is not one celld accepts; use a JavaScript identifier of at most ${MAX_BINDING_NAME} characters`;
+    const nameRefusal = bindingNameRefusal(type, name);
+    if (nameRefusal !== undefined) {
+      return nameRefusal;
     }
     if (type === "r2_bucket") {
       const jurisdiction = item.jurisdiction;

@@ -379,7 +379,9 @@ const RESPONSE_CLONE_ID = "\0organism:response-clone";
  * also gets the Entry wrapper (ADR 0005) around its default export and each
  * Durable Object class of `classes`, and a Worker whose crons its App's
  * router fires exports the reserved scheduled entrypoint over its default
- * export. A Worker of a routed App serves its static assets ahead of its
+ * export. Each class is exported through a local class under a quoted alias
+ * and read from the source by string key, as Alchemy's own entry does, so a
+ * dotted name such as Domain's `<Model>.<View>` exports as it is. A Worker of a routed App serves its static assets ahead of its
  * code itself, since the router reaches it by service binding.
  */
 const entrySource = (input: BuildInput, source: string, classes: readonly string[]) => {
@@ -427,11 +429,16 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
     ...(input.assetsFirst === true ? [ASSETS_FIRST] : []),
     ...defaultExport(effect ? "rpcVisible(user.default)" : "user.default"),
     ...(effect && classes.length > 0 ? [NOT_THENABLE] : []),
-    ...classes.map((name) =>
-      effect
-        ? `export class ${name} extends ${wrappedClass(`notThenable(user.${name})`, name)} {}`
-        : `export const ${name} = ${wrappedClass(`user.${name}`, name)};`,
-    ),
+    ...classes.map((name, i) => {
+      const local = `OrganismClass${i}`;
+      const own = `user[${JSON.stringify(name)}]`;
+      return [
+        effect
+          ? `const ${local} = class extends ${wrappedClass(`notThenable(${own})`, name)} {};`
+          : `const ${local} = ${wrappedClass(own, name)};`,
+        `export { ${local} as ${JSON.stringify(name)} };`,
+      ].join("\n");
+    }),
     "",
   ].join("\n");
 };

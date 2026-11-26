@@ -68,6 +68,42 @@ const consoleCalls = async (module: string): Promise<unknown[][]> => {
 };
 
 /**
+ * Imports a built ordinary Worker's module in a fresh Bun process and
+ * describes its export `name`: its class name, and what calling `method` on
+ * an instance returns.
+ */
+const exportedClass = async (module: string, name: string, method: string) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "organism-export-"));
+  try {
+    writeFileSync(path.join(dir, "entry.mjs"), module);
+    writeFileSync(
+      path.join(dir, "run.mjs"),
+      [
+        'const Class = (await import("./entry.mjs"))[process.argv[2]];',
+        "const instance = new Class({}, {});",
+        "const returned = await instance[process.argv[3]]();",
+        "process.stdout.write(JSON.stringify({ name: Class.name, returned }));",
+      ].join("\n"),
+    );
+    const child = Bun.spawn(["bun", path.join(dir, "run.mjs"), name, method], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (code !== 0) {
+      throw new Error(`the built Worker failed (${code}): ${stderr}`);
+    }
+    return JSON.parse(stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+/**
  * The minified module's call tagging its console as `shop-api` (strings
  * quoted with backticks).
  */
@@ -317,6 +353,52 @@ describe("buildWorker", () => {
     },
     BUILD_TIMEOUT,
   );
+
+  for (const wrap of [false, true]) {
+    test(
+      `exports an ordinary Worker's dotted Durable Object class by its dotted name ${wrap ? "with" : "without"} the env wrapper`,
+      async () => {
+        const built = await Effect.runPromise(
+          buildWorker(
+            input({
+              fqn: `Dotted${wrap}`,
+              main: fixture("dotted-worker.ts"),
+              durableObjects: ["Model.View"],
+              wrap,
+            }),
+          ),
+        );
+        expect(
+          await exportedClass(built.artifact.module!.content, "Model.View", "version"),
+        ).toEqual({ name: wrap ? "Model.View" : "View", returned: "v1" });
+      },
+      BUILD_TIMEOUT,
+    );
+  }
+
+  for (const wrap of [false, true]) {
+    test(
+      `exports an Effect-native Worker's dotted Durable Object class by its dotted name ${wrap ? "with" : "without"} the env wrapper`,
+      async () => {
+        const built = await Effect.runPromise(
+          buildWorker(
+            input({
+              fqn: `EffectDotted${wrap}`,
+              main: fixture("effect-worker.ts"),
+              external: false,
+              wrap,
+              compatibility: compatibility({ date: "2026-09-01" }, false),
+              exports: {
+                "Model.View": { kind: "durableObject", constructor: Effect.void } as any,
+              },
+            }),
+          ),
+        );
+        expect(built.artifact.module!.content).toMatch(/\bas\s*["'`]Model\.View["'`]/);
+      },
+      BUILD_TIMEOUT,
+    );
+  }
 
   test(
     "builds a Vite Website's server output into one module beside its client assets",
