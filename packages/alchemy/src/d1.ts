@@ -13,7 +13,9 @@ import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
 import { type BindingRow, type Item, itemsOf, UNRESOLVED } from "./bindings.ts";
 import type { Artifact } from "./client.ts";
-import { type Declared, declaredItemsOf } from "./graph.ts";
+import { type Declared, declaredItemsOf, propsOf } from "./graph.ts";
+// Only called, never read as the modules load, so the import cycle is safe.
+import { resolveKnown } from "./checks.ts";
 
 /**
  * One migration file: its name in the database's directory and its SQL.
@@ -27,81 +29,135 @@ export type MigrationFile = { file: string; content: string };
 export type D1Migrations = { table: string | undefined; files: MigrationFile[] };
 
 /**
- * A database's `migrations` prop as a directory and table: a directory, a
- * `{ dir, table }` object, or a Drizzle schema's `{ out }`, as Alchemy's
- * own D1 provider takes it.
- *
- * @param value - The resolved `migrations` prop.
- * @returns The directory and table, or `undefined` when it names none.
+ * The table celld tracks a database's migrations in when it names none.
  */
-export const migrationsInput = (value: unknown): { dir: string; table: unknown } | undefined => {
+export const DEFAULT_TABLE = "d1_migrations";
+
+/**
+ * A database's `migrations` prop, parsed: none, one waiting on another
+ * resource's output (a part of it {@link UNRESOLVED}), one an Organism
+ * refuses, or a directory and the table celld tracks it in, when named.
+ */
+export type MigrationsInput =
+  | { kind: "none" }
+  | { kind: "waiting" }
+  | { kind: "refused"; refusal: string }
+  | { kind: "dir"; dir: string; table: string | undefined };
+
+const isIdentifier = (name: string) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+
+/**
+ * Parses a database's `migrations` prop: a directory, a `{ dir, table }`
+ * object, or a Drizzle schema's `{ out }`, as Alchemy's own D1 provider
+ * takes it. celld takes a plain identifier as its tracking table.
+ *
+ * @param value - The `migrations` prop, resolved as far as it can be.
+ * @returns The parsed input.
+ */
+export const migrationsInput = (value: unknown): MigrationsInput => {
+  if (value === UNRESOLVED) {
+    return { kind: "waiting" };
+  }
   if (typeof value === "string") {
-    return { dir: value, table: undefined };
+    return { kind: "dir", dir: value, table: undefined };
   }
   if (typeof value !== "object" || value === null) {
-    return undefined;
+    return { kind: "none" };
   }
   const { dir, out, table } = value as { dir?: unknown; out?: unknown; table?: unknown };
+  if (dir === UNRESOLVED || out === UNRESOLVED || table === UNRESOLVED) {
+    return { kind: "waiting" };
+  }
+  if (table !== undefined && (typeof table !== "string" || !isIdentifier(table))) {
+    return {
+      kind: "refused",
+      refusal: `\`migrations.table\` ${JSON.stringify(table)} is not a plain identifier, which celld takes as its tracking table`,
+    };
+  }
   return typeof dir === "string"
-    ? { dir, table }
+    ? { kind: "dir", dir, table }
     : typeof out === "string"
-      ? { dir: out, table: undefined }
-      : undefined;
+      ? { kind: "dir", dir: out, table: undefined }
+      : { kind: "none" };
 };
 
 /**
- * Why celld can't track migrations in `table`, or `undefined` when it can:
- * it takes a plain identifier.
+ * Why an Organism refuses a parsed `migrations` prop, or `undefined`.
  *
- * @param table - The `migrations.table` prop; one that isn't known yet is
- *   skipped.
+ * @param input - The parsed `migrations` prop.
  * @returns The refusal.
  */
-export const tableRefusal = (table: unknown) =>
-  table === undefined ||
-  table === UNRESOLVED ||
-  (typeof table === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(table))
-    ? undefined
-    : `\`migrations.table\` ${JSON.stringify(table)} is not a plain identifier, which celld takes as its tracking table`;
+export const migrationsRefusal = (input: MigrationsInput) =>
+  input.kind === "refused" ? input.refusal : undefined;
 
 /**
- * A migration file's name as organismd takes it: letters, digits, `.`, `_`
+ * A name organismd takes as one path component: letters, digits, `.`, `_`
+ * and `-`, other than `.` and `..`.
+ */
+const isPathComponent = (name: string) =>
+  /^[A-Za-z0-9._-]+$/.test(name) && name !== "." && name !== "..";
+
+/**
+ * The largest numeric prefix organismd and celld take: an unsigned 64-bit
+ * number.
+ */
+const MAX_PREFIX = 18446744073709551615n;
+
+/**
+ * Why celld can't apply a migration file named `name`, or `undefined` when
+ * it can: it needs the numeric prefix it orders migrations by, which fits an
+ * unsigned 64-bit number, and organismd a name of letters, digits, `.`, `_`
  * and `-`.
  */
-const isFileName = (name: string) => /^[A-Za-z0-9._-]+$/.test(name);
+const fileRefusal = (name: string) => {
+  const digits = /^\d+/.exec(name)?.[0];
+  if (digits === undefined) {
+    return `migration ${JSON.stringify(name)} has no numeric prefix; name it NNNN_description.sql, since celld applies migrations in the order of their prefixes`;
+  }
+  if (BigInt(digits) > MAX_PREFIX) {
+    return `migration ${JSON.stringify(name)} has a numeric prefix that does not fit in an unsigned 64-bit number; use a shorter prefix`;
+  }
+  return isPathComponent(name)
+    ? undefined
+    : `migration ${JSON.stringify(name)} must be named with letters, digits, \`.\`, \`_\` and \`-\``;
+};
 
 /**
- * Reads the migrations of a database whose `migrations` prop is `value`:
- * the `.sql` files directly inside its directory (relative to the working
- * directory, as Alchemy reads it), each named `NNNN_description.sql` with
- * the numeric prefix celld applies them in. A subdirectory holding `.sql`
+ * Code-point order, as organismd sorts, so a digest never depends on the
+ * host's locale.
+ */
+const byCodePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * Reads the migrations in a parsed `migrations` directory: the `.sql`
+ * files directly inside it (relative to the working directory, as Alchemy
+ * reads it), each named `NNNN_description.sql` with the numeric prefix
+ * celld applies them in, in code-point order. A subdirectory holding `.sql`
  * files, such as drizzle-kit's layout, is refused, as celld refuses it.
  *
- * @param value - The resolved `migrations` prop.
- * @returns An Effect producing the migrations, or failing with the refusal.
+ * @param input - The parsed `migrations` prop.
+ * @returns An Effect producing the migrations (none unless `input` names a
+ *   directory), or failing with the refusal.
  */
-export const readMigrations = (value: unknown): Effect.Effect<D1Migrations, string> =>
+export const readMigrations = (input: MigrationsInput): Effect.Effect<D1Migrations, string> =>
   Effect.gen(function* () {
-    const input = migrationsInput(value);
-    if (input === undefined) {
+    if (input.kind === "refused") {
+      return yield* Effect.fail(input.refusal);
+    }
+    if (input.kind !== "dir") {
       return { table: undefined, files: [] };
     }
-    const refusal = tableRefusal(input.table);
-    if (refusal !== undefined) {
-      return yield* Effect.fail(refusal);
-    }
     const dir = path.resolve(input.dir);
-    const read = <A>(what: string, run: () => Promise<A>) =>
+    const attempt = <A>(what: string, run: () => Promise<A>) =>
       Effect.tryPromise({
         try: run,
         catch: (error) => `\`migrations\`: can't read ${what}: ${String(error)}`,
       });
-    const entries = yield* read(input.dir, () => readdir(dir, { withFileTypes: true }));
+    const entries = yield* attempt(input.dir, () => readdir(dir, { withFileTypes: true }));
     const files: MigrationFile[] = [];
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      const isSql = entry.name.toLowerCase().endsWith(".sql");
+    for (const entry of entries.sort((a, b) => byCodePoint(a.name, b.name))) {
       if (entry.isDirectory()) {
-        const nested = yield* read(path.join(input.dir, entry.name), () =>
+        const nested = yield* attempt(path.join(input.dir, entry.name), () =>
           readdir(path.join(dir, entry.name), { recursive: true }),
         );
         if (nested.some((name) => String(name).toLowerCase().endsWith(".sql"))) {
@@ -111,27 +167,21 @@ export const readMigrations = (value: unknown): Effect.Effect<D1Migrations, stri
         }
         continue;
       }
-      if (!isSql) {
+      if (!entry.name.toLowerCase().endsWith(".sql")) {
         continue;
       }
-      if (!/^\d+/.test(entry.name)) {
-        return yield* Effect.fail(
-          `\`migrations\`: migration ${JSON.stringify(entry.name)} has no numeric prefix; name it NNNN_description.sql, since celld applies migrations in the order of their prefixes`,
-        );
-      }
-      if (!isFileName(entry.name)) {
-        return yield* Effect.fail(
-          `\`migrations\`: migration ${JSON.stringify(entry.name)} must be named with letters, digits, \`.\`, \`_\` and \`-\``,
-        );
+      const refusal = fileRefusal(entry.name);
+      if (refusal !== undefined) {
+        return yield* Effect.fail(`\`migrations\`: ${refusal}`);
       }
       files.push({
         file: entry.name,
-        content: yield* read(path.join(input.dir, entry.name), () =>
+        content: yield* attempt(path.join(input.dir, entry.name), () =>
           readFile(path.join(dir, entry.name), "utf8"),
         ),
       });
     }
-    return { table: input.table as string | undefined, files };
+    return { table: input.table, files };
   });
 
 /**
@@ -142,7 +192,7 @@ export const readMigrations = (value: unknown): Effect.Effect<D1Migrations, stri
  * @returns A key equal for the same migrations.
  */
 export const migrationsKey = (migrations: D1Migrations) =>
-  JSON.stringify([migrations.table ?? "d1_migrations", migrations.files]);
+  JSON.stringify([migrations.table ?? DEFAULT_TABLE, migrations.files]);
 
 /**
  * The D1 Database resource of the stack a declared `d1` binding reaches,
@@ -176,52 +226,74 @@ export const databasesOf = (stack: Declared, fqn: string) =>
 /**
  * The migrations of the databases the Worker `fqn` binds, by the database
  * name its resolved binding data `rows` give each, for the databases with
- * files. `migrationsOf` gives a database resource's `migrations` prop.
+ * files. A database's `migrations` waiting on another resource are read
+ * from what Alchemy recorded for it (`recordedOf`), which it reconciled
+ * before the Worker; with no record there is nothing to ship yet. One
+ * database bound through two Database resources with different migrations
+ * is refused.
  *
  * @param stack - The stack's declared resources.
  * @param fqn - The Worker's FQN.
  * @param rows - The Worker's resolved binding data.
- * @param migrationsOf - A Database resource's resolved `migrations` prop.
+ * @param recordedOf - A Database resource's recorded attributes.
  * @returns An Effect producing the migrations, or failing with the refusal.
  */
 export const workerMigrations = <R>(
   stack: Declared,
   fqn: string,
   rows: readonly BindingRow[],
-  migrationsOf: (resource: Declared["resources"][string]) => Effect.Effect<unknown, never, R>,
+  recordedOf: (
+    resource: Declared["resources"][string],
+  ) => Effect.Effect<Record<string, unknown> | undefined, never, R>,
 ) =>
   Effect.gen(function* () {
-    const names = new Map(
+    const databaseByBinding = new Map(
       itemsOf(rows)
         .filter((item) => item.type === "d1" && typeof item.databaseId === "string")
         .map((item) => [item.name, item.databaseId as string]),
     );
     const databases = new Map<string, D1Migrations>();
     for (const { binding, resource } of databasesOf(stack, fqn)) {
-      const name = names.get(binding);
-      if (name === undefined || databases.has(name)) {
+      const name = databaseByBinding.get(binding);
+      if (name === undefined) {
         continue;
       }
-      const migrations = yield* readMigrations(yield* migrationsOf(resource)).pipe(
+      let input = migrationsInput(yield* resolveKnown(propsOf(resource).migrations));
+      if (input.kind === "waiting") {
+        const recorded = yield* recordedOf(resource);
+        input =
+          typeof recorded?.migrationsDir === "string"
+            ? migrationsInput({ dir: recorded.migrationsDir, table: recorded.migrationsTable })
+            : { kind: "none" };
+      }
+      const migrations = yield* readMigrations(input).pipe(
         Effect.mapError((refusal) => `D1 database ${resource.LogicalId}: ${refusal}`),
       );
-      if (migrations.files.length > 0) {
-        databases.set(name, migrations);
+      if (migrations.files.length === 0) {
+        continue;
       }
+      const other = databases.get(name);
+      if (other !== undefined && migrationsKey(other) !== migrationsKey(migrations)) {
+        return yield* Effect.fail(twoResourcesRefusal(fqn, name));
+      }
+      databases.set(name, migrations);
     }
     return databases;
   });
+
+/**
+ * The refusal for the Worker `fqn` binding the D1 database `label` through
+ * two Database resources with different migrations.
+ */
+export const twoResourcesRefusal = (fqn: string, label: string) =>
+  `Worker ${fqn} binds D1 database ${label} through two Database resources with different migrations, and a database has one schema history; bind one Database resource`;
 
 /**
  * The directory of a database's migrations in the Artifact: its name when
  * that is a path organismd takes, else a digest of it.
  */
 const migrationsDir = (name: string) =>
-  `d1/${
-    /^[A-Za-z0-9._-]+$/.test(name) && name !== "." && name !== ".."
-      ? name
-      : createHash("sha256").update(name).digest("hex").slice(0, 16)
-  }`;
+  `d1/${isPathComponent(name) ? name : createHash("sha256").update(name).digest("hex").slice(0, 16)}`;
 
 /**
  * The Artifact with the migrations of `databases`, by database name: each

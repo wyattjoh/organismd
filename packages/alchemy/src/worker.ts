@@ -31,7 +31,6 @@ import {
   pendingContainers,
   refusalOf,
   retiredClasses,
-  UNRESOLVED,
 } from "./bindings.ts";
 import { planWarning } from "./warnings.ts";
 import {
@@ -75,13 +74,7 @@ import {
   type Root,
 } from "./component.ts";
 import { workerMigrations } from "./d1.ts";
-import {
-  componentOf,
-  propsOf,
-  readRecordedWorkers,
-  recordedAppsOf,
-  recordedWorkersOf,
-} from "./graph.ts";
+import { componentOf, readRecordedWorkers, recordedAppsOf, recordedWorkersOf } from "./graph.ts";
 import { legacyPrimaryAlias } from "./legacy.ts";
 import { defaultScriptName } from "./name.ts";
 import { tagsRefusal } from "./settings.ts";
@@ -630,20 +623,9 @@ export const consumersWithin = (fqn: string, script: string, within: Duration.In
  * are read from what Alchemy recorded for it, which it reconciled first.
  */
 const d1MigrationsFor = Effect.fn(function* (fqn: string, rows: readonly BindingRow[]) {
-  const stack = yield* Stack;
-  const migrations = yield* workerMigrations(stack, fqn, rows, (resource) =>
-    Effect.gen(function* () {
-      const value = yield* resolveKnown(propsOf(resource).migrations);
-      if (value !== UNRESOLVED) {
-        return value;
-      }
-      const attributes = yield* recorded(resource.FQN);
-      return typeof attributes?.migrationsDir === "string"
-        ? { dir: attributes.migrationsDir, table: attributes.migrationsTable }
-        : undefined;
-    }).pipe(Effect.orDie),
+  return yield* workerMigrations(yield* Stack, fqn, rows, (resource) =>
+    recorded(resource.FQN).pipe(Effect.orDie),
   ).pipe(Effect.catch((refusal) => refuse(fqn, refusal)));
-  return migrations;
 });
 
 /**

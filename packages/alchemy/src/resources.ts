@@ -206,19 +206,22 @@ export const DatabaseLive = () =>
       check: D1_CHECK,
       stables: ["databaseId", "databaseName", "accountId"],
       generate: (id) => createPhysicalName({ id }),
-      attributes: (name, props, accountId) => ({
-        databaseId: name,
-        databaseName: name,
-        jurisdiction: "default",
-        readReplication: props.readReplication,
-        accountId,
+      attributes: (name, props, accountId) => {
         // The Workers binding it ship its migrations (`d1.ts`), reading
         // these when its `migrations` wait on another resource.
-        migrationsDir: migrationsInput(props.migrations)?.dir,
-        migrationsTable: migrationsInput(props.migrations)?.table as string | undefined,
-        migrationsHashes: {},
-        importHashes: {},
-      }),
+        const migrations = migrationsInput(props.migrations);
+        return {
+          databaseId: name,
+          databaseName: name,
+          jurisdiction: "default",
+          readReplication: props.readReplication,
+          accountId,
+          migrationsDir: migrations.kind === "dir" ? migrations.dir : undefined,
+          migrationsTable: migrations.kind === "dir" ? migrations.table : undefined,
+          migrationsHashes: {},
+          importHashes: {},
+        };
+      },
       nameOf: (attributes) => attributes.databaseName,
     },
   );

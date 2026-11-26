@@ -42,7 +42,14 @@ import {
   NODE_HEADROOM_MB,
   neededMemoryMb,
 } from "./containers.ts";
-import { databasesOf, migrationsInput, migrationsKey, readMigrations, tableRefusal } from "./d1.ts";
+import {
+  databasesOf,
+  migrationsInput,
+  migrationsKey,
+  migrationsRefusal,
+  readMigrations,
+  twoResourcesRefusal,
+} from "./d1.ts";
 import { envRefusal, workerEnv } from "./env.ts";
 import {
   type Component,
@@ -439,7 +446,7 @@ export const D1_CHECK: DataCheck<Cloudflare.D1.DatabaseProps> = {
   checkProps: (props) =>
     jurisdiction(props.jurisdiction) ??
     unsupportedProp(props as Record<string, unknown>, ["importFiles", "clone"]) ??
-    tableRefusal(migrationsInput(props.migrations)?.table),
+    migrationsRefusal(migrationsInput(props.migrations)),
 };
 
 /**
@@ -701,11 +708,12 @@ const d1MigrationsSweep = Effect.fn(function* (stack: Declared) {
       for (const { resource } of databasesOf(stack, fqn)) {
         const props = propsOf(resource);
         const name = yield* resolveKnown(props.name);
-        const value = yield* resolveKnown(props.migrations);
-        if (name === UNRESOLVED || value === UNRESOLVED || value === undefined) {
+        const input = migrationsInput(yield* resolveKnown(props.migrations));
+        if (name === UNRESOLVED || input.kind !== "dir") {
           continue;
         }
-        const migrations = yield* readMigrations(value).pipe(Effect.option);
+        // Refused, naming the database, by its own check.
+        const migrations = yield* readMigrations(input).pipe(Effect.option);
         if (migrations._tag === "None" || migrations.value.files.length === 0) {
           continue;
         }
@@ -715,7 +723,7 @@ const d1MigrationsSweep = Effect.fn(function* (stack: Declared) {
         const key = migrationsKey(migrations.value);
         const other = given.get(identity);
         if (other !== undefined && other.key !== key && other.fqn === fqn) {
-          return `Worker ${fqn} binds D1 database ${label} through two Database resources with different migrations, and a database has one schema history; bind one Database resource`;
+          return twoResourcesRefusal(fqn, label);
         }
         if (other !== undefined && other.key !== key) {
           return `${componentLabel(component)}: Workers ${other.fqn} and ${fqn} give D1 database ${label} different migrations (their files, contents or \`migrations.table\`), and a database has one schema history; bind one Database resource from both, or give both the same migrations`;
@@ -984,15 +992,38 @@ const d1MigrationsRefusal = Effect.fn(function* (
   resource: Declared["resources"][string],
   props: Record<string, unknown>,
 ) {
-  if (resource.Type !== Cloudflare.D1.Database.Type || props.migrations === UNRESOLVED) {
+  if (resource.Type !== Cloudflare.D1.Database.Type) {
     return undefined;
   }
-  const refusal = yield* readMigrations(props.migrations).pipe(
-    Effect.flip,
-    Effect.catch(() => Effect.succeed(undefined)),
+  const refusal = yield* readMigrations(migrationsInput(props.migrations)).pipe(
+    Effect.match({ onFailure: (refusal) => refusal, onSuccess: () => undefined }),
   );
   return labelled(`D1 database ${resource.LogicalId}`, refusal);
 });
+
+/**
+ * The plan warning for a D1 database whose `migrations` no Worker of the
+ * stack ships, since none binds it, or `undefined` when one does or it has
+ * none.
+ */
+const unboundMigrationsWarning = (
+  stack: Declared,
+  resource: Declared["resources"][string],
+  props: Record<string, unknown>,
+) => {
+  if (
+    resource.Type !== Cloudflare.D1.Database.Type ||
+    migrationsInput(props.migrations).kind === "none" ||
+    Object.values(stack.resources).some(
+      (worker) =>
+        worker.Type === Cloudflare.Worker.Type &&
+        databasesOf(stack, worker.FQN).some((bound) => bound.resource.FQN === resource.FQN),
+    )
+  ) {
+    return undefined;
+  }
+  return `D1 database ${resource.LogicalId} has \`migrations\` but no Worker binds it, so nothing applies them; organismd applies a database's migrations when it Commits an App whose Worker binds the database`;
+};
 
 const unsupportedResource = (refusal: string) =>
   Effect.fail(new UnsupportedResourceError({ message: `Organism: ${refusal}` }));
@@ -1042,6 +1073,7 @@ export const refuseUnsupported = Effect.fn(function* () {
     if (refusal !== undefined) {
       return yield* unsupportedResource(refusal);
     }
+    warnings.push(unboundMigrationsWarning(stack, resource, props));
     if (resource.Type === CONTAINER_TYPE) {
       warnings.push(
         ignoredPropsWarning(

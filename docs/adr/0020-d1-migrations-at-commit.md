@@ -28,4 +28,6 @@ A Worker's D1 database needs its schema before the code that reads it serves, an
 - Between the Nodes adopting the new Deployment and the migrations finishing, the new code serves against the old schema for a moment; a failure then rolls it back.
 - A daemon crash between the record and the migrations leaves the new Commit recorded with its migrations unapplied and no `migrationError`; the next Commit applies them.
 - A Commit whose Nodes don't all serve its Version within the convergence timeout never attempts its migrations: it fails, stays recorded and served, and sets `migrationError` saying its migrations were not applied, until a Commit's migrations succeed.
+- celld records each migration by its file name, so renaming an applied file applies it again under its new name; a stack never renames one. (Alchemy's own provider keeps a renamed file's row; an Organism doesn't.)
+- The Alchemy provider's plan can't compare migrations whose directory, table or database name waits on another resource; the Worker's reconcile reads them from the Database's recorded attributes, and organismd's Commit refuses a conflict between Workers then.
 - celld retries no migration whose answer it didn't get, so a timed-out file may or may not have applied; its tracking table says which.

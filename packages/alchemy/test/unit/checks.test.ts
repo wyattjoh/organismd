@@ -1252,6 +1252,36 @@ describe("plan warnings for props an Organism ignores", () => {
     Props: { main: "./worker.ts", ...Props },
   });
 
+  test("warns about a D1 database with migrations no Worker binds", async () => {
+    const migrations = mkdtempSync(path.join(tmpdir(), "organism-d1-unbound-"));
+    try {
+      writeFileSync(path.join(migrations, "0001_init.sql"), "SELECT 1;");
+      const db = { Type: "Cloudflare.D1Database", id: "Unbound", Props: { migrations } };
+      const bound = { Type: "Cloudflare.D1Database", id: "BoundDb", Props: { migrations } };
+      const warnings = await warningsOf([named("Binder", {}), db, bound], {
+        Binder: [
+          {
+            sid: "BoundDb",
+            data: {
+              bindings: [
+                {
+                  type: "d1",
+                  name: "DB",
+                  databaseId: new Output.PropExpr(Output.of(resource(bound) as any), "databaseId"),
+                },
+              ],
+            },
+          },
+        ],
+      });
+      expect(warnings).toEqual([
+        "Organism: D1 database Unbound has `migrations` but no Worker binds it, so nothing applies them; organismd applies a database's migrations when it Commits an App whose Worker binds the database",
+      ]);
+    } finally {
+      rmSync(migrations, { recursive: true, force: true });
+    }
+  });
+
   test("warns once for a Worker's Cloudflare-only props, naming each", async () => {
     expect(
       await warningsOf([
@@ -1470,6 +1500,26 @@ describe("refuseUnsupported for D1 migrations", () => {
         Helper: [binds(db)],
       }),
     ).toBeUndefined();
+  });
+
+  test("bounds the numeric prefix as organismd does", async () => {
+    const largest = dir("largest", { "18446744073709551615_init.sql": "SELECT 1;" });
+    expect(await sweep([database("Db", { migrations: largest })])).toBeUndefined();
+    const huge = dir("huge", { "18446744073709551616_init.sql": "SELECT 1;" });
+    expect(await sweep([database("Db", { migrations: huge })])).toContain(
+      'migration "18446744073709551616_init.sql" has a numeric prefix that does not fit',
+    );
+  });
+
+  test("skips migrations whose directory or table waits on another resource", async () => {
+    for (const migrations of [{ dir: pending }, { dir: v1, table: pending }, { out: pending }]) {
+      expect(
+        await oneApp(
+          database("Db", { name: "shared", migrations }),
+          database("Other", { name: "shared", migrations: v2 }),
+        ),
+      ).toBeUndefined();
+    }
   });
 
   test("keeps refusing `importFiles` and `clone`", async () => {
