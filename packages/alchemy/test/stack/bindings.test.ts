@@ -2,7 +2,6 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   DEPLOY_TIMEOUT,
   fixture,
-  api,
   appFor,
   expectSuccess,
   keys,
@@ -74,40 +73,6 @@ describe("a Worker using the stock data bindings", () => {
     },
     DEPLOY_TIMEOUT,
   );
-
-  for (const [what, worker, message] of [
-    [
-      "renaming",
-      bindingsWorker.replaceAll("Counter", "Tally"),
-      "Durable Object class Counter would be deleted or renamed",
-    ],
-    [
-      "deleting",
-      bindingsWorker
-        .replace("const counters = yield* Counter;", "")
-        .replace(/"\/do": Effect\.gen\(function\* \(\) \{[\s\S]*?\}\),\n/, ""),
-      "Durable Object class Counter would be deleted or renamed",
-    ],
-  ] as const) {
-    test(
-      `refuses ${what} a Durable Object class at plan time`,
-      async () => {
-        shop.write("worker.ts", worker);
-        try {
-          const artifacts = await keys("_organism/artifacts");
-          const before = (await api("GET", `/apps/${name}`)).body;
-          const run = await shop.plan();
-          expect(run.exitCode).not.toBe(0);
-          expect(run.output).toContain(message);
-          expect((await api("GET", `/apps/${name}`)).body.version).toBe(before.version);
-          expect(await keys("_organism/artifacts")).toEqual(artifacts);
-        } finally {
-          shop.write("worker.ts", bindingsWorker);
-        }
-      },
-      DEPLOY_TIMEOUT,
-    );
-  }
 });
 
 test(

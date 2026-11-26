@@ -151,6 +151,16 @@ export type OwnApp = OrganismAttributes & {
    * known to be in it.
    */
   members?: string[] | undefined;
+  /**
+   * The Durable Object classes the Worker no longer hosts, whose objects
+   * stay in the App's Prefix; hosting one again serves them again.
+   */
+  retiredClasses?: string[] | undefined;
+  /**
+   * The class each of the Worker's Durable Object bindings held as it last
+   * deployed, so a new `className` under one reads as the rename it is.
+   */
+  classBindings?: Record<string, string> | undefined;
 };
 
 /**

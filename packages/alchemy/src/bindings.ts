@@ -221,12 +221,18 @@ export const hostedClasses = (rows: readonly BindingRow[], script: string | unde
  *
  * @param rows - The Worker's binding data.
  * @param options - `script` is the Worker's script name, when known;
- *   `previousClasses` are the Durable Object classes it hosted before.
+ *   `previousClasses` are the Durable Object classes it hosted before, and
+ *   `previousBindings` the class each of its Durable Object bindings held
+ *   then, when it recorded them.
  * @returns The first refusal, naming the binding or class.
  */
 export const refusalOf = (
   rows: readonly BindingRow[],
-  options: { script: string | undefined; previousClasses: readonly string[] },
+  options: {
+    script: string | undefined;
+    previousClasses: readonly string[];
+    previousBindings?: Readonly<Record<string, string>> | undefined;
+  },
 ): string | undefined => {
   for (const { sid, data } of rows) {
     for (const [key, value] of Object.entries(data ?? {})) {
@@ -329,12 +335,60 @@ export const refusalOf = (
     }
     settingsByClass.set(String(className), { sid, hash });
   }
-  const removed = options.previousClasses.filter((className) => !current.has(className));
-  if (removed.length > 0) {
-    return `Durable Object class ${removed.join(", ")} would be deleted or renamed, which an Organism does not support; keep binding it`;
+  // A class left out is retired, its objects kept (`retiredClasses`), but
+  // celld can't carry them over to a class that takes its place, as Alchemy
+  // reads `renamedFrom` or a new `className` under the same binding.
+  const removed = new Set(options.previousClasses.filter((className) => !current.has(className)));
+  const before = new Set(options.previousClasses);
+  for (const item of itemsOf(rows)) {
+    if (item.type !== "durable_object_namespace" || !isHosted(item, options.script)) {
+      continue;
+    }
+    const className = String(item.className ?? item.name);
+    const held =
+      options.previousBindings === undefined
+        ? removed.has(item.name)
+          ? item.name
+          : undefined
+        : options.previousBindings[item.name];
+    const from = [item.renamedFrom, held].find(
+      (name): name is string => typeof name === "string" && removed.has(name),
+    );
+    if (from !== undefined && from !== className && !before.has(className)) {
+      return `Durable Object class ${from} would be renamed to ${className}, which an Organism does not support; keep the class's name, or bind ${className} as a new class beside it`;
+    }
   }
   return undefined;
 };
+
+/**
+ * The Durable Object classes a Worker has retired: those it hosted before or
+ * had retired, and hosts no longer. celld leaves their objects in the App's
+ * Prefix, so hosting one again under the same script serves them again.
+ *
+ * @param previous - The classes the Worker hosted before.
+ * @param retired - The classes it had retired before.
+ * @param current - The classes it hosts now.
+ * @returns The retired classes, sorted.
+ */
+export const retiredClasses = (
+  previous: readonly string[],
+  retired: readonly string[],
+  current: readonly string[],
+) => [...new Set([...previous, ...retired])].filter((name) => !current.includes(name)).sort();
+
+/**
+ * The Durable Object binding names a Worker hosts, each with its class.
+ *
+ * @param rows - The Worker's binding data.
+ * @param script - The Worker's script name.
+ */
+export const hostedBindings = (rows: readonly BindingRow[], script: string | undefined) =>
+  Object.fromEntries(
+    itemsOf(rows)
+      .filter((item) => item.type === "durable_object_namespace" && isHosted(item, script))
+      .map((item) => [item.name, String(item.className ?? item.name)]),
+  );
 
 /**
  * One binding in the shape celld's `wrangler.json` section for its type

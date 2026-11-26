@@ -262,16 +262,52 @@ describe("refusalOf", () => {
     });
   }
 
-  test("refuses deleting or renaming a Durable Object class", () => {
-    const renamed = row("Tally", {
-      type: "durable_object_namespace",
-      name: "Tally",
-      className: "Tally",
+  const hosted = (name: string, className: string, more: Record<string, unknown> = {}) =>
+    row(name, { type: "durable_object_namespace", name, className, ...more });
+
+  test("allows retiring a Durable Object class, leaving it out of celld's config", () => {
+    const tally = [hosted("Tally", "Tally")];
+    expect(refusal(tally, ["Counter"])).toBeUndefined();
+    expect(refusal([], ["Counter"])).toBeUndefined();
+    expect(bindingConfig(tally, "shop")).toEqual({
+      durable_objects: { bindings: [{ name: "Tally", class_name: "Tally" }] },
+      migrations: [{ tag: "class:Tally", new_sqlite_classes: ["Tally"] }],
     });
-    expect(refusal([renamed], ["Counter"])).toContain(
-      "Durable Object class Counter would be deleted or renamed",
+  });
+
+  test("refuses renaming a Durable Object class", () => {
+    const message =
+      "Durable Object class Counter would be renamed to Tally, which an Organism does not support";
+    // `renamedFrom` names the class the Worker hosted before.
+    expect(refusal([hosted("Tally", "Tally", { renamedFrom: "Counter" })], ["Counter"])).toContain(
+      message,
     );
-    expect(refusal([], ["Counter"])).toContain("Durable Object class Counter");
+    // A new `className` under the binding that held the class before.
+    expect(refusal([hosted("Counter", "Tally")], ["Counter"])).toContain(message);
+    expect(
+      refusalOf([hosted("Store", "Tally")], {
+        script: "shop",
+        previousClasses: ["Counter"],
+        previousBindings: { Store: "Counter" },
+      }),
+    ).toContain(message);
+  });
+
+  test("leaves an inert `renamedFrom` alone", () => {
+    // The Worker never hosted the old class, or still does.
+    expect(refusal([hosted("Tally", "Tally", { renamedFrom: "Counter" })])).toBeUndefined();
+    expect(
+      refusal(
+        [hosted("Tally", "Tally", { renamedFrom: "Counter" }), hosted("Counter", "Counter")],
+        ["Counter"],
+      ),
+    ).toBeUndefined();
+  });
+
+  test("still refuses transferring a Durable Object class", () => {
+    expect(refusal([hosted("Tally", "Tally", { transferredFrom: ["Other"] })])).toContain(
+      "Durable Object class Tally is transferred from another Worker",
+    );
   });
 
   test("allows env values, which the Entry wrapper delivers", () => {

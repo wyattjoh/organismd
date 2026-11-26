@@ -25,10 +25,13 @@ import {
   bindingConfig,
   consumerEntry,
   containerItemsOf,
+  hostedBindings,
   hostedClasses,
   pendingContainers,
   refusalOf,
+  retiredClasses,
 } from "./bindings.ts";
+import { planWarning } from "./warnings.ts";
 import {
   assetOnlyDeploy,
   type BuildInput,
@@ -109,22 +112,88 @@ const refuseIf = (fqn: string, refusal: string | undefined) =>
 /**
  * Refuses props, binding data or env values an Organism can't deploy, so the
  * plan fails before anything is written, naming the prop, binding, class or
- * value. `previousClasses` are the Durable Object classes the Worker hosted
- * before, none of which may go away.
+ * value, then warns about the Durable Object classes it retires or hosts
+ * again. `output` is what the Worker last deployed, whose classes may be
+ * retired but not renamed.
  */
 const validate = (
   fqn: string,
   props: Props,
   rows: readonly BindingRow[],
   script: string | undefined,
-  previousClasses: readonly string[],
+  output: WorkerAttributes | undefined,
 ) =>
   refuseIf(
     fqn,
     workerPropsRefusal(props) ??
-      refusalOf(rows, { script, previousClasses }) ??
+      refusalOf(rows, { script, ...previousOf(output) }) ??
       envRefusal(workerEnv(props.env, rows, undefined)),
+  ).pipe(Effect.andThen(warnRetirements(fqn, rows, script, output)));
+
+/**
+ * The Durable Object classes and bindings a deployed Worker hosted, as
+ * {@link refusalOf} compares them.
+ */
+const previousOf = (output: WorkerAttributes | undefined) => ({
+  previousClasses: classesOf(output),
+  previousBindings: output?.organism?.classBindings,
+});
+
+/**
+ * Warns, at plan time, about each Durable Object class the Worker stops
+ * hosting, whose objects stay in the App's Prefix, and each retired class it
+ * hosts again, which serves them again.
+ */
+const warnRetirements = (
+  fqn: string,
+  rows: readonly BindingRow[],
+  script: string | undefined,
+  output: WorkerAttributes | undefined,
+) =>
+  Effect.gen(function* () {
+    const current = hostedClasses(rows, script);
+    for (const className of retiredClasses(classesOf(output), [], current)) {
+      yield* planWarning(
+        `Worker ${fqn} retires Durable Object class ${className}; its objects stay in the App's Prefix, and hosting the class again under this Worker serves them again`,
+      );
+    }
+    for (const className of output?.organism?.retiredClasses ?? []) {
+      if (current.includes(className)) {
+        yield* planWarning(
+          `Worker ${fqn} hosts retired Durable Object class ${className} again, serving the objects the App's Prefix kept`,
+        );
+      }
+    }
+  });
+
+/**
+ * The `organism` attribute `attributes` records, with the Durable Object
+ * classes the Worker has retired and the class each binding holds.
+ */
+const withClasses = (
+  attributes: WorkerAttributes,
+  rows: readonly BindingRow[],
+  script: string,
+  output: WorkerAttributes | undefined,
+): WorkerAttributes => {
+  if (attributes.organism === undefined) {
+    return attributes;
+  }
+  const retired = retiredClasses(
+    classesOf(output),
+    output?.organism?.retiredClasses ?? [],
+    hostedClasses(rows, script),
   );
+  const bindings = hostedBindings(rows, script);
+  return {
+    ...attributes,
+    organism: {
+      ...attributes.organism,
+      retiredClasses: retired.length === 0 ? undefined : retired,
+      classBindings: Object.keys(bindings).length === 0 ? undefined : bindings,
+    },
+  };
+};
 
 /**
  * Refuses a Container image that names one of the files organismd
@@ -707,7 +776,7 @@ export const WorkerLive = () =>
         const name = yield* knownScriptName(id, instanceId, props, output);
         // The plan checked these already; nothing unsupported is staged
         // even if a binding changed after planning.
-        yield* validate(fqn, props, rows, name, classesOf(output));
+        yield* validate(fqn, props, rows, name, output);
         yield* refuseIf(
           fqn,
           pinnedNameRefusal(
@@ -789,7 +858,7 @@ export const WorkerLive = () =>
             others,
             previous,
           );
-          return { ...attributes, ...own };
+          return withClasses({ ...attributes, ...own }, rows, name, output);
         }
         const member: Member = {
           id,
@@ -833,7 +902,7 @@ export const WorkerLive = () =>
               );
             }),
         );
-        return { ...attributes, ...deployed.get(fqn)! };
+        return withClasses({ ...attributes, ...deployed.get(fqn)! }, rows, name, output);
       });
       return {
         stables: ["workerId", "workerName", "accountId"],
@@ -874,7 +943,7 @@ export const WorkerLive = () =>
           const props = olds as Props;
           const rows = (stack.bindings[fqn] ?? []) as BindingRow[];
           const script = yield* scriptName(id, instanceId, props, output);
-          yield* validate(fqn, props, rows, script, classesOf(output));
+          yield* validate(fqn, props, rows, script, output);
           yield* validateUrls(fqn, props, rows);
           // A pinned name not resolved yet builds under the physical name,
           // for checking alone; the reconcile builds under the real one.
@@ -916,16 +985,14 @@ export const WorkerLive = () =>
           if (!isResolved(withoutEnvEffects(news as Props))) {
             yield* refuseIf(
               fqn,
-              refusalOf(rows, {
-                script: output?.workerName,
-                previousClasses: classesOf(output),
-              }),
+              refusalOf(rows, { script: output?.workerName, ...previousOf(output) }),
             );
+            yield* warnRetirements(fqn, rows, output?.workerName, output);
             return UPDATE;
           }
           const props = news as Props;
           const script = yield* knownScriptName(id, instanceId, props, output);
-          yield* validate(fqn, props, rows, script, classesOf(output));
+          yield* validate(fqn, props, rows, script, output);
           yield* validateUrls(fqn, props, rows);
           // A Container whose settings aren't known yet changes the Worker
           // once they are.
