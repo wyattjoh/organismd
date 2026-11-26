@@ -19,13 +19,16 @@ RUST_SHARDS=3
 STACKS_SHARDS=3
 RUST_SHARD_1=(commit_secrets registry_lease public stack_lease_apps supervision secret_broker app_management static_assets containers app_cli events harness_smoke state_read_bench)
 RUST_SHARD_2=(tailscale daemon_nodes status remote_api)
-RUST_SHARD_3=(state_service commit_race storage_credentials commit sandbox api_scopes logs)
+RUST_SHARD_3=(state_service commit_race storage_credentials commit sandbox api_scopes logs d1_migrations)
 STACKS_SHARD_1=(
   test/stack/queues.test.ts
   test/stack/state.test.ts
   test/stack/secrets.test.ts
   test/stack/adopt.test.ts
   test/stack/recovery.test.ts
+  test/stack/warnings.test.ts
+  test/stack/retire.test.ts
+  test/stack/d1.test.ts
 )
 STACKS_SHARD_2=(
   test/stack/member-bindings.test.ts
@@ -49,6 +52,8 @@ STACKS_SHARD_3=(
   test/stack/plain.test.ts
   test/stack/roll.test.ts
   test/stack/scopes.test.ts
+  test/stack/workflows.test.ts
+  test/stack/domain.test.ts
 )
 
 contains() {
