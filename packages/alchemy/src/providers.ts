@@ -10,8 +10,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { OrganismAuth } from "./auth.ts";
+import { Backfill, DOMAIN_BACKFILL_MODULE, DomainProviders } from "./domain.ts";
 import { LegacyAppLive, LegacyAppLocal, LegacyAppResource } from "./legacy.ts";
 import {
+  BackfillLive,
   BucketLive,
   ConsumerLive,
   ContainerLive,
@@ -47,6 +49,20 @@ const stockLocal = (
   ).pipe(Layer.provide(stockDual)) as any;
 
 /**
+ * Domain's own backfill provider for local mode, from `@alchemy.run/domain`,
+ * which a stack declaring a backfill has installed: `alchemy dev` backfills
+ * on the model's first call, as it does with Domain's own providers.
+ */
+const domainBackfillLocal = (): Layer.Layer<any, never, any> =>
+  Layer.unwrap(
+    Effect.promise(() => import(DOMAIN_BACKFILL_MODULE)).pipe(
+      Effect.map((module: { BackfillProvider: () => Layer.Layer<any, any, any> }) =>
+        stockLocal(Backfill, module.BackfillProvider()),
+      ),
+    ),
+  );
+
+/**
  * A synthetic Cloudflare environment for the stock local providers, which
  * read it for an account id.
  */
@@ -64,7 +80,10 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
  * Providers that deploy a stack's `Cloudflare.Worker` resources, and the
  * Websites built on them, to an Organism, with identity-only providers for the KV
  * namespaces, D1 databases, Queues, Queue Consumers, R2 buckets, Workflows,
- * and Containers its Workers use. Swap them in for `Cloudflare.providers()`.
+ * and Containers its Workers use, and, under Domain's own collection tag, a
+ * provider for the backfill of `@alchemy.run/domain` models that reports
+ * complete at once. Swap them in for `Cloudflare.providers()` and, in a
+ * stack deploying a Domain model, `DomainCloudflare.providers()` too.
  *
  * Live mode resolves the selected Alchemy profile's Organism credentials,
  * overridden by a complete `ORGANISM_URL` / `ORGANISM_API_TOKEN` pair.
@@ -77,6 +96,21 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
  * @returns The provider layer for `Alchemy.Stack`'s `providers` option.
  */
 export const providers = () =>
+  Layer.mergeAll(cloudflareProviders(), domainProviders()).pipe(
+    Layer.provide(OrganismAuth),
+    // `Cloudflare.Website.StaticSite` runs its build command through a
+    // `Command.Build`, as in Alchemy's own collection.
+    Layer.provideMerge(Command.providers()),
+    // Provider methods run against the stack's context, not this layer's
+    // build context, so the environment must be merged into the output.
+    Layer.provideMerge(PlaceholderCloudflareEnvironment),
+    Layer.orDie,
+  );
+
+/**
+ * The Cloudflare collection of {@link providers}.
+ */
+const cloudflareProviders = () =>
   Layer.effect(
     Cloudflare.Providers,
     Provider.collection([
@@ -134,12 +168,17 @@ export const providers = () =>
         }),
       ),
     ),
-    Layer.provide(OrganismAuth),
-    // `Cloudflare.Website.StaticSite` runs its build command through a
-    // `Command.Build`, as in Alchemy's own collection.
-    Layer.provideMerge(Command.providers()),
-    // Provider methods run against the stack's context, not this layer's
-    // build context, so the environment must be merged into the output.
-    Layer.provideMerge(PlaceholderCloudflareEnvironment),
-    Layer.orDie,
+  );
+
+/**
+ * The Domain collection of {@link providers}, under Domain's own tag.
+ */
+const domainProviders = () =>
+  Layer.effect(DomainProviders, Provider.collection([Backfill])).pipe(
+    Layer.provide(
+      ProviderLayer.dual(Backfill, {
+        live: () => BackfillLive(),
+        local: () => domainBackfillLocal(),
+      }),
+    ),
   );

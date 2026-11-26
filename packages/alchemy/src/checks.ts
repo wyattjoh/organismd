@@ -73,6 +73,7 @@ import {
   tagsPropsRefusal,
 } from "./settings.ts";
 import { domainRefusal, selfUrlLabel, selfUrlNames, selfUrlPropsRefusal } from "./url.ts";
+import { backfillWarnings } from "./domain.ts";
 import { ignoredPropsWarning, planWarning } from "./warnings.ts";
 import {
   crossWorkerWorkflowSweep,
@@ -1088,6 +1089,7 @@ export const refuseUnsupported = Effect.fn(function* () {
     }
   }
   warnings.push(...(yield* workflowRemovalWarnings(stack)));
+  warnings.push(...(yield* backfillWarnings(stack)));
   // A stack an Organism refuses gets its refusal alone.
   for (const warning of warnings) {
     if (warning !== undefined) {

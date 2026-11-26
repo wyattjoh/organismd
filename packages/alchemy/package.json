@@ -30,6 +30,7 @@
     "rolldown": "1.2.16"
   },
   "devDependencies": {
+    "@alchemy.run/domain": "2.0.0-beta.87",
     "@alchemy.run/frontend-frameworks": "2.0.0-beta.87",
     "@cloudflare/containers": "0.3.7",
     "@tanstack/react-router": "1.170.46",

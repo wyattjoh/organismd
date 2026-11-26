@@ -5,7 +5,8 @@
 // no-op; the data goes when the App's Prefix does (ADR 0007). Queue Consumers
 // are identity-only too: the consuming Worker's Artifact carries them, and so
 // are Containers: the Worker hosting a Container's class carries it, and
-// Workflows: the Worker declaring one carries it.
+// Workflows: the Worker declaring one carries it. Domain's backfill reports
+// complete at once (`domain.ts`).
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { generateWorkflowName } from "@alchemy.run/cloudflare/Workflows/WorkflowName";
 import { havePropsChanged, isResolved } from "alchemy/Diff";
@@ -28,6 +29,13 @@ import {
 } from "./checks.ts";
 import * as Client from "./client.ts";
 import { migrationsInput } from "./d1.ts";
+import {
+  Backfill,
+  type BackfillAttrs,
+  type BackfillProps,
+  backfillWarning,
+  sameTargets,
+} from "./domain.ts";
 import { componentsOf } from "./graph.ts";
 import {
   type ContainerProps,
@@ -404,6 +412,55 @@ export const WorkflowLive = () =>
           const props = news as WorkflowProps;
           yield* check(id, props);
           return yield* attributes(id, props, output, bindings);
+        }),
+        delete: () => Effect.void,
+      };
+    }),
+  );
+
+/**
+ * The provider of Domain's backfill. An Organism has no Workflows API for the
+ * deploy to start the model's runs through and wait on, so it calls nothing
+ * and reports the backfill complete at once; the model's first call in each
+ * isolate starts the runs, and the plan warns so (`backfillWarnings`).
+ * Its instance id names the targets, so a new set records a new one.
+ */
+export const BackfillLive = () =>
+  Provider.effect(
+    Backfill,
+    Effect.gen(function* () {
+      const client = yield* Client.fromEnv().pipe(Effect.orDie);
+      return {
+        stables: ["accountId", "workflowName"],
+        read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
+        diff: Effect.fn(function* ({ olds, news }) {
+          yield* refuseUnsupported();
+          if (!isResolved(news)) {
+            return { action: "update" } as const;
+          }
+          const props = news as BackfillProps;
+          if (
+            olds.workflowName !== props.workflowName ||
+            !sameTargets(olds.targets, props.targets)
+          ) {
+            return { action: "update" } as const;
+          }
+          return undefined;
+        }),
+        // A first deploy's plan can't read a backfill whose props wait on its
+        // Worker, so the deploy warns too.
+        reconcile: Effect.fn(function* ({ id, instanceId, news, output }) {
+          const props = news as BackfillProps;
+          if (output === undefined || !sameTargets(output.targets, props.targets)) {
+            yield* planWarning(backfillWarning(id));
+          }
+          return {
+            accountId: yield* client.organismId(),
+            workflowName: props.workflowName,
+            instanceId: `organism:${instanceId}:${[...props.targets].sort().join("|")}`,
+            targets: props.targets,
+            status: "complete",
+          } satisfies BackfillAttrs;
         }),
         delete: () => Effect.void,
       };

@@ -190,6 +190,19 @@ describe("alchemy dev without organismd", () => {
   );
 
   devCase(
+    "runs a Domain model with Domain's own local backfill provider",
+    {
+      "alchemy.run.ts": stackOf(`import Api from "./worker.ts";`, "Api"),
+      "worker.ts": fixture("domain-worker.ts"),
+    },
+    "Api",
+    [
+      ["/add", '"stream":"Counter/a"'],
+      ["/total?stream=Counter%2Fa&version=1", '"sum":1'],
+    ],
+  );
+
+  devCase(
     "serves a Vite SPA",
     {
       ...fixtureFiles("vite-spa"),
