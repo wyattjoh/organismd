@@ -138,6 +138,7 @@ const validate = (
 const previousOf = (output: WorkerAttributes | undefined) => ({
   previousClasses: classesOf(output),
   previousBindings: output?.organism?.classBindings,
+  retiredClasses: output?.organism?.retiredClasses,
 });
 
 /**
@@ -835,6 +836,8 @@ export const WorkerLive = () =>
           secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
         });
         const component = yield* ownComponentOf(fqn);
+        // No App holds this Worker's objects yet, so it records no retired
+        // classes (`withClasses`).
         if (component === undefined) {
           return attributes;
         }

@@ -219,13 +219,16 @@ export const crossWorkerRefusal = (name: string, className: string, host: string
  * @returns The class names of every Durable Object binding to this Worker.
  */
 export const hostedClasses = (rows: readonly BindingRow[], script: string | undefined) =>
-  [
-    ...new Set(
-      itemsOf(rows)
-        .filter((item) => item.type === "durable_object_namespace" && isHosted(item, script))
-        .map((item) => String(item.className ?? item.name)),
-    ),
-  ].sort();
+  [...new Set(hostedItems(rows, script).map(({ className }) => className))].sort();
+
+/**
+ * The Durable Object bindings to classes the Worker hosts, each with its
+ * class.
+ */
+const hostedItems = (rows: readonly BindingRow[], script: string | undefined) =>
+  itemsOf(rows)
+    .filter((item) => item.type === "durable_object_namespace" && isHosted(item, script))
+    .map((item) => ({ item, className: String(item.className ?? item.name) }));
 
 /**
  * The `WorkflowEntrypoint` classes a Worker's Workflow bindings name, sorted.
@@ -251,7 +254,7 @@ export const workflowClasses = (rows: readonly BindingRow[]) =>
  * @param options - `script` is the Worker's script name, when known;
  *   `previousClasses` are the Durable Object classes it hosted before, and
  *   `previousBindings` the class each of its Durable Object bindings held
- *   then, when it recorded them.
+ *   then, when it recorded them, and `retiredClasses` those it had retired.
  * @returns The first refusal, naming the binding or class.
  */
 export const refusalOf = (
@@ -260,6 +263,7 @@ export const refusalOf = (
     script: string | undefined;
     previousClasses: readonly string[];
     previousBindings?: Readonly<Record<string, string>> | undefined;
+    retiredClasses?: readonly string[] | undefined;
   },
 ): string | undefined => {
   for (const { sid, data } of rows) {
@@ -382,20 +386,12 @@ export const refusalOf = (
   // A class left out is retired, its objects kept (`retiredClasses`), but
   // celld can't carry them over to a class that takes its place, as Alchemy
   // reads `renamedFrom` or a new `className` under the same binding.
-  const removed = new Set(options.previousClasses.filter((className) => !current.has(className)));
-  const before = new Set(options.previousClasses);
-  for (const item of itemsOf(rows)) {
-    if (item.type !== "durable_object_namespace" || !isHosted(item, options.script)) {
-      continue;
-    }
-    const className = String(item.className ?? item.name);
-    const held =
-      options.previousBindings === undefined
-        ? removed.has(item.name)
-          ? item.name
-          : undefined
-        : options.previousBindings[item.name];
-    const from = [item.renamedFrom, held].find(
+  // A class retired earlier keeps its objects too, so taking it over is a
+  // rename, and hosting it again is not.
+  const before = new Set([...options.previousClasses, ...(options.retiredClasses ?? [])]);
+  const removed = new Set([...before].filter((className) => !current.has(className)));
+  for (const { item, className } of hostedItems(rows, options.script)) {
+    const from = [item.renamedFrom, heldBy(item.name, removed, options.previousBindings)].find(
       (name): name is string => typeof name === "string" && removed.has(name),
     );
     if (from !== undefined && from !== className && !before.has(className)) {
@@ -403,6 +399,24 @@ export const refusalOf = (
     }
   }
   return undefined;
+};
+
+/**
+ * The class the binding `name` held as the Worker last deployed. State
+ * recorded before `classBindings` has no such map, so a binding is taken to
+ * have held a removed class of its own name; a new `className` under a
+ * binding named otherwise passes once, as a retirement beside a new class,
+ * and the deploy records the map from then on.
+ */
+const heldBy = (
+  name: string,
+  removed: ReadonlySet<string>,
+  previousBindings: Readonly<Record<string, string>> | undefined,
+) => {
+  if (previousBindings !== undefined) {
+    return previousBindings[name];
+  }
+  return removed.has(name) ? name : undefined;
 };
 
 /**
@@ -429,9 +443,7 @@ export const retiredClasses = (
  */
 export const hostedBindings = (rows: readonly BindingRow[], script: string | undefined) =>
   Object.fromEntries(
-    itemsOf(rows)
-      .filter((item) => item.type === "durable_object_namespace" && isHosted(item, script))
-      .map((item) => [item.name, String(item.className ?? item.name)]),
+    hostedItems(rows, script).map(({ item, className }) => [item.name, className]),
   );
 
 /**

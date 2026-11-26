@@ -293,6 +293,27 @@ describe("refusalOf", () => {
     ).toContain(message);
   });
 
+  test("refuses renaming a class an earlier deploy retired", () => {
+    expect(
+      refusalOf([hosted("Tally", "Tally", { renamedFrom: "Counter" })], {
+        script: "shop",
+        previousClasses: [],
+        retiredClasses: ["Counter"],
+      }),
+    ).toContain("Durable Object class Counter would be renamed to Tally");
+  });
+
+  test("hosts a retired class again under a binding that held another class", () => {
+    expect(
+      refusalOf([hosted("Store", "Counter")], {
+        script: "shop",
+        previousClasses: ["Tally"],
+        previousBindings: { Store: "Tally" },
+        retiredClasses: ["Counter"],
+      }),
+    ).toBeUndefined();
+  });
+
   test("leaves an inert `renamedFrom` alone", () => {
     // The Worker never hosted the old class, or still does.
     expect(refusal([hosted("Tally", "Tally", { renamedFrom: "Counter" })])).toBeUndefined();

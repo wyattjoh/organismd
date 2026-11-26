@@ -75,9 +75,8 @@ describe("retiring a Durable Object class", () => {
       expectSuccess("alchemy deploy", deploy);
       expect(deploy.output).toContain(RETIRED);
       expect((await api("GET", `/apps/${name}`)).body.version).not.toBe(before);
+      // The next test proves the objects stayed, by serving them again.
       expect(await serve(shop.stage, "/")).toEqual({ status: 200, body: "no counter" });
-      // The retired class's objects stay in the App's Prefix.
-      expect(await keys(name)).not.toBeEmpty();
     },
     DEPLOY_TIMEOUT,
   );
