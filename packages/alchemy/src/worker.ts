@@ -27,6 +27,7 @@ import {
   containerItemsOf,
   hostedBindings,
   hostedClasses,
+  workflowClasses,
   pendingContainers,
   refusalOf,
   retiredClasses,
@@ -319,9 +320,13 @@ const build = Effect.fn(function* (
     source: props.source,
     env: website ? websiteEnvOf(props, env) : undefined,
     external,
-    // An ordinary Worker exports the classes it binds; an Effect-native
-    // Worker's come from the entry Alchemy generates for its `exports`.
-    durableObjects: external ? hostedClasses(bindings, undefined) : [],
+    // An ordinary Worker exports the classes it binds, its Workflows'
+    // included, so the Entry wrapper gives a Workflow its env view too; an
+    // Effect-native Worker's come from the entry Alchemy generates for its
+    // `exports`.
+    durableObjects: external
+      ? [...new Set([...hostedClasses(bindings, undefined), ...workflowClasses(bindings)])].sort()
+      : [],
     wrap: needsWrapper(env),
     compatibility: compatibility(props.compatibility, external),
     crons,

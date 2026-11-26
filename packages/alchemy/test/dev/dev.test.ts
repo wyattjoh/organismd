@@ -166,6 +166,26 @@ describe("alchemy dev without organismd", () => {
   );
 
   devCase(
+    "runs an ordinary Worker's Workflow on the stock local provider",
+    {
+      "alchemy.run.ts": stackOf(
+        `export const Api = Cloudflare.Worker("Api", {
+  main: "./worker.ts",
+  compatibility: { date: "2026-09-01" },
+  env: { FLOW: Cloudflare.Workflow("Flow", { className: "Flow" }) },
+});`,
+        "Api",
+      ),
+      "worker.ts": fixture("workflow-worker.ts"),
+    },
+    "Api",
+    [
+      ["/start?id=local", "local"],
+      ["/status?id=local", '"status"'],
+    ],
+  );
+
+  devCase(
     "serves a Vite SPA",
     {
       ...fixtureFiles("vite-spa"),

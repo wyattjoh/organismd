@@ -66,6 +66,12 @@ import {
 } from "./settings.ts";
 import { domainRefusal, selfUrlLabel, selfUrlNames, selfUrlPropsRefusal } from "./url.ts";
 import { ignoredPropsWarning, planWarning } from "./warnings.ts";
+import {
+  crossWorkerWorkflowSweep,
+  WORKFLOW_TYPE,
+  workflowPropsRefusal,
+  workflowRemovalWarnings,
+} from "./workflows.ts";
 
 /**
  * A Worker that uses something an Organism can't deploy.
@@ -276,14 +282,6 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
     props.workersDev.previewsEnabled === true
   ) {
     return "`workersDev.previewsEnabled` is not supported by an Organism";
-  }
-  // Besides its Durable Object classes, an Effect-native Worker exports its
-  // own handlers as `default`.
-  const workflow = Object.entries(props.exports ?? {}).find(([, value]) =>
-    Cloudflare.isWorkflowExport(value),
-  );
-  if (workflow !== undefined) {
-    return `Workflow ${workflow[0]} is not supported`;
   }
   if (Object.hasOwn(props.exports ?? {}, SCHEDULED_ENTRYPOINT)) {
     return `export ${SCHEDULED_ENTRYPOINT} takes a name organism reserves for the entrypoint its App's router fires crons through; rename it`;
@@ -897,6 +895,7 @@ const workerRefusal = Effect.fn(function* (
     selfUrlPropsRefusal(selfUrls, props as Cloudflare.WorkerProps) ??
     containerClassRefusal(stack, fqn) ??
     crossWorkerClassRefusal(stack, fqn) ??
+    crossWorkerWorkflowSweep(stack, fqn) ??
     serviceTargetRefusal(stack, fqn) ??
     (yield* containerImagesRefusal(stack, fqn, props)) ??
     refusalOf(rows, {
@@ -917,6 +916,9 @@ const resourceRefusal = (
 ): string | undefined => {
   if (resource.Type === CONTAINER_TYPE) {
     return labelled(`Container ${resource.LogicalId}`, containerRefusal(props as ContainerProps));
+  }
+  if (resource.Type === WORKFLOW_TYPE) {
+    return labelled(`Workflow ${resource.LogicalId}`, workflowPropsRefusal(props));
   }
   const check = DATA_CHECKS[resource.Type];
   if (check === undefined) {
@@ -984,6 +986,7 @@ export const refuseUnsupported = Effect.fn(function* () {
       );
     }
   }
+  warnings.push(...(yield* workflowRemovalWarnings(stack)));
   // A stack an Organism refuses gets its refusal alone.
   for (const warning of warnings) {
     if (warning !== undefined) {

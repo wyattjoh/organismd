@@ -18,6 +18,7 @@ import {
   DatabaseLive,
   NamespaceLive,
   QueueLive,
+  WorkflowLive,
 } from "./resources.ts";
 import { WorkerLive } from "./worker.ts";
 
@@ -62,8 +63,8 @@ const PlaceholderCloudflareEnvironment = Layer.succeed(
 /**
  * Providers that deploy a stack's `Cloudflare.Worker` resources, and the
  * Websites built on them, to an Organism, with identity-only providers for the KV
- * namespaces, D1 databases, Queues, Queue Consumers, R2 buckets, and
- * Containers its Workers use. Swap them in for `Cloudflare.providers()`.
+ * namespaces, D1 databases, Queues, Queue Consumers, R2 buckets, Workflows,
+ * and Containers its Workers use. Swap them in for `Cloudflare.providers()`.
  *
  * Live mode resolves the selected Alchemy profile's Organism credentials,
  * overridden by a complete `ORGANISM_URL` / `ORGANISM_API_TOKEN` pair.
@@ -85,6 +86,7 @@ export const providers = () =>
       Cloudflare.Queues.Queue,
       Cloudflare.Queues.Consumer,
       Cloudflare.R2.Bucket,
+      Cloudflare.WorkflowResource,
       // The Container's resource registers through its platform, as in
       // Alchemy's own collection.
       Cloudflare.ContainerPlatform,
@@ -117,6 +119,10 @@ export const providers = () =>
         ProviderLayer.dual(Cloudflare.R2.Bucket, {
           live: () => BucketLive(),
           local: () => stockLocal(Cloudflare.R2.Bucket, Cloudflare.R2.BucketProvider()),
+        }),
+        ProviderLayer.dual(Cloudflare.WorkflowResource, {
+          live: () => WorkflowLive(),
+          local: () => stockLocal(Cloudflare.WorkflowResource, Cloudflare.WorkflowProvider()),
         }),
         ProviderLayer.dual(Cloudflare.Container, {
           live: () => ContainerLive(),

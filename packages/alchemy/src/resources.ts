@@ -4,9 +4,11 @@
 // creating one writes nothing, its id is its name, and deleting it is a
 // no-op; the data goes when the App's Prefix does (ADR 0007). Queue Consumers
 // are identity-only too: the consuming Worker's Artifact carries them, and so
-// are Containers: the Worker hosting a Container's class carries it.
+// are Containers: the Worker hosting a Container's class carries it, and
+// Workflows: the Worker declaring one carries it.
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import { isResolved } from "alchemy/Diff";
+import { generateWorkflowName } from "@alchemy.run/cloudflare/Workflows/WorkflowName";
+import { havePropsChanged, isResolved } from "alchemy/Diff";
 import { createPhysicalName } from "alchemy/PhysicalName";
 import * as Provider from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
@@ -34,6 +36,7 @@ import {
   provisionalSettings,
 } from "./containers.ts";
 import { planWarning } from "./warnings.ts";
+import { workflowPropsRefusal, workflowRemovalWarning } from "./workflows.ts";
 
 /**
  * How one data resource type maps onto an Organism.
@@ -296,6 +299,96 @@ export const ConsumerLive = () =>
             deadLetterQueue: props.deadLetterQueue,
             settings: props.settings,
           };
+        }),
+        delete: () => Effect.void,
+      };
+    }),
+  );
+
+type WorkflowProps = Cloudflare.WorkflowResourceProps;
+type WorkflowAttributes = Cloudflare.WorkflowResourceAttrs;
+
+/**
+ * The Workflow provider. celld runs a Workflow in the Worker that
+ * declares it, so the Worker provider puts each Workflow binding in its
+ * Worker's Artifact and the Workflow itself writes nothing; its instances
+ * live in the App's Prefix. Its host is its `scriptName`, or, for a pinned
+ * `workflowName`, the Worker its binding data names, as in Alchemy's own
+ * provider, whose name it derives the same way. Deleting one is a no-op; the
+ * Worker's next Commit leaves it out.
+ */
+export const WorkflowLive = () =>
+  Provider.effect(
+    Cloudflare.WorkflowResource,
+    Effect.gen(function* () {
+      const client = yield* Client.fromEnv().pipe(Effect.orDie);
+      const refuse = (id: string, message: string) =>
+        Effect.fail(
+          new UnsupportedResourceError({ message: `Organism: Workflow ${id}: ${message}` }),
+        );
+      const check = (id: string, props: WorkflowProps) => {
+        const refusal = workflowPropsRefusal(props as unknown as Record<string, unknown>);
+        return refusal === undefined ? Effect.void : refuse(id, refusal);
+      };
+      const attributes = Effect.fn(function* (
+        id: string,
+        props: WorkflowProps,
+        output: WorkflowAttributes | undefined,
+        bindings: readonly { data?: { scriptName?: string } }[],
+      ) {
+        const scripts = [
+          ...new Set(
+            [props.scriptName, ...bindings.map((binding) => binding.data?.scriptName)].filter(
+              (name) => name !== undefined,
+            ),
+          ),
+        ];
+        if (scripts.length !== 1) {
+          return yield* refuse(id, "a Workflow needs exactly one hosting Worker");
+        }
+        const scriptName = scripts[0]!;
+        const workflowName =
+          props.workflowName ??
+          output?.workflowName ??
+          (yield* generateWorkflowName(scriptName, props.className));
+        return {
+          workflowId: workflowName,
+          workflowName,
+          className: props.className,
+          scriptName,
+          accountId: yield* client.organismId(),
+          schedules: [],
+          jurisdiction: undefined,
+        } satisfies WorkflowAttributes;
+      });
+      return {
+        stables: ["workflowId", "workflowName", "accountId"],
+        read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
+        diff: Effect.fn(function* ({ id, news, output, oldBindings, newBindings }) {
+          yield* refuseUnsupported();
+          if (!isResolved(news)) {
+            return undefined;
+          }
+          const props = news as WorkflowProps;
+          yield* check(id, props);
+          // A new name is a new Workflow; the old one's instances stay behind.
+          if (
+            output !== undefined &&
+            typeof props.workflowName === "string" &&
+            props.workflowName !== output.workflowName
+          ) {
+            yield* planWarning(workflowRemovalWarning(id, output.workflowName, output.scriptName));
+            return { action: "replace" } as const;
+          }
+          if (!isResolved(newBindings) || havePropsChanged(oldBindings, newBindings)) {
+            return { action: "update" } as const;
+          }
+          return undefined;
+        }),
+        reconcile: Effect.fn(function* ({ id, news, output, bindings }) {
+          const props = news as WorkflowProps;
+          yield* check(id, props);
+          return yield* attributes(id, props, output, bindings as any);
         }),
         delete: () => Effect.void,
       };

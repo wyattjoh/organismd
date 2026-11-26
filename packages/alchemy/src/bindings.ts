@@ -125,6 +125,19 @@ const bindingNameRefusal = (type: string, name: string) => {
 };
 
 /**
+ * The refusal for a Workflow binding `name` whose class `className` is
+ * hosted by the Worker `host`, naming the workaround. celld runs a Workflow
+ * only in the Worker that declares it.
+ *
+ * @param name - The binding's name.
+ * @param className - The bound `WorkflowEntrypoint` class.
+ * @param host - The Worker hosting the class, as the message names it.
+ * @returns The refusal.
+ */
+export const crossWorkerWorkflowRefusal = (name: string, className: string, host: string) =>
+  `Workflow binding ${name} reaches Workflow class ${className} on another Worker (${host}), which an Organism does not support; celld runs a Workflow only in the Worker that declares it, so expose RPC methods on ${host} that use it and call them through \`bindWorker\``;
+
+/**
  * One container-backed class in a row's `containers`, as Alchemy's
  * Container binding records it: the class, and the bound Container's
  * `hash.image`, which carries its settings.
@@ -215,6 +228,21 @@ export const hostedClasses = (rows: readonly BindingRow[], script: string | unde
   ].sort();
 
 /**
+ * The `WorkflowEntrypoint` classes a Worker's Workflow bindings name, sorted.
+ *
+ * @param rows - The Worker's binding data.
+ * @returns The class names.
+ */
+export const workflowClasses = (rows: readonly BindingRow[]) =>
+  [
+    ...new Set(
+      itemsOf(rows)
+        .filter((item) => item.type === "workflow")
+        .map((item) => String(item.className ?? item.name)),
+    ),
+  ].sort();
+
+/**
  * Why an Organism can't deploy the Worker's binding data, or `undefined` when
  * it can. Values that aren't resolved yet, such as the ids of resources a
  * plan creates, are skipped; everything else is checked.
@@ -279,7 +307,8 @@ export const refusalOf = (
       type !== "self_url" &&
       !DATA_BINDING_TYPES.has(type) &&
       !ENV_BINDING_TYPES.has(type) &&
-      type !== "durable_object_namespace"
+      type !== "durable_object_namespace" &&
+      type !== "workflow"
     ) {
       return `binding ${name} has type \`${type}\`, which an Organism does not support`;
     }
@@ -292,6 +321,21 @@ export const refusalOf = (
       if (known(jurisdiction) && jurisdiction !== undefined && jurisdiction !== "default") {
         return `R2 binding ${name} sets jurisdiction ${JSON.stringify(jurisdiction)}, which celld does not have`;
       }
+    }
+    // A Workflow runs in the Worker that declares it: Alchemy records no
+    // `scriptName` for one this Worker hosts.
+    if (
+      type === "workflow" &&
+      known(item.scriptName) &&
+      item.scriptName !== undefined &&
+      options.script !== undefined &&
+      item.scriptName !== options.script
+    ) {
+      return crossWorkerWorkflowRefusal(
+        name,
+        String(item.className ?? name),
+        String(item.scriptName),
+      );
     }
     if (type === "durable_object_namespace") {
       const className = String(item.className ?? name);
@@ -408,6 +452,13 @@ const celldEntry = (item: Item): Record<string, unknown> => {
       return { binding: item.name, queue: item.queueName };
     case "durable_object_namespace":
       return { name: item.name, class_name: item.className ?? item.name };
+    // `script_name` is the declaring Worker's, which `bindingConfig` adds.
+    case "workflow":
+      return {
+        name: item.workflowName,
+        binding: item.name,
+        class_name: item.className ?? item.name,
+      };
     case "service":
       return {
         binding: item.name,
@@ -466,8 +517,8 @@ const containerEntries = (rows: readonly BindingRow[]) => {
 /**
  * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
  * databases, R2 buckets, Queue producers and consumers, service bindings to
- * the App's other Workers, Dynamic Worker loaders, and the
- * Durable Object namespaces it hosts, each of whose classes a migration
+ * the App's other Workers, Dynamic Worker loaders, the Workflows it hosts,
+ * and the Durable Object namespaces it hosts, each of whose classes a migration
  * creates as SQLite-backed, and the containers those classes run. Assumes {@link refusalOf} found nothing and every
  * value is resolved.
  *
@@ -506,6 +557,9 @@ export const bindingConfig = (
     durable_objects: durableObjects.length > 0 ? { bindings: durableObjects } : undefined,
     services: entries("service"),
     worker_loaders: entries("worker_loader"),
+    // celld keeps a Workflow's instances as cells of a hidden class of this
+    // script, so each one is hosted here.
+    workflows: entries("workflow").map((entry) => ({ ...entry, script_name: script })),
     containers: containerEntries(rows),
     // celld keeps no migration history of its own, so each class gets the
     // step that creates it, every time.
