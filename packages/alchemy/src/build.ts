@@ -21,6 +21,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as rolldown from "rolldown";
 import type { Artifact, AssetEntry } from "./client.ts";
+import { type D1Migrations, withMigrations } from "./d1.ts";
 import { isScriptName } from "./name.ts";
 import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 
@@ -1016,7 +1017,14 @@ const digestOf = (artifact: Artifact, source?: string) =>
   createHash("sha256")
     .update(
       JSON.stringify(
-        source === undefined ? artifact : [source, { ...artifact.config, assets: undefined }],
+        source === undefined
+          ? artifact
+          : [
+              source,
+              { ...artifact.config, assets: undefined },
+              // Left out without migrations, so such a digest is unchanged.
+              ...(artifact.d1Migrations === undefined ? [] : [artifact.d1Migrations]),
+            ],
       ),
     )
     .digest("hex");
@@ -1067,6 +1075,24 @@ export const withConfig = (built: Built, config: Record<string, unknown>): Built
     config: { ...built.artifact.config, ...config },
   };
   return { ...built, artifact, digest: digestOf(artifact, built.source) };
+};
+
+/**
+ * The built Worker with the migrations of the D1 databases it binds
+ * (`d1.ts`), whose files change the Worker's digest.
+ *
+ * @param built - A built Worker, its bindings in its config.
+ * @param databases - The migrations of its databases, by database name.
+ * @returns The Worker with its migrations and its new digest.
+ */
+export const withD1Migrations = (
+  built: Built,
+  databases: ReadonlyMap<string, D1Migrations>,
+): Built => {
+  const artifact = withMigrations(built.artifact, databases);
+  return artifact === built.artifact
+    ? built
+    : { ...built, artifact, digest: digestOf(artifact, built.source) };
 };
 
 /**

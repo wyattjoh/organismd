@@ -31,6 +31,7 @@ import {
   pendingContainers,
   refusalOf,
   retiredClasses,
+  UNRESOLVED,
 } from "./bindings.ts";
 import { planWarning } from "./warnings.ts";
 import {
@@ -44,6 +45,7 @@ import {
   sourceInputHash,
   withAssets,
   withConfig,
+  withD1Migrations,
   withSource,
 } from "./build.ts";
 import {
@@ -72,7 +74,14 @@ import {
   refuseForeignApp,
   type Root,
 } from "./component.ts";
-import { componentOf, readRecordedWorkers, recordedAppsOf, recordedWorkersOf } from "./graph.ts";
+import { workerMigrations } from "./d1.ts";
+import {
+  componentOf,
+  propsOf,
+  readRecordedWorkers,
+  recordedAppsOf,
+  recordedWorkersOf,
+} from "./graph.ts";
 import { legacyPrimaryAlias } from "./legacy.ts";
 import { defaultScriptName } from "./name.ts";
 import { tagsRefusal } from "./settings.ts";
@@ -616,6 +625,28 @@ export const consumersWithin = (fqn: string, script: string, within: Duration.In
   );
 
 /**
+ * The migrations of the D1 databases the Worker `fqn` binds, by database
+ * name (`d1.ts`). A database's `migrations` that wait on another resource
+ * are read from what Alchemy recorded for it, which it reconciled first.
+ */
+const d1MigrationsFor = Effect.fn(function* (fqn: string, rows: readonly BindingRow[]) {
+  const stack = yield* Stack;
+  const migrations = yield* workerMigrations(stack, fqn, rows, (resource) =>
+    Effect.gen(function* () {
+      const value = yield* resolveKnown(propsOf(resource).migrations);
+      if (value !== UNRESOLVED) {
+        return value;
+      }
+      const attributes = yield* recorded(resource.FQN);
+      return typeof attributes?.migrationsDir === "string"
+        ? { dir: attributes.migrationsDir, table: attributes.migrationsTable }
+        : undefined;
+    }).pipe(Effect.orDie),
+  ).pipe(Effect.catch((refusal) => refuse(fqn, refusal)));
+  return migrations;
+});
+
+/**
  * The Worker built with its translated bindings, Queue Consumers, env
  * vars (each `Worker.URL` holding `selfUrl`), and static assets, which are
  * read afresh each time. Its digest covers its secrets too, which the
@@ -633,10 +664,13 @@ const buildWithBindings = Effect.fn(function* (
   planned = false,
 ) {
   const env = workerEnv(props.env, rows, selfUrl);
-  const configured = withConfig(yield* build(fqn, props, rows, script, selfUrl, planned), {
-    ...bindingConfig(rows, script, consumers),
-    ...envConfig(env),
-  });
+  const configured = withD1Migrations(
+    withConfig(yield* build(fqn, props, rows, script, selfUrl, planned), {
+      ...bindingConfig(rows, script, consumers),
+      ...envConfig(env),
+    }),
+    yield* d1MigrationsFor(fqn, rows),
+  );
   const site: SiteAssets | undefined = yield* siteOf(props, configured);
   const built = site === undefined ? configured : withAssets(configured, site);
   // Keyed for the stack and stage, so the digest Alchemy records reveals

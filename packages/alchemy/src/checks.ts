@@ -42,6 +42,7 @@ import {
   NODE_HEADROOM_MB,
   neededMemoryMb,
 } from "./containers.ts";
+import { databasesOf, migrationsInput, migrationsKey, readMigrations, tableRefusal } from "./d1.ts";
 import { envRefusal, workerEnv } from "./env.ts";
 import {
   type Component,
@@ -426,7 +427,9 @@ export const KV_CHECK: DataCheck<Cloudflare.KV.NamespaceProps> = {
 };
 
 /**
- * D1 databases: named by their name, without migrations, imports or clones.
+ * D1 databases: named by their name, without imports or clones; their
+ * migrations' table must be one celld takes, and the sweep reads their files
+ * (`d1MigrationsRefusal`).
  */
 export const D1_CHECK: DataCheck<Cloudflare.D1.DatabaseProps> = {
   kind: "D1 database",
@@ -435,7 +438,8 @@ export const D1_CHECK: DataCheck<Cloudflare.D1.DatabaseProps> = {
   checkName: cellScopeName,
   checkProps: (props) =>
     jurisdiction(props.jurisdiction) ??
-    unsupportedProp(props as Record<string, unknown>, ["migrations", "importFiles", "clone"]),
+    unsupportedProp(props as Record<string, unknown>, ["importFiles", "clone"]) ??
+    tableRefusal(migrationsInput(props.migrations)?.table),
 };
 
 /**
@@ -681,6 +685,47 @@ const sharedClassRefusal = (stack: Declared) => {
   }
   return undefined;
 };
+
+/**
+ * Why an App's Workers can't apply their D1 migrations, or `undefined` when
+ * they can: two of them giving one database (one name) different migration
+ * files, contents or table, naming both, since a database has one schema
+ * history, as organismd refuses at Commit. A Worker binding the database
+ * without migrations gives it none; a name or migrations waiting on another
+ * resource, and migrations its own check refuses, are skipped.
+ */
+const d1MigrationsSweep = Effect.fn(function* (stack: Declared) {
+  for (const component of componentsOf(stack)) {
+    const given = new Map<string, { fqn: string; key: string }>();
+    for (const fqn of component.workers) {
+      for (const { resource } of databasesOf(stack, fqn)) {
+        const props = propsOf(resource);
+        const name = yield* resolveKnown(props.name);
+        const value = yield* resolveKnown(props.migrations);
+        if (name === UNRESOLVED || value === UNRESOLVED || value === undefined) {
+          continue;
+        }
+        const migrations = yield* readMigrations(value).pipe(Effect.option);
+        if (migrations._tag === "None" || migrations.value.files.length === 0) {
+          continue;
+        }
+        // An unpinned name is generated for its resource alone.
+        const identity = typeof name === "string" ? name : `\0${resource.FQN}`;
+        const label = typeof name === "string" ? name : resource.LogicalId;
+        const key = migrationsKey(migrations.value);
+        const other = given.get(identity);
+        if (other !== undefined && other.key !== key && other.fqn === fqn) {
+          return `Worker ${fqn} binds D1 database ${label} through two Database resources with different migrations, and a database has one schema history; bind one Database resource`;
+        }
+        if (other !== undefined && other.key !== key) {
+          return `${componentLabel(component)}: Workers ${other.fqn} and ${fqn} give D1 database ${label} different migrations (their files, contents or \`migrations.table\`), and a database has one schema history; bind one Database resource from both, or give both the same migrations`;
+        }
+        given.set(identity, { fqn, key });
+      }
+    }
+  }
+  return undefined;
+});
 
 /**
  * Why the Workers of a component can't share their App's settings: two of
@@ -931,6 +976,24 @@ const resourceRefusal = (
   );
 };
 
+/**
+ * Why celld can't apply a D1 database's migrations, naming it, or
+ * `undefined` when it can or the resource is no database.
+ */
+const d1MigrationsRefusal = Effect.fn(function* (
+  resource: Declared["resources"][string],
+  props: Record<string, unknown>,
+) {
+  if (resource.Type !== Cloudflare.D1.Database.Type || props.migrations === UNRESOLVED) {
+    return undefined;
+  }
+  const refusal = yield* readMigrations(props.migrations).pipe(
+    Effect.flip,
+    Effect.catch(() => Effect.succeed(undefined)),
+  );
+  return labelled(`D1 database ${resource.LogicalId}`, refusal);
+});
+
 const unsupportedResource = (refusal: string) =>
   Effect.fail(new UnsupportedResourceError({ message: `Organism: ${refusal}` }));
 
@@ -955,7 +1018,8 @@ export const refuseUnsupported = Effect.fn(function* () {
     sharedClassRefusal(stack) ??
     (yield* appSettingsSweep(stack)) ??
     regroupingRefusal(stack, yield* recordedWorkersOf(stack)) ??
-    (yield* containerMemoryRefusal(stack));
+    (yield* containerMemoryRefusal(stack)) ??
+    (yield* d1MigrationsSweep(stack));
   if (stackRefusal !== undefined) {
     return yield* unsupportedResource(stackRefusal);
   }
@@ -973,7 +1037,8 @@ export const refuseUnsupported = Effect.fn(function* () {
       warnings.push(...workerWarnings(resource.FQN, props, rows));
       continue;
     }
-    const refusal = resourceRefusal(resource, props);
+    const refusal =
+      resourceRefusal(resource, props) ?? (yield* d1MigrationsRefusal(resource, props));
     if (refusal !== undefined) {
       return yield* unsupportedResource(refusal);
     }

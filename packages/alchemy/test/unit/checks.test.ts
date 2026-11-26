@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
@@ -1349,5 +1352,149 @@ describe("plan warnings for props an Organism ignores", () => {
     expect(await warningsOf([named("Swept", { limits: { cpuMs: 50 } })], {}, 3)).toEqual([
       "Organism: Worker Swept sets `limits`, which has no effect on an Organism",
     ]);
+  });
+});
+
+describe("refuseUnsupported for D1 migrations", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "organism-d1-"));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  const dir = (name: string, files: Record<string, string>) => {
+    const at = path.join(root, name);
+    for (const [file, content] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(at, file)), { recursive: true });
+      writeFileSync(path.join(at, file), content);
+    }
+    return at;
+  };
+  const v1 = dir("v1", { "0001_init.sql": "CREATE TABLE a (id INTEGER);" });
+  const v1Copy = dir("v1-copy", { "0001_init.sql": "CREATE TABLE a (id INTEGER);" });
+  const v2 = dir("v2", { "0001_init.sql": "CREATE TABLE b (id INTEGER);" });
+  const database = (id: string, Props: Record<string, unknown>): Declared => ({
+    Type: "Cloudflare.D1Database",
+    id,
+    Props,
+  });
+  const workerOf = (id: string): Declared => ({
+    Type: "Cloudflare.Worker",
+    id,
+    Props: { main: `./${id}.ts` },
+  });
+  const binds = (db: Declared, name = "DB") => ({
+    sid: db.id,
+    data: {
+      bindings: [
+        {
+          type: "d1",
+          name,
+          databaseId: new Output.PropExpr(Output.of(resource(db) as any), "databaseId"),
+        },
+      ],
+    },
+  });
+  const helper = resource(workerOf("Helper"));
+  const service = {
+    sid: "Helper",
+    data: {
+      bindings: [
+        {
+          type: "service",
+          name: "Helper",
+          service: new Output.PropExpr(Output.of(helper as any), "workerName"),
+        },
+      ],
+    },
+  };
+  /**
+   * Api and Helper, joined into one App, binding `apiDb` and `helperDb`.
+   */
+  const oneApp = (apiDb: Declared, helperDb: Declared, joined = true) =>
+    sweep([workerOf("Api"), workerOf("Helper"), apiDb, helperDb], {
+      Api: [binds(apiDb), ...(joined ? [service] : [])],
+      Helper: [binds(helperDb)],
+    });
+
+  test("refuses two Workers of one App giving one database different migrations, naming both", async () => {
+    const refusal = await oneApp(
+      database("Db", { name: "shared", migrations: v1 }),
+      database("Other", { name: "shared", migrations: v2 }),
+    );
+    expect(refusal).toContain(
+      "App of Worker Api: Workers Helper and Api give D1 database shared different migrations",
+    );
+  });
+
+  test("refuses one Worker binding one database with two different migrations", async () => {
+    const db = database("Db", { name: "shared", migrations: v1 });
+    const other = database("Other", { name: "shared", migrations: v2 });
+    expect(
+      await sweep([workerOf("Api"), db, other], { Api: [binds(db), binds(other, "OTHER")] }),
+    ).toContain(
+      "Worker Api binds D1 database shared through two Database resources with different migrations",
+    );
+  });
+
+  test("refuses one database tracked in two different tables", async () => {
+    expect(
+      await oneApp(
+        database("Db", { name: "shared", migrations: v1 }),
+        database("Other", { name: "shared", migrations: { dir: v1, table: "schema_history" } }),
+      ),
+    ).toContain("give D1 database shared different migrations");
+  });
+
+  test("allows the same migrations, a Worker binding without any, and separate Apps", async () => {
+    expect(
+      await oneApp(
+        database("Db", { name: "shared", migrations: v1 }),
+        database("Other", { name: "shared", migrations: v1Copy }),
+      ),
+    ).toBeUndefined();
+    expect(
+      await oneApp(
+        database("Db", { name: "shared", migrations: v1 }),
+        database("Other", { name: "shared" }),
+      ),
+    ).toBeUndefined();
+    expect(
+      await oneApp(
+        database("Db", { name: "shared", migrations: v1 }),
+        database("Other", { name: "shared", migrations: v2 }),
+        false,
+      ),
+    ).toBeUndefined();
+    // One resource bound from both Workers gives them its one history.
+    const db = database("Db", { migrations: v1 });
+    expect(
+      await sweep([workerOf("Api"), workerOf("Helper"), db], {
+        Api: [binds(db), service],
+        Helper: [binds(db)],
+      }),
+    ).toBeUndefined();
+  });
+
+  test("keeps refusing `importFiles` and `clone`", async () => {
+    expect(await sweep([database("Db", { importFiles: ["./seed.sql"] })])).toContain(
+      "D1 database Db: `importFiles` is not supported by an Organism",
+    );
+    expect(await sweep([database("Db", { clone: { name: "other" } })])).toContain(
+      "D1 database Db: `clone` is not supported by an Organism",
+    );
+  });
+
+  test("refuses migrations celld can't apply", async () => {
+    const nested = dir("nested", { "20260101_init/migration.sql": "SELECT 1;" });
+    expect(await sweep([database("Db", { migrations: nested })])).toContain(
+      "D1 database Db: `migrations`",
+    );
+    const unnumbered = dir("unnumbered", { "init.sql": "SELECT 1;" });
+    expect(await sweep([database("Db", { migrations: unnumbered })])).toContain(
+      'migration "init.sql" has no numeric prefix',
+    );
+    expect(
+      await sweep([database("Db", { migrations: { dir: v1, table: "bad-table" } })]),
+    ).toContain("`migrations.table`");
+    expect(await sweep([database("Db", { migrations: path.join(root, "missing") })])).toContain(
+      "D1 database Db: `migrations`",
+    );
   });
 });

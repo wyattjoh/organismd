@@ -27,6 +27,7 @@ import {
   UnsupportedResourceError,
 } from "./checks.ts";
 import * as Client from "./client.ts";
+import { migrationsInput } from "./d1.ts";
 import { componentsOf } from "./graph.ts";
 import {
   type ContainerProps,
@@ -195,7 +196,8 @@ export const NamespaceLive = () =>
 
 /**
  * The D1 database provider: its `databaseId` is its name, which is how
- * celld identifies it.
+ * celld identifies it. Its migrations ship in the Artifact of each Worker
+ * binding it, and organismd applies them at Commit (ADR 0020).
  */
 export const DatabaseLive = () =>
   identity<Cloudflare.D1.DatabaseProps, Cloudflare.D1.Database["Attributes"]>(
@@ -210,8 +212,10 @@ export const DatabaseLive = () =>
         jurisdiction: "default",
         readReplication: props.readReplication,
         accountId,
-        migrationsDir: undefined,
-        migrationsTable: undefined,
+        // The Workers binding it ship its migrations (`d1.ts`), reading
+        // these when its `migrations` wait on another resource.
+        migrationsDir: migrationsInput(props.migrations)?.dir,
+        migrationsTable: migrationsInput(props.migrations)?.table as string | undefined,
         migrationsHashes: {},
         importHashes: {},
       }),

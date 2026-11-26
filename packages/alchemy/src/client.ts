@@ -269,6 +269,12 @@ export type Artifact = {
   wasm: { name: string; content: string }[];
   config: Record<string, unknown>;
   assets?: AssetEntry[];
+  /**
+   * The migration files of the D1 databases `config.d1_databases` declares,
+   * each named by its path inside its database's `migrations_dir`, which
+   * organismd applies at Commit (ADR 0020).
+   */
+  d1Migrations?: { name: string; content: string }[];
 };
 
 /**
