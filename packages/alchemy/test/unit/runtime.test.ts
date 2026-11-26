@@ -7,6 +7,7 @@ import {
   tagConsole,
   wrapDurableObject,
   wrapWorker,
+  wrapWorkflow,
 } from "../../src/runtime.ts";
 
 let fetches = 0;
@@ -72,6 +73,27 @@ describe("the Entry wrapper", () => {
     expect(() => new Wrapped({}, raw())).toThrow(
       "the constructor of Durable Object Counter read the secret API_KEY",
     );
+  });
+
+  test("builds a Workflow, whose constructor starts work reading a secret, once the secrets are fetched", async () => {
+    // As Alchemy's Workflow bridge does: its constructor starts building the
+    // Worker, whose Config reads a secret, and `run` awaits that build.
+    class Flow {
+      readonly build: Promise<unknown>;
+      constructor(
+        readonly ctx: unknown,
+        readonly env: Record<string, unknown>,
+      ) {
+        this.build = Promise.resolve().then(() => env.API_KEY);
+      }
+      async run(event: unknown) {
+        return [await this.build, event];
+      }
+    }
+    const Wrapped = wrapWorkflow(Flow);
+    // celld checks the class extends WorkflowEntrypoint by its prototype chain.
+    expect(Object.getPrototypeOf(Wrapped)).toBe(Flow);
+    expect(await new Wrapped({}, raw()).run("go")).toEqual(["s3cret", "go"]);
   });
 
   test("fetches secrets once per isolate before handlers and methods run", async () => {

@@ -75,6 +75,12 @@ export type BuildInput = {
    */
   durableObjects: string[];
   /**
+   * The `WorkflowEntrypoint` classes the Worker's Workflow bindings name,
+   * which the Entry wrapper builds once the secrets are fetched
+   * (`wrapWorkflow`) rather than wrapping as Durable Objects.
+   */
+  workflows?: readonly string[] | undefined;
+  /**
    * An Effect-native Worker's `exports` (Durable Object classes, SQL
    * migrations), from which Alchemy generates its entry. Optional, since an
    * ordinary Worker has none.
@@ -389,7 +395,7 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
   const main = JSON.stringify(source);
   const effect = !input.external;
   const runtimeImports = [
-    ...(input.wrap ? ["wrapDurableObject", "wrapWorker"] : []),
+    ...(input.wrap ? ["wrapDurableObject", "wrapWorker", "wrapWorkflow"] : []),
     ...(input.scheduled ? ["scheduledEntrypoint"] : []),
   ];
   const wrapperImport =
@@ -401,7 +407,11 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
   const wrapped = (expression: string) =>
     withAssets(input.wrap ? `wrapWorker(${expression})` : expression);
   const wrappedClass = (expression: string, name: string) =>
-    input.wrap ? `wrapDurableObject(${expression}, ${JSON.stringify(name)})` : expression;
+    !input.wrap
+      ? expression
+      : input.workflows?.includes(name)
+        ? `wrapWorkflow(${expression})`
+        : `wrapDurableObject(${expression}, ${JSON.stringify(name)})`;
   // The default export, and the scheduled entrypoint over it.
   const defaultExport = (expression: string) =>
     input.scheduled

@@ -10,11 +10,11 @@ import {
   serve,
   stack,
   stackSource,
+  unique,
 } from "./harness.ts";
 
 /**
- * The status of instance `id` as `route` reports it, polled until
- * `done` accepts it.
+ * The status of instance `id`, polled until `done` accepts it.
  */
 const statusOf = (stage: string, id: string, done: (status: any) => boolean) =>
   pollUntil(
@@ -27,6 +27,17 @@ const statusOf = (stage: string, id: string, done: (status: any) => boolean) =>
       }
     },
     done,
+    { timeoutMs: 90_000, intervalMs: 1_000 },
+  );
+
+/**
+ * The marker instance `id` sets right before it waits for its event, polled
+ * until it is `expected`.
+ */
+const marked = (stage: string, id: string, expected: string) =>
+  pollUntil(
+    async () => (await serve(stage, `/marked?id=${id}`)).body,
+    (body) => body === expected,
     { timeoutMs: 90_000, intervalMs: 1_000 },
   );
 
@@ -49,6 +60,7 @@ export default Alchemy.Stack(
 `;
 
 describe("an Effect-native Worker hosting a Workflow", () => {
+  const secret = `sk-live-${unique("workflow")}`;
   const shop = stack({
     "alchemy.run.ts": effectSource,
     "worker.ts": fixture("workflow-effect-worker.ts"),
@@ -56,12 +68,12 @@ describe("an Effect-native Worker hosting a Workflow", () => {
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   test(
-    "retries a step, sleeps, waits for an event across a Node restart, and completes",
+    "retries a step, reads a secret in one, sleeps, and waits for an event across a Node restart",
     async () => {
-      expectSuccess("alchemy deploy", await shop.deploy());
+      expectSuccess("alchemy deploy", await shop.deploy({ ORGANISM_TEST_API_KEY: secret }));
       expect((await serve(shop.stage, "/start?id=first")).body).toBe("first");
-      const waiting = await statusOf(shop.stage, "first", (s) => s.status === "waiting");
-      expect(waiting.status).toBe("waiting");
+      // Set by the step right before `waitForEvent`.
+      expect(await marked(shop.stage, "first", "marked waiting")).toBe("marked waiting");
 
       // The Node dies while the instance waits; organismd restarts it.
       const app = await appFor(shop.stage);
@@ -78,7 +90,7 @@ describe("an Effect-native Worker hosting a Workflow", () => {
       const done = await statusOf(shop.stage, "first", (s) => s.status === "complete");
       expect(done).toMatchObject({
         status: "complete",
-        output: { id: "first", attempts: 2, approved: true },
+        output: { id: "first", attempts: 2, secret, approved: true },
       });
     },
     DEPLOY_TIMEOUT,
@@ -115,30 +127,39 @@ export default Cloudflare.Worker(
 describe("an ordinary Worker exporting a WorkflowEntrypoint", () => {
   const shop = stack({
     "alchemy.run.ts": stackSource({
-      workerProps: `env: { FLOW: Cloudflare.Workflow("Flow", { className: "Flow" }) },`,
+      preamble: `const marks = yield* Cloudflare.KV.Namespace("Marks");`,
+      workerProps: `env: { FLOW: Cloudflare.Workflow("Flow", { className: "Flow" }), MARKS: marks },`,
     }),
     "worker.ts": fixture("workflow-worker.ts"),
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   test(
-    "creates, reads, pauses, resumes, terminates and sends events to instances",
+    "creates, reads, pauses, resumes, restarts, terminates and sends events to instances",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
 
       expect((await serve(shop.stage, "/start?id=kept")).body).toBe("kept");
-      expect((await statusOf(shop.stage, "kept", (s) => s.status === "waiting")).status).toBe(
-        "waiting",
-      );
+      expect(await marked(shop.stage, "kept", "marked 1")).toBe("marked 1");
       expect((await serve(shop.stage, "/pause?id=kept")).body).toBe("paused");
       expect((await statusOf(shop.stage, "kept", (s) => s.status === "paused")).status).toBe(
         "paused",
       );
       expect((await serve(shop.stage, "/resume?id=kept")).body).toBe("resumed");
       expect((await serve(shop.stage, "/event?id=kept&word=world")).body).toBe("sent");
+      // `slept` holds whether the sleep took its 2 seconds.
       expect(await statusOf(shop.stage, "kept", (s) => s.status === "complete")).toMatchObject({
         status: "complete",
-        output: "hello kept, world",
+        output: { greeting: "hello kept, world", slept: true },
+      });
+
+      // A restart runs the instance again from its first step.
+      expect((await serve(shop.stage, "/restart?id=kept")).body).toBe("restarted");
+      expect(await marked(shop.stage, "kept", "marked 2")).toBe("marked 2");
+      expect((await serve(shop.stage, "/event?id=kept&word=again")).body).toBe("sent");
+      expect(await statusOf(shop.stage, "kept", (s) => s.status === "complete")).toMatchObject({
+        status: "complete",
+        output: { greeting: "hello kept, again", slept: true },
       });
 
       expect((await serve(shop.stage, "/start?id=dropped")).body).toBe("dropped");

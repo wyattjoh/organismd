@@ -169,10 +169,13 @@ describe("alchemy dev without organismd", () => {
     "runs an ordinary Worker's Workflow on the stock local provider",
     {
       "alchemy.run.ts": stackOf(
-        `export const Api = Cloudflare.Worker("Api", {
-  main: "./worker.ts",
-  compatibility: { date: "2026-09-01" },
-  env: { FLOW: Cloudflare.Workflow("Flow", { className: "Flow" }) },
+        `export const Api = Effect.gen(function* () {
+  const marks = yield* Cloudflare.KV.Namespace("Marks");
+  return yield* Cloudflare.Worker("Api", {
+    main: "./worker.ts",
+    compatibility: { date: "2026-09-01" },
+    env: { FLOW: Cloudflare.Workflow("Flow", { className: "Flow" }), MARKS: marks },
+  });
 });`,
         "Api",
       ),
@@ -181,7 +184,8 @@ describe("alchemy dev without organismd", () => {
     "Api",
     [
       ["/start?id=local", "local"],
-      ["/status?id=local", '"status"'],
+      // Set by a step after a sleep, so the run got that far without erroring.
+      ["/marked?id=local", "marked 1"],
     ],
   );
 

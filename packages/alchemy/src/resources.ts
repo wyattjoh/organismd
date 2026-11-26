@@ -341,22 +341,28 @@ export const WorkflowLive = () =>
         id: string,
         props: WorkflowProps,
         output: WorkflowAttributes | undefined,
-        bindings: readonly { data?: { scriptName?: string } }[],
+        bindings: readonly { data: { scriptName: string } }[],
       ) {
         const scripts = [
           ...new Set(
-            [props.scriptName, ...bindings.map((binding) => binding.data?.scriptName)].filter(
+            [props.scriptName, ...bindings.map((binding) => binding.data.scriptName)].filter(
               (name) => name !== undefined,
             ),
           ),
-        ];
+        ].sort();
         if (scripts.length !== 1) {
-          return yield* refuse(id, "a Workflow needs exactly one hosting Worker");
+          return yield* refuse(
+            id,
+            scripts.length === 0
+              ? "no Worker hosts it; a Workflow needs exactly one hosting Worker"
+              : `it is hosted by Workers ${scripts.join(", ")}; a Workflow needs exactly one hosting Worker`,
+          );
         }
         const scriptName = scripts[0]!;
+        // An unpinned name follows its class, as on Cloudflare.
         const workflowName =
           props.workflowName ??
-          output?.workflowName ??
+          (output?.className === props.className ? output?.workflowName : undefined) ??
           (yield* generateWorkflowName(scriptName, props.className));
         return {
           workflowId: workflowName,
@@ -378,11 +384,13 @@ export const WorkflowLive = () =>
           }
           const props = news as WorkflowProps;
           yield* check(id, props);
-          // A new name is a new Workflow; the old one's instances stay behind.
+          // A new name, pinned or following a new class, is a new Workflow;
+          // the old one's instances stay behind.
           if (
             output !== undefined &&
-            typeof props.workflowName === "string" &&
-            props.workflowName !== output.workflowName
+            (typeof props.workflowName === "string"
+              ? props.workflowName !== output.workflowName
+              : props.workflowName === undefined && props.className !== output.className)
           ) {
             yield* planWarning(workflowRemovalWarning(id, output.workflowName, output.scriptName));
             return { action: "replace" } as const;
@@ -395,7 +403,7 @@ export const WorkflowLive = () =>
         reconcile: Effect.fn(function* ({ id, news, output, bindings }) {
           const props = news as WorkflowProps;
           yield* check(id, props);
-          return yield* attributes(id, props, output, bindings as any);
+          return yield* attributes(id, props, output, bindings);
         }),
         delete: () => Effect.void,
       };

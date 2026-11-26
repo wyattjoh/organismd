@@ -376,6 +376,39 @@ export const scheduledEntrypoint = (Base: any, handler: any): any =>
   };
 
 /**
+ * A Workflow class whose instance is built only once this isolate's secrets
+ * are fetched, with its `env` the view. celld builds an instance for each
+ * run and calls only its `run`, and Alchemy's Workflow bridge starts building
+ * the Worker in its constructor, where Config may read a secret, so the
+ * constructor returns a stand-in whose `run` awaits the secrets, builds the
+ * instance and runs it. The class keeps `Base` on its prototype chain, which
+ * celld checks reaches `WorkflowEntrypoint`.
+ *
+ * @param Base - The user's (or Alchemy's bridged) `WorkflowEntrypoint` class.
+ * @returns The wrapped class, or `Base` when it isn't a class.
+ */
+export const wrapWorkflow = (Base: any): any => {
+  if (typeof Base !== "function") {
+    return Base;
+  }
+  // A function, not a class: a derived class can't skip `super`.
+  function Wrapped(this: unknown, ctx: unknown, env: Env) {
+    const instance = loadSecrets(env).then(() =>
+      Reflect.construct(Base, [ctx, envView(env)], Wrapped),
+    );
+    const standIn = Object.create(Wrapped.prototype);
+    standIn.run = async (...args: unknown[]) => (await instance).run(...args);
+    return standIn;
+  }
+  Object.setPrototypeOf(Wrapped, Base);
+  Wrapped.prototype = Object.create(Base.prototype, {
+    constructor: { value: Wrapped, writable: true, configurable: true },
+  });
+  Object.defineProperty(Wrapped, "name", { value: Base.name });
+  return Wrapped;
+};
+
+/**
  * celld's Durable Object state with `blockConcurrencyWhile` waiting for this
  * isolate's secrets first, so work a constructor defers there can read them.
  */

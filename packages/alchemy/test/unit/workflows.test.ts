@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { BunServices } from "@effect/platform-bun";
+import * as Output from "alchemy/Output";
 import { Stack } from "alchemy/Stack";
 import { inMemoryState } from "alchemy/State";
 import * as Effect from "effect/Effect";
@@ -180,5 +181,55 @@ describe("the sweep over Workflows", () => {
     expect(warnings).toEqual([
       "Organism: Workflow Orders (api-orders-1234abcd) is removed from Worker Api: its instances error on their next activation, and their data stays in the App's Prefix",
     ]);
+  });
+
+  test("refuses a Workflow no Worker hosts", async () => {
+    const { refusal } = await sweep([worker("Api"), workflow("Orders", { scriptName: undefined })]);
+    expect(refusal).toContain("Workflow Orders: no Worker hosts it");
+  });
+
+  test("refuses a Workflow two Workers host, naming both", async () => {
+    const { refusal } = await sweep(
+      [worker("Api", { name: "api" }), worker("Billing", { name: "billing" }), workflow("Orders")],
+      { Orders: [{ sid: "Billing", data: { scriptName: "billing" } }] },
+    );
+    expect(refusal).toContain("Workflow Orders is hosted by Workers Api and Billing");
+  });
+
+  test("refuses one Workflow bound twice in a Worker, naming both bindings", async () => {
+    const { refusal } = await sweep([worker("Api"), workflow("Orders")], {
+      Api: [
+        workflowRow("Orders"),
+        {
+          sid: "Again",
+          data: {
+            bindings: [
+              {
+                type: "workflow",
+                name: "Again",
+                workflowName: "api-orders-1234abcd",
+                className: "Orders",
+              },
+            ],
+          },
+        },
+      ],
+    });
+    expect(refusal).toContain("Workflow api-orders-1234abcd is bound twice, as Orders and Again");
+  });
+
+  test("words the refusal of a Workflow found with Workflow.lookup", async () => {
+    const found = resource({ Type: "Cloudflare.Workflow", id: "Found", Props: {} });
+    const { refusal } = await sweep([worker("Api")], {
+      Api: [
+        workflowRow("Orders", {
+          scriptName: new Output.PropExpr(Output.of(found as any), "scriptName"),
+        }),
+      ],
+    });
+    expect(refusal).toContain(
+      "Workflow binding Orders binds a Workflow found with `Workflow.lookup`",
+    );
+    expect(refusal).toContain("`bindWorker`");
   });
 });

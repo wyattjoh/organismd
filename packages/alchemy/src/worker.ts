@@ -330,6 +330,7 @@ const build = Effect.fn(function* (
     durableObjects: external
       ? [...new Set([...hostedClasses(bindings, undefined), ...workflowClasses(bindings)])].sort()
       : [],
+    workflows: workflowClasses(bindings),
     wrap: needsWrapper(env),
     compatibility: compatibility(props.compatibility, external),
     crons,

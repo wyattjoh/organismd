@@ -1,14 +1,21 @@
 // An ordinary Worker exporting the WorkflowEntrypoint `Flow`, bound as
 // `FLOW`, and driving its instances over HTTP: create, get, pause, resume,
-// terminate and send events.
+// restart, terminate and send events. Each run counts itself in `MARKS`
+// right before it waits for its event, so a test knows it is waiting there.
 import { WorkflowEntrypoint } from "cloudflare:workers";
 
 export class Flow extends WorkflowEntrypoint {
   async run(event, step) {
-    const first = await step.do("first", async () => `hello ${event.payload.name}`);
-    await step.sleep("pause", "1 second");
+    const name = event.payload.name;
+    const started = await step.do("start", async () => Date.now());
+    await step.sleep("pause", "2 seconds");
+    const woke = await step.do("woke", async () => Date.now());
+    await step.do("mark", async () => {
+      const runs = Number((await this.env.MARKS.get(name)) ?? 0) + 1;
+      await this.env.MARKS.put(name, String(runs));
+    });
     const go = await step.waitForEvent("go", { type: "go", timeout: "10 minutes" });
-    return `${first}, ${go.payload.word}`;
+    return { greeting: `hello ${name}, ${go.payload.word}`, slept: woke - started >= 2000 };
   }
 }
 
@@ -21,6 +28,9 @@ export default {
         const instance = await env.FLOW.create({ id, params: { name: id } });
         return new Response(instance.id);
       }
+      if (url.pathname === "/marked") {
+        return new Response(`marked ${(await env.MARKS.get(id)) ?? 0}`);
+      }
       const instance = await env.FLOW.get(id);
       switch (url.pathname) {
         case "/pause":
@@ -29,6 +39,9 @@ export default {
         case "/resume":
           await instance.resume();
           return new Response("resumed");
+        case "/restart":
+          await instance.restart();
+          return new Response("restarted");
         case "/terminate":
           await instance.terminate();
           return new Response("terminated");

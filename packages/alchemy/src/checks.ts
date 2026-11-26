@@ -76,7 +76,9 @@ import { domainRefusal, selfUrlLabel, selfUrlNames, selfUrlPropsRefusal } from "
 import { ignoredPropsWarning, planWarning } from "./warnings.ts";
 import {
   crossWorkerWorkflowSweep,
+  duplicateWorkflowRefusal,
   WORKFLOW_TYPE,
+  workflowHostingRefusal,
   workflowPropsRefusal,
   workflowRemovalWarnings,
 } from "./workflows.ts";
@@ -949,6 +951,7 @@ const workerRefusal = Effect.fn(function* (
     containerClassRefusal(stack, fqn) ??
     crossWorkerClassRefusal(stack, fqn) ??
     crossWorkerWorkflowSweep(stack, fqn) ??
+    duplicateWorkflowRefusal(stack, fqn) ??
     serviceTargetRefusal(stack, fqn) ??
     (yield* containerImagesRefusal(stack, fqn, props)) ??
     refusalOf(rows, {
@@ -1046,6 +1049,7 @@ export const refuseUnsupported = Effect.fn(function* () {
   const stackRefusal =
     (yield* consumersRefusal(stack)) ??
     routerNameRefusal(stack) ??
+    workflowHostingRefusal(stack) ??
     sharedClassRefusal(stack) ??
     (yield* appSettingsSweep(stack)) ??
     regroupingRefusal(stack, yield* recordedWorkersOf(stack)) ??

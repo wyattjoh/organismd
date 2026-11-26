@@ -5,15 +5,15 @@
 // entry. What celld can't honor is refused at plan time, and removing a
 // Workflow warns, since its instances stay behind.
 import * as Cloudflare from "@alchemy.run/cloudflare";
-import { isResourceState, State } from "alchemy/State";
+import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
-import { crossWorkerWorkflowRefusal, isSet } from "./bindings.ts";
+import { type BindingRow, crossWorkerWorkflowRefusal, isSet } from "./bindings.ts";
 import {
   type Declared,
   declaredItemsOf,
   propsOf,
   recordedAppsOf,
+  recordedRowsOf,
   recordedWorkersOf,
   workerNamedBy,
 } from "./graph.ts";
@@ -24,7 +24,7 @@ import {
 export const WORKFLOW_TYPE: string = Cloudflare.WorkflowResource.Type;
 
 /**
- * Workflow props celld 0.6.3 has no equivalent for.
+ * Workflow props the pinned celld has no equivalent for.
  */
 const UNSUPPORTED_WORKFLOW_PROPS = ["limits", "schedules", "jurisdiction"] as const;
 
@@ -64,6 +64,9 @@ export const crossWorkerWorkflowSweep = (stack: Declared, fqn: string) => {
     if (item.type !== "workflow" || item.scriptName === undefined) {
       continue;
     }
+    if (isLookedUp(item.scriptName)) {
+      return `Workflow binding ${item.name} binds a Workflow found with \`Workflow.lookup\`, which another Worker hosts; celld runs a Workflow only in the Worker that declares it, so expose RPC methods on the hosting Worker that use it and call them through \`bindWorker\``;
+    }
     const host = workerNamedBy(stack, item.scriptName);
     if (host === fqn) {
       continue;
@@ -84,6 +87,90 @@ export const crossWorkerWorkflowSweep = (stack: Declared, fqn: string) => {
 };
 
 /**
+ * Whether `value` is an output of a Workflow resource, as a binding to a
+ * Workflow found with `Workflow.lookup` names its host.
+ */
+const isLookedUp = (value: unknown) =>
+  Output.isExpr(value) &&
+  Object.values(Output.upstreamAny(value)).some((resource) => resource.Type === WORKFLOW_TYPE);
+
+/**
+ * How a message names what `value`, a Workflow's `scriptName`, refers to:
+ * the Worker of the stack it names, else the literal, else the resources it
+ * waits on.
+ */
+const hostLabel = (stack: Declared, value: unknown) =>
+  workerNamedBy(stack, value) ??
+  (typeof value === "string"
+    ? value
+    : `an output of ${Object.keys(Output.isExpr(value) ? Output.upstreamAny(value) : {})
+        .sort()
+        .join(", ")}`);
+
+/**
+ * `items` as an English list: `a`, `a and b`, `a, b and c`.
+ */
+const listed = (items: readonly string[]) =>
+  items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
+
+/**
+ * Why the stack's Workflows can't be deployed, or `undefined` when they can:
+ * celld runs a Workflow in the one Worker that declares it, so each needs
+ * exactly one host, its `scriptName` or, for a pinned `workflowName`, the
+ * Worker its binding data names. The hosts are named.
+ */
+export const workflowHostingRefusal = (stack: Declared) => {
+  for (const resource of Object.values(stack.resources)) {
+    if (resource.Type !== WORKFLOW_TYPE) {
+      continue;
+    }
+    const values = [
+      propsOf(resource).scriptName,
+      ...((stack.bindings[resource.FQN] ?? []) as BindingRow[]).map((row) => row.data?.scriptName),
+    ].filter((value) => value !== undefined);
+    const hosts = [...new Set(values.map((value) => hostLabel(stack, value)))].sort();
+    if (hosts.length === 0) {
+      return `Workflow ${resource.LogicalId}: no Worker hosts it; declare it in the Worker that runs it, with \`Cloudflare.Workflow\` in an Effect-native Worker or in an ordinary Worker's \`env\``;
+    }
+    if (hosts.length > 1) {
+      return `Workflow ${resource.LogicalId} is hosted by Workers ${listed(hosts)}; celld runs a Workflow only in the Worker that declares it, so host it in one Worker`;
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Why the Worker `fqn` can't bind its Workflows, or `undefined` when it
+ * can: celld takes each Workflow name once per Worker, so one Workflow bound
+ * under two names is refused, naming both. A name waiting on the plan is
+ * known by the resource it waits on.
+ */
+export const duplicateWorkflowRefusal = (stack: Declared, fqn: string) => {
+  const seen = new Map<string, string>();
+  for (const item of declaredItemsOf(stack, fqn)) {
+    if (item.type !== "workflow") {
+      continue;
+    }
+    const name = item.workflowName;
+    const key =
+      typeof name === "string"
+        ? name
+        : Output.isExpr(name)
+          ? Object.values(Output.upstreamAny(name))
+              .map((resource) => resource.LogicalId)
+              .sort()
+              .join(", ")
+          : "";
+    const other = key === "" ? undefined : seen.get(key);
+    if (other !== undefined && other !== item.name) {
+      return `Workflow ${key} is bound twice, as ${other} and ${item.name}; celld takes a Workflow once per Worker, so bind it once`;
+    }
+    seen.set(key, item.name);
+  }
+  return undefined;
+};
+
+/**
  * A Workflow as the stack's state records it.
  */
 type RecordedWorkflow = {
@@ -93,16 +180,13 @@ type RecordedWorkflow = {
   scriptName: string;
 };
 
-const readRecordedWorkflows = Effect.fn(function* (stack: { name: string; stage: string }) {
-  const state = yield* yield* State;
-  const fqns = yield* state.list({ stack: stack.name, stage: stack.stage });
-  const rows = yield* Effect.forEach(
-    fqns,
-    (fqn) => state.get({ stack: stack.name, stage: stack.stage, fqn }),
-    { concurrency: 16 },
-  );
-  return rows.flatMap((row): RecordedWorkflow[] =>
-    isResourceState(row) && row.resourceType === WORKFLOW_TYPE && row.status !== "deleting"
+/**
+ * The Workflows the state of `stack` recorded when the command began. A
+ * Workflow whose delete is under way is gone already.
+ */
+const recordedWorkflowsOf = Effect.fn(function* (stack: { name: string; stage: string }) {
+  return (yield* recordedRowsOf(stack)).flatMap((row): RecordedWorkflow[] =>
+    row.resourceType === WORKFLOW_TYPE && row.status !== "deleting"
       ? [
           {
             fqn: row.fqn,
@@ -113,21 +197,6 @@ const readRecordedWorkflows = Effect.fn(function* (stack: { name: string; stage:
         ]
       : [],
   );
-});
-
-// Read once per command, as the recorded Workers are (`graph.ts`).
-const recordedByStack = new WeakMap<object, readonly RecordedWorkflow[]>();
-
-const recordedWorkflowsOf = Effect.fn(function* (stack: { name: string; stage: string }) {
-  const cached = recordedByStack.get(stack);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const recorded = Option.isSome(yield* Effect.serviceOption(State))
-    ? yield* readRecordedWorkflows(stack)
-    : [];
-  recordedByStack.set(stack, recorded);
-  return recorded;
 });
 
 /**

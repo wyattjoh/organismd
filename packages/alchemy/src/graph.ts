@@ -229,6 +229,13 @@ export type RecordedWorker = {
  * afresh. A Worker whose delete is under way is no longer one.
  */
 export const readRecordedWorkers = Effect.fn(function* (stack: { name: string; stage: string }) {
+  return workersOf(yield* readStateRows(stack));
+});
+
+/**
+ * Every resource row the stack's state records, read afresh.
+ */
+const readStateRows = Effect.fn(function* (stack: { name: string; stage: string }) {
   const state = yield* yield* State;
   const fqns = yield* state.list({ stack: stack.name, stage: stack.stage });
   const rows = yield* Effect.forEach(
@@ -236,12 +243,20 @@ export const readRecordedWorkers = Effect.fn(function* (stack: { name: string; s
     (fqn) => state.get({ stack: stack.name, stage: stack.stage, fqn }),
     { concurrency: 16 },
   );
-  return rows.flatMap((row): RecordedWorker[] => {
-    if (
-      !isResourceState(row) ||
-      row.resourceType !== Cloudflare.Worker.Type ||
-      row.status === "deleting"
-    ) {
+  return rows.filter(isResourceState);
+});
+
+/**
+ * A resource row of the stack's state.
+ */
+export type RecordedRow = Effect.Success<ReturnType<typeof readStateRows>>[number];
+
+/**
+ * The Workers of `rows` that are members of their own App.
+ */
+const workersOf = (rows: readonly RecordedRow[]) =>
+  rows.flatMap((row): RecordedWorker[] => {
+    if (row.resourceType !== Cloudflare.Worker.Type || row.status === "deleting") {
       return [];
     }
     const own = row.attr?.organism as
@@ -266,12 +281,27 @@ export const readRecordedWorkers = Effect.fn(function* (stack: { name: string; s
       },
     ];
   });
-});
 
-// The sweep reads the recorded Workers once per command: each command
-// declares its stack anew, and its plan judges against the state it began
-// with.
-const recordedByStack = new WeakMap<object, readonly RecordedWorker[]>();
+// The sweep reads the state once per command: each command declares its
+// stack anew, and its plan judges against the state it began with.
+const rowsByStack = new WeakMap<object, readonly RecordedRow[]>();
+
+/**
+ * The resource rows the state of `stack` recorded when the command began,
+ * or none when there is no state to read.
+ *
+ * @param stack - The stack, whose name and stage its state is kept under.
+ * @returns The rows, in state order.
+ */
+export const recordedRowsOf = Effect.fn(function* (stack: { name: string; stage: string }) {
+  const cached = rowsByStack.get(stack);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const rows = Option.isSome(yield* Effect.serviceOption(State)) ? yield* readStateRows(stack) : [];
+  rowsByStack.set(stack, rows);
+  return rows;
+});
 
 /**
  * The Workers the state of `stack` recorded when the command began, or none
@@ -281,15 +311,7 @@ const recordedByStack = new WeakMap<object, readonly RecordedWorker[]>();
  * @returns The recorded Workers ({@link readRecordedWorkers}).
  */
 export const recordedWorkersOf = Effect.fn(function* (stack: { name: string; stage: string }) {
-  const cached = recordedByStack.get(stack);
-  if (cached !== undefined) {
-    return cached;
-  }
-  const recorded = Option.isSome(yield* Effect.serviceOption(State))
-    ? yield* readRecordedWorkers(stack)
-    : [];
-  recordedByStack.set(stack, recorded);
-  return recorded;
+  return workersOf(yield* recordedRowsOf(stack));
 });
 
 /**
