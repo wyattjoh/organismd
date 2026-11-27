@@ -303,7 +303,7 @@ fn absent_ok(result: anyhow::Result<String>) -> anyhow::Result<()> {
 /// The text of every `<name>` element in IAM's XML `body`. IAM's values
 /// here (names, key ids, secrets, codes) never hold markup; a message's
 /// entities stay escaped.
-fn elements(body: &str, name: &str) -> Vec<String> {
+pub(super) fn elements(body: &str, name: &str) -> Vec<String> {
     let (open, close) = (format!("<{name}>"), format!("</{name}>"));
     body.split(&open)
         .skip(1)

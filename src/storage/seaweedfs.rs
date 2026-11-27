@@ -1,7 +1,7 @@
 //! `prefix` mode on SeaweedFS: each App gets an IAM user of its own with an
 //! inline policy that reaches only `<bucket>/<app>/`, created and removed
 //! through the embedded IAM API on the S3 port (checked against SeaweedFS
-//! 4.32 and 4.38, run with `-s3.iam.readOnly=false`).
+//! 4.32, 4.38 and 4.53, run with `-s3.iam.readOnly=false`).
 
 use std::time::{Duration, SystemTime};
 
@@ -11,6 +11,7 @@ use percent_encoding::utf8_percent_encode;
 use reqwest::StatusCode;
 
 use super::CredentialBackend;
+use super::aws::elements;
 use super::minio::{SignedRequest, UNRESERVED, sign};
 use crate::config::{Config, Credentials};
 
@@ -59,6 +60,19 @@ impl Iam {
             .with_context(|| format!("put SeaweedFS user {name}'s policy"))
     }
 
+    /// The ids of the user `name`'s access keys; none when the user doesn't
+    /// exist.
+    async fn access_keys(&self, name: &str) -> anyhow::Result<Vec<String>> {
+        let listed = self.call("ListAccessKeys", &[("UserName", name)]).await;
+        let body = match listed {
+            Err(error) if is_absent(&error) => return Ok(Vec::new()),
+            result => {
+                result.with_context(|| format!("list SeaweedFS user {name}'s access keys"))?
+            }
+        };
+        Ok(elements(&body, "AccessKeyId"))
+    }
+
     /// Creates an access key for the user `name`.
     async fn create_access_key(&self, name: &str) -> anyhow::Result<Credentials> {
         let response = self
@@ -93,7 +107,8 @@ impl Iam {
         absent_ok(removed).with_context(|| format!("delete SeaweedFS user {name}'s policy"))
     }
 
-    /// Removes the user `name` with its access keys; one that doesn't exist
+    /// Removes the user `name`, which must hold no access keys (SeaweedFS
+    /// 4.53 refuses with `DeleteConflict` otherwise); one that doesn't exist
     /// counts as removed.
     async fn delete_user(&self, name: &str) -> anyhow::Result<()> {
         let removed = self.call("DeleteUser", &[("UserName", name)]).await;
@@ -187,6 +202,9 @@ impl CredentialBackend for Prefix {
 
     async fn revoke(&self, app: &str) -> anyhow::Result<()> {
         let name = super::issued_name(&self.config, app);
+        for key in self.iam.access_keys(&name).await? {
+            self.iam.delete_access_key(&name, &key).await?;
+        }
         self.iam.delete_user_policy(&name).await?;
         self.iam.delete_user(&name).await
     }
@@ -240,15 +258,16 @@ impl std::error::Error for IamError {}
 fn absent_ok<T>(result: anyhow::Result<T>) -> anyhow::Result<()> {
     match result {
         Ok(_) => Ok(()),
-        Err(error)
-            if error
-                .downcast_ref::<IamError>()
-                .is_some_and(|error| error.status == StatusCode::NOT_FOUND) =>
-        {
-            Ok(())
-        }
+        Err(error) if is_absent(&error) => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Whether `error` is SeaweedFS's 404 (`NoSuchEntity`).
+fn is_absent(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<IamError>()
+        .is_some_and(|error| error.status == StatusCode::NOT_FOUND)
 }
 
 /// The form body of the IAM action `action` with `params`.
@@ -419,6 +438,49 @@ mod tests {
         assert_eq!(user, super::super::issued_name(&backend.config, "web"));
         assert_eq!(param(&requests[1], "UserName"), user);
         assert_eq!(param(&requests[1], "AccessKeyId"), "AKIAOLDKEY");
+    }
+
+    const LISTED_TWO_KEYS: &str = r#"<ListAccessKeysResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListAccessKeysResult><AccessKeyMetadata><member><UserName>organism-0123456789abcdef</UserName><AccessKeyId>AKIAFIRSTKEY</AccessKeyId><Status>Active</Status></member><member><UserName>organism-0123456789abcdef</UserName><AccessKeyId>AKIASECONDKEY</AccessKeyId><Status>Active</Status></member></AccessKeyMetadata><IsTruncated>false</IsTruncated></ListAccessKeysResult></ListAccessKeysResponse>"#;
+    const DELETED_POLICY: &str = r#"<DeleteUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ResponseMetadata><RequestId>3</RequestId></ResponseMetadata></DeleteUserPolicyResponse>"#;
+    const DELETED_USER: &str = r#"<DeleteUserResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ResponseMetadata><RequestId>4</RequestId></ResponseMetadata></DeleteUserResponse>"#;
+
+    /// SeaweedFS 4.53 refuses to delete a user that still holds a key, so
+    /// revoking deletes every key first; a user that doesn't exist has none.
+    #[tokio::test]
+    async fn revokes_the_keys_before_the_user() {
+        let (backend, requests) = fake_iam(vec![
+            (200, LISTED_TWO_KEYS),
+            (200, DELETED_KEY),
+            (200, DELETED_KEY),
+            (200, DELETED_POLICY),
+            (200, DELETED_USER),
+            (404, NO_SUCH_ENTITY),
+            (404, NO_SUCH_ENTITY),
+            (404, NO_SUCH_ENTITY),
+        ])
+        .await;
+        backend.revoke("web").await.unwrap();
+        backend.revoke("web").await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let actions: Vec<_> = requests.iter().map(|form| param(form, "Action")).collect();
+        assert_eq!(
+            actions,
+            [
+                "ListAccessKeys",
+                "DeleteAccessKey",
+                "DeleteAccessKey",
+                "DeleteUserPolicy",
+                "DeleteUser",
+                "ListAccessKeys",
+                "DeleteUserPolicy",
+                "DeleteUser"
+            ]
+        );
+        assert_eq!(param(&requests[1], "AccessKeyId"), "AKIAFIRSTKEY");
+        assert_eq!(param(&requests[2], "AccessKeyId"), "AKIASECONDKEY");
+        let user = super::super::issued_name(&backend.config, "web");
+        assert!(requests.iter().all(|form| param(form, "UserName") == user));
     }
 
     /// A SeaweedFS server run from the `weed` binary `ORGANISM_TEST_WEED`
