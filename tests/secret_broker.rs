@@ -168,7 +168,10 @@ fn secrets_and_tokens_survive_a_restart() {
     let (_, token) = issue(&daemon, "shop");
     daemon.stop();
 
+    // The broker serves before the restart restores shop, and answers 401
+    // for an App it doesn't track yet.
     let daemon = brokered(&harness, &bucket, &identity);
+    daemon.wait_restored();
     let (status, body) = fetch(&daemon, "shop", Some(&token));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!({ "secrets": shop_secrets() }));
