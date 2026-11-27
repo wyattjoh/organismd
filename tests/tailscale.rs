@@ -7,13 +7,14 @@ mod harness;
 
 use std::io::{Read as _, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness::{
     CLIENT_SECRET, Daemon, DaemonConfig, FakeTailscaleApi, FakeTailscaled, Harness, TestBucket,
-    process_alive, signal, try_http_get, wait_until,
+    free_port, process_alive, signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1680,6 +1681,68 @@ export default {
     })
 }
 
+/// A Worker that logs when a request arrives and answers it once `gate`
+/// opens, so the test decides how long it stays in flight; open it within
+/// the up to 2 s celld gives in-flight requests on a Preserve shutdown. It
+/// answers `/fast` at once.
+fn gated_worker(gate: &Gate) -> Value {
+    let module = format!(
+        r#"
+export default {{
+  async fetch(request) {{
+    if (new URL(request.url).pathname === "/fast") {{
+      return new Response("fast");
+    }}
+    console.log("slow request accepted");
+    await (await fetch("http://127.0.0.1:{port}/")).text();
+    return new Response("finished");
+  }},
+}};
+"#,
+        port = gate.port
+    );
+    json!({
+        "module": { "name": "worker.js", "content": module },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+/// A plain HTTP server on a port outside `celld.portRange` that holds every
+/// request until `open`, then answers it.
+struct Gate {
+    port: u16,
+    open: Arc<AtomicBool>,
+}
+
+impl Gate {
+    fn new() -> Self {
+        let port = free_port();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let open = Arc::new(AtomicBool::new(false));
+        let opened = open.clone();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let opened = opened.clone();
+                thread::spawn(move || {
+                    let mut request = [0; 1024];
+                    let _ = stream.read(&mut request);
+                    while !opened.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nopen",
+                    );
+                });
+            }
+        });
+        Gate { port, open }
+    }
+
+    fn open(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Sends a request straight to the App `name`'s Node on its public port,
 /// the address its Serve config proxies to, returns once the Node has accepted it, and the thread
 /// answers its status, its body, and
@@ -1821,7 +1884,8 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
     let daemon = harness.daemon_with(&bucket, config);
     running(&daemon, None);
     daemon.create_app("shop");
-    commit_served(&daemon, "shop", slow_worker());
+    let gate = Gate::new();
+    commit_served(&daemon, "shop", gated_worker(&gate));
     deploy(&daemon, "cart");
     wait_advertised(&fake, &["svc:cart", "svc:shop"]);
     wait_serving(data.path(), &["svc:cart", "svc:shop"]);
@@ -1830,10 +1894,12 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
     // is answered and the Node has stopped, which meanwhile turns new
     // requests away with a 503; only then is the service cleared and its
     // definition deleted. The delete is held at its Registry write until
-    // the request is in flight, so the Node's drain begins while it is.
+    // the request is in flight, so the Node's drain begins while it is, and
+    // the request stays in flight until a new one is turned away, however
+    // long the delete takes to reach the drain.
     let rejected = rejected_while_draining(&daemon, "shop");
     proxy.hold_matching("_organism/apps/shop.json");
-    let (status, body, answered) = thread::scope(|scope| {
+    let ((status, body, answered), rejected) = thread::scope(|scope| {
         let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
         wait_until(
             "the delete's Registry write to be held",
@@ -1842,13 +1908,15 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
         );
         let request = request_in_flight(&daemon, "shop");
         proxy.forward_held();
+        let rejected = rejected.join().unwrap();
+        gate.open();
         let (status, body) = delete.join().unwrap();
         assert_eq!(status, 204, "{body}\n{}", daemon.logs());
-        request.join().unwrap()
+        (request.join().unwrap(), rejected)
     });
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert!(body.contains("finished"), "{body}");
-    let (status, body, refused) = rejected.join().unwrap().expect("a request turned away");
+    let (status, body, refused) = rejected.expect("a request turned away");
     assert_eq!(status, 503, "{body}\n{}", daemon.logs());
     assert!(body.contains("draining"), "{body}");
     let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
