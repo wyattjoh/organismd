@@ -18,7 +18,7 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     env:
-      RELEASE_PLEASE_COMMIT: 480a80641ce50ec51d95c31f4f07af9bce4c998a
+      RELEASE_PLEASE_COMMIT: ba2e4d9625208f29828b5f1d10716a87095d166b
       RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
     steps:
       - uses: actions/checkout@v7
