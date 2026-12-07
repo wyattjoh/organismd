@@ -1084,6 +1084,8 @@ fn a_failed_repair_survives_restart_and_refuses_a_late_secret_put() {
         HOLD_TIMEOUT,
         || (bucket.get(secret_key).as_ref() != Some(&previous_ciphertext)).then_some(()),
     );
+    // The broker serves before restore and answers 401 until it tracks shop.
+    daemon.wait_restored();
     assert_eq!(
         daemon.broker_request("/apps/shop/secrets", Some(&token)).0,
         500

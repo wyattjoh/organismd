@@ -1658,29 +1658,6 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
     assert_eq!(addrs("svc:cart"), cart);
 }
 
-/// A Worker that logs when a request arrives and answers it 1 s later:
-/// long enough to still be in flight once a stop or delete begins, and well
-/// inside the up to 2 s celld gives in-flight requests on a Preserve
-/// shutdown. It answers `/fast` at once.
-fn slow_worker() -> Value {
-    let module = r#"
-export default {
-  async fetch(request) {
-    if (new URL(request.url).pathname === "/fast") {
-      return new Response("fast");
-    }
-    console.log("slow request accepted");
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    return new Response("finished");
-  },
-};
-"#;
-    json!({
-        "module": { "name": "worker.js", "content": module },
-        "config": { "compatibility_date": "2026-09-01" },
-    })
-}
-
 /// A Worker that logs when a request arrives and answers it once `gate`
 /// opens, so the test decides how long it stays in flight; open it within
 /// the up to 2 s celld gives in-flight requests on a Preserve shutdown. It
@@ -1839,20 +1816,27 @@ fn a_clean_stop_finishes_requests_in_flight_before_clearing_the_serve_config() {
         harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
     running(&daemon, None);
     daemon.create_app("shop");
-    commit_served(&daemon, "shop", slow_worker());
+    let gate = Gate::new();
+    commit_served(&daemon, "shop", gated_worker(&gate));
     wait_advertised(&fake, &["svc:shop"]);
     wait_serving(data.path(), &["svc:shop"]);
 
     // shop stays advertised and served until the request its Node accepted
     // is answered and the Node has stopped, which meanwhile turns new
-    // requests away with a 503.
+    // requests away with a 503. Hold the in-flight request until that refusal.
     let request = request_in_flight(&daemon, "shop");
     let rejected = rejected_while_draining(&daemon, "shop");
-    daemon.stop();
+    let rejected = thread::scope(|scope| {
+        let stop = scope.spawn(|| daemon.stop());
+        let rejected = rejected.join();
+        gate.open();
+        stop.join().unwrap();
+        rejected.unwrap()
+    });
     let (status, body, answered) = request.join().unwrap();
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert!(body.contains("finished"), "{body}");
-    let (status, body, refused) = rejected.join().unwrap().expect("a request turned away");
+    let (status, body, refused) = rejected.expect("a request turned away");
     assert_eq!(status, 503, "{body}\n{}", daemon.logs());
     assert!(body.contains("draining"), "{body}");
     let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
