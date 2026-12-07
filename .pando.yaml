@@ -1,0 +1,4 @@
+hooks:
+  post-create:
+    - name: Allow direnv
+      command: direnv allow
