@@ -293,6 +293,22 @@ describe("refusalOf", () => {
     ).toContain(message);
   });
 
+  test("leaves out Domain's retiring classes the Worker doesn't host, and refuses one it does", () => {
+    const retiring: BindingRow = {
+      sid: "Shop.Domain",
+      data: {
+        retiringClasses: [
+          { group: "Shop", className: "Shop.Counter", binding: "Shop.Counter" },
+          { group: "Shop", className: "Domain", binding: "Shop.Counter.BeforeVersions" },
+        ],
+      },
+    };
+    expect(refusal([retiring])).toBeUndefined();
+    expect(refusal([retiring], ["Shop.Counter"])).toBe(
+      'Durable Object class Shop.Counter retires by moving its objects into another class (from "Shop.Domain"), which an Organism can\'t run yet',
+    );
+  });
+
   test("refuses renaming a class an earlier deploy retired", () => {
     expect(
       refusalOf([hosted("Tally", "Tally", { renamedFrom: "Counter" })], {

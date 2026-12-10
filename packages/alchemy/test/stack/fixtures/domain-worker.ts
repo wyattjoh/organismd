@@ -1,8 +1,8 @@
 // A minimal Domain model hosted on Durable Objects, as `@alchemy.run/domain`
 // lays one out on Cloudflare: one aggregate and a view of every counter's
-// total, whose classes take dotted names (`Shop.TotalsView`). The view isn't
-// keyed by the aggregate it reads, so bumping its `VERSION` rebuilds it in a
-// new class from the history, retiring the old generation's classes.
+// total, hosted as routes of the model's one class, with a dotted name
+// (`Shop.Domain`). The view isn't keyed by the aggregate it reads, so bumping
+// its `VERSION` rebuilds its new generation from the history.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Domain from "@alchemy.run/domain";
 import * as DomainCloudflare from "@alchemy.run/domain/Cloudflare";
@@ -20,8 +20,7 @@ const CounterId = Schema.String;
 class Added extends Domain.Event("Added", { amount: Schema.Int }) {}
 
 class Add extends Domain.Command("Add", {
-  target: CounterId,
-  input: { amount: Schema.Int },
+  input: { counterId: CounterId, amount: Schema.Int },
   events: [Added],
 }) {}
 
@@ -30,6 +29,7 @@ class Counter extends Domain.Aggregate("Counter", {
   state: Schema.Struct({ total: Schema.Int }),
   initial: { total: 0 },
   commands: [Add],
+  keyOf: (command) => command.counterId,
   decide: { Add: (_counter, command) => [new Added({ amount: command.amount })] },
   evolve: { Added: (counter, event) => ({ total: counter.total + event.amount }) },
 }) {}
@@ -62,7 +62,7 @@ export default Cloudflare.Worker(
         const request = yield* HttpServerRequest;
         const url = new URL(request.url, "http://localhost");
         if (url.pathname === "/add") {
-          const receipt = yield* counters.send("a", new Add({ amount: 1 }));
+          const receipt = yield* counters.send(new Add({ counterId: "a", amount: 1 }));
           return yield* HttpServerResponse.json({
             stream: receipt.stream,
             version: receipt.version,

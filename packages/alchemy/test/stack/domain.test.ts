@@ -80,15 +80,15 @@ describe("a Domain model on Durable Objects", () => {
   );
 
   test(
-    "rebuilds a bumped view in a new class, retiring the old generation's, and reads it caught up",
+    "rebuilds a bumped view in its model's one class and reads it caught up",
     async () => {
       shop.write("worker.ts", worker(2));
       const plan = await shop.plan();
       expectSuccess("alchemy plan", plan);
       expect(plan.output).toContain(BACKFILL);
-      expect(plan.output).toMatch(
-        /Organism: Worker Api retires Durable Object class Shop\.TotalsView\S*; its objects stay in the App's Prefix/,
-      );
+      // Domain hosts a model in one class (`Shop.Domain`) since beta.88, so a
+      // view's new generation is a route there, not a class to retire.
+      expect(plan.output).not.toContain("retires Durable Object class");
       expectSuccess("alchemy deploy", await shop.deploy());
       // Every event recorded before the bump, applied by the new generation.
       expect(await totalAfter(shop.stage, receipt, 2)).toEqual({ version: 2, sum: 6 });

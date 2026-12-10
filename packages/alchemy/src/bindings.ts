@@ -298,6 +298,22 @@ export const refusalOf = (
       if (key === "containers") {
         continue;
       }
+      if (key === "retiringClasses" && Array.isArray(value)) {
+        // Domain's old classes (beta.88's one class per model): a deploy
+        // moves their objects out, which needs Cloudflare's Workflows and
+        // listing APIs. One the Worker doesn't host is left out, as on
+        // Cloudflare; one it hosts would lose its objects.
+        const hosted = value
+          .map((item) => (item as { className?: unknown } | null)?.className)
+          .find(
+            (className): className is string =>
+              typeof className === "string" && options.previousClasses.includes(className),
+          );
+        if (hosted !== undefined) {
+          return `Durable Object class ${hosted} retires by moving its objects into another class (from ${JSON.stringify(sid)}), which an Organism can't run yet`;
+        }
+        continue;
+      }
       return `binding data \`${key}\` is not supported yet (from ${JSON.stringify(sid)})`;
     }
   }
