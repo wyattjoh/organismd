@@ -82,6 +82,67 @@ const scopedPolicy = () => {
 };
 afterAll(() => fixture.dispose(), DEPLOY_TIMEOUT);
 
+const accessSource = (email: string) =>
+  stackSource({
+    preamble: `
+    const team = yield* Cloudflare.Access.Group("Team", { include: [{ email: { email: ${JSON.stringify(email)} } }] });
+    const policy = yield* Cloudflare.Access.Policy("TeamOnly", { decision: "allow", include: [{ group: { id: team.groupId } }] });
+  `,
+    workerProps:
+      'access: { policies: [policy.policyId] }, env: { COUNTER: Cloudflare.DurableObject("Counter") },',
+  });
+const stock = stack({
+  "alchemy.run.ts": accessSource("Sam@example.com"),
+  "worker.ts": source.content,
+});
+afterAll(() => stock.dispose(), DEPLOY_TIMEOUT);
+
+test(
+  "deploys stock Access and reconciles group-only edits and gate removal",
+  async () => {
+    expectSuccess("deploy Worker with stock Access", await stock.deploy());
+    const { name } = (await appFor(stock.stage))!;
+    const address = await nodeAddress(name);
+    const reach = (headers?: Record<string, string>) =>
+      fetch(`http://${address}/`, { headers, signal: AbortSignal.timeout(5000) });
+    const other = { "Tailscale-User-Login": "Kim@example.com" };
+    expect((await reach()).status).toBe(403);
+    expect((await reach(login)).status).toBe(200);
+    expect((await reach(other)).status).toBe(403);
+    stock.write("alchemy.run.ts", accessSource("Kim@example.com"));
+    expectSuccess("deploy changed Group", await stock.deploy());
+    expect((await reach(login)).status).toBe(403);
+    expect((await reach(other)).status).toBe(200);
+    stock.write(
+      "alchemy.run.ts",
+      stackSource({ workerProps: 'env: { COUNTER: Cloudflare.DurableObject("Counter") },' }),
+    );
+    expectSuccess("remove access and local declarations", await stock.deploy());
+    expect((await reach()).status).toBe(200);
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test.skip(
+  "f74: a gated Worker-owned WebSocket should echo across the router",
+  async () => {
+    const reproduction = stack({
+      "alchemy.run.ts": accessSource("Sam@example.com"),
+      "worker.ts": source.content,
+    });
+    try {
+      expectSuccess("deploy gated Worker", await reproduction.deploy());
+      const { name } = (await appFor(reproduction.stage))!;
+      expect(
+        await websocketExchange(name, "/worker-socket", ["routed Worker echo"], login),
+      ).toEqual(["routed Worker echo"]);
+    } finally {
+      await reproduction.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
 const assets = stack({
   "alchemy.run.ts": stackSource({
     preamble:
@@ -106,8 +167,7 @@ const stage = async (artifact: Artifact): Promise<string> => {
 test(
   "adds and removes the router on an existing singleton, and restores the gate on rollback",
   async () => {
-    // Keep the Alchemy refusal until ticket 6. Deploy the stock singleton,
-    // then use the same versioned Commit wire contract as its provider.
+    // Exercise rollback directly through the versioned Commit contract.
     expectSuccess("deploy the original singleton", await fixture.deploy());
     const { name } = (await appFor(fixture.stage))!;
     const path = `/apps/${name}`;
@@ -209,6 +269,7 @@ test(
       "expected 101, got 403",
     );
     expect(await (await reach({ headers: machine(name, name) }, "/count")).text()).toBe("1");
+    // f74: celld 0.6.3 does not preserve Worker-owned upgrades through service bindings.
     expect(await websocketExchange(name, "/socket", ["first", "second"], login)).toEqual([
       "first",
       "second",

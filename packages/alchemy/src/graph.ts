@@ -38,7 +38,7 @@ export type AccessStack = Declared & { name: string; stage: string };
 /** Stable per declaration, and never mistaken for a Cloudflare or cap ID. */
 export const localAccessId = (
   stack: Pick<AccessStack, "name" | "stage">,
-  kind: NonNullable<ReturnType<typeof accessKindOf>>,
+  kind: NonNullable<ReturnType<typeof accessKindOf>> | "application",
   fqn: string,
 ) => {
   const hash = createHash("sha256")

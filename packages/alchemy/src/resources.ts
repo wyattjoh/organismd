@@ -21,6 +21,7 @@ import {
   type DataCheck,
   dataRefusal,
   KV_CHECK,
+  isWorkerAccessEnrollment,
   QUEUE_CHECK,
   R2_CHECK,
   refuseUnsupported,
@@ -376,23 +377,42 @@ export const AccessGroupLive = () =>
     }),
   );
 
-/** Stock Workers synthesize an Application for inline access configuration. */
+/** Alchemy synthesizes an Application for inline access; it never provisions anything here. */
 export const AccessApplicationLive = () => {
-  const refuse = () =>
-    Effect.fail(
-      new UnsupportedResourceError({
-        message: "Organism: Cloudflare Access Applications are not supported",
-      }),
-    );
-  const check = () => refuseUnsupported().pipe(Effect.andThen(refuse));
+  const check = Effect.fn(function* (fqn: string) {
+    yield* refuseUnsupported();
+    const stack = yield* Stack;
+    if (!isWorkerAccessEnrollment(stack, fqn)) {
+      return yield* new UnsupportedResourceError({
+        message: `Organism: Access Application ${fqn}: only dedicated Worker enrollments are supported`,
+      });
+    }
+    return stack;
+  });
   return Provider.effect(
     Cloudflare.Access.Application,
     Effect.succeed({
-      read: check,
-      diff: check,
-      reconcile: check,
-      lookup: refuse,
-      delete: refuse,
+      stables: ["applicationId", "accountId"] as const,
+      read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
+      diff: ({ fqn }) => check(fqn).pipe(Effect.as(undefined)),
+      reconcile: Effect.fn(function* ({ fqn, news }) {
+        const stack = yield* check(fqn);
+        return {
+          applicationId: localAccessId(stack, "application", fqn),
+          name: news.name ?? `${stack.name}-${stack.stage}-${fqn}`,
+          type: "self_hosted" as const,
+          domain: "",
+          aud: "",
+          destinations: undefined,
+          oauthConfiguration: undefined,
+          saasApp: undefined,
+          accountId: ACCESS_ACCOUNT,
+          createdAt: undefined,
+          updatedAt: undefined,
+        };
+      }),
+      lookup: refuseAccessLookup,
+      delete: () => Effect.void,
     }),
   );
 };

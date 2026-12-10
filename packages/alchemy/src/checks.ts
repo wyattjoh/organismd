@@ -112,7 +112,6 @@ const UNSUPPORTED_WORKER_PROPS = [
   "version",
   "preview",
   "routes",
-  "access",
   "tailConsumers",
   "streamingTailConsumers",
   "rules",
@@ -282,6 +281,55 @@ const declaredWorkerAccess = Effect.fn(function* (
   // A present but unresolved gate must not become an absent one.
   return yield* compileAccess(fqn, resolved ?? null, graph.local);
 });
+
+/** Recognize only the dedicated Application Alchemy synthesizes for an inline Worker gate. */
+export const isWorkerAccessEnrollment = (stack: Declared, fqn: string): boolean => {
+  if (!fqn.endsWith("/Access")) return false;
+  const owner = fqn.slice(0, -"/Access".length);
+  const worker = stack.resources[owner];
+  const application = propsOf(stack.resources[fqn] ?? {});
+  if (
+    worker?.Type !== Cloudflare.Worker.Type ||
+    propsOf(worker).access === undefined ||
+    application.type !== "self_hosted"
+  )
+    return false;
+  if (
+    Object.keys(application).some(
+      (key) =>
+        ![
+          "type",
+          "name",
+          "policies",
+          "sessionDuration",
+          "allowedIdps",
+          "autoRedirectToIdentity",
+          "appLauncherVisible",
+        ].includes(key),
+    )
+  )
+    return false;
+  const rows = (stack.bindings[fqn] ?? []) as readonly BindingRow[];
+  if (rows.length !== 1 || rows[0]?.sid !== `enroll:${owner}` || Array.isArray(rows[0].data))
+    return false;
+  const destinations = (
+    rows[0].data as { destinations?: { type?: unknown; workerId?: unknown }[] } | undefined
+  )?.destinations;
+  return (
+    Array.isArray(destinations) &&
+    destinations.length === 2 &&
+    destinations.every((destination, index) => {
+      const id = destination.workerId;
+      return (
+        destination.type === (index === 0 ? "worker" : "preview_worker") &&
+        Output.isPropExpr(id) &&
+        id.identifier === "workerId" &&
+        Output.isResourceExpr(id.expr) &&
+        id.expr.src.FQN === owner
+      );
+    })
+  );
+};
 
 /** Compiled policy and its normalized dependency digest for one Worker. */
 export const workerAccessWithin = Effect.fn(function* (stack: AccessStack, fqn: string) {
@@ -1166,7 +1214,6 @@ export const refuseUnsupported = Effect.fn(function* () {
     yield* declaredWorkerAccess(resource.FQN, input, access);
     gatedWorker ??= resource.FQN;
   }
-  // Keep the feature refused until its ingress lifecycle is verified.
   if (gatedWorker !== undefined) {
     for (const resource of Object.values(stack.resources)) {
       if (resource.Type !== Cloudflare.Worker.Type) continue;
@@ -1178,9 +1225,16 @@ export const refuseUnsupported = Effect.fn(function* () {
         });
       }
     }
-    return yield* new UnsupportedWorkerError({
-      message: `Organism: Worker ${gatedWorker}: \`access\` is not supported by an Organism`,
-    });
+  }
+  for (const resource of Object.values(stack.resources)) {
+    if (
+      resource.Type === Cloudflare.Access.Application.Type &&
+      !isWorkerAccessEnrollment(stack, resource.FQN)
+    ) {
+      return yield* unsupportedResource(
+        `Access Application ${resource.FQN}: only dedicated Worker enrollments are supported`,
+      );
+    }
   }
   // Validate standalone declarations too, including a Group cycle not yet
   // referenced by a Worker.

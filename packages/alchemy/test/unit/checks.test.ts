@@ -9,10 +9,8 @@ import { deploy } from "alchemy/Deploy";
 import { evalStack } from "alchemy/EvalStack";
 import { layerNonInteractive } from "alchemy/Interaction";
 import * as Output from "alchemy/Output";
-import * as Plan from "alchemy/Plan";
 import { Stack } from "alchemy/Stack";
 import { inMemoryState } from "alchemy/State";
-import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -194,9 +192,7 @@ describe("local Worker Access declarations", () => {
               expect(inline).toEqual(referenced);
               expect(independent).toBeDefined();
               expect(yield* workerAccessWithin(stack, "Open")).toBeUndefined();
-              expect(yield* Effect.flip(refuseUnsupported())).toMatchObject({
-                message: "Organism: Worker Referenced: `access` is not supported by an Organism",
-              });
+              yield* refuseUnsupported();
               const resources = { ...stack.resources };
               delete resources["Directory/Team"];
               expect(
@@ -214,26 +210,17 @@ describe("local Worker Access declarations", () => {
     expect(first.independent?.digest).toBe(second.independent?.digest);
   });
 
-  test("the Alchemy plan refuses the synthesized Application and Worker before staging", async () => {
-    const exit = await Effect.runPromiseExit(
-      evalStack(
-        accessStack("example.com"),
-        (stack) =>
-          Plan.make(stack).pipe(
-            Effect.provideService(
-              ConfigProvider.ConfigProvider,
-              ConfigProvider.fromUnknown({
-                ORGANISM_URL: "http://127.0.0.1:1",
-                ORGANISM_API_TOKEN: "test-token",
-              }),
-            ),
-          ),
-        { stage: "unit" },
-      ).pipe(Effect.provide(accessTestServices)),
-    );
-    expect(Exit.isFailure(exit) && String(exit.cause)).toContain(
-      "Worker Referenced: `access` is not supported",
-    );
+  test("refuses a standalone Access Application even when named like an enrollment", async () => {
+    expect(
+      await sweep([
+        worker({ access: { policies: [{ decision: "allow", include: ["everyone"] }] } }),
+        {
+          Type: "Cloudflare.Access.Application",
+          id: "Api/Access",
+          Props: { type: "self_hosted" },
+        },
+      ]),
+    ).toContain("only dedicated Worker enrollments are supported");
   });
 
   test("stock Policy and Group providers reconcile identities without cloud credentials", async () => {

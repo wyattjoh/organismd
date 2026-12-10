@@ -201,6 +201,14 @@ Workers joined by service bindings deploy as one App, sharing its Node, so its s
 
 Set `apiService` to also serve the Organism API over the tailnet as the API Service, `svc:<apiService>`, at `https://<apiService>.<tailnet>.ts.net`. It has no default, and organismd refuses to start when it is set without `api.listen`, since the service proxies HTTPS 443 to that TCP API. Every request through it still needs an API token, so point Alchemy's `ORGANISM_URL` at the service URL and keep the token. organismd defines and advertises it the way it does an App's service, but serves it by proxying to `api.listen`, not to a Node. It carries the `apiServiceTags`, which are required with `apiService` and never fall back to the `serviceTags`, so the tailnet's grants to the API stay separate from its grants to the Apps, and a comment naming the Organism's API, which marks it as organismd's; a service of that name organismd didn't define is a `conflict` and left alone. No App may take its name: creating one answers 409. `GET /status` reports it under `tailscale.apiService` (name, URL, state and error, the same states as an App's service), and `organismctl status` prints an `API Service:` line. organismd never deletes its definition; after unsetting `apiService`, delete `svc:<apiService>` in the admin console if you no longer want it.
 
+### Gate a Worker's tailnet ingress
+
+Set a stock `Cloudflare.Worker`'s `access: { policies: [...] }` to narrow who can reach that Worker over the tailnet. For example, `access: { policies: [{ decision: "allow", include: [{ email: { email: "sam@example.com" } }] }] }` allows that Serve login if tailnet grants already permit reaching the App. Local `Cloudflare.Access.Policy` and `Cloudflare.Access.Group` declarations can share rules. This is not Cloudflare Access or an Organism API token; it does not issue JWTs or admit public traffic. The App is still the trust boundary, and internal bindings are not gated. See [ADR 0022](docs/adr/0022-worker-access-policies.md) for the supported policy and capability forms.
+
+Gated Apps require Landlock and loopback ingress. Landlock confines Nodes, not other host processes. Any process on the host that can reach a Node's port can forge `Tailscale-User-*` headers. Trust the host and fence Node ports from other local users with host firewall rules; do not expose them through an unsanitized proxy.
+
+With celld 0.6.3, keep WebSockets in Durable Objects for gated Workers and for all members of multi-Worker Apps. The App Router forwards through service bindings, which drop Worker-owned upgrades (f74).
+
 ### Prepare the tailnet
 
 organismd edits neither the tailnet policy nor its devices; the operator sets both up once:

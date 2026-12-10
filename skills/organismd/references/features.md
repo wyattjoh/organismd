@@ -36,6 +36,14 @@ Use stock Alchemy Workers bindings for KV, D1, R2, Queue producers/consumers, an
 
 Bind a Worker Loader with `LOADER: Cloudflare.Workers.WorkerLoader()` in `Cloudflare.Worker`'s `env`; the provider emits it as a celld `worker_loaders` entry. `env.LOADER.get(id, getCode)` and `env.LOADER.load(code)` compile the code into a separate V8 isolate in the same process as the loader, on the same Node. The loaded Worker has no bindings of its own (no data bindings, vars, secrets or loader): it reaches only the `env` its `WorkerCode` passes, and capability calls run back in the loader's isolate. The isolate is not a kernel boundary.
 
+## Worker Access
+
+A stock Worker's `access: { policies: [...] }` narrows existing tailnet grants after the App Router selects the destination Worker. Use allow policies with local Access Policy and Group declarations; this does not manage Cloudflare Access Applications, issue JWTs, enable public login or restrict internal service bindings. Worker Access is separate from daemon API tokens. See [ADR 0022](../../../docs/adr/0022-worker-access-policies.md) for supported selectors and capability claims.
+
+Gated Nodes require Landlock and a loopback origin. Landlock confines Nodes, not other host processes. Any process on the host that can connect to a Node port can forge `Tailscale-User-*`; trust the host and use firewall rules to fence Node ports from other local users.
+
+Keep WebSockets in Durable Objects for gated Workers and all members of multi-Worker Apps: celld 0.6.3 drops Worker-owned upgrades when the App Router forwards through a service binding (f74).
+
 ## Service bindings and Apps
 
 Workers joined by service bindings, in either direction and transitively, deploy as one App: `Cloudflare.Workers.bindWorker(Greeter)`, `Cloudflare.Workers.Fetch`, or a Worker in an async Worker's `env` (`GREETER: greeter`, or `Cloudflare.WorkerEntrypoint(greeter, "Named")` for a named `WorkerEntrypoint`). Fetch and RPC work as on Cloudflare; only plain data crosses an RPC call (no stubs, functions, `RpcTarget` or streams), and entrypoint `props` are refused. The Workers of one App share its Node, Prefix, data bindings and Brokered secrets: a KV, D1, R2 or Queue bound from two of them is one dataset, and two may share a secret name only with one value.
