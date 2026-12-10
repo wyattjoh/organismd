@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.11.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.10.0...organism-alchemy-v0.11.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **alchemy:** stacks must use Alchemy 2.0.0-beta.88 and Effect 4.2.
+
+### Features
+
+* **alchemy:** deploy Effect UI Websites ([dba8c18](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/dba8c1827aa82b52c2c94e2e3201d90d52d770d0))
+* **alchemy:** upgrade to Alchemy 2.0.0-beta.88 and Effect 4.2.1 ([6e211bb](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/6e211bb3a69228c165b25e6cc94af4b6b6e339f5))
+
+
+### Bug Fixes
+
+* **alchemy:** build Foldkit Websites through their beta.88 source provider ([4ce1076](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/4ce10768932c89d59b53d1d084bdedaaf12e3d77))
+* **alchemy:** deploy Domain models in beta.88's one-class layout ([617903c](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/617903c8e4d2689aa345ba3543b5fec78dd363fc))
+* **alchemy:** re-export only a Worker source's own exports ([52a0944](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/52a0944af2ef069ad74bc28efc5b1609a1477bd8))
+
 ## [0.10.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.9.0...organism-alchemy-v0.10.0) (2026-11-21)
 
 
