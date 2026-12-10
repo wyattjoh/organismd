@@ -21,3 +21,9 @@ Detailed, file-scoped guidance lives in `.claude/rules/`: `tooling.md`, `integra
 Never let a Redacted value reach the bucket in plaintext: the State service seals it (ADR 0017, `state.md`).
 
 Never cite a cap on the number of Tailscale Services as a constraint or motivation; it doesn't bind this project. Weigh Service designs on routing, Funnel, TLS, and isolation instead.
+
+## Dependency References
+
+| Dependency | Version | Path |
+| ---------- | ------- | ---- |
+| workerd | 1.20261117.1 | `.claude/references/workerd` |

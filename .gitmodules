@@ -1,3 +1,6 @@
 [submodule ".claude/references/celld"]
 	path = .claude/references/celld
 	url = https://github.com/denoland/celld
+[submodule ".claude/references/workerd"]
+	path = .claude/references/workerd
+	url = https://github.com/cloudflare/workerd
