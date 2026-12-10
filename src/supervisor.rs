@@ -1088,6 +1088,14 @@ impl Supervisor {
                 let service = AppService {
                     services: entry.exposure(public).services,
                     port: entry.public_port(),
+                    accept_access_cap: entry.deployed.as_ref().is_some_and(|commit| {
+                        commit.workers.iter().any(|worker| {
+                            worker
+                                .access
+                                .as_ref()
+                                .is_some_and(|access| access.requires_caps)
+                        })
+                    }),
                     draining: entry.deletion == Deletion::Active,
                 };
                 (entry.app.name.clone(), service)

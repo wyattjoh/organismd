@@ -305,6 +305,8 @@ enum Pass {
 /// being deleted, whose services drain.
 pub type Apps = BTreeMap<String, AppService>;
 
+const WORKER_ACCESS_CAP: &str = "organism.dev/cap/access";
+
 /// One Tailscale Service of an App.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceExposure {
@@ -325,6 +327,10 @@ pub struct AppService {
     /// The public port of the App's Node, which Serve proxies to on
     /// loopback.
     pub port: u16,
+    /// Whether any Worker in the committed App needs Access grant evidence.
+    /// Serve selects a Service before the router selects a Worker, so every
+    /// Service reaching this App accepts the same cap.
+    pub accept_access_cap: bool,
     /// The App is being deleted: its service is no longer defined, but the
     /// node keeps whatever it already advertises and serves for it, so the
     /// Node finishes the requests it accepted and its clients receive them,
@@ -337,6 +343,19 @@ impl AppService {
     fn labels(&self) -> impl Iterator<Item = &str> {
         self.services.iter().map(|service| service.label.as_str())
     }
+
+    fn proxy(&self) -> ProxyTarget {
+        ProxyTarget {
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
+            accept_access_cap: self.accept_access_cap,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProxyTarget {
+    address: SocketAddr,
+    accept_access_cap: bool,
 }
 
 /// A service a pass keeps in place: an App's, or the API Service.
@@ -350,7 +369,7 @@ struct Target {
     /// Its ownership marker, the `comment` organismd defines it with.
     marker: String,
     /// Where Serve proxies its requests.
-    proxy: SocketAddr,
+    proxy: ProxyTarget,
 }
 
 /// organismd's supervised `tailscaled`.
@@ -966,11 +985,10 @@ impl Tailscaled {
         let targets = self.targets(apps);
         defined.retain(|label, _| targets.contains_key(label));
         let (mut failed, fresh) = self.define(&targets, &approved, defined).await;
-        // The services of the Apps being deleted, by label, with their
-        // Nodes' ports.
-        let draining: BTreeMap<&str, u16> = (apps.iter())
+        // The existing Serve targets of the Apps being deleted, by label.
+        let draining: BTreeMap<&str, ProxyTarget> = (apps.iter())
             .filter(|(_, service)| service.draining)
-            .flat_map(|(_, service)| service.labels().map(|label| (label, service.port)))
+            .flat_map(|(_, service)| service.labels().map(|label| (label, service.proxy())))
             .filter(|(label, _)| !targets.contains_key(*label))
             .collect();
         let awaiting = self
@@ -1032,7 +1050,7 @@ impl Tailscaled {
                             true => worker_service_marker(&self.organism_id, app, label),
                             false => ownership_marker(&self.organism_id, app),
                         },
-                        proxy: SocketAddr::from((Ipv4Addr::LOCALHOST, service.port)),
+                        proxy: service.proxy(),
                     };
                     (label.to_string(), target)
                 })
@@ -1059,7 +1077,10 @@ impl Tailscaled {
                         worker: false,
                         tags: tags.clone(),
                         marker: api_ownership_marker(&self.organism_id),
-                        proxy: listen,
+                        proxy: ProxyTarget {
+                            address: listen,
+                            accept_access_cap: false,
+                        },
                     };
                     targets.insert(name.to_string(), target);
                 }
@@ -1126,7 +1147,7 @@ impl Tailscaled {
         &self,
         targets: &BTreeMap<String, Target>,
         defined: &BTreeMap<String, Vec<String>>,
-        draining: &BTreeMap<&str, u16>,
+        draining: &BTreeMap<&str, ProxyTarget>,
         approved: &BTreeSet<String>,
         suffix: &str,
     ) -> anyhow::Result<bool> {
@@ -1156,13 +1177,8 @@ impl Tailscaled {
         // Likewise keep serving a draining App, but never serve it anew.
         let still_served = (draining.iter())
             .filter(|(app, _)| served(app))
-            .map(|(app, port)| {
-                (
-                    app.to_string(),
-                    SocketAddr::from((Ipv4Addr::LOCALHOST, *port)),
-                )
-            });
-        let proxies: BTreeMap<String, SocketAddr> = defined
+            .map(|(app, target)| (app.to_string(), *target));
+        let proxies: BTreeMap<String, ProxyTarget> = defined
             .keys()
             .map(|label| (label.clone(), targets[label].proxy))
             .chain(still_served)
@@ -1175,7 +1191,7 @@ impl Tailscaled {
         }
         self.served.send_replace(
             (proxies.iter())
-                .map(|(label, proxy)| (label.clone(), proxy.port()))
+                .map(|(label, proxy)| (label.clone(), proxy.address.port()))
                 .collect(),
         );
         let awaiting = (defined.keys()).any(|label| !approved.contains(&service_name(label)));
@@ -1366,15 +1382,18 @@ fn api_ownership_marker(organism_id: &str) -> String {
 
 /// The serve config that serves each service over HTTPS on 443, proxying to
 /// its address in `proxies`, and nothing else.
-fn serve_config(proxies: &BTreeMap<String, SocketAddr>, suffix: &str) -> Value {
+fn serve_config(proxies: &BTreeMap<String, ProxyTarget>, suffix: &str) -> Value {
     if proxies.is_empty() {
         return json!({});
     }
     let services: serde_json::Map<String, Value> = proxies
         .iter()
         .map(|(label, proxy)| {
-            let proxy = format!("http://{}", reachable(*proxy));
-            let web = json!({ format!("{label}.{suffix}:443"): { "Handlers": { "/": { "Proxy": proxy } } } });
+            let mut handler = json!({ "Proxy": format!("http://{}", reachable(proxy.address)) });
+            if proxy.accept_access_cap {
+                handler["AcceptAppCaps"] = json!([WORKER_ACCESS_CAP]);
+            }
+            let web = json!({ format!("{label}.{suffix}:443"): { "Handlers": { "/": handler } } });
             (
                 service_name(label),
                 json!({ "TCP": { "443": { "HTTPS": true } }, "Web": web }),

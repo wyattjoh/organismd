@@ -2181,6 +2181,128 @@ fn wait_api_service(daemon: &Daemon, state: &str) -> Value {
 }
 
 #[test]
+fn worker_access_cap_follows_the_committed_app_across_all_its_services() {
+    if !harness::landlock_abi().is_some_and(|abi| abi >= 9) {
+        assert_ne!(
+            std::env::var("ORGANISM_REQUIRE_SANDBOX").as_deref(),
+            Ok("1")
+        );
+        println!("SKIPPED: Landlock ABI 9 or higher is required");
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let config = || DaemonConfig {
+        sandbox: Some("landlock".to_string()),
+        ..api_tailnet(&fake, &api, runtime.path(), data.path(), true)
+    };
+    // Keep one Service awaiting approval to exercise unchanged reconciliation.
+    let state = serving_file(data.path());
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(
+        state.with_file_name("fake-policy.json"),
+        json!({ "approve": ["svc:shop", "svc:blog", format!("svc:{API_SERVICE}")] }).to_string(),
+    )
+    .unwrap();
+    let mut daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    deploy(&daemon, "blog");
+    daemon.create_app("shop");
+    let shop = daemon.stage(worker("shop"));
+    let alias = daemon.stage(worker("shop-alias"));
+    let base_router = json!({
+        "module": { "name": "router.js", "content": "export default { fetch() { return new Response(null, {status: 403}) } };" },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "services": [
+                { "binding": "SHOP", "service": "shop" },
+                { "binding": "ALIAS", "service": "shop-alias" },
+            ],
+            "vars": { "__ORGANISM_ROUTES": json!({
+                "defaultScript": "SHOP", "services": { "shop": "SHOP", "shop-alias": "ALIAS" }
+            }).to_string() }
+        }
+    });
+    let mut gated_router = base_router.clone();
+    let policy =
+        r#"{"version":1,"policies":[{"include":[{"kind":"everyone"}],"require":[],"exclude":[]}]}"#;
+    gated_router["config"]["vars"]["__ORGANISM_ACCESS"] = json!(
+        json!({
+            "version": 1, "app": "shop", "bindings": {
+                "SHOP": { "script": "shop", "policy": policy },
+                "ALIAS": { "script": "shop-alias", "policy": null }
+            },
+        })
+        .to_string()
+    );
+    let open = exposed(&shop, "shop", json!({}));
+    let mut gated = open.clone();
+    gated["access"] = json!({ "version": 1, "policyCount": 1, "requiresCaps": true,
+        "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e" });
+    let commit =
+        |daemon: &Daemon, root: Value, router: Value| {
+            let router = daemon.stage(router);
+            let (code, body) = daemon.request("POST", "/apps/shop/commit", Some(json!({
+            "defaultScript": "shop", "workers": [exposed(&alias, "shop-alias", json!({})), root,
+                { "artifact": router, "router": true }]
+        })));
+            assert_eq!(code, 200, "{body}");
+        };
+    let check = |daemon: &Daemon, gated: bool| {
+        let mut expected = serve_config(daemon, &["blog", "shop"]);
+        let shop_handler = format!("shop.{SUFFIX}:443");
+        let alias_handler = format!("shop-alias.{SUFFIX}:443");
+        let mut handler =
+            expected["Services"]["svc:shop"]["Web"][&shop_handler]["Handlers"]["/"].clone();
+        if gated {
+            handler["AcceptAppCaps"] = json!(["organism.dev/cap/access"]);
+        }
+        expected["Services"]["svc:shop"]["Web"][&shop_handler]["Handlers"]["/"] = handler.clone();
+        expected["Services"]["svc:shop-alias"] = json!({
+            "TCP": { "443": { "HTTPS": true } }, "Web": { alias_handler: { "Handlers": { "/": handler } } }
+        });
+        expected["Services"][format!("svc:{API_SERVICE}")] = json!({
+            "TCP": { "443": { "HTTPS": true } }, "Web": { format!("{API_SERVICE}.{SUFFIX}:443"): {
+                "Handlers": { "/": { "Proxy": format!("http://{}", daemon.remote.unwrap()) } }
+            } }
+        });
+        wait_until(
+            "the committed Access cap configuration",
+            JOIN_TIMEOUT,
+            || {
+                let current = fake
+                    .events_named("serve-config")
+                    .last()?
+                    .get("config")?
+                    .clone();
+                (current == expected).then_some(())
+            },
+        );
+    };
+    commit(&daemon, gated, gated_router);
+    check(&daemon, true);
+    let config_writes = fake.events_named("serve-config").len();
+    let advertisements = fake.events_named("advertise").len();
+    wait_until(
+        "the awaiting alias to be advertised again",
+        JOIN_TIMEOUT,
+        || (fake.events_named("advertise").len() > advertisements).then_some(()),
+    );
+    assert_eq!(fake.events_named("serve-config").len(), config_writes);
+    daemon.stop();
+
+    let daemon = harness.daemon_with(&bucket, config());
+    running(&daemon, None);
+    check(&daemon, true);
+    commit(&daemon, open, base_router);
+    check(&daemon, false);
+}
+
+#[test]
 fn the_api_service_serves_the_api_behind_its_bearer_token() {
     let harness = Harness::start();
     let bucket = harness.bucket();
