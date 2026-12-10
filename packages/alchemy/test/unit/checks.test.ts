@@ -160,6 +160,23 @@ const accessTestServices = Layer.mergeAll(
 );
 
 describe("local Worker Access declarations", () => {
+  test("a gate routes even a singleton and refuses a worker-first asset order", async () => {
+    const access = { policies: [{ decision: "allow", include: ["everyone"] }] };
+    const isolated = (props: Record<string, unknown>) => ({
+      resources: { Api: resource(worker(props)) },
+      bindings: {},
+    });
+    expect(isRoutedWorker(isolated({}), "Api")).toBe(false);
+    expect(isRoutedWorker(isolated({ access }), "Api")).toBe(true);
+    expect(await sweep([worker({ name: "organism-router", access })])).toContain(
+      "Worker Api is named organism-router, which the router of its App deploys under",
+    );
+    for (const runWorkerFirst of [true, ["/first/*"]]) {
+      expect(
+        await sweep([worker({ access, assets: { directory: "public", runWorkerFirst } })]),
+      ).toContain("`assets.runWorkerFirst` is not supported in an App routed for Worker Access");
+    }
+  });
   test("stock Worker props resolve nested outputs to the same policy as inline rules", async () => {
     const plan = (domain: string) =>
       Effect.runPromise(

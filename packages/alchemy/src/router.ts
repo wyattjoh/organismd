@@ -19,13 +19,19 @@
 import { createHash } from "node:crypto";
 import type { Artifact } from "./client.ts";
 import { RESERVED_PREFIX, SCHEDULED_ENTRYPOINT } from "./runtime.ts";
-import { type WorkerAccess, WORKER_ACCESS_VERSION } from "./worker-access.ts";
+import {
+  type WorkerAccess,
+  WORKER_ACCESS_RUNTIME,
+  WORKER_ACCESS_VERSION,
+} from "./worker-access.ts";
 
 /**
  * The script the router deploys under, which no Worker of a routed App may
  * take; organismd reserves it too.
  */
 export const ROUTER_SCRIPT = "organism-router";
+
+export const needsRouter = (members: number, gated: boolean) => members > 1 || gated;
 
 /**
  * The var holding the router's routes, as JSON.
@@ -66,7 +72,9 @@ const COMPATIBILITY_DATE = "2026-09-01";
  * already ran that occurrence, as long as this isolate remembers them (for
  * a day at most): an evicted isolate retries every Worker.
  */
-export const ROUTER_MODULE = `let routes;
+const routerModule = (
+  gated: boolean,
+) => `${gated ? `${WORKER_ACCESS_RUNTIME}\nlet accessTable;\n` : ""}let routes;
 const DAY_MS = 86400000;
 const ran = new Map();
 const hostOf = (request) =>
@@ -74,21 +82,54 @@ const hostOf = (request) =>
     .toLowerCase()
     .replace(/:[0-9]*$/, "")
     .replace(/\\.$/, "");
+const denied = () => new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });
+const forward = (request, login) => {
+  const email = "Cf-Access-Authenticated-User-Email";
+  const jwt = "Cf-Access-Jwt-Assertion";
+  if (login == null && !request.headers.has(email) && !request.headers.has(jwt)) return request;
+  const forwarded = new Request(request);
+  forwarded.headers.delete(email);
+  forwarded.headers.delete(jwt);
+  if (login != null) forwarded.headers.set(email, login);
+  return forwarded;
+};
 export default {
   fetch(request, env) {
-    routes ??= JSON.parse(env[${JSON.stringify(ROUTES_VAR)}]);
-    const host = hostOf(request);
-    const hostnames = routes.hostnames ?? {};
-    const label = host.split(".")[0];
-    const binding = Object.hasOwn(hostnames, host)
-      ? hostnames[host]
-      : Object.hasOwn(routes.services, label)
-        ? routes.services[label]
-        : routes.defaultScript;
-    return env[binding].fetch(request);
+    let target, forwarded;
+    try {
+      routes ??= ${gated ? "strictJSON" : "JSON.parse"}(env[${JSON.stringify(ROUTES_VAR)}]);
+      const host = hostOf(request);
+      const hostnames = routes.hostnames ?? {};
+      const label = host.split(".")[0];
+      const binding = Object.hasOwn(hostnames, host)
+        ? hostnames[host]
+        : Object.hasOwn(routes.services, label)
+          ? routes.services[label]
+          : routes.defaultScript;
+      if (typeof binding !== "string") return denied();
+      target = env[binding];
+      if (typeof target?.fetch !== "function") return denied();
+      ${
+        gated
+          ? `accessTable ??= readAccessTable(env[${JSON.stringify(ACCESS_VAR)}], routes);
+      const entry = accessTable.bindings.get(binding);
+      if (entry === undefined) return denied();
+      let login;
+      if (entry.policy !== null) {
+        const principal = principalOf(request.headers, accessTable.app, entry.script);
+        if (principal === undefined || !entry.policy.policies.some((clause) => matches(clause, principal))) return denied();
+        login = principal.login;
+      }
+      forwarded = forward(request, login);`
+          : `forwarded = forward(request);`
+      }
+    } catch {
+      return denied();
+    }
+    return target.fetch(forwarded);
   },
   async scheduled(controller, env) {
-    routes ??= JSON.parse(env[${JSON.stringify(ROUTES_VAR)}]);
+    routes ??= ${gated ? "strictJSON" : "JSON.parse"}(env[${JSON.stringify(ROUTES_VAR)}]);
     const { cron, scheduledTime } = controller;
     const crons = routes.crons ?? {};
     const scripts = Object.hasOwn(crons, cron) ? crons[cron] : [];
@@ -126,6 +167,8 @@ export default {
 };
 `;
 
+export const ROUTER_MODULE = routerModule(false);
+
 /**
  * The router's Artifact for `routes`: one service binding per Worker it
  * reaches, named by its position, one to the scheduled entrypoint of each
@@ -153,15 +196,9 @@ export const routerArtifact = (routes: Routes) => {
   const scheduledBinding = (index: number) => `${RESERVED_PREFIX}SCHEDULED_${index}`;
   const crons = [...new Set(timed.flatMap(([, crons]) => crons))].sort();
   const access = routes.access;
-  // Until ingress evaluation is installed, a staged gated router cannot
-  // accidentally forward any request, even outside the Alchemy refusal.
-  const content =
-    access === undefined
-      ? ROUTER_MODULE
-      : ROUTER_MODULE.replace(
-          "    return env[binding].fetch(request);",
-          '    return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });',
-        );
+  // The generated module knows whether a policy table is required. A
+  // dropped or malformed table never turns a gated router into an open one.
+  const content = access === undefined ? ROUTER_MODULE : routerModule(true);
   const artifact: Artifact = {
     module: { name: "router.js", content },
     wasm: [],

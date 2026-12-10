@@ -1,8 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { ROUTER_MODULE, ROUTES_VAR, routerArtifact } from "../../src/router.ts";
+import { ACCESS_VAR, ROUTER_MODULE, ROUTES_VAR, routerArtifact } from "../../src/router.ts";
+import { compileWorkerAccess } from "../../src/worker-access.ts";
 
 type Controller = { cron: string; scheduledTime: number; noRetry: () => void };
 type Handler = {
@@ -13,10 +11,10 @@ type Handler = {
 /**
  * The router's module, loaded as celld would load it.
  */
-const loadRouter = async () => {
-  const file = path.join(mkdtempSync(path.join(tmpdir(), "organism-router-")), "router.mjs");
-  writeFileSync(file, ROUTER_MODULE);
-  return ((await import(file)) as { default: Handler }).default;
+let moduleId = 0;
+const loadRouter = async (content = ROUTER_MODULE) => {
+  const url = `data:text/javascript;base64,${Buffer.from(`// isolate ${moduleId++}\n${content}`).toString("base64")}`;
+  return ((await import(url)) as { default: Handler }).default;
 };
 
 /**
@@ -102,6 +100,206 @@ describe("an App's router", () => {
     expect(routerArtifact(routes).digest).not.toBe(
       routerArtifact({ ...routes, services: { hello: "greeter" } }).digest,
     );
+  });
+});
+
+const user = (login: string) => ({ "Tailscale-User-Login": login });
+const grant = (scope: object, worker = "api", app = "shop") => ({ v: 1, app, worker, ...scope });
+const capHeader = (records: unknown[]) => ({
+  "Tailscale-App-Capabilities": JSON.stringify({ "organism.dev/cap/access": records }),
+});
+const gate = (policies: unknown[]) => {
+  const compiled = compileWorkerAccess("Api", { policies });
+  if (!compiled) throw new Error("expected compiled Worker Access");
+  return compiled;
+};
+
+const gatedRouter = async () => {
+  const policy = gate([
+    {
+      decision: "allow",
+      include: [{ group: "cap-group:finance" }],
+      require: [{ emailDomain: "example.com" }],
+      exclude: [{ email: "blocked@example.com" }],
+    },
+    { decision: "allow", include: [{ serviceToken: "cap-service:ci" }] },
+  ]);
+  const { artifact } = routerArtifact({
+    defaultScript: "api",
+    services: { api: "api", open: "open", public: "open" },
+    hostnames: { "public.example.test": "api" },
+    crons: { api: ["* * * * *"] },
+    access: { app: "shop", policies: { api: policy, open: null } },
+  });
+  const config = artifact.config as { vars: Record<string, string> };
+  const received: Request[] = [];
+  const scheduled: number[] = [];
+  const protectedWorker = {
+    fetch: (request: Request) => {
+      received.push(request);
+      return new Response("api");
+    },
+  };
+  const env: Record<string, unknown> = {
+    ...config.vars,
+    __ORGANISM_WORKER_0: protectedWorker,
+    __ORGANISM_WORKER_1: {
+      fetch: (request: Request) => {
+        if (new URL(request.url).pathname === "/internal") return protectedWorker.fetch(request);
+        received.push(request);
+        return new Response("open");
+      },
+    },
+    __ORGANISM_SCHEDULED_0: {
+      run: ({ scheduledTime }: Controller) => {
+        scheduled.push(scheduledTime);
+        return {};
+      },
+    },
+  };
+  const router = await loadRouter(artifact.module?.content);
+  return { router, env, received, scheduled };
+};
+
+const send = async (
+  fixture: Awaited<ReturnType<typeof gatedRouter>>,
+  host: string,
+  headers: Record<string, string> = {},
+  path = "/",
+) => fixture.router.fetch(new Request(`http://${host}${path}`, { headers }), fixture.env);
+
+const denied = (response: Response) => {
+  expect(response.status).toBe(403);
+  expect(response.headers.get("Cache-Control")).toBe("no-store");
+};
+
+describe("gated Worker ingress", () => {
+  test("uses the resolved binding, including default and public hostname, not the Service label", async () => {
+    const fixture = await gatedRouter();
+    const caps = capHeader([grant({ group: "finance" })]);
+    const allowed = { ...user("Sam@EXAMPLE.com"), ...caps };
+    for (const host of [
+      "api.ts.net",
+      "unrecognized.ts.net",
+      "constructor.ts.net",
+      "public.example.test",
+      "PUBLIC.example.test.:443",
+    ]) {
+      denied(await send(fixture, host, user("Sam@example.com")));
+      expect(await (await send(fixture, host, allowed)).text()).toBe("api");
+    }
+    denied(await send(fixture, "unrecognized.ts.net", { ...user("blocked@example.com"), ...caps }));
+    denied(
+      await send(fixture, "unrecognized.ts.net", { ...user("Sam@example.com.evil.test"), ...caps }),
+    );
+    denied(await send(fixture, "unrecognized.ts.net", caps)); // a bare Group is not a principal
+    denied(
+      await send(fixture, "unrecognized.ts.net", capHeader([grant({ service: "ci" }, "open")])),
+    );
+    denied(
+      await send(
+        fixture,
+        "unrecognized.ts.net",
+        capHeader([grant({ service: "ci" }, "api", "another-app")]),
+      ),
+    );
+    expect(await (await send(fixture, "public.ts.net")).text()).toBe("open");
+    expect(await (await send(fixture, "open.ts.net", {}, "/internal")).text()).toBe("api");
+    await fixture.router.scheduled(
+      { cron: "* * * * *", scheduledTime: 1, noRetry: () => {} },
+      fixture.env,
+    );
+    expect(fixture.scheduled).toEqual([1]);
+  });
+
+  test("malformed or ambiguous identity cannot satisfy a capability clause", async () => {
+    const fixture = await gatedRouter();
+    const machine = capHeader([grant({ service: "ci" })]);
+    const cap = "Tailscale-App-Capabilities";
+    const duplicate =
+      '{"organism.dev/cap/access":[{"v":1,"app":"other","app":"shop","worker":"api","service":"ci"}]}';
+    const malformed: Record<string, string>[] = [
+      {},
+      {
+        "Cf-Access-Authenticated-User-Email": "Sam@example.com",
+        "Cf-Access-Jwt-Assertion": "spoof",
+      },
+      { [cap]: "{}" },
+      { [cap]: "" },
+      { [cap]: "=".repeat(8193) },
+      { [cap]: duplicate },
+      { [cap]: machine[cap] + ", " + machine[cap] },
+      { [cap]: "=?UTF-8?Q?hello?=" },
+      capHeader([grant({ service: "ci", group: "payroll" })]),
+      capHeader([
+        grant({ service: "ci" }),
+        { v: 2, app: "different", worker: "api", service: "ci" },
+      ]),
+      { ...machine, ...user("Sam@example.com, Sam@example.com") },
+      { ...machine, ...user("") },
+      { ...machine, ...user("=?UTF-8?Q?Sam?=@example.com") },
+      { ...machine, ...user("Sam@éxample.com") },
+      { ...machine, "Tailscale-Funnel-Request": "?1" },
+    ];
+    for (const header of malformed) denied(await send(fixture, "unknown.ts.net", header));
+    expect(fixture.received).toHaveLength(0);
+    expect(await (await send(fixture, "unknown.ts.net", machine)).text()).toBe("api");
+    expect(fixture.received[0]?.headers.get("Cf-Access-Authenticated-User-Email")).toBeNull();
+  });
+
+  test("forwarding sanitizes claimed CF identity and preserves body and upgrade headers", async () => {
+    const fixture = await gatedRouter();
+    const spoof = {
+      "Cf-Access-Authenticated-User-Email": "spoof@example.com",
+      "Cf-Access-Jwt-Assertion": "spoof",
+    };
+    const headers = {
+      ...spoof,
+      ...user("Sam@EXAMPLE.com"),
+      ...capHeader([grant({ group: "finance" })]),
+    };
+    await fixture.router.fetch(
+      new Request("http://public.example.test/", { method: "POST", body: "payload", headers }),
+      fixture.env,
+    );
+    const forwarded = fixture.received[0];
+    expect(await forwarded?.text()).toBe("payload");
+    expect(forwarded?.headers.get("Cf-Access-Authenticated-User-Email")).toBe("Sam@EXAMPLE.com");
+    expect(forwarded?.headers.get("Cf-Access-Jwt-Assertion")).toBeNull();
+    await send(fixture, "unknown.ts.net", {
+      ...headers,
+      Upgrade: "websocket",
+      Connection: "Upgrade",
+    });
+    expect(fixture.received[1]?.headers.get("Upgrade")).toBe("websocket");
+    await send(fixture, "open.ts.net", spoof);
+    expect(fixture.received[2]?.headers.get("Cf-Access-Authenticated-User-Email")).toBeNull();
+    expect(fixture.received[2]?.headers.get("Cf-Access-Jwt-Assertion")).toBeNull();
+  });
+
+  test("a missing entry, malformed rule, or dropped table cannot widen access", async () => {
+    for (const change of [
+      (env: Record<string, unknown>) => {
+        delete env[ACCESS_VAR];
+      },
+      (env: Record<string, unknown>) => {
+        env[ACCESS_VAR] = '{"version":9}';
+      },
+      (env: Record<string, unknown>) => {
+        env[ACCESS_VAR] = String(env[ACCESS_VAR]).replace(
+          '"kind\\\":\\\"capGroup',
+          '"kind\\\":\\\"unknown',
+        );
+      },
+      (env: Record<string, unknown>) => {
+        env[ROUTES_VAR] = String(env[ROUTES_VAR]).replace("__ORGANISM_WORKER_0", "missing");
+      },
+    ]) {
+      const fixture = await gatedRouter();
+      change(fixture.env);
+      denied(await send(fixture, "unknown.ts.net", capHeader([grant({ service: "ci" })])));
+      expect(fixture.received).toHaveLength(0);
+    }
   });
 });
 

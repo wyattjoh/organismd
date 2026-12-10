@@ -67,7 +67,7 @@ import {
   workerNamedBy,
 } from "./graph.ts";
 import { isScriptName } from "./name.ts";
-import { ROUTER_SCRIPT } from "./router.ts";
+import { needsRouter, ROUTER_SCRIPT } from "./router.ts";
 import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 import {
   appSettingsRefusal,
@@ -737,29 +737,36 @@ const serviceTargetRefusal = (stack: Declared, fqn: string) => {
   return undefined;
 };
 
-/**
- * Whether the Worker `fqn` belongs to an App with more than one Worker, so
- * that App's router, not celld, fires its crons.
- *
- * @param stack - The stack's declared resources.
- * @param fqn - The Worker's FQN.
- * @returns Whether the Worker is one of a routed App's.
- */
-export const isRoutedWorker = (stack: Declared, fqn: string) =>
-  componentOf(stack, fqn).workers.length > 1;
+const componentHasAccess = (stack: Declared, workers: readonly string[]) =>
+  workers.some((fqn) => propsOf(stack.resources[fqn] ?? {}).access !== undefined);
 
-/**
- * Why the stack's routers can't be deployed, or `undefined` when they can:
- * a component with more than one Worker, which a router serves, can't have
- * a Worker pinned to the router's script name.
- */
+/** Whether the App has multiple members or any Worker declares a gate. */
+export const isRoutedWorker = (stack: Declared, fqn: string) => {
+  const { workers } = componentOf(stack, fqn);
+  return needsRouter(workers.length, componentHasAccess(stack, workers));
+};
+
+/** The routed asset wrapper cannot reproduce a worker-first asset order. */
+export const accessAssetOrderRefusal = (stack: Declared, fqn: string, assets: unknown) => {
+  if (typeof assets !== "object" || assets === null) return;
+  const mode = (assets as { runWorkerFirst?: unknown }).runWorkerFirst;
+  if (mode === undefined || mode === false || mode === UNRESOLVED) return;
+  if (componentHasAccess(stack, componentOf(stack, fqn).workers)) {
+    return "`assets.runWorkerFirst` is not supported in an App routed for Worker Access";
+  }
+};
+
+/** A routed App cannot give a member the reserved router script name. */
 const routerNameRefusal = (stack: Declared) => {
   for (const component of componentsOf(stack)) {
     const named = component.workers.find(
       (fqn) => propsOf(stack.resources[fqn] ?? {}).name === ROUTER_SCRIPT,
     );
-    if (component.workers.length > 1 && named !== undefined) {
-      return `Worker ${named} is named ${ROUTER_SCRIPT}, which the router of its App deploys under, since service bindings join it to other Workers; rename the Worker`;
+    if (
+      named !== undefined &&
+      needsRouter(component.workers.length, componentHasAccess(stack, component.workers))
+    ) {
+      return `Worker ${named} is named ${ROUTER_SCRIPT}, which the router of its App deploys under; rename the Worker`;
     }
   }
   return undefined;
@@ -1159,8 +1166,18 @@ export const refuseUnsupported = Effect.fn(function* () {
     yield* declaredWorkerAccess(resource.FQN, input, access);
     gatedWorker ??= resource.FQN;
   }
-  // Keep the feature refused until the daemon and router enforce it.
+  // Keep the feature refused until its ingress lifecycle is verified.
   if (gatedWorker !== undefined) {
+    for (const resource of Object.values(stack.resources)) {
+      if (resource.Type !== Cloudflare.Worker.Type) continue;
+      const assets = yield* resolveKnown(propsOf(resource).assets);
+      const refusal = accessAssetOrderRefusal(stack, resource.FQN, assets);
+      if (refusal !== undefined) {
+        return yield* new UnsupportedWorkerError({
+          message: `Organism: Worker ${resource.FQN}: ${refusal}`,
+        });
+      }
+    }
     return yield* new UnsupportedWorkerError({
       message: `Organism: Worker ${gatedWorker}: \`access\` is not supported by an Organism`,
     });

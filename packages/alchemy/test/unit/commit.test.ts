@@ -131,7 +131,7 @@ describe("commitWorkers", () => {
         },
       }),
     });
-    expect(router.artifact.module?.content).not.toContain("return env[binding].fetch(request)");
+    expect(router.artifact.module?.content).toContain("readAccessTable");
     const submit = (organism: ReturnType<typeof fakeOrganism>) =>
       Effect.runPromiseExit(
         commitWorkers(

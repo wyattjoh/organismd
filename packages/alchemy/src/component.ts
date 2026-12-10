@@ -22,7 +22,7 @@ import * as Redacted from "effect/Redacted";
 import { UnsupportedWorkerError, workerAccessWithin } from "./checks.ts";
 import type * as Client from "./client.ts";
 import { accessMarker, type Committed, commitWorkers } from "./commit.ts";
-import { routerArtifact } from "./router.ts";
+import { needsRouter, routerArtifact } from "./router.ts";
 import { type AppService, oneServiceOf, serviceNotice, settledView } from "./service.ts";
 import {
   type AppSettings,
@@ -649,39 +649,38 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   );
   // The router is staged each reconcile, which costs nothing when its
   // content-addressed Artifact is already there.
-  const router =
-    members.length === 1 && !gated
-      ? undefined
-      : yield* client.stage(
-          routerArtifact({
-            defaultScript,
-            access: gated
-              ? {
-                  app,
-                  policies: Object.fromEntries(
-                    [...access].map(([script, entry]) => [script, entry?.policy ?? null]),
-                  ),
-                }
-              : undefined,
-            services: Object.fromEntries(
-              members
-                .filter((member) => member.workersDev)
-                .map((member) => [member.script, member.script]),
+  const router = !needsRouter(members.length, gated)
+    ? undefined
+    : yield* client.stage(
+        routerArtifact({
+          defaultScript,
+          access: gated
+            ? {
+                app,
+                policies: Object.fromEntries(
+                  [...access].map(([script, entry]) => [script, entry?.policy ?? null]),
+                ),
+              }
+            : undefined,
+          services: Object.fromEntries(
+            members
+              .filter((member) => member.workersDev)
+              .map((member) => [member.script, member.script]),
+          ),
+          // Pingap forwards a public hostname's Host unchanged, so the
+          // router, not its first label, picks the member it names.
+          hostnames: Object.fromEntries(
+            members.flatMap((member) =>
+              member.hostnames.map((hostname) => [hostname, member.script]),
             ),
-            // Pingap forwards a public hostname's Host unchanged, so the
-            // router, not its first label, picks the member it names.
-            hostnames: Object.fromEntries(
-              members.flatMap((member) =>
-                member.hostnames.map((hostname) => [hostname, member.script]),
-              ),
-            ),
-            crons: Object.fromEntries(
-              members
-                .filter((member) => member.crons.length > 0)
-                .map((member) => [member.script, [...member.crons]]),
-            ),
-          }).artifact,
-        );
+          ),
+          crons: Object.fromEntries(
+            members
+              .filter((member) => member.crons.length > 0)
+              .map((member) => [member.script, [...member.crons]]),
+          ),
+        }).artifact,
+      );
   const result = yield* commitWorkers(
     client,
     app,

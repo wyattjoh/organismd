@@ -51,6 +51,7 @@ import {
 import {
   consumersOf,
   containersOf,
+  accessAssetOrderRefusal,
   isRoutedWorker,
   pinnedNameRefusal,
   refuseUnsupported,
@@ -314,6 +315,7 @@ const build = Effect.fn(function* (
   planned = false,
 ) {
   const stack = yield* Stack;
+  yield* refuseIf(fqn, accessAssetOrderRefusal(stack, fqn, props.assets));
   const website = isWebsite(props);
   const external = props.isExternal === true || website;
   const crons = cronsOf(props, bindings);
@@ -340,8 +342,7 @@ const build = Effect.fn(function* (
     wrap: needsWrapper(env, bindingAliases(bindings)),
     compatibility: compatibility(props.compatibility, external),
     crons,
-    // A Worker of an App with more than one has its crons fired by the
-    // App's router (ADR 0012).
+    // A routed App dispatches the Workers' crons (ADR 0012).
     scheduled: crons.length > 0 && routed,
     assetsFirst: routed && (props.assets !== undefined || website),
     runWorkerFirst: runWorkerFirstOf(props),
