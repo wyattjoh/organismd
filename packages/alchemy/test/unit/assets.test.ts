@@ -6,6 +6,7 @@ import path from "node:path";
 import { BunServices } from "@effect/platform-bun";
 import * as Effect from "effect/Effect";
 import { readSiteAssets, stageAssets } from "../../src/assets.ts";
+import { siteOf } from "../../src/worker.ts";
 
 const sha256 = (body: string) => createHash("sha256").update(body).digest("hex");
 
@@ -33,6 +34,33 @@ const refusal = async (assets: Parameters<typeof readSiteAssets>[0]) => {
 
 const read = (assets: Parameters<typeof readSiteAssets>[0]) =>
   Effect.runPromise(readSiteAssets(assets).pipe(Effect.provide(BunServices.layer)) as any) as any;
+
+describe("siteOf", () => {
+  test("prefers Website asset props over build defaults", async () => {
+    const directory = site({ "index.html": "<h1>hi</h1>" });
+    try {
+      const assets = await Effect.runPromise(
+        siteOf(
+          { vite: {}, assets: { notFoundHandling: "none" } },
+          {
+            assets: directory,
+            assetsConfig: {
+              notFoundHandling: "single-page-application",
+              htmlHandling: "drop-trailing-slash",
+            },
+          },
+        ).pipe(Effect.provide(BunServices.layer)),
+      );
+      expect(assets?.config).toEqual({
+        binding: "ASSETS",
+        html_handling: "drop-trailing-slash",
+        not_found_handling: "none",
+      });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("readSiteAssets", () => {
   test("describes each file by path, digest and size, and binds ASSETS", async () => {

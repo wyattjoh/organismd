@@ -394,15 +394,22 @@ const build = Effect.fn(function* (
  * The Worker's static assets: the client assets its source built, read with
  * its `assets` config, for a Website, else its `assets` prop. A Website
  * planned without building has none yet.
+ *
+ * @param props - The Worker's source and explicit asset settings.
+ * @param built - The built asset directory and its derived settings.
+ * @returns The assets to stage, if any.
  */
-const siteOf = (props: Props, built: Built) =>
+export const siteOf = (
+  props: Pick<Props, "assets" | "source" | "vite">,
+  built: Pick<Built, "assets" | "assetsConfig">,
+) =>
   isWebsite(props)
     ? built.assets === undefined
       ? Effect.succeed(undefined)
       : readSiteAssets({
-          ...(typeof props.assets === "object" ? props.assets : {}),
           // What the source's build derived, with the props on top.
           ...built.assetsConfig,
+          ...(typeof props.assets === "object" ? props.assets : {}),
           directory: built.assets,
         })
     : props.assets === undefined
