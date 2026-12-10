@@ -19,6 +19,7 @@
 import { createHash } from "node:crypto";
 import type { Artifact } from "./client.ts";
 import { RESERVED_PREFIX, SCHEDULED_ENTRYPOINT } from "./runtime.ts";
+import { type WorkerAccess, WORKER_ACCESS_VERSION } from "./worker-access.ts";
 
 /**
  * The script the router deploys under, which no Worker of a routed App may
@@ -30,6 +31,7 @@ export const ROUTER_SCRIPT = "organism-router";
  * The var holding the router's routes, as JSON.
  */
 export const ROUTES_VAR = `${RESERVED_PREFIX}ROUTES`;
+export const ACCESS_VAR = `${RESERVED_PREFIX}ACCESS`;
 
 /**
  * Where an App's router sends requests: each public hostname, and then each
@@ -42,6 +44,7 @@ export type Routes = {
   services: Record<string, string>;
   hostnames?: Record<string, string> | undefined;
   crons?: Record<string, string[]>;
+  access?: { app: string; policies: Record<string, WorkerAccess | null> } | undefined;
 };
 
 /**
@@ -140,6 +143,7 @@ export const routerArtifact = (routes: Routes) => {
       routes.defaultScript,
       ...Object.values(routes.services),
       ...hostnames.map(([, script]) => script),
+      ...Object.keys(routes.access?.policies ?? {}),
     ]),
   ];
   const binding = (script: string) => `${RESERVED_PREFIX}WORKER_${scripts.indexOf(script)}`;
@@ -148,8 +152,18 @@ export const routerArtifact = (routes: Routes) => {
     .sort(([a], [b]) => a.localeCompare(b));
   const scheduledBinding = (index: number) => `${RESERVED_PREFIX}SCHEDULED_${index}`;
   const crons = [...new Set(timed.flatMap(([, crons]) => crons))].sort();
+  const access = routes.access;
+  // Until ingress evaluation is installed, a staged gated router cannot
+  // accidentally forward any request, even outside the Alchemy refusal.
+  const content =
+    access === undefined
+      ? ROUTER_MODULE
+      : ROUTER_MODULE.replace(
+          "    return env[binding].fetch(request);",
+          '    return new Response(null, { status: 403, headers: { "Cache-Control": "no-store" } });',
+        );
   const artifact: Artifact = {
-    module: { name: "router.js", content: ROUTER_MODULE },
+    module: { name: "router.js", content },
     wasm: [],
     config: {
       compatibility_date: COMPATIBILITY_DATE,
@@ -162,6 +176,20 @@ export const routerArtifact = (routes: Routes) => {
         })),
       ],
       vars: {
+        ...(access === undefined
+          ? {}
+          : {
+              [ACCESS_VAR]: JSON.stringify({
+                version: WORKER_ACCESS_VERSION,
+                app: access.app,
+                bindings: Object.fromEntries(
+                  Object.entries(access.policies).map(([script, policy]) => [
+                    binding(script),
+                    { script, policy: policy === null ? null : JSON.stringify(policy) },
+                  ]),
+                ),
+              }),
+            }),
         [ROUTES_VAR]: JSON.stringify({
           defaultScript: binding(routes.defaultScript),
           services: Object.fromEntries(

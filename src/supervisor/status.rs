@@ -18,6 +18,8 @@ use crate::tailscale::TailscaleView;
 pub struct Status {
     /// The Organism's id, derived from its bucket.
     pub id: String,
+    /// Worker Access Commit/Artifact protocol supported by this daemon.
+    pub worker_access_version: u32,
     pub apps: Vec<AppStatus>,
     /// organismd's tailnet node, read from `tailscaled` at request time.
     pub tailscale: TailscaleView,
@@ -126,6 +128,7 @@ impl Supervisor {
                 None => PublicView::disabled(),
             },
             sandbox: self.sandbox_view,
+            worker_access_version: super::commit::WORKER_ACCESS_VERSION,
             storage_credentials: self.celld.credentials().view(),
             state_reseal,
             store_diagnose: self.store_diagnosis.lock().unwrap().clone(),

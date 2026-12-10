@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import type * as Client from "./client.ts";
 import { secretsDigest } from "./env.ts";
 import { SECRETS_TOKEN_VAR, SECRETS_URL_VAR } from "./runtime.ts";
+import { type AccessClause, type WorkerAccess, WORKER_ACCESS_VERSION } from "./worker-access.ts";
 
 /**
  * A Worker with Brokered secrets can't deploy because organismd brokers no
@@ -56,12 +57,44 @@ const isNoBroker = (error: Client.OrganismApiError) =>
  * a Container's settings, its script name and its exposure; or, last, the
  * App's router.
  */
+export type AccessMarker = {
+  version: typeof WORKER_ACCESS_VERSION;
+  digest: string;
+  policyCount: number;
+  requiresCaps: boolean;
+};
+
+const usesCaps = (clause: AccessClause): boolean =>
+  [...clause.include, ...clause.require, ...clause.exclude].some((rule) =>
+    rule.kind === "group"
+      ? usesCaps(rule.clause)
+      : rule.kind === "everyone" || rule.kind === "capGroup" || rule.kind === "capService",
+  );
+
+export const accessMarker = ({
+  policy,
+  digest,
+}: {
+  policy: WorkerAccess;
+  digest: string;
+}): AccessMarker => ({
+  version: policy.version,
+  digest,
+  policyCount: policy.policies.length,
+  requiresCaps: policy.policies.some(usesCaps),
+});
+
+export class WorkerAccessError extends Data.TaggedError("WorkerAccessError")<{
+  readonly message: string;
+}> {}
+
 export type WorkerArtifact =
   | {
       artifact: string | undefined;
       script: string;
       service: { tags?: string[] } | null;
       public: { hostnames: string[] } | null;
+      access?: AccessMarker;
     }
   | { artifact: string; router: true };
 
@@ -110,6 +143,17 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
 ) {
+  if (want.workers.some((worker) => "access" in worker && worker.access !== undefined)) {
+    const status = yield* client.status();
+    if (
+      status.workerAccessVersion !== WORKER_ACCESS_VERSION ||
+      status.sandbox?.mode !== "landlock"
+    ) {
+      return yield* new WorkerAccessError({
+        message: `Organism: App ${name} needs Worker Access protocol ${WORKER_ACCESS_VERSION} and the Landlock sandbox`,
+      });
+    }
+  }
   const digest = secretsDigest(
     want.secrets,
     Object.keys(want.secrets).length === 0 ? undefined : yield* client.digestKey(),

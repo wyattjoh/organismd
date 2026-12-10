@@ -2,6 +2,8 @@
 //! the Artifact, generate its `wrangler.json`, run `celld deploy` against the
 //! App's Prefix, then reload every Node until each serves the new Version.
 
+mod worker_access;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -27,6 +29,10 @@ use crate::registry::{Deployed, Record};
 use crate::secrets;
 use crate::state::{self, Claim};
 use crate::tailscale::ServiceView;
+
+pub(crate) use worker_access::VERSION as WORKER_ACCESS_VERSION;
+pub use worker_access::WorkerAccess;
+pub(super) use worker_access::gated as gated_access;
 
 /// A Commit's request for an App token: the vars the broker's URL and the
 /// token go in.
@@ -59,6 +65,8 @@ pub struct CommitWorker {
     pub service: Option<WorkerService>,
     /// The Worker's public hostnames; `None` for none.
     pub public: Option<WorkerPublic>,
+    /// Program and capabilities expected in the router's policy table.
+    pub access: Option<WorkerAccess>,
 }
 
 /// A Worker's own Tailscale Service settings.
@@ -110,6 +118,8 @@ struct ExposedWorker {
     service: Option<WorkerService>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     public: Option<WorkerPublic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access: Option<WorkerAccess>,
 }
 
 impl From<CommitWorker> for WorkerEntry {
@@ -120,7 +130,11 @@ impl From<CommitWorker> for WorkerEntry {
                 router: true,
             }),
             None => Self::Id(worker.artifact),
-            Some(script) if worker.service.is_none() && worker.public.is_none() => {
+            Some(script)
+                if worker.service.is_none()
+                    && worker.public.is_none()
+                    && worker.access.is_none() =>
+            {
                 Self::Named(NamedWorker {
                     artifact: worker.artifact,
                     script,
@@ -131,6 +145,7 @@ impl From<CommitWorker> for WorkerEntry {
                 script,
                 service: worker.service,
                 public: worker.public,
+                access: worker.access,
             }),
         }
     }
@@ -144,6 +159,7 @@ impl From<WorkerEntry> for CommitWorker {
             router: false,
             service: None,
             public: None,
+            access: None,
         };
         match entry {
             WorkerEntry::Id(artifact) => worker(artifact, None),
@@ -157,9 +173,11 @@ impl From<WorkerEntry> for CommitWorker {
                 script,
                 service,
                 public,
+                access,
             }) => Self {
                 service,
                 public,
+                access,
                 ..worker(artifact, Some(script))
             },
         }
@@ -238,11 +256,12 @@ fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str
         )));
     }
     if !per_worker
-        && let Some(index) =
-            (workers.iter()).position(|worker| worker.service.is_some() || worker.public.is_some())
+        && let Some(index) = (workers.iter()).position(|worker| {
+            worker.service.is_some() || worker.public.is_some() || worker.access.is_some()
+        })
     {
         return Err(Error::Invalid(format!(
-            "artifacts[{index}]: only a Commit of workers sets a Worker's service or public hostnames"
+            "artifacts[{index}]: only a Commit of workers sets a Worker's service, public hostnames or Access policy"
         )));
     }
     // Every Worker deploys under its own script, but a legacy record's
@@ -563,6 +582,7 @@ impl Supervisor {
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
         worker_scripts(name, &commit)?;
+        self.require_access_sandbox(&commit)?;
         let commit = &exposure::checked(commit)?;
         let (workers, vars, secrets) = (&commit.workers, &commit.vars, commit.secrets.as_ref());
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
@@ -578,12 +598,15 @@ impl Supervisor {
         // The App may have gone, or been deleted and created again, while
         // this Commit waited. The App it checked keeps its managers, and no
         // delete finishes while this Commit holds its lock.
-        let (current, waiting) = self.live_entry(name, |entry| {
+        let (current, waiting, guarded) = self.live_entry(name, |entry| {
             // Held starts leave the App without a Node until a Commit
             // deploys its last Worker, which this one may.
             let waiting = (entry.node.is_none() && held_starts(entry).is_none())
                 .then(|| entry.start_error.clone());
-            (entry.created, waiting)
+            let guarded = entry.access_commit_pending
+                || entry.deployed.as_ref().is_some_and(gated_access)
+                || gated_access(commit);
+            (entry.created, waiting, guarded)
         })?;
         check_incarnation(name, created, current)?;
         // A restored App whose Node couldn't start has nothing to serve a
@@ -634,11 +657,16 @@ impl Supervisor {
             // deployed, so the one deployed last, the router or else the anchor,
             // is the one the App serves, and every other Worker is
             // reached through its own named pointer.
-            let several = workers.len() > 1;
-            if several {
+            let hold = guarded || workers.len() > 1;
+            if hold {
                 self.hold_starts(name).await?;
-                if let Err(error) = self.record_intent(name, served_script(name, commit)).await {
-                    self.release_starts(name).await;
+                if let Err(error) = self
+                    .record_intent(name, served_script(name, commit), guarded)
+                    .await
+                {
+                    if !guarded {
+                        self.release_starts(name).await;
+                    }
                     return Err(error);
                 }
             }
@@ -646,7 +674,7 @@ impl Supervisor {
             match deployed.await {
                 Ok(version) => Ok(version),
                 Err(failure) => {
-                    if several {
+                    if hold {
                         self.recover(name).await;
                     }
                     Err(failure)
@@ -666,7 +694,9 @@ impl Supervisor {
         };
         // The selector names the Worker the App serves again, so its Nodes may
         // start, even one held for a rollback this Commit made needless.
-        self.release_starts(name).await;
+        if !guarded {
+            self.release_starts(name).await;
+        }
 
         // The Deployment is the App's now, whether or not every Node adopts it.
         // A record that can't be written fails the Commit: the Deployment
@@ -691,11 +721,27 @@ impl Supervisor {
             entry.app.tailscale = None;
             entry.app.public = None;
             entry.app.worker_services.clear();
-            (entry.record(), previous)
+            let mut record = entry.record();
+            if guarded {
+                record.committing = None;
+                record.access_commit_pending = false;
+                record.rolling_back = false;
+            }
+            (record, previous)
         })?;
         self.publish_services();
         self.changed.notify_one();
-        let recorded = self.write_record(&record, None, record.clone()).await;
+        let mut recorded = self
+            .write_record(&record, None, record.clone())
+            .await
+            .map(|_| ());
+        if guarded {
+            // Never clear the durable fence or start a Node while only the
+            // selector, not the matching gated Commit, is recorded.
+            recorded?;
+            self.release_starts(name).await;
+            recorded = Ok(());
+        }
         // celld's `POST /reload` always rebuilds the Deployment graph, even
         // when the anchor's Version is unchanged, so a Commit that changed
         // only another member reaches every Node too.
@@ -750,6 +796,7 @@ impl Supervisor {
     /// Worker's script at the App's name, and refusing one that reaches a
     /// script the Commit doesn't deploy.
     async fn load_workers(&self, name: &str, commit: &Deployed) -> Result<Vec<Artifact>, Error> {
+        self.require_access_sandbox(commit)?;
         let scripts = worker_scripts(name, commit)?;
         let anchor = (layout(name, commit).zip(&commit.workers))
             .find_map(|((role, _), worker)| (role == WorkerRole::Anchor).then_some(worker))
@@ -781,7 +828,17 @@ impl Supervisor {
                 )));
             }
         }
+        worker_access::check(name, commit, &artifacts)?;
         Ok(artifacts)
+    }
+
+    fn require_access_sandbox(&self, commit: &Deployed) -> Result<(), Error> {
+        if gated_access(commit) && self.sandbox.is_none() {
+            return Err(Error::Conflict(
+                "Worker Access requires the Landlock sandbox".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Issues the App a managed App token for a Deployment and adds the
@@ -859,11 +916,12 @@ impl Supervisor {
     /// daemon died before that Commit's last deploy finds the selector short
     /// of it ([`Record::committing`]). Nothing is written otherwise: a
     /// selector short of the last Commit's own script already shows it.
-    async fn record_intent(&self, name: &str, script: &str) -> Result<(), Error> {
+    async fn record_intent(&self, name: &str, script: &str, guarded: bool) -> Result<(), Error> {
         let record = self.live_entry(name, |entry| {
             let recorded = (entry.deployed.as_ref()).map(|deployed| served_script(name, deployed));
-            (recorded != Some(script)).then(|| {
+            (guarded || recorded != Some(script)).then(|| {
                 entry.committing = Some(script.to_string());
+                entry.access_commit_pending = guarded;
                 entry.record()
             })
         })?;
@@ -918,6 +976,7 @@ impl Supervisor {
             };
             let held = entry.held.send_replace(false);
             entry.committing = None;
+            entry.access_commit_pending = false;
             entry.rolling_back = false;
             entry.rollback_error = None;
             entry.rollback_failures = 0;
@@ -1073,10 +1132,12 @@ impl Supervisor {
     /// selector names no member the App doesn't serve. Runs under the App's
     /// Commit lock.
     async fn roll_back(self: &Arc<Self>, name: &str) -> Result<(), Error> {
-        let deployed = self.live_entry(name, |entry| entry.deployed.clone())?;
+        let (deployed, pending) = self.live_entry(name, |entry| {
+            (entry.deployed.clone(), entry.access_commit_pending)
+        })?;
         let Some(deployed) = deployed else {
             let selector = (self.read_selector(name).await).map_err(Error::Internal)?;
-            if selector.is_some_and(|selector| !selector.names_served(name)) {
+            if selector.is_some_and(|selector| pending || !selector.names_served(name)) {
                 return Err(Error::Conflict(format!(
                     "App {name} has no recorded Commit to roll back to; its next Commit deploys the Worker it serves"
                 )));
@@ -1110,17 +1171,23 @@ impl Supervisor {
         })?;
         let record = self.live_entry(name, |entry| {
             entry.version = Some(version.clone());
-            entry.committing = None;
-            entry.rolling_back = false;
-            entry.record()
+            let mut record = entry.record();
+            record.access_commit_pending = false;
+            record.committing = None;
+            record.rolling_back = false;
+            record
         })?;
+        let guarded = pending || gated_access(&deployed);
+        if guarded {
+            self.write_record(&record, None, record.clone()).await?;
+        }
         self.release_starts(name).await;
         log_line(
             false,
             &format!("[{name}]"),
             &format!("organism: rolled back to the last good Commit, Version {version}"),
         );
-        if let Err(error) = self.write_record(&record, None, record.clone()).await {
+        if !guarded && let Err(error) = self.write_record(&record, None, record.clone()).await {
             log_line(
                 true,
                 &format!("[{name}]"),
@@ -1262,11 +1329,18 @@ impl Supervisor {
     /// of either, only a member other than the anchor is.
     pub(super) async fn adopt_served_version(&self, record: &mut Record) -> bool {
         let name = record.app.name.clone();
+        let gated = record
+            .deployed
+            .as_ref()
+            .filter(|commit| gated_access(commit));
+        if record.access_commit_pending || record.rolling_back {
+            return true;
+        }
         let selector = match self.read_selector(&name).await {
             Ok(selector) => selector,
             Err(error) => {
                 eprintln!("organismd: could not read the Deployment App {name} serves: {error:#}");
-                return false;
+                return gated.is_some();
             }
         };
         let ends_on = (record.committing.as_deref())
@@ -1277,8 +1351,24 @@ impl Supervisor {
         };
         // A rollback after failed migrations, unfinished: the Fleet may
         // serve the failed Commit (ADR 0020).
-        if record.rolling_back || selector.as_ref().is_some_and(cut_short) {
+        if selector.as_ref().is_some_and(cut_short) {
             return true;
+        }
+        if let Some(commit) = gated {
+            if !selector.as_ref().is_some_and(|selector| {
+                selector.script.as_deref() == Some(ROUTER_SCRIPT)
+                    && Some(selector.version.as_str()) == record.version.as_deref()
+            }) {
+                return true;
+            }
+            if let Err(error) = self.load_workers(&name, commit).await {
+                eprintln!(
+                    "organismd: cannot restore gated App {name}: {}",
+                    error.message()
+                );
+                return true;
+            }
+            return false;
         }
         let served = selector.map(|selector| selector.version);
         if served.is_none() || served == record.version {
@@ -1567,6 +1657,8 @@ impl Supervisor {
         let restored = self.live_entry(name, |entry| {
             entry.version = previous.version;
             entry.artifact = previous.artifact;
+            entry.access_commit_pending |= entry.deployed.as_ref().is_some_and(gated_access)
+                || previous.deployed.as_ref().is_some_and(gated_access);
             entry.deployed = previous.deployed;
             entry.app = previous.app;
             entry.migration_error = previous.migration_error;

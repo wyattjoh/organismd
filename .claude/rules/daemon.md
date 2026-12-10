@@ -5,6 +5,8 @@ paths:
 
 # Daemon
 
+A gated Worker Commit requires Landlock and a loopback Node. Validate its versioned, App-scoped router table against the immutable staged Artifact and all member `access` markers before any deploy. Preserve `accessCommitPending` in the Registry before changing a selector to or from a gated Commit, including when the selected script name stays the same. Do not adopt an unmatched selector or start Nodes until the matching record is durable (or rollback succeeds). Downgrading to a daemon that cannot decode that record must fail closed. Landlock isolates Nodes, not other local users: the host is trusted, and operators must fence the Node ports from local callers that could forge `Tailscale-User-*`.
+
 Preserve the App, Node, Registry and Bucket-lease boundaries described below when changing the daemon. Follow the relevant ADRs in `docs/adr/` before changing deployment, isolation or configuration.
 
 Keep `GET /events` (`src/supervisor/events.rs`) to admins and observer API tokens (see [Access](access.md)): it streams full, private status snapshots as NDJSON. Subscribe before collecting the first snapshot, coalesce updates through a latest-value watch channel, and end streams on daemon shutdown. Reuse the one shared sampler for all subscribers; collect celld diagnostics every five seconds only while subscribed. Notify `Supervisor.changed` after mutations to visible App/Node state so they publish without waiting for that sample. `tests/events.rs` exercises authentication, multiple viewers, changes and reconnection through TCP. The public console projection belongs in `packages/console`, not in this private API.

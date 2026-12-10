@@ -380,6 +380,126 @@ fn a_restored_app_serves_on_the_same_port() {
     assert_eq!(served, "restored");
 }
 
+const ACCESS_POLICY: &str =
+    r#"{"version":1,"policies":[{"include":[{"kind":"everyone"}],"require":[],"exclude":[]}]}"#;
+
+fn access_router(policy: Value) -> Value {
+    json!({
+        "module": { "name": "router.js", "content": "export default { fetch() { return new Response(null, {status: 403}) } };" },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "services": [{ "binding": "__ORGANISM_WORKER_0", "service": "shop" }],
+            "vars": {
+                "__ORGANISM_ROUTES": json!({ "defaultScript": "__ORGANISM_WORKER_0", "services": {} }).to_string(),
+                "__ORGANISM_ACCESS": json!({ "version": 1, "app": "shop", "bindings": {
+                    "__ORGANISM_WORKER_0": { "script": "shop", "policy": policy }
+                }}).to_string(),
+            }
+        }
+    })
+}
+
+fn access_request(member: &str, router: &str) -> Value {
+    json!({
+        "defaultScript": "shop",
+        "workers": [{
+            "artifact": member, "script": "shop",
+            "access": { "version": 1, "policyCount": 1, "requiresCaps": true,
+                "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e" }
+        }, { "artifact": router, "router": true }]
+    })
+}
+
+#[test]
+fn worker_access_requires_matching_artifact_and_survives_only_confined_restore() {
+    if !harness::landlock_abi().is_some_and(|abi| abi >= 9) {
+        assert_ne!(
+            std::env::var("ORGANISM_REQUIRE_SANDBOX").as_deref(),
+            Ok("1")
+        );
+        println!("SKIPPED: Landlock ABI 9 or higher is required");
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let with_sandbox = |mode: &str| {
+        harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                sandbox: Some(mode.to_string()),
+                ..DaemonConfig::default()
+            },
+        )
+    };
+    let mut first = with_sandbox("landlock");
+    first.create_app("shop");
+    let (_, status) = first.request("GET", "/status", None);
+    assert_eq!(status["workerAccessVersion"], 1);
+    let member = first.stage(greeter("must not be served"));
+    let router = first.stage(access_router(json!(ACCESS_POLICY)));
+    let request = access_request(&member, &router);
+    for (bad, why) in [
+        (
+            first.stage(access_router(Value::Null)),
+            "missing marked router policy",
+        ),
+        (
+            first.stage(access_router(json!("not JSON"))),
+            "malformed policy IR",
+        ),
+        (first.stage(greeter("missing table")), "missing router"),
+    ] {
+        let (code, body) = first.request(
+            "POST",
+            "/apps/shop/commit",
+            Some(access_request(&member, &bad)),
+        );
+        assert_eq!(code, 400, "{body}");
+        assert!(body["error"].as_str().unwrap().contains(why), "{body}");
+    }
+    let mut mismatched = request.clone();
+    mismatched["workers"][0]["access"]["requiresCaps"] = json!(false);
+    let (code, body) = first.request("POST", "/apps/shop/commit", Some(mismatched));
+    assert_eq!(code, 400, "{body}");
+    let (_, app) = first.request("GET", "/apps/shop", None);
+    assert!(
+        app["version"].is_null(),
+        "an invalid Commit was activated: {app}"
+    );
+
+    let (code, body) = first.request("POST", "/apps/shop/commit", Some(request.clone()));
+    assert_eq!(code, 200, "{body}");
+    let version = body["version"].clone();
+    assert_eq!(first.app_get("shop", "/").0, 403);
+    first.stop();
+
+    let mut restored = with_sandbox("landlock");
+    let (_, app) = restored.request("GET", "/apps/shop", None);
+    assert_eq!(app["version"], version);
+    wait_until("the restored router to refuse HTTP", NODE_TIMEOUT, || {
+        try_http_get(
+            &restored.app_address("shop"),
+            "shop.test",
+            "/",
+            Some(Duration::from_secs(1)),
+        )
+        .ok()
+        .filter(|response| response.status == 403)
+    });
+    restored.stop();
+
+    let unconfined = with_sandbox("none");
+    let (_, app) = unconfined.request("GET", "/apps/shop", None);
+    assert_eq!(app["version"], version);
+    assert_eq!(app["nodes"], json!([]), "{app}");
+    let (code, body) = unconfined.request("POST", "/apps/shop/commit", Some(request));
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("Landlock"),
+        "{body}"
+    );
+}
+
 #[test]
 fn an_apps_config_is_its_committed_artifacts() {
     let harness = Harness::start();

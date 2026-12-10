@@ -50,6 +50,11 @@ pub struct Record {
     /// of it rolls the Commit back rather than adopt half of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub committing: Option<String>,
+    /// Set before changing a selector to or from a gated Commit. A restore
+    /// must roll it back, never adopt the selector without its policy. Older
+    /// readers refuse this record instead of starting an unverified Node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub access_commit_pending: bool,
     /// Why the D1 migrations of the App's first Commit failed: it kept the
     /// new Version, having no earlier Commit to roll back to, until a later
     /// Commit succeeds (ADR 0020).

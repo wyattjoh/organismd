@@ -84,6 +84,9 @@ export type Status = {
    * The Organism's id, derived from its bucket.
    */
   id: string;
+  /** Absent on a daemon predating Worker Access Commits. */
+  workerAccessVersion?: number;
+  sandbox?: { mode: "none" | "landlock" };
   /**
    * The public endpoint: whether organismd runs it, and the domains a
    * public hostname is one label under.
@@ -212,6 +215,7 @@ export type CommitWorker =
       script: string;
       service: { tags?: string[] } | null;
       public: { hostnames: string[] } | null;
+      access?: import("./commit.ts").AccessMarker;
     }
   | { artifact: string; router: true };
 

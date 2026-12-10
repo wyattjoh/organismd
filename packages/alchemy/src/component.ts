@@ -19,9 +19,9 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { UnsupportedWorkerError } from "./checks.ts";
+import { UnsupportedWorkerError, workerAccessWithin } from "./checks.ts";
 import type * as Client from "./client.ts";
-import { type Committed, commitWorkers } from "./commit.ts";
+import { accessMarker, type Committed, commitWorkers } from "./commit.ts";
 import { routerArtifact } from "./router.ts";
 import { type AppService, oneServiceOf, serviceNotice, settledView } from "./service.ts";
 import {
@@ -595,6 +595,15 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   const anchor =
     members.find((member) => member.own?.anchor === true) ?? memberOf(component.anchor)!;
   const app = recorded ?? anchor.script;
+  const stack = yield* Stack;
+  const access = new Map(
+    yield* Effect.forEach(members, (member) =>
+      workerAccessWithin(stack, member.fqn).pipe(
+        Effect.map((access) => [member.script, access] as const),
+      ),
+    ),
+  );
+  const gated = [...access.values()].some((entry) => entry !== undefined);
   // The anchor owns the App it names; it Commits on a first deploy.
   const owner = rootOf(anchor.fqn) ?? committing[0]!;
   const settings = yield* settingsOf(members);
@@ -614,12 +623,16 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     yield* client.updateApp(app, settingsBody(settings));
   }
   const defaultScript = anchor.script;
-  const workers = members.map((member) => ({
-    artifact: member.artifact,
-    script: member.script,
-    service: member.workersDev ? serviceOf(member) : null,
-    public: member.hostnames.length === 0 ? null : { hostnames: member.hostnames },
-  }));
+  const workers = members.map((member) => {
+    const policy = access.get(member.script);
+    return {
+      artifact: member.artifact,
+      script: member.script,
+      service: member.workersDev ? serviceOf(member) : null,
+      public: member.hostnames.length === 0 ? null : { hostnames: member.hostnames },
+      ...(policy === undefined ? {} : { access: accessMarker(policy) }),
+    };
+  });
   const exposure = JSON.stringify({
     defaultScript,
     services: members.map((member) => [
@@ -637,11 +650,19 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   // The router is staged each reconcile, which costs nothing when its
   // content-addressed Artifact is already there.
   const router =
-    members.length === 1
+    members.length === 1 && !gated
       ? undefined
       : yield* client.stage(
           routerArtifact({
             defaultScript,
+            access: gated
+              ? {
+                  app,
+                  policies: Object.fromEntries(
+                    [...access].map(([script, entry]) => [script, entry?.policy ?? null]),
+                  ),
+                }
+              : undefined,
             services: Object.fromEntries(
               members
                 .filter((member) => member.workersDev)

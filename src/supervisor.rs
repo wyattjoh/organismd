@@ -178,6 +178,7 @@ struct Entry {
     deployed: Option<Deployed>,
     /// See [`Record::committing`].
     committing: Option<String>,
+    access_commit_pending: bool,
     /// How a Commit under way exposes the App once it deploys; see
     /// [`Self::exposure`].
     exposing: Option<exposure::Exposure>,
@@ -572,6 +573,7 @@ impl Supervisor {
             artifact: None,
             deployed: None,
             committing: None,
+            access_commit_pending: false,
             migration_error: None,
             rolling_back: false,
             created: self.next_created(),
@@ -724,12 +726,15 @@ impl Supervisor {
                 return;
             }
             if cut_short.contains(&name) {
-                let why = match record.rolling_back {
-                    true => {
+                let why = match (record.access_commit_pending, record.rolling_back) {
+                    (true, _) => {
+                        format!("App {name}'s Worker Access Commit was not fully recorded")
+                    }
+                    (false, true) => {
                         format!("App {name} was rolling back after a Commit's D1 migrations failed")
                     }
-                    false => format!(
-                        "App {name}'s last Commit was cut short between its first and last deploy"
+                    (false, false) => format!(
+                        "App {name}'s last Commit could not be verified against its selector"
                     ),
                 };
                 eprintln!("organismd: {why}; rolling it back before its Node starts");
@@ -1918,6 +1923,16 @@ impl Supervisor {
     ) -> anyhow::Result<Node> {
         let node = generation.to_string();
         let (public, operator) = self.node_ports(apps, &app.name, generation, placement)?;
+        if let Some(entry) = apps.get(&app.name) {
+            if entry.access_commit_pending {
+                bail!("the App's Worker Access Commit has not finished");
+            }
+            if entry.deployed.as_ref().is_some_and(commit::gated_access)
+                && (self.sandbox.is_none() || base.is_none() || !public.ip().is_loopback())
+            {
+                bail!("Worker Access requires a Landlock-confined Node on a loopback listener");
+            }
+        }
         let data_dir = self.node_dir(&app.name, generation);
         let sandbox = match (&self.sandbox, base) {
             (None, _) => None,
@@ -2225,6 +2240,7 @@ impl Entry {
             artifact: record.artifact,
             deployed: record.deployed,
             committing: record.committing,
+            access_commit_pending: record.access_commit_pending,
             exposing: None,
             held: watch::Sender::new(false),
             rollback_error: None,
@@ -2268,6 +2284,7 @@ impl Entry {
             artifact: self.artifact.clone(),
             deployed: self.deployed.clone(),
             committing: self.committing.clone(),
+            access_commit_pending: self.access_commit_pending,
             migration_error: self.migration_error.clone(),
             rolling_back: self.rolling_back,
             created: self.created,

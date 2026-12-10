@@ -10,23 +10,31 @@ import {
   type CommitSecrets,
   type CommitWorker,
   OrganismApiError,
+  type Status,
 } from "../../src/client.ts";
-import { type Committed, commitWorkers } from "../../src/commit.ts";
+import { accessMarker, type Committed, commitWorkers } from "../../src/commit.ts";
+import { ACCESS_VAR, routerArtifact } from "../../src/router.ts";
+import { compileWorkerAccess } from "../../src/worker-access.ts";
 
 type Outcome = "ok" | "revoke-failed" | "failed" | "no-broker";
 
-const fakeOrganism = () => {
+const fakeOrganism = (status: Status = { id: "old" }) => {
   const commits: { workers: ReadonlyArray<CommitWorker>; secrets: CommitSecrets | undefined }[] =
     [];
   const commitOutcomes: Outcome[] = [];
   const cleanupOutcomes: ("ok" | "failed")[] = [];
   let cleanups = 0;
   let versions = 0;
+  let writes = 0;
   const failure = (status: number | undefined, message = "failed") =>
     new OrganismApiError({ method: "X", path: "/", status, message });
 
   const client = {
-    putSecrets: () => Effect.void,
+    status: () => Effect.succeed(status),
+    putSecrets: () =>
+      Effect.sync(() => {
+        writes += 1;
+      }),
     digestKey: () => Effect.succeed(undefined),
     commit: (_name: string, workers: ReadonlyArray<CommitWorker>, secrets?: CommitSecrets) =>
       Effect.suspend(() => {
@@ -53,6 +61,7 @@ const fakeOrganism = () => {
     client,
     commits,
     cleanups: () => cleanups,
+    writes: () => writes,
     nextCommit: (outcome: Outcome) => commitOutcomes.push(outcome),
     nextCleanup: (outcome: "ok" | "failed") => cleanupOutcomes.push(outcome),
   };
@@ -97,6 +106,72 @@ const succeeded = (exit: Exit.Exit<Committed, unknown>) => {
 };
 
 describe("commitWorkers", () => {
+  test("Worker Access negotiates before a Commit or secrets write", async () => {
+    const policy = compileWorkerAccess("Api", {
+      policies: [{ decision: "allow", include: ["everyone"] }],
+    });
+    if (policy === undefined) throw new Error("expected a compiled gate");
+    const digest = new Bun.CryptoHasher("sha256").update(JSON.stringify(policy)).digest("hex");
+    const access = accessMarker({ policy, digest });
+    const router = routerArtifact({
+      defaultScript: "api",
+      services: {},
+      access: {
+        app: "shop",
+        policies: { api: policy, open: null },
+      },
+    });
+    expect(router.artifact.config.vars).toMatchObject({
+      [ACCESS_VAR]: JSON.stringify({
+        version: 1,
+        app: "shop",
+        bindings: {
+          __ORGANISM_WORKER_0: { script: "api", policy: JSON.stringify(policy) },
+          __ORGANISM_WORKER_1: { script: "open", policy: null },
+        },
+      }),
+    });
+    expect(router.artifact.module?.content).not.toContain("return env[binding].fetch(request)");
+    const submit = (organism: ReturnType<typeof fakeOrganism>) =>
+      Effect.runPromiseExit(
+        commitWorkers(
+          organism.client,
+          "shop",
+          {
+            workers: [
+              { ...worker("a1", "api"), access },
+              worker("a2", "open"),
+              { artifact: router.digest, router: true },
+            ],
+            secrets: { KEY: "test" },
+            defaultScript: "api",
+            exposureChanged: false,
+          },
+          undefined,
+        ),
+      );
+    for (const status of [
+      { id: "old" },
+      { id: "other", workerAccessVersion: 99, sandbox: { mode: "landlock" } },
+      { id: "unconfined", workerAccessVersion: 1, sandbox: { mode: "none" } },
+    ] as const) {
+      const daemon = fakeOrganism(status);
+      const exit = await submit(daemon);
+      expect(Exit.isFailure(exit) && String(exit.cause)).toContain(
+        "Worker Access protocol 1 and the Landlock sandbox",
+      );
+      expect(daemon.commits).toEqual([]);
+      expect(daemon.writes()).toBe(0);
+    }
+    const supported = fakeOrganism({
+      id: "new",
+      workerAccessVersion: 1,
+      sandbox: { mode: "landlock" },
+    });
+    succeeded(await submit(supported));
+    expect(supported.commits[0]?.workers[0]).toEqual({ ...worker("a1", "api"), access });
+  });
+
   test("Commits a single Worker's Artifact as a list of one", async () => {
     const organism = fakeOrganism();
     succeeded(await deploy(organism, undefined, {}));
