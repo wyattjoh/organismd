@@ -305,7 +305,12 @@ export const serve = async (stage: string, route = "/", id = "Api") => {
  * with 1000 and waits for the peer's Close. Frames are small, so this speaks
  * only unfragmented frames under 64 KiB.
  */
-export const websocketExchange = async (name: string, route: string, messages: string[]) => {
+export const websocketExchange = async (
+  name: string,
+  route: string,
+  messages: string[],
+  headers: Record<string, string> = {},
+) => {
   const [hostname, port] = (await nodeAddress(name)).split(":");
   return new Promise<string[]>((resolve, reject) => {
     const request = http.request({
@@ -313,6 +318,7 @@ export const websocketExchange = async (name: string, route: string, messages: s
       port: Number(port),
       path: route,
       headers: {
+        ...headers,
         connection: "Upgrade",
         upgrade: "websocket",
         "sec-websocket-version": "13",
@@ -322,10 +328,19 @@ export const websocketExchange = async (name: string, route: string, messages: s
       },
     });
     request.on("error", reject);
-    request.on("response", (response) =>
-      reject(new Error(`expected 101, got ${response.statusCode}`)),
-    );
+    request.setTimeout(5_000, () => request.destroy(new Error("WebSocket handshake timed out")));
+    request.on("response", (response) => {
+      response.resume();
+      reject(
+        new Error(
+          response.statusCode === 101
+            ? "received status 101 without a WebSocket upgrade"
+            : `expected 101, got ${response.statusCode}`,
+        ),
+      );
+    });
     request.on("upgrade", (_response, socket, head) => {
+      socket.setTimeout(5_000, () => socket.destroy(new Error("WebSocket exchange timed out")));
       const frame = (opcode: number, payload: Buffer) => {
         const mask = Buffer.from(crypto.getRandomValues(new Uint8Array(4)));
         const length =
