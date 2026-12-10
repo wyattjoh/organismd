@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.12.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.11.0...organism-alchemy-v0.12.0) (2026-12-10)
+
+
+### Features
+
+* **access:** bind Worker policy metadata to gated commits ([03b1bb2](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/03b1bb2d65550f9587fa1a325cff227965595491))
+* **access:** enforce Worker policies at the App router ([6cb5517](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/6cb55171fae9949c9dd6c93b4327c6063ec3c9f0))
+* **access:** expose committed Worker policy scope ([75b76d2](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/75b76d20c1d184040812c83e1f3563555697ca83))
+* **alchemy:** compile closed Worker Access policies ([c691a9c](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/c691a9c251ea53bae0bdcd5aa631d6c773622706))
+* **alchemy:** enable tailnet Worker Access declarations ([5f27041](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/5f27041c5d6b86deead58d0b6542a6ae609a6dce))
+* **alchemy:** resolve declared Worker Access policies locally ([1ff9c05](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/1ff9c05b9527e8106282de0849c33c1a831b6173))
+
 ## [0.11.0](https://git.trex-neon.ts.net/wyattjoh/organismd/compare/organism-alchemy-v0.10.0...organism-alchemy-v0.11.0) (2026-12-10)
 
 
