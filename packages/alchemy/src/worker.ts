@@ -51,6 +51,7 @@ import {
 import {
   consumersOf,
   containersOf,
+  FOLDKIT_SOURCE_PROVIDER,
   isRoutedWorker,
   pinnedNameRefusal,
   refuseUnsupported,
@@ -267,18 +268,18 @@ const cronsOf = (props: Props, bindings: readonly BindingRow[]) => [
 
 /**
  * The env a Website's build sees, each `Worker.URL` already its URL: a Vite
- * Website's `VITE_`-prefixed plain vars and secrets, which Alchemy's Vite
- * source inlines into the client bundle, as on Cloudflare; a `source`
- * provider's plain vars and `PUBLIC_`-prefixed secrets, which Astro's puts in
- * its build's `process.env` and may inline into either bundle, so no other
- * secret reaches the Artifact.
+ * Website's, or a Foldkit app's (built by Vite through its own source
+ * provider), `VITE_`-prefixed plain vars and secrets, which Vite inlines
+ * into the client bundle, as on Cloudflare; another `source` provider's plain
+ * vars and `PUBLIC_`-prefixed secrets, which Astro's puts in its build's
+ * `process.env` and may inline into either bundle, so no other secret
+ * reaches the Artifact.
  */
 const websiteEnvOf = (props: Props, env: ReturnType<typeof workerEnv>) => {
-  const prefix = props.vite === undefined ? "PUBLIC_" : "VITE_";
+  const viteEnv = props.vite !== undefined || props.source?.provider === FOLDKIT_SOURCE_PROVIDER;
+  const prefix = viteEnv ? "VITE_" : "PUBLIC_";
   return Object.fromEntries([
-    ...Object.entries(env.plain).filter(
-      ([name]) => props.vite === undefined || name.startsWith(prefix),
-    ),
+    ...Object.entries(env.plain).filter(([name]) => !viteEnv || name.startsWith(prefix)),
     ...Object.entries(env.secrets).filter(([name]) => name.startsWith(prefix)),
   ]);
 };

@@ -159,12 +159,19 @@ const workerWarnings = (
 };
 
 /**
+ * `Cloudflare.Website.Foldkit`'s `source` provider (a `vite` Website before
+ * Alchemy beta.88), which builds a Foldkit app with Vite.
+ */
+export const FOLDKIT_SOURCE_PROVIDER = "@alchemy.run/frontend-frameworks/foldkit/source";
+
+/**
  * The `source` providers (Alchemy's Website kinds beyond Vite) an Organism
  * builds; every other one is refused, naming it. Each joins this list once a
  * stack test deploys it.
  */
 const SUPPORTED_SOURCE_PROVIDERS: readonly string[] = [
   "@alchemy.run/frontend-frameworks/astro/source",
+  FOLDKIT_SOURCE_PROVIDER,
 ];
 
 /**
