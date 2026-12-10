@@ -26,6 +26,6 @@ Require Landlock and a loopback origin. Serve removes supplied identity headers;
 
 A grant to one Service no longer suffices for external access to a *gated* sibling. Ungated siblings, shared state and internal bindings retain ADR 0019 semantics; use separate Apps when trust differs. Asset-only gated Workers cost a router dispatch; `assets.runWorkerFirst` is refused in Apps routed for Access. A policy-only edit produces a new committed router configuration. The Worker view, CLI and console report only the committed mode, policy count and digest, not principals or the viewer's authorization. Fail deployment rather than approximate unsupported policy options, unsafe origin configurations or incompatible daemon versions.
 
-Keep WebSockets in Durable Objects for gated Workers and all members of multi-Worker Apps: celld 0.6.3 drops Worker-owned upgrades across the router's service binding (f74).
+Keep WebSockets in Durable Objects for gated Workers and all members of multi-Worker Apps: celld 0.6.3 drops Worker-owned upgrades across the router's service binding.
 
 A Commit can serve the requested gate change before D1 migrations finish; if a migration fails, rollback restores the previous gate state but does not make the ingress change atomic.

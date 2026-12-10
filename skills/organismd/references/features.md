@@ -42,7 +42,7 @@ A stock Worker's `access: { policies: [...] }` narrows existing tailnet grants a
 
 Gated Nodes require Landlock and a loopback origin. Landlock confines Nodes, not other host processes. Any process on the host that can connect to a Node port can forge `Tailscale-User-*`; trust the host and use firewall rules to fence Node ports from other local users.
 
-Keep WebSockets in Durable Objects for gated Workers and all members of multi-Worker Apps: celld 0.6.3 drops Worker-owned upgrades when the App Router forwards through a service binding (f74).
+Keep WebSockets in Durable Objects for gated Workers and all members of multi-Worker Apps: celld 0.6.3 drops Worker-owned upgrades when the App Router forwards through a service binding.
 
 ## Service bindings and Apps
 

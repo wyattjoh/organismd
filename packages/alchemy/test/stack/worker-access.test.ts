@@ -147,7 +147,7 @@ test(
 );
 
 test.skip(
-  "f74: a gated Worker-owned WebSocket should echo across the router",
+  "celld 0.6.3 drops Worker-owned WebSocket upgrades across service bindings",
   async () => {
     const reproduction = stack({
       "alchemy.run.ts": accessSource("Sam@example.com"),
@@ -292,7 +292,6 @@ test(
       "expected 101, got 403",
     );
     expect(await (await reach({ headers: machine(name, name) }, "/count")).text()).toBe("1");
-    // f74: celld 0.6.3 does not preserve Worker-owned upgrades through service bindings.
     expect(await websocketExchange(name, "/socket", ["first", "second"], login)).toEqual([
       "first",
       "second",

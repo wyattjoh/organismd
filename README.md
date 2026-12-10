@@ -207,7 +207,7 @@ Set a stock `Cloudflare.Worker`'s `access: { policies: [...] }` to narrow who ca
 
 Gated Apps require Landlock and loopback ingress. Landlock confines Nodes, not other host processes. Any process on the host that can reach a Node's port can forge `Tailscale-User-*` headers. Trust the host and fence Node ports from other local users with host firewall rules; do not expose them through an unsanitized proxy.
 
-With celld 0.6.3, keep WebSockets in Durable Objects for gated Workers and for all members of multi-Worker Apps. The App Router forwards through service bindings, which drop Worker-owned upgrades (f74).
+With celld 0.6.3, keep WebSockets in Durable Objects for gated Workers and for all members of multi-Worker Apps. The App Router forwards through service bindings, which drop Worker-owned upgrades.
 
 ### Prepare the tailnet
 
