@@ -680,7 +680,8 @@ describe("buildWorker", () => {
         source: {
           provider: "@alchemy.run/frontend-frameworks/astro/source",
           devMode: "server",
-          options: { rootDir: fixture("astro-site"), astro: { output: "server" } },
+          rootDir: fixture("astro-site"),
+          options: { astro: { output: "server" } },
         },
       });
       const built = await Effect.runPromise(buildWorker(site));

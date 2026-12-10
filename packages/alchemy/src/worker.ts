@@ -319,7 +319,7 @@ const build = Effect.fn(function* (
   const input: BuildInput = {
     fqn,
     script,
-    main: props.main,
+    main: props.main ?? undefined,
     vite: props.vite,
     source: props.source,
     env: website ? websiteEnvOf(props, env) : undefined,

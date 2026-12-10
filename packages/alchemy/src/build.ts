@@ -551,12 +551,14 @@ const workersEnvView: rolldown.Plugin = {
 /**
  * `vite` is reachable only from Alchemy's plan-time Vite source, which
  * rolldown still emits as an orphan chunk with code splitting off. It is dead
- * at runtime, so it resolves to an empty module.
+ * at runtime, so it resolves to an empty CommonJS module: named imports from
+ * it (Alchemy's Vite dev server imports `isFileLoadingAllowed`) read
+ * `undefined` rather than failing the build as missing exports.
  */
 const stubPlanOnlyModules: rolldown.Plugin = {
   name: "organism:stub-plan-only",
   resolveId: (id) => (id === "vite" ? "\0organism-stub:vite" : null),
-  load: (id) => (id.startsWith("\0organism-stub:") ? "export {}" : null),
+  load: (id) => (id.startsWith("\0organism-stub:") ? "module.exports = {};" : null),
 };
 
 /**
@@ -746,16 +748,12 @@ const sourceOf = (input: BuildInput, dir: string, exports: string[]) =>
   });
 
 /**
- * A `source` descriptor with its project root, which the provider's options
- * carry as Astro's do, as its real path ({@link realRoot}).
+ * A `source` descriptor with its project root (the descriptor's own
+ * `rootDir`, which Alchemy hands the provider) as its real path
+ * ({@link realRoot}).
  */
-const sourceWithRealRoot = (source: SourceOptions): SourceOptions => {
-  const options = source.options as { rootDir?: unknown } | undefined;
-  return options === undefined ||
-    (options.rootDir !== undefined && typeof options.rootDir !== "string")
-    ? source
-    : { ...source, options: { ...options, rootDir: realRoot(options.rootDir) } };
-};
+const sourceWithRealRoot = (source: SourceOptions): SourceOptions =>
+  source.rootDir === undefined ? source : { ...source, rootDir: realRoot(source.rootDir) };
 
 /**
  * Runs `effect`, which uses the Worker's source, with the services
