@@ -103,22 +103,45 @@ test(
     expectSuccess("deploy Worker with stock Access", await stock.deploy());
     const { name } = (await appFor(stock.stage))!;
     const address = await nodeAddress(name);
+    const accessView = async () => {
+      const { status, body } = await api("GET", "/status");
+      expect(status).toBe(200);
+      const app = (
+        body.apps as { name: string; workers: { role: string; access?: unknown }[] }[]
+      ).find((app) => app.name === name)!;
+      expect(app.workers.find((worker) => worker.role === "router")?.access).toBeUndefined();
+      return app.workers.find((worker) => worker.role === "anchor")?.access;
+    };
     const reach = (headers?: Record<string, string>) =>
       fetch(`http://${address}/`, { headers, signal: AbortSignal.timeout(5000) });
     const other = { "Tailscale-User-Login": "Kim@example.com" };
     expect((await reach()).status).toBe(403);
     expect((await reach(login)).status).toBe(200);
     expect((await reach(other)).status).toBe(403);
+    const original = await accessView();
+    expect(original).toEqual({
+      mode: "tailnet",
+      policyCount: 1,
+      digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
     stock.write("alchemy.run.ts", accessSource("Kim@example.com"));
     expectSuccess("deploy changed Group", await stock.deploy());
     expect((await reach(login)).status).toBe(403);
     expect((await reach(other)).status).toBe(200);
+    const updated = await accessView();
+    expect(updated).toEqual({
+      mode: "tailnet",
+      policyCount: 1,
+      digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(updated).not.toEqual(original);
     stock.write(
       "alchemy.run.ts",
       stackSource({ workerProps: 'env: { COUNTER: Cloudflare.DurableObject("Counter") },' }),
     );
     expectSuccess("remove access and local declarations", await stock.deploy());
     expect((await reach()).status).toBe(200);
+    expect(await accessView()).toBeUndefined();
   },
   DEPLOY_TIMEOUT,
 );

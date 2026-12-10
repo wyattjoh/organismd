@@ -128,6 +128,13 @@ export const WorkerView = Schema.Struct({
   role: WorkerRole,
   script: Schema.String,
   artifact: Schema.String,
+  access: Schema.optional(
+    Schema.Struct({
+      mode: Schema.Literal("tailnet"),
+      policyCount: Schema.Number,
+      digest: Schema.String,
+    }),
+  ),
 });
 
 /**

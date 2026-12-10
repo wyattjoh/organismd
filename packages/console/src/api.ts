@@ -22,10 +22,19 @@ export const publicAppWorkers = ({ app, version, workers }: CommittedWorkers) =>
     : Schema.encodeEffect(AppWorkers)({
         app,
         version,
-        workers: workers.map(({ role, script, artifact, config }) => ({
+        workers: workers.map(({ role, script, artifact, access, config }) => ({
           role,
           script,
           artifact,
+          ...(access && role !== "router"
+            ? {
+                access: {
+                  mode: access.mode,
+                  policyCount: access.policyCount,
+                  digest: access.digest,
+                },
+              }
+            : {}),
           config: publicConfig(app, version, artifact, config),
         })),
       });

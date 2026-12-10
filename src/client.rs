@@ -130,6 +130,16 @@ struct Worker {
     service: Option<WorkerService>,
     #[serde(default)]
     public: Option<WorkerPublic>,
+    #[serde(default)]
+    access: Option<WorkerAccess>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerAccess {
+    mode: String,
+    policy_count: usize,
+    digest: String,
 }
 
 /// A Worker's own Tailscale Service: the tags it sets, and where it stands

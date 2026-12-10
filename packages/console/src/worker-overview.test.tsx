@@ -75,6 +75,37 @@ test("the router shows infrastructure Worker Services rather than reserved bindi
   expect(markup).not.toContain("__ORGANISM_ROUTES");
 });
 
+test("only gated user Workers show committed Access scope", () => {
+  const name = "sample";
+  const committed = fixtureCommittedWorkers(name)!;
+  const access = {
+    mode: "tailnet" as const,
+    policyCount: 2,
+    digest: "a".repeat(64),
+    principals: ["private@example.test"],
+  };
+  const projected = Effect.runSync(
+    publicAppWorkers({
+      ...committed,
+      workers: committed.workers.map((worker) =>
+        worker.role === "member" ? worker : { ...worker, access },
+      ),
+    }),
+  );
+  expect(projected?.workers.find((worker) => worker.role === "anchor")?.access).toEqual({
+    mode: "tailnet",
+    policyCount: 2,
+    digest: access.digest,
+  });
+  expect(JSON.stringify(projected)).not.toContain("private@example.test");
+  const markup = render(name, undefined, ready(projected));
+  expect(markup).toContain("Tailnet Access");
+  expect(markup).toContain("Access policies");
+  expect(markup).toContain(access.digest);
+  expect(render(name, "organism-router", ready(projected))).not.toContain("Tailnet Access");
+  expect(render(name)).not.toContain("Tailnet Access");
+});
+
 test("a single-Worker App shows its graph without the multi-Worker map", () => {
   const markup = render("blog-91be");
   expect(markup).not.toContain('aria-label="App Worker map"');

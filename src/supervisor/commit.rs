@@ -370,6 +370,17 @@ pub struct WorkerView {
     /// The Worker's public hostnames.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public: Option<WorkerPublicView>,
+    /// Committed ingress policy metadata, not the caller's authorization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<WorkerAccessView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerAccessView {
+    pub mode: &'static str,
+    pub policy_count: usize,
+    pub digest: String,
 }
 
 /// A Worker's own Tailscale Service in its App's view: the tags it sets,
@@ -410,6 +421,14 @@ pub fn worker_views(name: &str, commit: &Deployed) -> Vec<WorkerView> {
                     .map(|hostname| format!("https://{hostname}"))
                     .collect(),
             }),
+            access: match role {
+                WorkerRole::Router => None,
+                _ => worker.access.as_ref().map(|access| WorkerAccessView {
+                    mode: "tailnet",
+                    policy_count: access.policy_count,
+                    digest: access.digest.clone(),
+                }),
+            },
         })
         .collect()
 }

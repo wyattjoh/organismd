@@ -225,6 +225,14 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
     ];
     for worker in &app.workers {
         fields.push(["WORKER".into(), worker.script.clone()]);
+        if let Some(access) = &worker.access {
+            fields.push(["WORKER ACCESS".into(), access.mode.clone()]);
+            fields.push([
+                "ACCESS POLICY COUNT".into(),
+                access.policy_count.to_string(),
+            ]);
+            fields.push(["ACCESS DIGEST".into(), access.digest.clone()]);
+        }
         let service = worker.service.as_ref();
         if let Some(tags) = service.and_then(|service| service.tags.as_ref()) {
             fields.push(["SERVICE TAGS".into(), tags.join(",")]);

@@ -69,6 +69,12 @@ fn a_healthy_app_reports_its_version_and_converged_nodes() {
     let shop = app(&status, "shop");
     assert_eq!(shop.get("hosts"), None, "{status}");
     assert_eq!(shop["port"], shop["nodes"][0]["publicPort"], "{status}");
+    for worker in shop["workers"].as_array().unwrap() {
+        assert!(
+            worker.get("access").is_none(),
+            "legacy Worker has a gate: {worker}"
+        );
+    }
     assert_eq!(shop["version"], version.as_str());
     assert_eq!(shop["converged"], true, "{status}");
     let node = &shop["nodes"][0];

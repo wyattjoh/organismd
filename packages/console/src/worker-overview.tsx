@@ -534,6 +534,19 @@ const FocusCard = ({
         )}
         {(worker || !fleet) && (
           <div className="flex flex-col gap-2.5 px-4 py-3">
+            {worker?.access && !isRouter(worker) && (
+              <>
+                <Fact label="Ingress">
+                  <Tag tone="violet">Tailnet Access</Tag>
+                </Fact>
+                <Fact label="Access policies">{worker.access.policyCount}</Fact>
+                <Fact label="Access digest">
+                  <span className="font-mono text-[12px] break-all text-white/90">
+                    {worker.access.digest}
+                  </span>
+                </Fact>
+              </>
+            )}
             {worker && (
               <Fact label="Artifact">
                 <span className="font-mono text-[12px] text-white/90">

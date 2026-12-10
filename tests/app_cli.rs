@@ -717,6 +717,41 @@ async fn status_and_show_report_each_apps_tailscale_service() {
 }
 
 #[tokio::test]
+async fn app_show_reports_committed_access_in_text_and_json_and_omits_removed_access() {
+    let access = json!({ "mode": "tailnet", "policyCount": 2, "digest": "a".repeat(64) });
+    let mut gated = shop();
+    gated["workers"] = json!([
+        { "role": "anchor", "script": "shop", "artifact": "a1", "access": access },
+        { "role": "router", "script": "organism-router", "artifact": "r1" }
+    ]);
+    let server = Server::new(vec![
+        Reply::new(200, gated.clone()),
+        Reply::new(200, gated),
+        Reply::new(200, shop()),
+    ]);
+    let output = server.run(&["app", "show", "shop"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(text.matches("WORKER ACCESS").count(), 1, "{text}");
+    for expected in [
+        "tailnet",
+        "ACCESS POLICY COUNT",
+        "ACCESS DIGEST",
+        access["digest"].as_str().unwrap(),
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    let output = server.run(&["app", "show", "shop", "--json"]).await;
+    assert!(output.status.success(), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["workers"][0]["access"], access);
+    assert!(value["workers"][1].get("access").is_none());
+    let output = server.run(&["app", "show", "shop"]).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("WORKER ACCESS"));
+}
+
+#[tokio::test]
 async fn status_omits_services_when_no_app_has_one() {
     let server = Server::new(vec![Reply::new(200, json!({ "apps": [shop()] }))]);
     let output = server.run(&["status"]).await;
