@@ -40,6 +40,10 @@ _Avoid_: instance, worker, replica, process
 The bucket key prefix holding all of one App's state; its name is the App's name.
 _Avoid_: namespace, folder, path
 
+**uniqueKey**:
+The permanent string a Durable Object namespace's object IDs and stored data are derived from; a class keeps it through renames and transfers.
+_Avoid_: storage key, namespace key, class key
+
 **Registry**:
 The Organism's authoritative record of which Apps exist and how they are configured.
 _Avoid_: config, catalog, inventory
