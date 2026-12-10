@@ -51,12 +51,12 @@ import {
 import {
   consumersOf,
   containersOf,
-  FOLDKIT_SOURCE_PROVIDER,
   isRoutedWorker,
   pinnedNameRefusal,
   refuseUnsupported,
   resolveKnown,
   UnsupportedWorkerError,
+  VITE_SOURCE_PROVIDERS,
   workerPropsRefusal,
 } from "./checks.ts";
 import * as Client from "./client.ts";
@@ -268,15 +268,16 @@ const cronsOf = (props: Props, bindings: readonly BindingRow[]) => [
 
 /**
  * The env a Website's build sees, each `Worker.URL` already its URL: a Vite
- * Website's, or a Foldkit app's (built by Vite through its own source
- * provider), `VITE_`-prefixed plain vars and secrets, which Vite inlines
+ * Website's, or a Foldkit or Effect UI app's (built by Vite through its own
+ * source provider), `VITE_`-prefixed plain vars and secrets, which Vite inlines
  * into the client bundle, as on Cloudflare; another `source` provider's plain
  * vars and `PUBLIC_`-prefixed secrets, which Astro's puts in its build's
  * `process.env` and may inline into either bundle, so no other secret
  * reaches the Artifact.
  */
 const websiteEnvOf = (props: Props, env: ReturnType<typeof workerEnv>) => {
-  const viteEnv = props.vite !== undefined || props.source?.provider === FOLDKIT_SOURCE_PROVIDER;
+  const viteEnv =
+    props.vite !== undefined || VITE_SOURCE_PROVIDERS.includes(props.source?.provider as string);
   const prefix = viteEnv ? "VITE_" : "PUBLIC_";
   return Object.fromEntries([
     ...Object.entries(env.plain).filter(([name]) => !viteEnv || name.startsWith(prefix)),

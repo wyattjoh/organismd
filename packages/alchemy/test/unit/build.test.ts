@@ -698,6 +698,33 @@ describe("buildWorker", () => {
     VITE_TIMEOUT,
   );
 
+  test(
+    "builds an Effect UI Website's server handler into one module beside its prerendered pages",
+    async () => {
+      const site = input({
+        fqn: "EffectUISite",
+        main: undefined,
+        source: {
+          provider: "@alchemy.run/frontend-frameworks/effect-ui/source",
+          devMode: "server",
+          rootDir: fixture("effect-ui-site"),
+          options: {},
+        },
+      });
+      const built = await Effect.runPromise(buildWorker(site));
+      // HtmlServerVite's handler, with the page title its App renders.
+      expect(built.artifact.module!.content).toContain("Effect UI Fixture: ");
+      expect(built.artifact.module!.content).not.toMatch(/\bimport\(\s*["'`]\.\.?\//);
+      expect(built.artifact.module!.content).toMatch(TAG_CALL);
+      expect(readFileSync(path.join(built.assets!, "effect-ui-probe.txt"), "utf8")).toBe(
+        "EFFECT_UI_STATIC_ASSET",
+      );
+      // The prerendered home page is an asset, rendered with its state.
+      expect(readFileSync(path.join(built.assets!, "index.html"), "utf8")).toContain('id="state"');
+    },
+    VITE_TIMEOUT,
+  );
+
   for (const wrap of [false, true]) {
     test(
       `tags the console output of an ordinary Worker ${wrap ? "with" : "without"} the env wrapper, from module scope on`,

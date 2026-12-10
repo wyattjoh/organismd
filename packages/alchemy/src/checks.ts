@@ -165,13 +165,28 @@ const workerWarnings = (
 export const FOLDKIT_SOURCE_PROVIDER = "@alchemy.run/frontend-frameworks/foldkit/source";
 
 /**
+ * `Cloudflare.Website.EffectUI`'s `source` provider (new in Alchemy beta.88),
+ * which builds an Effect UI app with Vite and `HtmlServerVite`.
+ */
+export const EFFECT_UI_SOURCE_PROVIDER = "@alchemy.run/frontend-frameworks/effect-ui/source";
+
+/**
+ * The `source` providers that build with Vite, so their build sees a Vite
+ * Website's `VITE_`-prefixed env.
+ */
+export const VITE_SOURCE_PROVIDERS: readonly string[] = [
+  FOLDKIT_SOURCE_PROVIDER,
+  EFFECT_UI_SOURCE_PROVIDER,
+];
+
+/**
  * The `source` providers (Alchemy's Website kinds beyond Vite) an Organism
  * builds; every other one is refused, naming it. Each joins this list once a
  * stack test deploys it.
  */
 const SUPPORTED_SOURCE_PROVIDERS: readonly string[] = [
   "@alchemy.run/frontend-frameworks/astro/source",
-  FOLDKIT_SOURCE_PROVIDER,
+  ...VITE_SOURCE_PROVIDERS,
 ];
 
 /**

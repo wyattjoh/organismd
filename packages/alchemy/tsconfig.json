@@ -12,5 +12,10 @@
     "lib": ["esnext"]
   },
   "include": ["src", "test"],
-  "exclude": ["test/stack/fixtures", "test/unit/fixtures/vite-site", "test/unit/fixtures/vite-spa"]
+  "exclude": [
+    "test/stack/fixtures",
+    "test/unit/fixtures/vite-site",
+    "test/unit/fixtures/vite-spa",
+    "test/unit/fixtures/effect-ui-site"
+  ]
 }

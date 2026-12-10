@@ -12,7 +12,8 @@
     ".alchemy/**",
     ".stacks/**",
     "test/unit/fixtures/vite-site/dist/**",
-    "test/unit/fixtures/astro-site/dist/**"
+    "test/unit/fixtures/astro-site/dist/**",
+    "test/unit/fixtures/effect-ui-site/dist/**"
   ],
   "env": {
     "builtin": true
