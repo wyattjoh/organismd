@@ -57,6 +57,7 @@ import {
   resolveKnown,
   UnsupportedWorkerError,
   VITE_SOURCE_PROVIDERS,
+  workerAccessWithin,
   workerPropsRefusal,
 } from "./checks.ts";
 import * as Client from "./client.ts";
@@ -664,7 +665,14 @@ const buildWithBindings = Effect.fn(function* (
   // Keyed for the stack and stage, so the digest Alchemy records reveals
   // nothing about the secrets.
   const key = Object.keys(env.secrets).length === 0 ? undefined : yield* client.digestKey();
-  return { ...(yield* assetOnlyDeploy(fqn, withSecrets(built, env.secrets, key))), site };
+  const assetAware = yield* assetOnlyDeploy(fqn, withSecrets(built, env.secrets, key));
+  const access = yield* workerAccessWithin(yield* Stack, fqn);
+  if (access === undefined) return { ...assetAware, site };
+  // Alchemy sees stable IDs in Worker props even when a Group's rules change.
+  const digest = createHash("sha256")
+    .update(JSON.stringify([assetAware.digest, access.digest]))
+    .digest("hex");
+  return { ...assetAware, site, digest, access };
 });
 
 /**

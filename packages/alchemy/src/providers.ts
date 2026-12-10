@@ -13,6 +13,9 @@ import { OrganismAuth } from "./auth.ts";
 import { Backfill, DOMAIN_BACKFILL_MODULE, DomainProviders } from "./domain.ts";
 import { LegacyAppLive, LegacyAppLocal, LegacyAppResource } from "./legacy.ts";
 import {
+  AccessApplicationLive,
+  AccessGroupLive,
+  AccessPolicyLive,
   BackfillLive,
   BucketLive,
   ConsumerLive,
@@ -115,6 +118,9 @@ const cloudflareProviders = () =>
     Cloudflare.Providers,
     Provider.collection([
       Cloudflare.Worker,
+      Cloudflare.Access.Application,
+      Cloudflare.Access.Group,
+      Cloudflare.Access.Policy,
       Cloudflare.KV.Namespace,
       Cloudflare.D1.Database,
       Cloudflare.Queues.Queue,
@@ -130,6 +136,9 @@ const cloudflareProviders = () =>
   ).pipe(
     Layer.provide(
       Layer.mergeAll(
+        AccessApplicationLive(),
+        AccessGroupLive(),
+        AccessPolicyLive(),
         ProviderLayer.dual(Cloudflare.Worker, {
           live: () => WorkerLive(),
           local: () => stockLocal(Cloudflare.Worker, Cloudflare.Workers.WorkerProvider()),

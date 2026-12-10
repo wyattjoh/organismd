@@ -3,15 +3,29 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BunServices } from "@effect/platform-bun";
+import { ArtifactStore, createArtifactStore } from "alchemy/Artifacts";
+import { AuthProvidersLive } from "alchemy/Auth/Registry";
+import { deploy } from "alchemy/Deploy";
+import { evalStack } from "alchemy/EvalStack";
+import { layerNonInteractive } from "alchemy/Interaction";
 import * as Output from "alchemy/Output";
+import * as Plan from "alchemy/Plan";
 import { Stack } from "alchemy/Stack";
 import { inMemoryState } from "alchemy/State";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
-import { isRoutedWorker, pinnedNameRefusal, refuseUnsupported } from "../../src/checks.ts";
-import { componentOf, reachedWorkersOf } from "../../src/graph.ts";
+import {
+  isRoutedWorker,
+  pinnedNameRefusal,
+  refuseUnsupported,
+  workerAccessWithin,
+} from "../../src/checks.ts";
+import { componentOf, localAccessId, reachedWorkersOf } from "../../src/graph.ts";
+import { accessStack } from "./fixtures/access-stack.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
 
@@ -135,6 +149,126 @@ describe("refuseUnsupported", () => {
     expect(await sweep([worker({ env: { __ORGANISM_X: Output.literal("x") } })])).toContain(
       "Worker Api: env name __ORGANISM_X starts with __ORGANISM_",
     );
+  });
+});
+
+const accessTestServices = Layer.mergeAll(
+  AuthProvidersLive,
+  inMemoryState(),
+  layerNonInteractive(),
+  Layer.sync(ArtifactStore, createArtifactStore),
+);
+
+describe("local Worker Access declarations", () => {
+  test("stock Worker props resolve nested outputs to the same policy as inline rules", async () => {
+    const plan = (domain: string) =>
+      Effect.runPromise(
+        evalStack(
+          accessStack(domain),
+          (stack) =>
+            Effect.gen(function* () {
+              expect(stack.resources["Referenced/Access"]?.Type).toBe(
+                "Cloudflare.Access.Application",
+              );
+              const referenced = yield* workerAccessWithin(stack, "Referenced");
+              const inline = yield* workerAccessWithin(stack, "Inline");
+              const independent = yield* workerAccessWithin(stack, "Independent");
+              expect(referenced).toBeDefined();
+              expect(inline).toEqual(referenced);
+              expect(independent).toBeDefined();
+              expect(yield* workerAccessWithin(stack, "Open")).toBeUndefined();
+              expect(yield* Effect.flip(refuseUnsupported())).toMatchObject({
+                message: "Organism: Worker Referenced: `access` is not supported by an Organism",
+              });
+              const resources = { ...stack.resources };
+              delete resources["Directory/Team"];
+              expect(
+                yield* Effect.flip(workerAccessWithin({ ...stack, resources }, "Referenced")),
+              ).toMatchObject({ message: expect.stringContaining("Group") });
+              return { referenced, independent };
+            }),
+          { stage: "unit" },
+        ).pipe(Effect.provide(accessTestServices)),
+      );
+    const first = await plan("example.com");
+    expect(await plan("EXAMPLE.com")).toEqual(first);
+    const second = await plan("new.example.com");
+    expect(first.referenced?.digest).not.toBe(second.referenced?.digest);
+    expect(first.independent?.digest).toBe(second.independent?.digest);
+  });
+
+  test("the Alchemy plan refuses the synthesized Application and Worker before staging", async () => {
+    const exit = await Effect.runPromiseExit(
+      evalStack(
+        accessStack("example.com"),
+        (stack) =>
+          Plan.make(stack).pipe(
+            Effect.provideService(
+              ConfigProvider.ConfigProvider,
+              ConfigProvider.fromUnknown({
+                ORGANISM_URL: "http://127.0.0.1:1",
+                ORGANISM_API_TOKEN: "test-token",
+              }),
+            ),
+          ),
+        { stage: "unit" },
+      ).pipe(Effect.provide(accessTestServices)),
+    );
+    expect(Exit.isFailure(exit) && String(exit.cause)).toContain(
+      "Worker Referenced: `access` is not supported",
+    );
+  });
+
+  test("stock Policy and Group providers reconcile identities without cloud credentials", async () => {
+    const stage = "unit";
+    const output = await Effect.runPromise(
+      deploy({ stack: accessStack("example.com", false), stage }).pipe(
+        Effect.provide(accessTestServices),
+      ),
+    );
+    expect(output.team).toEqual({
+      groupId: localAccessId({ name: "AccessFixture", stage }, "group", "Directory/Team"),
+      name: "Team display name",
+      accountId: "organism:synthetic-access",
+      isDefault: undefined,
+    });
+    expect(output.policy).toEqual({
+      policyId: localAccessId({ name: "AccessFixture", stage }, "policy", "Policy"),
+      name: "AccessFixture-unit-Policy",
+      decision: "allow",
+      accountId: "organism:synthetic-access",
+      createdAt: undefined,
+      updatedAt: undefined,
+    });
+    expect(output.team.groupId).not.toBe(output.staff.groupId);
+    const next = await Effect.runPromise(
+      deploy({ stack: accessStack("new.example.com", false), stage }).pipe(
+        Effect.provide(accessTestServices),
+      ),
+    );
+    expect(next).toEqual(output);
+  });
+
+  test("the stack sweep reports an unsupported gate before staging or a name/ID lookup", async () => {
+    expect(
+      await sweep([
+        worker({
+          access: {
+            policies: [{ decision: "allow", include: ["everyone"], exclude: [{ geo: "US" }] }],
+          },
+        }),
+      ]),
+    ).toContain("Worker Api: unsupported Access policies[0].exclude[0] 'geo'");
+    expect(
+      await sweep([
+        worker({ access: { policies: ["Finance"] } }),
+        {
+          Type: "Cloudflare.Access.Policy",
+          id: "Policy",
+          Props: { name: "Finance", decision: "allow", include: ["everyone"] },
+        },
+      ]),
+    ).toContain("unknown local Policy Finance");
   });
 });
 

@@ -2,6 +2,7 @@
 // components those bindings join into one App each (ADR 0013), and the
 // Workers and Apps the stack's state records, against which a plan that
 // would move a deployed Worker to another App is refused.
+import { createHash } from "node:crypto";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Output from "alchemy/Output";
 import { isResourceState, State } from "alchemy/State";
@@ -25,6 +26,26 @@ export type Declared = {
  */
 export const propsOf = (resource: { Props?: unknown }) =>
   (resource.Props ?? {}) as Record<string, unknown>;
+
+export const accessKindOf = (type: string) => {
+  if (type === Cloudflare.Access.Policy.Type) return "policy";
+  if (type === Cloudflare.Access.Group.Type) return "group";
+  return undefined;
+};
+
+export type AccessStack = Declared & { name: string; stage: string };
+
+/** Stable per declaration, and never mistaken for a Cloudflare or cap ID. */
+export const localAccessId = (
+  stack: Pick<AccessStack, "name" | "stage">,
+  kind: NonNullable<ReturnType<typeof accessKindOf>>,
+  fqn: string,
+) => {
+  const hash = createHash("sha256")
+    .update(JSON.stringify([stack.name, stack.stage, fqn]))
+    .digest("hex");
+  return `organism-access-${kind}:${hash}`;
+};
 
 /**
  * The FQN of the Worker in the stack that `value` names: a Worker's

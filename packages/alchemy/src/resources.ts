@@ -36,7 +36,7 @@ import {
   backfillWarning,
   sameTargets,
 } from "./domain.ts";
-import { componentsOf } from "./graph.ts";
+import { componentsOf, localAccessId } from "./graph.ts";
 import {
   type ContainerProps,
   containerRefusal,
@@ -319,6 +319,83 @@ export const ConsumerLive = () =>
       };
     }),
   );
+
+const ACCESS_ACCOUNT = "organism:synthetic-access";
+
+const refuseAccessLookup = () =>
+  Effect.fail(
+    new UnsupportedResourceError({
+      message: "Organism: Access lookup is not supported; declare a local Policy or Group",
+    }),
+  );
+
+/** Policy and Group identities are declarations, not cloud objects. */
+export const AccessPolicyLive = () =>
+  Provider.effect(
+    Cloudflare.Access.Policy,
+    Effect.succeed({
+      stables: ["policyId", "accountId"] as const,
+      read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
+      diff: () => refuseUnsupported().pipe(Effect.as(undefined)),
+      reconcile: Effect.fn(function* ({ fqn, news }) {
+        yield* refuseUnsupported();
+        const stack = yield* Stack;
+        return {
+          policyId: localAccessId(stack, "policy", fqn),
+          name: news.name ?? `${stack.name}-${stack.stage}-${fqn}`,
+          decision: news.decision,
+          accountId: ACCESS_ACCOUNT,
+          createdAt: undefined,
+          updatedAt: undefined,
+        };
+      }),
+      lookup: refuseAccessLookup,
+      delete: () => Effect.void,
+    }),
+  );
+
+export const AccessGroupLive = () =>
+  Provider.effect(
+    Cloudflare.Access.Group,
+    Effect.succeed({
+      stables: ["groupId", "accountId"] as const,
+      read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
+      diff: () => refuseUnsupported().pipe(Effect.as(undefined)),
+      reconcile: Effect.fn(function* ({ fqn, news }) {
+        yield* refuseUnsupported();
+        const stack = yield* Stack;
+        return {
+          groupId: localAccessId(stack, "group", fqn),
+          name: news.name ?? `${stack.name}-${stack.stage}-${fqn}`,
+          accountId: ACCESS_ACCOUNT,
+          isDefault: undefined,
+        };
+      }),
+      lookup: refuseAccessLookup,
+      delete: () => Effect.void,
+    }),
+  );
+
+/** Stock Workers synthesize an Application for inline access configuration. */
+export const AccessApplicationLive = () => {
+  const refuse = () =>
+    Effect.fail(
+      new UnsupportedResourceError({
+        message: "Organism: Cloudflare Access Applications are not supported",
+      }),
+    );
+  const check = () => refuseUnsupported().pipe(Effect.andThen(refuse));
+  return Provider.effect(
+    Cloudflare.Access.Application,
+    Effect.succeed({
+      read: check,
+      diff: check,
+      reconcile: check,
+      lookup: refuse,
+      delete: refuse,
+    }),
+  );
+};
 
 type WorkflowProps = Cloudflare.WorkflowResourceProps;
 type WorkflowAttributes = Cloudflare.WorkflowResourceAttrs;

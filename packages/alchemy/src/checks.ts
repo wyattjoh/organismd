@@ -9,6 +9,7 @@
 // stack, checking each Organism resource's props and binding data. Each value
 // is resolved the way Alchemy resolves it, with `Output.evaluate`, and only
 // the values that wait on another resource's output are skipped.
+import { createHash } from "node:crypto";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import * as Output from "alchemy/Output";
@@ -52,11 +53,14 @@ import {
 } from "./d1.ts";
 import { envRefusal, workerEnv } from "./env.ts";
 import {
+  accessKindOf,
+  type AccessStack,
   type Component,
   componentOf,
   componentsOf,
   type Declared,
   declaredItemsOf,
+  localAccessId,
   propsOf,
   recordedWorkersOf,
   regroupingRefusal,
@@ -75,6 +79,7 @@ import {
 import { domainRefusal, selfUrlLabel, selfUrlNames, selfUrlPropsRefusal } from "./url.ts";
 import { backfillWarnings } from "./domain.ts";
 import { ignoredPropsWarning, planWarning } from "./warnings.ts";
+import { compileWorkerAccess, type LocalAccessResources } from "./worker-access.ts";
 import {
   crossWorkerWorkflowSweep,
   duplicateWorkflowRefusal,
@@ -222,6 +227,70 @@ export const resolveKnown = (
     Effect.map((exit) => (Exit.isSuccess(exit) ? exit.value : UNRESOLVED)),
   );
 };
+
+const accessDeclarations = Effect.fn(function* (stack: AccessStack) {
+  const declarations = Object.values(stack.resources).flatMap((resource) => {
+    const kind = accessKindOf(resource.Type);
+    return kind === undefined
+      ? []
+      : [{ resource, kind, id: localAccessId(stack, kind, resource.FQN) }];
+  });
+  // The plan may not have created the Access resources yet. Only expose
+  // their stable local identities to policy expressions, never state or
+  // a Cloudflare account's outputs.
+  const upstream = Object.fromEntries(
+    declarations.map(({ resource, kind, id }) => [
+      resource.FQN,
+      kind === "policy" ? { policyId: id } : { groupId: id },
+    ]),
+  );
+  const resolve = (input: unknown, owner: string) =>
+    Output.evaluateAvailable(input, upstream).pipe(
+      Effect.mapError(
+        (error) =>
+          new UnsupportedResourceError({
+            message: `${owner}: cannot resolve local Access props: ${error.message}`,
+          }),
+      ),
+    );
+  const policies = new Map<string, unknown>();
+  const groups = new Map<string, unknown>();
+  for (const { resource, kind, id } of declarations) {
+    (kind === "policy" ? policies : groups).set(
+      id,
+      yield* resolve(propsOf(resource), resource.FQN),
+    );
+  }
+  return { declarations, resolve, local: { policies, groups } };
+});
+
+const compileAccess = (fqn: string, input: unknown, local: LocalAccessResources) =>
+  Effect.try({
+    try: () => compileWorkerAccess(fqn, input, local),
+    catch: (error) =>
+      new UnsupportedWorkerError({
+        message: String(error instanceof Error ? error.message : error),
+      }),
+  });
+
+const declaredWorkerAccess = Effect.fn(function* (
+  fqn: string,
+  input: unknown,
+  graph: Effect.Success<ReturnType<typeof accessDeclarations>>,
+) {
+  const resolved = yield* graph.resolve(input, `Worker ${fqn}`);
+  // A present but unresolved gate must not become an absent one.
+  return yield* compileAccess(fqn, resolved ?? null, graph.local);
+});
+
+/** Compiled policy and its normalized dependency digest for one Worker. */
+export const workerAccessWithin = Effect.fn(function* (stack: AccessStack, fqn: string) {
+  const input = propsOf(stack.resources[fqn] ?? {}).access;
+  if (input === undefined) return undefined;
+  const policy = yield* declaredWorkerAccess(fqn, input, yield* accessDeclarations(stack));
+  if (policy === undefined) return undefined;
+  return { policy, digest: createHash("sha256").update(JSON.stringify(policy)).digest("hex") };
+});
 
 /**
  * Why celld can't serve the Worker's `assets` as given, or `undefined` when
@@ -1080,6 +1149,39 @@ export const refuseUnsupported = Effect.fn(function* () {
     (yield* d1MigrationsSweep(stack));
   if (stackRefusal !== undefined) {
     return yield* unsupportedResource(stackRefusal);
+  }
+  const access = yield* accessDeclarations(stack);
+  let gatedWorker: string | undefined;
+  for (const resource of Object.values(stack.resources)) {
+    if (resource.Type !== Cloudflare.Worker.Type) continue;
+    const input = propsOf(resource).access;
+    if (input === undefined) continue;
+    yield* declaredWorkerAccess(resource.FQN, input, access);
+    gatedWorker ??= resource.FQN;
+  }
+  // Keep the feature refused until the daemon and router enforce it.
+  if (gatedWorker !== undefined) {
+    return yield* new UnsupportedWorkerError({
+      message: `Organism: Worker ${gatedWorker}: \`access\` is not supported by an Organism`,
+    });
+  }
+  // Validate standalone declarations too, including a Group cycle not yet
+  // referenced by a Worker.
+  for (const { resource, kind, id } of access.declarations) {
+    yield* compileAccess(
+      resource.FQN,
+      {
+        policies: kind === "policy" ? [id] : [{ decision: "allow", include: [{ group: id }] }],
+      },
+      access.local,
+    ).pipe(
+      Effect.mapError(
+        (error) =>
+          new UnsupportedResourceError({
+            message: `Access ${kind} ${resource.FQN}: ${error.message}`,
+          }),
+      ),
+    );
   }
   const warnings: (string | undefined)[] = [];
   for (const resource of Object.values(stack.resources)) {

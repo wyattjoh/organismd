@@ -10,6 +10,8 @@ Use `yield* Organism.credentials()` for deploy-time connection settings rather t
 
 Preserve the provider swap and the plan-time/reconcile-time checks described below when changing the Alchemy package. Follow the relevant ADRs in `docs/adr/` for architectural changes.
 
+Keep Worker Access Policy and Group resolution local to the declared stack. `workerAccessWithin(stack, fqn)` in `src/checks.ts` compiles against projected stack/stage/FQN identities, not state or display names, and folds nested Group rules into the Worker's digest. Stock `Worker.access` synthesizes an Access Application even for inline rules; register its Organism provider so it cannot fall through to a Cloudflare provider. For now it is refusal-only, and the stack sweep must still refuse any gate after validating it.
+
 ```sh
 bun install --cwd packages --frozen-lockfile
 bun run --cwd packages/alchemy format:check # oxfmt --check
