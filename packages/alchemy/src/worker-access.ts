@@ -1,0 +1,258 @@
+// A closed, JSON-serializable policy. Local Groups are inlined so the router
+// never resolves a reference and a Group edit changes each dependent policy.
+export const WORKER_ACCESS_VERSION = 1;
+
+export type WorkerAccess = {
+  readonly version: typeof WORKER_ACCESS_VERSION;
+  readonly policies: readonly AccessClause[];
+};
+
+export type AccessClause = {
+  readonly include: readonly AccessPredicate[];
+  readonly require: readonly AccessPredicate[];
+  readonly exclude: readonly AccessPredicate[];
+};
+
+export type AccessPredicate =
+  | { readonly kind: "everyone" }
+  | { readonly kind: "email" | "emailDomain" | "capGroup" | "capService"; readonly value: string }
+  | { readonly kind: "group"; readonly clause: AccessClause };
+
+export type LocalAccessResources = {
+  readonly policies?: ReadonlyMap<string, unknown>;
+  readonly groups?: ReadonlyMap<string, unknown>;
+};
+
+type Fields = Record<string, unknown>;
+
+const isFields = (value: unknown): value is Fields => {
+  if (typeof value !== "object" || value === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+
+const normalizeDomain = (domain: string): string | undefined =>
+  domain.length <= 253 &&
+  domain.split(".").every((label) => /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label))
+    ? domain.toLowerCase()
+    : undefined;
+
+// V1 deliberately admits only ASCII dot-atom logins, not arbitrary Serve
+// profile data, quoted local parts or RFC 2047-encoded identity headers.
+export const normalizeAccessEmail = (login: string): string | undefined => {
+  if (login.length > 254 || login.startsWith("=?")) return undefined;
+  const [local, domain, extra] = login.split("@");
+  if (!local || !domain || extra !== undefined || local.length > 64) return undefined;
+  if (!local.split(".").every((part) => /^[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+$/.test(part)))
+    return undefined;
+  const canonical = normalizeDomain(domain);
+  return canonical === undefined ? undefined : `${local}@${canonical}`;
+};
+
+export const isAccessSlug = (slug: string): boolean =>
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug);
+
+const parameters = {
+  email: "email",
+  emailDomain: "domain",
+  group: "id",
+  serviceToken: "tokenId",
+} as const;
+type Selector = keyof typeof parameters;
+const isSelector = (key: string): key is Selector => Object.hasOwn(parameters, key);
+
+const diagnostics = (fqn: string) => {
+  const invalid = (path: string, reason: string): never => {
+    throw new Error(`Worker ${fqn}: invalid Access ${path}: ${reason} on organism`);
+  };
+  const unsupported = (path: string, key: string): never => {
+    throw new Error(`Worker ${fqn}: unsupported Access ${path} '${key}' on organism`);
+  };
+  const fields = (value: unknown, path: string, allowed?: readonly string[]): Fields => {
+    if (!isFields(value)) return invalid(path, "expected an object");
+    if (allowed) {
+      for (const key of Object.keys(value)) {
+        if (!allowed.includes(key)) unsupported(path, key);
+      }
+    }
+    return value;
+  };
+  const list = (value: unknown, path: string, nonempty: boolean): unknown[] => {
+    if (!Array.isArray(value) || (nonempty && value.length === 0)) {
+      return invalid(path, nonempty ? "expected a nonempty list" : "expected a list");
+    }
+    return Array.from(value);
+  };
+  const string = (value: unknown, path: string): string =>
+    typeof value === "string" && value.length > 0
+      ? value
+      : invalid(path, "expected a nonempty string");
+  return { invalid, unsupported, fields, list, string };
+};
+
+type ReadList = (value: unknown, path: string, nonempty: boolean) => unknown[];
+const readClause = (
+  object: Fields,
+  path: string,
+  list: ReadList,
+  predicate: (value: unknown, path: string) => AccessPredicate,
+  optional: boolean,
+): AccessClause => {
+  const read = (key: keyof AccessClause) => {
+    const value = object[key];
+    if (optional && key !== "include" && value === undefined) return [];
+    return list(value, `${path}.${key}`, key === "include").map((entry, index) =>
+      predicate(entry, `${path}.${key}[${index}]`),
+    );
+  };
+  return { include: read("include"), require: read("require"), exclude: read("exclude") };
+};
+
+const clauseKeys = ["include", "require", "exclude"];
+
+/** Compile stock Worker Access props without consulting any external service. */
+export const compileWorkerAccess = (
+  fqn: string,
+  input: unknown,
+  resources: LocalAccessResources = {},
+): WorkerAccess | undefined => {
+  if (input === undefined) return undefined;
+  const { invalid, unsupported, fields, list, string } = diagnostics(fqn);
+  const app = fields(input, "access", ["name", "policies"]);
+  if (app.name !== undefined) string(app.name, "name");
+
+  const rule = (input: unknown, path: string, chain: readonly string[]): AccessPredicate => {
+    const shorthand = chain.length === 0;
+    if (typeof input === "string" && shorthand) {
+      return input === "everyone" ? { kind: "everyone" } : unsupported(path, input);
+    }
+    const object = fields(input, path);
+    const keys = Object.keys(object);
+    if (keys.length !== 1) return invalid(path, "expected exactly one selector");
+    const key = keys[0]!;
+    const payload = object[key];
+    if (key === "everyone") {
+      fields(payload, path, []);
+      return { kind: key };
+    }
+    if (!isSelector(key)) return unsupported(path, key);
+    const parameter = parameters[key];
+    const raw =
+      shorthand && typeof payload === "string"
+        ? payload
+        : fields(payload, path, [parameter])[parameter];
+    const value = string(raw, path);
+    switch (key) {
+      case "email":
+      case "emailDomain": {
+        const canonical = key === "email" ? normalizeAccessEmail(value) : normalizeDomain(value);
+        return canonical === undefined
+          ? invalid(path, `expected an ASCII ${key}`)
+          : { kind: key, value: canonical };
+      }
+      case "serviceToken": {
+        const slug = value.slice("cap-service:".length);
+        return value.startsWith("cap-service:") && isAccessSlug(slug)
+          ? { kind: "capService", value: slug }
+          : invalid(path, "expected a cap-service:<slug> ID");
+      }
+      case "group": {
+        if (value.startsWith("cap-group:")) {
+          const slug = value.slice("cap-group:".length);
+          return isAccessSlug(slug)
+            ? { kind: "capGroup", value: slug }
+            : invalid(path, "invalid cap-group:<slug> ID");
+        }
+        const next = [...chain, value];
+        const reference = next.join(" -> ");
+        if (chain.includes(value)) return invalid(path, `Group cycle ${reference}`);
+        if (!resources.groups?.has(value)) return invalid(path, `unknown local Group ${reference}`);
+        const groupPath = `${path} (Group ${value})`;
+        const group = fields(resources.groups.get(value), groupPath, ["name", ...clauseKeys]);
+        if (group.name !== undefined) string(group.name, `${groupPath}.name`);
+        return {
+          kind: "group",
+          clause: readClause(group, groupPath, list, (entry, at) => rule(entry, at, next), true),
+        };
+      }
+    }
+  };
+
+  const policy = (value: unknown, path: string): AccessClause => {
+    let props: unknown = value;
+    let id: string | undefined;
+    if (typeof value === "string") {
+      id = string(value, path);
+    } else {
+      const object = fields(value, path);
+      if (Object.hasOwn(object, "policyId") || Object.hasOwn(object, "id")) {
+        const key = Object.hasOwn(object, "policyId") ? "policyId" : "id";
+        fields(object, path, [key]);
+        id = string(object[key], path);
+      }
+    }
+    if (id !== undefined) {
+      if (!resources.policies?.has(id)) return invalid(path, `unknown local Policy ${id}`);
+      props = resources.policies.get(id);
+      path = `${path} (Policy ${id})`;
+    }
+    const object = fields(props, path, ["name", "decision", ...clauseKeys]);
+    if (object.name !== undefined) string(object.name, `${path}.name`);
+    if (object.decision !== "allow") {
+      return typeof object.decision === "string"
+        ? unsupported(`${path}.decision`, object.decision)
+        : invalid(`${path}.decision`, "expected 'allow'");
+    }
+    return readClause(object, path, list, (entry, at) => rule(entry, at, []), true);
+  };
+
+  return {
+    version: WORKER_ACCESS_VERSION,
+    policies: list(app.policies, "policies", true).map((entry, index) =>
+      policy(entry, `policies[${index}]`),
+    ),
+  };
+};
+
+/** Validate the closed IR after it crosses a serialization boundary. */
+export const readWorkerAccess = (fqn: string, input: unknown): WorkerAccess => {
+  const { invalid, fields, list, string } = diagnostics(fqn);
+  const object = fields(input, "IR", ["version", "policies"]);
+  if (object.version !== WORKER_ACCESS_VERSION) return invalid("IR.version", "unsupported version");
+  const clause = (value: unknown, path: string): AccessClause =>
+    readClause(fields(value, path, clauseKeys), path, list, predicate, false);
+  const predicate = (value: unknown, path: string): AccessPredicate => {
+    const object = fields(value, path);
+    const kind = object.kind;
+    switch (kind) {
+      case "everyone":
+        fields(object, path, ["kind"]);
+        return { kind };
+      case "group":
+        fields(object, path, ["kind", "clause"]);
+        return { kind, clause: clause(object.clause, `${path}.clause`) };
+      case "email":
+      case "emailDomain":
+      case "capGroup":
+      case "capService": {
+        fields(object, path, ["kind", "value"]);
+        const value = string(object.value, path);
+        const valid =
+          kind === "email"
+            ? normalizeAccessEmail(value) === value
+            : kind === "emailDomain"
+              ? normalizeDomain(value) === value
+              : isAccessSlug(value);
+        return valid ? { kind, value } : invalid(path, `invalid ${kind} value`);
+      }
+      default:
+        return invalid(path, "unknown IR selector");
+    }
+  };
+  return {
+    version: WORKER_ACCESS_VERSION,
+    policies: list(object.policies, "IR.policies", true).map((entry, index) =>
+      clause(entry, `IR.policies[${index}]`),
+    ),
+  };
+};
