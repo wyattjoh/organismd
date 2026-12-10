@@ -382,7 +382,9 @@ const RESPONSE_CLONE_ID = "\0organism:response-clone";
  * `source`. It passes an ordinary Worker straight through and adjusts an
  * Effect-native one, which Alchemy's own entry bridges, for where celld
  * differs from workerd. Every Worker's entry first tags its console with its
- * script name (ADR 0018). A Worker with Brokered secrets or `json` env values
+ * script name (ADR 0018). It passes on `exported`, the source's own exports
+ * (`export *` for a Website, whose names aren't read), never a helper an
+ * orphan chunk left on the entry. A Worker with Brokered secrets or `json` env values
  * also gets the Entry wrapper (ADR 0005) around its default export and each
  * Durable Object class of `classes`, and a Worker whose crons its App's
  * router fires exports the reserved scheduled entrypoint over its default
@@ -391,8 +393,28 @@ const RESPONSE_CLONE_ID = "\0organism:response-clone";
  * dotted name such as Domain's `<Model>.<View>` exports as it is. A Worker of a routed App serves its static assets ahead of its
  * code itself, since the router reaches it by service binding.
  */
-const entrySource = (input: BuildInput, source: string, classes: readonly string[]) => {
+const entrySource = (
+  input: BuildInput,
+  source: string,
+  classes: readonly string[],
+  exported: readonly string[] | undefined,
+) => {
   const main = JSON.stringify(source);
+  // The source's own exports, passed on by name: with an orphan chunk, its
+  // entry also exports rolldown's helpers under mangled names (see
+  // `entryExports`), which celld refuses as handlers. Each class goes out
+  // under its own alias below instead.
+  const reexport = (aliased: readonly string[]) => {
+    if (exported === undefined) {
+      return [`export * from ${main};`];
+    }
+    const names = exported.filter((name) => name !== "default" && !aliased.includes(name));
+    return names.length === 0
+      ? []
+      : [
+          `export { ${names.map((name) => `${JSON.stringify(name)} as ${JSON.stringify(name)}`).join(", ")} } from ${main};`,
+        ];
+  };
   const effect = !input.external;
   const runtimeImports = [
     ...(input.wrap ? ["wrapDurableObject", "wrapWorker", "wrapWorkflow"] : []),
@@ -426,7 +448,7 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
   // modules evaluate (ADR 0018).
   const tagImport = `import ${JSON.stringify(CONSOLE_TAG_PREFIX + input.script)};`;
   if (input.external && !input.wrap && !input.scheduled && !website && input.assetsFirst !== true) {
-    return `${tagImport}\nexport * from ${main};\nexport { default } from ${main};\n`;
+    return [tagImport, ...reexport([]), `export { default } from ${main};`, ""].join("\n");
   }
   return [
     tagImport,
@@ -435,7 +457,7 @@ const entrySource = (input: BuildInput, source: string, classes: readonly string
     ...(input.scheduled ? [`import { WorkerEntrypoint } from "cloudflare:workers";`] : []),
     ...wrapperImport,
     `import * as user from ${main};`,
-    `export * from ${main};`,
+    ...reexport(classes),
     ...(effect ? [RPC_VISIBLE] : []),
     ...(input.assetsFirst === true ? [ASSETS_FIRST] : []),
     ...defaultExport(effect ? "rpcVisible(user.default)" : "user.default"),
@@ -886,7 +908,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
     ? input.durableObjects
     : built.exports.filter((name) => name !== "default").sort();
   const entry = path.join(dir, "entry.mjs");
-  writeFileSync(entry, entrySource(input, source, classes));
+  writeFileSync(entry, entrySource(input, source, classes, website ? undefined : built.exports));
 
   const output = yield* Bundle.build(
     {

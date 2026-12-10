@@ -243,7 +243,7 @@ describe("buildWorker", () => {
   );
 
   test(
-    "takes no helper the entry chunk exports for an orphan chunk as a Durable Object class",
+    "takes no helper the entry chunk exports for an orphan chunk as a Durable Object class or an export",
     async () => {
       // Its Queue consumer pulls in `@distilled.cloud/s3`, whose lazily
       // imported module rolldown emits as a chunk nothing imports, so the
@@ -259,6 +259,16 @@ describe("buildWorker", () => {
         ),
       );
       expect(built.artifact.module!.content).not.toContain("extends notThenable(");
+      // celld refuses a module export that isn't a handler or a class.
+      const exported = [...built.artifact.module!.content.matchAll(/export\s*\{([^}]*)\}/g)]
+        .flatMap((match) => match[1]!.split(","))
+        .map((item) =>
+          item
+            .trim()
+            .split(/\s+as\s*/)
+            .at(-1),
+        );
+      expect(exported).toEqual(["default"]);
     },
     BUILD_TIMEOUT,
   );
