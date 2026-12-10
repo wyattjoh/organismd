@@ -86,8 +86,7 @@ const denied = () => new Response(null, { status: 403, headers: { "Cache-Control
 const forward = (request, login) => {
   const email = "Cf-Access-Authenticated-User-Email";
   const jwt = "Cf-Access-Jwt-Assertion";
-  if (login == null && !request.headers.has(email) && !request.headers.has(jwt)) return request;
-  const forwarded = new Request(request);
+  const forwarded = new Request(request, { redirect: "manual" });
   forwarded.headers.delete(email);
   forwarded.headers.delete(jwt);
   if (login != null) forwarded.headers.set(email, login);

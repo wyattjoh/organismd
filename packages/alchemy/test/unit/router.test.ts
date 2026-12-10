@@ -73,6 +73,36 @@ describe("an App's router", () => {
     expect(await answer("constructor.tailnet.ts.net")).toBe("api /");
   });
 
+  test.each([false, true])(
+    "passes through a Worker's redirect (spoofed Access header: %s)",
+    async (spoofed) => {
+      const router = await loadRouter();
+      const redirect = new Response(null, {
+        status: 302,
+        headers: {
+          Location: "https://id.example.test/sign-in",
+          "Set-Cookie": "state=opaque; Path=/; Secure; HttpOnly",
+        },
+      });
+      const request = new Request("https://shop.example.test/sign-in", { redirect: "follow" });
+      if (spoofed) request.headers.set("Cf-Access-Jwt-Assertion", "untrusted");
+      const response = await router.fetch(request, {
+        ...env,
+        __ORGANISM_WORKER_0: {
+          fetch: (forwarded: Request) => {
+            expect(forwarded.redirect).toBe("manual");
+            expect(forwarded.headers.has("Cf-Access-Jwt-Assertion")).toBe(false);
+            return redirect;
+          },
+        },
+      });
+      expect(response).toBe(redirect);
+      expect(response.status).toBe(302);
+      expect(response.headers.get("Location")).toBe("https://id.example.test/sign-in");
+      expect(response.headers.get("Set-Cookie")).toBe("state=opaque; Path=/; Secure; HttpOnly");
+    },
+  );
+
   test("sends a public hostname to its Worker before reading the Host's first label", async () => {
     const { artifact } = routerArtifact({
       defaultScript: "api",
