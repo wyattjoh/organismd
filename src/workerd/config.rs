@@ -261,7 +261,7 @@ fn encode_config(
             .iter()
             .filter(|binding| binding.get("script_name").is_none())
             .collect::<Vec<_>>();
-        let asset = config.get("assets");
+        let asset_binding = asset_binding(worker.artifact)?;
         let kv_namespaces = array(config.get("kv_namespaces"), "kv_namespaces")?;
         let d1_databases = array(config.get("d1_databases"), "d1_databases")?;
         let queue_producers = array(
@@ -275,7 +275,7 @@ fn encode_config(
             + service_bindings.len()
             + worker_loaders.len()
             + durable_objects.len()
-            + usize::from(asset.is_some())
+            + usize::from(asset_binding.is_some())
             + kv_namespaces.len()
             + d1_databases.len()
             + queue_producers.len()
@@ -358,11 +358,7 @@ fn encode_config(
             binding.init_worker_loader();
             binding_index += 1;
         }
-        if let Some(assets) = asset {
-            let binding = assets
-                .get("binding")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "assets.binding must be a string".to_string())?;
+        if let Some(binding) = asset_binding {
             let asset_service_name = format!("{}-assets", worker.script);
             let mut binding_config = bindings.reborrow().get(binding_index as u32);
             binding_config.set_name(binding);
@@ -1505,16 +1501,25 @@ fn validate_binding_names(artifact: &Artifact) -> Result<(), String> {
     for binding in array(artifact.config.get("workflows"), "workflows")? {
         insert_binding_name(&mut names, binding, "workflows")?;
     }
-    if let Some(assets) = artifact.config.get("assets") {
-        let name = assets
-            .get("binding")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "assets.binding must be a string".to_string())?;
-        if !names.insert(name) {
-            return Err(format!("Worker binding name {name:?} is duplicated"));
-        }
+    if let Some(name) = asset_binding(artifact)?
+        && !names.insert(name)
+    {
+        return Err(format!("Worker binding name {name:?} is duplicated"));
     }
     Ok(())
+}
+
+fn asset_binding(artifact: &Artifact) -> Result<Option<&str>, String> {
+    artifact
+        .config
+        .get("assets")
+        .and_then(|assets| assets.get("binding"))
+        .map(|binding| {
+            binding
+                .as_str()
+                .ok_or_else(|| "assets.binding must be a string".to_string())
+        })
+        .transpose()
 }
 
 fn insert_binding_name<'a>(
@@ -2270,7 +2275,7 @@ mod tests {
             "config": {
                 "compatibility_date":"2026-01-01",
                 "compatibility_flags":["nodejs_compat"],
-                "assets":{"binding":"ASSETS", "html_handling":"auto-trailing-slash"}
+                "assets":{"html_handling":"auto-trailing-slash"}
             },
             "assets": []
         }))

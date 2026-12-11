@@ -13,6 +13,44 @@ use harness::{
     only_worker, pingap_routes, process_alive, process_no_new_privs, signal, wait_until,
 };
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+#[test]
+fn first_commit_routes_assets_without_an_env_binding() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let body = b"binding-free asset";
+    let digest: String = Sha256::digest(body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let (status, response) =
+        daemon.request_bytes("PUT", &format!("/artifacts/assets/{digest}"), body);
+    assert_eq!(status, 204, "{response}");
+    for module in [false, true] {
+        let app = if module { "mixed" } else { "site" };
+        daemon.create_app(app);
+        let mut artifact = json!({
+            "config": { "compatibility_date": "2026-09-01", "assets": {} },
+            "assets": [{ "path": "hello.txt", "sha256": digest, "size": body.len() }],
+        });
+        if module {
+            artifact["module"] = json!({ "name": "worker.js", "content":
+                "export default { fetch(request, env) { return new Response(String('ASSETS' in env)); } };" });
+        }
+        daemon.commit_artifact(app, artifact);
+        let (_, running) = daemon.request("GET", &format!("/apps/{app}"), None);
+        let address = format!("127.0.0.1:{}", running["port"]);
+        assert_eq!(
+            http_get(&address, "/hello.txt"),
+            (200, "binding-free asset".into())
+        );
+        if module {
+            assert_eq!(http_get(&address, "/worker"), (200, "false".into()));
+        }
+    }
+}
 
 #[test]
 fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart() {
