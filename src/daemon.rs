@@ -333,6 +333,21 @@ async fn serve(
         tokio::spawn(axum::serve(listener, api::broker(supervisor.clone())).into_future())
     });
 
+    // Register synchronously before restore can start a child. A stop
+    // during boot uses the same close/drain path as a stop of the API.
+    let shutdown = shutdown_requested();
+    let (stop, stopping) = watch::channel(false);
+    let stop_watcher = tokio::spawn({
+        let fence = fence.clone();
+        async move {
+            tokio::select! {
+                _ = shutdown => {}
+                _ = fence.cancelled() => {}
+            }
+            let _ = stop.send(true);
+        }
+    });
+
     let served = async {
         let records = loaded?;
         // Before any request is served, so the TCP API never answers with
@@ -345,8 +360,10 @@ async fn serve(
             .filter_map(|record| Some((record.app.name.clone(), record.managed_by.clone()?)))
             .collect();
         tokio::select! {
-            _ = supervisor.restore(records) => {}
+            biased;
             _ = fence.cancelled() => {}
+            _ = stopped(stopping.clone()) => return Ok(()),
+            _ = supervisor.restore(records) => {}
         }
         lease.check()?;
         // Seals State written before Redacted values were sealed, in the
@@ -369,19 +386,8 @@ async fn serve(
             config.api.socket.display()
         );
         let health_checks = supervisor.spawn_health_checks();
-        // Flips on a shutdown request or a fence, and stops both API
-        // listeners and every running operator command.
-        let (stop, stopping) = watch::channel(false);
-        tokio::spawn({
-            let fence = fence.clone();
-            async move {
-                tokio::select! {
-                    _ = shutdown_requested() => {}
-                    _ = fence.cancelled() => {}
-                }
-                let _ = stop.send(true);
-            }
-        });
+        // A shutdown request or fence stops both API listeners and the
+        // operator commands already running through them.
         let stopping_api = stopping.clone();
         let router = api::router(supervisor.clone(), stacks, tokens.clone())
             .layer(Extension(api::Stopping(stopping.clone())));
@@ -454,6 +460,7 @@ async fn serve(
             public.stop().await;
         }
     }
+    stop_watcher.abort();
     killer.abort();
     if let Some(broker) = broker {
         broker.abort();
@@ -587,11 +594,13 @@ pub(crate) fn check_owned_by_us(metadata: &std::fs::Metadata, what: &str) -> any
     Ok(())
 }
 
-async fn shutdown_requested() {
+fn shutdown_requested() -> impl Future<Output = ()> {
     let mut terminate = signal(SignalKind::terminate()).expect("install the SIGTERM handler");
     let mut interrupt = signal(SignalKind::interrupt()).expect("install the SIGINT handler");
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
+    async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
     }
 }

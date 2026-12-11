@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness::{
     DaemonConfig, FakePublic, Harness, child_pids, counter, free_blocks, greeter, http_get,
@@ -109,6 +109,14 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     assert_eq!(app["startError"], Value::Null, "{app}\n{}", restored.logs());
     assert_eq!(app["version"], committed["version"], "{app}");
     assert_eq!(app["nodes"][0]["healthy"], true, "{app}");
+    if harness::sandbox_mode() == "landlock" {
+        let node = &app["nodes"][0];
+        assert_eq!(node["sandboxed"], true, "{node}");
+        assert_eq!(
+            process_no_new_privs(node["pid"].as_u64().unwrap() as u32),
+            Some(true)
+        );
+    }
     let address = format!("127.0.0.1:{}", app["port"]);
     assert_eq!(
         http_get(&address, "/hello"),
@@ -170,7 +178,7 @@ fn restart_relocates_the_instance_without_changing_version_and_publishes_after_a
     assert!(!process_alive(pid));
     // After SIGKILL the pinned runtime can also have to outlive the old
     // cluster lease before the replacement can pass readiness.
-    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(45);
     wait_until(
         "the relocated port's Registry acknowledgement",
         Duration::from_secs(46),
@@ -182,11 +190,7 @@ fn restart_relocates_the_instance_without_changing_version_and_publishes_after_a
                 "{pending}\n{}",
                 daemon.logs()
             );
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{pending}\n{}",
-                daemon.logs()
-            );
+            assert!(Instant::now() < deadline, "{pending}\n{}", daemon.logs());
             proxy.holding_response().then_some(())
         },
     );
@@ -276,6 +280,58 @@ fn a_refused_version_repair_keeps_the_commit_down_until_a_retry_is_acknowledged(
     let mut expected = original;
     expected["nonce"] = repaired["nonce"].clone();
     assert_eq!(repaired, expected);
+}
+
+#[test]
+fn shutdown_reaps_a_boot_restore_waiting_for_its_registry_ack() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let id = daemon.stage(greeter("restored"));
+    daemon.commit("shop", &id);
+    assert!(daemon.stop().success(), "{}", daemon.logs());
+    let key = "_organism/apps/shop.json";
+    let mut drift: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    drift["version"] = json!("a".repeat(64));
+    bucket.put(key, &drift.to_string());
+    proxy.hold_first_response_matching(&format!("PUT /{}/{key}", bucket.name));
+    let mut restored = harness.daemon_with(&bucket, config());
+    wait_until(
+        "boot restore's Registry acknowledgement",
+        Duration::from_secs(20),
+        || proxy.holding_response().then_some(()),
+    );
+    let pids = child_pids(restored.pid());
+    assert_eq!(pids.len(), 1, "{pids:?}\n{}", restored.logs());
+    let child = pids[0];
+    signal(restored.pid(), libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_alive(child) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let reaped = !process_alive(child);
+    if !reaped {
+        // Clean up even on a regression where the daemon died before reaping.
+        signal(child, libc::SIGKILL);
+    }
+    proxy.forward_held_response();
+    let status = restored.wait(Duration::from_secs(10));
+    assert!(
+        reaped && status.success(),
+        "reaped={reaped}, {status}\n{}",
+        restored.logs()
+    );
+    assert!(
+        restored.logs().contains("stopping every Node"),
+        "{}",
+        restored.logs()
+    );
 }
 
 #[test]
