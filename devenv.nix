@@ -170,10 +170,18 @@ in
     bun run --cwd packages/console build
     cargo test -- --skip alchemy_stacks_deploy_through_organismd
     if [ "$(uname -s)" = Linux ]; then
-      ORGANISM_TEST_PORT_RANGE="''${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
+      if ! output=$(ORGANISM_TEST_PORT_RANGE="''${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
         cargo test --bin organismctl \
           workerd::launcher::tests::actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster \
-          -- --ignored --exact --nocapture
+          -- --ignored --exact --nocapture 2>&1); then
+        printf '%s\n' "$output"
+        exit 1
+      fi
+      printf '%s\n' "$output"
+      if ! grep -Eq '1 passed; 0 failed' <<< "$output"; then
+        echo "workerd launcher fixture did not execute exactly once" >&2
+        exit 1
+      fi
     else
       echo "Not run: actual workerd launcher fixture requires Linux."
     fi

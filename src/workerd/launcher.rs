@@ -507,7 +507,7 @@ mod tests {
         fn drop(&mut self) {
             let bucket = self.clone();
             let (send, receive) = std::sync::mpsc::sync_channel(1);
-            let worker = std::thread::spawn(move || {
+            let _worker = std::thread::spawn(move || {
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -523,22 +523,11 @@ mod tests {
                 let _ = send.send(result);
             });
             let cleanup = receive.recv_timeout(Duration::from_secs(35));
-            let finished = cleanup.is_ok();
-            let mut error = match cleanup {
+            let error = match cleanup {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(error.to_string()),
                 Err(error) => Some(format!("fixture bucket cleanup did not finish: {error}")),
             };
-            if finished {
-                if let Err(join_error) = worker.join() {
-                    let message = format!("fixture bucket cleanup thread panicked: {join_error:?}");
-                    if let Some(previous) = error.as_ref() {
-                        error = Some(format!("{message}; also: {previous}"));
-                    } else {
-                        error = Some(message);
-                    }
-                }
-            }
             if let Some(error) = error {
                 if std::thread::panicking() {
                     eprintln!("fixture bucket cleanup failed: {error}");
