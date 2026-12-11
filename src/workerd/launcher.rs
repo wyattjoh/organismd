@@ -1,0 +1,587 @@
+//! Process launcher for one workerd App Instance.
+//!
+//! The caller supplies the complete encoded Config. Config generation and
+//! switching the production supervisor to workerd are deliberately separate
+//! responsibilities.
+
+#![allow(
+    dead_code,
+    reason = "the launcher is a public seam consumed by INFRA-445 and INFRA-446"
+)]
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{
+    FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UnixStream as TokioUnixStream};
+use tokio::process::{Child, Command};
+
+use crate::sandbox::landlock::Ruleset;
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bound listeners owned by organismd and passed to workerd by descriptor.
+pub struct InstanceSockets {
+    pub public: TcpListener,
+    pub operator: UnixListener,
+    pub cluster: SocketAddr,
+    operator_path: PathBuf,
+}
+
+impl InstanceSockets {
+    /// Bind the public TCP listener, a private per-Instance Unix Operator
+    /// socket, and the slot's second (cluster) TCP port.
+    pub fn bind(
+        public: SocketAddr,
+        operator_dir: &Path,
+        operator_name: &str,
+        cluster: SocketAddr,
+    ) -> anyhow::Result<Self> {
+        if public.ip() != cluster.ip() || public.port().checked_add(1) != Some(cluster.port()) {
+            bail!(
+                "workerd cluster listener must use the slot's second port immediately after the public port"
+            );
+        }
+        fs::create_dir_all(operator_dir)
+            .with_context(|| format!("create Operator directory {}", operator_dir.display()))?;
+        fs::set_permissions(operator_dir, fs::Permissions::from_mode(0o700))?;
+        let metadata = fs::metadata(operator_dir)?;
+        // SAFETY: geteuid has no preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+            bail!("Operator directory must be owned by the daemon and have mode 0700");
+        }
+        let operator_path = operator_dir.join(operator_name);
+        if let Ok(metadata) = fs::symlink_metadata(&operator_path) {
+            if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+                bail!("refusing to replace a non-daemon Unix Operator socket");
+            }
+            fs::remove_file(&operator_path)?;
+        }
+        let public = TcpListener::bind(public).context("bind public socket")?;
+        let operator = UnixListener::bind(&operator_path).context("bind Unix Operator socket")?;
+        fs::set_permissions(&operator_path, fs::Permissions::from_mode(0o600))?;
+        public.set_nonblocking(true)?;
+        operator.set_nonblocking(true)?;
+        Ok(Self {
+            public,
+            operator,
+            cluster,
+            operator_path,
+        })
+    }
+}
+
+impl Drop for InstanceSockets {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.operator_path);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SocketNames {
+    pub public: String,
+    pub operator: String,
+}
+
+/// Arguments for an Instance launch. `config` is the encoded Cap'n Proto
+/// App Config and is only ever written to the child's stdin.
+pub struct InstanceSpec {
+    pub program: PathBuf,
+    pub config: Vec<u8>,
+    pub data_dir: PathBuf,
+    pub bucket: String,
+    pub region: String,
+    pub credentials: CredentialsFile,
+    pub sockets: InstanceSockets,
+    pub socket_names: SocketNames,
+    /// The per-Instance Landlock rules, or `None` only for sandbox.mode none.
+    pub sandbox: Option<Ruleset>,
+}
+
+/// A rename-rotated workerd AWS credentials file.
+pub struct CredentialsFile {
+    path: PathBuf,
+}
+
+impl CredentialsFile {
+    pub fn new(
+        directory: &Path,
+        access_key_id: &str,
+        secret_access_key: &str,
+        session_token: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        fs::create_dir_all(directory)?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        let metadata = fs::metadata(directory)?;
+        // SAFETY: geteuid has no preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+            bail!("workerd credential directory must be owned by the daemon and have mode 0700");
+        }
+        let file = Self {
+            path: directory.join("aws-credentials"),
+        };
+        file.rotate(access_key_id, secret_access_key, session_token)?;
+        Ok(file)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Replace by rename, as required by workerd's credential file watcher.
+    pub fn rotate(
+        &self,
+        access_key_id: &str,
+        secret_access_key: &str,
+        session_token: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let temp = self
+            .path
+            .with_extension(format!("next-{}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        writeln!(file, "AWS_ACCESS_KEY_ID={access_key_id}")?;
+        writeln!(file, "AWS_SECRET_ACCESS_KEY={secret_access_key}")?;
+        if let Some(token) = session_token {
+            writeln!(file, "AWS_SESSION_TOKEN={token}")?;
+        }
+        file.sync_all()?;
+        fs::rename(temp, &self.path).context("rotate workerd credentials by rename")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenEvent {
+    pub name: String,
+    pub port: u16,
+}
+
+/// A launched workerd process. Readiness requires all named listener events
+/// and a successful cluster `GET /ready` while the process remains alive.
+pub struct Instance {
+    child: Child,
+    sockets: Option<InstanceSockets>,
+    control: TokioUnixStream,
+    events: Vec<ListenEvent>,
+    expected_sockets: [String; 2],
+    stderr_task: tokio::task::JoinHandle<Vec<u8>>,
+    stdout_task: tokio::task::JoinHandle<()>,
+}
+
+impl Instance {
+    pub async fn launch(spec: InstanceSpec) -> anyhow::Result<Self> {
+        if !spec.bucket.starts_with("s3://") || spec.bucket.ends_with('/') {
+            bail!("workerd cluster bucket must be s3://<bucket>/<app> without a trailing slash");
+        }
+        fs::create_dir_all(&spec.data_dir).with_context(|| {
+            format!("create Instance data directory {}", spec.data_dir.display())
+        })?;
+        let data_dir = spec.data_dir.canonicalize()?;
+        let operator_dir = spec
+            .sockets
+            .operator_path
+            .parent()
+            .context("Operator socket has no directory")?
+            .canonicalize()?;
+        if data_dir.starts_with(&operator_dir) || operator_dir.starts_with(&data_dir) {
+            bail!("Operator socket directory must be outside the Instance data directory");
+        }
+        if !spec
+            .credentials
+            .path()
+            .canonicalize()?
+            .starts_with(&data_dir)
+        {
+            bail!("workerd credentials file must be inside the Instance data directory");
+        }
+        fs::create_dir_all(data_dir.join("tmp"))?;
+        let (parent, child_control) = UnixStream::pair()?;
+        let control_fd = child_control.as_raw_fd();
+        let public_fd = spec.sockets.public.as_raw_fd();
+        let operator_fd = spec.sockets.operator.as_raw_fd();
+        let mut command = Command::new(&spec.program);
+        command
+            .args(["serve", "--binary", "-", "--experimental"])
+            .args([
+                "--socket-fd",
+                &format!("{}={public_fd}", spec.socket_names.public),
+            ])
+            .args([
+                "--socket-fd",
+                &format!("{}={operator_fd}", spec.socket_names.operator),
+            ])
+            .args(["--cluster-addr", &spec.sockets.cluster.to_string()])
+            .args(["--control-fd", &control_fd.to_string()])
+            .env("AWS_REGION", &spec.region)
+            .env("AWS_CREDENTIALS_FILE", spec.credentials.path())
+            .env("HOME", &data_dir)
+            .env("TMPDIR", data_dir.join("tmp"))
+            .current_dir(&data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        // Workerd requires descriptors inherited without CLOEXEC. Tokio's
+        // pipes remain CLOEXEC; these three listeners and the control socket
+        // are explicitly made inheritable immediately before exec.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.as_std_mut().pre_exec(move || {
+                for fd in [public_fd, operator_fd, control_fd] {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        crate::celld::supervise(&mut command, spec.sandbox);
+        let mut child = command.spawn().context("start workerd")?;
+        drop(child_control);
+        let mut stdin = child.stdin.take().context("workerd stdin was not piped")?;
+        stdin
+            .write_all(&spec.config)
+            .await
+            .context("write encoded Config to workerd stdin")?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        let stderr = child
+            .stderr
+            .take()
+            .context("workerd stderr was not piped")?;
+        let stderr_task = tokio::spawn(async move {
+            let mut s = stderr;
+            let mut b = Vec::new();
+            let _ = s.read_to_end(&mut b).await;
+            b
+        });
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("workerd stdout was not piped")?;
+        let stdout_task = tokio::spawn(async move {
+            tokio::io::copy(&mut stdout, &mut tokio::io::sink())
+                .await
+                .ok();
+        });
+        Ok(Self {
+            child,
+            sockets: Some(spec.sockets),
+            control: TokioUnixStream::from_std(parent)?,
+            events: Vec::new(),
+            expected_sockets: [spec.socket_names.public, spec.socket_names.operator],
+            stderr_task,
+            stdout_task,
+        })
+    }
+
+    pub async fn wait_ready(&mut self) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        while !self
+            .expected_sockets
+            .iter()
+            .all(|name| self.events.iter().any(|event| &event.name == name))
+        {
+            if let Some(status) = self.child.try_wait()? {
+                return Err(self.failure(status).await);
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("timed out waiting for workerd listen events");
+            }
+            let line = tokio::time::timeout(remaining, read_line(&mut self.control))
+                .await
+                .context("timed out reading workerd control events")??;
+            let event: serde_json::Value =
+                serde_json::from_str(&line).context("parse workerd control event")?;
+            if event["event"].as_str() == Some("listen") {
+                self.events.push(ListenEvent {
+                    name: event["socket"].as_str().unwrap_or_default().to_string(),
+                    port: event["port"].as_u64().unwrap_or_default() as u16,
+                });
+            }
+        }
+        let sockets = self.sockets.as_ref().unwrap();
+        let cluster = sockets.cluster;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Err(self.failure(status).await);
+            }
+            if let Ok(true) = ready(cluster).await {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!("workerd did not become ready on cluster listener");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub fn listen_events(&self) -> &[ListenEvent] {
+        &self.events
+    }
+
+    async fn failure(&mut self, status: ExitStatus) -> anyhow::Error {
+        let stderr = std::mem::replace(&mut self.stderr_task, tokio::spawn(async { Vec::new() }))
+            .await
+            .unwrap_or_default();
+        anyhow::anyhow!(
+            "workerd exited with {status}: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )
+    }
+
+    /// SIGTERM allows workerd's cluster handoff. After ten seconds the
+    /// process is killed, then reaped; exit status and stderr classify errors.
+    pub async fn stop(mut self) -> anyhow::Result<ExitStatus> {
+        let pid = self.child.id().context("workerd exited before stop")? as i32;
+        // SAFETY: pid is the live child process id.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let status = match tokio::time::timeout(STOP_TIMEOUT, self.child.wait()).await {
+            Ok(status) => status?,
+            Err(_) => {
+                self.child.kill().await?;
+                self.child.wait().await?
+            }
+        };
+        let _ = self.stdout_task.await;
+        let stderr = self.stderr_task.await.unwrap_or_default();
+        if !status.success() {
+            bail!(
+                "workerd exited with {status}: {}",
+                String::from_utf8_lossy(&stderr).trim()
+            );
+        }
+        Ok(status)
+    }
+}
+
+async fn read_line(stream: &mut TokioUnixStream) -> anyhow::Result<String> {
+    let mut bytes = Vec::new();
+    loop {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).await?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        bytes.push(byte[0]);
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+async fn ready(addr: SocketAddr) -> anyhow::Result<bool> {
+    let mut stream = TcpStream::connect(addr).await?;
+    stream
+        .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut response = [0; 128];
+    let n = stream.read(&mut response).await?;
+    Ok(response[..n].starts_with(b"HTTP/1.1 200") || response[..n].starts_with(b"HTTP/1.0 200"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_private_and_rotation_replaces_by_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let credentials =
+            CredentialsFile::new(dir.path(), "old-id", "old-secret", Some("old-token")).unwrap();
+        let path = credentials.path().to_path_buf();
+        let before = fs::metadata(&path).unwrap();
+        assert_eq!(before.mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "AWS_ACCESS_KEY_ID=old-id\nAWS_SECRET_ACCESS_KEY=old-secret\nAWS_SESSION_TOKEN=old-token\n"
+        );
+        credentials.rotate("new-id", "new-secret", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "AWS_ACCESS_KEY_ID=new-id\nAWS_SECRET_ACCESS_KEY=new-secret\n"
+        );
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream as StdUnixStream;
+        use std::process::Command as StdCommand;
+
+        let access_key = std::env::var("MINIO_ROOT_USER").expect("MINIO_ROOT_USER in devenv test");
+        let secret_key =
+            std::env::var("MINIO_ROOT_PASSWORD").expect("MINIO_ROOT_PASSWORD in devenv test");
+        let port = std::env::var("MINIO_PORT").expect("MINIO_PORT in devenv test");
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let region = std::env::var("MINIO_REGION").expect("MINIO_REGION in devenv test");
+        let bucket = format!(
+            "organism-workerd-{}-{}",
+            std::process::id(),
+            crate::lease::now_ms()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mc_dir = tempfile::tempdir().unwrap();
+        let host = format!("http://{access_key}:{secret_key}@127.0.0.1:{port}");
+        let mc = |args: &[&str]| {
+            let output = std::process::Command::new("mc")
+                .args(args)
+                .env("MINIO_CLIENT_CONFIG_DIR", mc_dir.path())
+                .env("MC_HOST_local", &host)
+                .output()
+                .expect("mc from devenv");
+            assert!(
+                output.status.success(),
+                "mc {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        mc(&["mb", &format!("local/{bucket}")]);
+        let app = format!("app-{}", std::process::id());
+        let data_dir = dir.path().join("node");
+        let credentials = CredentialsFile::new(&data_dir, &access_key, &secret_key, None).unwrap();
+        let config_path = dir.path().join("fixture.capnp");
+        let source = format!(
+            r#"
+using Workerd = import "/workerd/workerd.capnp";
+const config : Workerd.Config = (
+  services = [(name = "main", worker = (modules = [(name = "main", esModule = "export default {{ fetch() {{ return new Response('launcher-ok'); }} }}")], compatibilityDate = "2024-01-01"))],
+  sockets = [
+    (name = "public", address = "127.0.0.1:0", http = (), service = "main"),
+    (name = "operator", address = "unix:/tmp/operator.sock", http = (), service = "main"),
+  ],
+  cluster = (
+    bucket = "s3://{}/{app}",
+    bucketOptions = ["aws_endpoint={}", "aws_region={}", "aws_credentials_file={}"],
+    address = "127.0.0.1:0",
+    key = "launcher-fixture-cluster-secret-32-bytes",
+    stopTimeoutMs = 2000,
+  ),
+);
+"#,
+            bucket,
+            endpoint,
+            region,
+            credentials.path().display()
+        );
+        fs::write(&config_path, source).unwrap();
+        let compiled = StdCommand::new("workerd")
+            .args(["compile", "--config-only"])
+            .arg(&config_path)
+            .output()
+            .expect("pinned workerd is on PATH");
+        assert!(
+            compiled.status.success(),
+            "workerd compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
+        let (public_addr, cluster_addr) = loop {
+            let public_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let public_addr = public_listener.local_addr().unwrap();
+            let Some(cluster_port) = public_addr.port().checked_add(1) else {
+                continue;
+            };
+            let cluster_addr = SocketAddr::new(public_addr.ip(), cluster_port);
+            if let Ok(cluster_listener) = std::net::TcpListener::bind(cluster_addr) {
+                drop((public_listener, cluster_listener));
+                break (public_addr, cluster_addr);
+            }
+        };
+        let sockets = InstanceSockets::bind(
+            public_addr,
+            &dir.path().join("operator"),
+            "app.sock",
+            cluster_addr,
+        )
+        .unwrap();
+        let operator_path = dir.path().join("operator/app.sock");
+        let mut instance = Instance::launch(InstanceSpec {
+            program: PathBuf::from("workerd"),
+            config: compiled.stdout,
+            data_dir,
+            bucket: format!("s3://{bucket}/{app}"),
+            region,
+            credentials,
+            sockets,
+            socket_names: SocketNames {
+                public: "public".into(),
+                operator: "operator".into(),
+            },
+            sandbox: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), instance.wait_ready())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            instance
+                .listen_events()
+                .iter()
+                .any(|event| event.name == "public")
+        );
+        assert!(
+            instance
+                .listen_events()
+                .iter()
+                .any(|event| event.name == "operator")
+        );
+
+        let mut tcp = std::net::TcpStream::connect(public_addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        tcp.read_to_string(&mut response).unwrap();
+        assert!(response.contains("launcher-ok"), "{response}");
+        let mut unix = StdUnixStream::connect(operator_path).unwrap();
+        unix.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        unix.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        unix.read_to_string(&mut response).unwrap();
+        assert!(response.contains("launcher-ok"), "{response}");
+        assert!(instance.stop().await.unwrap().success());
+        mc(&["rb", "--force", &format!("local/{bucket}")]);
+    }
+
+    #[test]
+    fn listener_binding_uses_private_operator_directory_and_unix_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let op_dir = dir.path().join("operator");
+        let public = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let cluster = SocketAddr::new(public.ip(), public.port() + 1);
+        let sockets = InstanceSockets::bind(public, &op_dir, "instance.sock", cluster).unwrap();
+        assert_eq!(fs::metadata(&op_dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(op_dir.join("instance.sock")).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert!(sockets.public.local_addr().unwrap().port() > 0);
+        assert!(sockets.operator_path.exists());
+    }
+}

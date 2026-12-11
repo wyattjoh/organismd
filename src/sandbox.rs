@@ -270,7 +270,30 @@ pub struct BaseRuleset {
 }
 
 impl BaseRuleset {
-    /// Adds the rules of App `app`'s Node with data directory `node_dir` and
+    /// Adds the rules of a workerd Instance with data directory `node_dir`
+    /// and cluster port `cluster`: its directory, binding that cluster port
+    /// and connecting to the other slot's cluster port. The child still adds
+    /// `/proc/self` and restricts itself.
+    #[allow(
+        dead_code,
+        reason = "the launcher is consumed by INFRA-445 and production wiring belongs to INFRA-446"
+    )]
+    pub fn for_workerd(self, node_dir: &Path, cluster: u16) -> anyhow::Result<Ruleset> {
+        let (bind, peer) = workerd_cluster_ports(self.plan.port_range, cluster)?;
+        let tmp = node_dir.join("tmp");
+        std::fs::create_dir_all(&tmp)
+            .with_context(|| format!("sandbox: creating {}", tmp.display()))?;
+        allow(&self.ruleset, &Grant::new(node_dir, NODE_DIR))?;
+        self.ruleset
+            .add_net_port(bind, ACCESS_NET_BIND_TCP)
+            .with_context(|| format!("sandbox: allowing cluster bind port {bind}"))?;
+        self.ruleset
+            .add_net_port(peer, ACCESS_NET_CONNECT_TCP)
+            .with_context(|| format!("sandbox: allowing peer cluster connect port {peer}"))?;
+        Ok(self.ruleset)
+    }
+
+    /// Adds the rules of App `app`'s celld Node with data directory `node_dir` and
     /// public port `public`: its directory (creating it and its `tmp/` if
     /// absent), binding its own slot's ports and connecting to the other
     /// slot's operator port ([`node_ports`]), and connecting to the TCP API
@@ -291,6 +314,26 @@ impl BaseRuleset {
                 .with_context(|| format!("sandbox: allowing port {port}"))?;
         }
         Ok(self.ruleset)
+    }
+}
+
+/// The workerd cluster TCP bind and peer-connect ports for a slot, in a
+/// four-port App block. Slot A listens at block+1 and peers with block+3;
+/// slot B listens at block+3 and peers with block+1.
+#[allow(
+    dead_code,
+    reason = "the launcher is consumed by INFRA-445 and production wiring belongs to INFRA-446"
+)]
+pub fn workerd_cluster_ports(range: PortRange, cluster: u16) -> anyhow::Result<(u16, u16)> {
+    let block = range.block_of(cluster).ok_or_else(|| {
+        anyhow::anyhow!("sandbox: {cluster} is not a cluster port in celld.portRange ({range})")
+    })?;
+    if cluster == block + 1 {
+        Ok((cluster, block + 3))
+    } else if cluster == block + 3 {
+        Ok((cluster, block + 1))
+    } else {
+        bail!("sandbox: {cluster} is not a slot's second port in celld.portRange ({range})")
     }
 }
 
@@ -590,6 +633,15 @@ mod tests {
             node_ports(RANGE, 20000).unwrap(),
             [(20000, BIND), (20001, BIND), (20003, CONNECT)]
         );
+    }
+
+    #[test]
+    fn workerd_binds_its_slot_cluster_port_and_connects_to_peer_cluster_port() {
+        assert_eq!(workerd_cluster_ports(RANGE, 20001).unwrap(), (20001, 20003));
+        assert_eq!(workerd_cluster_ports(RANGE, 20003).unwrap(), (20003, 20001));
+        assert_eq!(workerd_cluster_ports(RANGE, 20005).unwrap(), (20005, 20007));
+        assert!(workerd_cluster_ports(RANGE, 20000).is_err());
+        assert!(workerd_cluster_ports(RANGE, 20008).is_err());
     }
 
     #[test]

@@ -1,4 +1,6 @@
-//! Version check for the packaged workerd runtime.
+//! workerd runtime integration.
+
+pub mod launcher;
 
 use std::process::Command;
 
