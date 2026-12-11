@@ -603,7 +603,7 @@ const config : Workerd.Config = (
       durableObjectNamespaces = [(className = "Counter", uniqueKey = "counter-fixture-v1")],
       durableObjectStorage = (localDisk = "do-storage"),
     )),
-    (name = "do-storage", disk = (path = "do-storage", writable = true)),
+    (name = "do-storage", disk = (path = ".", writable = true)),
   ],
   sockets = [
     (name = "public", address = "127.0.0.1:0", http = (), service = "main"),
