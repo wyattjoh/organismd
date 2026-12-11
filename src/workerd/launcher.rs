@@ -595,12 +595,16 @@ mod tests {
             r#"
 using Workerd = import "/workerd/workerd.capnp";
 const config : Workerd.Config = (
-  services = [(name = "main", worker = (
-    modules = [(name = "main", esModule = "export class Counter {{ constructor(ctx) {{ this.ctx = ctx; }} async fetch() {{ const n = ((await this.ctx.storage.get('n')) ?? 0) + 1; await this.ctx.storage.put('n', n); return new Response(String(n)); }} }}; export default {{ async fetch(request, env) {{ if (new URL(request.url).pathname === '/counter') return env.COUNTER.get(env.COUNTER.idFromName('smoke')).fetch(request); return new Response('launcher-ok'); }} }}")],
-    compatibilityDate = "2024-01-01",
-    bindings = [(name = "COUNTER", durableObjectNamespace = "counter")],
-    durableObjectNamespaces = [(className = "Counter", uniqueKey = "counter-fixture-v1")],
-  ))],
+  services = [
+    (name = "main", worker = (
+      modules = [(name = "main", esModule = "export class Counter {{ constructor(ctx) {{ this.ctx = ctx; }} async fetch() {{ const n = ((await this.ctx.storage.get('n')) ?? 0) + 1; await this.ctx.storage.put('n', n); return new Response(String(n)); }} }}; export default {{ async fetch(request, env) {{ if (new URL(request.url).pathname === '/counter') return env.COUNTER.get(env.COUNTER.idFromName('smoke')).fetch(request); return new Response('launcher-ok'); }} }}")],
+      compatibilityDate = "2024-01-01",
+      bindings = [(name = "COUNTER", durableObjectNamespace = "Counter")],
+      durableObjectNamespaces = [(className = "Counter", uniqueKey = "counter-fixture-v1")],
+      durableObjectStorage = (localDisk = "do-storage"),
+    )),
+    (name = "do-storage", disk = (path = "do-storage", writable = true)),
+  ],
   sockets = [
     (name = "public", address = "127.0.0.1:0", http = (), service = "main"),
     (name = "operator", address = "unix:/tmp/operator.sock", http = (), service = "main"),
