@@ -144,8 +144,6 @@ pub struct Supervisor {
     public: Option<Arc<Public>>,
     /// The State reseal pass and its rotation report, for status.
     reseal: Option<Arc<crate::state::Reseal>>,
-    /// `celld diagnose`'s verdict on the store at startup, for status.
-    store_diagnosis: Mutex<Option<crate::celld::StoreDiagnosis>>,
 }
 
 /// A tombstone remains delete-only after cleanup fails. If its write or
@@ -433,7 +431,6 @@ impl Supervisor {
             },
             public: None,
             reseal: None,
-            store_diagnosis: Mutex::new(None),
         }
     }
 
@@ -514,22 +511,6 @@ impl Supervisor {
     pub fn with_state_reseal(mut self, reseal: Arc<crate::state::Reseal>) -> Self {
         self.reseal = Some(reseal);
         self
-    }
-
-    /// Runs `celld diagnose` once against the store with organismd's own
-    /// `credentials`, logs a failure as a warning, and keeps the verdict
-    /// for status. A failing store never refuses the start.
-    pub async fn diagnose_store(&self, credentials: &crate::config::Credentials) {
-        let diagnosis = self
-            .celld
-            .diagnose_store(&self.bucket_name, credentials)
-            .await;
-        if let Some(error) = &diagnosis.error {
-            eprintln!(
-                "organismd: warning: celld diagnose failed on the store, starting anyway: {error}"
-            );
-        }
-        *self.store_diagnosis.lock().unwrap() = Some(diagnosis);
     }
 
     pub fn with_public(mut self, public: Option<Arc<Public>>) -> Self {

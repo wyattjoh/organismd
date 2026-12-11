@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::{AppView, Supervisor};
-use crate::celld::{CellHydration, Node, NodeLoad, StoreDiagnosis};
+use crate::celld::{CellHydration, Node, NodeLoad};
 use crate::public::PublicView;
 use crate::sandbox::SandboxView;
 use crate::state::ResealView;
@@ -32,8 +32,6 @@ pub struct Status {
     /// The State reseal pass, and the stacks whose secrets to rotate, by
     /// name only.
     pub state_reseal: Option<ResealView>,
-    /// `celld diagnose`'s verdict on the store at startup.
-    pub store_diagnose: Option<StoreDiagnosis>,
 }
 
 #[derive(Serialize)]
@@ -134,7 +132,6 @@ impl Supervisor {
             worker_access_version: super::commit::WORKER_ACCESS_VERSION,
             storage_credentials: self.celld.credentials().view(),
             state_reseal,
-            store_diagnose: self.store_diagnosis.lock().unwrap().clone(),
         }
     }
 }

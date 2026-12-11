@@ -29,17 +29,6 @@ struct Status {
     storage_credentials: Option<Storage>,
     #[serde(default)]
     state_reseal: Option<StateReseal>,
-    #[serde(default)]
-    store_diagnose: Option<StoreDiagnosis>,
-}
-
-/// `celld diagnose`'s verdict on the store at startup.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoreDiagnosis {
-    ok: bool,
-    #[serde(default)]
-    error: Option<String>,
 }
 
 /// The State reseal pass and the stacks whose secrets to rotate.
@@ -373,15 +362,9 @@ fn render(status: &Status) -> String {
         .as_ref()
         .map(render_reseal)
         .unwrap_or_default();
-    let store = status
-        .store_diagnose
-        .as_ref()
-        .map(render_store_diagnosis)
-        .unwrap_or_default();
     if status.apps.is_empty() {
         return [
             "No Apps.\n".to_string(),
-            store,
             sandbox,
             storage,
             reseal,
@@ -427,7 +410,6 @@ fn render(status: &Status) -> String {
         services(&status.apps),
         errors,
         cleanup,
-        store,
         sandbox,
         storage,
         reseal,
@@ -438,17 +420,6 @@ fn render(status: &Status) -> String {
     .filter(|section| !section.is_empty())
     .collect::<Vec<_>>()
     .join("\n")
-}
-
-/// A failed store diagnosis; nothing when the store passed.
-fn render_store_diagnosis(diagnosis: &StoreDiagnosis) -> String {
-    if diagnosis.ok {
-        return String::new();
-    }
-    format!(
-        "Store diagnosis: failed: {}\n",
-        diagnosis.error.as_deref().unwrap_or("no reason given")
-    )
 }
 
 /// Where the State reseal pass stands and how many stacks' secrets to

@@ -131,6 +131,31 @@ check supervision-only pull_request 'tests/supervision.rs' '' \
   'run=true narrowed=true rust_tests=--test supervision stack_files= checks_only=false' \
   "$skip" "$skip" "$skip" "$skip" "$skip"
 
+check workerd-activation-only pull_request 'tests/workerd_activation.rs' '' \
+  'run=true narrowed=true rust_tests=--test workerd_activation stack_files= checks_only=false' \
+  "$skip" "$skip" "$skip" "$skip" "$skip"
+
+# Changes to the producer, test harness, build inputs, or runtime package select
+# the full shard; the full selection must actually contain the App API test.
+for dependency in src/workerd/config.rs tests/harness/daemon.rs tests/fixtures/container-rules.json build.rs Cargo.lock nix/workerd.nix devenv.nix; do
+  check "workerd dependency: $dependency" pull_request "$dependency" '' \
+    "$full" "$full" "$full" "$full" "$full" "$full"
+done
+(
+  source "$(dirname "$scope")/test-shard.sh"
+  unset ORGANISM_SCOPE_NARROWED
+  for shard in 1 2 3; do
+    args=$(rust_test_args "$shard")
+    selected=$(grep -oE -- '--test workerd_activation( |$)' <<< "$args" || true)
+    expected=''
+    if [[ "$shard" == 1 ]]; then expected='--test workerd_activation '; fi
+    if [[ "$selected" != "$expected" ]]; then
+      echo "full rust-$shard: expected [$expected], got [$selected]" >&2
+      exit 1
+    fi
+  done
+)
+
 # Stack files owned by different shards each run only where they are owned.
 check queues-and-worker pull_request $'packages/alchemy/test/stack/queues.test.ts\npackages/alchemy/test/stack/worker.test.ts' '' \
   "$skip" "$skip" "$skip" \

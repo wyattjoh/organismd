@@ -17,7 +17,7 @@ set -euo pipefail
 
 RUST_SHARDS=3
 STACKS_SHARDS=3
-RUST_SHARD_1=(commit_secrets registry_lease public stack_lease_apps supervision secret_broker app_management static_assets containers app_cli events harness_smoke state_read_bench)
+RUST_SHARD_1=(workerd_activation commit_secrets registry_lease public stack_lease_apps supervision secret_broker app_management static_assets containers app_cli events harness_smoke state_read_bench)
 RUST_SHARD_2=(tailscale daemon_nodes status remote_api)
 RUST_SHARD_3=(state_service commit_race storage_credentials commit sandbox api_scopes logs d1_migrations)
 STACKS_SHARD_1=(
@@ -164,6 +164,28 @@ wait_for_seaweedfs() {
   done
 }
 
+# The distribution suite ignores this fixture. Linux CI and devenv must run
+# the same generated Config against real workerd and SeaweedFS exactly once.
+run_workerd_fixture() {
+  if [[ "$(uname -s)" != Linux ]]; then
+    echo "Not run: generated workerd Config fixture requires Linux (CI runs it on Linux)."
+    return 0
+  fi
+  local output
+  if ! output=$(ORGANISM_TEST_PORT_RANGE="${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
+    cargo test --bin organismctl \
+      workerd::launcher::tests::generated_app_config_runs_worker_durable_objects_and_bundled_services \
+      -- --ignored --exact --nocapture 2>&1); then
+    printf '%s\n' "$output"
+    return 1
+  fi
+  printf '%s\n' "$output"
+  grep -Eq '1 passed; 0 failed' <<< "$output" || {
+    echo "Generated workerd Config fixture did not execute exactly once" >&2
+    return 1
+  }
+}
+
 main() {
   local shard=$1
   wait_for_seaweedfs
@@ -172,31 +194,17 @@ main() {
       local tests
       cargo fmt --check
       cargo clippy --all-targets -- -D warnings
-      tests=$(rust_test_args 1)
-      # The unit tests run with the lint, so this runs even with no test binary.
-      # shellcheck disable=SC2086
-      cargo test --bins $tests
-      # This live launcher smoke fixture is ignored in the distribution unit suite.
-      # It exercises the actual workerd Instance path with SeaweedFS, including
-      # Durable Object recovery from an empty data directory. Run the exact
-      # selection on Linux so CI cannot pass with zero matches or a hidden skip.
-      if [[ "$(uname -s)" == Linux ]]; then
-        local output
-        if ! output=$(ORGANISM_TEST_PORT_RANGE="${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
-          cargo test --bin organismctl \
-            workerd::launcher::tests::actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster \
-            -- --ignored --exact --nocapture 2>&1); then
-          printf '%s\n' "$output"
-          return 1
-        fi
-        printf '%s\n' "$output"
-        grep -Eq '1 passed; 0 failed' <<< "$output" || {
-          echo "workerd launcher smoke fixture did not execute exactly once" >&2
-          return 1
-        }
-      else
-        echo "Not run: actual workerd launcher fixture requires Linux (CI runs it on Linux)."
+      cargo test --bins
+      run_workerd_fixture
+      tests=" $(rust_test_args 1) "
+      # Verify workerd before the legacy App test binaries, which can still
+      # fail on celld-only expectations. Keep all selected binaries required.
+      if [[ "$tests" == *" --test workerd_activation "* ]]; then
+        cargo test --test workerd_activation
+        tests=${tests/ --test workerd_activation / }
       fi
+      # shellcheck disable=SC2086
+      [[ -z "${tests// /}" ]] || cargo test $tests
       ;;
     rust-2 | rust-3)
       local tests

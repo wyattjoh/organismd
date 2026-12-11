@@ -135,7 +135,6 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let checked = Checked {
         celld,
         credentials: app_credentials,
-        own_credentials: credentials,
         sandbox: sandbox_view,
         tailscaled,
         public,
@@ -160,8 +159,6 @@ struct Checked {
     celld: Celld,
     /// The same as `celld`'s, for the startup check.
     credentials: Arc<AppCredentials>,
-    /// organismd's own bucket credentials, for the store diagnosis.
-    own_credentials: Credentials,
     sandbox: SandboxView,
     tailscaled: Option<Arc<Tailscaled>>,
     public: Option<Arc<Public>>,
@@ -182,7 +179,6 @@ async fn serve(
     let Checked {
         celld,
         credentials,
-        own_credentials,
         sandbox: sandbox_view,
         tailscaled,
         public,
@@ -299,9 +295,8 @@ async fn serve(
         }
     });
 
-    // Before celld's storage test, so a start these refuse writes no probe
-    // objects and waits for none. An error is answered inside `served`, so
-    // everything started above is still taken down.
+    // An error is answered inside `served`, so everything started above is
+    // still taken down.
     let loaded = async {
         let records = registry.load().await?;
         let existing: Vec<_> = (records.iter())
@@ -313,16 +308,6 @@ async fn serve(
         anyhow::Ok(records)
     }
     .await;
-
-    // Before the broker, so its readiness (and the Apps' wait for restore)
-    // isn't stretched by it. celld's storage test writes outside the fenced
-    // Bucket, so a fence ends it (dropping its process group kills it).
-    if loaded.is_ok() {
-        tokio::select! {
-            () = supervisor.diagnose_store(&own_credentials) => {}
-            _ = fence.cancelled() => {}
-        }
-    }
 
     // Served from before the first Node starts until the last one stops, so
     // a Worker can fetch its secrets whenever it runs.

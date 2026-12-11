@@ -599,15 +599,11 @@ fn prefix_mode_needs_the_secrets_identity() {
 fn a_fresh_install_with_storage_credentials_unset_is_refused_naming_the_choices() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    // celld diagnose's requests fail, so a diagnosis that ran would warn.
-    let proxy = harness.proxy();
-    proxy.refuse_matching(Some("store-diagnose"));
     let output = harness.daemon_refusal(
         &bucket,
         DaemonConfig {
             storage_credentials: None,
             secrets_identity: Some(identity()),
-            endpoint: Some(proxy.endpoint.clone()),
             ..DaemonConfig::default()
         },
     );
@@ -624,8 +620,6 @@ fn a_fresh_install_with_storage_credentials_unset_is_refused_naming_the_choices(
     ] {
         assert!(stderr.contains(choice), "{choice} in {stderr}");
     }
-    // Refused before celld's storage test writes anything.
-    assert!(!stderr.contains("celld diagnose"), "{stderr}");
 }
 
 #[test]

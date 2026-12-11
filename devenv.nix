@@ -169,23 +169,8 @@ in
     bun run --cwd packages/console typecheck
     bun run --cwd packages/console test
     bun run --cwd packages/console build
+    bash -c 'source .forgejo/scripts/test-shard.sh; run_workerd_fixture'
     cargo test -- --skip alchemy_stacks_deploy_through_organismd
-    if [ "$(uname -s)" = Linux ]; then
-      if ! output=$(ORGANISM_TEST_PORT_RANGE="''${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
-        cargo test --bin organismctl \
-          workerd::launcher::tests::generated_app_config_runs_worker_durable_objects_and_bundled_services \
-          -- --ignored --exact --nocapture 2>&1); then
-        printf '%s\n' "$output"
-        exit 1
-      fi
-      printf '%s\n' "$output"
-      if ! grep -Eq '1 passed; 0 failed' <<< "$output"; then
-        echo "workerd launcher fixture did not execute exactly once" >&2
-        exit 1
-      fi
-    else
-      echo "Not run: actual workerd launcher fixture requires Linux."
-    fi
     # Show each stack test as it finishes instead of buffering the entire suite.
     cargo test --test alchemy_stacks -- --nocapture
   '';
