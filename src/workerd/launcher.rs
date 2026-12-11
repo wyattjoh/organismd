@@ -433,15 +433,129 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct FixtureBucket {
+        name: String,
+        endpoint: String,
+        region: String,
+        access_key: String,
+        secret_key: String,
+        weed: String,
+        master: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FixtureBucket {
+        fn shell(&self, command: &str) -> anyhow::Result<()> {
+            use std::io::Write as _;
+            use std::process::Stdio;
+
+            let mut child = std::process::Command::new("timeout")
+                .args([
+                    "-k",
+                    "5s",
+                    "20s",
+                    &self.weed,
+                    "shell",
+                    &format!("-master={}", self.master),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("run weed shell for the fixture bucket");
+            let mut child = child?;
+            child
+                .stdin
+                .take()
+                .context("weed shell stdin was not piped")?
+                .write_all(format!("{command}\n").as_bytes())
+                .context("write weed shell command")?;
+            let output = child.wait_with_output().context("wait for weed shell")?;
+            if !output.status.success() {
+                bail!(
+                    "weed shell {command} failed ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Ok(())
+        }
+
+        async fn delete(&self) -> anyhow::Result<()> {
+            use futures::TryStreamExt as _;
+            use object_store::ObjectStore as _;
+            use object_store::aws::AmazonS3Builder;
+
+            let store = AmazonS3Builder::new()
+                .with_bucket_name(&self.name)
+                .with_endpoint(&self.endpoint)
+                .with_region(&self.region)
+                .with_access_key_id(&self.access_key)
+                .with_secret_access_key(&self.secret_key)
+                .with_allow_http(true)
+                .build()?;
+            for object in store.list(None).try_collect::<Vec<_>>().await? {
+                store.delete(&object.location).await?;
+            }
+            self.shell(&format!("s3.bucket.delete -name {}", self.name))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FixtureBucket {
+        fn drop(&mut self) {
+            let bucket = self.clone();
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|runtime| {
+                        runtime
+                            .block_on(tokio::time::timeout(
+                                Duration::from_secs(30),
+                                bucket.delete(),
+                            ))
+                            .map_err(|_| anyhow::anyhow!("timed out cleaning fixture bucket"))?
+                    });
+                let _ = send.send(result);
+            });
+            let cleanup = receive.recv_timeout(Duration::from_secs(35));
+            let finished = cleanup.is_ok();
+            let mut error = match cleanup {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(format!("fixture bucket cleanup did not finish: {error}")),
+            };
+            if finished {
+                if let Err(join_error) = worker.join() {
+                    let message = format!("fixture bucket cleanup thread panicked: {join_error:?}");
+                    if let Some(previous) = error.as_ref() {
+                        error = Some(format!("{message}; also: {previous}"));
+                    } else {
+                        error = Some(message);
+                    }
+                }
+            }
+            if let Some(error) = error {
+                if std::thread::panicking() {
+                    eprintln!("fixture bucket cleanup failed: {error}");
+                } else {
+                    panic!("fixture bucket cleanup failed: {error}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires live SeaweedFS and pinned workerd; run explicitly in the Linux test shard"]
     async fn actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster() {
-        use futures::TryStreamExt as _;
-        use object_store::aws::AmazonS3Builder;
-        use object_store::{ObjectStore as _, ObjectStoreExt as _};
         use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixStream as StdUnixStream;
-        use std::process::{Command as StdCommand, Stdio};
+        use std::process::Command as StdCommand;
 
         let access_key = std::env::var("ORGANISM_TEST_S3_ACCESS_KEY_ID")
             .expect("ORGANISM_TEST_S3_ACCESS_KEY_ID in the devenv test shell");
@@ -453,31 +567,23 @@ mod tests {
             .expect("ORGANISM_TEST_S3_REGION in the devenv test shell");
         let master = std::env::var("ORGANISM_TEST_STORE_MASTER")
             .expect("ORGANISM_TEST_STORE_MASTER in the devenv test shell");
-        let bucket = format!(
-            "organism-workerd-{}-{}",
-            std::process::id(),
-            crate::lease::now_ms()
-        );
-        let weed = std::env::var("ORGANISM_TEST_WEED").unwrap_or_else(|_| "weed".into());
-        let mut bucket_command = StdCommand::new("timeout")
-            .args(["20s", &weed, "shell", &format!("-master={master}")])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run weed shell for the fixture bucket");
-        bucket_command
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("s3.bucket.create -name {bucket}\n").as_bytes())
+        let fixture_bucket = FixtureBucket {
+            name: format!(
+                "organism-workerd-{}-{}",
+                std::process::id(),
+                crate::lease::now_ms()
+            ),
+            endpoint: endpoint.clone(),
+            region: region.clone(),
+            access_key: access_key.clone(),
+            secret_key: secret_key.clone(),
+            weed: std::env::var("ORGANISM_TEST_WEED").unwrap_or_else(|_| "weed".into()),
+            master,
+        };
+        fixture_bucket
+            .shell(&format!("s3.bucket.create -name {}", fixture_bucket.name))
             .unwrap();
-        let output = bucket_command.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "SeaweedFS fixture bucket creation failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let bucket = &fixture_bucket.name;
         let dir = tempfile::tempdir().unwrap();
         let app = format!("app-{}", std::process::id());
         let data_dir = dir.path().join("node");
@@ -508,7 +614,7 @@ const config : Workerd.Config = (
         );
         fs::write(&config_path, source).unwrap();
         let compiled = StdCommand::new("timeout")
-            .args(["30s", "workerd", "compile", "--config-only"])
+            .args(["-k", "5s", "30s", "workerd", "compile", "--config-only"])
             .arg(&config_path)
             .output()
             .expect("pinned workerd is on PATH");
@@ -599,38 +705,6 @@ const config : Workerd.Config = (
         unix.read_to_string(&mut response).unwrap();
         assert!(response.contains("launcher-ok"), "{response}");
         assert!(instance.stop().await.unwrap().success());
-
-        let store = AmazonS3Builder::new()
-            .with_bucket_name(&bucket)
-            .with_endpoint(endpoint)
-            .with_region(region)
-            .with_access_key_id(access_key)
-            .with_secret_access_key(secret_key)
-            .with_allow_http(true)
-            .build()
-            .unwrap();
-        for object in store.list(None).try_collect::<Vec<_>>().await.unwrap() {
-            store.delete(&object.location).await.unwrap();
-        }
-        let mut bucket_command = StdCommand::new("timeout")
-            .args(["20s", &weed, "shell", &format!("-master={master}")])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run weed shell to delete the fixture bucket");
-        bucket_command
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("s3.bucket.delete -name {bucket}\n").as_bytes())
-            .unwrap();
-        let output = bucket_command.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "SeaweedFS fixture bucket deletion failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     #[test]
