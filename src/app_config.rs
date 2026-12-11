@@ -24,7 +24,7 @@ impl ClassId {
     }
 
     fn registry_key(&self) -> String {
-        format!("{}:{}", self.script, self.class_name)
+        format!("{}:{}:{}", self.script.len(), self.script, self.class_name)
     }
 }
 
@@ -156,7 +156,7 @@ fn key_origin(key: &str) -> Option<String> {
     let len = len.parse::<usize>().ok()?;
     let script = rest.get(..len)?;
     let rest = rest.get(len..)?.strip_prefix(':')?;
-    Some(format!("{script}:{rest}"))
+    Some(format!("{}:{script}:{rest}", script.len()))
 }
 
 /// ADR 0025's celld-compatible class key. `str::len()` is UTF-8 byte length.
@@ -213,10 +213,10 @@ mod tests {
         )
         .unwrap();
         let original = first[&a].clone();
-        assert_eq!(held.0["shop:Counter"], original);
+        assert_eq!(held.0[&a.registry_key()], original);
         let encoded = serde_json::to_string(&held).unwrap();
         let decoded: ClassKeys = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded.0["shop:Counter"], original);
+        assert_eq!(decoded.0[&a.registry_key()], original);
         let (held, renamed) = resolve_class_keys(
             &held,
             &[RequestedClass {
@@ -235,6 +235,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(transferred[&c], original);
+    }
+
+    #[test]
+    fn persists_distinct_class_identities_without_delimiter_collisions() {
+        let first = ClassId::new("a:b", "c");
+        let second = ClassId::new("a", "b:c");
+        let (held, keys) = resolve_class_keys(
+            &ClassKeys::default(),
+            &[
+                RequestedClass {
+                    id: first.clone(),
+                    renamed_from: None,
+                },
+                RequestedClass {
+                    id: second.clone(),
+                    renamed_from: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[&first], keys[&second]);
+        assert_eq!(held.0.len(), 2);
     }
 
     #[test]
