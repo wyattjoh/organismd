@@ -148,10 +148,18 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
 
     let mut artifact = counter();
     let worker = artifact["module"]["content"].as_str().unwrap();
-    artifact["module"]["content"] = json!(worker.replace(
-        "    const name =",
-        "    if (new URL(request.url).pathname === '/hello') return new Response(env.GREETING);\n    const name =",
-    ));
+    artifact["module"]["content"] = json!(worker
+        .replace(
+            "    const name =",
+            "    if (new URL(request.url).pathname === '/hello') return new Response(env.GREETING);\n    const name =",
+        )
+        .replace(
+            "const n = ((await this.state.storage.get(\"n\")) ?? 0) + 1;\n    await this.state.storage.put(\"n\", n);",
+            r#"const sql = this.state.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS counts (n INTEGER)');
+    const n = sql.exec('SELECT count(*) AS n FROM counts').one().n + 1;
+    sql.exec('INSERT INTO counts VALUES (?)', n);"#,
+        ));
     let id = daemon.stage(artifact);
     let mut commit = only_worker("idle", &id);
     commit["vars"] = json!({ "GREETING": "hello from workerd" });

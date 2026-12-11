@@ -384,6 +384,7 @@ fn encode_config(
                 .init_durable_object_storage()
                 .set_local_disk(DO_STORAGE_SERVICE);
         }
+        let sqlite_classes = sqlite_classes(worker.artifact)?;
         let mut namespaces = target
             .reborrow()
             .init_durable_object_namespaces(owned_objects.len() as u32);
@@ -404,6 +405,7 @@ fn encode_config(
             let mut namespace = namespaces.reborrow().get(index as u32);
             namespace.set_class_name(class_name);
             namespace.set_unique_key(key);
+            namespace.set_enable_sql(sqlite_classes.contains(class_name));
         }
     }
     let mut asset_index = 0;
@@ -1538,6 +1540,18 @@ fn insert_binding_name<'a>(
     Ok(())
 }
 
+fn sqlite_classes(artifact: &Artifact) -> Result<BTreeSet<&str>, String> {
+    let migrations = array(artifact.config.get("migrations"), "migrations")?;
+    let mut sqlite = BTreeSet::new();
+    for migration in migrations {
+        sqlite.extend(string_array(
+            migration.get("new_sqlite_classes"),
+            "migrations[].new_sqlite_classes",
+        )?);
+    }
+    Ok(sqlite)
+}
+
 fn durable_object_bindings(artifact: &Artifact) -> Result<&[Value], String> {
     match artifact
         .config
@@ -2221,8 +2235,12 @@ mod tests {
     }
 
     #[test]
-    fn emits_registry_resolved_durable_object_namespace_and_binding() {
+    fn emits_registry_resolved_sqlite_namespace_and_binding() {
         let mut artifact = artifact();
+        artifact.config.insert(
+            "migrations".into(),
+            json!([{"tag":"class:Counter","new_sqlite_classes":["Counter"]}]),
+        );
         artifact.config.insert(
             "durable_objects".into(),
             json!({"bindings":[{"name":"COUNTER","class_name":"Counter"}]}),
@@ -2260,6 +2278,7 @@ mod tests {
         let namespaces = worker.get_durable_object_namespaces().unwrap();
         assert_eq!(namespaces.len(), 1);
         assert_eq!(namespaces.get(0).get_class_name().unwrap(), "Counter");
+        assert!(namespaces.get(0).get_enable_sql());
         let actual = match namespaces.get(0).which().unwrap() {
             crate::workerd_capnp::worker::durable_object_namespace::Which::UniqueKey(key) => {
                 key.unwrap()
