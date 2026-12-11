@@ -2,6 +2,7 @@
 //! the Artifact, generate its `wrangler.json`, run `celld deploy` against the
 //! App's Prefix, then reload every Node until each serves the new Version.
 
+mod candidate;
 mod worker_access;
 
 use std::collections::{BTreeMap, HashSet};

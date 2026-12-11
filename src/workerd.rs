@@ -7,6 +7,8 @@
 pub mod config;
 pub mod launcher;
 
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, bail};
@@ -16,6 +18,20 @@ pub const VERSION: &str = include_str!("workerd-version").trim_ascii();
 /// Refuses to start against a workerd other than the one packaged with organismd.
 pub fn check_version() -> anyhow::Result<()> {
     check_program_version("workerd", VERSION)
+}
+
+/// Resolve the executable before granting it to the sandbox or spawning it.
+pub fn locate() -> anyhow::Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .map(|dir| dir.join("workerd"))
+        .find(|candidate| {
+            std::fs::metadata(candidate).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+        .context("find workerd on PATH; is workerd installed?")?;
+    found.canonicalize().context("resolve workerd executable")
 }
 
 fn check_program_version(program: &str, pinned: &str) -> anyhow::Result<()> {

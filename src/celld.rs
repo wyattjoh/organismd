@@ -496,6 +496,11 @@ impl Celld {
         &self.credentials
     }
 
+    /// The configured S3 endpoint and signing region shared by both runtimes.
+    pub(crate) fn storage_location(&self) -> (Option<&str>, &str) {
+        (self.endpoint.as_deref(), &self.region)
+    }
+
     /// celld's absolute path, which every celld process runs.
     pub fn program(&self) -> &Path {
         &self.program

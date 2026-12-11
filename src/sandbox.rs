@@ -278,7 +278,18 @@ impl BaseRuleset {
         dead_code,
         reason = "the launcher is consumed by INFRA-445 and production wiring belongs to INFRA-446"
     )]
-    pub fn for_workerd(self, node_dir: &Path, cluster: u16) -> anyhow::Result<Ruleset> {
+    pub fn for_workerd(
+        self,
+        program: &Path,
+        node_dir: &Path,
+        cluster: u16,
+    ) -> anyhow::Result<Ruleset> {
+        let program = program
+            .canonicalize()
+            .context("sandbox: resolving workerd")?;
+        let executable = Grant::new(program, READ_EXEC);
+        check_data_dir(&self.plan.data_dir, std::slice::from_ref(&executable))?;
+        allow(&self.ruleset, &executable)?;
         let (bind, peer) = workerd_cluster_ports(self.plan.port_range, cluster)?;
         let tmp = node_dir.join("tmp");
         std::fs::create_dir_all(&tmp)

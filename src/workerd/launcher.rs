@@ -29,6 +29,7 @@ use tokio::process::{Child, Command};
 use crate::sandbox::landlock::Ruleset;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bound listeners owned by organismd and passed to workerd by descriptor.
@@ -37,9 +38,18 @@ pub struct InstanceSockets {
     pub operator: UnixListener,
     pub cluster: SocketAddr,
     operator_path: PathBuf,
+    _operator_dir: Option<tempfile::TempDir>,
 }
 
 impl InstanceSockets {
+    /// Give the Instance an owned, short, private socket directory outside dataDir.
+    pub(crate) fn bind_private(public: SocketAddr, cluster: SocketAddr) -> anyhow::Result<Self> {
+        let directory = tempfile::Builder::new().prefix("organism-op-").tempdir()?;
+        let mut sockets = Self::bind(public, directory.path(), "operator.sock", cluster)?;
+        sockets._operator_dir = Some(directory);
+        Ok(sockets)
+    }
+
     /// Bind the public TCP listener, a private per-Instance Unix Operator
     /// socket, and the slot's second (cluster) TCP port.
     pub fn bind(
@@ -70,15 +80,17 @@ impl InstanceSockets {
         }
         let public = TcpListener::bind(public).context("bind public socket")?;
         let operator = UnixListener::bind(&operator_path).context("bind Unix Operator socket")?;
-        fs::set_permissions(&operator_path, fs::Permissions::from_mode(0o600))?;
-        public.set_nonblocking(true)?;
-        operator.set_nonblocking(true)?;
-        Ok(Self {
+        let sockets = Self {
             public,
             operator,
             cluster,
             operator_path,
-        })
+            _operator_dir: None,
+        };
+        fs::set_permissions(&sockets.operator_path, fs::Permissions::from_mode(0o600))?;
+        sockets.public.set_nonblocking(true)?;
+        sockets.operator.set_nonblocking(true)?;
+        Ok(sockets)
     }
 }
 
@@ -255,12 +267,6 @@ impl Instance {
         let mut child = command.spawn().context("start workerd")?;
         drop(child_control);
         let mut stdin = child.stdin.take().context("workerd stdin was not piped")?;
-        stdin
-            .write_all(&spec.config)
-            .await
-            .context("write encoded Config to workerd stdin")?;
-        stdin.shutdown().await?;
-        drop(stdin);
         let stderr = child
             .stderr
             .take()
@@ -280,7 +286,7 @@ impl Instance {
                 .await
                 .ok();
         });
-        Ok(Self {
+        let instance = Self {
             child,
             sockets: Some(spec.sockets),
             control,
@@ -288,7 +294,19 @@ impl Instance {
             expected_sockets: [spec.socket_names.public, spec.socket_names.operator],
             stderr_task,
             stdout_task,
+        };
+        let written = tokio::time::timeout(CONFIG_TIMEOUT, async {
+            stdin.write_all(&spec.config).await?;
+            stdin.shutdown().await
         })
+        .await
+        .context("timed out writing encoded Config to workerd stdin")
+        .and_then(|result| result.context("write encoded Config to workerd stdin"));
+        drop(stdin);
+        match written {
+            Ok(()) => Ok(instance),
+            Err(error) => Err(instance.discard(error).await),
+        }
     }
 
     pub async fn wait_ready(&mut self) -> anyhow::Result<()> {
@@ -323,13 +341,20 @@ impl Instance {
             if let Some(status) = self.child.try_wait()? {
                 return Err(self.failure(status).await);
             }
-            if let Ok(true) = ready(cluster).await {
+            let probe_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(1));
+            if let Ok(Ok(true)) = tokio::time::timeout_at(probe_deadline, ready(cluster)).await {
+                if let Some(status) = self.child.try_wait()? {
+                    return Err(self.failure(status).await);
+                }
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
                 bail!("workerd did not become ready on cluster listener");
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(50)),
+            )
+            .await;
         }
     }
 
@@ -345,13 +370,31 @@ impl Instance {
     /// Immediately kills and reaps a candidate that must not be published.
     /// Unlike `stop`, this does not allow a graceful cluster handoff.
     pub async fn kill(mut self) -> anyhow::Result<ExitStatus> {
+        self.kill_and_reap().await.map(|(status, _)| status)
+    }
+
+    async fn kill_and_reap(&mut self) -> anyhow::Result<(ExitStatus, Vec<u8>)> {
         if self.child.try_wait()?.is_none() {
             self.child.start_kill().context("kill workerd")?;
         }
         let status = self.child.wait().await.context("reap killed workerd")?;
-        let _ = self.stdout_task.await;
-        let _ = self.stderr_task.await;
-        Ok(status)
+        let _ = (&mut self.stdout_task).await;
+        let stderr = (&mut self.stderr_task).await.unwrap_or_default();
+        Ok((status, stderr))
+    }
+
+    /// Abort an unready Instance while preserving its startup diagnostics.
+    pub(crate) async fn discard(mut self, error: anyhow::Error) -> anyhow::Error {
+        match self.kill_and_reap().await {
+            Ok((status, stderr)) if !stderr.is_empty() => error.context(format!(
+                "workerd candidate exited with {status}: {}",
+                String::from_utf8_lossy(&stderr).trim(),
+            )),
+            Ok(_) => error,
+            Err(cleanup) => {
+                error.context(format!("could not discard workerd candidate: {cleanup:#}"))
+            }
+        }
     }
 
     async fn failure(&mut self, status: ExitStatus) -> anyhow::Error {
@@ -750,13 +793,6 @@ export default {
     }
 
     #[cfg(target_os = "linux")]
-    fn create_bundle_storage_dirs(root: &Path) {
-        for path in ["durable-objects", "kv", "d1", "queues", "workflows", "cron"] {
-            fs::create_dir_all(root.join(path)).unwrap();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     async fn fixture_wait_ready(instance: &mut Instance) {
         match tokio::time::timeout(Duration::from_secs(30), instance.wait_ready()).await {
             Ok(Ok(())) => {}
@@ -843,7 +879,7 @@ export default {
         let app = format!("app-{}", std::process::id());
         let data_dir = dir.path().join("node");
         let credentials = CredentialsFile::new(&data_dir, &access_key, &secret_key, None).unwrap();
-        create_bundle_storage_dirs(&data_dir);
+        crate::workerd::config::prepare_storage_dirs(&data_dir).unwrap();
         let compiled =
             app_config_fixture(bucket, &app, &endpoint, &region, &credentials, &data_dir);
         let generated_version = compiled.version.clone();
@@ -957,7 +993,7 @@ export default {
         let restarted_data_dir = dir.path().join("node-restarted");
         let restarted_credentials =
             CredentialsFile::new(&restarted_data_dir, &access_key, &secret_key, None).unwrap();
-        create_bundle_storage_dirs(&restarted_data_dir);
+        crate::workerd::config::prepare_storage_dirs(&restarted_data_dir).unwrap();
         let restarted_config = app_config_fixture(
             bucket,
             &app,

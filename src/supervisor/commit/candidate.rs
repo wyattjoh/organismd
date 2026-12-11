@@ -1,0 +1,437 @@
+//! Preparing a workerd Instance without publishing it.
+
+#![allow(
+    dead_code,
+    reason = "first-Commit and restore callers are wired separately"
+)]
+
+use std::collections::BTreeSet;
+use std::fs;
+
+use anyhow::{Context, anyhow};
+
+use super::{Error, Supervisor, served_script, with_vars, worker_scripts};
+use crate::app_config::{ClassKeys, RequestedClass};
+use crate::artifact::{Artifact, assets};
+use crate::registry::{Deployed, Record, Runtime};
+use crate::supervisor::{Placement, remove_dir};
+use crate::workerd::config::{
+    AppConfigInput, ClusterSettings, SocketBindings, WorkerInput, encode_app_config_with_runtime,
+    local_classes,
+};
+use crate::workerd::launcher::{
+    CredentialsFile, Instance, InstanceSockets, InstanceSpec, SocketNames,
+};
+use crate::{token, workerd};
+
+pub(in crate::supervisor) struct WorkerdCandidate {
+    pub(in crate::supervisor) instance: Instance,
+    pub(in crate::supervisor) port: u16,
+    pub(in crate::supervisor) version: String,
+    pub(in crate::supervisor) class_keys: ClassKeys,
+}
+
+impl Supervisor {
+    /// Start an unpublished Instance from Artifacts already validated and loaded in Commit order.
+    /// For restore, `deployed` is the Commit from `record`, and its existing class assignments
+    /// must suffice. The caller owns the App's lifecycle lock and exclusive use of the generation
+    /// directory, awaits this method to completion, and owns (or kills) the returned Instance.
+    pub(in crate::supervisor) async fn start_workerd_candidate(
+        &self,
+        record: &Record,
+        deployed: &Deployed,
+        artifacts: Vec<Artifact>,
+    ) -> Result<WorkerdCandidate, Error> {
+        if record.runtime != Some(Runtime::Workerd) {
+            return Err(Error::Invalid(
+                "candidate requires a workerd App record".into(),
+            ));
+        }
+        if deployed.secrets.is_some() {
+            return Err(Error::Invalid(
+                "workerd Commit secrets require INFRA-447".into(),
+            ));
+        }
+        self.require_access_sandbox(deployed)?;
+        let app = &record.app.name;
+        let scripts = worker_scripts(app, deployed)?;
+        if scripts.len() != artifacts.len() {
+            return Err(Error::Internal(anyhow!(
+                "loaded Artifact count does not match Commit"
+            )));
+        }
+        for (script, artifact) in scripts.iter().zip(&artifacts) {
+            for field in ["containers", "r2_buckets"] {
+                if artifact
+                    .config
+                    .get(field)
+                    .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+                {
+                    return Err(Error::Invalid(format!(
+                        "Worker {script}: workerd does not support config.{field}"
+                    )));
+                }
+            }
+            if !artifact.d1_migrations.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "Worker {script}: workerd does not yet apply D1 migrations"
+                )));
+            }
+        }
+        let artifacts = with_vars(artifacts, &deployed.vars)?;
+        let workers: Vec<_> = scripts
+            .into_iter()
+            .zip(&artifacts)
+            .map(|(script, artifact)| WorkerInput { script, artifact })
+            .collect();
+        let requested_classes: Vec<_> = local_classes(&workers)
+            .map_err(Error::Invalid)?
+            .into_iter()
+            .map(|id| RequestedClass {
+                id,
+                renamed_from: None,
+            })
+            .collect();
+        let target = served_script(app, deployed);
+        let ingress = workers
+            .iter()
+            .find(|worker| worker.script == target)
+            .context("Commit has no ingress Worker")
+            .map_err(Error::Internal)?;
+        let target = if ingress.artifact.config.contains_key("assets") {
+            format!("{target}-assets")
+        } else {
+            target.to_owned()
+        };
+
+        let generation = record.generation;
+        let (public, cluster) = self
+            .node_ports(
+                &self.apps.lock().unwrap(),
+                app,
+                generation,
+                Placement::Keep(record.port),
+            )
+            .map_err(Error::Internal)?;
+        let data_dir = self.node_dir(app, generation);
+        fs::create_dir_all(&data_dir).map_err(|error| Error::Internal(error.into()))?;
+        let data_dir = data_dir
+            .canonicalize()
+            .map_err(|error| Error::Internal(error.into()))?;
+        let assets_root = data_dir.join("assets");
+        let fence = self.bucket.fence();
+        let base = crate::lease::guard(fence, self.node_base(app, record.created))
+            .await
+            .map_err(Error::Internal)?;
+        let credentials = self
+            .app_credentials(app)
+            .and_then(|credentials| {
+                CredentialsFile::new(
+                    &data_dir,
+                    &credentials.access_key_id,
+                    &credentials.secret_access_key,
+                    credentials.session_token.as_deref(),
+                )
+            })
+            .map_err(Error::Internal)?;
+        let (endpoint, region) = self.celld.storage_location();
+        let bucket = format!("s3://{}", self.fleet_bucket(app));
+        let mut bucket_options = vec![
+            format!("aws_region={region}"),
+            format!("aws_credentials_file={}", credentials.path().display()),
+        ];
+        if let Some(endpoint) = endpoint {
+            bucket_options.push(format!("aws_endpoint={endpoint}"));
+        }
+        let socket_names = SocketNames {
+            public: "public".into(),
+            operator: "operator".into(),
+        };
+        let encoded = encode_app_config_with_runtime(
+            &AppConfigInput {
+                workers: &workers,
+                assets_root: &assets_root,
+                secret_vars: &BTreeSet::new(),
+                held_class_keys: &record.class_keys,
+                requested_classes: &requested_classes,
+            },
+            &SocketBindings {
+                public_name: socket_names.public.clone(),
+                public_service: target.clone(),
+                operator_name: socket_names.operator.clone(),
+                operator_service: target,
+            },
+            &ClusterSettings {
+                bucket: bucket.clone(),
+                bucket_options,
+                key: token::hex(&token::random::<32>().map_err(Error::Internal)?),
+                storage_root: data_dir.clone(),
+            },
+        )
+        .map_err(Error::Invalid)?;
+        if record.deployed.is_some() && encoded.class_keys.0 != record.class_keys.0 {
+            return Err(Error::Invalid(
+                "workerd Commit does not match its recorded class keys".into(),
+            ));
+        }
+
+        crate::lease::guard(fence, async {
+            // An unpublished attempt may have staged different files in the same slot.
+            remove_dir(&assets_root)?;
+            for worker in workers
+                .iter()
+                .filter(|worker| worker.artifact.config.contains_key("assets"))
+            {
+                let dir = assets_root.join(worker.script);
+                fs::create_dir_all(dir.join(assets::DIRECTORY))?;
+                self.write_assets(worker.artifact, &dir).await?;
+            }
+            workerd::config::prepare_storage_dirs(&data_dir)
+                .context("prepare workerd storage directories")
+        })
+        .await
+        .map_err(Error::Internal)?;
+        let program = workerd::locate().map_err(Error::Internal)?;
+        let sandbox = base
+            .map(|base| base.for_workerd(&program, &data_dir, cluster.port()))
+            .transpose()
+            .map_err(Error::Internal)?;
+        let sockets = InstanceSockets::bind_private(public, cluster).map_err(Error::Internal)?;
+        if fence.is_cancelled() {
+            return Err(Error::Internal(anyhow!(
+                "organismd no longer holds the Bucket lease"
+            )));
+        }
+        let mut instance = Instance::launch(InstanceSpec {
+            program,
+            config: encoded.bytes,
+            data_dir,
+            bucket,
+            region: region.to_owned(),
+            credentials,
+            sockets,
+            socket_names,
+            sandbox,
+        })
+        .await
+        .context("launch workerd candidate")
+        .map_err(Error::Internal)?;
+        let ready = tokio::select! {
+            biased;
+            _ = fence.cancelled() => Err(anyhow!("organismd no longer holds the Bucket lease")),
+            ready = instance.wait_ready() => ready.context("wait for workerd candidate readiness"),
+        };
+        if let Err(error) = ready {
+            return Err(Error::Internal(instance.discard(error).await));
+        }
+        Ok(WorkerdCandidate {
+            instance,
+            port: public.port(),
+            version: encoded.version,
+            class_keys: encoded.class_keys,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use crate::artifact::{Artifact, assets};
+    use crate::bucket::Bucket;
+    use crate::celld::Celld;
+    use crate::config::{Config, Credentials};
+    use crate::registry::{Deployed, Record, Registry};
+    use crate::secrets::Broker;
+    use crate::storage::AppCredentials;
+    use crate::supervisor::{Supervisor, bindable};
+
+    fn fixture(
+        store: Option<(&str, &str, &str, Credentials)>,
+    ) -> (
+        tempfile::TempDir,
+        Supervisor,
+        Record,
+        Deployed,
+        Vec<Artifact>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::parse(
+            r#"{"bucket":"test-candidate","endpoint":"http://127.0.0.1:1","celld":{"version":"test"},"budget":{"memoryMb":2048,"placementWeight":64}}"#,
+        )
+        .unwrap();
+        config.data_dir = dir.path().join("data");
+        let credentials = if let Some((bucket, endpoint, region, credentials)) = store {
+            config.bucket = bucket.into();
+            config.endpoint = Some(endpoint.into());
+            config.region = region.into();
+            credentials
+        } else {
+            Credentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+            }
+        };
+        let bucket = Bucket::new(&config, &credentials).unwrap();
+        let supervisor = Supervisor::new(
+            Celld::new(
+                &config,
+                PathBuf::from("celld"),
+                Arc::new(AppCredentials::new(&config, &credentials, None).unwrap()),
+            )
+            .unwrap(),
+            bucket.clone(),
+            config.bucket,
+            config.data_dir,
+            config.budget,
+            Registry::new(bucket.clone()),
+            Arc::new(Broker::new(bucket, None, None)),
+        );
+        let port = supervisor
+            .new_block(&supervisor.apps.lock().unwrap(), "shop")
+            .unwrap();
+        let record = serde_json::from_value(json!({
+            "app": {"name": "shop"}, "runtime": "workerd", "created": 1,
+            "generation": 0, "port": port,
+        }))
+        .unwrap();
+        let artifact = |code: &str, bindings| -> Artifact {
+            serde_json::from_value(json!({
+                "module": {"name": "index.js", "content": code},
+                "config": {"compatibility_date": "2026-10-01",
+                           "durable_objects": {"bindings": bindings}}
+            }))
+            .unwrap()
+        };
+        let mut workers = vec![
+            artifact(
+                "export class Counter {}\nexport default { fetch() { return new Response('counter'); } };",
+                json!([
+                    {"name": "FIRST", "class_name": "Counter"},
+                    {"name": "SECOND", "class_name": "Counter"}
+                ]),
+            ),
+            artifact(
+                "export default { fetch(request, env) { return new Response(env.GREETING); } };",
+                json!([{"name": "COUNTER", "class_name": "Counter", "script_name": "counter"}]),
+            ),
+        ];
+        workers[1]
+            .config
+            .insert("assets".into(), json!({"binding": "ASSETS"}));
+        let deployed = serde_json::from_value(json!({
+            "defaultScript": "shop", "vars": {"GREETING": "hello"},
+            "workers": [
+                {"artifact": workers[0].id(), "script": "counter"},
+                {"artifact": workers[1].id(), "script": "shop"}
+            ],
+        }))
+        .unwrap();
+        (dir, supervisor, record, deployed, workers)
+    }
+
+    #[tokio::test]
+    async fn restoring_a_commit_cannot_invent_a_missing_class_key() {
+        let (_dir, supervisor, mut record, deployed, artifacts) = fixture(None);
+        record.deployed = Some(deployed.clone());
+        let error = supervisor
+            .start_workerd_candidate(&record, &deployed, artifacts)
+            .await
+            .err()
+            .expect("restore cannot assign a new key");
+        assert!(
+            error.message().contains("recorded class keys"),
+            "{}",
+            error.message()
+        );
+        assert!(bindable(record.port) && bindable(record.port + 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pinned workerd and an isolated S3 bucket named by ORGANISM_TEST_CANDIDATE_BUCKET"]
+    async fn ordered_commit_starts_an_unpublished_candidate_with_class_keys() {
+        let env = |name| std::env::var(name).unwrap_or_else(|_| panic!("missing {name}"));
+        let (_dir, supervisor, record, mut deployed, mut artifacts) = fixture(Some((
+            &env("ORGANISM_TEST_CANDIDATE_BUCKET"),
+            &env("ORGANISM_TEST_S3_ENDPOINT"),
+            &env("ORGANISM_TEST_S3_REGION"),
+            Credentials {
+                access_key_id: env("ORGANISM_TEST_S3_ACCESS_KEY_ID"),
+                secret_access_key: env("ORGANISM_TEST_S3_SECRET_ACCESS_KEY"),
+                session_token: None,
+            },
+        )));
+        let asset = b"staged asset";
+        let digest = crate::token::sha256_hex(asset);
+        artifacts[1].assets.push(assets::Asset {
+            path: "hello.txt".into(),
+            sha256: digest.clone(),
+            size: asset.len() as u64,
+        });
+        deployed.workers[1].artifact = artifacts[1].id();
+        supervisor
+            .bucket
+            .put(&assets::key(&digest), asset.to_vec())
+            .await
+            .unwrap();
+        let candidate = supervisor
+            .start_workerd_candidate(&record, &deployed, artifacts)
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        let pid = candidate.instance.pid().unwrap();
+        assert!(crate::token::is_sha256_hex(&candidate.version));
+        assert_eq!(candidate.port, record.port);
+        assert_eq!(
+            candidate.class_keys.0,
+            [(
+                "7:counter:Counter".into(),
+                "cells:v1:7:counter:Counter".into()
+            )]
+            .into()
+        );
+        assert!(supervisor.apps.lock().unwrap().is_empty());
+        let get = |path| async move {
+            let response =
+                reqwest::get(format!("http://127.0.0.1:{}{path}", candidate.port)).await?;
+            response.error_for_status()?.text().await
+        };
+        let responses = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::try_join!(get("/"), get("/hello.txt"))
+        })
+        .await;
+        candidate.instance.kill().await.unwrap();
+        assert_eq!(
+            responses.unwrap().unwrap(),
+            ("hello".into(), "staged asset".into())
+        );
+        assert!(bindable(record.port) && bindable(record.port + 1));
+        // SAFETY: signal zero only checks whether the just-reaped PID exists.
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned workerd executable on PATH"]
+    async fn failed_workerd_candidate_releases_its_slot() {
+        let (_dir, supervisor, record, deployed, artifacts) = fixture(None);
+        let error = supervisor
+            .start_workerd_candidate(&record, &deployed, artifacts)
+            .await
+            .err()
+            .expect("an unreachable bucket cannot become ready");
+        assert!(
+            error.message().contains("could not load deployments"),
+            "{}",
+            error.message()
+        );
+        assert!(bindable(record.port) && bindable(record.port + 1));
+        assert!(supervisor.apps.lock().unwrap().is_empty());
+    }
+}

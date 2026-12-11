@@ -115,8 +115,25 @@ pub fn encode_app_config_with_runtime(
         .iter()
         .map(|class| class.id.clone())
         .collect::<BTreeSet<_>>();
+    let declared_ids = local_classes(input.workers)?;
+    if declared_ids != requested_ids {
+        return Err("requested Durable Object classes do not match Artifact bindings".into());
+    }
+    let (class_keys, assignments) =
+        resolve_class_keys(input.held_class_keys, input.requested_classes)?;
+    let bytes = encode_config(input, &assignments, sockets, cluster, false)?;
+    let version = hex_digest(&encode_config(input, &assignments, sockets, cluster, true)?);
+    Ok(EncodedConfig {
+        bytes,
+        version,
+        class_keys,
+    })
+}
+
+/// Distinct classes hosted locally, not bindings reaching another Worker.
+pub(crate) fn local_classes(workers: &[WorkerInput<'_>]) -> Result<BTreeSet<ClassId>, String> {
     let mut declared_ids = BTreeSet::new();
-    for worker in input.workers {
+    for worker in workers {
         for binding in durable_object_bindings(worker.artifact)? {
             if binding.get("script_name").is_some() {
                 continue;
@@ -130,18 +147,15 @@ pub fn encode_app_config_with_runtime(
             declared_ids.insert(ClassId::new(worker.script, class_name));
         }
     }
-    if declared_ids != requested_ids {
-        return Err("requested Durable Object classes do not match Artifact bindings".into());
+    Ok(declared_ids)
+}
+
+/// Create the writable roots referenced by generated DiskDirectory services.
+pub(crate) fn prepare_storage_dirs(root: &Path) -> std::io::Result<()> {
+    for directory in ["durable-objects", "kv", "d1", "queues", "workflows", "cron"] {
+        std::fs::create_dir_all(root.join(directory))?;
     }
-    let (class_keys, assignments) =
-        resolve_class_keys(input.held_class_keys, input.requested_classes)?;
-    let bytes = encode_config(input, &assignments, sockets, cluster, false)?;
-    let version = hex_digest(&encode_config(input, &assignments, sockets, cluster, true)?);
-    Ok(EncodedConfig {
-        bytes,
-        version,
-        class_keys,
-    })
+    Ok(())
 }
 
 fn encode_config(
