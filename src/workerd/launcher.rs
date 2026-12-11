@@ -730,7 +730,7 @@ const config : Workerd.Config = (
             config: compiled,
             data_dir,
             bucket: format!("s3://{bucket}/{app}"),
-            region,
+            region: region.clone(),
             credentials,
             sockets,
             socket_names: SocketNames {
