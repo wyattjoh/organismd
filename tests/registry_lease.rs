@@ -1202,7 +1202,7 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
     // The bucket stops answering organismd, so its lease renewals hang until
     // the fence fires, while a delete is under way. The delete is connected
     // before the stall and sent right after it: the fence is at least half a
-    // TTL away, but slow `mc` calls in between used to outlast it.
+    // TTL away, but slow bucket operations in between used to outlast it.
     let mut delete = UnixStream::connect(&daemon.socket).expect("connect to organismd");
     proxy.stall();
     write!(
