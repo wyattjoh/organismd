@@ -617,17 +617,39 @@ impl Supervisor {
         // The App may have gone, or been deleted and created again, while
         // this Commit waited. The App it checked keeps its managers, and no
         // delete finishes while this Commit holds its lock.
-        let (current, waiting, guarded) = self.live_entry(name, |entry| {
-            // Held starts leave the App without a Node until a Commit
-            // deploys its last Worker, which this one may.
-            let waiting = (entry.node.is_none() && held_starts(entry).is_none())
-                .then(|| entry.start_error.clone());
-            let guarded = entry.access_commit_pending
-                || entry.deployed.as_ref().is_some_and(gated_access)
-                || gated_access(commit);
-            (entry.created, waiting, guarded)
-        })?;
+        let (current, runtime, already_committed, waiting, guarded) =
+            self.live_entry(name, |entry| {
+                // Held starts leave the App without a Node until a Commit
+                // deploys its last Worker, which this one may.
+                let waiting = (entry.node.is_none() && held_starts(entry).is_none())
+                    .then(|| entry.start_error.clone());
+                let guarded = entry.access_commit_pending
+                    || entry.deployed.as_ref().is_some_and(gated_access)
+                    || gated_access(commit);
+                (
+                    entry.created,
+                    entry.runtime,
+                    entry.deployed.is_some(),
+                    waiting,
+                    guarded,
+                )
+            })?;
         check_incarnation(name, created, current)?;
+        if runtime.is_none() {
+            return Err(Error::Conflict(format!(
+                "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
+            )));
+        }
+        if already_committed {
+            return Err(Error::Conflict(format!(
+                "App {name} already has a Commit; subsequent Commits require workerd Rolls (INFRA-448)"
+            )));
+        }
+        if runtime == Some(crate::registry::Runtime::Workerd) {
+            return Err(Error::Conflict(format!(
+                "App {name} is staged for workerd, but workerd Commit activation is not yet available"
+            )));
+        }
         // A restored App whose Node couldn't start has nothing to serve a
         // Deployment; refused before anything is issued or deployed.
         if let Some(error) = waiting {

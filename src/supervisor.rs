@@ -152,6 +152,8 @@ enum Deletion {
 
 struct Entry {
     app: App,
+    /// Runtime explicitly stamped on create; absent Registry values are legacy.
+    runtime: Option<crate::registry::Runtime>,
     /// The stack and stage that manage the App, if a create or a takeover
     /// named them.
     managed_by: Option<ManagedBy>,
@@ -569,6 +571,7 @@ impl Supervisor {
         let name = app.name.clone();
         let record = Record {
             app,
+            runtime: Some(crate::registry::Runtime::Workerd),
             managed_by: claim.as_ref().map(|claim| claim.managed_by.clone()),
             previous_owner: None,
             class_keys: crate::app_config::ClassKeys::default(),
@@ -604,10 +607,8 @@ impl Supervisor {
             },
             Err(error) => return Err(Error::Internal(error)),
         };
-        // Built before the record is written, so a sandbox that can't be
-        // built, or storage credentials that fail their probe, leave nothing
-        // to undo.
-        let base = (self.node_base(&name, record.created).await).map_err(Error::Internal)?;
+        // Creating an App is record-only. No runtime credentials, listener,
+        // process or exposure exists until its first valid Commit.
         let stored = match self.write_record(&record, claim.as_ref(), fallback).await {
             Ok(stored) => stored,
             Err(error) => {
@@ -615,31 +616,12 @@ impl Supervisor {
                 return Err(error);
             }
         };
-        let started = self
-            .start(record.clone(), true, base)
-            .map(|view| self.with_service(view));
-        match &started {
-            Ok(_) => {
-                if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
-                    entry.stored = Some(stored);
-                }
-                self.publish_services();
-            }
-            Err(_) => {
-                self.revoke_unused(&name).await;
-                let deleted = Record {
-                    deleted: true,
-                    ..record
-                };
-                if let Err(error) = self.write_record(&deleted, None, deleted.clone()).await {
-                    eprintln!(
-                        "organismd: App {name} failed to start and stays in the Registry: {}",
-                        error.message()
-                    );
-                }
-            }
-        }
-        started
+        let mut entry = Entry::new(record.clone());
+        entry.stored = Some(stored);
+        let view = self.with_service(entry.view());
+        self.apps.lock().unwrap().insert(name, entry);
+        self.changed.notify_one();
+        Ok(view)
     }
 
     /// Revokes the storage credentials issued for a create that failed;
@@ -669,7 +651,9 @@ impl Supervisor {
         // member the App doesn't serve instead, so its App's Node starts
         // only once it is rolled back.
         let mut cut_short = HashSet::new();
-        for record in records.iter_mut().filter(|record| !record.deleting) {
+        for record in records.iter_mut().filter(|record| {
+            !record.deleting && record.runtime == Some(crate::registry::Runtime::Celld)
+        }) {
             if self.adopt_served_version(record).await {
                 cut_short.insert(record.app.name.clone());
             }
@@ -710,6 +694,27 @@ impl Supervisor {
                         println!("organismd: finished deleting App {name}");
                     }
                     Err(error) => self.schedule_cleanup(&name, record.created, &error),
+                }
+                continue;
+            }
+            // Never guess that a legacy celld record was migrated, and never
+            // start a workerd record through celld. The explicit migration and
+            // native Instance restorer are separate lifecycle capabilities.
+            if record.runtime.is_none() {
+                let error = format!(
+                    "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
+                );
+                eprintln!("organismd: {error}; not starting it");
+                if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
+                    entry.start_error = Some(error);
+                }
+                continue;
+            }
+            if record.runtime == Some(crate::registry::Runtime::Workerd) {
+                let error = format!("App {name} workerd restore is not yet available");
+                eprintln!("organismd: {error}; not starting it");
+                if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
+                    entry.start_error = Some(error);
                 }
                 continue;
             }
@@ -755,6 +760,10 @@ impl Supervisor {
     /// Starts the Nodes of the App its record names and tracks them. A
     /// `fresh` App starts from nothing; a restored one keeps its Nodes' data
     /// directories.
+    #[allow(
+        dead_code,
+        reason = "legacy celld start path stays fenced until explicit migration"
+    )]
     fn start(
         self: &Arc<Self>,
         record: Record,
@@ -1893,6 +1902,7 @@ impl Supervisor {
     /// Deletes the data directories of every generation of the App's Node
     /// but `generation`: what a daemon that died mid-Roll left behind, either
     /// the Roll's Node or, once the Registry named it, the one it replaced.
+    #[allow(dead_code, reason = "used by runtime-specific restore paths")]
     fn prune_generations(&self, app: &str, generation: u64) {
         let nodes = self.app_dir(app).join("nodes");
         let Ok(entries) = std::fs::read_dir(&nodes) else {
@@ -2251,6 +2261,7 @@ impl Entry {
             version: record.version,
             artifact: record.artifact,
             deployed: record.deployed,
+            runtime: record.runtime,
             committing: record.committing,
             access_commit_pending: record.access_commit_pending,
             exposing: None,
@@ -2290,6 +2301,7 @@ impl Entry {
     fn record(&self) -> Record {
         Record {
             app: self.app.clone(),
+            runtime: self.runtime,
             managed_by: self.managed_by.clone(),
             previous_owner: self.previous_owner.clone(),
             class_keys: self.class_keys.clone(),

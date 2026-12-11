@@ -18,11 +18,25 @@ use crate::supervisor::{CommitSecrets, CommitWorker};
 /// `_` never appears in an App name, so no Prefix collides with this one.
 const APPS: &str = "_organism/apps";
 
+/// Which runtime owns an App. Missing values are legacy records and are never
+/// treated as workerd records without an explicit migration.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Runtime {
+    /// An explicitly classified legacy runtime during migration.
+    Celld,
+    Workerd,
+}
+
 /// One App's record.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Record {
     pub app: App,
+    /// Runtime stamped when the App is created. `None` means a legacy record
+    /// that requires the explicit INFRA-459 migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<Runtime>,
     /// The stack and stage that manage the App, kept beside its `owner`.
     /// Set on create, and changed only by a takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
