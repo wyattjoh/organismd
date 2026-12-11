@@ -79,7 +79,7 @@ pub fn resolve_class_keys(
     let mut next = held.clone();
     let mut current = BTreeMap::new();
     let mut requested_ids = BTreeSet::new();
-    let mut transfers = BTreeMap::<ClassId, ClassId>::new();
+    let mut transfers = BTreeSet::<ClassId>::new();
 
     for class in requested {
         if !requested_ids.insert(class.id.clone()) {
@@ -88,6 +88,9 @@ pub fn resolve_class_keys(
                 class.id.class_name, class.id.script
             ));
         }
+    }
+
+    for class in requested {
         if let Some(from) = &class.renamed_from {
             if from == &class.id {
                 return Err(format!(
@@ -95,9 +98,21 @@ pub fn resolve_class_keys(
                     class.id.class_name, class.id.script
                 ));
             }
-            if transfers.insert(from.clone(), class.id.clone()).is_some() {
+            if !transfers.insert(from.clone()) {
                 return Err(format!(
                     "Durable Object class {} in Worker {} is transferred more than once",
+                    from.class_name, from.script
+                ));
+            }
+            if !held.0.contains_key(&from.registry_key()) {
+                return Err(format!(
+                    "Durable Object rename source {} in Worker {} is not recorded in the Registry",
+                    from.class_name, from.script
+                ));
+            }
+            if requested_ids.contains(from) {
+                return Err(format!(
+                    "Durable Object rename source and renamed target are both live: {} in Worker {}",
                     from.class_name, from.script
                 ));
             }
@@ -123,13 +138,11 @@ pub fn resolve_class_keys(
             .cloned()
             .unwrap_or_else(|| derive_unique_key(&class.id));
 
-        let transferred_from = class.renamed_from.as_ref();
-        let origin = key_origin(&key);
+        if let Some(from) = &class.renamed_from {
+            next.0.remove(&from.registry_key());
+        }
         if let Some((holder, _)) = next.0.iter().find(|(identity, held_key)| {
-            held_key.as_str() == key
-                && *identity != &class.id.registry_key()
-                && transferred_from.is_none_or(|from| *identity != &from.registry_key())
-                && origin.as_deref() != Some(identity.as_str())
+            held_key.as_str() == key && *identity != &class.id.registry_key()
         }) {
             return Err(format!(
                 "Durable Object uniqueKey {key:?} for {} in Worker {} is held by {holder}",
@@ -147,16 +160,6 @@ pub fn resolve_class_keys(
     }
 
     Ok((next, current))
-}
-
-/// Returns the first class identity encoded in a derived celld key.
-fn key_origin(key: &str) -> Option<String> {
-    let rest = key.strip_prefix("cells:v1:")?;
-    let (len, rest) = rest.split_once(':')?;
-    let len = len.parse::<usize>().ok()?;
-    let script = rest.get(..len)?;
-    let rest = rest.get(len..)?.strip_prefix(':')?;
-    Some(format!("{}:{script}:{rest}", script.len()))
 }
 
 /// ADR 0025's celld-compatible class key. `str::len()` is UTF-8 byte length.
@@ -226,6 +229,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(renamed[&b], original);
+        assert_eq!(
+            held.0.len(),
+            1,
+            "a transferred key has exactly one Registry holder"
+        );
+        assert_eq!(held.0[&b.registry_key()], original);
         let (_, transferred) = resolve_class_keys(
             &held,
             &[RequestedClass {
@@ -235,6 +244,88 @@ mod tests {
         )
         .unwrap();
         assert_eq!(transferred[&c], original);
+    }
+
+    #[test]
+    fn chained_renames_move_the_single_key_holder_forward() {
+        let a = ClassId::new("shop", "Counter");
+        let b = ClassId::new("shop", "CounterV2");
+        let c = ClassId::new("api", "CounterV3");
+        let (held, _) = resolve_class_keys(
+            &ClassKeys::default(),
+            &[RequestedClass {
+                id: a.clone(),
+                renamed_from: None,
+            }],
+        )
+        .unwrap();
+        let (held, _) = resolve_class_keys(
+            &held,
+            &[RequestedClass {
+                id: b.clone(),
+                renamed_from: Some(a.clone()),
+            }],
+        )
+        .unwrap();
+        let expected_key = derive_unique_key(&a);
+        assert_eq!(
+            held.0,
+            BTreeMap::from([(b.registry_key(), expected_key.clone())])
+        );
+        let (held, current) = resolve_class_keys(
+            &held,
+            &[RequestedClass {
+                id: c.clone(),
+                renamed_from: Some(b.clone()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            held.0,
+            BTreeMap::from([(c.registry_key(), expected_key.clone())])
+        );
+        assert_eq!(current[&c], expected_key);
+    }
+
+    #[test]
+    fn refuses_both_live_source_and_renamed_target_independent_of_order() {
+        let a = ClassId::new("shop", "Counter");
+        let b = ClassId::new("shop", "CounterV2");
+        let held = ClassKeys(BTreeMap::from([(a.registry_key(), derive_unique_key(&a))]));
+        let source = RequestedClass {
+            id: a,
+            renamed_from: None,
+        };
+        let target = RequestedClass {
+            id: b,
+            renamed_from: Some(ClassId::new("shop", "Counter")),
+        };
+        for requested in [
+            [source.clone(), target.clone()],
+            [target.clone(), source.clone()],
+        ] {
+            let error = resolve_class_keys(&held, &requested).unwrap_err();
+            assert!(
+                error.contains("source and renamed target are both live"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_an_explicit_rename_source_not_held_by_the_registry() {
+        let unknown = ClassId::new("shop", "NeverRecorded");
+        let target = ClassId::new("shop", "Counter");
+        let error = resolve_class_keys(
+            &ClassKeys::default(),
+            &[RequestedClass {
+                id: target,
+                renamed_from: Some(unknown),
+            }],
+        )
+        .unwrap_err();
+        assert!(error.contains("rename source"), "{error}");
+        assert!(error.contains("not recorded"), "{error}");
     }
 
     #[test]
