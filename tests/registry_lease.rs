@@ -341,9 +341,12 @@ fn stale_listing_after_a_delete_fails_instead_of_looping_or_finishing() {
   <Contents><Key>shop/data</Key><LastModified>2026-01-01T00:00:00Z</LastModified>
   <ETag>"abc"</ETag><Size>4</Size><StorageClass>STANDARD</StorageClass></Contents>
 </ListBucketResult>"#;
-    // A lying store returns the key just deleted instead of the now-empty
-    // Prefix. The API must not claim completion or keep deleting forever.
-    proxy.reply_after_matching("list-type=2", 1, stale_page);
+    // The first ListObjectsV2 request for this exact bucket and case-sensitive
+    // Prefix reads the real key. Replace the next listing, after its deletion,
+    // with that now-stale key. Pinning the path and query avoids consuming an
+    // unrelated ListObjectsV2 request (for example, a Node's subprefix).
+    let stale_listing = format!("/{}?list-type=2&prefix=shop%2F HTTP/1.1", bucket.name);
+    proxy.reply_after_matching(&stale_listing, 1, stale_page);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 500, "{response}\n{}", daemon.logs());
     assert!(
