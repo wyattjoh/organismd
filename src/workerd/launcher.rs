@@ -450,7 +450,7 @@ mod tests {
             use std::io::Write as _;
             use std::process::Stdio;
 
-            let mut child = std::process::Command::new("timeout")
+            let child = std::process::Command::new("timeout")
                 .args([
                     "-k",
                     "5s",
@@ -484,8 +484,8 @@ mod tests {
 
         async fn delete(&self) -> anyhow::Result<()> {
             use futures::TryStreamExt as _;
-            use object_store::ObjectStore as _;
             use object_store::aws::AmazonS3Builder;
+            use object_store::{ObjectStore as _, ObjectStoreExt as _};
 
             let store = AmazonS3Builder::new()
                 .with_bucket_name(&self.name)
