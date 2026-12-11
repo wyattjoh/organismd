@@ -173,7 +173,7 @@ in
     if [ "$(uname -s)" = Linux ]; then
       if ! output=$(ORGANISM_TEST_PORT_RANGE="''${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
         cargo test --bin organismctl \
-          workerd::launcher::tests::actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster \
+          workerd::launcher::tests::generated_app_config_runs_worker_durable_objects_and_bundled_services \
           -- --ignored --exact --nocapture 2>&1); then
         printf '%s\n' "$output"
         exit 1
