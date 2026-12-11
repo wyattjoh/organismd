@@ -495,8 +495,21 @@ mod tests {
                 .with_secret_access_key(&self.secret_key)
                 .with_allow_http(true)
                 .build()?;
-            for object in store.list(None).try_collect::<Vec<_>>().await? {
-                store.delete(&object.location).await?;
+            let objects = tokio::time::timeout(
+                Duration::from_secs(10),
+                store.list(None).try_collect::<Vec<_>>(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out listing fixture bucket objects"))??;
+            for object in objects {
+                tokio::time::timeout(Duration::from_secs(10), store.delete(&object.location))
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "timed out deleting fixture bucket object {}",
+                            object.location
+                        )
+                    })??;
             }
             self.shell(&format!("s3.bucket.delete -name {}", self.name))
         }
