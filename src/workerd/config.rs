@@ -153,6 +153,7 @@ fn encode_config(
     let mut message = Builder::new(HeapAllocator::new());
     let mut config = message.init_root::<crate::workerd_capnp::config::Builder<'_>>();
     let workers = input.workers;
+    let bundle_plan = AppBundlePlan::build(workers)?;
     let worker_service_count = workers
         .iter()
         .filter(|worker| worker.artifact.module.is_some())
@@ -161,7 +162,7 @@ fn encode_config(
         .iter()
         .filter(|worker| worker.artifact.config.contains_key("assets"))
         .count();
-    let bundled_service_count = app_bundled_service_count(workers);
+    let bundled_service_count = bundle_plan.service_count();
     let total_services = worker_service_count + asset_service_count + bundled_service_count;
     let mut config_services = config.reborrow().init_services(total_services as u32);
     let mut names = BTreeSet::new();
@@ -244,10 +245,6 @@ fn encode_config(
             "queues.producers",
         )?;
         let workflows = array(config.get("workflows"), "workflows")?;
-        let cron_triggers = array(
-            config.get("triggers").and_then(|value| value.get("crons")),
-            "triggers.crons",
-        )?;
         let binding_count = vars.len()
             + service_bindings.len()
             + worker_loaders.len()
@@ -256,8 +253,7 @@ fn encode_config(
             + kv_namespaces.len()
             + d1_databases.len()
             + queue_producers.len()
-            + workflows.len()
-            + usize::from(!cron_triggers.is_empty());
+            + workflows.len();
         let mut bindings = target.reborrow().init_bindings(binding_count as u32);
         for (index, (name, value)) in vars.iter().enumerate() {
             let mut binding = bindings.reborrow().get(index as u32);
@@ -352,12 +348,14 @@ fn encode_config(
         write_bundled_bindings(
             &mut bindings,
             binding_index,
-            worker.script,
             kv_namespaces,
             d1_databases,
             queue_producers,
             workflows,
         )?;
+        if !workflows.is_empty() {
+            write_workflows_engine(&mut target, workflows)?;
+        }
         let mut namespaces = target
             .reborrow()
             .init_durable_object_namespaces(owned_objects.len() as u32);
@@ -438,74 +436,117 @@ fn encode_config(
             }
         }
     }
-    let mut bundled_index = worker_service_count + asset_service_count;
-    if workers.iter().any(|worker| {
-        worker
-            .artifact
-            .config
-            .get("kv_namespaces")
-            .and_then(Value::as_array)
-            .is_some_and(|values| !values.is_empty())
-    }) {
-        write_kv_service(
-            &mut config_services,
-            bundled_index,
-            &cluster.storage_root,
-            redact_secrets,
-        );
-        bundled_index += 3;
-    }
-    for worker in workers {
-        bundled_index = write_bundled_services(
-            &mut config_services,
-            bundled_index,
-            worker,
-            &cluster.storage_root,
-        )?;
-    }
+    let bundled_index = worker_service_count + asset_service_count;
+    write_app_bundled_services(
+        &mut config_services,
+        bundled_index,
+        &bundle_plan,
+        &cluster.storage_root,
+        redact_secrets,
+    )?;
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
     Ok(capnp::serialize::write_message_to_words(&message))
 }
 
-fn app_bundled_service_count(workers: &[WorkerInput<'_>]) -> usize {
-    let has = |key: &str| {
-        workers.iter().any(|worker| {
-            worker
-                .artifact
-                .config
-                .get(key)
-                .and_then(Value::as_array)
-                .is_some_and(|values| !values.is_empty())
-        })
-    };
-    usize::from(has("kv_namespaces")) * 3
-        + usize::from(has("d1_databases")) * 2
-        + usize::from(workers.iter().any(|worker| {
-            let queues = worker.artifact.config.get("queues");
-            ["producers", "consumers"].iter().any(|key| {
-                queues
-                    .and_then(|value| value.get(*key))
-                    .and_then(Value::as_array)
-                    .is_some_and(|values| !values.is_empty())
-            })
-        })) * 2
-        + usize::from(has("workflows")) * 2
-        + usize::from(workers.iter().any(|worker| {
-            worker
-                .artifact
-                .config
-                .get("triggers")
-                .and_then(|value| value.get("crons"))
-                .and_then(Value::as_array)
-                .is_some_and(|values| !values.is_empty())
-        })) * 2
+const KV_SERVICE: &str = "__organism-kv";
+const D1_SERVICE: &str = "__organism-d1";
+const QUEUES_SERVICE: &str = "__organism-queues";
+const WORKFLOWS_SERVICE: &str = "__organism-workflows";
+const CRON_SERVICE: &str = "__organism-cron";
+
+struct AppBundlePlan<'a> {
+    has_kv: bool,
+    has_d1: bool,
+    has_queues: bool,
+    queue_consumers: Vec<(&'a str, &'a Value)>,
+    workflows: Vec<(&'a str, &'a Value)>,
+    crons: BTreeMap<String, Vec<String>>,
+}
+
+impl<'a> AppBundlePlan<'a> {
+    fn build(workers: &'a [WorkerInput<'a>]) -> Result<Self, String> {
+        let mut plan = Self {
+            has_kv: false,
+            has_d1: false,
+            has_queues: false,
+            queue_consumers: Vec::new(),
+            workflows: Vec::new(),
+            crons: BTreeMap::new(),
+        };
+        let mut workflow_names = Vec::new();
+        let mut consumer_queues = BTreeSet::new();
+        for worker in workers {
+            let config = &worker.artifact.config;
+            plan.has_kv |= !array(config.get("kv_namespaces"), "kv_namespaces")?.is_empty();
+            plan.has_d1 |= !array(config.get("d1_databases"), "d1_databases")?.is_empty();
+            let queues = config.get("queues");
+            let producers = array(
+                queues.and_then(|value| value.get("producers")),
+                "queues.producers",
+            )?;
+            let consumers = array(
+                queues.and_then(|value| value.get("consumers")),
+                "queues.consumers",
+            )?;
+            plan.has_queues |= !producers.is_empty() || !consumers.is_empty();
+            for consumer in consumers {
+                let queue = consumer
+                    .get("queue")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "queues.consumers[].queue must be a string".to_string())?;
+                if !consumer_queues.insert(queue.to_string()) {
+                    return Err(format!(
+                        "queues: queue {queue:?} has more than one consumer in the App"
+                    ));
+                }
+                plan.queue_consumers.push((worker.script, consumer));
+            }
+            for workflow in array(config.get("workflows"), "workflows")? {
+                let name = workflow
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+                workflow_names.push(name.to_string());
+                plan.workflows.push((worker.script, workflow));
+            }
+            let crons = array(
+                config.get("triggers").and_then(|value| value.get("crons")),
+                "triggers.crons",
+            )?;
+            if !crons.is_empty() {
+                if matches!(worker.script, "SCHEDULE" | "CRONS") {
+                    return Err(format!(
+                        "A Worker named {} cannot have triggers.crons.",
+                        worker.script
+                    ));
+                }
+                let entries = plan.crons.entry(worker.script.to_string()).or_default();
+                for cron in crons {
+                    entries.push(
+                        cron.as_str()
+                            .ok_or_else(|| "triggers.crons entries must be strings".to_string())?
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        crate::app_config::validate_workflow_names(workflow_names.iter().map(String::as_str))?;
+        Ok(plan)
+    }
+
+    fn service_count(&self) -> usize {
+        usize::from(self.has_kv) * 3
+            + usize::from(self.has_d1) * 2
+            + usize::from(self.has_queues) * 2
+            + usize::from(!self.workflows.is_empty()) * 2
+            + usize::from(!self.crons.is_empty()) * 2
+    }
 }
 
 fn write_bundled_bindings(
     bindings: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::worker::binding::Owned>,
     mut at: usize,
-    script: &str,
     kv: &[Value],
     d1: &[Value],
     producers: &[Value],
@@ -520,7 +561,7 @@ fn write_bundled_bindings(
         let mut target = bindings.reborrow().get(at as u32);
         target.set_name(binding);
         let mut designator = target.init_kv_namespace();
-        designator.set_name("__organism-kv");
+        designator.set_name(KV_SERVICE);
         designator
             .init_props()
             .set_json(serde_json::json!({"namespace":id}).to_string());
@@ -544,7 +585,7 @@ fn write_bundled_bindings(
         let mut fetcher = wrapper.init_inner_bindings(1).get(0);
         fetcher.set_name("fetcher");
         let mut service = fetcher.init_service();
-        service.set_name(format!("{script}-d1"));
+        service.set_name(D1_SERVICE);
         service
             .init_props()
             .set_json(serde_json::json!({"database":database}).to_string());
@@ -562,7 +603,7 @@ fn write_bundled_bindings(
         let mut target = bindings.reborrow().get(at as u32);
         target.set_name(binding);
         let mut service = target.init_queue();
-        service.set_name(format!("{script}-queues"));
+        service.set_name(QUEUES_SERVICE);
         service
             .init_props()
             .set_json(serde_json::json!({"queue":queue}).to_string());
@@ -583,7 +624,7 @@ fn write_bundled_bindings(
         wrapper.set_module_name("cloudflare-internal:workflows-api");
         let mut fetcher = wrapper.init_inner_bindings(1).get(0);
         fetcher.set_name("fetcher");
-        workflow_binding(fetcher.init_service(), script, workflow);
+        workflow_binding(fetcher.init_service(), workflow);
         at += 1;
     }
     Ok(at)
@@ -591,10 +632,9 @@ fn write_bundled_bindings(
 
 fn workflow_binding(
     mut designator: crate::workerd_capnp::service_designator::Builder<'_>,
-    name: &str,
     workflow: &str,
 ) {
-    designator.set_name(format!("{name}-workflows"));
+    designator.set_name(WORKFLOWS_SERVICE);
     designator.set_entrypoint("WorkflowBinding");
     designator
         .init_props()
@@ -603,12 +643,11 @@ fn workflow_binding(
 
 fn write_workflows_engine(
     worker: &mut crate::workerd_capnp::worker::Builder<'_>,
-    script: &str,
     workflows: &[Value],
 ) -> Result<(), String> {
     let mut engine = worker.reborrow().init_workflows_engine();
     let mut actor = engine.reborrow().init_actor_class();
-    actor.set_name(format!("{script}-workflows"));
+    actor.set_name(WORKFLOWS_SERVICE);
     actor.set_entrypoint("Engine");
     let mut entries = engine.init_workflows(workflows.len() as u32);
     for (index, item) in workflows.iter().enumerate() {
@@ -623,7 +662,7 @@ fn write_workflows_engine(
         let mut entry = entries.reborrow().get(index as u32);
         entry.set_class_name(class_name);
         entry.set_name(name);
-        workflow_binding(entry.init_binding_service(), script, name);
+        workflow_binding(entry.init_binding_service(), name);
     }
     Ok(())
 }
@@ -635,7 +674,7 @@ fn write_kv_service(
     redact_secrets: bool,
 ) {
     let mut service = services.reborrow().get(at as u32);
-    service.set_name("__organism-kv");
+    service.set_name(KV_SERVICE);
     let mut worker = service.init_worker();
     let mut modules = worker.reborrow().init_modules(1);
     let mut module = modules.reborrow().get(0);
@@ -681,6 +720,201 @@ fn write_kv_service(
     bucket.init_bucket().set_path("kv/blobs");
 }
 
+fn write_app_bundled_services(
+    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
+    mut at: usize,
+    plan: &AppBundlePlan<'_>,
+    storage_root: &Path,
+    redact_secrets: bool,
+) -> Result<(), String> {
+    if plan.has_kv {
+        write_kv_service(services, at, storage_root, redact_secrets);
+        at += 3;
+    }
+    if plan.has_d1 {
+        add_app_bundled_worker_service(
+            services,
+            at,
+            D1_SERVICE,
+            "d1",
+            Some("D1Database"),
+            crate::app_config::BUNDLED_D1_KEY,
+            1,
+            |bindings| {
+                bindings.reborrow().get(0).set_name("DATABASE");
+                Ok(())
+            },
+        )?;
+        set_bundled_disk(
+            services,
+            at + 1,
+            "__organism-d1-storage",
+            storage_root,
+            "d1",
+            redact_secrets,
+        );
+        at += 2;
+    }
+    if plan.has_queues {
+        let consumer_workers = plan
+            .queue_consumers
+            .iter()
+            .map(|(script, _)| *script)
+            .collect::<BTreeSet<_>>();
+        add_app_bundled_worker_service(
+            services,
+            at,
+            QUEUES_SERVICE,
+            "queues",
+            Some("QueueShard"),
+            crate::app_config::BUNDLED_QUEUES_KEY,
+            2 + consumer_workers.len(),
+            |bindings| {
+                bindings.reborrow().get(0).set_name("SHARD");
+                let consumers = queue_consumers_for_plan(&plan.queue_consumers)?;
+                let mut consumer_binding = bindings.reborrow().get(1);
+                consumer_binding.set_name("CONSUMERS");
+                consumer_binding.set_json(consumers.to_string());
+                for (index, script) in consumer_workers.iter().enumerate() {
+                    let binding_name = queue_consumer_binding(script);
+                    let mut binding = bindings.reborrow().get((index + 2) as u32);
+                    binding.set_name(&binding_name);
+                    binding.init_service().set_name(script);
+                }
+                Ok(())
+            },
+        )?;
+        set_bundled_disk(
+            services,
+            at + 1,
+            "__organism-queues-storage",
+            storage_root,
+            "queues",
+            redact_secrets,
+        );
+        at += 2;
+    }
+    if !plan.workflows.is_empty() {
+        let workflow_config = plan
+            .workflows
+            .iter()
+            .map(|(_, workflow)| (*workflow).clone())
+            .collect::<Vec<_>>();
+        add_app_bundled_worker_service(
+            services,
+            at,
+            WORKFLOWS_SERVICE,
+            "workflows",
+            None,
+            "",
+            plan.workflows.len() + 1,
+            |bindings| {
+                for (index, (script, workflow)) in plan.workflows.iter().enumerate() {
+                    let name = workflow
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+                    let mut binding = bindings.reborrow().get(index as u32);
+                    binding.set_name(format!("workflow:{name}"));
+                    let mut namespace = binding.init_durable_object_namespace();
+                    namespace.set_class_name(crate::app_config::workflow_unique_key(name));
+                    namespace.set_service_name(script);
+                }
+                let mut definition = bindings.reborrow().get(plan.workflows.len() as u32);
+                definition.set_name("WORKFLOWS");
+                definition.set_json(workflow_settings(&workflow_config)?.to_string());
+                Ok(())
+            },
+        )?;
+        set_bundled_disk(
+            services,
+            at + 1,
+            "__organism-workflows-storage",
+            storage_root,
+            "workflows",
+            redact_secrets,
+        );
+        at += 2;
+    }
+    if !plan.crons.is_empty() {
+        let target_workers = plan.crons.keys().collect::<Vec<_>>();
+        add_app_bundled_worker_service(
+            services,
+            at,
+            CRON_SERVICE,
+            "cron",
+            Some("Schedule"),
+            crate::app_config::BUNDLED_CRON_KEY,
+            2 + target_workers.len(),
+            |bindings| {
+                bindings.reborrow().get(0).set_name("SCHEDULE");
+                let mut crons = Map::new();
+                for (script, schedules) in &plan.crons {
+                    crons.insert(script.clone(), serde_json::to_value(schedules).unwrap());
+                }
+                let mut config = bindings.reborrow().get(1);
+                config.set_name("CRONS");
+                config.set_json(Value::Object(crons).to_string());
+                for (index, script) in target_workers.iter().enumerate() {
+                    let mut binding = bindings.reborrow().get((index + 2) as u32);
+                    binding.set_name(script);
+                    binding.init_service().set_name(script);
+                }
+                Ok(())
+            },
+        )?;
+        set_bundled_disk(
+            services,
+            at + 1,
+            "__organism-cron-storage",
+            storage_root,
+            "cron",
+            redact_secrets,
+        );
+        at += 2;
+    }
+    let _ = at;
+    Ok(())
+}
+
+fn set_bundled_disk(
+    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
+    index: usize,
+    name: &str,
+    storage_root: &Path,
+    relative: &str,
+    redact_secrets: bool,
+) {
+    let path = if redact_secrets {
+        PathBuf::from("<storage-root>").join(relative)
+    } else {
+        storage_root.join(relative)
+    };
+    add_bundled_disk_service(services, index, name.to_string(), &path);
+}
+
+fn queue_consumer_binding(script: &str) -> String {
+    format!("consumer_{script}")
+}
+
+fn queue_consumers_for_plan(consumers: &[(&str, &Value)]) -> Result<Value, String> {
+    let mut result = Map::new();
+    for (script, consumer) in consumers {
+        let queue = consumer
+            .get("queue")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "queues.consumers[].queue must be a string".to_string())?;
+        let mut settings = match queue_consumers(std::slice::from_ref(consumer))? {
+            Value::Object(mut map) => map.remove(queue).expect("consumer config entry exists"),
+            _ => unreachable!(),
+        };
+        settings["consumer"] = queue_consumer_binding(script).into();
+        result.insert(queue.to_string(), settings);
+    }
+    Ok(Value::Object(result))
+}
+
+#[allow(dead_code)]
 fn write_bundled_services(
     services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
     mut at: usize,
@@ -836,6 +1070,56 @@ fn write_bundled_services(
         at += 2;
     }
     Ok(at)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_app_bundled_worker_service<F>(
+    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
+    index: usize,
+    name: &str,
+    module: &str,
+    class: Option<&str>,
+    key: &str,
+    binding_count: usize,
+    configure: F,
+) -> Result<(), String>
+where
+    F: FnOnce(
+        &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::worker::binding::Owned>,
+    ) -> Result<(), String>,
+{
+    let mut service = services.reborrow().get(index as u32);
+    service.set_name(name);
+    let mut worker = service.init_worker();
+    let mut modules = worker.reborrow().init_modules(1);
+    let mut module_config = modules.reborrow().get(0);
+    module_config.set_name(format!("{module}.js"));
+    module_config.set_bundled(format!("/workerd/{module}.js"));
+    worker.reborrow().set_compatibility_date("2026-01-01");
+    let flags = if module == "cron" {
+        ["service_binding_extra_handlers"].as_slice()
+    } else {
+        [].as_slice()
+    };
+    let mut compatibility_flags = worker
+        .reborrow()
+        .init_compatibility_flags(flags.len() as u32);
+    for (index, flag) in flags.iter().enumerate() {
+        compatibility_flags.set(index as u32, flag);
+    }
+    let storage = format!("{name}-storage");
+    worker
+        .reborrow()
+        .init_durable_object_storage()
+        .set_local_disk(&storage);
+    if let Some(class) = class {
+        let mut namespace = worker.reborrow().init_durable_object_namespaces(1).get(0);
+        namespace.set_class_name(class);
+        namespace.set_unique_key(key);
+        namespace.set_enable_sql(true);
+    }
+    let mut bindings = worker.init_bindings(binding_count as u32);
+    configure(&mut bindings)
 }
 
 fn add_bundled_worker_service(
@@ -1252,6 +1536,172 @@ mod tests {
             };
             assert_eq!(namespace.get_name().unwrap(), "__organism-kv");
         }
+    }
+
+    #[test]
+    fn bundled_services_are_app_wide_and_workflow_engines_are_initialized() {
+        let mut first = artifact();
+        first.config.insert(
+            "d1_databases".into(),
+            json!([{"binding":"DB_ONE","database_name":"db-one"}]),
+        );
+        first.config.insert("queues".into(), json!({"producers":[{"binding":"QUEUE_ONE","queue":"q1"}],"consumers":[{"queue":"q1","max_batch_size":8}]}));
+        first.config.insert(
+            "workflows".into(),
+            json!([{"binding":"FLOW_ONE","name":"flow-one","class_name":"FlowOne"}]),
+        );
+        first
+            .config
+            .insert("triggers".into(), json!({"crons":["*/5 * * * *"]}));
+        let mut second = artifact();
+        second.config.insert(
+            "d1_databases".into(),
+            json!([{"binding":"DB_TWO","database_name":"db-two"}]),
+        );
+        second.config.insert(
+            "queues".into(),
+            json!({"consumers":[{"queue":"q2","max_batch_size":4}]}),
+        );
+        second.config.insert(
+            "workflows".into(),
+            json!([{"binding":"FLOW_TWO","name":"flow-two","class_name":"FlowTwo"}]),
+        );
+        second
+            .config
+            .insert("triggers".into(), json!({"crons":["0 * * * *"]}));
+        let workers = [
+            WorkerInput {
+                script: "shop",
+                artifact: &first,
+            },
+            WorkerInput {
+                script: "api",
+                artifact: &second,
+            },
+        ];
+        let encoded = encode_app_config(&AppConfigInput {
+            workers: &workers,
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+            held_class_keys: &ClassKeys::default(),
+            requested_classes: &[],
+        })
+        .unwrap();
+        let reader =
+            capnp::serialize::read_message(encoded.bytes.as_slice(), ReaderOptions::new()).unwrap();
+        let config = reader
+            .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+            .unwrap();
+        let services = config.get_services().unwrap();
+        let names = services
+            .iter()
+            .map(|service| service.get_name().unwrap().to_string().unwrap())
+            .collect::<Vec<_>>();
+        for name in [D1_SERVICE, QUEUES_SERVICE, WORKFLOWS_SERVICE, CRON_SERVICE] {
+            assert_eq!(
+                names
+                    .iter()
+                    .filter(|candidate| candidate.as_str() == name)
+                    .count(),
+                1,
+                "{name}: {names:?}"
+            );
+        }
+        let worker = match services.get(0).which().unwrap() {
+            crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
+            _ => panic!("expected App Worker"),
+        };
+        let engine = worker.get_workflows_engine().unwrap();
+        assert_eq!(engine.get_workflows().unwrap().len(), 1);
+        assert_eq!(
+            engine.get_actor_class().unwrap().get_name().unwrap(),
+            WORKFLOWS_SERVICE
+        );
+        let cron = services
+            .iter()
+            .find(|service| service.get_name().unwrap().to_string().unwrap() == CRON_SERVICE)
+            .unwrap();
+        let cron_worker = match cron.which().unwrap() {
+            crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
+            _ => panic!("expected bundled Cron Worker"),
+        };
+        assert!(
+            cron_worker
+                .get_compatibility_flags()
+                .unwrap()
+                .iter()
+                .any(|flag| flag.unwrap().to_str().unwrap() == "service_binding_extra_handlers")
+        );
+    }
+
+    #[test]
+    fn generated_disk_paths_do_not_change_version() {
+        let mut artifact = artifact();
+        artifact.config.insert(
+            "d1_databases".into(),
+            json!([{"binding":"DB","database_name":"db"}]),
+        );
+        let workers = [WorkerInput {
+            script: "shop",
+            artifact: &artifact,
+        }];
+        let input = AppConfigInput {
+            workers: &workers,
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+            held_class_keys: &ClassKeys::default(),
+            requested_classes: &[],
+        };
+        let first = ClusterSettings {
+            storage_root: PathBuf::from("/tmp/instance-one"),
+            ..ClusterSettings::default()
+        };
+        let second = ClusterSettings {
+            storage_root: PathBuf::from("/tmp/instance-two"),
+            ..ClusterSettings::default()
+        };
+        let one =
+            encode_app_config_with_runtime(&input, &SocketBindings::default(), &first).unwrap();
+        let two =
+            encode_app_config_with_runtime(&input, &SocketBindings::default(), &second).unwrap();
+        assert_ne!(one.bytes, two.bytes);
+        assert_eq!(one.version, two.version);
+    }
+
+    #[test]
+    fn refuses_workflow_names_duplicated_across_app_workers() {
+        let mut first = artifact();
+        first.config.insert(
+            "workflows".into(),
+            json!([{"binding":"ORDERS","name":"orders","class_name":"OrderFlow"}]),
+        );
+        let mut second = artifact();
+        second.config.insert(
+            "workflows".into(),
+            json!([{"binding":"ORDERS_V2","name":"orders","class_name":"OrderFlowV2"}]),
+        );
+        let workers = [
+            WorkerInput {
+                script: "shop",
+                artifact: &first,
+            },
+            WorkerInput {
+                script: "api",
+                artifact: &second,
+            },
+        ];
+        let error = encode_app_config(&AppConfigInput {
+            workers: &workers,
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+            held_class_keys: &ClassKeys::default(),
+            requested_classes: &[],
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("Workflow name") && error.contains("declared more than once"),
+            "{error}"
+        );
     }
 
     #[test]
