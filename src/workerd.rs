@@ -1,5 +1,10 @@
 //! workerd runtime integration.
 
+#[allow(
+    dead_code,
+    reason = "the producer seam is consumed by INFRA-446 lifecycle wiring"
+)]
+pub mod config;
 pub mod launcher;
 
 use std::process::Command;

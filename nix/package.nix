@@ -8,6 +8,7 @@
   cmake,
   perl,
   pkg-config,
+  capnproto,
   sourceRevision ? null,
 }:
 let
@@ -25,6 +26,7 @@ let
       in
       relative == "Cargo.toml"
       || relative == "Cargo.lock"
+      || relative == "build.rs"
       || relative == "src"
       || lib.hasPrefix "src/" relative
       || relative == "tests"
@@ -51,6 +53,7 @@ rustPlatform.buildRustPackage {
     cmake
     perl
     pkg-config
+    capnproto
   ];
   buildInputs = [ aws-lc ];
 

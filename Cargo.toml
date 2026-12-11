@@ -33,6 +33,7 @@ tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = "0.7.20"
 age = "0.12.1"
 getrandom = "0.4.3"
+capnp = "0.21"
 
 # Dependencies build without debug info, which takes target/ from about 1.1 GB
 # to 700 MB. Backtraces through them still name their functions.
@@ -41,3 +42,6 @@ debug = false
 
 [dev-dependencies]
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+[build-dependencies]
+capnpc = "0.21"

@@ -108,6 +108,7 @@ in
   '';
 
   packages = [
+    pkgs.capnproto
     pkgs.sccache
     (pkgs.callPackage ./nix/celld.nix { })
     (pkgs.callPackage ./nix/workerd.nix { })

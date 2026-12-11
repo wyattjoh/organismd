@@ -22,6 +22,7 @@ mod supervisor;
 mod tailscale;
 mod token;
 mod workerd;
+mod workerd_capnp;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
