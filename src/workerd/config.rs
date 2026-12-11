@@ -108,6 +108,7 @@ pub fn encode_app_config_with_runtime(
     }
     for worker in input.workers {
         worker.artifact.validate()?;
+        validate_worker_config(worker)?;
     }
     let requested_ids = input
         .requested_classes
@@ -163,7 +164,18 @@ fn encode_config(
         .filter(|worker| worker.artifact.config.contains_key("assets"))
         .count();
     let bundled_service_count = bundle_plan.service_count();
-    let total_services = worker_service_count + asset_service_count + bundled_service_count;
+    let durable_object_storage_count = usize::from(workers.iter().any(|worker| {
+        worker.artifact.module.is_some()
+            && durable_object_bindings(worker.artifact).is_ok_and(|bindings| {
+                bindings
+                    .iter()
+                    .any(|binding| binding.get("script_name").is_none())
+            })
+    }));
+    let total_services = worker_service_count
+        + asset_service_count
+        + bundled_service_count
+        + durable_object_storage_count;
     let mut config_services = config.reborrow().init_services(total_services as u32);
     let mut names = BTreeSet::new();
     for worker in workers {
@@ -356,6 +368,12 @@ fn encode_config(
         if !workflows.is_empty() {
             write_workflows_engine(&mut target, workflows)?;
         }
+        if !owned_objects.is_empty() {
+            target
+                .reborrow()
+                .init_durable_object_storage()
+                .set_local_disk(DO_STORAGE_SERVICE);
+        }
         let mut namespaces = target
             .reborrow()
             .init_durable_object_namespaces(owned_objects.len() as u32);
@@ -444,11 +462,25 @@ fn encode_config(
         &cluster.storage_root,
         redact_secrets,
     )?;
+    if durable_object_storage_count > 0 {
+        let path = if redact_secrets {
+            PathBuf::from("<storage-root>/durable-objects")
+        } else {
+            cluster.storage_root.join("durable-objects")
+        };
+        add_bundled_disk_service(
+            &mut config_services,
+            bundled_index + bundled_service_count,
+            DO_STORAGE_SERVICE.into(),
+            &path,
+        );
+    }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
     Ok(capnp::serialize::write_message_to_words(&message))
 }
 
+const DO_STORAGE_SERVICE: &str = "__organism-durable-object-storage";
 const KV_SERVICE: &str = "__organism-kv";
 const D1_SERVICE: &str = "__organism-d1";
 const QUEUES_SERVICE: &str = "__organism-queues";
@@ -462,6 +494,7 @@ struct AppBundlePlan<'a> {
     queue_consumers: Vec<(&'a str, &'a Value)>,
     workflows: Vec<(&'a str, &'a Value)>,
     crons: BTreeMap<String, Vec<String>>,
+    preserve_non_retryable_workflows: bool,
 }
 
 impl<'a> AppBundlePlan<'a> {
@@ -473,8 +506,10 @@ impl<'a> AppBundlePlan<'a> {
             queue_consumers: Vec::new(),
             workflows: Vec::new(),
             crons: BTreeMap::new(),
+            preserve_non_retryable_workflows: false,
         };
         let mut workflow_names = Vec::new();
+        let mut workflow_error_modes = BTreeSet::new();
         let mut consumer_queues = BTreeSet::new();
         for worker in workers {
             let config = &worker.artifact.config;
@@ -502,7 +537,33 @@ impl<'a> AppBundlePlan<'a> {
                 }
                 plan.queue_consumers.push((worker.script, consumer));
             }
-            for workflow in array(config.get("workflows"), "workflows")? {
+            let worker_workflows = array(config.get("workflows"), "workflows")?;
+            if !worker_workflows.is_empty() {
+                let date = config
+                    .get("compatibility_date")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!("Worker {:?} needs config.compatibility_date", worker.script)
+                    })?;
+                let flags = string_array(config.get("compatibility_flags"), "compatibility_flags")?;
+                workflow_error_modes.insert(
+                    flags.contains(&"workflows_preserve_non_retryable_error_message")
+                        || (date >= "2026-05-14"
+                            && !flags.contains(&"workflows_replace_non_retryable_error_message")),
+                );
+            }
+            for workflow in worker_workflows {
+                if workflow
+                    .get("script_name")
+                    .is_some_and(|script| script.as_str() != Some(worker.script))
+                {
+                    return Err(
+                        "workflows: script_name targeting another Worker is not supported".into(),
+                    );
+                }
+                if workflow.get("schedules").is_some() {
+                    return Err("workflows: schedules is not supported".into());
+                }
                 let name = workflow
                     .get("name")
                     .and_then(Value::as_str)
@@ -531,6 +592,11 @@ impl<'a> AppBundlePlan<'a> {
                 }
             }
         }
+        if workflow_error_modes.len() > 1 {
+            return Err("workflows: Workers with Workflows must agree on NonRetryableError compatibility mode".into());
+        }
+        plan.preserve_non_retryable_workflows =
+            workflow_error_modes.first().copied().unwrap_or(false);
         crate::app_config::validate_workflow_names(workflow_names.iter().map(String::as_str))?;
         Ok(plan)
     }
@@ -740,8 +806,13 @@ fn write_app_bundled_services(
             Some("D1Database"),
             crate::app_config::BUNDLED_D1_KEY,
             1,
+            false,
             |bindings| {
-                bindings.reborrow().get(0).set_name("DATABASE");
+                let mut database = bindings.reborrow().get(0);
+                database.set_name("DATABASE");
+                database
+                    .init_durable_object_namespace()
+                    .set_class_name("D1Database");
                 Ok(())
             },
         )?;
@@ -769,8 +840,13 @@ fn write_app_bundled_services(
             Some("QueueShard"),
             crate::app_config::BUNDLED_QUEUES_KEY,
             2 + consumer_workers.len(),
+            false,
             |bindings| {
-                bindings.reborrow().get(0).set_name("SHARD");
+                let mut shard = bindings.reborrow().get(0);
+                shard.set_name("SHARD");
+                shard
+                    .init_durable_object_namespace()
+                    .set_class_name("QueueShard");
                 let consumers = queue_consumers_for_plan(&plan.queue_consumers)?;
                 let mut consumer_binding = bindings.reborrow().get(1);
                 consumer_binding.set_name("CONSUMERS");
@@ -808,6 +884,7 @@ fn write_app_bundled_services(
             None,
             "",
             plan.workflows.len() + 1,
+            plan.preserve_non_retryable_workflows,
             |bindings| {
                 for (index, (script, workflow)) in plan.workflows.iter().enumerate() {
                     let name = workflow
@@ -846,8 +923,13 @@ fn write_app_bundled_services(
             Some("Schedule"),
             crate::app_config::BUNDLED_CRON_KEY,
             2 + target_workers.len(),
+            false,
             |bindings| {
-                bindings.reborrow().get(0).set_name("SCHEDULE");
+                let mut schedule = bindings.reborrow().get(0);
+                schedule.set_name("SCHEDULE");
+                schedule
+                    .init_durable_object_namespace()
+                    .set_class_name("Schedule");
                 let mut crons = Map::new();
                 for (script, schedules) in &plan.crons {
                     crons.insert(script.clone(), serde_json::to_value(schedules).unwrap());
@@ -1081,6 +1163,7 @@ fn add_app_bundled_worker_service<F>(
     class: Option<&str>,
     key: &str,
     binding_count: usize,
+    preserve_non_retryable_workflows: bool,
     configure: F,
 ) -> Result<(), String>
 where
@@ -1096,11 +1179,13 @@ where
     module_config.set_name(format!("{module}.js"));
     module_config.set_bundled(format!("/workerd/{module}.js"));
     worker.reborrow().set_compatibility_date("2026-01-01");
-    let flags = if module == "cron" {
-        ["service_binding_extra_handlers"].as_slice()
-    } else {
-        [].as_slice()
-    };
+    let mut flags = Vec::new();
+    if matches!(module, "queues" | "cron") {
+        flags.push("service_binding_extra_handlers");
+    }
+    if module == "workflows" && preserve_non_retryable_workflows {
+        flags.push("workflows_preserve_non_retryable_error_message");
+    }
     let mut compatibility_flags = worker
         .reborrow()
         .init_compatibility_flags(flags.len() as u32);
@@ -1308,6 +1393,73 @@ fn empty_object() -> &'static Map<String, Value> {
     EMPTY.get_or_init(Map::new)
 }
 
+fn validate_worker_config(worker: &WorkerInput<'_>) -> Result<(), String> {
+    if worker.artifact.module.is_some() {
+        return Ok(());
+    }
+    let config = &worker.artifact.config;
+    for (field, used) in [
+        (
+            "vars",
+            config
+                .get("vars")
+                .is_some_and(|value| value.as_object().is_some_and(|vars| !vars.is_empty())),
+        ),
+        (
+            "durable_objects",
+            config.get("durable_objects").is_some_and(|value| {
+                value.get("bindings").is_some_and(|bindings| {
+                    bindings
+                        .as_array()
+                        .is_some_and(|bindings| !bindings.is_empty())
+                })
+            }),
+        ),
+        (
+            "kv_namespaces",
+            config.get("kv_namespaces").is_some_and(|value| {
+                value
+                    .as_array()
+                    .is_some_and(|bindings| !bindings.is_empty())
+            }),
+        ),
+        (
+            "triggers.crons",
+            config
+                .get("triggers")
+                .and_then(|value| value.get("crons"))
+                .is_some_and(|value| value.as_array().is_some_and(|crons| !crons.is_empty())),
+        ),
+        (
+            "queues",
+            config.get("queues").is_some_and(|value| {
+                value.as_object().is_some_and(|queues| {
+                    queues
+                        .values()
+                        .any(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+                })
+            }),
+        ),
+        (
+            "workflows",
+            config
+                .get("workflows")
+                .is_some_and(|value| value.as_array().is_some_and(|items| !items.is_empty())),
+        ),
+        (
+            "d1_databases",
+            config
+                .get("d1_databases")
+                .is_some_and(|value| value.as_array().is_some_and(|items| !items.is_empty())),
+        ),
+    ] {
+        if used {
+            return Err(format!("{field} needs a Worker, but there is no main"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_binding_names(artifact: &Artifact) -> Result<(), String> {
     let mut names = BTreeSet::new();
     for name in object(artifact.config.get("vars"), "vars")?.keys() {
@@ -1323,6 +1475,22 @@ fn validate_binding_names(artifact: &Artifact) -> Result<(), String> {
     }
     for binding in array(artifact.config.get("worker_loaders"), "worker_loaders")? {
         insert_binding_name(&mut names, binding, "worker_loaders")?;
+    }
+    for binding in array(artifact.config.get("kv_namespaces"), "kv_namespaces")? {
+        insert_binding_name(&mut names, binding, "kv_namespaces")?;
+    }
+    for binding in array(artifact.config.get("d1_databases"), "d1_databases")? {
+        insert_binding_name(&mut names, binding, "d1_databases")?;
+    }
+    let queues = artifact.config.get("queues");
+    for binding in array(
+        queues.and_then(|value| value.get("producers")),
+        "queues.producers",
+    )? {
+        insert_binding_name(&mut names, binding, "queues.producers")?;
+    }
+    for binding in array(artifact.config.get("workflows"), "workflows")? {
+        insert_binding_name(&mut names, binding, "workflows")?;
     }
     if let Some(assets) = artifact.config.get("assets") {
         let name = assets
@@ -1550,6 +1718,10 @@ mod tests {
             "workflows".into(),
             json!([{"binding":"FLOW_ONE","name":"flow-one","class_name":"FlowOne"}]),
         );
+        first.config.insert(
+            "compatibility_flags".into(),
+            json!(["workflows_preserve_non_retryable_error_message"]),
+        );
         first
             .config
             .insert("triggers".into(), json!({"crons":["*/5 * * * *"]}));
@@ -1565,6 +1737,10 @@ mod tests {
         second.config.insert(
             "workflows".into(),
             json!([{"binding":"FLOW_TWO","name":"flow-two","class_name":"FlowTwo"}]),
+        );
+        second.config.insert(
+            "compatibility_flags".into(),
+            json!(["workflows_preserve_non_retryable_error_message"]),
         );
         second
             .config
@@ -1631,6 +1807,112 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|flag| flag.unwrap().to_str().unwrap() == "service_binding_extra_handlers")
+        );
+        let bundles = [
+            (D1_SERVICE, "D1Database"),
+            (QUEUES_SERVICE, "QueueShard"),
+            (CRON_SERVICE, "Schedule"),
+        ];
+        for (service_name, class_name) in bundles {
+            let service = services
+                .iter()
+                .find(|service| service.get_name().unwrap().to_string().unwrap() == service_name)
+                .unwrap();
+            let worker = match service.which().unwrap() {
+                crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
+                _ => panic!("expected bundled service Worker"),
+            };
+            let binding = worker.get_bindings().unwrap().get(0);
+            let namespace = match binding.which().unwrap() {
+                crate::workerd_capnp::worker::binding::Which::DurableObjectNamespace(namespace) => {
+                    namespace.unwrap()
+                }
+                _ => panic!("{service_name} DO binding is not initialized"),
+            };
+            assert_eq!(namespace.get_class_name().unwrap(), class_name);
+        }
+        let workflows = services
+            .iter()
+            .find(|service| service.get_name().unwrap().to_string().unwrap() == WORKFLOWS_SERVICE)
+            .unwrap();
+        let workflows = match workflows.which().unwrap() {
+            crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
+            _ => panic!("expected bundled Workflows Worker"),
+        };
+        assert!(
+            workflows
+                .get_compatibility_flags()
+                .unwrap()
+                .iter()
+                .any(|flag| {
+                    flag.unwrap().to_str().unwrap()
+                        == "workflows_preserve_non_retryable_error_message"
+                })
+        );
+    }
+
+    #[test]
+    fn durable_objects_use_writable_cluster_disk_storage() {
+        let mut worker_artifact = artifact();
+        worker_artifact.config.insert(
+            "durable_objects".into(),
+            json!({"bindings":[{"name":"COUNTER","class_name":"Counter"}]}),
+        );
+        let worker = WorkerInput {
+            script: "shop",
+            artifact: &worker_artifact,
+        };
+        let encoded = encode_app_config_with_runtime(
+            &AppConfigInput {
+                workers: std::slice::from_ref(&worker),
+                assets_root: Path::new("/assets"),
+                secret_vars: &BTreeSet::new(),
+                held_class_keys: &ClassKeys::default(),
+                requested_classes: &[RequestedClass {
+                    id: ClassId::new("shop", "Counter"),
+                    renamed_from: None,
+                }],
+            },
+            &SocketBindings::default(),
+            &ClusterSettings {
+                storage_root: PathBuf::from("/instance/apps/shop"),
+                ..ClusterSettings::default()
+            },
+        )
+        .unwrap();
+        let reader =
+            capnp::serialize::read_message(encoded.bytes.as_slice(), ReaderOptions::new()).unwrap();
+        let config = reader
+            .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+            .unwrap();
+        let services = config.get_services().unwrap();
+        let user = match services.get(0).which().unwrap() {
+            crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
+            _ => panic!("expected Worker service"),
+        };
+        let storage = match user.get_durable_object_storage().which().unwrap() {
+            crate::workerd_capnp::worker::durable_object_storage::Which::LocalDisk(service) => {
+                service.unwrap()
+            }
+            _ => panic!("expected Cluster-backed localDisk storage"),
+        };
+        assert_eq!(storage, DO_STORAGE_SERVICE);
+        let disk = services
+            .iter()
+            .find(|service| service.get_name().unwrap().to_string().unwrap() == DO_STORAGE_SERVICE)
+            .unwrap();
+        let disk = match disk.which().unwrap() {
+            crate::workerd_capnp::service::Which::Disk(disk) => disk.unwrap(),
+            _ => panic!("expected DO storage DiskDirectory"),
+        };
+        assert_eq!(
+            disk.get_path().unwrap(),
+            "/instance/apps/shop/durable-objects"
+        );
+        assert!(disk.get_writable());
+        assert!(
+            config.get_cluster().is_ok(),
+            "Config must retain cluster storage authority"
         );
     }
 
@@ -2118,5 +2400,119 @@ mod tests {
             };
             assert!(encode_app_config(&input).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_bundled_bindings_on_asset_only_workers() {
+        let artifact: Artifact = serde_json::from_value(json!({
+            "config": {
+                "compatibility_date":"2026-01-01",
+                "kv_namespaces":[{"binding":"CACHE","id":"cache"}],
+                "assets":{"binding":"ASSETS"}
+            },
+            "assets": []
+        }))
+        .unwrap();
+        let worker = WorkerInput {
+            script: "site",
+            artifact: &artifact,
+        };
+        let error = encode_app_config(&AppConfigInput {
+            workers: &[worker],
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+            held_class_keys: &ClassKeys::default(),
+            requested_classes: &[],
+        })
+        .unwrap_err();
+        assert!(error.contains("kv_namespaces needs a Worker"), "{error}");
+    }
+
+    #[test]
+    fn rejects_duplicate_names_for_bundled_worker_bindings() {
+        let mut artifact = artifact();
+        artifact
+            .config
+            .insert("vars".into(), json!({"CACHE":"value"}));
+        artifact.config.insert(
+            "kv_namespaces".into(),
+            json!([{"binding":"CACHE","id":"cache"}]),
+        );
+        let worker = WorkerInput {
+            script: "shop",
+            artifact: &artifact,
+        };
+        let error = encode_app_config(&AppConfigInput {
+            workers: &[worker],
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+            held_class_keys: &ClassKeys::default(),
+            requested_classes: &[],
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("CACHE") && error.contains("duplicated"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_workflow_inputs_and_mixed_error_modes() {
+        for field in ["script_name", "schedules"] {
+            let mut artifact = artifact();
+            artifact.config.insert(
+                "workflows".into(),
+                json!([{"binding":"FLOW","name":"flow","class_name":"Flow",(field):"other"}]),
+            );
+            let worker = WorkerInput {
+                script: "shop",
+                artifact: &artifact,
+            };
+            let error = encode_app_config(&AppConfigInput {
+                workers: &[worker],
+                assets_root: Path::new("/assets"),
+                secret_vars: &BTreeSet::new(),
+                held_class_keys: &ClassKeys::default(),
+                requested_classes: &[],
+            })
+            .unwrap_err();
+            assert!(error.contains("not supported"), "{field}: {error}");
+        }
+
+        let mut old_mode = artifact();
+        old_mode.config.insert(
+            "workflows".into(),
+            json!([{"binding":"FLOW_OLD","name":"old-flow","class_name":"OldFlow"}]),
+        );
+        let mut preserve_mode = artifact();
+        preserve_mode
+            .config
+            .insert("compatibility_date".into(), json!("2026-06-01"));
+        preserve_mode.config.insert(
+            "workflows".into(),
+            json!([{"binding":"FLOW_NEW","name":"new-flow","class_name":"NewFlow"}]),
+        );
+        let workers = [
+            WorkerInput {
+                script: "old",
+                artifact: &old_mode,
+            },
+            WorkerInput {
+                script: "new",
+                artifact: &preserve_mode,
+            },
+        ];
+        let error = encode_app_config(&AppConfigInput {
+            workers: &workers,
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+            held_class_keys: &ClassKeys::default(),
+            requested_classes: &[],
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("agree on NonRetryableError compatibility mode"),
+            "{error}"
+        );
     }
 }

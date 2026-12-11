@@ -581,60 +581,120 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn compile_cluster_fixture(
-        config_path: &Path,
+    fn app_config_fixture(
         bucket: &str,
         app: &str,
         endpoint: &str,
         region: &str,
         credentials: &CredentialsFile,
+        storage_root: &Path,
     ) -> Vec<u8> {
-        use std::process::Command as StdCommand;
+        use crate::app_config::{ClassId, ClassKeys, RequestedClass};
+        use crate::artifact::Artifact;
+        use crate::workerd::config::{
+            AppConfigInput, ClusterSettings, SocketBindings, WorkerInput,
+            encode_app_config_with_runtime,
+        };
+        use serde_json::json;
+        use std::collections::BTreeSet;
 
-        let source = format!(
-            r#"
-using Workerd = import "/workerd/workerd.capnp";
-const config : Workerd.Config = (
-  services = [
-    (name = "main", worker = (
-      modules = [(name = "main", esModule = "export class Counter {{ constructor(ctx) {{ this.ctx = ctx; }} async fetch() {{ const n = ((await this.ctx.storage.get('n')) ?? 0) + 1; await this.ctx.storage.put('n', n); return new Response(String(n)); }} }}; export default {{ async fetch(request, env) {{ if (new URL(request.url).pathname === '/counter') return env.COUNTER.get(env.COUNTER.idFromName('smoke')).fetch(request); return new Response('launcher-ok'); }} }}")],
-      compatibilityDate = "2024-01-01",
-      bindings = [(name = "COUNTER", durableObjectNamespace = "Counter")],
-      durableObjectNamespaces = [(className = "Counter", uniqueKey = "counter-fixture-v1")],
-      durableObjectStorage = (localDisk = "do-storage"),
-    )),
-    (name = "do-storage", disk = (path = ".", writable = true)),
-  ],
-  sockets = [
-    (name = "public", address = "127.0.0.1:0", http = (), service = "main"),
-    (name = "operator", address = "unix:/tmp/operator.sock", http = (), service = "main"),
-  ],
-  cluster = (
-    bucket = "s3://{}/{app}",
-    bucketOptions = ["aws_endpoint={}", "aws_region={}", "aws_credentials_file={}"],
-    address = "127.0.0.1:0",
-    key = "launcher-fixture-cluster-secret-32-bytes",
-    stopTimeoutMs = 2000,
-  ),
-);
-"#,
-            bucket,
-            endpoint,
-            region,
-            credentials.path().display()
-        );
-        fs::write(config_path, source).unwrap();
-        let compiled = StdCommand::new("timeout")
-            .args(["-k", "5s", "30s", "workerd", "compile", "--config-only"])
-            .arg(config_path)
-            .output()
-            .expect("pinned workerd is on PATH");
-        assert!(
-            compiled.status.success(),
-            "workerd compile failed: {}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
-        compiled.stdout
+        let main: Artifact = serde_json::from_value(json!({
+            "module": {"name":"main.js", "content": r#"
+import { WorkflowEntrypoint } from 'cloudflare:workers';
+export class Counter {
+  constructor(ctx) { this.ctx = ctx; }
+  async fetch() { const n = ((await this.ctx.storage.get('n')) ?? 0) + 1; await this.ctx.storage.put('n', n); return new Response(String(n)); }
+}
+export class Flow extends WorkflowEntrypoint {
+  async run() { await this.env.CACHE.put('workflow', 'ok'); return 'ok'; }
+}
+export default {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    if (path === '/counter') return env.COUNTER.get(env.COUNTER.idFromName('smoke')).fetch(request);
+    if (path === '/kv-large') { const value = 'x'.repeat(70000); await env.CACHE.put('large', value); return new Response(String((await env.CACHE.get('large')).length)); }
+    if (path === '/shared') { await env.CACHE.put('shared', 'shared-ok'); return env.COMPANION.fetch('https://companion/read'); }
+    if (path === '/d1') { await env.DB.exec('CREATE TABLE IF NOT EXISTS smoke (n INTEGER)'); await env.DB.exec('INSERT INTO smoke VALUES (1)'); const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM smoke').first(); return new Response(String(row.n)); }
+    if (path === '/queue') { await env.QUEUE.send('queue-ok'); for (let i = 0; i < 100; i++) { const value = await env.CACHE.get('queue'); if (value) return new Response(value); await new Promise(resolve => setTimeout(resolve, 10)); } return new Response('queue-timeout', { status: 500 }); }
+    if (path === '/workflow') { await env.FLOW.create({ id: 'fixture-workflow', params: {} }); for (let i = 0; i < 100; i++) { const value = await env.CACHE.get('workflow'); if (value) return new Response(value); await new Promise(resolve => setTimeout(resolve, 10)); } return new Response('workflow-timeout', { status: 500 }); }
+    if (path === '/cron') return new Response((await env.CACHE.get('cron')) ?? 'pending');
+    return new Response('launcher-ok');
+  },
+  async scheduled(_event, env) { await env.CACHE.put('cron', 'cron-ok'); },
+};
+"#},
+            "config": {
+                "compatibility_date":"2026-09-01",
+                "durable_objects":{"bindings":[{"name":"COUNTER","class_name":"Counter"}]},
+                "kv_namespaces":[{"binding":"CACHE","id":"shared-namespace"}],
+                "d1_databases":[{"binding":"DB","database_id":"fixture-database"}],
+                "queues":{"producers":[{"binding":"QUEUE","queue":"fixture-queue"}]},
+                "workflows":[{"binding":"FLOW","name":"fixture-flow","class_name":"Flow"}],
+                "triggers":{"crons":["* * * * *"]},
+                "services":[{"binding":"COMPANION","service":"companion"}]
+            }
+        })).unwrap();
+        let companion: Artifact = serde_json::from_value(json!({
+            "module": {"name":"companion.js", "content": r#"
+export default {
+  async fetch(request, env) { return new Response(await env.CACHE.get('shared') ?? 'missing'); },
+  async queue(batch, env) { for (const message of batch.messages) await env.CACHE.put('queue', message.body); },
+};
+"#},
+            "config": {
+                "compatibility_date":"2026-09-01",
+                "kv_namespaces":[{"binding":"CACHE","id":"shared-namespace"}],
+                "queues":{"consumers":[{"queue":"fixture-queue","max_batch_size":1}]}
+            }
+        })).unwrap();
+        let workers = [
+            WorkerInput {
+                script: app,
+                artifact: &main,
+            },
+            WorkerInput {
+                script: "companion",
+                artifact: &companion,
+            },
+        ];
+        let classes = [RequestedClass {
+            id: ClassId::new(app, "Counter"),
+            renamed_from: None,
+        }];
+        encode_app_config_with_runtime(
+            &AppConfigInput {
+                workers: &workers,
+                assets_root: storage_root,
+                secret_vars: &BTreeSet::new(),
+                held_class_keys: &ClassKeys::default(),
+                requested_classes: &classes,
+            },
+            &SocketBindings {
+                public_name: "public".into(),
+                public_service: app.into(),
+                operator_name: "operator".into(),
+                operator_service: app.into(),
+            },
+            &ClusterSettings {
+                bucket: format!("s3://{bucket}/{app}"),
+                bucket_options: vec![
+                    format!("aws_endpoint={endpoint}"),
+                    format!("aws_region={region}"),
+                    format!("aws_credentials_file={}", credentials.path().display()),
+                ],
+                key: "launcher-fixture-cluster-secret-at-least-32-bytes".into(),
+                storage_root: storage_root.into(),
+            },
+        )
+        .expect("encode real App Config")
+        .bytes
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_bundle_storage_dirs(root: &Path) {
+        for path in ["durable-objects", "kv", "d1", "queues", "workflows", "cron"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -672,9 +732,25 @@ const config : Workerd.Config = (
     }
 
     #[cfg(target_os = "linux")]
+    async fn fixture_wait_http(address: SocketAddr, path: &str, expected: &str) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let response = fixture_get(address, path);
+            if response.contains(expected) {
+                return response;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "GET {path} did not return {expected:?}: {response}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires live SeaweedFS and pinned workerd; run explicitly in the Linux test shard"]
-    async fn actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster() {
+    async fn generated_app_config_runs_worker_durable_objects_and_bundled_services() {
         use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixStream as StdUnixStream;
         let access_key = std::env::var("ORGANISM_TEST_S3_ACCESS_KEY_ID")
@@ -708,9 +784,9 @@ const config : Workerd.Config = (
         let app = format!("app-{}", std::process::id());
         let data_dir = dir.path().join("node");
         let credentials = CredentialsFile::new(&data_dir, &access_key, &secret_key, None).unwrap();
-        let config_path = dir.path().join("fixture.capnp");
+        create_bundle_storage_dirs(&data_dir);
         let compiled =
-            compile_cluster_fixture(&config_path, bucket, &app, &endpoint, &region, &credentials);
+            app_config_fixture(bucket, &app, &endpoint, &region, &credentials, &data_dir);
 
         let (first_port, last_port) = std::env::var("ORGANISM_TEST_PORT_RANGE")
             .map(|range| {
@@ -778,11 +854,34 @@ const config : Workerd.Config = (
         let response = fixture_get(public_addr, "/");
         assert!(response.contains("launcher-ok"), "{response}");
         let counter = fixture_get(public_addr, "/counter");
-        assert!(counter.contains("200 OK"), "{counter}");
         assert!(
-            counter.contains("\r\n\r\n1") || counter.contains("\r\n1\r\n"),
+            counter.contains("200 OK") && counter.contains("\r\n\r\n1"),
             "{counter}"
         );
+        let large_kv = fixture_get(public_addr, "/kv-large");
+        assert!(
+            large_kv.contains("200 OK") && large_kv.contains("\r\n\r\n70000"),
+            "{large_kv}"
+        );
+        let shared = fixture_get(public_addr, "/shared");
+        assert!(shared.contains("shared-ok"), "cross-Worker KV: {shared}");
+        let d1 = fixture_get(public_addr, "/d1");
+        assert!(
+            d1.contains("200 OK") && d1.contains("\r\n\r\n1"),
+            "D1: {d1}"
+        );
+        let queue = fixture_get(public_addr, "/queue");
+        assert!(
+            queue.contains("200 OK") && queue.contains("queue-ok"),
+            "Queue delivery: {queue}"
+        );
+        let workflow = fixture_get(public_addr, "/workflow");
+        assert!(
+            workflow.contains("200 OK") && workflow.contains("\r\n\r\nok"),
+            "Workflow execution: {workflow}"
+        );
+        let cron = fixture_wait_http(public_addr, "/cron", "cron-ok").await;
+        assert!(cron.contains("200 OK"), "Cron scheduled callback: {cron}");
         let mut unix = StdUnixStream::connect(operator_path).unwrap();
         unix.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         unix.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -797,13 +896,14 @@ const config : Workerd.Config = (
         let restarted_data_dir = dir.path().join("node-restarted");
         let restarted_credentials =
             CredentialsFile::new(&restarted_data_dir, &access_key, &secret_key, None).unwrap();
-        let restarted_config = compile_cluster_fixture(
-            &config_path,
+        create_bundle_storage_dirs(&restarted_data_dir);
+        let restarted_config = app_config_fixture(
             bucket,
             &app,
             &endpoint,
             &region,
             &restarted_credentials,
+            &restarted_data_dir,
         );
         let restarted_sockets = InstanceSockets::bind(
             public_addr,
@@ -832,10 +932,19 @@ const config : Workerd.Config = (
         let greeting = fixture_get(public_addr, "/");
         assert!(greeting.contains("launcher-ok"), "{greeting}");
         let counter = fixture_get(public_addr, "/counter");
-        assert!(counter.contains("200 OK"), "{counter}");
         assert!(
-            counter.contains("\r\n\r\n2") || counter.contains("\r\n2\r\n"),
+            counter.contains("200 OK") && counter.contains("\r\n\r\n2"),
             "{counter}"
+        );
+        let large_kv = fixture_get(public_addr, "/kv-large");
+        assert!(
+            large_kv.contains("70000"),
+            "KV BLOBS after restart: {large_kv}"
+        );
+        let d1 = fixture_get(public_addr, "/d1");
+        assert!(
+            d1.contains("200 OK") && d1.contains("\r\n\r\n2"),
+            "D1 after restart: {d1}"
         );
         assert!(restarted.stop().await.unwrap().success());
 
