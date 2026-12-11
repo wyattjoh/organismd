@@ -627,7 +627,7 @@ export default {
                 "compatibility_date":"2026-09-01",
                 "durable_objects":{"bindings":[{"name":"COUNTER","class_name":"Counter"}]},
                 "kv_namespaces":[{"binding":"CACHE","id":"shared-namespace"}],
-                "d1_databases":[{"binding":"DB","database_id":"fixture-database"}],
+                "d1_databases":[{"binding":"DB","database_id":"fixture-database","database_name":"fixture-database"}],
                 "queues":{"producers":[{"binding":"QUEUE","queue":"fixture-queue"}]},
                 "workflows":[{"binding":"FLOW","name":"fixture-flow","class_name":"Flow"}],
                 "triggers":{"crons":["* * * * *"]},
