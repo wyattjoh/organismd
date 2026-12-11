@@ -38,6 +38,8 @@ struct Held {
     first_only: Arc<AtomicBool>,
     /// Matching requests to let through before applying the rule.
     skip: Arc<AtomicUsize>,
+    /// Matching requests seen since the rule was last configured.
+    matched: Arc<AtomicUsize>,
     /// A synthetic response to send instead of the default 403.
     reply: Arc<Mutex<Option<String>>>,
     /// How many requests are being held right now.
@@ -192,6 +194,7 @@ impl Proxy {
     pub fn refuse_matching(&self, needle: Option<&str>) {
         self.refused.first_only.store(false, Ordering::SeqCst);
         self.refused.skip.store(0, Ordering::SeqCst);
+        self.refused.matched.store(0, Ordering::SeqCst);
         *self.refused.reply.lock().unwrap() = None;
         *self.refused.needle.lock().unwrap() = needle.map(|needle| needle.as_bytes().to_vec());
     }
@@ -200,6 +203,7 @@ impl Proxy {
     pub fn refuse_after_matching(&self, needle: &str, skip: usize) {
         self.refused.first_only.store(true, Ordering::SeqCst);
         self.refused.skip.store(skip, Ordering::SeqCst);
+        self.refused.matched.store(0, Ordering::SeqCst);
         *self.refused.reply.lock().unwrap() = None;
         *self.refused.needle.lock().unwrap() = Some(needle.as_bytes().to_vec());
     }
@@ -214,6 +218,11 @@ impl Proxy {
     /// Refuses one matching request and permits the following repair write.
     pub fn refuse_first_matching(&self, needle: &str) {
         self.refuse_after_matching(needle, 0);
+    }
+
+    /// Matching requests observed by the current refusal/reply rule.
+    pub fn refused_matches(&self) -> usize {
+        self.refused.matched.load(Ordering::SeqCst)
     }
 }
 
@@ -394,11 +403,15 @@ fn pump(
 }
 
 fn matches(held: &Held, chunk: &[u8]) -> bool {
-    held.needle.lock().unwrap().as_ref().is_some_and(|needle| {
+    let matched = held.needle.lock().unwrap().as_ref().is_some_and(|needle| {
         chunk
             .windows(needle.len())
             .any(|window| window == needle.as_slice())
-    })
+    });
+    if matched {
+        held.matched.fetch_add(1, Ordering::SeqCst);
+    }
+    matched
 }
 
 fn wait_while_stalled(stalled: &AtomicBool) {

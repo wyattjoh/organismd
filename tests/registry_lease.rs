@@ -348,6 +348,7 @@ fn stale_listing_after_a_delete_fails_instead_of_looping_or_finishing() {
     let stale_listing = format!("/{}?list-type=2&prefix=shop%2F HTTP/1.1", bucket.name);
     proxy.reply_after_matching(&stale_listing, 1, stale_page);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(proxy.refused_matches(), 2, "{response}\n{}", daemon.logs());
     assert_eq!(status, 500, "{response}\n{}", daemon.logs());
     assert!(
         response.to_string().contains("did not advance"),
