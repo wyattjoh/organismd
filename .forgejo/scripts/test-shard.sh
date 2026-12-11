@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs one shard of the full suite inside `devenv shell`, with MinIO already
+# Runs one shard of the full suite inside `devenv shell`, with SeaweedFS already
 # up. The integration tests run one at a time (RUST_TEST_THREADS=1), so CI
 # splits them across parallel jobs instead. A pull request's run can be
 # narrowed to the files it changes by changed-scope.sh, which sets the
@@ -137,7 +137,7 @@ run_stacks() {
   ORGANISM_STACK_TESTS=$files cargo test --test alchemy_stacks -- --nocapture
 }
 
-# The formatting and package checks, which need neither MinIO nor a build.
+# The formatting and package checks, which need neither SeaweedFS nor a build.
 checks() {
   cargo fmt --check
   bash .forgejo/scripts/changed-scope-test.sh
@@ -153,11 +153,11 @@ checks() {
   bun run --cwd packages/console build
 }
 
-wait_for_minio() {
+wait_for_seaweedfs() {
   local deadline=$((SECONDS + 60))
-  until curl -sf "http://127.0.0.1:${MINIO_PORT}/minio/health/live" > /dev/null; do
+  until curl -sS --max-time 2 -o /dev/null "$ORGANISM_TEST_S3_ENDPOINT/"; do
     if ((SECONDS >= deadline)); then
-      echo "MinIO did not become ready on port ${MINIO_PORT} within 60s" >&2
+      echo "SeaweedFS did not become ready at $ORGANISM_TEST_S3_ENDPOINT within 60s" >&2
       return 1
     fi
     sleep 1
@@ -166,7 +166,7 @@ wait_for_minio() {
 
 main() {
   local shard=$1
-  wait_for_minio
+  wait_for_seaweedfs
   case "$shard" in
     rust-1)
       local tests

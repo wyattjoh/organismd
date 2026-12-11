@@ -35,7 +35,7 @@ pub struct DaemonConfig {
     pub socket_dir_mode: u32,
     /// The Bucket lease's TTL; unset keeps organismd's default.
     pub lease_ttl_seconds: Option<u64>,
-    /// The bucket endpoint, such as a [`super::Proxy`]'s; unset means MinIO.
+    /// The bucket endpoint, such as a [`super::Proxy`]'s; unset means SeaweedFS.
     pub endpoint: Option<String>,
     /// Also serve the API on a loopback TCP port, requiring this bearer token.
     pub api_token: Option<String>,
@@ -259,8 +259,8 @@ impl Harness {
         }
         let mut body = json!({
             "bucket": bucket.name,
-            "endpoint": config.endpoint.as_ref().unwrap_or(&self.minio.endpoint),
-            "region": self.minio.region,
+            "endpoint": config.endpoint.as_ref().unwrap_or(&self.store.endpoint),
+            "region": self.store.region,
             "dataDir": config.data_dir.clone().unwrap_or_else(|| dir.join("data")),
             "api": api,
             "celld": { "version": config.celld_version },
@@ -339,8 +339,8 @@ impl Harness {
         command
             .args(["daemon", "--config"])
             .arg(&path)
-            .env("AWS_ACCESS_KEY_ID", &self.minio.access_key)
-            .env("AWS_SECRET_ACCESS_KEY", &self.minio.secret_key)
+            .env("AWS_ACCESS_KEY_ID", &self.store.access_key)
+            .env("AWS_SECRET_ACCESS_KEY", &self.store.secret_key)
             .env_remove("ORGANISM_API_TOKEN")
             .env_remove("ORGANISM_SECRETS_IDENTITY")
             .env_remove("ORGANISM_TAILSCALE_CLIENT_SECRET")

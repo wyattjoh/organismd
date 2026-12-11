@@ -1,4 +1,4 @@
-//! A TCP proxy in front of MinIO that a test can stall, so every storage
+//! A TCP proxy in front of SeaweedFS that a test can stall, so every storage
 //! request made through it hangs, as against an unresponsive bucket.
 
 use std::io::{Read, Write};
@@ -11,14 +11,14 @@ use std::time::Duration;
 use super::Harness;
 
 pub struct Proxy {
-    /// The endpoint to give organismd instead of MinIO's.
+    /// The endpoint to give organismd instead of SeaweedFS's.
     pub endpoint: String,
     stalled: Arc<AtomicBool>,
     /// Holds only the requests that mention these bytes, such as one key.
     held: Held,
     /// Answers the requests that mention these bytes with a 403.
     refused: Held,
-    /// Holds a response after its matching request reached MinIO.
+    /// Holds a response after its matching request reached SeaweedFS.
     response: Held,
     /// Optional response delay and request count for storage-latency benchmarks.
     metrics: Arc<Metrics>,
@@ -44,23 +44,23 @@ struct Held {
     holding: Arc<AtomicUsize>,
     /// Counts releases; a held request waits for the next.
     released: Arc<AtomicUsize>,
-    /// Sends held requests on to MinIO once released, instead of dropping
+    /// Sends held requests on to SeaweedFS once released, instead of dropping
     /// them.
     forward: Arc<AtomicBool>,
-    /// Responses received from MinIO for requests forwarded after a hold.
+    /// Responses received from SeaweedFS for requests forwarded after a hold.
     answered: Arc<AtomicUsize>,
 }
 
 impl Harness {
-    /// Starts a proxy to MinIO that forwards until stalled.
+    /// Starts a proxy to SeaweedFS that forwards until stalled.
     pub fn proxy(&self) -> Proxy {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the proxy");
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let upstream = self
-            .minio
+            .store
             .endpoint
             .strip_prefix("http://")
-            .expect("MinIO serves plain HTTP")
+            .expect("SeaweedFS serves plain HTTP")
             .to_string();
         let stalled = Arc::new(AtomicBool::new(false));
         let held = Held::default();
@@ -118,7 +118,7 @@ impl Proxy {
         self.metrics.responses.load(Ordering::SeqCst)
     }
 
-    /// Holds every request from now on. Nothing held ever reaches MinIO:
+    /// Holds every request from now on. Nothing held ever reaches SeaweedFS:
     /// once resumed, the connections that carried held requests are closed.
     pub fn stall(&self) {
         self.stalled.store(true, Ordering::SeqCst);
@@ -148,13 +148,13 @@ impl Proxy {
     }
 
     /// Stops holding, and drops every held request without it reaching
-    /// MinIO.
+    /// SeaweedFS.
     pub fn release_held(&self) {
         *self.held.needle.lock().unwrap() = None;
         self.held.released.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Stops holding, and sends every held request on to MinIO late, as a
+    /// Stops holding, and sends every held request on to SeaweedFS late, as a
     /// request the client gave up on can still arrive.
     pub fn forward_held(&self) {
         self.held.forward.store(true, Ordering::SeqCst);
@@ -166,7 +166,7 @@ impl Proxy {
         self.held.holding.load(Ordering::SeqCst) > 0
     }
 
-    /// Holds the first reply to a request mentioning `needle`, after MinIO
+    /// Holds the first reply to a request mentioning `needle`, after SeaweedFS
     /// processes the request. Dropping it simulates a committed write whose
     /// caller cannot know whether it landed.
     pub fn hold_first_response_matching(&self, needle: &str) {
@@ -274,7 +274,7 @@ fn relay(
 /// is dropped and both connections closed once the stall ends.
 /// A request chunk that matches `held` is dropped the same way once the hold
 /// is released, or sent on if it is forwarded, leaving the connection open
-/// for MinIO to answer even if the client has gone.
+/// for SeaweedFS to answer even if the client has gone.
 fn pump(
     mut from: TcpStream,
     mut to: TcpStream,
@@ -306,7 +306,7 @@ fn pump(
             metrics.requests.fetch_add(1, Ordering::SeqCst);
         }
         // Count/delay every HTTP response, not just the first response on a
-        // keep-alive TCP connection. MinIO and object_store use HTTP/1.1.
+        // keep-alive TCP connection. SeaweedFS and object_store use HTTP/1.1.
         if requests.is_none() && buffer[..read].starts_with(b"HTTP/1.") {
             metrics.responses.fetch_add(1, Ordering::SeqCst);
             let delay = metrics.delay_ms.load(Ordering::SeqCst);
@@ -384,7 +384,7 @@ fn pump(
             break;
         }
     }
-    // The other direction closes both once MinIO has answered.
+    // The other direction closes both once SeaweedFS has answered.
     if forwarded {
         return;
     }

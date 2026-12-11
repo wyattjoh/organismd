@@ -36,11 +36,11 @@ impl Harness {
             .arg("deploy")
             .arg(project.path())
             .args(["--bucket", &format!("{}/{app}", bucket.name)])
-            .args(["--endpoint", &self.minio.endpoint])
-            .args(["--region", &self.minio.region])
+            .args(["--endpoint", &self.store.endpoint])
+            .args(["--region", &self.store.region])
             .arg("--json")
-            .env("AWS_ACCESS_KEY_ID", &self.minio.access_key)
-            .env("AWS_SECRET_ACCESS_KEY", &self.minio.secret_key)
+            .env("AWS_ACCESS_KEY_ID", &self.store.access_key)
+            .env("AWS_SECRET_ACCESS_KEY", &self.store.secret_key)
             .output()
             .unwrap();
         assert!(deployed.status.success(), "celld deploy: {deployed:?}");

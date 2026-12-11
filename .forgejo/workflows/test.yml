@@ -118,7 +118,7 @@ jobs:
               : "ABI $abi; tests run sandboxed";
             print STDOUT "Landlock: $line\n";'
 
-      # Run the shard directly against MinIO instead of through `devenv test`,
+      # Run the shard directly against SeaweedFS instead of through `devenv test`,
       # which would repeat the checks in every shard.
       - name: Test ${{ matrix.shard }}
         if: ${{ steps.scope.outputs.run != 'false' }}
@@ -140,10 +140,10 @@ jobs:
           ORGANISM_SCOPE_CHECKS_ONLY: ${{ steps.scope.outputs.checks_only == 'true' && '1' || '0' }}
         run: |
           # Build the shell first: on a cold store that alone outlasts the
-          # timeout on starting MinIO.
+          # timeout on starting SeaweedFS.
           devenv shell -- true
           timeout 2m devenv up -d
-          trap 'timeout 2m devenv down || echo "MinIO cleanup failed" >&2' EXIT
+          trap 'timeout 2m devenv down || echo "SeaweedFS cleanup failed" >&2' EXIT
           devenv shell -- bash .forgejo/scripts/test-shard.sh ${{ matrix.shard }}
 
       # Every job restores this store; see the devenv action. One shard saves
@@ -217,7 +217,7 @@ jobs:
           RUST_TEST_THREADS: "1"
         run: |
           timeout 2m devenv up -d
-          trap 'timeout 2m devenv down || echo "MinIO cleanup failed" >&2' EXIT
+          trap 'timeout 2m devenv down || echo "SeaweedFS cleanup failed" >&2' EXIT
           timeout 60m devenv shell -- bash -ec '
             timeout 15s docker info --format "{{.ServerVersion}}"
             source .forgejo/scripts/container-probe.sh

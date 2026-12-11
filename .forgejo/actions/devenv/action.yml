@@ -27,11 +27,11 @@ runs:
         extra-trusted-public-keys = devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
         EOF
 
-    # Restore the whole store with Nix and devenv installed, so a job neither
-    # downloads the devenv shell's closure nor builds MinIO, which nixpkgs
-    # flags insecure and so has no binary cache entry. Only one test shard saves
-    # it, once its shell is built (see test.yml): a post-job save would also
-    # run for a cancelled job and store a store without the shell.
+    # Restore the whole store with Nix and devenv installed before evaluating
+    # the shell, so shards can reuse its dependencies and the SeaweedFS package.
+    # Only one test shard saves it, once its shell is built (see test.yml): a
+    # post-job save would also run for a cancelled job and store a cache without
+    # the shell.
     - name: Restore Nix store
       id: nix-store
       uses: actions/cache/restore@v6

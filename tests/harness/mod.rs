@@ -1,9 +1,7 @@
 //! Integration harness shared by every organismd API test.
 //!
 //! Tests run inside `devenv test` (or `devenv shell` with `devenv up`), which
-//! puts the pinned celld and the MinIO client on PATH and runs MinIO as a
-//! service. MinIO is not a celld-qualified backend: record behavior that
-//! differs from qualified backends as a known gap rather than working around it.
+//! provides the pinned celld and a disposable SeaweedFS S3 service.
 
 // Each integration test binary compiles this module separately and uses only
 // part of it.
@@ -15,6 +13,7 @@ mod ndjson;
 mod process;
 mod proxy;
 mod public;
+mod store;
 mod tailscale;
 mod workers;
 
@@ -42,7 +41,7 @@ pub use workers::{counter, greeter};
 use std::env;
 use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,14 +49,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// The celld version organismd is pinned to.
 pub const CELLD_VERSION: &str = "0.6.3";
 
-/// The `mc` alias the harness defines for the devenv MinIO service.
-const MC_ALIAS: &str = "local";
-
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Connection details for the devenv MinIO service.
+/// Connection details for the devenv SeaweedFS S3 service.
 #[derive(Clone, Debug)]
-pub struct Minio {
+pub struct TestStore {
     pub endpoint: String,
     pub access_key: String,
     pub secret_key: String,
@@ -65,7 +61,7 @@ pub struct Minio {
 }
 
 pub struct Harness {
-    pub minio: Minio,
+    pub store: TestStore,
     /// The test's name: libtest names each test's thread after it.
     name: String,
     started: Instant,
@@ -84,18 +80,18 @@ impl Harness {
             .unwrap_or(2048)
     }
 
-    /// Connects to the devenv MinIO service and waits until it serves requests.
+    /// Connects to the devenv SeaweedFS S3 service and waits until it serves requests.
     pub fn start() -> Self {
         let started = Instant::now();
-        let minio = Minio {
-            endpoint: format!("http://127.0.0.1:{}", require_env("MINIO_PORT")),
-            access_key: require_env("MINIO_ROOT_USER"),
-            secret_key: require_env("MINIO_ROOT_PASSWORD"),
-            region: require_env("MINIO_REGION"),
+        let store = TestStore {
+            endpoint: require_env("ORGANISM_TEST_S3_ENDPOINT"),
+            access_key: require_env("ORGANISM_TEST_S3_ACCESS_KEY_ID"),
+            secret_key: require_env("ORGANISM_TEST_S3_SECRET_ACCESS_KEY"),
+            region: require_env("ORGANISM_TEST_S3_REGION"),
         };
-        wait_for_minio();
+        wait_for_seaweedfs(&store.endpoint);
         Self {
-            minio,
+            store,
             name: thread::current().name().unwrap_or_default().to_string(),
             started,
         }
@@ -105,8 +101,7 @@ impl Harness {
     /// when the returned value drops.
     pub fn bucket(&self) -> TestBucket {
         let name = unique_bucket_name();
-        let output = mc(&["mb", &format!("{MC_ALIAS}/{name}")]);
-        assert_success("mc mb", &output);
+        store::create_bucket(&name);
         TestBucket { name }
     }
 
@@ -141,177 +136,74 @@ pub struct TestBucket {
 }
 
 impl TestBucket {
-    /// Whether the bucket currently exists in MinIO.
+    /// Whether the bucket currently exists in SeaweedFS.
     pub fn exists(&self) -> bool {
         bucket_exists(&self.name)
     }
 
     /// Every object key under `prefix/`, relative to the bucket.
     pub fn keys(&self, prefix: &str) -> Vec<String> {
-        let root = format!("{MC_ALIAS}/{}/", self.name);
-        let output = mc(&["find", &format!("{root}{prefix}/")]);
-        if !output.status.success() {
-            // `mc find` fails for a prefix with no objects.
-            return Vec::new();
-        }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.strip_prefix(&root))
-            .map(str::to_string)
-            .collect()
+        store::list(self, Some(prefix))
     }
 
     /// Every object key in the bucket.
     pub fn all_keys(&self) -> Vec<String> {
-        let root = format!("{MC_ALIAS}/{}/", self.name);
-        let output = mc(&["find", &root]);
-        assert_success("mc find", &output);
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| line.strip_prefix(&root))
-            .map(str::to_string)
-            .collect()
+        store::list(self, None)
     }
 
     /// The object at `key`, if there is one.
     pub fn get(&self, key: &str) -> Option<String> {
-        let output = mc(&["cat", &format!("{MC_ALIAS}/{}/{key}", self.name)]);
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        store::get(self, key)
     }
 
-    /// Copies a directory of test objects into a Prefix in one mc invocation.
+    /// Copies a directory of test objects into a Prefix in one S3 API operations.
     pub fn mirror(&self, directory: &Path, prefix: &str) {
-        let output = mc(&[
-            "mirror",
-            directory.to_str().expect("test directory is UTF-8"),
-            &format!("{MC_ALIAS}/{}/{prefix}/", self.name),
-        ]);
-        assert_success("mc mirror", &output);
-    }
-
-    /// A MinIO user named after this bucket, with MinIO's `readwrite`
-    /// policy: every bucket's objects, but no admin API. Removed when the
-    /// guard is dropped.
-    pub fn user_without_admin(&self) -> MinioUser {
-        let user = MinioUser {
-            access_key: format!("{}-rw", self.name),
-            secret_key: format!("{}-rw-secret", self.name),
-        };
-        let output = mc(&[
-            "admin",
-            "user",
-            "add",
-            MC_ALIAS,
-            &user.access_key,
-            &user.secret_key,
-        ]);
-        assert_success("mc admin user add", &output);
-        let output = mc(&[
-            "admin",
-            "policy",
-            "attach",
-            MC_ALIAS,
-            "readwrite",
-            "--user",
-            &user.access_key,
-        ]);
-        assert_success("mc admin policy attach", &output);
-        user
-    }
-
-    /// Every MinIO user organismd issued for this bucket, by access key,
-    /// with the resources its policy grants: those whose `organism-` policy
-    /// names the bucket.
-    pub fn scoped_users(&self) -> Vec<(String, Vec<String>)> {
-        let output = mc(&["admin", "user", "list", MC_ALIAS, "--json"]);
-        assert_success("mc admin user list", &output);
-        let users: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("mc prints JSON lines"))
-            .collect();
-        let arn = format!("arn:aws:s3:::{}", self.name);
-        let mut scoped = Vec::new();
-        for user in users {
-            let (Some(key), Some(policy)) =
-                (user["accessKey"].as_str(), user["policyName"].as_str())
-            else {
-                continue;
-            };
-            if !policy.starts_with("organism-") {
-                continue;
-            }
-            let output = mc(&["admin", "policy", "info", MC_ALIAS, policy, "--json"]);
-            // Another test's daemon may remove its user's policy, such as
-            // its startup check's, between the listing and now.
-            if String::from_utf8_lossy(&output.stdout).contains("XMinioAdminNoSuchPolicy") {
-                continue;
-            }
-            assert_success("mc admin policy info", &output);
-            let info: serde_json::Value =
-                serde_json::from_slice(&output.stdout).expect("mc prints JSON");
-            let resources: Vec<String> = info["policyInfo"]["Policy"]["Statement"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|statement| {
-                    statement["Resource"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                })
-                .filter_map(|resource| resource.as_str().map(str::to_string))
-                .collect();
-            if resources
-                .iter()
-                .any(|resource| resource == &arn || resource.starts_with(&format!("{arn}/")))
-            {
-                scoped.push((key.to_string(), resources));
+        fn copy(bucket: &TestBucket, directory: &Path, root: &Path, prefix: &str) {
+            for entry in std::fs::read_dir(directory).expect("read artifact directory") {
+                let path = entry.expect("read artifact entry").path();
+                if path.is_dir() {
+                    copy(bucket, &path, root, prefix);
+                    continue;
+                }
+                let relative = path.strip_prefix(root).expect("artifact is under its root");
+                let key = format!("{prefix}/{}", relative.to_string_lossy());
+                store::put_bytes(bucket, &key, &std::fs::read(path).expect("read artifact"));
             }
         }
-        scoped
+        copy(self, directory, directory, prefix);
     }
 
-    /// What the key `access_key`/`secret_key`, such as one a Node holds,
-    /// may do with the object `key`, or, for [`KeyAccess::List`], under the
-    /// prefix `key/`: whether MinIO let it.
+    /// A static SeaweedFS identity allowed to access objects but not administer IAM.
+    pub fn user_without_admin(&self) -> TestUser {
+        TestUser {
+            access_key: require_env("ORGANISM_TEST_S3_OBJECT_ACCESS_KEY_ID"),
+            secret_key: require_env("ORGANISM_TEST_S3_OBJECT_SECRET_ACCESS_KEY"),
+        }
+    }
+
+    /// What the key `access_key`/`secret_key` may do with object `key` (or
+    /// under prefix `key/` for listing), observed through the S3 API.
     pub fn allows(&self, access_key: &str, secret_key: &str, access: KeyAccess, key: &str) -> bool {
-        let target = format!("{MC_ALIAS}/{}/{key}", self.name);
-        let output = match access {
-            KeyAccess::Write => mc_as(access_key, secret_key, &["pipe", &target], b"probe"),
-            KeyAccess::Read => mc_as(access_key, secret_key, &["cat", &target], b""),
-            KeyAccess::List => mc_as(access_key, secret_key, &["ls", &format!("{target}/")], b""),
-            KeyAccess::Delete => mc_as(access_key, secret_key, &["rm", &target], b""),
-        };
-        output.status.success()
+        store::allows(self, access_key, secret_key, access, key)
     }
 
     /// Writes `body` to `key`, as another writer to the bucket would.
     pub fn put(&self, key: &str, body: &str) {
-        let output = mc_with_input(
-            &["pipe", &format!("{MC_ALIAS}/{}/{key}", self.name)],
-            body.as_bytes(),
-        );
-        assert_success("mc pipe", &output);
+        store::put(self, key, body);
     }
 }
 
 impl Drop for TestBucket {
     fn drop(&mut self) {
-        let output = mc(&["rb", "--force", &format!("{MC_ALIAS}/{}", self.name)]);
-        if !output.status.success() && !thread::panicking() {
-            assert_success("mc rb", &output);
+        if !thread::panicking() {
+            store::delete_bucket(&self.name);
         }
     }
 }
 
-/// Whether a bucket with this name exists in MinIO.
+/// Whether a bucket with this name exists in SeaweedFS.
 pub fn bucket_exists(name: &str) -> bool {
-    mc(&["stat", &format!("{MC_ALIAS}/{name}")])
-        .status
-        .success()
+    store::bucket_exists(name)
 }
 
 /// Polls `check` until it returns `Some`, failing the test with `what` after
@@ -362,7 +254,7 @@ pub fn sandbox_mode() -> String {
 }
 
 /// Where [`free_port`] and, without `ORGANISM_TEST_PORT_RANGE`,
-/// [`free_blocks`] look: outside MinIO's and the kernel's ranges and
+/// [`free_blocks`] look: outside SeaweedFS's and the kernel's ranges and
 /// organismd's default `celld.portRange`.
 const FREE_PORTS: (u16, u16) = (30000, 32699);
 
@@ -410,7 +302,7 @@ fn seed() -> u64 {
         )
 }
 
-/// One free port in 30000-32699, outside MinIO's and the kernel's ranges and
+/// One free port in 30000-32699, outside SeaweedFS's and the kernel's ranges and
 /// every test Node's `celld.portRange`.
 pub fn free_port() -> u16 {
     let (first, last) = FREE_PORTS;
@@ -457,16 +349,19 @@ fn require_env(key: &str) -> String {
     })
 }
 
-fn wait_for_minio() {
+fn wait_for_seaweedfs(endpoint: &str) {
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
-        let output = mc(&["ready", MC_ALIAS]);
-        if output.status.success() {
+        let address = endpoint
+            .strip_prefix("http://")
+            .expect("test endpoint uses HTTP");
+        if std::net::TcpStream::connect(address).is_ok() {
             return;
         }
-        if Instant::now() >= deadline {
-            assert_success("MinIO did not become ready: mc ready", &output);
-        }
+        assert!(
+            Instant::now() < deadline,
+            "SeaweedFS did not become ready at {endpoint} within {READY_TIMEOUT:?}"
+        );
         thread::sleep(Duration::from_millis(250));
     }
 }
@@ -484,68 +379,8 @@ fn unique_bucket_name() -> String {
     )
 }
 
-/// Runs `mc` with a configuration no other invocation shares. devenv's `mc`
-/// wrapper rewrites `config.json` in `MINIO_CLIENT_CONFIG_DIR` on every call, so
-/// parallel tests sharing that directory read each other's half-written files.
-/// Each call gets a fresh directory, and `MC_HOST_<alias>` points the alias at
-/// this checkout's MinIO without reading any config file.
-fn mc(args: &[&str]) -> Output {
-    mc_with_input(args, &[])
-}
-
-/// Runs `mc` like [`mc`], writing `input` to its stdin.
-fn mc_with_input(args: &[&str], input: &[u8]) -> Output {
-    let (user, password) = (
-        require_env("MINIO_ROOT_USER"),
-        require_env("MINIO_ROOT_PASSWORD"),
-    );
-    mc_as(&user, &password, args, input)
-}
-
-/// Runs `mc` like [`mc_with_input`], with its `local` alias holding the
-/// key `access_key`/`secret_key` instead of MinIO's root credentials.
-fn mc_as(access_key: &str, secret_key: &str, args: &[&str], input: &[u8]) -> Output {
-    let config_dir = tempfile::tempdir().expect("failed to create an mc config directory");
-    let host = format!(
-        "http://{access_key}:{secret_key}@127.0.0.1:{}",
-        require_env("MINIO_PORT"),
-    );
-    let mut child = Command::new("mc")
-        .args(args)
-        .env("MINIO_CLIENT_CONFIG_DIR", config_dir.path())
-        .env(format!("MC_HOST_{MC_ALIAS}"), host)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("failed to run mc; run the integration tests through `devenv test`");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input)
-        .expect("write to mc stdin");
-    child.wait_with_output().expect("wait for mc")
-}
-
-/// A MinIO user a test created, removed when dropped.
-pub struct MinioUser {
+/// A static test S3 identity used to check refusals from a non-admin key.
+pub struct TestUser {
     pub access_key: String,
     pub secret_key: String,
-}
-
-impl Drop for MinioUser {
-    fn drop(&mut self) {
-        let _ = mc(&["admin", "user", "remove", MC_ALIAS, &self.access_key]);
-    }
-}
-
-fn assert_success(what: &str, output: &Output) {
-    assert!(
-        output.status.success(),
-        "{what} failed ({}):\nstdout: {}\nstderr: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
 }

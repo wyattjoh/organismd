@@ -73,7 +73,7 @@ fn a_restarted_daemon_restores_every_app_from_the_registry() {
     assert_deleted(&bucket, "blog");
 }
 
-/// Fills an App Prefix through the test bucket without one mc process per key.
+/// Fills an App Prefix through S3 without a client process per key.
 fn fill_prefix(bucket: &TestBucket, app: &str, count: usize) {
     let directory = tempfile::tempdir().unwrap();
     for index in 0..count {
@@ -360,7 +360,7 @@ fn stale_listing_after_a_delete_fails_instead_of_looping_or_finishing() {
     );
 
     // The synthetic page applied once; a later DELETE can finish from the
-    // tombstone against MinIO's real strongly consistent listing.
+    // tombstone against SeaweedFS's real strongly consistent listing.
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{response}\n{}", daemon.logs());
     assert_deleted(&bucket, "shop");
@@ -1011,7 +1011,7 @@ fn failure_before_the_delete_tombstone_keeps_the_app_live() {
     );
     daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
-    // The first PUT never reaches MinIO; the fallback repair succeeds, so
+    // The first PUT never reaches SeaweedFS; the fallback repair succeeds, so
     // returning the App to live operation is safe.
     proxy.refuse_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
@@ -1065,7 +1065,7 @@ fn a_committed_tombstone_with_a_lost_response_cannot_be_repaired_live() {
     assert_eq!(status, 200, "{response}");
     bucket.put("shop/leftover", "data");
 
-    // MinIO commits the tombstone but its response is lost. The fallback
+    // SeaweedFS commits the tombstone but its response is lost. The fallback
     // write itself is allowed through the proxy: it must not succeed by
     // reading the new tombstone's ETag and putting a live record over it.
     proxy.hold_first_response_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));

@@ -1672,7 +1672,7 @@ fn whole_stack_delete_maps_a_presenting_stage_release_to_conflict() {
         "{\"old\":true}",
     );
     // Hold the presenting stage's journal PUT after the earlier stage's
-    // tombstone lands. The release commits in MinIO but its reply never
+    // tombstone lands. The release commits in SeaweedFS but its reply never
     // reaches organismd, so the in-memory watcher still names the old holder.
     proxy.hold_first_matching(&format!(
         "PUT /{}/_organism/state-journal/shop/zzz/",

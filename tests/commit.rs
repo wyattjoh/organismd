@@ -374,8 +374,10 @@ fn a_restored_app_serves_on_the_same_port() {
     assert_eq!(app["version"], version.as_str());
     assert_eq!(second.app_address("shop"), address);
     let served = wait_until("the restored App to serve", NODE_TIMEOUT, || {
-        let (status, body) = second.app_get("shop", "/");
-        (status == 200).then_some(body)
+        try_http_get(&address, &address, "/", Some(NODE_TIMEOUT))
+            .ok()
+            .filter(|response| response.status == 200)
+            .map(|response| response.body)
     });
     assert_eq!(served, "restored");
 }

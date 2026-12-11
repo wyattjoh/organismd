@@ -53,9 +53,9 @@ main() {
     engine_status=$?
   fi
   if (( engine_status == 0 )); then
-    # MinIO is needed for the real App/Node/Ingress test. Stop it on exit even
-    # when the smoke command fails; don't turn a test failure into a skip.
-    trap 'timeout 2m devenv down || echo "MinIO cleanup failed" >&2' EXIT
+    # SeaweedFS is needed for the real App/Node/Ingress test. Stop it on exit
+    # even when the smoke command fails; don't turn a test failure into a skip.
+    trap 'timeout 2m devenv down || echo "SeaweedFS cleanup failed" >&2' EXIT
     if smoke_output=$(timeout 2m devenv up -d 2>&1); then
       printf '%s\n' "$smoke_output"
       if smoke_output=$(timeout 18m devenv shell -- bash -c 'source .forgejo/scripts/container-probe.sh; run_rust_serving_test 15m' 2>&1); then

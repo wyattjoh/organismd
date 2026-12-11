@@ -1,5 +1,5 @@
 //! Manage a deployed App through organismctl and observe the real daemon's
-//! API, its Node's port, and bucket-visible cleanup. Requires Linux and devenv's MinIO.
+//! API, its Node's port, and bucket-visible cleanup. Requires Linux and devenv's SeaweedFS.
 
 mod harness;
 

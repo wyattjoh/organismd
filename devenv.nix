@@ -1,58 +1,77 @@
 { pkgs, lib, config, inputs, ... }:
 
 let
-  # MinIO and its client, from the pinned nixpkgs-minio input (devenv.yaml),
-  # which flags them insecure since upstream stopped maintaining them.
-  minioPkgs = import inputs.nixpkgs-minio {
-    system = pkgs.stdenv.system;
-    config.permittedInsecurePackages = [
-      "minio-2025-10-15T17-29-55Z"
-      "minio-client-2025-08-13T08-35-41Z"
-    ];
-  };
-  # Each checkout gets its own MinIO ports so several worktrees can run
-  # `devenv test` or `devenv up` at once. The API port is derived from the
-  # checkout path (an even port in 20000-32764) and the console takes the next
-  # one; ORGANISM_MINIO_PORT overrides the API port.
-  #
-  # Both stay below Linux's ephemeral range (32768-60999). A port inside it can
-  # be handed to a client connecting to it while MinIO is down, so the client
-  # connects to itself, and the stuck socket then keeps MinIO from binding.
-  #
-  # The ports are strict: devenv's allocator never moves them, so the service,
-  # MINIO_PORT, the `mc` alias and a shell entered before startup always agree.
-  # If either port is taken, MinIO refuses to start and says so.
-  minioOverride = builtins.getEnv "ORGANISM_MINIO_PORT";
   rootHash = builtins.hashString "sha256" config.devenv.root;
-  minioPort =
-    if minioOverride != "" then
-      lib.toInt minioOverride
-    else
-      20000 + 2 * lib.mod (lib.fromHexString (builtins.substring 0 8 rootHash)) 6383;
-  minioConsolePort = minioPort + 1;
-  minioAddress = port: "127.0.0.1:${toString port}";
-
+  storeBasePort = 20000 + lib.mod (lib.fromHexString (builtins.substring 0 8 rootHash)) 10000;
+  s3Override = builtins.getEnv "ORGANISM_TEST_S3_PORT";
+  testPortRange = builtins.getEnv "ORGANISM_TEST_PORT_RANGE";
+  s3Port = if s3Override != "" then lib.toInt s3Override else storeBasePort + 3;
+  masterPort = s3Port - 3;
+  volumePort = s3Port - 2;
+  filerPort = s3Port - 1;
+  storeAddress = port: "127.0.0.1:${toString port}";
+  storeDir = "${config.devenv.state}/seaweedfs";
+  storeConfig = pkgs.writeText "organism-test-seaweedfs-s3.json" (builtins.toJSON {
+    identities = [
+      {
+        name = "organism-test-admin";
+        credentials = [ { accessKey = "organism-test-admin"; secretKey = "organism-test-admin-secret"; } ];
+        actions = [ "Read" "Write" "List" "Admin" ];
+      }
+      {
+        name = "organism-test-object-only";
+        credentials = [ { accessKey = "organism-test-object-only"; secretKey = "organism-test-object-only-secret"; } ];
+        actions = [ "Read" "Write" "List" ];
+      }
+    ];
+  });
   sccacheId = builtins.substring 0 12 (builtins.hashString "sha256" "${pkgs.sccache}");
-
-  minioStart = pkgs.writeShellScript "minio-start" ''
-    for port in ${toString minioPort} ${toString minioConsolePort}; do
+  seaweedStart = pkgs.writeShellScript "seaweedfs-start" ''
+    test_port_range=${lib.escapeShellArg testPortRange}
+    if [[ -n "$test_port_range" ]]; then
+      if [[ ! "$test_port_range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        echo "ORGANISM_TEST_PORT_RANGE must be <first>-<last>: $test_port_range" >&2
+        exit 1
+      fi
+      test_port_first=''${BASH_REMATCH[1]}
+      test_port_last=''${BASH_REMATCH[2]}
+      for port in ${toString masterPort} ${toString volumePort} ${toString filerPort} ${toString s3Port}; do
+        if ((port >= test_port_first && port <= test_port_last)); then
+          echo "SeaweedFS port $port overlaps ORGANISM_TEST_PORT_RANGE=$test_port_range." >&2
+          echo "Set ORGANISM_TEST_S3_PORT so its four ports are outside that range and retry." >&2
+          exit 1
+        fi
+      done
+    fi
+    for port in ${toString masterPort} ${toString volumePort} ${toString filerPort} ${toString s3Port}; do
       if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-        echo "MinIO cannot start: port $port on 127.0.0.1 is already in use." >&2
-        echo "Set ORGANISM_MINIO_PORT to a free API port (the console uses the next one) and retry." >&2
+        echo "SeaweedFS cannot start: port $port on 127.0.0.1 is already in use." >&2
+        echo "Set ORGANISM_TEST_S3_PORT to an available S3 port and retry." >&2
         exit 1
       fi
     done
-    mkdir -p "$MINIO_DATA_DIR" "$MINIO_CONFIG_DIR"
+    # Integration data is disposable; don't retain stale volumes between runs.
+    rm -rf ${lib.escapeShellArg storeDir}
+    mkdir -p ${lib.escapeShellArg storeDir}
     exec ${lib.escapeShellArgs [
-      "${config.services.minio.package}/bin/minio"
+      "${pkgs.seaweedfs}/bin/weed"
       "server"
-      "--json"
-      "--address"
-      (minioAddress minioPort)
-      "--console-address"
-      (minioAddress minioConsolePort)
-      "--config-dir=${config.env.MINIO_CONFIG_DIR}"
-      config.env.MINIO_DATA_DIR
+      "-dir=${storeDir}"
+      "-ip=127.0.0.1"
+      "-ip.bind=127.0.0.1"
+      "-master.port=${toString masterPort}"
+      "-master.telemetry=false"
+      "-master.volumeSizeLimitMB=128"
+      "-volume.port=${toString volumePort}"
+      "-volume.max=4096"
+      "-filer"
+      "-filer.port=${toString filerPort}"
+      "-filer.localSocket=${storeDir}/filer.sock"
+      "-s3"
+      "-s3.port=${toString s3Port}"
+      "-s3.config=${storeConfig}"
+      "-s3.iam=true"
+      "-s3.iam.readOnly=false"
     ]}
   '';
 in
@@ -105,48 +124,36 @@ in
     pkgs.tailscale
   ];
 
-  # Local bucket for the integration harness. MinIO is not a celld-qualified
-  # backend.
-  services.minio = {
-    enable = true;
-    package = minioPkgs.minio;
-    clientPackage = minioPkgs.minio-client;
-    listenAddress = minioAddress minioPort;
-    consoleAddress = minioAddress minioConsolePort;
-    clientConfig = lib.mkForce {
-      version = "10";
-      aliases.local = {
-        url = "http://${minioAddress minioPort}";
-        inherit (config.services.minio) accessKey secretKey;
-        api = "S3v4";
-        path = "auto";
-      };
-    };
-  };
+  # SeaweedFS test service with writable embedded IAM for the production
+  # prefix-policy backend.
 
-  # Ignore devenv's port allocator, which would move MinIO to the next free port
-  # without telling a shell that is already open. The module still asks it for
+  # Ignore devenv's port allocator, which would move SeaweedFS to the next free
+  # port without telling a shell that is already open. The module still asks it for
   # ports, but nothing below uses the answer.
   #
-  # That includes readiness. Without a probe, devenv counts MinIO ready once
+  # That includes readiness. Without a probe, devenv counts SeaweedFS ready once
   # its allocated ports accept connections, and the allocator moves them when
-  # the fixed ports are busy while devenv evaluates (say, MinIO is still up for
-  # another command in this checkout). MinIO then never looked ready, and since
-  # devenv waits for a process to become ready before stopping it, `devenv test`
-  # hung after its steps until something killed it. The probe checks the port
-  # MinIO really binds, so the steps also start only once MinIO serves, and its
-  # deadline turns a MinIO that never comes up into a prompt failure.
-  processes.minio.exec = lib.mkForce "${minioStart}";
-  processes.minio.ready = {
+  # the fixed ports are busy while devenv evaluates. The probe checks the filer
+  # port SeaweedFS really binds, so test steps start only after it serves, and
+  # its deadline turns a SeaweedFS that never comes up into a prompt failure.
+  processes.seaweedfs.exec = lib.mkForce "${seaweedStart}";
+  processes.seaweedfs.ready = {
     http.get = {
-      port = minioPort;
-      path = "/minio/health/live";
+      port = filerPort;
+      path = "/";
     };
     period = 1;
-    timeout = 30;
+    timeout = 60;
   };
-  env.MINIO_PORT = lib.mkForce minioPort;
-  env.MINIO_CONSOLE_PORT = lib.mkForce minioConsolePort;
+  env.ORGANISM_TEST_S3_PORT = lib.mkForce s3Port;
+  env.ORGANISM_TEST_S3_ENDPOINT = lib.mkForce "http://${storeAddress s3Port}";
+  env.ORGANISM_TEST_S3_REGION = lib.mkForce "us-east-1";
+  env.ORGANISM_TEST_S3_ACCESS_KEY_ID = lib.mkForce "organism-test-admin";
+  env.ORGANISM_TEST_S3_SECRET_ACCESS_KEY = lib.mkForce "organism-test-admin-secret";
+  env.ORGANISM_TEST_S3_OBJECT_ACCESS_KEY_ID = lib.mkForce "organism-test-object-only";
+  env.ORGANISM_TEST_S3_OBJECT_SECRET_ACCESS_KEY = lib.mkForce "organism-test-object-only-secret";
+  env.ORGANISM_TEST_STORE_MASTER = lib.mkForce "${storeAddress masterPort}";
+  env.ORGANISM_TEST_WEED = lib.mkForce "${pkgs.seaweedfs}/bin/weed";
 
   enterTest = ''
     cargo fmt --check

@@ -758,7 +758,7 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
     assert_eq!(process_env(pid, "GREETING").as_deref(), Some("hello"));
     assert_eq!(
         process_env(pid, "AWS_ACCESS_KEY_ID").as_deref(),
-        Some(harness.minio.access_key.as_str())
+        Some(harness.store.access_key.as_str())
     );
     assert!(process_env(pid, "CELLD_SHUTDOWN_TOTAL_MS").is_some());
     assert!(process_env(pid, "PATH").is_some());

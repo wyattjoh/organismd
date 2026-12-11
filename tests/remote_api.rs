@@ -490,10 +490,10 @@ fn fleet<'a>(
 ) -> &'a mut std::process::Command {
     command
         .env("CELLD_BUCKET", format!("{}/{app}", bucket.name))
-        .env("S3_ENDPOINT", &harness.minio.endpoint)
-        .env("AWS_REGION", &harness.minio.region)
+        .env("S3_ENDPOINT", &harness.store.endpoint)
+        .env("AWS_REGION", &harness.store.region)
         .env("CELLD_ADDR", "127.0.0.1:0")
         .env("CELLD_INTERNAL_ADDR", "127.0.0.1:0")
-        .env("AWS_ACCESS_KEY_ID", &harness.minio.access_key)
-        .env("AWS_SECRET_ACCESS_KEY", &harness.minio.secret_key)
+        .env("AWS_ACCESS_KEY_ID", &harness.store.access_key)
+        .env("AWS_SECRET_ACCESS_KEY", &harness.store.secret_key)
 }

@@ -86,7 +86,7 @@ fn wait_held(proxy: &Proxy) {
     });
 }
 
-/// Forwards the held bucket request and waits until MinIO has answered it, so
+/// Forwards the held bucket request and waits until SeaweedFS has answered it, so
 /// a write it carries has landed before the test looks.
 fn forward_held_and_wait(proxy: &Proxy) {
     let answered = proxy.forwarded_answers();

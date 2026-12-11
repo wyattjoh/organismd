@@ -7,7 +7,7 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, DaemonConfig, Harness, http_get, wait_until};
+use harness::{Daemon, DaemonConfig, Harness, http_get, try_http_get, wait_until};
 use serde_json::{Value, json};
 
 /// A Worker binding the D1 databases `databases` (`(binding, name,
@@ -222,8 +222,19 @@ fn a_failing_migration_rolls_back_to_the_last_good_commit() {
     }
 
     // The last good Commit serves again; the migration before the failing
-    // one stays applied.
-    assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
+    // one stays applied. A failed Commit restarts the Node asynchronously.
+    let address = daemon.app_address("shop");
+    let greeting = wait_until(
+        "the rolled-back Node to serve again",
+        Duration::from_secs(10),
+        || {
+            try_http_get(&address, &address, "/", Some(Duration::from_secs(1)))
+                .ok()
+                .filter(|response| response.status == 200)
+                .map(|response| response.body)
+        },
+    );
+    assert_eq!(greeting, "v1");
     let view = app(&daemon);
     assert_eq!(view["workers"][0]["artifact"], good.as_str(), "{view}");
     assert!(view.get("migrationError").is_none(), "{view}");
@@ -239,7 +250,18 @@ fn a_failing_migration_rolls_back_to_the_last_good_commit() {
     daemon.stop();
     let daemon = harness.daemon_with(&bucket, config());
     daemon.wait_restored();
-    assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
+    let address = daemon.app_address("shop");
+    let greeting = wait_until(
+        "the restored Node to serve again",
+        Duration::from_secs(10),
+        || {
+            try_http_get(&address, &address, "/", Some(Duration::from_secs(1)))
+                .ok()
+                .filter(|response| response.status == 200)
+                .map(|response| response.body)
+        },
+    );
+    assert_eq!(greeting, "v1");
     assert!(
         !daemon
             .logs()

@@ -156,12 +156,12 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
         .env("ORGANISM_API_TOKEN", TOKEN)
         .env("ORGANISM_TEST_BUCKET", &bucket.name)
         .env("ORGANISM_TEST_DAEMON_LOG", logs.path())
-        .env("ORGANISM_TEST_S3_ENDPOINT", &harness.minio.endpoint)
-        .env("ORGANISM_TEST_S3_REGION", &harness.minio.region)
-        .env("ORGANISM_TEST_S3_ACCESS_KEY_ID", &harness.minio.access_key)
+        .env("ORGANISM_TEST_S3_ENDPOINT", &harness.store.endpoint)
+        .env("ORGANISM_TEST_S3_REGION", &harness.store.region)
+        .env("ORGANISM_TEST_S3_ACCESS_KEY_ID", &harness.store.access_key)
         .env(
             "ORGANISM_TEST_S3_SECRET_ACCESS_KEY",
-            &harness.minio.secret_key,
+            &harness.store.secret_key,
         );
     if tailscale {
         command

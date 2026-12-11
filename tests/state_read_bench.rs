@@ -10,7 +10,7 @@ const STACK: &str = "state-read-bench";
 const SAMPLES: usize = 5;
 
 #[test]
-#[ignore = "run explicitly with devenv MinIO; creates disposable buckets"]
+#[ignore = "run explicitly with devenv SeaweedFS; creates disposable buckets"]
 fn state_read_latency() {
     let harness = Harness::start();
     println!(
@@ -121,7 +121,7 @@ fn state_read_latency() {
 }
 
 #[test]
-#[ignore = "run explicitly with devenv MinIO; creates a disposable bucket"]
+#[ignore = "run explicitly with devenv SeaweedFS; creates a disposable bucket"]
 fn mixed_raw_and_snapshot_listing_latency() {
     let harness = Harness::start();
     let bucket = harness.bucket();

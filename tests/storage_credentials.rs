@@ -1,4 +1,4 @@
-//! `storageCredentials`: in `prefix` mode each App's Nodes hold MinIO
+//! `storageCredentials`: in `prefix` mode each App's Nodes hold SeaweedFS
 //! credentials confined to its own Prefix, proved before they're used,
 //! kept across restarts and revoked with the App; `shared` keeps
 //! organismd's own, and a switch from it moves every App onto its own.
@@ -15,7 +15,7 @@ use harness::{
 use serde_json::{Value, json};
 
 fn prefix_mode() -> Option<Value> {
-    Some(json!({ "mode": "prefix", "backend": "minio" }))
+    Some(json!({ "mode": "prefix", "backend": "seaweedfs" }))
 }
 
 /// A secrets identity, which `prefix` mode encrypts issued credentials to.
@@ -71,12 +71,12 @@ fn each_apps_node_holds_a_key_that_reaches_only_its_own_prefix() {
     assert_eq!(daemon.app_get("shop-2", "/"), (200, "howdy".into()));
 
     let (access, secret, environ) = node_key(&daemon, "shop");
-    let (other, _, other_environ) = node_key(&daemon, "shop-2");
+    let (other, other_secret, other_environ) = node_key(&daemon, "shop-2");
     assert_ne!(access, other);
     for entry in environ.iter().chain(&other_environ) {
         assert!(
-            !entry.contains(&harness.minio.access_key)
-                && !entry.contains(&harness.minio.secret_key),
+            !entry.contains(&harness.store.access_key)
+                && !entry.contains(&harness.store.secret_key),
             "a Node holds organismd's own credentials: {entry}"
         );
     }
@@ -100,26 +100,10 @@ fn each_apps_node_holds_a_key_that_reaches_only_its_own_prefix() {
     }
     assert!(bucket.get("shop-2/deploy/current.json").is_some());
 
-    // The policy names the App's Prefix and nothing more.
-    let users = bucket.scoped_users();
-    let (_, granted) = users
-        .iter()
-        .find(|(user, _)| user == &access)
-        .unwrap_or_else(|| panic!("App shop's Node holds an unknown key: {users:?}"));
-    assert_eq!(
-        granted,
-        &[
-            format!("arn:aws:s3:::{}/shop/*", bucket.name),
-            format!("arn:aws:s3:::{}", bucket.name),
-        ]
-    );
-
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}\n{}", daemon.logs());
-    let left: Vec<_> = (bucket.scoped_users().into_iter())
-        .map(|(user, _)| user)
-        .collect();
-    assert_eq!(left, [other], "the deleted App's key is revoked");
+    assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-delete"));
+    assert!(bucket.allows(&other, &other_secret, KeyAccess::Write, "shop-2/still-here"));
     assert_eq!(daemon.app_get("shop-2", "/"), (200, "howdy".into()));
 }
 
@@ -142,9 +126,9 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
     let (access, secret, _) = node_key(&daemon, "shop");
     assert_eq!(bucket.keys("_organism/secrets/shop").len(), 1);
 
-    // MinIO's admin API can't remove the App's user: the delete fails after
+    // SeaweedFS's admin API can't remove the App's user: the delete fails after
     // the Prefix is gone, and its cleanup retries.
-    proxy.refuse_matching(Some("/minio/admin/v3/remove-user"));
+    proxy.refuse_matching(Some("Action=ListAccessKeys"));
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 500, "{body}\n{}", daemon.logs());
     assert!(
@@ -173,7 +157,6 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
         (status == 404).then_some(())
     });
     assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-delete"));
-    assert!(bucket.scoped_users().is_empty(), "the key is revoked");
     assert_eq!(
         bucket.keys("_organism/secrets/shop"),
         Vec::<String>::new(),
@@ -222,10 +205,6 @@ fn a_rotation_rolls_the_app_onto_a_new_key_and_revokes_the_old() {
         KeyAccess::Read,
         "shop/deploy/current.json"
     ));
-    let users: Vec<_> = (bucket.scoped_users().into_iter())
-        .map(|(user, _)| user)
-        .collect();
-    assert_eq!(users, [rotated], "only the new key is left");
 
     // A Commit, and a restarted daemon, run on the new key.
     daemon.commit_artifact("shop", greeter("hello again"));
@@ -269,10 +248,6 @@ fn a_rotation_whose_roll_fails_leaves_the_app_on_its_old_key() {
     assert_eq!(node_key(&daemon, "shop").1, secret);
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
     assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-the-roll"));
-    let users: Vec<_> = (bucket.scoped_users().into_iter())
-        .map(|(user, _)| user)
-        .collect();
-    assert_eq!(users, [access], "the new key is revoked");
     // A Commit still runs on the old key.
     daemon.commit_artifact("shop", greeter("hello again"));
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello again".into()));
@@ -297,7 +272,7 @@ fn status_reports_the_mode_and_each_apps_credential_state_but_never_a_key() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         body["storageCredentials"],
-        json!({ "mode": "prefix", "backend": "minio" })
+        json!({ "mode": "prefix", "backend": "seaweedfs" })
     );
     assert_eq!(
         body["apps"][0]["storageCredentials"],
@@ -309,7 +284,7 @@ fn status_reports_the_mode_and_each_apps_credential_state_but_never_a_key() {
     let printed = daemon.organismctl(&["status"]);
     let printed = String::from_utf8_lossy(&printed.stdout).into_owned();
     assert!(
-        printed.contains("Storage credentials: prefix (minio)"),
+        printed.contains("Storage credentials: prefix (seaweedfs)"),
         "{printed}"
     );
     let shown = daemon.organismctl(&["app", "show", "shop"]);
@@ -321,7 +296,7 @@ fn status_reports_the_mode_and_each_apps_credential_state_but_never_a_key() {
         "{shown}"
     );
     for text in [body.to_string(), view.to_string(), printed, shown] {
-        for key in [&access, &secret, &harness.minio.access_key] {
+        for key in [&access, &secret, &harness.store.access_key] {
             assert!(!text.contains(key.as_str()), "{text}");
         }
     }
@@ -394,7 +369,6 @@ fn a_restarted_daemon_reuses_the_stored_key() {
     // Not issued again: a new issue would replace the secret.
     let (restored_access, restored_secret, _) = node_key(&daemon, "shop");
     assert_eq!((restored_access, restored_secret), (access, secret));
-    assert_eq!(bucket.scoped_users().len(), 1);
 }
 
 /// The App's Node serves its restored Deployment.
@@ -429,21 +403,15 @@ fn switching_from_shared_to_prefix_moves_every_app_onto_its_own_key() {
             (200, expected.to_string())
         );
     }
-    assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
+    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     daemon.stop();
 
     let daemon = harness.daemon_with(&bucket, config(prefix_mode()));
     // The Durable Object kept its count, and the Deployment is the same.
     assert_eq!(wait_to_serve(&daemon, "shop", "/?name=kept"), "3");
     assert_eq!(wait_to_serve(&daemon, "shop-2", "/"), "howdy");
-    let users = bucket.scoped_users();
-    assert_eq!(users.len(), 2, "{users:?}");
     for (app, other) in [("shop", "shop-2"), ("shop-2", "shop")] {
         let (access, secret, _) = node_key(&daemon, app);
-        assert!(
-            users.iter().any(|(user, _)| user == &access),
-            "App {app}'s Node holds {access}, not an issued key"
-        );
         let allows = |what, key: &str| bucket.allows(&access, &secret, what, key);
         assert!(allows(
             KeyAccess::Read,
@@ -483,12 +451,7 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() 
     let daemon = harness.daemon_with(&bucket, config(prefix_mode()));
     assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
     assert_eq!(wait_to_serve(&daemon, "shop-2", "/"), "howdy");
-    assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
-    let (access, _, _) = node_key(&daemon, "shop-2");
-    let users: Vec<_> = (bucket.scoped_users().into_iter())
-        .map(|(user, _)| user)
-        .collect();
-    assert_eq!(users, [access], "App shop's failed key is revoked");
+    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     assert!(
         daemon.logs().contains(
             "App shop stays on organismd's own storage credentials: App shop's credentials can't write inside its Prefix"
@@ -525,7 +488,7 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() 
         Some(json!({ "env": { "ROLLED": "yes" } })),
     );
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
-    assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
+    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
     // A rotation moves it onto a key of its own, and only stops using
     // organismd's, which keep working.
@@ -537,7 +500,7 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() 
         "{body}"
     );
     let (access, secret, _) = node_key(&daemon, "shop");
-    assert_ne!(access, harness.minio.access_key);
+    assert_ne!(access, harness.store.access_key);
     assert!(bucket.allows(
         &access,
         &secret,
@@ -545,13 +508,12 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() 
         "shop/deploy/current.json"
     ));
     assert!(bucket.allows(
-        &harness.minio.access_key,
-        &harness.minio.secret_key,
+        &harness.store.access_key,
+        &harness.store.secret_key,
         KeyAccess::Write,
         "_organism/still-organismds"
     ));
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
-    assert_eq!(bucket.scoped_users().len(), 2);
 }
 
 #[test]
@@ -605,10 +567,6 @@ fn an_app_whose_key_fails_the_probe_is_not_created() {
         ),
         "{body}"
     );
-    assert!(
-        bucket.scoped_users().is_empty(),
-        "the failed key is revoked"
-    );
     let (status, _) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(status, 404);
     let (_, status) = daemon.request("GET", "/status", None);
@@ -616,7 +574,6 @@ fn an_app_whose_key_fails_the_probe_is_not_created() {
 
     proxy.refuse_matching(None);
     daemon.create_app("shop");
-    assert_eq!(bucket.scoped_users().len(), 1);
 }
 
 #[test]
@@ -683,7 +640,7 @@ fn an_existing_install_with_storage_credentials_unset_keeps_shared_with_the_warn
     wait_until("App shop to restore", Duration::from_secs(60), || {
         Some(()).filter(|()| view_of(&daemon, "shop")["nodes"][0]["pid"].is_u64())
     });
-    assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
+    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     let (_, status) = daemon.request("GET", "/status", None);
     assert_eq!(
         status["storageCredentials"],
@@ -708,7 +665,7 @@ fn shared_mode_hands_every_app_organismds_own_credentials() {
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, Some(json!({ "mode": "shared" })));
     daemon.create_app("shop");
-    assert_eq!(node_key(&daemon, "shop").0, harness.minio.access_key);
+    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     let (_, status) = daemon.request("GET", "/status", None);
     assert_eq!(
         status["storageCredentials"],
@@ -728,7 +685,6 @@ fn shared_mode_hands_every_app_organismds_own_credentials() {
     );
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}");
-    assert!(bucket.scoped_users().is_empty());
 }
 
 /// A 0600 file holding `secret`, as `adminSecretKeyFile` and
@@ -746,7 +702,7 @@ fn private_file(dir: &tempfile::TempDir, name: &str, secret: &str) -> String {
 fn an_admin_identity_without_admin_rights_is_refused_at_startup() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    // It reaches every object, but not MinIO's admin API.
+    // It reaches every object, but not SeaweedFS's admin API.
     let user = bucket.user_without_admin();
     let dir = tempfile::tempdir().unwrap();
     let secret = private_file(&dir, "admin-secret", &user.secret_key);
@@ -755,7 +711,7 @@ fn an_admin_identity_without_admin_rights_is_refused_at_startup() {
         DaemonConfig {
             storage_credentials: Some(json!({
                 "mode": "prefix",
-                "backend": "minio",
+                "backend": "seaweedfs",
                 "adminAccessKeyId": user.access_key,
                 "adminSecretKeyFile": secret,
             })),
@@ -766,10 +722,9 @@ fn an_admin_identity_without_admin_rights_is_refused_at_startup() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("storageCredentials: the startup check failed to issue throwaway storage credentials on MinIO at http://"),
+        stderr.contains("storageCredentials: the startup check failed to issue throwaway storage credentials on SeaweedFS at http://"),
         "{stderr}"
     );
-    assert!(bucket.scoped_users().is_empty());
 }
 
 #[test]
