@@ -601,10 +601,6 @@ impl Supervisor {
         commit: Deployed,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
-        worker_scripts(name, &commit)?;
-        self.require_access_sandbox(&commit)?;
-        let commit = &exposure::checked(commit)?;
-        let (workers, vars, secrets) = (&commit.workers, &commit.vars, commit.secrets.as_ref());
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
             (
                 entry.commit.clone(),
@@ -626,7 +622,7 @@ impl Supervisor {
                     .then(|| entry.start_error.clone());
                 let guarded = entry.access_commit_pending
                     || entry.deployed.as_ref().is_some_and(gated_access)
-                    || gated_access(commit);
+                    || gated_access(&commit);
                 (
                     entry.created,
                     entry.runtime,
@@ -646,11 +642,16 @@ impl Supervisor {
                 "App {name} already has a Commit; subsequent Commits require workerd Rolls (INFRA-448)"
             )));
         }
+        worker_scripts(name, &commit)?;
+        self.require_access_sandbox(&commit)?;
+        let commit = exposure::checked(commit)?;
         if runtime == Some(crate::registry::Runtime::Workerd) {
-            return Err(Error::Conflict(format!(
-                "App {name} is staged for workerd, but workerd Commit activation is not yet available"
-            )));
+            return self
+                .commit_first_workerd(name, created, commit, claim.as_ref())
+                .await;
         }
+        let commit = &commit;
+        let (workers, vars, secrets) = (&commit.workers, &commit.vars, commit.secrets.as_ref());
         // A restored App whose Node couldn't start has nothing to serve a
         // Deployment; refused before anything is issued or deployed.
         if let Some(error) = waiting {
@@ -831,6 +832,102 @@ impl Supervisor {
             version,
             revoke_pending,
         })
+    }
+
+    /// The caller holds the App's Commit lock. A ready child is still private
+    /// to this attempt until the Registry acknowledges the matching record.
+    async fn commit_first_workerd(
+        self: &Arc<Self>,
+        name: &str,
+        created: u64,
+        commit: Deployed,
+        claim: Option<&Claim>,
+    ) -> Result<Committed, Error> {
+        let (fallback, tracked) = self.live_entry(name, |entry| {
+            self.refuse_while_closing()?;
+            check_incarnation(name, created, entry.created)?;
+            Ok((entry.record(), self.workerd_tasks.subscribe()))
+        })??;
+        let claimed = || state::check_for(claim, name, fallback.managed_by.as_ref());
+        claimed().await?;
+        let artifacts = self.load_workers(name, &commit).await?;
+        claimed().await?;
+        self.live_entry(name, |_| self.refuse_while_closing())??;
+        self.expose(name, &commit)?;
+        let result = async {
+            self.live_entry(name, |entry| entry.logs.set_scripts(deployed_scripts([&commit])))?;
+            let candidate = self.start_workerd_candidate(&fallback, &commit, artifacts).await?;
+            let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, tracked.clone()));
+            let record = Record {
+                port: candidate.port,
+                version: Some(candidate.version.clone()),
+                artifact: Some(commit.workers.last().expect("checked by worker_scripts").artifact.clone()),
+                deployed: Some(commit),
+                class_keys: candidate.class_keys,
+                ..fallback.clone()
+            };
+            let recorded = async {
+                claimed().await?;
+                self.live_entry(name, |_| self.refuse_while_closing())??;
+                if !node.running() {
+                    return Err(Error::Conflict(format!("App {name}'s workerd candidate exited before Commit")));
+                }
+                self.write_record(&record, claim, fallback.clone()).await
+            }.await;
+            if let Err(error) = recorded {
+                node.stop().await;
+                return Err(error);
+            }
+
+            let installed = {
+                let mut apps = self.apps.lock().unwrap();
+                // DELETE marks the entry before waiting for this Commit lock.
+                // It must see the acknowledged record even if we cannot publish.
+                let entry = apps.get_mut(name).expect("Commit lock holds the App");
+                entry.port = record.port;
+                entry.version = record.version;
+                entry.artifact = record.artifact;
+                entry.deployed = record.deployed;
+                entry.class_keys = record.class_keys;
+                entry.exposing = None;
+                entry.start_error = None;
+                entry.logs.set_scripts(deployed_scripts(&entry.deployed));
+                if entry.deletion == Deletion::Live
+                    && self.refuse_while_closing().is_ok()
+                    && !self.bucket.fence().is_cancelled()
+                    && node.running()
+                {
+                    node.publish();
+                    entry.workerd = Some(node.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            self.changed.notify_one();
+            if !installed {
+                node.stop().await;
+                return Err(Error::Conflict(format!(
+                    "App {name} committed Version {}, but its Instance could not be published",
+                    candidate.version
+                )));
+            }
+            self.publish_services();
+            claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
+                "App {name} committed Version {}, but the Commit's Stack lease was lost before it finished: {why}",
+                candidate.version
+            )))?;
+            Ok(Committed { version: candidate.version, revoke_pending: false })
+        }.await;
+        if result.is_err() {
+            // A refused candidate no longer holds its Workers' log tags or
+            // exposure; a post-CAS refusal keeps the acknowledged fields.
+            if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+                entry.logs.set_scripts(deployed_scripts(&entry.deployed));
+            }
+            self.exposed(name);
+        }
+        result
     }
 
     /// Loads the staged Artifacts of `workers`, a Commit's in deploy order,

@@ -25,6 +25,7 @@ use anyhow::{Context, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream as TokioUnixStream};
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 use crate::sandbox::landlock::Ruleset;
 
@@ -422,19 +423,38 @@ impl Instance {
         )
     }
 
-    /// SIGTERM allows workerd's cluster handoff. After ten seconds the
-    /// process is killed, then reaped; exit status and stderr classify errors.
-    pub async fn stop(mut self) -> anyhow::Result<ExitStatus> {
+    pub(crate) async fn wait(&mut self) -> anyhow::Result<ExitStatus> {
+        self.child.wait().await.context("reap workerd")
+    }
+
+    pub async fn stop(self) -> anyhow::Result<ExitStatus> {
+        self.stop_fenced(&CancellationToken::new()).await
+    }
+
+    /// SIGTERM allows workerd's cluster handoff. Kill and reap immediately
+    /// on a Bucket fence, or if workerd does not exit before the deadline.
+    pub(crate) async fn stop_fenced(
+        mut self,
+        fence: &CancellationToken,
+    ) -> anyhow::Result<ExitStatus> {
+        if fence.is_cancelled() {
+            return self.kill().await;
+        }
         let pid = self.child.id().context("workerd exited before stop")? as i32;
         // SAFETY: pid is the live child process id.
         if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
-            return Err(io::Error::last_os_error().into());
+            let error = io::Error::last_os_error();
+            return Err(self.discard(error.into()).await);
         }
-        let status = match tokio::time::timeout(STOP_TIMEOUT, self.child.wait()).await {
-            Ok(status) => status?,
-            Err(_) => {
-                self.child.kill().await?;
-                self.child.wait().await?
+        let status = tokio::select! {
+            biased;
+            _ = fence.cancelled() => return self.kill().await,
+            status = tokio::time::timeout(STOP_TIMEOUT, self.child.wait()) => match status {
+                Ok(status) => status?,
+                Err(_) => {
+                    self.child.start_kill().context("kill workerd after drain deadline")?;
+                    self.child.wait().await.context("reap workerd after drain deadline")?
+                },
             }
         };
         let _ = self.stdout_task.await;

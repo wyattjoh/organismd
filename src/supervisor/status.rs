@@ -98,8 +98,11 @@ impl Supervisor {
                     && !app.nodes.is_empty()
                     && app.nodes.iter().all(|node| {
                         node.running
-                            && node.celld.as_ref().and_then(|celld| celld.version.as_ref())
-                                == app.version.as_ref()
+                            && match &node.celld {
+                                Some(celld) => celld.version.as_ref() == app.version.as_ref(),
+                                // The workerd handle is installed only with its Config's Version.
+                                None => node.healthy,
+                            }
                     });
                 AppStatus { app, converged }
             })

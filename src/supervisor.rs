@@ -10,6 +10,7 @@ mod exposure;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
 mod resources;
 mod status;
+mod workerd_instance;
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -39,6 +40,7 @@ use crate::secrets::{self, Broker, Issued};
 use crate::state::{self, Claim};
 use crate::tailscale::{AppService, Tailscaled};
 use backoff::Backoff;
+use workerd_instance::WorkerdInstance;
 
 /// How long a Worker's secrets fetch may take, waiting for its App's broker
 /// lock included, so a slow bucket fails it rather than holding it open.
@@ -124,6 +126,9 @@ pub struct Supervisor {
     closing: AtomicBool,
     /// Cancels sleeping and in-flight background cleanup on shutdown.
     cleanup_stop: CancellationToken,
+    /// Each workerd launch/Commit and child holds a receiver until finished.
+    /// Admission and close both take the apps lock.
+    workerd_tasks: watch::Sender<()>,
     /// Numbers each App incarnation as it is created, so work begun for a
     /// deleted App never applies to one created again under its name.
     created: AtomicU64,
@@ -163,6 +168,8 @@ struct Entry {
     class_keys: crate::app_config::ClassKeys,
     /// The App's one Node, once started.
     node: Option<Arc<Node>>,
+    /// A published workerd Instance, never used as a celld Node.
+    workerd: Option<Arc<WorkerdInstance>>,
     /// The App's Roll in progress, or the last one, should it have failed.
     roll: Option<Roll>,
     /// Why a restored App's Node could not start; retried with the crash
@@ -409,6 +416,7 @@ impl Supervisor {
             changing: tokio::sync::Mutex::new(()),
             unrepaired: Mutex::default(),
             closing: AtomicBool::new(false),
+            workerd_tasks: watch::Sender::new(()),
             cleanup_stop: CancellationToken::new(),
             created: AtomicU64::new(0),
             tailscale: None,
@@ -1018,7 +1026,12 @@ impl Supervisor {
         };
         if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
             entry.stored = stored;
-            if written.is_ok() && entry.created == record.created {
+            // A workerd publication installs the port with the rest of its
+            // committed fields, never in isolation while the child is private.
+            if written.is_ok()
+                && entry.created == record.created
+                && record.runtime != Some(crate::registry::Runtime::Workerd)
+            {
                 entry.port = record.port;
             }
         }
@@ -1095,7 +1108,7 @@ impl Supervisor {
         // finishing requests Serve proxied to it.
         let public = self.public.as_ref().map(|public| public.config());
         let apps = (self.apps.lock().unwrap().values())
-            .filter(|entry| matches!(entry.deletion, Deletion::Live | Deletion::Active))
+            .filter(|entry| entry.can_publish())
             .map(|entry| {
                 let service = AppService {
                     services: entry.exposure(public).services,
@@ -1125,7 +1138,7 @@ impl Supervisor {
             return;
         };
         let routes = (self.apps.lock().unwrap().values())
-            .filter(|entry| matches!(entry.deletion, Deletion::Live | Deletion::Active))
+            .filter(|entry| entry.can_publish())
             .filter_map(|entry| {
                 let hostnames = entry.exposure(Some(public.config())).hostnames;
                 let route = Route {
@@ -1264,12 +1277,20 @@ impl Supervisor {
         self.publish_services();
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
         // Read after the Commit ends: no Node is replaced once deleting is set.
-        let Some((record, node)) = self.apps.lock().unwrap().get(name).map(|entry| {
+        let Some((record, node, workerd)) = self.apps.lock().unwrap().get(name).map(|entry| {
             let mut record = entry.record();
             record.deleting = pending;
-            (record, entry.node.clone())
+            (record, entry.node.clone(), entry.workerd.clone())
         }) else {
             return Err(not_found(name));
+        };
+        let drain = || async {
+            if let Some(node) = &node {
+                node.stop(Shutdown::Preserve).await;
+            }
+            if let Some(instance) = &workerd {
+                instance.stop().await;
+            }
         };
         // First, so a daemon that dies part-way finishes the delete when it
         // restarts rather than restoring the App against a partial Prefix.
@@ -1309,8 +1330,8 @@ impl Supervisor {
                 // new requests away while they drain, and keep the delete
                 // active until they have stopped so a retry cannot overlap
                 // their drain.
-                if landed && let Some(node) = &node {
-                    node.stop(Shutdown::Preserve).await;
+                if landed {
+                    drain().await;
                 }
                 if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
                     if landed {
@@ -1330,9 +1351,7 @@ impl Supervisor {
         // the Node while it finishes the requests it accepted and turns new
         // ones away with a 503, and is cleared only once it has stopped, by
         // `finish_delete`.
-        if let Some(node) = &node {
-            node.stop(Shutdown::Preserve).await;
-        }
+        drain().await;
         // A tombstone can commit just before the lease is lost, including
         // during the Node drain. Keep it delete-only for another authorized
         // DELETE rather than removing the Prefix under a stale lease.
@@ -1630,6 +1649,9 @@ impl Supervisor {
         self.refuse_while_closing()?;
         let entry = live_in(&apps, name)?;
         access::reach_app(scope, name, entry.managed_by.as_ref())?;
+        if entry.runtime != Some(crate::registry::Runtime::Celld) {
+            return Err(Error::Conflict(format!("App {name} does not run celld")));
+        }
         let credentials = self.app_credentials(name).map_err(|error| {
             Error::Conflict(format!("App {name} can't run celld commands yet: {error}"))
         })?;
@@ -1647,7 +1669,10 @@ impl Supervisor {
     pub async fn shutdown(&self) {
         let nodes = self.close();
         // Each Node starts again as itself when organismd does.
-        futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve))).await;
+        tokio::join!(
+            futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve))),
+            self.workerd_tasks.closed(),
+        );
     }
 
     /// Kills every Node of every App at once, with no drain, for when
@@ -1660,6 +1685,7 @@ impl Supervisor {
         tokio::join!(
             futures::future::join_all(nodes.iter().map(|node| node.kill())),
             futures::future::join_all(operators.iter().map(|operators| operators.closed())),
+            self.workerd_tasks.closed(),
         );
     }
 
@@ -2060,6 +2086,13 @@ impl Supervisor {
                 entry
                     .nodes()
                     .map(|node| node.public.port())
+                    .chain(
+                        entry
+                            .workerd
+                            .iter()
+                            .filter(|node| node.running())
+                            .map(|node| node.port),
+                    )
                     .chain(recorded)
                     .collect::<Vec<_>>()
             })
@@ -2248,6 +2281,7 @@ impl Entry {
             previous_owner: record.previous_owner,
             class_keys: record.class_keys,
             node: None,
+            workerd: None,
             roll: None,
             start_error: None,
             deletion: if record.deleting {
@@ -2283,6 +2317,17 @@ impl Entry {
             next_cleanup_retry: None,
             cleanup_generation: 0,
         }
+    }
+
+    fn can_publish(&self) -> bool {
+        matches!(self.deletion, Deletion::Live | Deletion::Active)
+            && match self.runtime {
+                Some(crate::registry::Runtime::Celld) => true,
+                Some(crate::registry::Runtime::Workerd) => {
+                    self.workerd.as_ref().is_some_and(|node| node.running())
+                }
+                None => false,
+            }
     }
 
     /// The public port of the App's Node: the running Node's, or else the
@@ -2384,6 +2429,11 @@ impl Entry {
                     sandboxed: node.sandboxed,
                     celld: None,
                 })
+                .chain(
+                    self.workerd
+                        .iter()
+                        .map(|node| node.view(&self.app.name, self.generation)),
+                )
                 .collect(),
             roll: self.roll.as_ref().map(|roll| RollView {
                 state: match roll.node {

@@ -101,7 +101,13 @@ impl Supervisor {
         tokio::spawn(async move {
             let _changing = lock.lock().await;
             let app = supervisor.live_entry(&name, |entry| {
-                check_incarnation(&name, created, entry.created).map(|()| entry.app.clone())
+                check_incarnation(&name, created, entry.created)?;
+                if entry.runtime != Some(crate::registry::Runtime::Celld) {
+                    return Err(Error::Conflict(format!(
+                        "App {name} cannot rotate storage credentials without a supported Roll"
+                    )));
+                }
+                Ok(entry.app.clone())
             })??;
             let credentials = supervisor.celld.credentials();
             let old = (credentials.rotate(&name, created).await).map_err(Error::Internal)?;
