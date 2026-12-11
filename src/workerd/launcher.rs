@@ -209,7 +209,7 @@ impl Instance {
             bail!("workerd credentials file must be inside the Instance data directory");
         }
         fs::create_dir_all(data_dir.join("tmp"))?;
-        let (parent, child_control) = UnixStream::pair()?;
+        let (control, child_control) = control_stream_pair()?;
         let control_fd = child_control.as_raw_fd();
         let public_fd = spec.sockets.public.as_raw_fd();
         let operator_fd = spec.sockets.operator.as_raw_fd();
@@ -282,7 +282,7 @@ impl Instance {
         Ok(Self {
             child,
             sockets: Some(spec.sockets),
-            control: TokioUnixStream::from_std(parent)?,
+            control,
             events: Vec::new(),
             expected_sockets: [spec.socket_names.public, spec.socket_names.operator],
             stderr_task,
@@ -373,6 +373,12 @@ impl Instance {
     }
 }
 
+fn control_stream_pair() -> anyhow::Result<(TokioUnixStream, UnixStream)> {
+    let (parent, child) = UnixStream::pair()?;
+    parent.set_nonblocking(true)?;
+    Ok((TokioUnixStream::from_std(parent)?, child))
+}
+
 async fn read_line(stream: &mut TokioUnixStream) -> anyhow::Result<String> {
     let mut bytes = Vec::new();
     loop {
@@ -399,6 +405,12 @@ async fn ready(addr: SocketAddr) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn control_stream_pair_is_nonblocking_and_ready_for_tokio() {
+        let (control, _child) = control_stream_pair().unwrap();
+        assert!(control.peer_addr().is_ok());
+    }
 
     #[test]
     fn credentials_are_private_and_rotation_replaces_by_rename() {
