@@ -78,9 +78,6 @@ pub struct DaemonConfig {
     pub public: Option<Value>,
     /// `sandbox.mode`; unset takes [`super::sandbox_mode`].
     pub sandbox: Option<String>,
-    /// `limits.mode`; integration daemons default to `none` so test processes
-    /// run under the CI/container's existing resource policy.
-    pub limits_mode: String,
     /// `sandbox.readPaths`.
     pub sandbox_read_paths: Vec<PathBuf>,
     /// `sandbox.apiApps`.
@@ -121,7 +118,6 @@ impl Default for DaemonConfig {
             tailscale: None,
             public: None,
             sandbox: None,
-            limits_mode: "none".to_string(),
             sandbox_read_paths: Vec::new(),
             sandbox_api_apps: Vec::new(),
             data_dir: None,
@@ -336,7 +332,6 @@ impl Harness {
             "readPaths": config.sandbox_read_paths,
             "apiApps": config.sandbox_api_apps,
         });
-        body["limits"] = json!({ "mode": config.limits_mode });
         let text = format!("// Written by the integration harness.\n{body:#}\n");
         std::fs::write(&path, text).expect("write the daemon config");
 

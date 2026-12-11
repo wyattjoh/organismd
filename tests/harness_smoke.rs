@@ -29,13 +29,12 @@ fn harness_provides_isolated_bucket_and_pinned_celld() {
 }
 
 #[test]
-fn harness_daemon_uses_unlimited_limits_and_the_selected_sandbox_mode() {
+fn harness_daemon_uses_the_selected_sandbox_mode() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon_with(&bucket, DaemonConfig::default());
 
     let (status, body) = daemon.request("GET", "/status", None);
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["limits"]["mode"], "none", "{body}");
     assert_eq!(body["sandbox"]["mode"], harness::sandbox_mode(), "{body}");
 }
