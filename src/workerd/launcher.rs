@@ -644,7 +644,21 @@ mod tests {
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         assert!(!socket_dir.join("op.sock").exists());
-        assert!(TcpListener::bind(public).is_ok());
+        // Parallel Landlock tests fork without exec, so their short-lived
+        // children can still hold a copy of the public listener.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match TcpListener::bind(public) {
+                Ok(_) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("public listener {public} was not released: {error}"),
+            }
+        }
     }
 
     #[test]
