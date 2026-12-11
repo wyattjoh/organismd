@@ -100,6 +100,25 @@ fn declared(config: &Map<String, Value>) -> Result<Vec<Declared<'_>>, String> {
     Ok(declared)
 }
 
+/// Give the Wrangler-style workerd encoder the deployed database identity
+/// for each staged binding. Preview overrides are for Wrangler's local dev,
+/// not the App's database or its Operator/import identity (ADR 0020).
+/// Only the candidate's in-memory Artifact copy is changed.
+pub(crate) fn normalize_workerd_bindings(config: &mut Map<String, Value>) -> Result<(), String> {
+    let identities: Vec<_> = declared(config)?
+        .into_iter()
+        .map(|db| db.identity.to_owned())
+        .collect();
+    if let Some(entries) = config.get_mut("d1_databases").and_then(Value::as_array_mut) {
+        for (entry, identity) in entries.iter_mut().zip(identities) {
+            let binding = entry.as_object_mut().expect("validated D1 declaration");
+            binding.remove("preview_database_id");
+            binding.insert("database_id".into(), Value::String(identity));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `name` is the plain identifier celld takes as a tracking table.
 fn identifier(name: &str) -> bool {
     let mut characters = name.chars();

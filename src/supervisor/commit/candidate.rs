@@ -128,7 +128,11 @@ impl Supervisor {
                 )));
             }
         }
-        let artifacts = with_vars(artifacts, &deployed.vars)?;
+        let mut artifacts = with_vars(artifacts, &deployed.vars)?;
+        for (script, artifact) in scripts.iter().zip(&mut artifacts) {
+            crate::artifact::d1::normalize_workerd_bindings(&mut artifact.config)
+                .map_err(|error| Error::Invalid(format!("Worker {script}: {error}")))?;
+        }
         let workers: Vec<_> = scripts
             .into_iter()
             .zip(&artifacts)

@@ -53,6 +53,79 @@ fn first_commit_routes_assets_without_an_env_binding() {
 }
 
 #[test]
+fn first_commit_uses_the_artifact_database_identity_not_the_binding_alias() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let reader = |alias: &str, name: &str| {
+        daemon.stage(json!({
+            "module": { "name": "worker.js", "content": format!(r#"
+                export default {{ async fetch(request, env) {{
+                    const db = env.{alias};
+                    await db.exec('CREATE TABLE IF NOT EXISTS items (name TEXT)');
+                    return Response.json((await db.prepare('SELECT name FROM items').all()).results);
+                }} }};
+            "#) },
+            "config": {
+                "compatibility_date": "2026-09-01",
+                "d1_databases": [{ "binding": alias, "database_name": name }],
+            },
+        }))
+    };
+    let reports = reader("REPORTS", "main");
+    let isolated = reader("DB", "isolated");
+    let shop = daemon.stage(json!({
+        "module": { "name": "worker.js", "content": r#"
+            export default { async fetch(request, env) {
+                const path = new URL(request.url).pathname;
+                if (path === '/reports') return env.REPORTS.fetch(request);
+                if (path === '/isolated') return env.ISOLATED.fetch(request);
+                if (path === '/explicit') {
+                    return Response.json((await env.EXPLICIT.prepare('SELECT name FROM items').all()).results);
+                }
+                await env.DB.exec('CREATE TABLE items (name TEXT)');
+                await env.DB.prepare('INSERT INTO items VALUES (?)').bind('main only').run();
+                return new Response('inserted');
+            } };
+        "# },
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "d1_databases": [
+                { "binding": "DB", "database_name": "main" },
+                { "binding": "EXPLICIT", "database_name": "display-name", "database_id": "main", "preview_database_id": "preview" },
+            ],
+            "services": [{ "binding": "REPORTS", "service": "reports" }, { "binding": "ISOLATED", "service": "isolated" }],
+        },
+    }));
+    let (status, response) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "defaultScript": "shop",
+            "workers": [
+                { "script": "reports", "artifact": reports },
+                { "script": "isolated", "artifact": isolated },
+                { "script": "shop", "artifact": shop },
+            ],
+        })),
+    );
+    assert_eq!(status, 200, "{response}\n{}", daemon.logs());
+    let (_, running) = daemon.request("GET", "/apps/shop", None);
+    let address = format!("127.0.0.1:{}", running["port"]);
+    assert_eq!(http_get(&address, "/insert"), (200, "inserted".into()));
+    assert_eq!(
+        http_get(&address, "/reports"),
+        (200, r#"[{"name":"main only"}]"#.into())
+    );
+    assert_eq!(http_get(&address, "/isolated"), (200, "[]".into()));
+    assert_eq!(
+        http_get(&address, "/explicit"),
+        (200, r#"[{"name":"main only"}]"#.into())
+    );
+}
+
+#[test]
 fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
