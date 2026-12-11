@@ -31,6 +31,13 @@ pub struct Record {
     /// `adopt`), if one took it over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_owner: Option<String>,
+    /// Durable Object namespace keys held by this App, including retired classes.
+    /// Keys are assigned and updated together with the App Config's Version.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::app_config::ClassKeys::is_empty"
+    )]
+    pub class_keys: crate::app_config::ClassKeys,
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,

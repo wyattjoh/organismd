@@ -157,6 +157,8 @@ struct Entry {
     managed_by: Option<ManagedBy>,
     /// Whom the App's last takeover took it from.
     previous_owner: Option<String>,
+    /// Durable Object namespace identity assigned by the App Config producer.
+    class_keys: crate::app_config::ClassKeys,
     /// The App's one Node, once started.
     node: Option<Arc<Node>>,
     /// The App's Roll in progress, or the last one, should it have failed.
@@ -569,6 +571,7 @@ impl Supervisor {
             app,
             managed_by: claim.as_ref().map(|claim| claim.managed_by.clone()),
             previous_owner: None,
+            class_keys: crate::app_config::ClassKeys::default(),
             version: None,
             artifact: None,
             deployed: None,
@@ -2233,6 +2236,7 @@ impl Entry {
             app: record.app,
             managed_by: record.managed_by,
             previous_owner: record.previous_owner,
+            class_keys: record.class_keys,
             node: None,
             roll: None,
             start_error: None,
@@ -2288,6 +2292,7 @@ impl Entry {
             app: self.app.clone(),
             managed_by: self.managed_by.clone(),
             previous_owner: self.previous_owner.clone(),
+            class_keys: self.class_keys.clone(),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             deployed: self.deployed.clone(),
