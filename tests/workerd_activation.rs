@@ -126,6 +126,52 @@ fn first_commit_uses_the_artifact_database_identity_not_the_binding_alias() {
 }
 
 #[test]
+fn first_commit_refuses_unsettled_or_invalid_class_migrations_before_launch() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let original = bucket.get("_organism/apps/shop.json").unwrap();
+    for (migration, diagnostic) in [
+        (
+            json!({ "renamed_classes": [{ "from": "Old", "to": "Counter" }] }),
+            "not recorded in the Registry",
+        ),
+        (
+            json!({ "transferred_classes": [{ "from": "Old", "from_script": "elsewhere", "to": "Counter" }] }),
+            "not recorded in the Registry",
+        ),
+        (
+            json!({ "renamed_classes": [{ "from": "Old", "to": "Unbound" }] }),
+            "not hosted",
+        ),
+        (
+            json!({ "transferred_classes": [{ "from": "Old", "to": "Counter" }] }),
+            "from_script",
+        ),
+        (json!({ "deleted_classes": ["Old"] }), "deleted_classes"),
+        (json!({ "unknown_step": ["Counter"] }), "unknown_step"),
+    ] {
+        let mut artifact = counter();
+        artifact["config"]["migrations"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(migration.as_object().unwrap().clone());
+        let id = daemon.stage(artifact);
+        let (status, response) =
+            daemon.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id)));
+        assert_eq!(status, 400, "{response}\n{}", daemon.logs());
+        assert!(
+            response["error"].as_str().unwrap().contains(diagnostic),
+            "{response}"
+        );
+        assert_eq!(bucket.get("_organism/apps/shop.json").unwrap(), original);
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        assert!(app["nodes"].as_array().unwrap().is_empty(), "{app}");
+    }
+}
+
+#[test]
 fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();

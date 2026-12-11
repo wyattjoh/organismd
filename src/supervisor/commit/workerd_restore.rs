@@ -159,7 +159,12 @@ impl Supervisor {
             artifacts = self.load_workers(name, deployed) => artifacts?,
         };
         let candidate = self
-            .start_workerd_candidate(&fallback, deployed, artifacts)
+            .start_workerd_candidate(
+                &fallback,
+                deployed,
+                artifacts,
+                super::candidate::CandidateClasses::Restore,
+            )
             .await?;
         let node = Arc::new(self.own_workerd(
             candidate.instance,

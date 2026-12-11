@@ -45,6 +45,10 @@ impl ClassKeys {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub(crate) fn contains(&self, class: &ClassId) -> bool {
+        self.0.contains_key(&class.registry_key())
+    }
 }
 
 /// Bundled namespaces are fixed and outside the App class-key namespace.

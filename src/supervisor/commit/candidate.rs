@@ -7,18 +7,23 @@ use std::net::SocketAddr;
 use anyhow::{Context, anyhow};
 
 use super::{Error, Supervisor, served_script, with_vars, worker_scripts};
-use crate::app_config::{ClassKeys, RequestedClass};
+use crate::app_config::ClassKeys;
 use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record, Runtime};
 use crate::supervisor::{Placement, check_incarnation, not_found, remove_dir};
 use crate::workerd::config::{
-    AppConfigInput, ClusterSettings, SocketBindings, WorkerInput, encode_app_config_with_runtime,
-    local_classes,
+    AppConfigInput, ClusterSettings, SocketBindings, WorkerInput, encode_preflighted_app_config,
+    preflight_class_update, restore_class_plan,
 };
 use crate::workerd::launcher::{
     CredentialsFile, Instance, InstanceSockets, InstanceSpec, SocketNames,
 };
 use crate::{token, workerd};
+
+pub(in crate::supervisor) enum CandidateClasses {
+    Commit,
+    Restore,
+}
 
 pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) instance: Instance,
@@ -91,6 +96,7 @@ impl Supervisor {
         record: &Record,
         deployed: &Deployed,
         artifacts: Vec<Artifact>,
+        classes: CandidateClasses,
     ) -> Result<WorkerdCandidate<'_>, Error> {
         if record.runtime != Some(Runtime::Workerd) {
             return Err(Error::Invalid(
@@ -138,14 +144,11 @@ impl Supervisor {
             .zip(&artifacts)
             .map(|(script, artifact)| WorkerInput { script, artifact })
             .collect();
-        let requested_classes: Vec<_> = local_classes(&workers)
-            .map_err(Error::Invalid)?
-            .into_iter()
-            .map(|id| RequestedClass {
-                id,
-                renamed_from: None,
-            })
-            .collect();
+        let class_plan = match classes {
+            CandidateClasses::Commit => preflight_class_update(&workers, &record.class_keys),
+            CandidateClasses::Restore => restore_class_plan(&workers, &record.class_keys),
+        }
+        .map_err(Error::Invalid)?;
         let target = served_script(app, deployed);
         let ingress = workers
             .iter()
@@ -196,13 +199,11 @@ impl Supervisor {
             public: "public".into(),
             operator: "operator".into(),
         };
-        let encoded = encode_app_config_with_runtime(
+        let encoded = encode_preflighted_app_config(
             &AppConfigInput {
                 workers: &workers,
                 assets_root: &assets_root,
                 secret_vars: &BTreeSet::new(),
-                held_class_keys: &record.class_keys,
-                requested_classes: &requested_classes,
             },
             &SocketBindings {
                 public_name: socket_names.public.clone(),
@@ -216,13 +217,9 @@ impl Supervisor {
                 key: token::hex(&token::random::<32>().map_err(Error::Internal)?),
                 storage_root: data_dir.clone(),
             },
+            class_plan,
         )
         .map_err(Error::Invalid)?;
-        if record.deployed.is_some() && encoded.class_keys.0 != record.class_keys.0 {
-            return Err(Error::Invalid(
-                "workerd Commit does not match its recorded class keys".into(),
-            ));
-        }
 
         crate::lease::guard(fence, async {
             // An unpublished attempt may have staged different files in the same slot.
@@ -286,6 +283,7 @@ impl Supervisor {
 
 #[cfg(test)]
 mod tests {
+    use super::CandidateClasses;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -395,7 +393,7 @@ mod tests {
         let (_dir, supervisor, mut record, deployed, artifacts) = fixture(None);
         record.deployed = Some(deployed.clone());
         let error = supervisor
-            .start_workerd_candidate(&record, &deployed, artifacts)
+            .start_workerd_candidate(&record, &deployed, artifacts, CandidateClasses::Restore)
             .await
             .err()
             .expect("restore cannot assign a new key");
@@ -435,7 +433,12 @@ mod tests {
             .await
             .unwrap();
         let candidate = supervisor
-            .start_workerd_candidate(&record, &deployed, artifacts.clone())
+            .start_workerd_candidate(
+                &record,
+                &deployed,
+                artifacts.clone(),
+                CandidateClasses::Commit,
+            )
             .await
             .unwrap_or_else(|error| panic!("{}", error.message()));
         let pid = candidate.instance.pid().unwrap();
@@ -480,7 +483,7 @@ mod tests {
         );
         artifacts.push(router);
         let routed = supervisor
-            .start_workerd_candidate(&record, &deployed, artifacts)
+            .start_workerd_candidate(&record, &deployed, artifacts, CandidateClasses::Commit)
             .await
             .unwrap_or_else(|error| panic!("{}", error.message()));
         let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -500,7 +503,7 @@ mod tests {
     async fn failed_workerd_candidate_releases_its_slot() {
         let (_dir, supervisor, record, deployed, artifacts) = fixture(None);
         let error = supervisor
-            .start_workerd_candidate(&record, &deployed, artifacts)
+            .start_workerd_candidate(&record, &deployed, artifacts, CandidateClasses::Commit)
             .await
             .err()
             .expect("an unreachable bucket cannot become ready");

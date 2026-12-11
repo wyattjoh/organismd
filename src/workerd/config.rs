@@ -7,7 +7,10 @@ use capnp::message::{Builder, HeapAllocator};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::app_config::{ClassId, ClassKeys, RequestedClass, resolve_class_keys};
+mod classes;
+
+pub(crate) use self::classes::{ClassPlan, preflight_class_update, restore_class_plan};
+use crate::app_config::{ClassId, ClassKeys};
 use crate::artifact::Artifact;
 
 /// One Worker in an App Config, with its stable service name and Artifact.
@@ -26,10 +29,6 @@ pub struct AppConfigInput<'a> {
     /// Names of secret vars by `(script, binding)`. Artifact vars have no secret classification;
     /// the caller supplies this explicitly. Native secret values are not available until INFRA-447.
     pub secret_vars: &'a BTreeSet<(String, String)>,
-    /// Registry-held class keys, including retired Durable Object classes.
-    pub held_class_keys: &'a ClassKeys,
-    /// Current class declarations and explicit rename/transfer sources for this Config.
-    pub requested_classes: &'a [RequestedClass],
 }
 
 /// Public and Operator HTTP socket routes.
@@ -80,8 +79,9 @@ pub struct EncodedConfig {
     pub class_keys: ClassKeys,
 }
 
-/// Encodes a deterministic Cap'n Proto Config using the vendored workerd schema.
-pub fn encode_app_config(input: &AppConfigInput<'_>) -> Result<EncodedConfig, String> {
+/// Encodes a deterministic fixture Config using the vendored workerd schema.
+#[cfg(test)]
+fn encode_app_config(input: &AppConfigInput<'_>) -> Result<EncodedConfig, String> {
     encode_app_config_with_runtime(
         input,
         &SocketBindings::default(),
@@ -89,11 +89,23 @@ pub fn encode_app_config(input: &AppConfigInput<'_>) -> Result<EncodedConfig, St
     )
 }
 
-/// Encodes a Config with Instance socket routes and Cluster settings.
-pub fn encode_app_config_with_runtime(
+/// Encodes a fixture Config as a first Commit.
+#[cfg(test)]
+fn encode_app_config_with_runtime(
     input: &AppConfigInput<'_>,
     sockets: &SocketBindings,
     cluster: &ClusterSettings,
+) -> Result<EncodedConfig, String> {
+    let classes = preflight_class_update(input.workers, &ClassKeys::default())?;
+    encode_preflighted_app_config(input, sockets, cluster, classes)
+}
+
+/// Encodes a Config with preflighted active namespaces and Instance settings.
+pub(crate) fn encode_preflighted_app_config(
+    input: &AppConfigInput<'_>,
+    sockets: &SocketBindings,
+    cluster: &ClusterSettings,
+    classes: ClassPlan,
 ) -> Result<EncodedConfig, String> {
     if sockets.public_name.is_empty()
         || sockets.operator_name.is_empty()
@@ -110,44 +122,13 @@ pub fn encode_app_config_with_runtime(
         worker.artifact.validate()?;
         validate_worker_config(worker)?;
     }
-    let requested_ids = input
-        .requested_classes
-        .iter()
-        .map(|class| class.id.clone())
-        .collect::<BTreeSet<_>>();
-    let declared_ids = local_classes(input.workers)?;
-    if declared_ids != requested_ids {
-        return Err("requested Durable Object classes do not match Artifact bindings".into());
-    }
-    let (class_keys, assignments) =
-        resolve_class_keys(input.held_class_keys, input.requested_classes)?;
-    let bytes = encode_config(input, &assignments, sockets, cluster, false)?;
-    let version = hex_digest(&encode_config(input, &assignments, sockets, cluster, true)?);
+    let bytes = encode_config(input, &classes, sockets, cluster, false)?;
+    let version = hex_digest(&encode_config(input, &classes, sockets, cluster, true)?);
     Ok(EncodedConfig {
         bytes,
         version,
-        class_keys,
+        class_keys: classes.class_keys,
     })
-}
-
-/// Distinct classes hosted locally, not bindings reaching another Worker.
-pub(crate) fn local_classes(workers: &[WorkerInput<'_>]) -> Result<BTreeSet<ClassId>, String> {
-    let mut declared_ids = BTreeSet::new();
-    for worker in workers {
-        for binding in durable_object_bindings(worker.artifact)? {
-            if binding.get("script_name").is_some() {
-                continue;
-            }
-            let class_name = binding
-                .get("class_name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    "durable_objects.bindings[].class_name must be a string".to_string()
-                })?;
-            declared_ids.insert(ClassId::new(worker.script, class_name));
-        }
-    }
-    Ok(declared_ids)
 }
 
 /// Create the writable roots referenced by generated DiskDirectory services.
@@ -160,7 +141,7 @@ pub(crate) fn prepare_storage_dirs(root: &Path) -> std::io::Result<()> {
 
 fn encode_config(
     input: &AppConfigInput<'_>,
-    class_keys: &BTreeMap<ClassId, String>,
+    classes: &ClassPlan,
     sockets: &SocketBindings,
     cluster: &ClusterSettings,
     redact_secrets: bool,
@@ -257,9 +238,12 @@ fn encode_config(
         let service_bindings = array(config.get("services"), "services")?;
         let worker_loaders = array(config.get("worker_loaders"), "worker_loaders")?;
         let durable_objects = durable_object_bindings(worker.artifact)?;
+        let mut seen_classes = BTreeSet::new();
         let owned_objects = durable_objects
             .iter()
             .filter(|binding| binding.get("script_name").is_none())
+            .filter_map(|binding| binding.get("class_name").and_then(Value::as_str))
+            .filter(|class_name| seen_classes.insert(*class_name))
             .collect::<Vec<_>>();
         let asset_binding = asset_binding(worker.artifact)?;
         let kv_namespaces = array(config.get("kv_namespaces"), "kv_namespaces")?;
@@ -313,7 +297,7 @@ fn encode_config(
                 .and_then(Value::as_str)
                 .unwrap_or(worker.script);
             let id = ClassId::new(script, class_name);
-            if !class_keys.contains_key(&id) {
+            if !classes.assignments.contains_key(&id) {
                 return Err(format!(
                     "no uniqueKey was resolved for {class_name:?} in Worker {script:?}"
                 ));
@@ -384,19 +368,12 @@ fn encode_config(
                 .init_durable_object_storage()
                 .set_local_disk(DO_STORAGE_SERVICE);
         }
-        let sqlite_classes = sqlite_classes(worker.artifact)?;
         let mut namespaces = target
             .reborrow()
             .init_durable_object_namespaces(owned_objects.len() as u32);
-        for (index, durable_object) in owned_objects.iter().enumerate() {
-            let class_name = durable_object
-                .get("class_name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    "durable_objects.bindings[].class_name must be a string".to_string()
-                })?;
+        for (index, class_name) in owned_objects.into_iter().enumerate() {
             let id = ClassId::new(worker.script, class_name);
-            let key = class_keys.get(&id).ok_or_else(|| {
+            let key = classes.assignments.get(&id).ok_or_else(|| {
                 format!(
                     "no uniqueKey was resolved for {class_name:?} in {:?}",
                     worker.script
@@ -405,7 +382,7 @@ fn encode_config(
             let mut namespace = namespaces.reborrow().get(index as u32);
             namespace.set_class_name(class_name);
             namespace.set_unique_key(key);
-            namespace.set_enable_sql(sqlite_classes.contains(class_name));
+            namespace.set_enable_sql(classes.sqlite.contains(&id));
         }
     }
     let mut asset_index = 0;
@@ -1540,18 +1517,6 @@ fn insert_binding_name<'a>(
     Ok(())
 }
 
-fn sqlite_classes(artifact: &Artifact) -> Result<BTreeSet<&str>, String> {
-    let migrations = array(artifact.config.get("migrations"), "migrations")?;
-    let mut sqlite = BTreeSet::new();
-    for migration in migrations {
-        sqlite.extend(string_array(
-            migration.get("new_sqlite_classes"),
-            "migrations[].new_sqlite_classes",
-        )?);
-    }
-    Ok(sqlite)
-}
-
 fn durable_object_bindings(artifact: &Artifact) -> Result<&[Value], String> {
     match artifact
         .config
@@ -1604,14 +1569,10 @@ mod tests {
             script: "shop",
             artifact: &artifact(),
         };
-        let class_keys = ClassKeys::default();
-        let requested_classes = [];
         let input = AppConfigInput {
             workers: std::slice::from_ref(&worker),
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &class_keys,
-            requested_classes: &requested_classes,
         };
         let one = encode_app_config(&input).unwrap();
         let two = encode_app_config(&input).unwrap();
@@ -1695,8 +1656,6 @@ mod tests {
                 workers: &workers,
                 assets_root: Path::new("/assets"),
                 secret_vars: &BTreeSet::new(),
-                held_class_keys: &ClassKeys::default(),
-                requested_classes: &[],
             },
             &SocketBindings::default(),
             &ClusterSettings::default(),
@@ -1791,8 +1750,6 @@ mod tests {
             workers: &workers,
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         })
         .unwrap();
         let reader =
@@ -1923,11 +1880,6 @@ mod tests {
                 workers: std::slice::from_ref(&worker),
                 assets_root: Path::new("/assets"),
                 secret_vars: &BTreeSet::new(),
-                held_class_keys: &ClassKeys::default(),
-                requested_classes: &[RequestedClass {
-                    id: ClassId::new("shop", "Counter"),
-                    renamed_from: None,
-                }],
             },
             &SocketBindings::default(),
             &ClusterSettings {
@@ -1987,8 +1939,6 @@ mod tests {
             workers: &workers,
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         };
         let first = ClusterSettings {
             storage_root: PathBuf::from("/tmp/instance-one"),
@@ -2032,8 +1982,6 @@ mod tests {
             workers: &workers,
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         })
         .unwrap_err();
         assert!(
@@ -2074,22 +2022,16 @@ mod tests {
             },
         ];
         let secret_vars = BTreeSet::from([("shop".to_string(), "TOKEN".to_string())]);
-        let class_keys = ClassKeys::default();
-        let requested_classes = [];
         let one = encode_app_config(&AppConfigInput {
             workers: &workers_one,
             assets_root: Path::new("/assets"),
             secret_vars: &secret_vars,
-            held_class_keys: &class_keys,
-            requested_classes: &requested_classes,
         })
         .unwrap();
         let two = encode_app_config(&AppConfigInput {
             workers: &workers_two,
             assets_root: Path::new("/assets"),
             secret_vars: &secret_vars,
-            held_class_keys: &class_keys,
-            requested_classes: &requested_classes,
         })
         .unwrap();
         assert_ne!(one.bytes, two.bytes);
@@ -2113,8 +2055,6 @@ mod tests {
             workers: &workers_three,
             assets_root: Path::new("/assets"),
             secret_vars: &secret_vars,
-            held_class_keys: &class_keys,
-            requested_classes: &requested_classes,
         })
         .unwrap();
         assert_ne!(two.version, three.version);
@@ -2138,8 +2078,6 @@ mod tests {
             workers: &[worker],
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         };
         let cluster = ClusterSettings {
             storage_root: PathBuf::from("/instance-a/apps/shop"),
@@ -2206,8 +2144,6 @@ mod tests {
             workers: &[worker],
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         };
         let sockets = SocketBindings::default();
         let one_cluster = ClusterSettings {
@@ -2249,18 +2185,11 @@ mod tests {
             script: "shop",
             artifact: &artifact,
         };
-        let held = ClassKeys::default();
         let class_id = ClassId::new("shop", "Counter");
-        let requested = [RequestedClass {
-            id: class_id.clone(),
-            renamed_from: None,
-        }];
         let input = AppConfigInput {
             workers: &[worker],
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &held,
-            requested_classes: &requested,
         };
         let encoded = encode_app_config(&input).unwrap();
         let expected = crate::app_config::derive_unique_key(&class_id);
@@ -2307,8 +2236,6 @@ mod tests {
             workers: &[worker],
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         };
         let sockets = SocketBindings {
             public_name: "public".into(),
@@ -2322,8 +2249,6 @@ mod tests {
             workers: input.workers,
             assets_root: Path::new("/different/assets/root"),
             secret_vars: input.secret_vars,
-            held_class_keys: input.held_class_keys,
-            requested_classes: input.requested_classes,
         };
         let different_root = encode_app_config_with_runtime(
             &different_root_input,
@@ -2380,13 +2305,10 @@ mod tests {
                 artifact: &other,
             },
         ];
-        let held = ClassKeys::default();
         let input = AppConfigInput {
             workers: &workers,
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &held,
-            requested_classes: &[],
         };
         let error = encode_app_config(&input).unwrap_err();
         assert!(error.contains("service name"), "{error}");
@@ -2406,13 +2328,10 @@ mod tests {
             script: "shop",
             artifact: &duplicate_services,
         };
-        let held = ClassKeys::default();
         let input = AppConfigInput {
             workers: &[worker],
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &held,
-            requested_classes: &[],
         };
         let error = encode_app_config(&input).unwrap_err();
         assert!(
@@ -2432,8 +2351,6 @@ mod tests {
             workers: &[worker],
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &held,
-            requested_classes: &[],
         };
         assert!(
             encode_app_config(&input)
@@ -2450,14 +2367,10 @@ mod tests {
                 script,
                 artifact: &artifact,
             });
-            let class_keys = ClassKeys::default();
-            let requested_classes = [];
             let input = AppConfigInput {
                 workers: &workers,
                 assets_root: Path::new("/assets"),
                 secret_vars: &BTreeSet::new(),
-                held_class_keys: &class_keys,
-                requested_classes: &requested_classes,
             };
             assert!(encode_app_config(&input).is_err());
         }
@@ -2482,8 +2395,6 @@ mod tests {
             workers: &[worker],
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         })
         .unwrap_err();
         assert!(error.contains("kv_namespaces needs a Worker"), "{error}");
@@ -2507,8 +2418,6 @@ mod tests {
             workers: &[worker],
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         })
         .unwrap_err();
         assert!(
@@ -2533,8 +2442,6 @@ mod tests {
                 workers: &[worker],
                 assets_root: Path::new("/assets"),
                 secret_vars: &BTreeSet::new(),
-                held_class_keys: &ClassKeys::default(),
-                requested_classes: &[],
             })
             .unwrap_err();
             assert!(error.contains("not supported"), "{field}: {error}");
@@ -2567,8 +2474,6 @@ mod tests {
             workers: &workers,
             assets_root: Path::new("/assets"),
             secret_vars: &BTreeSet::new(),
-            held_class_keys: &ClassKeys::default(),
-            requested_classes: &[],
         })
         .unwrap_err();
         assert!(

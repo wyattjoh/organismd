@@ -837,17 +837,18 @@ mod tests {
         region: &str,
         credentials: &CredentialsFile,
         storage_root: &Path,
+        transfer_from: Option<&crate::app_config::ClassKeys>,
     ) -> crate::workerd::config::EncodedConfig {
-        use crate::app_config::{ClassId, ClassKeys, RequestedClass};
+        use crate::app_config::{ClassId, ClassKeys};
         use crate::artifact::Artifact;
         use crate::workerd::config::{
             AppConfigInput, ClusterSettings, SocketBindings, WorkerInput,
-            encode_app_config_with_runtime,
+            encode_preflighted_app_config, preflight_class_update,
         };
         use serde_json::json;
         use std::collections::BTreeSet;
 
-        let main: Artifact = serde_json::from_value(json!({
+        let mut main: Artifact = serde_json::from_value(json!({
             "module": {"name":"main.js", "content": r#"
 import { WorkflowEntrypoint } from 'cloudflare:workers';
 export class Counter {
@@ -860,7 +861,9 @@ export class Flow extends WorkflowEntrypoint {
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (path === '/actor-id') return new Response(env.COUNTER.idFromName('smoke').toString());
     if (path === '/counter') return env.COUNTER.get(env.COUNTER.idFromName('smoke')).fetch(request);
+    if (path.startsWith('/counter/')) return env.COUNTER.get(env.COUNTER.idFromString(path.slice(9))).fetch(request);
     if (path === '/kv-large') { const value = 'x'.repeat(70000); await env.CACHE.put('large', value); return new Response(String((await env.CACHE.get('large')).length)); }
     if (path === '/shared') { await env.CACHE.put('shared', 'shared-ok'); return env.COMPANION.fetch('https://companion/read'); }
     if (path === '/d1') { await env.DB.exec('CREATE TABLE IF NOT EXISTS smoke (n INTEGER)'); await env.DB.exec('INSERT INTO smoke VALUES (1)'); const row = await env.DB.prepare('SELECT COUNT(*) AS n FROM smoke').first(); return new Response(String(row.n)); }
@@ -883,7 +886,7 @@ export default {
                 "services":[{"binding":"COMPANION","service":"companion"}]
             }
         })).unwrap();
-        let companion: Artifact = serde_json::from_value(json!({
+        let mut companion: Artifact = serde_json::from_value(json!({
             "module": {"name":"companion.js", "content": r#"
 export default {
   async fetch(request, env) { return new Response(await env.CACHE.get('shared') ?? 'missing'); },
@@ -896,6 +899,29 @@ export default {
                 "queues":{"consumers":[{"queue":"fixture-queue","max_batch_size":1}]}
             }
         })).unwrap();
+        if transfer_from.is_some() {
+            main.config.insert(
+                "durable_objects".into(),
+                json!({"bindings":[
+                    {"name":"COUNTER","class_name":"MovedCounter","script_name":"companion"}
+                ]}),
+            );
+            companion.config.insert(
+                "durable_objects".into(),
+                json!({"bindings":[
+                    {"name":"COUNTER","class_name":"MovedCounter"}
+                ]}),
+            );
+            companion.config.insert("migrations".into(), json!([{
+                "tag":"move-counter", "transferred_classes":[{"from":"Counter","from_script":app,"to":"MovedCounter"}]
+            }]));
+            companion.module.as_mut().unwrap().content.push_str(r#"
+export class MovedCounter {
+  constructor(ctx) { this.ctx = ctx; }
+  async fetch() { const n = ((await this.ctx.storage.get('n')) ?? 0) + 1; await this.ctx.storage.put('n', n); return new Response(String(n)); }
+}
+"#);
+        }
         let workers = [
             WorkerInput {
                 script: app,
@@ -906,17 +932,19 @@ export default {
                 artifact: &companion,
             },
         ];
-        let classes = [RequestedClass {
-            id: ClassId::new(app, "Counter"),
-            renamed_from: None,
-        }];
-        encode_app_config_with_runtime(
+        let empty = ClassKeys::default();
+        let classes = preflight_class_update(&workers, transfer_from.unwrap_or(&empty)).unwrap();
+        if transfer_from.is_some() {
+            assert_eq!(
+                classes.assignments[&ClassId::new("companion", "MovedCounter")],
+                format!("cells:v1:{}:{app}:Counter", app.len())
+            );
+        }
+        encode_preflighted_app_config(
             &AppConfigInput {
                 workers: &workers,
                 assets_root: storage_root,
                 secret_vars: &BTreeSet::new(),
-                held_class_keys: &ClassKeys::default(),
-                requested_classes: &classes,
             },
             &SocketBindings {
                 public_name: "public".into(),
@@ -934,6 +962,7 @@ export default {
                 key: "launcher-fixture-cluster-secret-at-least-32-bytes".into(),
                 storage_root: storage_root.into(),
             },
+            classes,
         )
         .expect("encode real App Config")
     }
@@ -1026,8 +1055,15 @@ export default {
         let data_dir = dir.path().join("node");
         let credentials = CredentialsFile::new(&data_dir, &access_key, &secret_key, None).unwrap();
         crate::workerd::config::prepare_storage_dirs(&data_dir).unwrap();
-        let compiled =
-            app_config_fixture(bucket, &app, &endpoint, &region, &credentials, &data_dir);
+        let compiled = app_config_fixture(
+            bucket,
+            &app,
+            &endpoint,
+            &region,
+            &credentials,
+            &data_dir,
+            None,
+        );
         let generated_version = compiled.version.clone();
         eprintln!("generated App Config Version: {generated_version}");
 
@@ -1102,6 +1138,10 @@ export default {
             counter.contains("200 OK") && counter.contains("\r\n\r\n1"),
             "{counter}"
         );
+        let actor_id = fixture_get(public_addr, "/actor-id");
+        assert!(actor_id.contains("200 OK"), "{actor_id}");
+        let (_, actor_id) = actor_id.split_once("\r\n\r\n").unwrap();
+        assert_eq!(actor_id.len(), 64, "{actor_id}");
         let large_kv = fixture_get(public_addr, "/kv-large");
         assert!(
             large_kv.contains("200 OK") && large_kv.contains("\r\n\r\n70000"),
@@ -1135,8 +1175,8 @@ export default {
         assert!(response.contains("launcher-ok"), "{response}");
         assert!(instance.stop().await.unwrap().success());
 
-        // A new empty data directory must recover the Durable Object's value
-        // from the same App Prefix, not from the previous Instance's disk.
+        // Test the reusable update seam without enabling a second daemon Commit.
+        // Another Worker must host the existing ID and its value on empty disk.
         let restarted_data_dir = dir.path().join("node-restarted");
         let restarted_credentials =
             CredentialsFile::new(&restarted_data_dir, &access_key, &secret_key, None).unwrap();
@@ -1148,10 +1188,11 @@ export default {
             &region,
             &restarted_credentials,
             &restarted_data_dir,
+            Some(&compiled.class_keys),
         );
-        assert_eq!(restarted_config.version, generated_version);
+        assert_ne!(restarted_config.version, generated_version);
         eprintln!(
-            "regenerated App Config Version: {}",
+            "App Config Version after class transfer: {}",
             restarted_config.version
         );
         let restarted_sockets = InstanceSockets::bind(
@@ -1180,7 +1221,7 @@ export default {
         fixture_wait_ready(&mut restarted).await;
         let greeting = fixture_get(public_addr, "/");
         assert!(greeting.contains("launcher-ok"), "{greeting}");
-        let counter = fixture_get(public_addr, "/counter");
+        let counter = fixture_get(public_addr, &format!("/counter/{actor_id}"));
         assert!(
             counter.contains("200 OK") && counter.contains("\r\n\r\n2"),
             "{counter}"

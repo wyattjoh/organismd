@@ -872,7 +872,7 @@ impl Supervisor {
         self.expose(name, &commit)?;
         let result = async {
             self.live_entry(name, |entry| entry.logs.set_scripts(deployed_scripts([&commit])))?;
-            let candidate = self.start_workerd_candidate(&fallback, &commit, artifacts).await?;
+            let candidate = self.start_workerd_candidate(&fallback, &commit, artifacts, candidate::CandidateClasses::Commit).await?;
             let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, 0, tracked.clone()));
             let record = Record {
                 port: candidate.port,
