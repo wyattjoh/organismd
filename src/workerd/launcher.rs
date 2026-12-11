@@ -215,6 +215,7 @@ impl Instance {
         let operator_fd = spec.sockets.operator.as_raw_fd();
         let mut command = Command::new(&spec.program);
         command
+            .env_clear()
             .args(["serve", "--binary", "-", "--experimental"])
             .args([
                 "--socket-fd",
@@ -336,6 +337,23 @@ impl Instance {
         &self.events
     }
 
+    /// The owned workerd process ID while it is running.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Immediately kills and reaps a candidate that must not be published.
+    /// Unlike `stop`, this does not allow a graceful cluster handoff.
+    pub async fn kill(mut self) -> anyhow::Result<ExitStatus> {
+        if self.child.try_wait()?.is_none() {
+            self.child.start_kill().context("kill workerd")?;
+        }
+        let status = self.child.wait().await.context("reap killed workerd")?;
+        let _ = self.stdout_task.await;
+        let _ = self.stderr_task.await;
+        Ok(status)
+    }
+
     async fn failure(&mut self, status: ExitStatus) -> anyhow::Error {
         let stderr = std::mem::replace(&mut self.stderr_task, tokio::spawn(async { Vec::new() }))
             .await
@@ -410,6 +428,48 @@ mod tests {
     async fn control_stream_pair_is_nonblocking_and_ready_for_tokio() {
         let (control, _child) = control_stream_pair().unwrap();
         assert!(control.peer_addr().is_ok());
+    }
+
+    #[tokio::test]
+    async fn kill_reaps_a_candidate_without_graceful_shutdown() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stdout_task = tokio::spawn(async move {
+            tokio::io::copy(
+                &mut tokio::io::BufReader::new(stdout),
+                &mut tokio::io::sink(),
+            )
+            .await
+            .ok();
+        });
+        let stderr = child.stderr.take().unwrap();
+        let stderr_task = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            let mut stderr = stderr;
+            let _ = stderr.read_to_end(&mut bytes).await;
+            bytes
+        });
+        let (control, _peer) = control_stream_pair().unwrap();
+        let candidate = Instance {
+            child,
+            sockets: None,
+            control,
+            events: Vec::new(),
+            expected_sockets: [String::new(), String::new()],
+            stderr_task,
+            stdout_task,
+        };
+
+        assert_eq!(candidate.pid(), Some(pid));
+        let status = candidate.kill().await.unwrap();
+        assert!(!status.success(), "SIGKILL must not look like a clean stop");
     }
 
     #[test]
