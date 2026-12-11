@@ -581,13 +581,82 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn compile_cluster_fixture(
+        config_path: &Path,
+        bucket: &str,
+        app: &str,
+        endpoint: &str,
+        region: &str,
+        credentials: &CredentialsFile,
+    ) -> Vec<u8> {
+        use std::process::Command as StdCommand;
+
+        let source = format!(
+            r#"
+using Workerd = import "/workerd/workerd.capnp";
+const config : Workerd.Config = (
+  services = [(name = "main", worker = (
+    modules = [(name = "main", esModule = "export class Counter {{ constructor(ctx) {{ this.ctx = ctx; }} async fetch() {{ const n = ((await this.ctx.storage.get('n')) ?? 0) + 1; await this.ctx.storage.put('n', n); return new Response(String(n)); }} }}; export default {{ async fetch(request, env) {{ if (new URL(request.url).pathname === '/counter') return env.COUNTER.get(env.COUNTER.idFromName('smoke')).fetch(request); return new Response('launcher-ok'); }} }}")],
+    compatibilityDate = "2024-01-01",
+    bindings = [(name = "COUNTER", durableObjectNamespace = "counter")],
+    durableObjectNamespaces = [(className = "Counter", uniqueKey = "counter-fixture-v1")],
+  ))],
+  sockets = [
+    (name = "public", address = "127.0.0.1:0", http = (), service = "main"),
+    (name = "operator", address = "unix:/tmp/operator.sock", http = (), service = "main"),
+  ],
+  cluster = (
+    bucket = "s3://{}/{app}",
+    bucketOptions = ["aws_endpoint={}", "aws_region={}", "aws_credentials_file={}"],
+    address = "127.0.0.1:0",
+    key = "launcher-fixture-cluster-secret-32-bytes",
+    stopTimeoutMs = 2000,
+  ),
+);
+"#,
+            bucket,
+            endpoint,
+            region,
+            credentials.path().display()
+        );
+        fs::write(config_path, source).unwrap();
+        let compiled = StdCommand::new("timeout")
+            .args(["-k", "5s", "30s", "workerd", "compile", "--config-only"])
+            .arg(config_path)
+            .output()
+            .expect("pinned workerd is on PATH");
+        assert!(
+            compiled.status.success(),
+            "workerd compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        compiled.stdout
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_get(address: SocketAddr, path: &str) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires live SeaweedFS and pinned workerd; run explicitly in the Linux test shard"]
     async fn actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster() {
         use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixStream as StdUnixStream;
-        use std::process::Command as StdCommand;
-
         let access_key = std::env::var("ORGANISM_TEST_S3_ACCESS_KEY_ID")
             .expect("ORGANISM_TEST_S3_ACCESS_KEY_ID in the devenv test shell");
         let secret_key = std::env::var("ORGANISM_TEST_S3_SECRET_ACCESS_KEY")
@@ -620,40 +689,8 @@ mod tests {
         let data_dir = dir.path().join("node");
         let credentials = CredentialsFile::new(&data_dir, &access_key, &secret_key, None).unwrap();
         let config_path = dir.path().join("fixture.capnp");
-        let source = format!(
-            r#"
-using Workerd = import "/workerd/workerd.capnp";
-const config : Workerd.Config = (
-  services = [(name = "main", worker = (modules = [(name = "main", esModule = "export default {{ fetch() {{ return new Response('launcher-ok'); }} }}")], compatibilityDate = "2024-01-01"))],
-  sockets = [
-    (name = "public", address = "127.0.0.1:0", http = (), service = "main"),
-    (name = "operator", address = "unix:/tmp/operator.sock", http = (), service = "main"),
-  ],
-  cluster = (
-    bucket = "s3://{}/{app}",
-    bucketOptions = ["aws_endpoint={}", "aws_region={}", "aws_credentials_file={}"],
-    address = "127.0.0.1:0",
-    key = "launcher-fixture-cluster-secret-32-bytes",
-    stopTimeoutMs = 2000,
-  ),
-);
-"#,
-            bucket,
-            endpoint,
-            region,
-            credentials.path().display()
-        );
-        fs::write(&config_path, source).unwrap();
-        let compiled = StdCommand::new("timeout")
-            .args(["-k", "5s", "30s", "workerd", "compile", "--config-only"])
-            .arg(&config_path)
-            .output()
-            .expect("pinned workerd is on PATH");
-        assert!(
-            compiled.status.success(),
-            "workerd compile failed: {}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
+        let compiled =
+            compile_cluster_fixture(&config_path, bucket, &app, &endpoint, &region, &credentials);
 
         let (first_port, last_port) = std::env::var("ORGANISM_TEST_PORT_RANGE")
             .map(|range| {
@@ -690,7 +727,7 @@ const config : Workerd.Config = (
         let operator_path = dir.path().join("operator/app.sock");
         let mut instance = Instance::launch(InstanceSpec {
             program: PathBuf::from("workerd"),
-            config: compiled.stdout,
+            config: compiled,
             data_dir,
             bucket: format!("s3://{bucket}/{app}"),
             region,
@@ -721,13 +758,14 @@ const config : Workerd.Config = (
                 .any(|event| event.name == "operator")
         );
 
-        let mut tcp = std::net::TcpStream::connect(public_addr).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        tcp.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        let mut response = String::new();
-        tcp.read_to_string(&mut response).unwrap();
+        let response = fixture_get(public_addr, "/");
         assert!(response.contains("launcher-ok"), "{response}");
+        let counter = fixture_get(public_addr, "/counter");
+        assert!(counter.contains("200 OK"), "{counter}");
+        assert!(
+            counter.contains("\r\n\r\n1") || counter.contains("\r\n1\r\n"),
+            "{counter}"
+        );
         let mut unix = StdUnixStream::connect(operator_path).unwrap();
         unix.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         unix.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -736,6 +774,55 @@ const config : Workerd.Config = (
         unix.read_to_string(&mut response).unwrap();
         assert!(response.contains("launcher-ok"), "{response}");
         assert!(instance.stop().await.unwrap().success());
+
+        // A new empty data directory must recover the Durable Object's value
+        // from the same App Prefix, not from the previous Instance's disk.
+        let restarted_data_dir = dir.path().join("node-restarted");
+        let restarted_credentials =
+            CredentialsFile::new(&restarted_data_dir, &access_key, &secret_key, None).unwrap();
+        let restarted_config = compile_cluster_fixture(
+            &config_path,
+            bucket,
+            &app,
+            &endpoint,
+            &region,
+            &restarted_credentials,
+        );
+        let restarted_sockets = InstanceSockets::bind(
+            public_addr,
+            &dir.path().join("operator"),
+            "app.sock",
+            cluster_addr,
+        )
+        .unwrap();
+        let mut restarted = Instance::launch(InstanceSpec {
+            program: PathBuf::from("workerd"),
+            config: restarted_config,
+            data_dir: restarted_data_dir,
+            bucket: format!("s3://{bucket}/{app}"),
+            region,
+            credentials: restarted_credentials,
+            sockets: restarted_sockets,
+            socket_names: SocketNames {
+                public: "public".into(),
+                operator: "operator".into(),
+            },
+            sandbox: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), restarted.wait_ready())
+            .await
+            .unwrap()
+            .unwrap();
+        let counter = fixture_get(public_addr, "/counter");
+        assert!(counter.contains("200 OK"), "{counter}");
+        assert!(
+            counter.contains("\r\n\r\n2") || counter.contains("\r\n2\r\n"),
+            "{counter}"
+        );
+        assert!(restarted.stop().await.unwrap().success());
+
         let cleanup = fixture_bucket.cleanup_data();
         let bucket_name = fixture_bucket.name.clone();
         drop(fixture_bucket);

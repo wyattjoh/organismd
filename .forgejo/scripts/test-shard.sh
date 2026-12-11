@@ -176,9 +176,10 @@ main() {
       # The unit tests run with the lint, so this runs even with no test binary.
       # shellcheck disable=SC2086
       cargo test --bins $tests
-      # This live executable fixture is ignored in the distribution unit suite.
-      # Run the exact selection explicitly on Linux so CI cannot pass with zero
-      # matching tests or a hidden store/workerd skip.
+      # This live launcher smoke fixture is ignored in the distribution unit suite.
+      # It exercises the actual workerd Instance path with SeaweedFS, including
+      # Durable Object recovery from an empty data directory. Run the exact
+      # selection on Linux so CI cannot pass with zero matches or a hidden skip.
       if [[ "$(uname -s)" == Linux ]]; then
         local output
         if ! output=$(ORGANISM_TEST_PORT_RANGE="${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
@@ -190,7 +191,7 @@ main() {
         fi
         printf '%s\n' "$output"
         grep -Eq '1 passed; 0 failed' <<< "$output" || {
-          echo "workerd launcher fixture did not execute exactly once" >&2
+          echo "workerd launcher smoke fixture did not execute exactly once" >&2
           return 1
         }
       else

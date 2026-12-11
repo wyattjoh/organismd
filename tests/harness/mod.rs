@@ -1,7 +1,9 @@
-//! Integration harness shared by every organismd API test.
+//! Integration harness shared by organismd API tests.
 //!
 //! Tests run inside `devenv test` (or `devenv shell` with `devenv up`), which
-//! provides the pinned celld and a disposable SeaweedFS S3 service.
+//! provides pinned legacy celld fixtures and disposable SeaweedFS. The Linux
+//! workerd launcher smoke fixture is in `src/workerd/launcher.rs` and is run
+//! explicitly by the rust-1 CI shard.
 
 // Each integration test binary compiles this module separately and uses only
 // part of it.

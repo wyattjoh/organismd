@@ -1,5 +1,5 @@
-//! A `celld` on PATH that holds each Node back until the test opens a gate,
-//! so a test can take a port the Node was given before celld binds it.
+//! Legacy celld fixtures retained for tests whose owning migration tickets
+//! still exercise the production celld App-start path.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -10,9 +10,9 @@ use tempfile::TempDir;
 use super::{Harness, TestBucket, which};
 
 impl Harness {
-    /// Deploys a Worker answering `hello from celld` into `app`'s Prefix
-    /// with `celld deploy`, as an operator would without organismd. `config`
-    /// adds to (or overrides) its wrangler config, such as bindings.
+    /// Legacy fixture: deploys a Worker answering `hello from celld` into
+    /// `app`'s Prefix with `celld deploy`, as an operator would without
+    /// organismd. `config` adds to (or overrides) its wrangler config.
     pub fn celld_deploy(&self, bucket: &TestBucket, app: &str, config: Value) {
         let project = TempDir::new().unwrap();
         let mut wrangler = json!({
@@ -47,10 +47,9 @@ impl Harness {
     }
 }
 
-/// A directory holding a gated `celld` wrapper to put first on organismd's
-/// PATH. Only Nodes (`--listen`) wait; `celld --version` and `celld deploy`
-/// run at once, and nothing waits once the gate is open. The wrapper execs
-/// the real celld, so the Node keeps the pid organismd reports.
+/// Legacy fixture for celld-only tests: a gated `celld` wrapper to put first
+/// on organismd's PATH. Only Nodes (`--listen`) wait; version checks and
+/// deploys pass through, and the wrapper execs real celld under the same pid.
 pub struct GatedCelld {
     dir: TempDir,
 }

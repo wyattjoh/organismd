@@ -46,9 +46,9 @@ jobs:
 
   # The integration tests run one at a time, so they are split across
   # parallel jobs; .forgejo/scripts/test-shard.sh assigns the test files, rust-1
-  # also runs the formatting check and clippy, and stacks-1 also runs the
-  # package checks. The runner takes eight jobs at once, so the six shards leave
-  # two slots for a concurrent run.
+  # also runs the formatting check, clippy, unit tests, and the required live
+  # workerd/SeaweedFS launcher fixture; stacks-1 runs the package checks. The
+  # runner takes eight jobs at once, so the six shards leave two slots free.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
