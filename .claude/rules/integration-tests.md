@@ -11,6 +11,8 @@ paths:
 
 Exercise organismd via its API or bucket-visible outcomes, not its internals. Follow the harness and service constraints below when changing integration tests.
 
+Run `cargo test --test workerd_activation` against the harness SeaweedFS service for the real first-Commit API, including the greeter and Durable Object. For Registry races, `Proxy::hold_first_response_matching` pauses acknowledgement after SeaweedFS has accepted the write; `forward_held_response()` then delivers that acknowledgement, unlike `drop_held_response()`.
+
 ```sh
 cargo test --test alchemy_stacks -- --nocapture # stream stack-test progress against a real organismd
 ```

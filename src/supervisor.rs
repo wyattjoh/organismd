@@ -556,10 +556,8 @@ impl Supervisor {
         view
     }
 
-    /// Records the App in the Registry and starts its Nodes. They wait for
-    /// the App's first Deployment. Refused when its limits don't fit the
-    /// host budget. Other Apps' Nodes keep their share until they next
-    /// start, so a create never interrupts another App. A create that
+    /// Records the App and reserves a port block without starting a child.
+    /// Refused when its limits don't fit the host budget. A create that
     /// presents a Stack lease is refused unless it is live, and makes its
     /// stack and stage the App's managers.
     pub async fn create(
@@ -2092,7 +2090,13 @@ impl Supervisor {
         apps.iter()
             .filter(|(name, _)| name.as_str() != except)
             .flat_map(|(_, entry)| {
-                let recorded = (entry.deletion == Deletion::Live).then_some(entry.port);
+                // An Active workerd DELETE can still be refused before its
+                // tombstone. Keep its recorded port even if the racing Commit
+                // reaped an unpublished child or the Instance was already down.
+                let recorded = (entry.deletion == Deletion::Live
+                    || (entry.deletion == Deletion::Active
+                        && entry.runtime == Some(crate::registry::Runtime::Workerd)))
+                .then_some(entry.port);
                 entry
                     .nodes()
                     .map(|node| node.public.port())

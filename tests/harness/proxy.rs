@@ -181,6 +181,16 @@ impl Proxy {
     }
 
     pub fn drop_held_response(&self) {
+        self.release_response(false);
+    }
+
+    /// Sends the held reply to its caller, which can now observe the write.
+    pub fn forward_held_response(&self) {
+        self.release_response(true);
+    }
+
+    fn release_response(&self, forward: bool) {
+        self.response.forward.store(forward, Ordering::SeqCst);
         *self.response.needle.lock().unwrap() = None;
         self.response.released.fetch_add(1, Ordering::SeqCst);
     }

@@ -252,6 +252,84 @@ fn a_relocating_first_commit_cannot_take_a_block_reserved_by_a_create_in_flight(
 }
 
 #[test]
+fn deleting_during_first_commit_keeps_its_acknowledged_block_if_delete_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let first = free_blocks(1);
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            port_range: Some((first, first + 3)),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let id = daemon.stage(greeter("hello"));
+    let lease_path = "/state/stacks/shop/stages/test/lease";
+    let (status, lease) = daemon.request("POST", lease_path, Some(json!({ "ttlSeconds": 60 })));
+    assert_eq!(status, 201, "{lease}");
+    let headers = [
+        ("Organism-Stack-Lease", lease["token"].as_str().unwrap()),
+        ("Organism-Stack", "shop"),
+        ("Organism-Stage", "test"),
+    ];
+    let key = "_organism/apps/shop.json";
+    let put = format!("PUT /{}/{key}", bucket.name);
+    proxy.hold_first_response_matching(&put);
+    let (new_status, new_body) = thread::scope(|scope| {
+        let committing = scope
+            .spawn(|| daemon.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id))));
+        wait_until(
+            "the first Commit's Registry acknowledgement",
+            Duration::from_secs(15),
+            || proxy.holding_response().then_some(()),
+        );
+        proxy.hold_first_matching(&put);
+        let deleting = scope.spawn(|| daemon.request_with("DELETE", "/apps/shop", &headers, None));
+        wait_until("DELETE to mark the App", Duration::from_secs(10), || {
+            (daemon.request("GET", "/apps/shop", None).1["deleting"] == true).then_some(())
+        });
+        proxy.forward_held_response();
+        let (status, error) = committing.join().unwrap();
+        wait_until("the DELETE tombstone PUT", Duration::from_secs(15), || {
+            proxy.holding().then_some(())
+        });
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        let slot_released = TcpListener::bind(("127.0.0.1", first)).is_ok();
+        let create = daemon.request("POST", "/apps", Some(json!({ "name": "neighbor" })));
+        let released = daemon.request_with("DELETE", lease_path, &headers, None);
+        let (delete_status, delete_error) = deleting.join().unwrap();
+        proxy.release_held();
+        assert_eq!(status, 409, "{error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("committed Version"),
+            "{error}"
+        );
+        assert!(
+            app["deleting"] == true && app["nodes"].as_array().unwrap().is_empty(),
+            "{app}"
+        );
+        assert!(slot_released, "an unpublished child still held the slot");
+        assert_eq!(released.0, 204, "{released:?}");
+        assert_eq!(delete_status, 409, "{delete_error}");
+        create
+    });
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    assert_eq!(app["deleting"], false, "{app}");
+    assert_eq!(record["artifact"], id);
+    assert_eq!(record["port"], first);
+    assert_eq!(app["version"], record["version"]);
+    assert!(record["deployed"].is_object(), "{record}");
+    assert_eq!(new_status, 409, "{new_body}");
+}
+
+#[test]
 fn bucket_fence_reaps_both_the_serving_instance_and_one_waiting_for_registry_ack() {
     let harness = Harness::start();
     let bucket = harness.bucket();
