@@ -434,40 +434,51 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[ignore = "requires live SeaweedFS and pinned workerd; run explicitly in the Linux test shard"]
     async fn actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster() {
+        use futures::TryStreamExt as _;
+        use object_store::aws::AmazonS3Builder;
+        use object_store::{ObjectStore as _, ObjectStoreExt as _};
         use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixStream as StdUnixStream;
-        use std::process::Command as StdCommand;
+        use std::process::{Command as StdCommand, Stdio};
 
-        let access_key = std::env::var("MINIO_ROOT_USER").expect("MINIO_ROOT_USER in devenv test");
-        let secret_key =
-            std::env::var("MINIO_ROOT_PASSWORD").expect("MINIO_ROOT_PASSWORD in devenv test");
-        let port = std::env::var("MINIO_PORT").expect("MINIO_PORT in devenv test");
-        let endpoint = format!("http://127.0.0.1:{port}");
-        let region = std::env::var("MINIO_REGION").expect("MINIO_REGION in devenv test");
+        let access_key = std::env::var("ORGANISM_TEST_S3_ACCESS_KEY_ID")
+            .expect("ORGANISM_TEST_S3_ACCESS_KEY_ID in the devenv test shell");
+        let secret_key = std::env::var("ORGANISM_TEST_S3_SECRET_ACCESS_KEY")
+            .expect("ORGANISM_TEST_S3_SECRET_ACCESS_KEY in the devenv test shell");
+        let endpoint = std::env::var("ORGANISM_TEST_S3_ENDPOINT")
+            .expect("ORGANISM_TEST_S3_ENDPOINT in the devenv test shell");
+        let region = std::env::var("ORGANISM_TEST_S3_REGION")
+            .expect("ORGANISM_TEST_S3_REGION in the devenv test shell");
+        let master = std::env::var("ORGANISM_TEST_STORE_MASTER")
+            .expect("ORGANISM_TEST_STORE_MASTER in the devenv test shell");
         let bucket = format!(
             "organism-workerd-{}-{}",
             std::process::id(),
             crate::lease::now_ms()
         );
+        let weed = std::env::var("ORGANISM_TEST_WEED").unwrap_or_else(|_| "weed".into());
+        let mut bucket_command = StdCommand::new("timeout")
+            .args(["20s", &weed, "shell", &format!("-master={master}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run weed shell for the fixture bucket");
+        bucket_command
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("s3.bucket.create -name {bucket}\n").as_bytes())
+            .unwrap();
+        let output = bucket_command.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "SeaweedFS fixture bucket creation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let dir = tempfile::tempdir().unwrap();
-        let mc_dir = tempfile::tempdir().unwrap();
-        let host = format!("http://{access_key}:{secret_key}@127.0.0.1:{port}");
-        let mc = |args: &[&str]| {
-            let output = std::process::Command::new("mc")
-                .args(args)
-                .env("MINIO_CLIENT_CONFIG_DIR", mc_dir.path())
-                .env("MC_HOST_local", &host)
-                .output()
-                .expect("mc from devenv");
-            assert!(
-                output.status.success(),
-                "mc {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        mc(&["mb", &format!("local/{bucket}")]);
         let app = format!("app-{}", std::process::id());
         let data_dir = dir.path().join("node");
         let credentials = CredentialsFile::new(&data_dir, &access_key, &secret_key, None).unwrap();
@@ -496,8 +507,8 @@ const config : Workerd.Config = (
             credentials.path().display()
         );
         fs::write(&config_path, source).unwrap();
-        let compiled = StdCommand::new("workerd")
-            .args(["compile", "--config-only"])
+        let compiled = StdCommand::new("timeout")
+            .args(["30s", "workerd", "compile", "--config-only"])
             .arg(&config_path)
             .output()
             .expect("pinned workerd is on PATH");
@@ -507,18 +518,31 @@ const config : Workerd.Config = (
             String::from_utf8_lossy(&compiled.stderr)
         );
 
-        let (public_addr, cluster_addr) = loop {
-            let public_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let public_addr = public_listener.local_addr().unwrap();
-            let Some(cluster_port) = public_addr.port().checked_add(1) else {
-                continue;
-            };
-            let cluster_addr = SocketAddr::new(public_addr.ip(), cluster_port);
-            if let Ok(cluster_listener) = std::net::TcpListener::bind(cluster_addr) {
-                drop((public_listener, cluster_listener));
-                break (public_addr, cluster_addr);
-            }
-        };
+        let (first_port, last_port) = std::env::var("ORGANISM_TEST_PORT_RANGE")
+            .map(|range| {
+                let (first, last) = range
+                    .split_once('-')
+                    .expect("ORGANISM_TEST_PORT_RANGE must be <first>-<last>");
+                (
+                    first.parse::<u16>().expect("port range start is a u16"),
+                    last.parse::<u16>().expect("port range end is a u16"),
+                )
+            })
+            .unwrap_or((30_000, 32_767));
+        assert!(
+            first_port < last_port,
+            "fixture port range needs at least two ports"
+        );
+        let (public_addr, cluster_addr) = (first_port..last_port)
+            .find_map(|port| {
+                let public_addr = SocketAddr::from(([127, 0, 0, 1], port));
+                let cluster_addr = SocketAddr::from(([127, 0, 0, 1], port + 1));
+                let public = std::net::TcpListener::bind(public_addr).ok()?;
+                let cluster = std::net::TcpListener::bind(cluster_addr).ok()?;
+                drop((public, cluster));
+                Some((public_addr, cluster_addr))
+            })
+            .expect("no adjacent public/cluster ports are free in the fixture port range");
         let sockets = InstanceSockets::bind(
             public_addr,
             &dir.path().join("operator"),
@@ -575,7 +599,38 @@ const config : Workerd.Config = (
         unix.read_to_string(&mut response).unwrap();
         assert!(response.contains("launcher-ok"), "{response}");
         assert!(instance.stop().await.unwrap().success());
-        mc(&["rb", "--force", &format!("local/{bucket}")]);
+
+        let store = AmazonS3Builder::new()
+            .with_bucket_name(&bucket)
+            .with_endpoint(endpoint)
+            .with_region(region)
+            .with_access_key_id(access_key)
+            .with_secret_access_key(secret_key)
+            .with_allow_http(true)
+            .build()
+            .unwrap();
+        for object in store.list(None).try_collect::<Vec<_>>().await.unwrap() {
+            store.delete(&object.location).await.unwrap();
+        }
+        let mut bucket_command = StdCommand::new("timeout")
+            .args(["20s", &weed, "shell", &format!("-master={master}")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run weed shell to delete the fixture bucket");
+        bucket_command
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("s3.bucket.delete -name {bucket}\n").as_bytes())
+            .unwrap();
+        let output = bucket_command.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "SeaweedFS fixture bucket deletion failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

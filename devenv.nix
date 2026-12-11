@@ -169,6 +169,14 @@ in
     bun run --cwd packages/console test
     bun run --cwd packages/console build
     cargo test -- --skip alchemy_stacks_deploy_through_organismd
+    if [ "$(uname -s)" = Linux ]; then
+      ORGANISM_TEST_PORT_RANGE="''${ORGANISM_TEST_PORT_RANGE:-30000-32767}" \
+        cargo test --bin organismctl \
+          workerd::launcher::tests::actual_workerd_serves_tcp_and_unix_fd_sockets_and_drains_cluster \
+          -- --ignored --exact --nocapture
+    else
+      echo "Not run: actual workerd launcher fixture requires Linux."
+    fi
     # Show each stack test as it finishes instead of buffering the entire suite.
     cargo test --test alchemy_stacks -- --nocapture
   '';
