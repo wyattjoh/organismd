@@ -1,5 +1,5 @@
 {
-  description = "Organism: organismctl and its matched stock celld runtime";
+  description = "Organism: organismctl and its matched stock workerd runtime";
 
   # Distribution is independent of devenv and its private development inputs.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -22,7 +22,7 @@
       nixosTests.${system}.organism = import ./nix/tests/service-vm.nix { inherit pkgs; };
       packages.${system} = {
         inherit organismctl;
-        inherit (organismctl) celld;
+        inherit (organismctl) celld workerd;
         default = organismctl;
       };
       apps.${system} = {
@@ -39,6 +39,7 @@
           assert import ./nix/tests/module-eval.nix { inherit pkgs; };
           pkgs.runCommand "organism-module-eval" { } "touch $out";
         package = organismctl;
+        workerd = organismctl.workerd;
         package-import =
           assert import ./nix/tests/package-eval.nix { inherit pkgs; } != "";
           pkgs.callPackage ./nix/package.nix { };

@@ -13,6 +13,7 @@
 let
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
   celld = callPackage ./celld.nix { };
+  workerd = callPackage ./workerd.nix { };
   src = lib.cleanSourceWith {
     src = ../.;
     # Include the unit-test fixture closure, but no developer inputs, reference
@@ -35,6 +36,7 @@ let
     source = toString src;
     inherit (manifest.package) version;
     celldVersion = celld.version;
+    workerdVersion = workerd.version;
   };
 in
 rustPlatform.buildRustPackage {
@@ -72,7 +74,7 @@ rustPlatform.buildRustPackage {
   '';
 
   passthru = {
-    inherit celld sourceRevision sourceInfo;
+    inherit celld workerd sourceRevision sourceInfo;
   };
   meta = {
     description = "Run several celld applications side by side on one host";

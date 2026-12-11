@@ -76,7 +76,7 @@ in
     package = mkOption {
       type = types.package;
       default = pkgs.callPackage ./package.nix { };
-      description = "organismctl with a matching celld passthru dependency.";
+      description = "organismctl with matching celld and workerd passthru dependencies.";
     };
     celldPackage = mkOption {
       type = types.package;
@@ -213,7 +213,11 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
-      path = [ cfg.celldPackage ] ++ cfg.extraPackages;
+      path = [
+        cfg.celldPackage
+        cfg.package.workerd
+      ]
+      ++ cfg.extraPackages;
       environment = {
         ORGANISM_CONFIG = toString rendered;
         SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";

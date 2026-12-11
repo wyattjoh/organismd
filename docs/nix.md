@@ -10,6 +10,7 @@ From a checkout or unpacked source release on x86_64-linux:
 nix build .#organismctl        # also the default package
 nix run . -- --version       # also apps.x86_64-linux.organismctl
 nix build .#celld
+nix build .#workerd
 nix flake check --print-build-logs --option sandbox true
 nix fmt
 ```
@@ -39,14 +40,15 @@ in
 }
 ```
 
-`organismctl.celld` is the matching stock runtime derivation, preserving the existing downstream passthru interface. Read `organismctl.celld.version` for generated daemon configuration instead of maintaining another pin. Both flake and devenv reuse `nix/celld.nix`. The package deliberately does **not** wrap PATH: a service or shell supplies the selected celld, so an explicit runtime override cannot be silently shadowed by a wrapper. organismd still refuses an incompatible `celld version` at startup.
+`organismctl.celld` and `organismctl.workerd` are the runtime derivations. The celld passthru remains during the migration so the existing integration suite keeps running. The workerd package version is pinned once in `src/workerd-version`; Nix packaging and organismd's startup check both read it. Since workerd's binary reports its release date (`2026-11-17`) rather than its npm semver (`1.20261117.1`), the check compares that date derived from the pin. Both flake and devenv reuse `nix/celld.nix` and `nix/workerd.nix`; the latter packages Cloudflare's hash-pinned per-platform npm binary and applies autoPatchelf on Linux. The workerd package is available as `.#workerd`, and the NixOS service puts it on PATH.
 
 For an interactive shell, make both packages available:
 
 ```sh
-nix shell .#organismctl .#celld
+nix shell .#organismctl .#celld .#workerd
 organismctl --version
 celld version
+workerd --version
 # With operator-provided config and runtime credentials:
 organismctl daemon --config /path/to/organism.jsonc
 ```
@@ -92,7 +94,7 @@ The stable unit/account defaults are `organism.service`, user/group `organism`, 
 
 Landlock is fail-closed by default and needs **ABI 9 or newer plus an enabled Landlock LSM**. The module does not replace the host kernel or silently disable confinement. Container engines and weaker Sandbox policy are never provisioned. `sandbox.apiApps` grants, `sandbox.readPaths`, storage credential mode and all application settings are explicit operator policy. A fresh install must set `storageCredentials`: with it unset and no App in the Registry, the daemon refuses to start, naming the choices. Unset on an Organism that already has Apps keeps the warning-bearing shared mode; select prefix credentials intentionally with a compatible backend/admin key.
 
-The unit supplies a CA bundle and selected celld on PATH. Add optional child tools through `extraPackages` (for example `pkgs.tailscale` >=1.98.9 for managed Tailscale). organismd owns managed tailscaled's lease-bound lifecycle; the module does not enable or reuse the host Tailscale service. No API/Node TCP ports open automatically. `openTailscaleFirewall = true` opens **only** the explicit nonzero `settings.tailscale.port` UDP port; host interfaces, UID fences, egress, sidecars, grants, media-proxy exceptions, storage provisioning and backups remain downstream.
+The unit supplies a CA bundle, selected celld and packaged workerd on PATH. Add optional child tools through `extraPackages` (for example `pkgs.tailscale` >=1.98.9 for managed Tailscale). organismd owns managed tailscaled's lease-bound lifecycle; the module does not enable or reuse the host Tailscale service. No API/Node TCP ports open automatically. `openTailscaleFirewall = true` opens **only** the explicit nonzero `settings.tailscale.port` UDP port; host interfaces, UID fences, egress, sidecars, grants, media-proxy exceptions, storage provisioning and backups remain downstream.
 
 The foreground unit uses empty capabilities, strict filesystem protection, private temporary/device namespaces and compatible syscall/address-family restrictions. V8 executable mappings and `@pkey` remain allowed, as do Landlock and `AF_NETLINK` for managed tailscaled. Do not add `MemoryDenyWriteExecute=true` through a shared hardening layer. There is no service memory cap equal to the Node budget: Rolls and daemon/network overhead require extra headroom. Extend `systemd.services.organism` for host ordering and policy using normal NixOS merging; extensions must preserve these contracts.
 

@@ -91,6 +91,7 @@ in
   packages = [
     pkgs.sccache
     (pkgs.callPackage ./nix/celld.nix { })
+    (pkgs.callPackage ./nix/workerd.nix { })
     pkgs.bun
     # Alchemy's Vite/Astro children need Node's module.registerHooks, absent in Bun.
     pkgs.nodejs

@@ -1,0 +1,87 @@
+//! Version check for the packaged workerd runtime.
+
+use std::process::Command;
+
+use anyhow::{Context, bail};
+
+pub const VERSION: &str = include_str!("workerd-version").trim_ascii();
+
+/// Refuses to start against a workerd other than the one packaged with organismd.
+pub fn check_version() -> anyhow::Result<()> {
+    check_program_version("workerd", VERSION)
+}
+
+fn check_program_version(program: &str, pinned: &str) -> anyhow::Result<()> {
+    let output = Command::new(program)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("run `{program} --version`"))?;
+    if !output.status.success() {
+        bail!(
+            "`{program} --version` failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let found = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("workerd "))
+        .unwrap_or(stdout.trim());
+    let release_date = release_date(pinned)?;
+    if found != release_date {
+        bail!(
+            "workerd on PATH is version {found}, but organismd requires release {release_date} ({pinned})"
+        );
+    }
+    Ok(())
+}
+
+fn release_date(version: &str) -> anyhow::Result<String> {
+    let Some(date) = version
+        .strip_prefix("1.")
+        .and_then(|version| version.split_once('.').map(|(date, _)| date))
+    else {
+        bail!("invalid pinned workerd version: {version}");
+    };
+    if date.len() != 8 || !date.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("invalid pinned workerd version: {version}");
+    }
+    Ok(format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..8]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use tempfile::tempdir;
+
+    use super::check_program_version;
+
+    #[test]
+    fn accepts_the_pinned_workerd_version() {
+        let directory = tempdir().unwrap();
+        let program = directory.path().join("workerd");
+        std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-11-17\\n'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(check_program_version(program.to_str().unwrap(), "1.20261117.1").is_ok());
+    }
+
+    #[test]
+    fn refuses_a_mismatched_workerd_version() {
+        let directory = tempdir().unwrap();
+        let program = directory.path().join("workerd");
+        std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-11-16\\n'\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = check_program_version(program.to_str().unwrap(), "1.20261117.1").unwrap_err();
+        assert!(error.to_string().contains("version 2026-11-16"));
+        assert!(
+            error
+                .to_string()
+                .contains("requires release 2026-11-17 (1.20261117.1)")
+        );
+    }
+}

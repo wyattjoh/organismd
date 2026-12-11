@@ -19,6 +19,7 @@ mod storage;
 mod supervisor;
 mod tailscale;
 mod token;
+mod workerd;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

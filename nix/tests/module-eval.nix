@@ -60,6 +60,7 @@ assert
 assert
   base.services.organism.settings.celld.version == base.services.organism.package.celld.version;
 assert base.systemd.services.organism.serviceConfig.User == "organism";
+assert lib.elem base.services.organism.package.workerd base.systemd.services.organism.path;
 assert base.systemd.services.organism.serviceConfig.RuntimeDirectoryMode == "0700";
 assert base.systemd.services.organism.serviceConfig.MemoryDenyWriteExecute == false;
 assert lib.elem "AF_NETLINK" base.systemd.services.organism.serviceConfig.RestrictAddressFamilies;

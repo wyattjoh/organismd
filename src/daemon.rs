@@ -1,5 +1,5 @@
-//! organismd: loads the config, checks celld (and `tailscaled`, when it
-//! joins a tailnet), takes the Bucket lease, restores the Registry, serves
+//! organismd: loads the config, checks its packaged runtimes (and `tailscaled`,
+//! when it joins a tailnet), takes the Bucket lease, restores the Registry, serves
 //! the API, and drains every Node when it stops, or kills them all when it
 //! loses the lease.
 
@@ -28,6 +28,7 @@ use crate::state::Stacks;
 use crate::storage::{self, AppCredentials};
 use crate::supervisor::Supervisor;
 use crate::tailscale::{self, Tailscaled};
+use crate::workerd;
 
 /// How long in-flight API requests may take to finish once organismd is
 /// asked to stop; longer than a Node's drain, so a delete usually finishes.
@@ -55,7 +56,8 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         SandboxMode::None => None,
     };
     // Under the sandbox, `celld version` runs confined as a Node is, so a
-    // host where celld can't run there refuses to start.
+    // host where celld can't run there refuses to start. workerd's runtime
+    // version is checked separately against the package pin below.
     let check_dir = config.data_dir.join("sandbox-check");
     let ruleset = match &sandbox {
         Some((sandbox, _)) => Some(sandbox.prepare().await?.for_node(
@@ -68,6 +70,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let checked = celld::check_version(&celld_path, &config.celld.version, ruleset).await;
     let _ = std::fs::remove_dir_all(&check_dir);
     checked?;
+    workerd::check_version()?;
     let sandbox_view = SandboxView {
         mode: config.sandbox.mode,
         abi: sandbox.as_ref().map(|(_, abi)| *abi),
