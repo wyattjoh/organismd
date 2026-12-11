@@ -1,12 +1,8 @@
 //! Preparing a workerd Instance without publishing it.
 
-#![allow(
-    dead_code,
-    reason = "first-Commit and restore callers are wired separately"
-)]
-
 use std::collections::BTreeSet;
 use std::fs;
+use std::net::SocketAddr;
 
 use anyhow::{Context, anyhow};
 
@@ -14,7 +10,7 @@ use super::{Error, Supervisor, served_script, with_vars, worker_scripts};
 use crate::app_config::{ClassKeys, RequestedClass};
 use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record, Runtime};
-use crate::supervisor::{Placement, remove_dir};
+use crate::supervisor::{Placement, check_incarnation, not_found, remove_dir};
 use crate::workerd::config::{
     AppConfigInput, ClusterSettings, SocketBindings, WorkerInput, encode_app_config_with_runtime,
     local_classes,
@@ -24,24 +20,78 @@ use crate::workerd::launcher::{
 };
 use crate::{token, workerd};
 
-pub(in crate::supervisor) struct WorkerdCandidate {
+pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) instance: Instance,
     pub(in crate::supervisor) port: u16,
     pub(in crate::supervisor) version: String,
     pub(in crate::supervisor) class_keys: ClassKeys,
+    // Held until the caller publishes the slot or kills and reaps the child.
+    _reservation: PortReservation<'a>,
+}
+
+struct PortReservation<'a> {
+    supervisor: &'a Supervisor,
+    app: String,
+    created: u64,
+}
+
+impl Drop for PortReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.supervisor.apps.lock().unwrap().get_mut(&self.app)
+            && entry.created == self.created
+        {
+            entry.workerd_pending_port = None;
+        }
+    }
 }
 
 impl Supervisor {
+    async fn reserve_workerd_slot(
+        &self,
+        record: &Record,
+    ) -> Result<(SocketAddr, SocketAddr, PortReservation<'_>), Error> {
+        // A CREATE holds `changing` from slot selection until its Entry is
+        // visible. Only the slot selection/reservation, not child I/O, needs
+        // to wait on that lock; other allocations then see the pending slot.
+        let _changing = tokio::select! {
+            biased;
+            _ = self.cleanup_stop.cancelled() => return Err(Error::Conflict("organismd is stopping".into())),
+            _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
+            changing = self.changing.lock() => changing,
+        };
+        let mut apps = self.apps.lock().unwrap();
+        self.refuse_while_closing()?;
+        let app = &record.app.name;
+        let entry = crate::supervisor::live_in(&apps, app)?;
+        check_incarnation(app, record.created, entry.created)?;
+        let (public, cluster) = self
+            .node_ports(&apps, app, record.generation, Placement::Keep(record.port))
+            .map_err(Error::Internal)?;
+        apps.get_mut(app)
+            .ok_or_else(|| not_found(app))?
+            .workerd_pending_port = Some(public.port());
+        Ok((
+            public,
+            cluster,
+            PortReservation {
+                supervisor: self,
+                app: app.clone(),
+                created: record.created,
+            },
+        ))
+    }
+
     /// Start an unpublished Instance from Artifacts already validated and loaded in Commit order.
     /// For restore, `deployed` is the Commit from `record`, and its existing class assignments
     /// must suffice. The caller owns the App's lifecycle lock and exclusive use of the generation
-    /// directory, awaits this method to completion, and owns (or kills) the returned Instance.
+    /// directory and awaits this method to completion. Keep the candidate in
+    /// scope until the App owns the slot or the unpublished child is reaped.
     pub(in crate::supervisor) async fn start_workerd_candidate(
         &self,
         record: &Record,
         deployed: &Deployed,
         artifacts: Vec<Artifact>,
-    ) -> Result<WorkerdCandidate, Error> {
+    ) -> Result<WorkerdCandidate<'_>, Error> {
         if record.runtime != Some(Runtime::Workerd) {
             return Err(Error::Invalid(
                 "candidate requires a workerd App record".into(),
@@ -107,14 +157,7 @@ impl Supervisor {
         };
 
         let generation = record.generation;
-        let (public, cluster) = self
-            .node_ports(
-                &self.apps.lock().unwrap(),
-                app,
-                generation,
-                Placement::Keep(record.port),
-            )
-            .map_err(Error::Internal)?;
+        let (public, cluster, reservation) = self.reserve_workerd_slot(record).await?;
         let data_dir = self.node_dir(app, generation);
         fs::create_dir_all(&data_dir).map_err(|error| Error::Internal(error.into()))?;
         let data_dir = data_dir
@@ -198,8 +241,9 @@ impl Supervisor {
             .map(|base| base.for_workerd(&program, &data_dir, cluster.port()))
             .transpose()
             .map_err(Error::Internal)?;
+        self.refuse_while_closing()?;
         let sockets = InstanceSockets::bind_private(public, cluster).map_err(Error::Internal)?;
-        let mut instance = Instance::launch_with_fence(
+        let mut instance = Instance::launch_until(
             InstanceSpec {
                 program,
                 config: encoded.bytes,
@@ -212,6 +256,7 @@ impl Supervisor {
                 sandbox,
             },
             fence,
+            &self.cleanup_stop,
         )
         .await
         .context("launch workerd candidate")
@@ -219,6 +264,7 @@ impl Supervisor {
         let ready = tokio::select! {
             biased;
             _ = fence.cancelled() => Err(anyhow!("organismd no longer holds the Bucket lease")),
+            _ = self.cleanup_stop.cancelled() => Err(anyhow!("organismd is stopping")),
             ready = instance.wait_ready() => ready.context("wait for workerd candidate readiness"),
         };
         if let Err(error) = ready {
@@ -229,6 +275,7 @@ impl Supervisor {
             port: public.port(),
             version: encoded.version,
             class_keys: encoded.class_keys,
+            _reservation: reservation,
         })
     }
 }
@@ -247,7 +294,7 @@ mod tests {
     use crate::registry::{Deployed, Record, Registry};
     use crate::secrets::Broker;
     use crate::storage::AppCredentials;
-    use crate::supervisor::{Supervisor, bindable};
+    use crate::supervisor::{Entry, Supervisor, bindable};
 
     fn fixture(
         store: Option<(&str, &str, &str, Credentials)>,
@@ -294,7 +341,7 @@ mod tests {
         let port = supervisor
             .new_block(&supervisor.apps.lock().unwrap(), "shop")
             .unwrap();
-        let record = serde_json::from_value(json!({
+        let record: Record = serde_json::from_value(json!({
             "app": {"name": "shop"}, "runtime": "workerd", "created": 1,
             "generation": 0, "port": port,
         }))
@@ -331,6 +378,11 @@ mod tests {
             ],
         }))
         .unwrap();
+        supervisor
+            .apps
+            .lock()
+            .unwrap()
+            .insert("shop".into(), Entry::new(record.clone()));
         (dir, supervisor, record, deployed, workers)
     }
 

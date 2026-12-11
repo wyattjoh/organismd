@@ -197,14 +197,23 @@ pub struct Instance {
 
 impl Instance {
     pub async fn launch(spec: InstanceSpec) -> anyhow::Result<Self> {
-        Self::launch_with_fence(spec, &tokio_util::sync::CancellationToken::new()).await
+        Self::launch_with_fence(spec, &CancellationToken::new()).await
     }
 
     /// Start the child and deliver its Config; fence loss while the pipe is
     /// blocked kills and reaps it before returning.
     pub(crate) async fn launch_with_fence(
         spec: InstanceSpec,
-        fence: &tokio_util::sync::CancellationToken,
+        fence: &CancellationToken,
+    ) -> anyhow::Result<Self> {
+        Self::launch_until(spec, fence, &CancellationToken::new()).await
+    }
+
+    /// Shutdown also discards an unpublished child rather than draining it.
+    pub(crate) async fn launch_until(
+        spec: InstanceSpec,
+        fence: &CancellationToken,
+        closing: &CancellationToken,
     ) -> anyhow::Result<Self> {
         if !spec.bucket.starts_with("s3://") || spec.bucket.ends_with('/') {
             bail!("workerd cluster bucket must be s3://<bucket>/<app> without a trailing slash");
@@ -277,6 +286,9 @@ impl Instance {
         if fence.is_cancelled() {
             bail!("organismd no longer holds the Bucket lease");
         }
+        if closing.is_cancelled() {
+            bail!("organismd is stopping");
+        }
         let mut child = command.spawn().context("start workerd")?;
         drop(child_control);
         let mut stdin = child.stdin.take().context("workerd stdin was not piped")?;
@@ -308,16 +320,16 @@ impl Instance {
             stderr_task,
             stdout_task,
         };
-        let written = crate::lease::guard(fence, async {
-            tokio::time::timeout(CONFIG_TIMEOUT, async {
+        let written = tokio::select! {
+            biased;
+            _ = fence.cancelled() => Err(anyhow::anyhow!("organismd no longer holds the Bucket lease")),
+            _ = closing.cancelled() => Err(anyhow::anyhow!("organismd is stopping")),
+            written = tokio::time::timeout(CONFIG_TIMEOUT, async {
                 stdin.write_all(&spec.config).await?;
                 stdin.shutdown().await
-            })
-            .await
-            .context("timed out writing encoded Config to workerd stdin")?
-            .context("write encoded Config to workerd stdin")
-        })
-        .await;
+            }) => written.context("timed out writing encoded Config to workerd stdin")
+                .and_then(|result| result.context("write encoded Config to workerd stdin")),
+        };
         drop(stdin);
         match written {
             Ok(()) => Ok(instance),
@@ -552,6 +564,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_fenced_config_write_kills_and_reaps_the_child() {
+        interrupted_config_write_reaps_the_child(true).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_config_write_kills_and_reaps_the_child() {
+        interrupted_config_write_reaps_the_child(false).await;
+    }
+
+    async fn interrupted_config_write_reaps_the_child(fenced: bool) {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         let credentials = CredentialsFile::new(&data_dir, "id", "secret", None).unwrap();
@@ -562,20 +583,20 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        let (public, cluster) = (30_000..32_000)
+        let socket_dir = dir.path().join("op");
+        let sockets = (30_000..32_000)
             .find_map(|port| {
                 let public = SocketAddr::from(([127, 0, 0, 1], port));
                 let cluster = SocketAddr::from(([127, 0, 0, 1], port + 1));
-                let _a = TcpListener::bind(public).ok()?;
-                let _b = TcpListener::bind(cluster).ok()?;
-                Some((public, cluster))
+                let _free_cluster = TcpListener::bind(cluster).ok()?;
+                InstanceSockets::bind(public, &socket_dir, "op.sock", cluster).ok()
             })
             .unwrap();
-        let socket_dir = dir.path().join("op");
-        let sockets = InstanceSockets::bind(public, &socket_dir, "op.sock", cluster).unwrap();
-        let fence = tokio_util::sync::CancellationToken::new();
+        let public = sockets.public.local_addr().unwrap();
+        let fence = CancellationToken::new();
+        let closing = CancellationToken::new();
         let pid_file = data_dir.join("startup-pid");
-        let launch = Instance::launch_with_fence(
+        let launch = Instance::launch_until(
             InstanceSpec {
                 program,
                 config: vec![0; 4 * 1024 * 1024],
@@ -591,13 +612,18 @@ mod tests {
                 sandbox: None,
             },
             &fence,
+            &closing,
         );
         let cancel = async {
             loop {
                 if let Ok(contents) = fs::read_to_string(&pid_file)
                     && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
                 {
-                    fence.cancel();
+                    if fenced {
+                        fence.cancel();
+                    } else {
+                        closing.cancel();
+                    }
                     break pid;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -607,8 +633,13 @@ mod tests {
             tokio::join!(launch, cancel)
         })
         .await
-        .expect("fence must not wait for the Config write deadline");
-        assert!(result.err().unwrap().to_string().contains("Bucket lease"));
+        .expect("cancellation must not wait for the Config write deadline");
+        let reason = if fenced {
+            "Bucket lease"
+        } else {
+            "organismd is stopping"
+        };
+        assert!(result.err().unwrap().to_string().contains(reason));
         // SAFETY: signal zero only checks whether the just-reaped PID exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));

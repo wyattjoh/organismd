@@ -2,13 +2,15 @@
 
 mod harness;
 
+use std::io::Write as _;
 use std::net::TcpListener;
+use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
 use harness::{
-    DaemonConfig, Harness, counter, greeter, http_get, only_worker, process_alive, signal,
-    wait_until,
+    DaemonConfig, FakePublic, Harness, child_pids, counter, free_blocks, greeter, http_get,
+    only_worker, pingap_routes, process_alive, process_no_new_privs, signal, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -56,6 +58,10 @@ fn first_commit_serves_a_worker_and_durable_object_but_a_second_cannot_roll_it()
     assert_eq!(node["running"], true, "{node}");
     assert_eq!(node["healthy"], true, "{node}");
     assert!(node["internalPort"].is_null(), "{node}");
+    if harness::sandbox_mode() == "landlock" {
+        assert_eq!(node["sandboxed"], true, "{node}");
+        assert_eq!(process_no_new_privs(pid), Some(true), "{node}");
+    }
     let address = format!("127.0.0.1:{}", running["port"]);
     assert_eq!(
         http_get(&address, "/hello"),
@@ -102,10 +108,13 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
+    let public = FakePublic::default();
     let daemon = harness.daemon_with(
         &bucket,
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
+            public: Some(public.config(&["example.test"])),
+            env: vec![("PATH".into(), public.path())],
             ..DaemonConfig::default()
         },
     );
@@ -114,9 +123,11 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
     let id = daemon.stage(greeter("ready"));
     let key = "_organism/apps/shop.json";
     let put = format!("PUT /{}/{key}", bucket.name);
+    let mut commit = only_worker("shop", &id);
+    commit["workers"][0]["public"] = json!({ "hostnames": ["shop.example.test"] });
+    let request = || daemon.request("POST", "/apps/shop/commit", Some(commit.clone()));
     proxy.refuse_first_matching(&put);
-    let (status, error) =
-        daemon.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id)));
+    let (status, error) = request();
     assert_eq!(status, 500, "{error}");
     assert_eq!(proxy.refused_matches(), 1);
     let stored = bucket.get(key).unwrap();
@@ -138,17 +149,21 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
 
     proxy.hold_first_matching(&put);
     let committed = thread::scope(|scope| {
-        let committing = scope.spawn(|| daemon.commit("shop", &id));
+        let committing = scope.spawn(request);
         wait_until("the Registry PUT", Duration::from_secs(20), || {
             proxy.holding().then_some(())
         });
         let (_, pending) = daemon.request("GET", "/apps/shop", None);
         let durable = bucket.get(key).unwrap();
+        let routes = pingap_routes(&daemon.data_dir);
         proxy.forward_held();
         assert!(pending["version"].is_null(), "{pending}");
         assert!(pending["nodes"].as_array().unwrap().is_empty(), "{pending}");
         assert_eq!(durable, stored);
-        committing.join().unwrap()
+        assert!(routes.is_empty(), "{routes:?}");
+        let (status, body) = committing.join().unwrap();
+        assert_eq!(status, 200, "{body}");
+        body
     });
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], committed["version"]);
@@ -158,10 +173,17 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
         (200, "ready".into())
     );
 
+    let address = format!("127.0.0.1:{}", app["port"]);
+    wait_until("public route after Commit", Duration::from_secs(10), || {
+        (pingap_routes(&daemon.data_dir).get("shop.example.test") == Some(&address)).then_some(())
+    });
     // A committed App is still committed after its Instance goes down.
     signal(pid, libc::SIGKILL);
     wait_until("workerd to exit", Duration::from_secs(5), || {
         (daemon.request("GET", "/apps/shop", None).1["nodes"][0]["running"] == false).then_some(())
+    });
+    wait_until("public route withdrawal", Duration::from_secs(10), || {
+        pingap_routes(&daemon.data_dir).is_empty().then_some(())
     });
     let stored = bucket.get(key).unwrap();
     let (status, error) = daemon.request(
@@ -175,6 +197,131 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
         "{error}"
     );
     assert_eq!(bucket.get(key).unwrap(), stored);
+}
+
+#[test]
+fn a_relocating_first_commit_cannot_take_a_block_reserved_by_a_create_in_flight() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let first = free_blocks(2);
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            port_range: Some((first, first + 7)),
+            ..DaemonConfig::default()
+        },
+    );
+    let app = daemon.create_app("shop");
+    let port = app["port"].as_u64().unwrap() as u16;
+    // The candidate must move; the other block is in a CREATE whose PUT
+    // hasn't reached SeaweedFS, so that App isn't in GET /apps yet.
+    let _taken = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let id = daemon.stage(greeter("hello"));
+    let key = "_organism/apps/shop.json";
+    let stored = bucket.get(key).unwrap();
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/apps/neighbor.json",
+        bucket.name
+    ));
+    thread::scope(|scope| {
+        let creating = scope.spawn(|| daemon.create_app("neighbor"));
+        wait_until(
+            "the neighbor's Registry PUT",
+            Duration::from_secs(15),
+            || proxy.holding().then_some(()),
+        );
+        let (finished, result) = std::sync::mpsc::channel();
+        let daemon = &daemon;
+        let committing = scope.spawn(move || {
+            let answer =
+                daemon.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id)));
+            finished.send(()).unwrap();
+            answer
+        });
+        let _ = result.recv_timeout(Duration::from_secs(5));
+        proxy.forward_held();
+        let neighbor = creating.join().unwrap();
+        assert_ne!(neighbor["port"], app["port"]);
+        let (status, body) = committing.join().unwrap();
+        assert_eq!(status, 500, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("port"), "{body}");
+    });
+    assert_eq!(bucket.get(key).unwrap(), stored);
+}
+
+#[test]
+fn bucket_fence_reaps_both_the_serving_instance_and_one_waiting_for_registry_ack() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            lease_ttl_seconds: Some(6),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("serving");
+    let id = daemon.stage(greeter("hello"));
+    daemon.commit("serving", &id);
+    let (_, serving) = daemon.request("GET", "/apps/serving", None);
+    let serving_pid = serving["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let pending = daemon.create_app("pending");
+    let port = pending["port"].as_u64().unwrap() as u16;
+    let key = "_organism/apps/pending.json";
+    let stored = bucket.get(key).unwrap();
+    proxy.hold_first_matching(&format!("PUT /{}/{key}", bucket.name));
+
+    // Keep the request connected without expecting an answer from the fenced API.
+    let mut stream = UnixStream::connect(&daemon.socket).unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let body = only_worker("pending", &id).to_string();
+    write!(stream, "POST /apps/pending/commit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    wait_until(
+        "the candidate reaching the Registry PUT",
+        Duration::from_secs(20),
+        || proxy.holding().then_some(()),
+    );
+    let mut pids = child_pids(daemon.pid());
+    pids.sort_unstable();
+    assert_eq!(pids.len(), 2, "expected both workerd children: {pids:?}");
+    assert!(pids.contains(&serving_pid));
+    assert!(pids.iter().copied().all(process_alive));
+    assert!(
+        daemon.request("GET", "/apps/pending", None).1["nodes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    bucket.put(
+        "_organism/lease.json",
+        r#"{"holder":"successor","expiresAt":99999999999999}"#,
+    );
+    assert!(
+        !daemon.wait(Duration::from_secs(12)).success(),
+        "{}",
+        daemon.logs()
+    );
+    assert!(
+        daemon.logs().contains("lost the Bucket lease"),
+        "{}",
+        daemon.logs()
+    );
+    assert!(pids.into_iter().all(|pid| !process_alive(pid)));
+    proxy.release_held();
+    assert_eq!(bucket.get(key).unwrap(), stored);
+    for port in [port, port + 1] {
+        assert!(
+            TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            "fenced candidate retained port {port}"
+        );
+    }
 }
 
 #[test]

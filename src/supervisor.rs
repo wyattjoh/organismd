@@ -113,6 +113,9 @@ pub struct Supervisor {
     events: watch::Sender<Option<Arc<str>>>,
     events_started: AtomicBool,
     changed: Arc<tokio::sync::Notify>,
+    /// Serializes ingress snapshots with their send, so an older snapshot
+    /// cannot republish a port after the child's exit withdrew it.
+    publishing: Mutex<()>,
     /// Held across a create's or an update's check and Registry write, so no
     /// two creates of one name both write their record, and no two changes
     /// both fit the host budget only on their own.
@@ -170,6 +173,8 @@ struct Entry {
     node: Option<Arc<Node>>,
     /// A published workerd Instance, never used as a celld Node.
     workerd: Option<Arc<WorkerdInstance>>,
+    /// Reserved from unpublished slot selection through publication or reap.
+    workerd_pending_port: Option<u16>,
     /// The App's Roll in progress, or the last one, should it have failed.
     roll: Option<Roll>,
     /// Why a restored App's Node could not start; retried with the crash
@@ -417,6 +422,7 @@ impl Supervisor {
             unrepaired: Mutex::default(),
             closing: AtomicBool::new(false),
             workerd_tasks: watch::Sender::new(()),
+            publishing: Mutex::new(()),
             cleanup_stop: CancellationToken::new(),
             created: AtomicU64::new(0),
             tailscale: None,
@@ -1100,6 +1106,10 @@ impl Supervisor {
     /// the App's Node it proxies to, and which Apps' deletes are running, so
     /// their services drain. Called without the `apps` lock held.
     pub(crate) fn publish_services(&self) {
+        let _publishing = self.publishing.lock().unwrap();
+        if self.bucket.fence().is_cancelled() {
+            return;
+        }
         self.publish_routes();
         let Some(tailscale) = &self.tailscale else {
             return;
@@ -2093,6 +2103,7 @@ impl Supervisor {
                             .filter(|node| node.running())
                             .map(|node| node.port),
                     )
+                    .chain(entry.workerd_pending_port)
                     .chain(recorded)
                     .collect::<Vec<_>>()
             })
@@ -2282,6 +2293,7 @@ impl Entry {
             class_keys: record.class_keys,
             node: None,
             workerd: None,
+            workerd_pending_port: None,
             roll: None,
             start_error: None,
             deletion: if record.deleting {

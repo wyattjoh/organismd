@@ -843,16 +843,19 @@ impl Supervisor {
         commit: Deployed,
         claim: Option<&Claim>,
     ) -> Result<Committed, Error> {
-        let (fallback, tracked) = self.live_entry(name, |entry| {
+        let fallback = self.live_entry(name, |entry| {
             self.refuse_while_closing()?;
             check_incarnation(name, created, entry.created)?;
-            Ok((entry.record(), self.workerd_tasks.subscribe()))
+            Ok(entry.record())
         })??;
         let claimed = || state::check_for(claim, name, fallback.managed_by.as_ref());
         claimed().await?;
         let artifacts = self.load_workers(name, &commit).await?;
         claimed().await?;
-        self.live_entry(name, |_| self.refuse_while_closing())??;
+        let tracked = self.live_entry(name, |_| {
+            self.refuse_while_closing()?;
+            Ok(self.workerd_tasks.subscribe())
+        })??;
         self.expose(name, &commit)?;
         let result = async {
             self.live_entry(name, |entry| entry.logs.set_scripts(deployed_scripts([&commit])))?;
