@@ -710,8 +710,7 @@ impl Supervisor {
                 continue;
             }
             // Never guess that a legacy celld record was migrated, and never
-            // start a workerd record through celld. The explicit migration and
-            // native Instance restorer are separate lifecycle capabilities.
+            // start a workerd record through celld.
             if record.runtime.is_none() {
                 let error = format!(
                     "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
@@ -723,10 +722,8 @@ impl Supervisor {
                 continue;
             }
             if record.runtime == Some(crate::registry::Runtime::Workerd) {
-                let error = format!("App {name} workerd restore is not yet available");
-                eprintln!("organismd: {error}; not starting it");
-                if let Some(entry) = self.apps.lock().unwrap().get_mut(&name) {
-                    entry.start_error = Some(error);
+                if record.deployed.is_some() {
+                    self.restore_workerd(name, record.created).await;
                 }
                 continue;
             }

@@ -15,7 +15,7 @@ use harness::{
 use serde_json::{Value, json};
 
 #[test]
-fn first_commit_serves_a_worker_and_durable_object_but_a_second_cannot_roll_it() {
+fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut daemon = harness.daemon(&bucket);
@@ -96,11 +96,226 @@ fn first_commit_serves_a_worker_and_durable_object_but_a_second_cannot_roll_it()
         (200, "hello from workerd".into())
     );
 
+    daemon.create_app("uncommitted");
     assert!(daemon.stop().success(), "{}", daemon.logs());
     assert!(
         !process_alive(pid),
         "workerd PID {pid} survived daemon shutdown"
     );
+    let restored = harness.daemon(&bucket);
+    assert_ne!(restored.data_dir, daemon.data_dir);
+    let (status, app) = restored.request("GET", "/apps/idle", None);
+    assert_eq!(status, 200, "{app}");
+    assert_eq!(app["startError"], Value::Null, "{app}\n{}", restored.logs());
+    assert_eq!(app["version"], committed["version"], "{app}");
+    assert_eq!(app["nodes"][0]["healthy"], true, "{app}");
+    let address = format!("127.0.0.1:{}", app["port"]);
+    assert_eq!(
+        http_get(&address, "/hello"),
+        (200, "hello from workerd".into())
+    );
+    assert_eq!(http_get(&address, "/count?name=a"), (200, "2".into()));
+    assert_eq!(bucket.get("_organism/apps/idle.json").unwrap(), stored);
+    let (_, idle) = restored.request("GET", "/apps/uncommitted", None);
+    assert_eq!(idle["startError"], Value::Null, "{idle}");
+    assert_eq!(idle["version"], Value::Null, "{idle}");
+    assert!(idle["nodes"].as_array().unwrap().is_empty(), "{idle}");
+}
+
+#[test]
+fn restart_relocates_the_instance_without_changing_version_and_publishes_after_ack() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let public = FakePublic::default();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            public: Some(public.config(&["example.test"])),
+            env: vec![("PATH".into(), public.path())],
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let id = daemon.stage(greeter("hello again"));
+    let mut commit = only_worker("shop", &id);
+    commit["workers"][0]["public"] = json!({ "hostnames": ["shop.example.test"] });
+    assert_eq!(
+        daemon
+            .request("POST", "/apps/shop/commit", Some(commit.clone()))
+            .0,
+        200
+    );
+    let (_, before) = daemon.request("GET", "/apps/shop", None);
+    let pid = before["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let port = before["port"].as_u64().unwrap() as u16;
+    let key = "_organism/apps/shop.json";
+    let address = format!("127.0.0.1:{port}");
+    wait_until("the first public route", Duration::from_secs(10), || {
+        (pingap_routes(&daemon.data_dir).get("shop.example.test") == Some(&address)).then_some(())
+    });
+    proxy.hold_first_response_matching(&format!("PUT /{}/{key}", bucket.name));
+    signal(pid, libc::SIGKILL);
+    // Take the released slot during the crash backoff so the retry has to move.
+    let _taken = wait_until(
+        "the crashed Instance's port",
+        Duration::from_secs(5),
+        || TcpListener::bind(("127.0.0.1", port)).ok(),
+    );
+    wait_until("crash backoff", Duration::from_secs(5), || {
+        let node = daemon.request("GET", "/apps/shop", None).1["nodes"][0].clone();
+        (node["running"] == false && node["backoff"]["delayMs"] == 1000).then_some(())
+    });
+    assert!(!process_alive(pid));
+    // After SIGKILL the pinned runtime can also have to outlive the old
+    // cluster lease before the replacement can pass readiness.
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    wait_until(
+        "the relocated port's Registry acknowledgement",
+        Duration::from_secs(46),
+        || {
+            let (_, pending) = daemon.request("GET", "/apps/shop", None);
+            assert_eq!(
+                pending["startError"],
+                Value::Null,
+                "{pending}\n{}",
+                daemon.logs()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{pending}\n{}",
+                daemon.logs()
+            );
+            proxy.holding_response().then_some(())
+        },
+    );
+    let (_, pending) = daemon.request("GET", "/apps/shop", None);
+    let recorded: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    let stopped_routes = pingap_routes(&daemon.data_dir);
+    let (status, refused) = daemon.request("POST", "/apps/shop/commit", Some(commit));
+    proxy.forward_held_response();
+    assert_eq!(status, 409, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("INFRA-448"),
+        "{refused}"
+    );
+    assert_eq!(pending["port"], port, "{pending}");
+    assert_eq!(pending["nodes"][0]["running"], false, "{pending}");
+    assert!(stopped_routes.is_empty(), "{stopped_routes:?}");
+    assert_ne!(recorded["port"], port, "{recorded}");
+    assert_eq!(recorded["version"], before["version"], "{recorded}");
+    assert_eq!(
+        recorded["generation"], before["nodes"][0]["generation"],
+        "{recorded}"
+    );
+    let running = wait_until("the replacement Instance", Duration::from_secs(10), || {
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        (app["nodes"][0]["healthy"] == true).then_some(app)
+    });
+    assert_ne!(running["nodes"][0]["pid"], pid, "{running}");
+    assert_eq!(running["nodes"][0]["restarts"], 1, "{running}");
+    assert_eq!(running["port"], recorded["port"], "{running}");
+    let address = format!("127.0.0.1:{}", running["port"]);
+    assert_eq!(http_get(&address, "/"), (200, "hello again".into()));
+    wait_until(
+        "the replacement public route",
+        Duration::from_secs(10),
+        || {
+            (pingap_routes(&daemon.data_dir).get("shop.example.test") == Some(&address))
+                .then_some(())
+        },
+    );
+}
+
+#[test]
+fn a_refused_version_repair_keeps_the_commit_down_until_a_retry_is_acknowledged() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    let id = daemon.stage(greeter("restored"));
+    daemon.commit("shop", &id);
+    assert!(daemon.stop().success(), "{}", daemon.logs());
+    let key = "_organism/apps/shop.json";
+    let original: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    let mut drift = original.clone();
+    drift["version"] = json!("a".repeat(64));
+    bucket.put(key, &drift.to_string());
+    let put = format!("PUT /{}/{key}", bucket.name);
+    proxy.refuse_first_matching(&put);
+    let restored = harness.daemon_with(&bucket, config());
+    let (status, down) = restored.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{down}");
+    assert!(
+        down["startError"].is_string(),
+        "{down}\n{}",
+        restored.logs()
+    );
+    assert!(down["nodes"].as_array().unwrap().is_empty(), "{down}");
+    assert_eq!(down["version"], drift["version"], "{down}");
+    assert_eq!(proxy.refused_matches(), 1);
+    let logs = restored.logs();
+    assert!(logs.contains(drift["version"].as_str().unwrap()), "{logs}");
+    assert!(
+        logs.contains(original["version"].as_str().unwrap()),
+        "{logs}"
+    );
+    let running = wait_until("Version repair retry", Duration::from_secs(15), || {
+        let (_, app) = restored.request("GET", "/apps/shop", None);
+        (app["nodes"][0]["healthy"] == true).then_some(app)
+    });
+    assert_eq!(running["version"], original["version"], "{running}");
+    assert_eq!(running["startError"], Value::Null, "{running}");
+    let repaired: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    let mut expected = original;
+    expected["nonce"] = repaired["nonce"].clone();
+    assert_eq!(repaired, expected);
+}
+
+#[test]
+fn restore_refuses_to_invent_a_missing_committed_class_key() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let id = daemon.stage(counter());
+    daemon.commit("shop", &id);
+    assert!(daemon.stop().success(), "{}", daemon.logs());
+    let key = "_organism/apps/shop.json";
+    let mut corrupt: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    corrupt
+        .as_object_mut()
+        .unwrap()
+        .remove("classKeys")
+        .unwrap();
+    let corrupt = corrupt.to_string();
+    bucket.put(key, &corrupt);
+    let restored = harness.daemon(&bucket);
+    let (status, down) = restored.request("GET", "/apps/shop", None);
+    assert_eq!(status, 200, "{down}");
+    assert!(
+        down["startError"]
+            .as_str()
+            .unwrap()
+            .contains("recorded class keys"),
+        "{down}"
+    );
+    assert!(down["nodes"].as_array().unwrap().is_empty(), "{down}");
+    let (status, error) =
+        restored.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id)));
+    assert_eq!(status, 409, "{error}");
+    assert!(
+        error["error"].as_str().unwrap().contains("INFRA-448"),
+        "{error}"
+    );
+    assert!(child_pids(restored.pid()).is_empty());
+    assert_eq!(bucket.get(key).unwrap(), corrupt);
 }
 
 #[test]

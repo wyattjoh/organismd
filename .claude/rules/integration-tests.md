@@ -11,7 +11,7 @@ paths:
 
 Exercise organismd via its API or bucket-visible outcomes, not its internals. Follow the harness and service constraints below when changing integration tests.
 
-Run `cargo test --test workerd_activation` against the harness SeaweedFS service for the real first-Commit API, including the greeter and Durable Object. For Registry races, `Proxy::hold_first_response_matching` pauses acknowledgement after SeaweedFS has accepted the write; `forward_held_response()` then delivers that acknowledgement, unlike `drop_held_response()`.
+Run `cargo test --test workerd_activation` against the harness SeaweedFS service for the real App/Commit API: the greeter and Durable Object must serve before and after an empty-disk daemon restart. The same suite exercises crash restart, port/Version settlement, and failed restore. For Registry races, `Proxy::hold_first_response_matching` pauses acknowledgement after SeaweedFS has accepted the write; `forward_held_response()` then delivers that acknowledgement, unlike `drop_held_response()`.
 
 ```sh
 cargo test --test alchemy_stacks -- --nocapture # stream stack-test progress against a real organismd
@@ -21,7 +21,7 @@ cargo test --test alchemy_stacks -- --nocapture # stream stack-test progress aga
 
 Integration tests live in `tests/` and share the harness in `tests/harness/`. `Harness::daemon_with` starts a real organismd daemon with the selected `sandbox.mode`. The harness does not choose or serialize `limits.mode`; the host or CI container retains its existing resource policy. The Linux-only workerd fixture in `src/workerd/launcher.rs` uses the real INFRA-444 `Instance` launcher, executable fixture Configs, and SeaweedFS; the required `rust-1` CI shard explicitly runs it and fails if it matches zero tests. It covers the launcher's socket/readiness/drain path and a greeter plus Durable Object across an empty-disk restart. It does not invoke a production App Config generator or switch real App starts to workerd.
 
-Until INFRA-446 wires generated Configs into production App starts, the existing App integration tests are **legacy celld-only coverage**. They continue to run against the celld adapter and are not evidence of workerd App integration. Keep them until their owning migration work replaces the assertions; do not remove celld compatibility or introduce a placeholder Config into real App starts. Run the tests against the devenv SeaweedFS S3 service one of two ways:
+The other App integration tests that expect eager celld startup, selector rollback, or celld status are **legacy celld-only coverage**. They are not evidence of workerd App integration, and some no longer match the staged first-Commit lifecycle. Keep them until their owning migration work replaces the assertions; do not restore eager celld startup or introduce a test-only App runtime switch. Run the tests against the devenv SeaweedFS S3 service one of two ways:
 
 - `devenv test` starts SeaweedFS, runs the fmt check, clippy and every test, then stops SeaweedFS.
 - For a faster loop, run `devenv up` in one terminal and `cargo test` inside `devenv shell` in another.

@@ -1,0 +1,222 @@
+//! Restore a committed workerd App from its Registry inputs, on boot or after exit.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Mutex;
+
+use super::{Backoff, Deletion, Error, Supervisor, check_incarnation};
+use crate::registry::{Record, Runtime};
+use crate::supervisor::workerd_instance::WorkerdInstance;
+
+impl Supervisor {
+    pub(in crate::supervisor) async fn restore_workerd(
+        self: &Arc<Self>,
+        name: String,
+        created: u64,
+    ) {
+        let supervisor = self.clone();
+        // The boot caller races the Bucket fence. Never drop a start in the
+        // middle of launching a child or settling its Registry write.
+        tokio::spawn(async move {
+            let node = supervisor.try_restore_workerd(&name, created, 0).await;
+            if node.is_some() {
+                println!("organismd: restored App {name}");
+            }
+            supervisor.supervise_workerd(name, created, node);
+        })
+        .await
+        .expect("workerd restore task panicked");
+    }
+
+    /// One loop per committed App. A ready Instance is reaped by its owner;
+    /// retries reload the committed inputs rather than reusing the child Config.
+    pub(in crate::supervisor) fn supervise_workerd(
+        self: &Arc<Self>,
+        name: String,
+        created: u64,
+        mut node: Option<Arc<WorkerdInstance>>,
+    ) {
+        let closing = self.cleanup_stop.clone();
+        let fence = self.bucket.fence().clone();
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut backoff = Backoff::default();
+            loop {
+                let (uptime, restarts) = if let Some(node) = &node {
+                    tokio::select! {
+                        _ = closing.cancelled() => return,
+                        _ = fence.cancelled() => return,
+                        _ = node.exited() => {},
+                    }
+                    (node.uptime(), node.restarts.saturating_add(1))
+                } else {
+                    (Duration::ZERO, 0)
+                };
+                let mut delay = backoff.delay(None, uptime);
+                loop {
+                    if let Some(node) = &node {
+                        node.backing_off(delay);
+                        if let Some(supervisor) = weak.upgrade() {
+                            supervisor.changed.notify_one();
+                        }
+                    }
+                    tokio::select! {
+                        _ = closing.cancelled() => return,
+                        _ = fence.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {},
+                    }
+                    let Some(supervisor) = weak.upgrade() else {
+                        return;
+                    };
+                    if supervisor.workerd_restore_lock(&name, created).is_none() {
+                        return;
+                    }
+                    // Do not let cancellation drop an admitted candidate.
+                    if let Some(replacement) = supervisor
+                        .try_restore_workerd(&name, created, restarts)
+                        .await
+                    {
+                        println!("organismd: restarted App {name}");
+                        node = Some(replacement);
+                        break;
+                    }
+                    delay = backoff.delay(None, Duration::ZERO);
+                }
+            }
+        });
+    }
+
+    fn workerd_restore_lock(&self, name: &str, created: u64) -> Option<Arc<Mutex<()>>> {
+        let apps = self.apps.lock().unwrap();
+        let entry = apps.get(name)?;
+        (self.refuse_while_closing().is_ok()
+            && !self.bucket.fence().is_cancelled()
+            && entry.created == created
+            && entry.runtime == Some(Runtime::Workerd)
+            && entry.deployed.is_some()
+            // An Active DELETE can be refused; serialize with it rather
+            // than leaving its still-live App permanently down.
+            && matches!(entry.deletion, Deletion::Live | Deletion::Active)
+            && !entry.workerd.as_ref().is_some_and(|node| node.running()))
+        .then(|| entry.commit.clone())
+    }
+
+    async fn try_restore_workerd(
+        self: &Arc<Self>,
+        name: &str,
+        created: u64,
+        restarts: u32,
+    ) -> Option<Arc<WorkerdInstance>> {
+        let lock = self.workerd_restore_lock(name, created)?;
+        let _committing = tokio::select! {
+            biased;
+            _ = self.cleanup_stop.cancelled() => return None,
+            _ = self.bucket.fence().cancelled() => return None,
+            lock = lock.lock() => lock,
+        };
+        match self.start_committed_workerd(name, created, restarts).await {
+            Ok(node) => Some(node),
+            Err(error) => {
+                let message = error.message();
+                let _ = self.live_entry(name, |entry| {
+                    if entry.created == created
+                        && self.refuse_while_closing().is_ok()
+                        && !self.bucket.fence().is_cancelled()
+                    {
+                        eprintln!("organismd: could not restore workerd App {name}: {message}");
+                        entry.start_error = Some(message);
+                        self.changed.notify_one();
+                    }
+                });
+                None
+            }
+        }
+    }
+
+    async fn start_committed_workerd(
+        self: &Arc<Self>,
+        name: &str,
+        created: u64,
+        restarts: u32,
+    ) -> Result<Arc<WorkerdInstance>, Error> {
+        let (fallback, tracked) = self.live_entry(name, |entry| {
+            self.refuse_while_closing()?;
+            check_incarnation(name, created, entry.created)?;
+            Ok((entry.record(), self.workerd_tasks.subscribe()))
+        })??;
+        let deployed = fallback
+            .deployed
+            .as_ref()
+            .ok_or_else(|| Error::Conflict(format!("App {name} has no recorded Commit")))?;
+        // A no-op restore must not publish against an uncertain record left
+        // by a previous failed write, either.
+        self.finish_repair(name).await?;
+        let artifacts = tokio::select! {
+            biased;
+            _ = self.cleanup_stop.cancelled() => return Err(Error::Conflict("organismd is stopping".into())),
+            _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
+            artifacts = self.load_workers(name, deployed) => artifacts?,
+        };
+        let candidate = self
+            .start_workerd_candidate(&fallback, deployed, artifacts)
+            .await?;
+        let node = Arc::new(self.own_workerd(
+            candidate.instance,
+            candidate.port,
+            restarts,
+            tracked.clone(),
+        ));
+        let record = Record {
+            port: candidate.port,
+            version: Some(candidate.version),
+            ..fallback.clone()
+        };
+        let settled = async {
+            self.live_entry(name, |_| self.refuse_while_closing())??;
+            if !node.running() {
+                return Err(Error::Conflict(format!("App {name}'s workerd candidate exited during restore")));
+            }
+            if record.version != fallback.version {
+                eprintln!(
+                    "organismd: App {name}'s recorded Version {} differs from regenerated Version {}",
+                    fallback.version.as_deref().unwrap_or("<missing>"),
+                    record.version.as_deref().expect("regenerated Version"),
+                );
+            }
+            if record.version != fallback.version || record.port != fallback.port {
+                self.write_record(&record, None, fallback.clone()).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = settled {
+            node.stop().await;
+            return Err(error);
+        }
+        let installed = {
+            let mut apps = self.apps.lock().unwrap();
+            // DELETE can mark Active while a CAS is in flight. It reads the
+            // acknowledged fields after this lock holder reaps the child.
+            let entry = apps.get_mut(name).expect("Commit lock holds the App");
+            entry.port = record.port;
+            entry.version = record.version;
+            self.install_workerd(entry, &node)
+        };
+        self.changed.notify_one();
+        if !installed {
+            node.stop().await;
+            return Err(Error::Conflict(format!(
+                "App {name}'s restored Instance could not be published"
+            )));
+        }
+        if record.port != fallback.port {
+            println!(
+                "organismd: App {name} restored on public port {}, since {} was taken",
+                record.port, fallback.port
+            );
+        }
+        self.publish_services();
+        Ok(node)
+    }
+}

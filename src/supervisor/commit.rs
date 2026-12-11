@@ -4,6 +4,7 @@
 
 mod candidate;
 mod worker_access;
+mod workerd_restore;
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -34,6 +35,12 @@ use crate::tailscale::ServiceView;
 pub(crate) use worker_access::VERSION as WORKER_ACCESS_VERSION;
 pub use worker_access::WorkerAccess;
 pub(super) use worker_access::gated as gated_access;
+
+fn rolls_required(name: &str) -> Error {
+    Error::Conflict(format!(
+        "App {name} already has a Commit; subsequent Commits require workerd Rolls (INFRA-448)"
+    ))
+}
 
 /// A Commit's request for an App token: the vars the broker's URL and the
 /// token go in.
@@ -601,15 +608,23 @@ impl Supervisor {
         commit: Deployed,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
-        let (lock, managed_by, created) = self.live_entry(name, |entry| {
+        let (lock, managed_by, created, committed_workerd) = self.live_entry(name, |entry| {
             (
                 entry.commit.clone(),
                 entry.managed_by.clone(),
                 entry.created,
+                entry.runtime == Some(crate::registry::Runtime::Workerd)
+                    && entry.deployed.is_some(),
             )
         })?;
         let claimed = || state::check_for(claim.as_ref(), name, managed_by.as_ref());
         claimed().await?;
+        // The saved Commit cannot change without a Roll. Refuse without
+        // waiting for an in-flight crash restart to finish loading it.
+        if committed_workerd {
+            check_incarnation(name, created, self.live_entry(name, |entry| entry.created)?)?;
+            return Err(rolls_required(name));
+        }
         let _committing = lock.lock().await;
         // The App may have gone, or been deleted and created again, while
         // this Commit waited. The App it checked keeps its managers, and no
@@ -638,9 +653,7 @@ impl Supervisor {
             )));
         }
         if already_committed {
-            return Err(Error::Conflict(format!(
-                "App {name} already has a Commit; subsequent Commits require workerd Rolls (INFRA-448)"
-            )));
+            return Err(rolls_required(name));
         }
         worker_scripts(name, &commit)?;
         self.require_access_sandbox(&commit)?;
@@ -860,7 +873,7 @@ impl Supervisor {
         let result = async {
             self.live_entry(name, |entry| entry.logs.set_scripts(deployed_scripts([&commit])))?;
             let candidate = self.start_workerd_candidate(&fallback, &commit, artifacts).await?;
-            let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, tracked.clone()));
+            let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, 0, tracked.clone()));
             let record = Record {
                 port: candidate.port,
                 version: Some(candidate.version.clone()),
@@ -895,27 +908,19 @@ impl Supervisor {
                 entry.exposing = None;
                 entry.start_error = None;
                 entry.logs.set_scripts(deployed_scripts(&entry.deployed));
-                if entry.deletion == Deletion::Live
-                    && self.refuse_while_closing().is_ok()
-                    && !self.bucket.fence().is_cancelled()
-                    && node.running()
-                {
-                    node.publish();
-                    entry.workerd = Some(node.clone());
-                    true
-                } else {
-                    false
-                }
+                self.install_workerd(entry, &node)
             };
             self.changed.notify_one();
             if !installed {
                 node.stop().await;
+                self.supervise_workerd(name.to_owned(), created, None);
                 return Err(Error::Conflict(format!(
                     "App {name} committed Version {}, but its Instance could not be published",
                     candidate.version
                 )));
             }
             self.publish_services();
+            self.supervise_workerd(name.to_owned(), created, Some(node));
             claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
                 "App {name} committed Version {}, but the Commit's Stack lease was lost before it finished: {why}",
                 candidate.version
