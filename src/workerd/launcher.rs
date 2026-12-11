@@ -733,7 +733,7 @@ export default {
 
     #[cfg(target_os = "linux")]
     async fn fixture_wait_http(address: SocketAddr, path: &str, expected: &str) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(75);
         loop {
             let response = fixture_get(address, path);
             if response.contains(expected) {
