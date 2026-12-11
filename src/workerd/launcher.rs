@@ -433,7 +433,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[derive(Clone)]
     struct FixtureBucket {
         name: String,
         endpoint: String,
@@ -445,8 +444,38 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    struct FixtureBucketCleanup {
+        name: String,
+        endpoint: String,
+        region: String,
+        access_key: String,
+        secret_key: String,
+        weed: String,
+        master: String,
+    }
+
+    #[cfg(target_os = "linux")]
     impl FixtureBucket {
-        fn shell(&self, command: &str) -> anyhow::Result<()> {
+        fn cleanup_data(&self) -> FixtureBucketCleanup {
+            FixtureBucketCleanup {
+                name: self.name.clone(),
+                endpoint: self.endpoint.clone(),
+                region: self.region.clone(),
+                access_key: self.access_key.clone(),
+                secret_key: self.secret_key.clone(),
+                weed: self.weed.clone(),
+                master: self.master.clone(),
+            }
+        }
+
+        fn shell(&self, command: &str) -> anyhow::Result<String> {
+            self.cleanup_data().shell(command)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FixtureBucketCleanup {
+        fn shell(&self, command: &str) -> anyhow::Result<String> {
             use std::io::Write as _;
             use std::process::Stdio;
 
@@ -479,7 +508,7 @@ mod tests {
                     String::from_utf8_lossy(&output.stderr).trim()
                 );
             }
-            Ok(())
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
 
         async fn delete(&self) -> anyhow::Result<()> {
@@ -511,14 +540,15 @@ mod tests {
                         )
                     })??;
             }
-            self.shell(&format!("s3.bucket.delete -name {}", self.name))
+            self.shell(&format!("s3.bucket.delete -name {}", self.name))?;
+            Ok(())
         }
     }
 
     #[cfg(target_os = "linux")]
     impl Drop for FixtureBucket {
         fn drop(&mut self) {
-            let bucket = self.clone();
+            let bucket = self.cleanup_data();
             let (send, receive) = std::sync::mpsc::sync_channel(1);
             let _worker = std::thread::spawn(move || {
                 let result = tokio::runtime::Builder::new_current_thread()
@@ -526,12 +556,11 @@ mod tests {
                     .build()
                     .map_err(anyhow::Error::from)
                     .and_then(|runtime| {
-                        runtime
-                            .block_on(tokio::time::timeout(
-                                Duration::from_secs(30),
-                                bucket.delete(),
-                            ))
-                            .map_err(|_| anyhow::anyhow!("timed out cleaning fixture bucket"))?
+                        runtime.block_on(async {
+                            tokio::time::timeout(Duration::from_secs(30), bucket.delete())
+                                .await
+                                .map_err(|_| anyhow::anyhow!("timed out cleaning fixture bucket"))?
+                        })
                     });
                 let _ = send.send(result);
             });
@@ -707,6 +736,14 @@ const config : Workerd.Config = (
         unix.read_to_string(&mut response).unwrap();
         assert!(response.contains("launcher-ok"), "{response}");
         assert!(instance.stop().await.unwrap().success());
+        let cleanup = fixture_bucket.cleanup_data();
+        let bucket_name = fixture_bucket.name.clone();
+        drop(fixture_bucket);
+        let buckets = cleanup.shell("s3.bucket.list").unwrap();
+        assert!(
+            !buckets.contains(&bucket_name),
+            "fixture bucket {bucket_name} remained after cleanup: {buckets}"
+        );
     }
 
     #[test]
