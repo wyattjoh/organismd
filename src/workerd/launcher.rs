@@ -1050,8 +1050,9 @@ export default {
         )
         .unwrap();
         let operator_path = dir.path().join("operator/app.sock");
+        let program = crate::workerd::locate().unwrap();
         let mut instance = Instance::launch(InstanceSpec {
-            program: PathBuf::from("workerd"),
+            program: program.clone(),
             config: compiled.bytes,
             data_dir,
             bucket: format!("s3://{bucket}/{app}"),
@@ -1147,7 +1148,7 @@ export default {
         )
         .unwrap();
         let mut restarted = Instance::launch(InstanceSpec {
-            program: PathBuf::from("workerd"),
+            program,
             config: restarted_config.bytes,
             data_dir: restarted_data_dir,
             bucket: format!("s3://{bucket}/{app}"),
