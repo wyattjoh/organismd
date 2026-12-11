@@ -588,11 +588,11 @@ mod tests {
         region: &str,
         credentials: &CredentialsFile,
         storage_root: &Path,
-    ) -> EncodedConfig {
+    ) -> crate::workerd::config::EncodedConfig {
         use crate::app_config::{ClassId, ClassKeys, RequestedClass};
         use crate::artifact::Artifact;
         use crate::workerd::config::{
-            AppConfigInput, ClusterSettings, EncodedConfig, SocketBindings, WorkerInput,
+            AppConfigInput, ClusterSettings, SocketBindings, WorkerInput,
             encode_app_config_with_runtime,
         };
         use serde_json::json;
