@@ -634,6 +634,22 @@ const config : Workerd.Config = (
     }
 
     #[cfg(target_os = "linux")]
+    async fn fixture_wait_ready(instance: &mut Instance) {
+        match tokio::time::timeout(Duration::from_secs(30), instance.wait_ready()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let cause = match instance.child.try_wait() {
+                    Ok(Some(status)) => instance.failure(status).await.to_string(),
+                    Ok(None) => format!("{error}; events: {:?}", instance.listen_events()),
+                    Err(wait_error) => format!("{error}; checking workerd exit: {wait_error}"),
+                };
+                panic!("workerd readiness failed: {cause}");
+            }
+            Err(error) => panic!("workerd readiness timed out: {error}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn fixture_get(address: SocketAddr, path: &str) -> String {
         use std::io::{Read as _, Write as _};
 
@@ -741,10 +757,7 @@ const config : Workerd.Config = (
         })
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), instance.wait_ready())
-            .await
-            .unwrap()
-            .unwrap();
+        fixture_wait_ready(&mut instance).await;
         assert!(
             instance
                 .listen_events()
@@ -811,10 +824,7 @@ const config : Workerd.Config = (
         })
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(30), restarted.wait_ready())
-            .await
-            .unwrap()
-            .unwrap();
+        fixture_wait_ready(&mut restarted).await;
         let greeting = fixture_get(public_addr, "/");
         assert!(greeting.contains("launcher-ok"), "{greeting}");
         let counter = fixture_get(public_addr, "/counter");
