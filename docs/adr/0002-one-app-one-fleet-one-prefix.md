@@ -11,3 +11,4 @@ A celld Fleet runs exactly one application, and celld has no multi-tenancy. KV, 
 ## Amendments
 
 - [ADR 0015](0015-per-app-storage-credentials.md) isolates credentials between Apps: in `prefix` mode each App's Node holds a key that reaches only its Prefix.
+- [ADR 0026](0026-per-app-memory-limits-through-cgroups.md) enforces the split under workerd: each App's Ceiling is a cgroup `memory.max` on its Instance, and placement weight is removed.
