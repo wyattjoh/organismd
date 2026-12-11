@@ -56,6 +56,8 @@ pub struct ClusterSettings {
     pub bucket: String,
     pub bucket_options: Vec<String>,
     pub key: String,
+    /// Per-Instance writable workerd storage root for generated disk services.
+    pub storage_root: PathBuf,
 }
 
 impl Default for ClusterSettings {
@@ -64,6 +66,7 @@ impl Default for ClusterSettings {
             bucket: "s3://test-bucket/shop".into(),
             bucket_options: Vec::new(),
             key: "test-cluster-key-that-is-at-least-32-bytes".into(),
+            storage_root: "/var/lib/organism/shop".into(),
         }
     }
 }
@@ -158,7 +161,8 @@ fn encode_config(
         .iter()
         .filter(|worker| worker.artifact.config.contains_key("assets"))
         .count();
-    let total_services = worker_service_count + asset_service_count;
+    let bundled_service_count = app_bundled_service_count(workers);
+    let total_services = worker_service_count + asset_service_count + bundled_service_count;
     let mut config_services = config.reborrow().init_services(total_services as u32);
     let mut names = BTreeSet::new();
     for worker in workers {
@@ -231,11 +235,29 @@ fn encode_config(
             .filter(|binding| binding.get("script_name").is_none())
             .collect::<Vec<_>>();
         let asset = config.get("assets");
+        let kv_namespaces = array(config.get("kv_namespaces"), "kv_namespaces")?;
+        let d1_databases = array(config.get("d1_databases"), "d1_databases")?;
+        let queue_producers = array(
+            config
+                .get("queues")
+                .and_then(|value| value.get("producers")),
+            "queues.producers",
+        )?;
+        let workflows = array(config.get("workflows"), "workflows")?;
+        let cron_triggers = array(
+            config.get("triggers").and_then(|value| value.get("crons")),
+            "triggers.crons",
+        )?;
         let binding_count = vars.len()
             + service_bindings.len()
             + worker_loaders.len()
             + durable_objects.len()
-            + usize::from(asset.is_some());
+            + usize::from(asset.is_some())
+            + kv_namespaces.len()
+            + d1_databases.len()
+            + queue_producers.len()
+            + workflows.len()
+            + usize::from(!cron_triggers.is_empty());
         let mut bindings = target.reborrow().init_bindings(binding_count as u32);
         for (index, (name, value)) in vars.iter().enumerate() {
             let mut binding = bindings.reborrow().get(index as u32);
@@ -320,12 +342,22 @@ fn encode_config(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "assets.binding must be a string".to_string())?;
             let asset_service_name = format!("{}-assets", worker.script);
-            let mut binding_config = bindings.get(binding_index as u32);
+            let mut binding_config = bindings.reborrow().get(binding_index as u32);
             binding_config.set_name(binding);
             let mut designator = binding_config.init_service();
             designator.set_name(&asset_service_name);
             designator.set_entrypoint("AssetWorker");
+            binding_index += 1;
         }
+        write_bundled_bindings(
+            &mut bindings,
+            binding_index,
+            worker.script,
+            kv_namespaces,
+            d1_databases,
+            queue_producers,
+            workflows,
+        )?;
         let mut namespaces = target
             .reborrow()
             .init_durable_object_namespaces(owned_objects.len() as u32);
@@ -406,9 +438,519 @@ fn encode_config(
             }
         }
     }
+    let mut bundled_index = worker_service_count + asset_service_count;
+    if workers.iter().any(|worker| {
+        worker
+            .artifact
+            .config
+            .get("kv_namespaces")
+            .and_then(Value::as_array)
+            .is_some_and(|values| !values.is_empty())
+    }) {
+        write_kv_service(
+            &mut config_services,
+            bundled_index,
+            &cluster.storage_root,
+            redact_secrets,
+        );
+        bundled_index += 3;
+    }
+    for worker in workers {
+        bundled_index = write_bundled_services(
+            &mut config_services,
+            bundled_index,
+            worker,
+            &cluster.storage_root,
+        )?;
+    }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
     Ok(capnp::serialize::write_message_to_words(&message))
+}
+
+fn app_bundled_service_count(workers: &[WorkerInput<'_>]) -> usize {
+    let has = |key: &str| {
+        workers.iter().any(|worker| {
+            worker
+                .artifact
+                .config
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|values| !values.is_empty())
+        })
+    };
+    usize::from(has("kv_namespaces")) * 3
+        + usize::from(has("d1_databases")) * 2
+        + usize::from(workers.iter().any(|worker| {
+            let queues = worker.artifact.config.get("queues");
+            ["producers", "consumers"].iter().any(|key| {
+                queues
+                    .and_then(|value| value.get(*key))
+                    .and_then(Value::as_array)
+                    .is_some_and(|values| !values.is_empty())
+            })
+        })) * 2
+        + usize::from(has("workflows")) * 2
+        + usize::from(workers.iter().any(|worker| {
+            worker
+                .artifact
+                .config
+                .get("triggers")
+                .and_then(|value| value.get("crons"))
+                .and_then(Value::as_array)
+                .is_some_and(|values| !values.is_empty())
+        })) * 2
+}
+
+fn write_bundled_bindings(
+    bindings: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::worker::binding::Owned>,
+    mut at: usize,
+    script: &str,
+    kv: &[Value],
+    d1: &[Value],
+    producers: &[Value],
+    workflows: &[Value],
+) -> Result<usize, String> {
+    for item in kv {
+        let binding = item
+            .get("binding")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "kv_namespaces[].binding must be a string".to_string())?;
+        let id = item.get("id").and_then(Value::as_str).unwrap_or(binding);
+        let mut target = bindings.reborrow().get(at as u32);
+        target.set_name(binding);
+        let mut designator = target.init_kv_namespace();
+        designator.set_name("__organism-kv");
+        designator
+            .init_props()
+            .set_json(serde_json::json!({"namespace":id}).to_string());
+        at += 1;
+    }
+    for item in d1 {
+        let binding = item
+            .get("binding")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "d1_databases[].binding must be a string".to_string())?;
+        let database = item
+            .get("preview_database_id")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("database_id").and_then(Value::as_str))
+            .or_else(|| item.get("database_name").and_then(Value::as_str))
+            .unwrap_or(binding);
+        let mut target = bindings.reborrow().get(at as u32);
+        target.set_name(binding);
+        let mut wrapper = target.init_wrapped();
+        wrapper.set_module_name("cloudflare-internal:d1-api");
+        let mut fetcher = wrapper.init_inner_bindings(1).get(0);
+        fetcher.set_name("fetcher");
+        let mut service = fetcher.init_service();
+        service.set_name(format!("{script}-d1"));
+        service
+            .init_props()
+            .set_json(serde_json::json!({"database":database}).to_string());
+        at += 1;
+    }
+    for item in producers {
+        let binding = item
+            .get("binding")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "queues.producers[].binding must be a string".to_string())?;
+        let queue = item
+            .get("queue")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "queues.producers[].queue must be a string".to_string())?;
+        let mut target = bindings.reborrow().get(at as u32);
+        target.set_name(binding);
+        let mut service = target.init_queue();
+        service.set_name(format!("{script}-queues"));
+        service
+            .init_props()
+            .set_json(serde_json::json!({"queue":queue}).to_string());
+        at += 1;
+    }
+    for item in workflows {
+        let binding = item
+            .get("binding")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "workflows[].binding must be a string".to_string())?;
+        let workflow = item
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+        let mut target = bindings.reborrow().get(at as u32);
+        target.set_name(binding);
+        let mut wrapper = target.init_wrapped();
+        wrapper.set_module_name("cloudflare-internal:workflows-api");
+        let mut fetcher = wrapper.init_inner_bindings(1).get(0);
+        fetcher.set_name("fetcher");
+        workflow_binding(fetcher.init_service(), script, workflow);
+        at += 1;
+    }
+    Ok(at)
+}
+
+fn workflow_binding(
+    mut designator: crate::workerd_capnp::service_designator::Builder<'_>,
+    name: &str,
+    workflow: &str,
+) {
+    designator.set_name(format!("{name}-workflows"));
+    designator.set_entrypoint("WorkflowBinding");
+    designator
+        .init_props()
+        .set_json(serde_json::json!({"workflow":workflow}).to_string());
+}
+
+fn write_workflows_engine(
+    worker: &mut crate::workerd_capnp::worker::Builder<'_>,
+    script: &str,
+    workflows: &[Value],
+) -> Result<(), String> {
+    let mut engine = worker.reborrow().init_workflows_engine();
+    let mut actor = engine.reborrow().init_actor_class();
+    actor.set_name(format!("{script}-workflows"));
+    actor.set_entrypoint("Engine");
+    let mut entries = engine.init_workflows(workflows.len() as u32);
+    for (index, item) in workflows.iter().enumerate() {
+        let class_name = item
+            .get("class_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "workflows[].class_name must be a string".to_string())?;
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+        let mut entry = entries.reborrow().get(index as u32);
+        entry.set_class_name(class_name);
+        entry.set_name(name);
+        workflow_binding(entry.init_binding_service(), script, name);
+    }
+    Ok(())
+}
+
+fn write_kv_service(
+    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
+    at: usize,
+    storage_root: &Path,
+    redact_secrets: bool,
+) {
+    let mut service = services.reborrow().get(at as u32);
+    service.set_name("__organism-kv");
+    let mut worker = service.init_worker();
+    let mut modules = worker.reborrow().init_modules(1);
+    let mut module = modules.reborrow().get(0);
+    module.set_name("kv.js");
+    module.set_bundled("/workerd/kv.js");
+    worker.set_compatibility_date("2026-01-01");
+    worker.reborrow().init_compatibility_flags(0);
+    let storage_service = "__organism-kv-storage";
+    worker
+        .reborrow()
+        .init_durable_object_storage()
+        .set_local_disk(storage_service);
+    let mut namespace = worker.reborrow().init_durable_object_namespaces(1).get(0);
+    namespace.set_class_name("KVNamespace");
+    namespace.set_unique_key(crate::app_config::BUNDLED_KV_KEY);
+    namespace.set_enable_sql(true);
+    let mut bindings = worker.reborrow().init_bindings(3);
+    let mut shard = bindings.reborrow().get(0);
+    shard.set_name("SHARD");
+    shard
+        .init_durable_object_namespace()
+        .set_class_name("KVNamespace");
+    let mut blobs = bindings.reborrow().get(1);
+    blobs.set_name("BLOBS");
+    blobs.init_service().set_name("__organism-kv-blobs");
+    let mut clustered = bindings.get(2);
+    clustered.set_name("CLUSTERED");
+    clustered.set_json("true");
+
+    let path = if redact_secrets {
+        PathBuf::from("<storage-root>/kv")
+    } else {
+        storage_root.join("kv")
+    };
+    let mut disk = services.reborrow().get((at + 1) as u32);
+    disk.set_name(storage_service);
+    let mut disk_config = disk.init_disk();
+    disk_config.set_path(path.to_string_lossy());
+    disk_config.set_writable(true);
+
+    let mut bucket = services.reborrow().get((at + 2) as u32);
+    bucket.set_name("__organism-kv-blobs");
+    bucket.init_bucket().set_path("kv/blobs");
+}
+
+fn write_bundled_services(
+    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
+    mut at: usize,
+    worker: &WorkerInput<'_>,
+    storage_root: &Path,
+) -> Result<usize, String> {
+    let config = &worker.artifact.config;
+    let root = storage_root.join(worker.script);
+    if !array(config.get("d1_databases"), "d1_databases")?.is_empty() {
+        let name = format!("{}-d1", worker.script);
+        add_bundled_worker_service(
+            services,
+            at,
+            &name,
+            "d1",
+            Some("D1Database"),
+            crate::app_config::BUNDLED_D1_KEY,
+            1,
+        );
+        add_bundled_disk_service(
+            services,
+            at + 1,
+            format!("{name}-storage"),
+            &root.join("d1"),
+        );
+        let bindings = services
+            .reborrow()
+            .get(at as u32)
+            .init_worker()
+            .get_bindings()
+            .map_err(|error| error.to_string())?;
+        bindings.get(0).set_name("DATABASE");
+        at += 2;
+    }
+    let queues = config.get("queues");
+    let producers = array(queues.and_then(|v| v.get("producers")), "queues.producers")?;
+    let consumers = array(queues.and_then(|v| v.get("consumers")), "queues.consumers")?;
+    if !producers.is_empty() || !consumers.is_empty() {
+        let name = format!("{}-queues", worker.script);
+        add_bundled_worker_service(
+            services,
+            at,
+            &name,
+            "queues",
+            Some("QueueShard"),
+            crate::app_config::BUNDLED_QUEUES_KEY,
+            2 + usize::from(!consumers.is_empty()),
+        );
+        add_bundled_disk_service(
+            services,
+            at + 1,
+            format!("{name}-storage"),
+            &root.join("queues"),
+        );
+        let mut bindings = services
+            .reborrow()
+            .get(at as u32)
+            .init_worker()
+            .get_bindings()
+            .map_err(|error| error.to_string())?;
+        bindings.reborrow().get(0).set_name("SHARD");
+        let mut consumer_binding = bindings.reborrow().get(1);
+        consumer_binding.set_name("CONSUMERS");
+        let consumers_config = queue_consumers(consumers)?;
+        consumer_binding.set_json(consumers_config.to_string());
+        if !consumers.is_empty() {
+            let mut target_binding = bindings.get(2);
+            target_binding.set_name("worker");
+            target_binding.init_service().set_name(worker.script);
+        }
+        at += 2;
+    }
+    let workflows = array(config.get("workflows"), "workflows")?;
+    if !workflows.is_empty() {
+        let name = format!("{}-workflows", worker.script);
+        add_bundled_worker_service(
+            services,
+            at,
+            &name,
+            "workflows",
+            None,
+            "",
+            workflows.len() + 1,
+        );
+        add_bundled_disk_service(
+            services,
+            at + 1,
+            format!("{name}-storage"),
+            &root.join("workflows"),
+        );
+        let mut bindings = services
+            .reborrow()
+            .get(at as u32)
+            .init_worker()
+            .get_bindings()
+            .map_err(|error| error.to_string())?;
+        for (index, item) in workflows.iter().enumerate() {
+            let workflow = item
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+            let mut binding = bindings.reborrow().get(index as u32);
+            binding.set_name(format!("workflow:{workflow}"));
+            let mut namespace = binding.init_durable_object_namespace();
+            namespace.set_class_name(crate::app_config::workflow_unique_key(workflow));
+            namespace.set_service_name(worker.script);
+        }
+        let mut definition = bindings.get(workflows.len() as u32);
+        definition.set_name("WORKFLOWS");
+        definition.set_json(workflow_settings(workflows)?.to_string());
+        at += 2;
+    }
+    let crons = array(
+        config.get("triggers").and_then(|v| v.get("crons")),
+        "triggers.crons",
+    )?;
+    if !crons.is_empty() {
+        if matches!(worker.script, "SCHEDULE" | "CRONS") {
+            return Err(format!(
+                "A Worker named {} cannot have triggers.crons.",
+                worker.script
+            ));
+        }
+        let name = format!("{}-cron", worker.script);
+        add_bundled_worker_service(
+            services,
+            at,
+            &name,
+            "cron",
+            Some("Schedule"),
+            crate::app_config::BUNDLED_CRON_KEY,
+            3,
+        );
+        add_bundled_disk_service(
+            services,
+            at + 1,
+            format!("{name}-storage"),
+            &root.join("cron"),
+        );
+        let mut bindings = services
+            .reborrow()
+            .get(at as u32)
+            .init_worker()
+            .get_bindings()
+            .map_err(|error| error.to_string())?;
+        bindings.reborrow().get(0).set_name("SCHEDULE");
+        let mut cron_list = bindings.reborrow().get(1);
+        cron_list.set_name("CRONS");
+        cron_list.set_json(serde_json::json!({worker.script:crons}).to_string());
+        let mut target = bindings.get(2);
+        target.set_name(worker.script);
+        target.init_service().set_name(worker.script);
+        at += 2;
+    }
+    Ok(at)
+}
+
+fn add_bundled_worker_service(
+    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
+    index: usize,
+    name: &str,
+    module: &str,
+    class: Option<&str>,
+    key: &str,
+    binding_count: usize,
+) {
+    let mut service = services.reborrow().get(index as u32);
+    service.set_name(name);
+    let mut worker = service.init_worker();
+    let mut modules = worker.reborrow().init_modules(1);
+    let mut module_config = modules.reborrow().get(0);
+    module_config.set_name(format!("{module}.js"));
+    module_config.set_bundled(format!("/workerd/{module}.js"));
+    worker.reborrow().set_compatibility_date("2026-01-01");
+    worker.reborrow().init_compatibility_flags(0);
+    let storage = format!("{name}-storage");
+    worker
+        .reborrow()
+        .init_durable_object_storage()
+        .set_local_disk(&storage);
+    if let Some(class) = class {
+        let mut namespace = worker.reborrow().init_durable_object_namespaces(1).get(0);
+        namespace.set_class_name(class);
+        namespace.set_unique_key(key);
+        namespace.set_enable_sql(true);
+    }
+    worker.init_bindings(binding_count as u32);
+}
+
+fn add_bundled_disk_service(
+    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
+    index: usize,
+    name: String,
+    path: &Path,
+) {
+    let mut service = services.reborrow().get(index as u32);
+    service.set_name(name);
+    let mut disk = service.init_disk();
+    disk.set_path(path.to_string_lossy());
+    disk.set_writable(true);
+}
+
+fn queue_consumers(consumers: &[Value]) -> Result<Value, String> {
+    let mut result = Map::new();
+    for consumer in consumers {
+        let queue = consumer
+            .get("queue")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "queues.consumers[].queue must be a string".to_string())?;
+        let mut settings =
+            Map::from_iter([("consumer".to_string(), Value::String("worker".into()))]);
+        for (source, target) in [
+            ("max_batch_size", "maxBatchSize"),
+            ("max_batch_timeout", "maxBatchTimeout"),
+            ("max_retries", "maxRetries"),
+            ("retry_delay", "retryDelay"),
+            ("max_concurrency", "maxConcurrency"),
+            ("dead_letter_queue", "deadLetterQueue"),
+        ] {
+            if let Some(value) = consumer.get(source) {
+                settings.insert(target.into(), value.clone());
+            }
+        }
+        if result
+            .insert(queue.into(), Value::Object(settings))
+            .is_some()
+        {
+            return Err(format!(
+                "queues: queue {queue:?} has more than one consumer"
+            ));
+        }
+    }
+    Ok(Value::Object(result))
+}
+
+fn workflow_settings(workflows: &[Value]) -> Result<Value, String> {
+    let mut result = Map::new();
+    for item in workflows {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+        let mut chars = name.chars();
+        let valid = name.len() <= 64
+            && chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid {
+            return Err(format!(
+                "Workflow name {name:?} must be 1-64 ASCII letters, numbers, underscores, or hyphens, starting with a letter, number, or underscore"
+            ));
+        }
+        let mut settings = Map::new();
+        if let Some(steps) = item.pointer("/limits/steps") {
+            settings.insert("steps".into(), steps.clone());
+        }
+        if let Some(retention) = item.get("default_retention") {
+            let mut converted = Map::new();
+            if let Some(value) = retention.get("success_retention") {
+                converted.insert("success".into(), value.clone());
+            }
+            if let Some(value) = retention.get("error_retention") {
+                converted.insert("error".into(), value.clone());
+            }
+            settings.insert("retention".into(), Value::Object(converted));
+        }
+        result.insert(name.into(), Value::Object(settings));
+    }
+    Ok(Value::Object(result))
 }
 
 fn write_sockets(config: &mut crate::workerd_capnp::config::Builder<'_>, sockets: &SocketBindings) {
@@ -643,6 +1185,76 @@ mod tests {
     }
 
     #[test]
+    fn app_workers_share_one_bundled_kv_service_and_namespace() {
+        let mut first = artifact();
+        first.config.insert(
+            "kv_namespaces".into(),
+            json!([{"binding":"CACHE","id":"cache-id"}]),
+        );
+        let mut second = artifact();
+        second.config.insert(
+            "kv_namespaces".into(),
+            json!([{"binding":"OTHER_CACHE","id":"other-id"}]),
+        );
+        let workers = [
+            WorkerInput {
+                script: "shop",
+                artifact: &first,
+            },
+            WorkerInput {
+                script: "api",
+                artifact: &second,
+            },
+        ];
+        let encoded = encode_app_config_with_runtime(
+            &AppConfigInput {
+                workers: &workers,
+                assets_root: Path::new("/assets"),
+                secret_vars: &BTreeSet::new(),
+                held_class_keys: &ClassKeys::default(),
+                requested_classes: &[],
+            },
+            &SocketBindings::default(),
+            &ClusterSettings::default(),
+        )
+        .unwrap();
+        let reader =
+            capnp::serialize::read_message(encoded.bytes.as_slice(), ReaderOptions::new()).unwrap();
+        let config = reader
+            .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+            .unwrap();
+        let services = config.get_services().unwrap();
+        assert_eq!(
+            services.len(),
+            5,
+            "two Workers share one KV service, storage disk, and BLOBS bucket"
+        );
+        let kv = match services.get(2).which().unwrap() {
+            crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
+            _ => panic!("expected the single bundled KV Worker"),
+        };
+        assert_eq!(kv.get_durable_object_namespaces().unwrap().len(), 1);
+        for (index, binding_name) in [(0, "CACHE"), (1, "OTHER_CACHE")] {
+            let service = match services.get(index).which().unwrap() {
+                crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
+                _ => panic!("expected user Worker"),
+            };
+            let bindings = service.get_bindings().unwrap();
+            let binding = bindings
+                .iter()
+                .find(|binding| binding.get_name().unwrap() == binding_name)
+                .unwrap();
+            let namespace = match binding.which().unwrap() {
+                crate::workerd_capnp::worker::binding::Which::KvNamespace(namespace) => {
+                    namespace.unwrap()
+                }
+                _ => panic!("expected KV namespace binding"),
+            };
+            assert_eq!(namespace.get_name().unwrap(), "__organism-kv");
+        }
+    }
+
+    #[test]
     fn secret_values_change_encoded_config_but_not_version() {
         let mut first = artifact();
         first
@@ -721,6 +1333,81 @@ mod tests {
     }
 
     #[test]
+    fn kv_large_values_use_a_cluster_bucket_blob_service() {
+        let mut artifact = artifact();
+        artifact.config.insert(
+            "kv_namespaces".into(),
+            json!([
+                {"binding":"CACHE", "id":"cache-id"},
+                {"binding":"SECOND"}
+            ]),
+        );
+        let worker = WorkerInput {
+            script: "shop",
+            artifact: &artifact,
+        };
+        let input = AppConfigInput {
+            workers: &[worker],
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+            held_class_keys: &ClassKeys::default(),
+            requested_classes: &[],
+        };
+        let cluster = ClusterSettings {
+            storage_root: PathBuf::from("/instance-a/apps/shop"),
+            ..ClusterSettings::default()
+        };
+        let sockets = SocketBindings::default();
+        let encoded = encode_app_config_with_runtime(&input, &sockets, &cluster).unwrap();
+        let different_storage = ClusterSettings {
+            storage_root: PathBuf::from("/instance-b/apps/shop"),
+            ..cluster
+        };
+        let relocated =
+            encode_app_config_with_runtime(&input, &sockets, &different_storage).unwrap();
+        assert_ne!(encoded.bytes, relocated.bytes);
+        assert_eq!(encoded.version, relocated.version);
+
+        let reader =
+            capnp::serialize::read_message(encoded.bytes.as_slice(), ReaderOptions::new()).unwrap();
+        let config = reader
+            .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+            .unwrap();
+        let services = config.get_services().unwrap();
+        let kv = match services.get(1).which().unwrap() {
+            crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
+            _ => panic!("expected bundled KV Worker"),
+        };
+        let namespaces = kv.get_durable_object_namespaces().unwrap();
+        assert_eq!(namespaces.len(), 1);
+        assert_eq!(namespaces.get(0).get_class_name().unwrap(), "KVNamespace");
+        let key = match namespaces.get(0).which().unwrap() {
+            crate::workerd_capnp::worker::durable_object_namespace::Which::UniqueKey(key) => {
+                key.unwrap()
+            }
+            _ => panic!("expected a uniqueKey Durable Object namespace"),
+        };
+        assert_eq!(key, crate::app_config::BUNDLED_KV_KEY);
+        let bindings = kv.get_bindings().unwrap();
+        let blobs = match bindings.get(1).which().unwrap() {
+            crate::workerd_capnp::worker::binding::Which::Service(service) => service.unwrap(),
+            _ => panic!("expected KV BLOBS service binding"),
+        };
+        assert_eq!(blobs.get_name().unwrap(), "__organism-kv-blobs");
+        let blob_store = match services.get(3).which().unwrap() {
+            crate::workerd_capnp::service::Which::Bucket(bucket) => bucket.unwrap(),
+            _ => panic!("large KV values need a ClusterBucket blob service"),
+        };
+        assert_eq!(blob_store.get_path().unwrap(), "kv/blobs");
+        let disk = match services.get(2).which().unwrap() {
+            crate::workerd_capnp::service::Which::Disk(disk) => disk.unwrap(),
+            _ => panic!("expected KV storage disk"),
+        };
+        assert!(disk.get_writable());
+        assert_eq!(disk.get_path().unwrap(), "/instance-a/apps/shop/kv");
+    }
+
+    #[test]
     fn runtime_cluster_secrets_change_bytes_but_not_version() {
         let artifact = artifact();
         let worker = WorkerInput {
@@ -736,6 +1423,7 @@ mod tests {
         };
         let sockets = SocketBindings::default();
         let one_cluster = ClusterSettings {
+            storage_root: PathBuf::from("/instance/apps/shop"),
             bucket: "s3://bucket/shop".into(),
             bucket_options: vec![
                 "aws_credentials_file=/var/run/one".into(),
@@ -744,6 +1432,7 @@ mod tests {
             key: "first-secret-cluster-key-long-enough".into(),
         };
         let two_cluster = ClusterSettings {
+            storage_root: PathBuf::from("/another-instance/apps/shop"),
             bucket: "s3://bucket/shop".into(),
             bucket_options: vec![
                 "aws_region=auto".into(),
