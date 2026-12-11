@@ -588,11 +588,11 @@ mod tests {
         region: &str,
         credentials: &CredentialsFile,
         storage_root: &Path,
-    ) -> Vec<u8> {
+    ) -> EncodedConfig {
         use crate::app_config::{ClassId, ClassKeys, RequestedClass};
         use crate::artifact::Artifact;
         use crate::workerd::config::{
-            AppConfigInput, ClusterSettings, SocketBindings, WorkerInput,
+            AppConfigInput, ClusterSettings, EncodedConfig, SocketBindings, WorkerInput,
             encode_app_config_with_runtime,
         };
         use serde_json::json;
@@ -687,7 +687,6 @@ export default {
             },
         )
         .expect("encode real App Config")
-        .bytes
     }
 
     #[cfg(target_os = "linux")]
@@ -787,6 +786,8 @@ export default {
         create_bundle_storage_dirs(&data_dir);
         let compiled =
             app_config_fixture(bucket, &app, &endpoint, &region, &credentials, &data_dir);
+        let generated_version = compiled.version.clone();
+        eprintln!("generated App Config Version: {generated_version}");
 
         let (first_port, last_port) = std::env::var("ORGANISM_TEST_PORT_RANGE")
             .map(|range| {
@@ -823,7 +824,7 @@ export default {
         let operator_path = dir.path().join("operator/app.sock");
         let mut instance = Instance::launch(InstanceSpec {
             program: PathBuf::from("workerd"),
-            config: compiled,
+            config: compiled.bytes,
             data_dir,
             bucket: format!("s3://{bucket}/{app}"),
             region: region.clone(),
@@ -905,6 +906,11 @@ export default {
             &restarted_credentials,
             &restarted_data_dir,
         );
+        assert_eq!(restarted_config.version, generated_version);
+        eprintln!(
+            "regenerated App Config Version: {}",
+            restarted_config.version
+        );
         let restarted_sockets = InstanceSockets::bind(
             public_addr,
             &dir.path().join("operator"),
@@ -914,7 +920,7 @@ export default {
         .unwrap();
         let mut restarted = Instance::launch(InstanceSpec {
             program: PathBuf::from("workerd"),
-            config: restarted_config,
+            config: restarted_config.bytes,
             data_dir: restarted_data_dir,
             bucket: format!("s3://{bucket}/{app}"),
             region,
