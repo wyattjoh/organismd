@@ -20,8 +20,8 @@ assert package.workerd.version == "1.20261117.1";
 assert package.workerd.meta.sourceProvenance == [ pkgs.lib.sourceTypes.binaryNativeCode ];
 assert
   package.workerd.meta.platforms == [
-    "x86_64-linux"
     "aarch64-darwin"
+    "x86_64-linux"
   ];
 assert builtins.pathExists "${package.src}/tests/fixtures/container-rules.json";
 assert !(builtins.pathExists "${package.src}/.git");
