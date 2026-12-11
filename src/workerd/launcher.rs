@@ -196,6 +196,15 @@ pub struct Instance {
 
 impl Instance {
     pub async fn launch(spec: InstanceSpec) -> anyhow::Result<Self> {
+        Self::launch_with_fence(spec, &tokio_util::sync::CancellationToken::new()).await
+    }
+
+    /// Start the child and deliver its Config; fence loss while the pipe is
+    /// blocked kills and reaps it before returning.
+    pub(crate) async fn launch_with_fence(
+        spec: InstanceSpec,
+        fence: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<Self> {
         if !spec.bucket.starts_with("s3://") || spec.bucket.ends_with('/') {
             bail!("workerd cluster bucket must be s3://<bucket>/<app> without a trailing slash");
         }
@@ -264,6 +273,9 @@ impl Instance {
             });
         }
         crate::celld::supervise(&mut command, spec.sandbox);
+        if fence.is_cancelled() {
+            bail!("organismd no longer holds the Bucket lease");
+        }
         let mut child = command.spawn().context("start workerd")?;
         drop(child_control);
         let mut stdin = child.stdin.take().context("workerd stdin was not piped")?;
@@ -295,13 +307,16 @@ impl Instance {
             stderr_task,
             stdout_task,
         };
-        let written = tokio::time::timeout(CONFIG_TIMEOUT, async {
-            stdin.write_all(&spec.config).await?;
-            stdin.shutdown().await
+        let written = crate::lease::guard(fence, async {
+            tokio::time::timeout(CONFIG_TIMEOUT, async {
+                stdin.write_all(&spec.config).await?;
+                stdin.shutdown().await
+            })
+            .await
+            .context("timed out writing encoded Config to workerd stdin")?
+            .context("write encoded Config to workerd stdin")
         })
-        .await
-        .context("timed out writing encoded Config to workerd stdin")
-        .and_then(|result| result.context("write encoded Config to workerd stdin"));
+        .await;
         drop(stdin);
         match written {
             Ok(()) => Ok(instance),
@@ -513,6 +528,72 @@ mod tests {
         assert_eq!(candidate.pid(), Some(pid));
         let status = candidate.kill().await.unwrap();
         assert!(!status.success(), "SIGKILL must not look like a clean stop");
+    }
+
+    #[tokio::test]
+    async fn a_fenced_config_write_kills_and_reaps_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let credentials = CredentialsFile::new(&data_dir, "id", "secret", None).unwrap();
+        let program = dir.path().join("hold-stdin");
+        fs::write(
+            &program,
+            "#!/bin/sh\necho $$ > startup-pid\nkill -STOP $$\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let (public, cluster) = (30_000..32_000)
+            .find_map(|port| {
+                let public = SocketAddr::from(([127, 0, 0, 1], port));
+                let cluster = SocketAddr::from(([127, 0, 0, 1], port + 1));
+                let _a = TcpListener::bind(public).ok()?;
+                let _b = TcpListener::bind(cluster).ok()?;
+                Some((public, cluster))
+            })
+            .unwrap();
+        let socket_dir = dir.path().join("op");
+        let sockets = InstanceSockets::bind(public, &socket_dir, "op.sock", cluster).unwrap();
+        let fence = tokio_util::sync::CancellationToken::new();
+        let pid_file = data_dir.join("startup-pid");
+        let launch = Instance::launch_with_fence(
+            InstanceSpec {
+                program,
+                config: vec![0; 4 * 1024 * 1024],
+                data_dir,
+                bucket: "s3://test/shop".into(),
+                region: "us-east-1".into(),
+                credentials,
+                sockets,
+                socket_names: SocketNames {
+                    public: "public".into(),
+                    operator: "operator".into(),
+                },
+                sandbox: None,
+            },
+            &fence,
+        );
+        let cancel = async {
+            loop {
+                if let Ok(contents) = fs::read_to_string(&pid_file)
+                    && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+                {
+                    fence.cancel();
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (result, pid) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(launch, cancel)
+        })
+        .await
+        .expect("fence must not wait for the Config write deadline");
+        assert!(result.err().unwrap().to_string().contains("Bucket lease"));
+        // SAFETY: signal zero only checks whether the just-reaped PID exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert!(!socket_dir.join("op.sock").exists());
+        assert!(TcpListener::bind(public).is_ok());
     }
 
     #[test]

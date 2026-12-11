@@ -98,7 +98,9 @@ impl Supervisor {
             .find(|worker| worker.script == target)
             .context("Commit has no ingress Worker")
             .map_err(Error::Internal)?;
-        let target = if ingress.artifact.config.contains_key("assets") {
+        let target = if !deployed.workers.last().is_some_and(|worker| worker.router)
+            && ingress.artifact.config.contains_key("assets")
+        {
             format!("{target}-assets")
         } else {
             target.to_owned()
@@ -197,22 +199,20 @@ impl Supervisor {
             .transpose()
             .map_err(Error::Internal)?;
         let sockets = InstanceSockets::bind_private(public, cluster).map_err(Error::Internal)?;
-        if fence.is_cancelled() {
-            return Err(Error::Internal(anyhow!(
-                "organismd no longer holds the Bucket lease"
-            )));
-        }
-        let mut instance = Instance::launch(InstanceSpec {
-            program,
-            config: encoded.bytes,
-            data_dir,
-            bucket,
-            region: region.to_owned(),
-            credentials,
-            sockets,
-            socket_names,
-            sandbox,
-        })
+        let mut instance = Instance::launch_with_fence(
+            InstanceSpec {
+                program,
+                config: encoded.bytes,
+                data_dir,
+                bucket,
+                region: region.to_owned(),
+                credentials,
+                sockets,
+                socket_names,
+                sandbox,
+            },
+            fence,
+        )
         .await
         .context("launch workerd candidate")
         .map_err(Error::Internal)?;
@@ -379,7 +379,7 @@ mod tests {
             .await
             .unwrap();
         let candidate = supervisor
-            .start_workerd_candidate(&record, &deployed, artifacts)
+            .start_workerd_candidate(&record, &deployed, artifacts.clone())
             .await
             .unwrap_or_else(|error| panic!("{}", error.message()));
         let pid = candidate.instance.pid().unwrap();
@@ -415,6 +415,28 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+
+        let mut router = artifacts[1].clone();
+        router.module.as_mut().unwrap().content =
+            "export default { fetch() { return new Response('router'); } };".into();
+        deployed.workers.push(
+            serde_json::from_value(json!({"artifact": router.id(), "router": true})).unwrap(),
+        );
+        artifacts.push(router);
+        let routed = supervisor
+            .start_workerd_candidate(&record, &deployed, artifacts)
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message()));
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            reqwest::get(format!("http://127.0.0.1:{}/hello.txt", routed.port))
+                .await?
+                .error_for_status()?
+                .text()
+                .await
+        })
+        .await;
+        routed.instance.kill().await.unwrap();
+        assert_eq!(response.unwrap().unwrap(), "router");
     }
 
     #[tokio::test]
