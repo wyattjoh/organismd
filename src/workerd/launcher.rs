@@ -815,6 +815,8 @@ const config : Workerd.Config = (
             .await
             .unwrap()
             .unwrap();
+        let greeting = fixture_get(public_addr, "/");
+        assert!(greeting.contains("launcher-ok"), "{greeting}");
         let counter = fixture_get(public_addr, "/counter");
         assert!(counter.contains("200 OK"), "{counter}");
         assert!(
