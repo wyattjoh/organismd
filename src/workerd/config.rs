@@ -642,7 +642,6 @@ fn write_bundled_bindings(
             .get("preview_database_id")
             .and_then(Value::as_str)
             .or_else(|| item.get("database_id").and_then(Value::as_str))
-            .or_else(|| item.get("database_name").and_then(Value::as_str))
             .unwrap_or(binding);
         let mut target = bindings.reborrow().get(at as u32);
         target.set_name(binding);
@@ -1787,6 +1786,30 @@ mod tests {
             crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
             _ => panic!("expected App Worker"),
         };
+        let d1_binding = worker
+            .get_bindings()
+            .unwrap()
+            .iter()
+            .find(|binding| binding.get_name().unwrap() == "DB_ONE")
+            .unwrap();
+        let wrapped = match d1_binding.which().unwrap() {
+            crate::workerd_capnp::worker::binding::Which::Wrapped(wrapped) => wrapped.unwrap(),
+            _ => panic!("expected wrapped D1 binding"),
+        };
+        let fetcher = wrapped.get_inner_bindings().unwrap().get(0);
+        let service = match fetcher.which().unwrap() {
+            crate::workerd_capnp::worker::binding::Which::Service(service) => service.unwrap(),
+            _ => panic!("expected D1 service binding"),
+        };
+        let props = match service.get_props().which().unwrap() {
+            crate::workerd_capnp::service_designator::props::Which::Json(json) => json.unwrap(),
+            _ => panic!("expected JSON D1 props"),
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(props.to_str().unwrap()).unwrap(),
+            json!({"database":"DB_ONE"}),
+            "Wrangler's local D1 fallback uses the binding when no ID is provided"
+        );
         let engine = worker.get_workflows_engine().unwrap();
         assert_eq!(engine.get_workflows().unwrap().len(), 1);
         assert_eq!(
