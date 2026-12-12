@@ -178,7 +178,7 @@ pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::
     }
 }
 
-fn print_json(body: &[u8], compact: bool) -> anyhow::Result<()> {
+pub(super) fn print_json(body: &[u8], compact: bool) -> anyhow::Result<()> {
     let value: Value = serde_json::from_slice(body).context("decode the API response")?;
     if compact {
         println!("{value}");

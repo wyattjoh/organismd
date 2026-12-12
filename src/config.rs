@@ -36,6 +36,10 @@ pub struct Config {
     pub roll_timeout_seconds: u64,
     #[serde(default)]
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub d1: D1Config,
+    #[serde(default)]
+    pub operator: OperatorConfig,
     pub budget: Budget,
     /// The host's container engine, which every App's containers share.
     #[serde(default)]
@@ -749,6 +753,12 @@ impl Config {
         if self.roll_timeout_seconds == 0 {
             bail!("rollTimeoutSeconds: must be greater than 0");
         }
+        if self.d1.migration_timeout_seconds == 0 {
+            bail!("d1.migrationTimeoutSeconds: must be greater than 0");
+        }
+        if self.operator.max_body_bytes == 0 {
+            bail!("operator.maxBodyBytes: must be greater than 0");
+        }
         if self.celld.ltx_retention_seconds == Some(0) {
             bail!(
                 "celld.ltxRetentionSeconds: must be greater than 0; leave it unset for no epoch GC"
@@ -925,6 +935,34 @@ fn default_deploy_timeout_seconds() -> u64 {
     600
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct D1Config {
+    pub migration_timeout_seconds: u64,
+}
+
+impl Default for D1Config {
+    fn default() -> Self {
+        Self {
+            migration_timeout_seconds: 120,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct OperatorConfig {
+    pub max_body_bytes: usize,
+}
+
+impl Default for OperatorConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: 100 * 1024 * 1024,
+        }
+    }
+}
+
 fn default_roll_timeout_seconds() -> u64 {
     120
 }
@@ -1070,6 +1108,29 @@ mod tests {
             error.to_string().starts_with("rollTimeoutSeconds: "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn checks_d1_migration_timeout_and_operator_body_limit() {
+        let defaults = Config::parse(VALID).unwrap();
+        assert_eq!(defaults.d1.migration_timeout_seconds, 120);
+        assert_eq!(defaults.operator.max_body_bytes, 104_857_600);
+        let with = |seconds, bytes| {
+            VALID.replace(
+            r#""budget""#,
+            &format!(r#""d1": {{"migrationTimeoutSeconds": {seconds}}}, "operator": {{"maxBodyBytes": {bytes}}}, "budget""#),
+        )
+        };
+        let config = Config::parse(&with(7, 4096)).unwrap();
+        assert_eq!(config.d1.migration_timeout_seconds, 7);
+        assert_eq!(config.operator.max_body_bytes, 4096);
+        for (seconds, bytes, field) in [
+            (0, 4096, "d1.migrationTimeoutSeconds"),
+            (7, 0, "operator.maxBodyBytes"),
+        ] {
+            let error = Config::parse(&with(seconds, bytes)).unwrap_err();
+            assert!(error.to_string().starts_with(field), "{error}");
+        }
     }
 
     #[test]

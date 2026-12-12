@@ -8,6 +8,7 @@ mod containers;
 mod events;
 mod exposure;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
+pub(crate) mod d1;
 mod resources;
 mod status;
 mod workerd_instance;
@@ -97,6 +98,8 @@ pub struct Supervisor {
     reserved: Vec<u16>,
     /// How long a Roll waits for the App's new Node to serve.
     roll_timeout: Duration,
+    d1_migration_timeout: Duration,
+    operator_max_body_bytes: usize,
     /// celld's epoch GC grace for every Node whose App's `env` sets none.
     ltx_retention_seconds: Option<u64>,
     /// celld's idle eviction, resident-cell cap and request body limit for
@@ -387,6 +390,10 @@ impl Supervisor {
             port_range: PortRange::default(),
             reserved: Vec::new(),
             roll_timeout: Duration::from_secs(120),
+            d1_migration_timeout: Duration::from_secs(
+                crate::config::D1Config::default().migration_timeout_seconds,
+            ),
+            operator_max_body_bytes: crate::config::OperatorConfig::default().max_body_bytes,
             ltx_retention_seconds: None,
             node_limits: Vec::new(),
             max_request_body_bytes: crate::config::MAX_REQUEST_BODY_BYTES,
@@ -428,6 +435,16 @@ impl Supervisor {
     }
 
     /// Gives a Roll's new Node `timeout` to serve.
+    pub fn with_operator(mut self, migration_timeout: Duration, max_body_bytes: usize) -> Self {
+        self.d1_migration_timeout = migration_timeout;
+        self.operator_max_body_bytes = max_body_bytes;
+        self
+    }
+
+    pub(crate) fn operator_max_body_bytes(&self) -> usize {
+        self.operator_max_body_bytes
+    }
+
     pub fn with_roll_timeout(mut self, timeout: Duration) -> Self {
         self.roll_timeout = timeout;
         self

@@ -1,7 +1,6 @@
 //! D1 migrations an Artifact carries (ADR 0020): the `.sql` files of each
 //! database its `config.d1_databases` declares, named by their path in the
-//! project, inside that database's `migrations_dir` (`migrations` unless
-//! set). Applying them in workerd is deferred to INFRA-451.
+//! project, inside that database's `migrations_dir` (`migrations` unless set).
 
 use serde_json::{Map, Value};
 
@@ -14,13 +13,13 @@ const DEFAULT_TABLE: &str = "d1_migrations";
 const DEFAULT_DIR: &str = "migrations";
 
 /// A `d1_databases` entry, as far as migrations go.
-struct Declared<'a> {
-    identity: &'a str,
-    dir: String,
-    table: &'a str,
+pub(crate) struct Declared<'a> {
+    pub(crate) identity: &'a str,
+    pub(crate) dir: String,
+    pub(crate) table: &'a str,
 }
 
-fn declared(config: &Map<String, Value>) -> Result<Vec<Declared<'_>>, String> {
+pub(crate) fn declared(config: &Map<String, Value>) -> Result<Vec<Declared<'_>>, String> {
     let Some(entries) = config.get("d1_databases") else {
         return Ok(Vec::new());
     };
@@ -145,8 +144,6 @@ pub(super) fn validate(
     Ok(())
 }
 
-/// Every database the Artifact gives migrations for, one per identity, in
-/// declaration order. A database whose directory holds no file gives none.
 #[cfg(test)]
 mod tests {
     use super::*;

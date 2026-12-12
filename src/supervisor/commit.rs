@@ -3,6 +3,7 @@
 //! App's Prefix, then reload every Node until each serves the new Version.
 
 mod candidate;
+mod d1;
 mod worker_access;
 mod workerd_restore;
 mod workerd_roll;

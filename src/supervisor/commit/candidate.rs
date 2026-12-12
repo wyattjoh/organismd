@@ -163,11 +163,6 @@ impl Supervisor {
                     "Worker {script}: workerd does not support config.containers"
                 )));
             }
-            if !artifact.d1_migrations.is_empty() {
-                return Err(Error::Invalid(format!(
-                    "Worker {script}: workerd does not yet apply D1 migrations"
-                )));
-            }
         }
         let mut artifacts = with_vars(artifacts, &deployed.vars)?;
         for (script, artifact) in scripts.iter().zip(&mut artifacts) {
@@ -252,7 +247,7 @@ impl Supervisor {
                 public_name: socket_names.public.clone(),
                 public_service: ROUTER_SERVICE.into(),
                 operator_name: socket_names.operator.clone(),
-                operator_service: ROUTER_SERVICE.into(),
+                operator_service: workerd::config::operator::SERVICE.into(),
                 router: Some(&router),
             },
             &ClusterSettings {

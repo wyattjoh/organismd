@@ -8,6 +8,146 @@ use age::secrecy::ExposeSecret as _;
 use harness::{Daemon, DaemonConfig, Harness, greeter, only_worker};
 use serde_json::{Value, json};
 
+#[test]
+fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
+    use std::time::Duration;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            api_token: Some(String::new()),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    let (_, shop) = mint(
+        &daemon,
+        deploy("shop", "Shop", &["prod"], &["create", "operator"]),
+    );
+    let (_, plain) = mint(&daemon, deploy("plain", "Shop", &["prod"], &[]));
+    let (_, other) = mint(&daemon, deploy("other", "Other", &["prod"], &["operator"]));
+    let (_, observer) = mint(&daemon, json!({ "name": "observer", "role": "observer" }));
+    let lease = Lease::take(&daemon, &shop, "Shop", "prod");
+    let (status, body) = lease.send(
+        &daemon,
+        &shop,
+        "POST",
+        "/apps",
+        Some(json!({"name":"shop"})),
+    );
+    assert_eq!(status, 201, "{body}");
+    let sql = json!({"sql": "SELECT ? AS answer", "params": [42]});
+    let query = "/apps/shop/d1/main%2F%C3%BC/query";
+    let list = "/apps/shop/d1/main%2F%C3%BC/migrations";
+    let run = |token: &str, path: &str| {
+        daemon.remote_request("POST", path, Some(token), Some(sql.clone()))
+    };
+    assert_eq!(run(&shop, query).0, 503);
+
+    let stage = |greeting, migrations| {
+        let mut artifact = greeter(greeting);
+        artifact["d1Migrations"] = migrations;
+        artifact["config"]["d1_databases"] = json!([{
+            "binding": "DB", "database_name": "display", "database_id": "main/ü", "preview_database_id": "preview"
+        }]);
+        daemon.stage(artifact)
+    };
+    let commit = |artifact: &str| {
+        lease.send(
+            &daemon,
+            &shop,
+            "POST",
+            "/apps/shop/commit",
+            Some(only_worker("shop", artifact)),
+        )
+    };
+    let (status, body) = commit(&stage("v1", json!([])));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+
+    let (status, body) = run(&shop, query);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(body[0]["results"], json!([{"answer": 42}]));
+    assert_eq!(
+        daemon.remote_request("GET", list, Some(&shop), None),
+        (200, json!([]))
+    );
+    for token in [&plain, &other, &observer] {
+        assert_eq!(run(token, query).0, 403);
+        assert_eq!(daemon.remote_request("GET", list, Some(token), None).0, 403);
+    }
+    for unbound in ["preview", "display", "constructor"] {
+        assert_eq!(run(&shop, &format!("/apps/shop/d1/{unbound}/query")).0, 404);
+    }
+    let output = daemon.organismctl(&[
+        "d1",
+        "shop",
+        "execute",
+        "main/ü",
+        "--command",
+        "SELECT 7 AS answer",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result[0]["results"], json!([{"answer": 7}]));
+    let output = daemon.organismctl(&["d1", "shop", "migrations", "list", "main/ü", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([])
+    );
+
+    let old_address = daemon.app_address("shop");
+    let next = stage(
+        "v2",
+        json!([{
+            "name": "migrations/1_items.sql",
+            "content": "CREATE TABLE scoped_items (n); INSERT INTO scoped_items VALUES (8);",
+        }]),
+    );
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+    std::thread::scope(|threads| {
+        let rolling = threads.spawn(|| commit(&next));
+        harness::wait_until(
+            "candidate Registry publication",
+            Duration::from_secs(10),
+            || proxy.holding().then_some(()),
+        );
+        let query_status = run(&shop, query).0;
+        let list_status = daemon.remote_request("GET", list, Some(&shop), None).0;
+        let old_endpoint_closed = harness::try_http_get(
+            &old_address,
+            &old_address,
+            "/",
+            Some(Duration::from_secs(1)),
+        )
+        .is_err();
+        proxy.forward_held();
+        assert!(
+            old_endpoint_closed,
+            "old Instance still serving after the migration phase"
+        );
+        assert_eq!(query_status, 409);
+        assert_eq!(list_status, 409);
+        let (status, body) = rolling.join().unwrap();
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    });
+    let (status, history) = daemon.remote_request("GET", list, Some(&shop), None);
+    assert_eq!(status, 200, "{history}");
+    assert_eq!(history[0]["name"], "1_items.sql");
+}
+
 /// The break-glass admin token in organismd's environment.
 const ADMIN: &str = "a-break-glass-admin-token-long-enough";
 

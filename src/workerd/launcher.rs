@@ -399,6 +399,14 @@ impl Instance {
     }
 
     /// The owned workerd process ID while it is running.
+    pub(crate) fn operator_path(&self) -> &Path {
+        &self
+            .sockets
+            .as_ref()
+            .expect("live Instance sockets")
+            .operator_path
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
     }

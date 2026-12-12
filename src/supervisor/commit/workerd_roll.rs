@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::candidate::CandidateClasses;
+use super::d1;
 use super::{
     Committed, Error, Supervisor, check_incarnation, commit_default_artifact, deployed_scripts,
     workerd_worker_scripts,
@@ -40,6 +41,7 @@ impl Supervisor {
         self.finish_repair(name).await?;
         let artifacts = self.load_workerd_workers(name, &commit).await?;
         let after = inputs(name, &commit, &artifacts)?;
+        let migrations = d1::plan(&after)?;
         let classes =
             preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?;
         let mut next = fallback.clone();
@@ -63,6 +65,7 @@ impl Supervisor {
         let candidate_generation = next.generation;
         let mut acknowledged = false;
         let mut staged = None;
+        let mut failed_migrations = None;
         let result = async {
             self.live_entry(name, |entry| {
                 entry.logs.set_scripts(deployed_scripts(entry.deployed.iter().chain([&commit])));
@@ -88,7 +91,7 @@ impl Supervisor {
             ).await?;
             let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, 0, tracked.clone()));
             let artifact = commit_default_artifact(name, &commit);
-            let record = Record {
+            let mut record = Record {
                 port: candidate.port,
                 version: Some(candidate.version.clone()),
                 artifact: Some(artifact.clone()),
@@ -96,9 +99,44 @@ impl Supervisor {
                 class_keys: candidate.class_keys,
                 sqlite_class_keys: candidate.sqlite_class_keys,
                 secret_set: staged.clone(),
+                migration_error: None,
                 ..next
             };
             let settled = async {
+                claimed().await?;
+                let mut deleting = self.live_entry(name, |entry| {
+                    self.refuse_while_closing()?;
+                    Ok::<_, Error>(entry.operators.subscribe())
+                })??;
+                if !migrations.is_empty() {
+                    // Do not let the old code and the new schema coexist. The
+                    // candidate is ready but private; the old record stays
+                    // authoritative until migrations finish and the CAS lands.
+                    if let Some(old) = &old {
+                        old.retired.cancel();
+                        old.stop().await;
+                    }
+                    claimed().await?;
+                    self.live_entry(name, |_| self.refuse_while_closing())??;
+                    node.require_handoff();
+                    let failure = state::fence(claim, "D1 migrations ran", async {
+                        tokio::select! {
+                            biased;
+                            _ = self.bucket.fence().cancelled() => Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
+                            _ = self.cleanup_stop.cancelled() => Err(Error::Conflict("organismd is stopping".into())),
+                            _ = deleting.wait_for(|deleting| *deleting) => Err(Error::Conflict(format!("App {name} is being deleted"))),
+                            _ = node.exited() => Err(Error::Conflict(format!("App {name}'s workerd candidate exited during D1 migrations"))),
+                            migrated = d1::apply(&node.operator_path, &migrations, self.d1_migration_timeout) => Ok(migrated.err().map(|error| format!("{error:#}"))),
+                        }
+                    }).await?;
+                    if let Some(failure) = failure {
+                        failed_migrations = Some(failure.clone());
+                        if fallback.deployed.is_some() {
+                            return Err(Error::Internal(anyhow::anyhow!("{failure}")));
+                        }
+                        record.migration_error = Some(failure);
+                    }
+                }
                 claimed().await?;
                 self.live_entry(name, |_| self.refuse_while_closing())??;
                 if !node.running() {
@@ -130,6 +168,7 @@ impl Supervisor {
                 entry.class_keys.clone_from(&record.class_keys);
                 entry.sqlite_class_keys.clone_from(&record.sqlite_class_keys);
                 entry.secret_set.clone_from(&record.secret_set);
+                entry.migration_error.clone_from(&record.migration_error);
                 entry.exposing = None;
                 entry.start_error = None;
                 entry.logs.set_scripts(deployed_scripts(&entry.deployed));
@@ -157,6 +196,9 @@ impl Supervisor {
             claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
                 "App {name} committed Version {}, but the Commit's Stack lease was lost before it finished: {why}", candidate.version
             )))?;
+            if let Some(failure) = &failed_migrations {
+                return Err(Error::Internal(anyhow::anyhow!("{failure}")));
+            }
             Ok(Committed { version: candidate.version, artifact })
         }.await;
         if result.is_err() {
@@ -167,8 +209,10 @@ impl Supervisor {
                 .get_mut(name)
                 .is_some_and(|entry| {
                     entry.logs.set_scripts(deployed_scripts(&entry.deployed));
-                    entry.generation == fallback.generation
-                        && old.as_ref().is_some_and(|old| old.retired.is_cancelled())
+                    !acknowledged
+                        && entry.generation == fallback.generation
+                        && (old.as_ref().is_some_and(|old| old.retired.is_cancelled())
+                            || (failed_migrations.is_some() && fallback.deployed.is_some()))
                 });
             self.release_exposure(name);
             if !acknowledged {
@@ -180,7 +224,16 @@ impl Supervisor {
                 // A refused candidate after stop-first must restore the last
                 // acknowledged Commit, not run its operations a second time.
                 let restored = self.start_committed_workerd(name, created, 0).await;
+                let recovered = restored.is_ok();
                 self.supervise_workerd(name.to_owned(), created, restored.ok());
+                if let Some(failure) = &failed_migrations {
+                    let outcome = if recovered {
+                        "rolled back to the previous Commit"
+                    } else {
+                        "restoring the previous Commit"
+                    };
+                    return Err(Error::Internal(anyhow::anyhow!("{failure}; {outcome}")));
+                }
             }
         }
         result

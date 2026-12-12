@@ -120,7 +120,8 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
     // The member and the anchor both bind `shop-db` with the same
     // migrations; the anchor also binds `logs-db`, whose migrations live in
     // their own directory and table.
-    let shared = [CREATE_ITEMS];
+    let comment = ("migrations/10_comment.sql", "-- no schema change\n");
+    let shared = [comment, CREATE_ITEMS];
     let store = daemon.stage(d1_worker("store", &[("DB", "shop-db", None)], &shared));
     let logs_file = (
         "logs-db-migrations/0001_lines.sql",
@@ -133,7 +134,7 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
                 ("DB", "shop-db", None),
                 ("LOGS", "logs-db", Some("schema_log")),
             ],
-            &[CREATE_ITEMS, logs_file],
+            &[comment, CREATE_ITEMS, logs_file],
         )
     };
     let anchor = daemon.stage(shop("v1"));
@@ -144,8 +145,16 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
     assert_eq!(applied_lines(&daemon, "0001_lines.sql", "logs-db"), 1);
 
     assert_eq!(json_at(&daemon, "/rows?table=items"), json!([1]));
-    assert_eq!(json_at(&daemon, "/applied"), json!(["0001_items.sql"]));
+    assert_eq!(
+        json_at(&daemon, "/applied"),
+        json!(["0001_items.sql", "10_comment.sql"])
+    );
     assert_eq!(json_at(&daemon, "/rows?db=LOGS&table=lines"), json!([7]));
+    let (status, history) = daemon.request("GET", "/apps/shop/d1/logs-db/migrations", None);
+    assert_eq!(status, 200, "{history}");
+    assert_eq!(history[0]["id"], 1);
+    assert_eq!(history[0]["name"], "0001_lines.sql");
+    assert!(history[0]["applied_at"].is_string(), "{history}");
     assert_eq!(
         json_at(&daemon, "/applied?db=LOGS&table=schema_log"),
         json!(["0001_lines.sql"])
@@ -157,7 +166,10 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
     committed(&daemon, &[(&store, "store"), (&anchor, "shop")]);
     assert_eq!(daemon.app_get("shop", "/"), (200, "v2".to_string()));
     assert_eq!(json_at(&daemon, "/rows?table=items"), json!([1]));
-    assert_eq!(json_at(&daemon, "/applied"), json!(["0001_items.sql"]));
+    assert_eq!(
+        json_at(&daemon, "/applied"),
+        json!(["0001_items.sql", "10_comment.sql"])
+    );
     assert_eq!(json_at(&daemon, "/rows?db=LOGS&table=lines"), json!([7]));
     assert!(app(&daemon).get("migrationError").is_none());
 }
@@ -208,7 +220,10 @@ fn a_failing_migration_rolls_back_to_the_last_good_commit() {
     committed(&daemon, &[(&good, "shop")]);
 
     let more = ("migrations/0002_more.sql", "INSERT INTO items VALUES (2);");
-    let bad = ("migrations/0003_bad.sql", "INSERT INTO nowhere VALUES (3);");
+    let bad = (
+        "migrations/0003_bad.sql",
+        "INSERT INTO items VALUES (999); INSERT INTO nowhere VALUES (3);",
+    );
     let failing = daemon.stage(d1_worker(
         "v2",
         &[("DB", "shop-db", None)],
@@ -320,6 +335,7 @@ fn a_first_commit_migration_failure_keeps_the_version_and_reports_it() {
 
     // A later Commit whose migrations fail too rolls back onto the first,
     // which keeps its error: no Commit succeeded.
+    let fixed = ("migrations/0002_bad.sql", "INSERT INTO items VALUES (2);");
     let worse = (
         "migrations/0003_worse.sql",
         "INSERT INTO nowhere VALUES (4);",
@@ -327,10 +343,14 @@ fn a_first_commit_migration_failure_keeps_the_version_and_reports_it() {
     let worse = daemon.stage(d1_worker(
         "v2",
         &[("DB", "shop-db", None)],
-        &[CREATE_ITEMS, bad, worse],
+        &[CREATE_ITEMS, fixed, worse],
     ));
     let (status, body) = commit(&daemon, &[(&worse, "shop")]);
     assert_eq!(status, 500, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("0003_worse.sql"),
+        "{body}"
+    );
     assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
     let view = app(&daemon);
     assert_eq!(view["workers"][0]["artifact"], failing.as_str(), "{view}");
@@ -338,7 +358,6 @@ fn a_first_commit_migration_failure_keeps_the_version_and_reports_it() {
     assert!(kept.contains("0002_bad.sql"), "{kept}");
 
     // A later Commit that succeeds clears it.
-    let fixed = ("migrations/0002_bad.sql", "INSERT INTO items VALUES (2);");
     let fixed = daemon.stage(d1_worker(
         "v2",
         &[("DB", "shop-db", None)],
@@ -352,49 +371,38 @@ fn a_first_commit_migration_failure_keeps_the_version_and_reports_it() {
 }
 
 #[test]
-fn a_rollback_after_a_failed_migration_survives_a_restart() {
+fn the_first_migration_error_survives_an_empty_disk_restore() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let data_dir = tempfile::tempdir().unwrap();
-    let config = || DaemonConfig {
-        data_dir: Some(data_dir.path().to_path_buf()),
-        ..DaemonConfig::default()
-    };
-    let mut daemon = harness.daemon_with(&bucket, config());
+    let mut daemon = harness.daemon(&bucket);
     daemon.create_app("shop");
-    let good = daemon.stage(d1_worker("v1", &[("DB", "shop-db", None)], &[CREATE_ITEMS]));
-    committed(&daemon, &[(&good, "shop")]);
-
-    // The last good Commit's Artifact can't be read, so the rollback a
-    // failed migration starts fails, and is retried.
-    let key = format!("_organism/artifacts/{good}.json");
-    let staged = bucket.get(&key).unwrap();
-    bucket.put(&key, "not an Artifact");
     let bad = ("migrations/0002_bad.sql", "INSERT INTO nowhere VALUES (2);");
     let failing = daemon.stage(d1_worker(
-        "v2",
+        "v1",
         &[("DB", "shop-db", None)],
         &[CREATE_ITEMS, bad],
     ));
     let (status, body) = commit(&daemon, &[(&failing, "shop")]);
     assert_eq!(status, 500, "{body}");
+    let before = app(&daemon);
     assert!(
-        body["error"].as_str().unwrap().contains("rolling back"),
-        "{body}"
+        before["migrationError"]
+            .as_str()
+            .unwrap()
+            .contains("0002_bad.sql")
     );
-    assert!(app(&daemon)["rollbackError"].is_string());
+    assert_eq!(before["workers"][0]["artifact"], failing.as_str());
     daemon.stop();
 
-    // A restarted daemon still rolls back rather than adopt the failed
-    // Commit, and gets there once the Artifact reads again.
-    let daemon = harness.daemon_with(&bucket, config());
-    daemon.wait_restored();
-    assert_ne!(app(&daemon)["workers"][0]["artifact"], failing.as_str());
-    bucket.put(&key, &staged);
-    wait_until("the rollback to v1", Duration::from_secs(90), || {
-        let view = app(&daemon);
-        (view["rollbackError"].is_null() && !view["nodes"].as_array()?.is_empty()).then_some(())
-    });
-    assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
-    assert_eq!(app(&daemon)["workers"][0]["artifact"], good.as_str());
+    // Restore the acknowledged Config and error; do not rerun migrations.
+    let restored = harness.daemon(&bucket);
+    restored.wait_restored();
+    assert_eq!(app(&restored)["migrationError"], before["migrationError"]);
+    assert_eq!(restored.app_get("shop", "/"), (200, "v1".to_string()));
+    assert_eq!(json_at(&restored, "/applied"), json!(["0001_items.sql"]));
+    assert!(
+        !restored.logs().contains("applied D1 migration"),
+        "{}",
+        restored.logs()
+    );
 }

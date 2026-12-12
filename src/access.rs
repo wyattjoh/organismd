@@ -50,7 +50,7 @@ pub enum Capability {
     Create,
     /// Delete Apps, and a whole stack's State.
     Delete,
-    /// Run celld operator commands against its Apps' data.
+    /// Run Operator commands against its Apps' data.
     Operator,
 }
 
@@ -255,6 +255,16 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
     ("GET", "/apps/{name}/config", Reach::Deployers),
     ("GET", "/apps/{name}/workers", Reach::Everyone),
     ("GET", "/apps/{name}/logs", Reach::Everyone),
+    (
+        "POST",
+        "/apps/{name}/d1/{database}/query",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "GET",
+        "/apps/{name}/d1/{database}/migrations",
+        Reach::Capable(Capability::Operator),
+    ),
     (
         "POST",
         "/apps/{name}/celld",

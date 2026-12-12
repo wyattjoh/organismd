@@ -1,5 +1,6 @@
 //! Owns a ready workerd child across the Registry write and after publication.
 
+use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,7 @@ use crate::workerd::launcher::Instance;
 pub(super) struct WorkerdInstance {
     pid: u32,
     pub(super) port: u16,
+    pub(super) operator_path: PathBuf,
     started: Instant,
     pub(super) restarts: u32,
     backoff: Mutex<Option<(Instant, Duration)>>,
@@ -21,6 +23,7 @@ pub(super) struct WorkerdInstance {
     stop: CancellationToken,
     pub(super) retired: CancellationToken,
     published: Arc<AtomicBool>,
+    handoff: Arc<AtomicBool>,
     exit: watch::Receiver<Option<Result<ExitStatus, String>>>,
 }
 
@@ -39,6 +42,7 @@ impl Supervisor {
         let handle = WorkerdInstance {
             pid: instance.pid().expect("the ready Instance has a pid"),
             port,
+            operator_path: instance.operator_path().to_owned(),
             started: Instant::now(),
             restarts,
             backoff: Mutex::new(None),
@@ -46,10 +50,12 @@ impl Supervisor {
             stop: CancellationToken::new(),
             retired: CancellationToken::new(),
             published: Arc::default(),
+            handoff: Arc::default(),
             exit,
         };
         let stop = handle.stop.clone();
         let published = handle.published.clone();
+        let handoff = handle.handoff.clone();
         let fence = self.bucket.fence().clone();
         let closing = self.cleanup_stop.clone();
         let supervisor = Arc::downgrade(self);
@@ -66,7 +72,9 @@ impl Supervisor {
                     drop(instance);
                     status
                 }
-                None if published.load(Ordering::Acquire) => instance.stop_fenced(&fence).await,
+                None if published.load(Ordering::Acquire) || handoff.load(Ordering::Acquire) => {
+                    instance.stop_fenced(&fence).await
+                }
                 None => instance.kill().await,
             };
             exited.send_replace(Some(status.map_err(|error| format!("{error:#}"))));
@@ -109,8 +117,13 @@ impl WorkerdInstance {
         self.exit.borrow().is_none()
     }
 
-    /// Wait until the child and its listeners have gone. An unpublished child
-    /// is killed, never drained.
+    /// The unpublished candidate is about to start writing D1 state. Drain
+    /// on an orderly refusal so every acknowledged write can hand off.
+    pub(super) fn require_handoff(&self) {
+        self.handoff.store(true, Ordering::Release);
+    }
+
+    /// Wait until the child and its listeners have gone.
     pub(super) async fn stop(&self) {
         self.stop.cancel();
         self.exited().await;

@@ -47,6 +47,7 @@ const MAX_ASSET_BYTES: usize = crate::artifact::assets::MAX_FILE_BYTES as usize;
 /// The API, every route behind [`authorize`]. Serve it through [`local`] or
 /// [`remote`], which say who sent each request.
 pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiTokens>) -> Router {
+    let operator_limit = supervisor.operator_max_body_bytes();
     Router::new()
         .route("/status", get(status))
         .route("/events", get(events))
@@ -60,6 +61,11 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         .route("/apps/{name}/workers", get(app_workers))
         .route("/apps/{name}/logs", get(app_logs))
         .route("/apps/{name}/celld", post(run_celld))
+        .route(
+            "/apps/{name}/d1/{database}/query",
+            post(d1_query).layer(DefaultBodyLimit::max(operator_limit)),
+        )
+        .route("/apps/{name}/d1/{database}/migrations", get(d1_migrations))
         .route(
             "/apps/{name}/storage-credentials/rotate",
             post(rotate_storage_credentials),
@@ -156,6 +162,47 @@ where
             Err(rejection) => Err(error(StatusCode::BAD_REQUEST, rejection.body_text())),
         }
     }
+}
+
+async fn d1_query(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
+    Path((name, database)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let session = match supervisor.d1_session(&name, scope_of(&principal)) {
+        Ok(session) => session,
+        Err(refused) => return refused.into_response(),
+    };
+    let body = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        axum::body::Bytes::from_request(request, &supervisor),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(refused)) => return refused.into_response(),
+        Err(_) => {
+            return error(
+                StatusCode::REQUEST_TIMEOUT,
+                "timed out reading D1 request".into(),
+            );
+        }
+    };
+    session
+        .request(database, Some(body))
+        .await
+        .map(Json)
+        .into_response()
+}
+
+async fn d1_migrations(
+    State(supervisor): State<Arc<Supervisor>>,
+    Extension(principal): Extension<Principal>,
+    Path((name, database)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, supervisor::d1::D1Error> {
+    let session = supervisor.d1_session(&name, scope_of(&principal))?;
+    session.request(database, None).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -714,6 +761,15 @@ async fn commit(
             "version": committed.version,
         })
     }))
+}
+
+impl IntoResponse for supervisor::d1::D1Error {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Failure(error) => error.into_response(),
+            Self::Unavailable(message) => error(StatusCode::SERVICE_UNAVAILABLE, message),
+        }
+    }
 }
 
 impl IntoResponse for supervisor::Error {

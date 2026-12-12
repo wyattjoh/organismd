@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 mod classes;
+pub(crate) mod operator;
 mod r2;
 mod router;
 mod secret_bindings;
@@ -193,6 +194,12 @@ fn encode_config(
         .count();
     let bundled_service_count = bundle_plan.service_count();
     let r2_service_count = r2::service_count(workers)?;
+    let operator_databases = (sockets.operator_service == operator::SERVICE)
+        .then(|| operator::databases(workers))
+        .transpose()?;
+    if sockets.public_service == operator::SERVICE {
+        return Err("Operator infrastructure cannot be a public socket target".into());
+    }
     if [&sockets.public_service, &sockets.operator_service]
         .iter()
         .any(|name| r2::private_service(name))
@@ -212,7 +219,8 @@ fn encode_config(
         + bundled_service_count
         + durable_object_storage_count
         + r2_service_count
-        + usize::from(sockets.router.is_some());
+        + usize::from(sockets.router.is_some())
+        + usize::from(operator_databases.is_some());
     let mut config_services = config.reborrow().init_services(total_services as u32);
     let mut names = BTreeSet::new();
     for worker in workers {
@@ -365,6 +373,11 @@ fn encode_config(
                 .get("service")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "services[].service must be a string".to_string())?;
+            if service_name == operator::SERVICE {
+                return Err(
+                    "Operator infrastructure cannot be an App service binding target".into(),
+                );
+            }
             if r2::private_service(service_name) {
                 return Err("R2 infrastructure cannot be an App service binding target".into());
             }
@@ -537,8 +550,18 @@ fn encode_config(
             redact_secrets,
         )?;
     }
+    let mut infrastructure_index = total_services
+        - usize::from(sockets.router.is_some())
+        - usize::from(operator_databases.is_some());
     if let Some(router) = sockets.router {
-        router.write(config_services.get((total_services - 1) as u32), workers);
+        router.write(
+            config_services.reborrow().get(infrastructure_index as u32),
+            workers,
+        );
+        infrastructure_index += 1;
+    }
+    if let Some(databases) = operator_databases {
+        operator::write(config_services.get(infrastructure_index as u32), databases);
     }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);

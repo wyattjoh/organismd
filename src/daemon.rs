@@ -235,6 +235,10 @@ async fn serve(
         .with_reserved_ports(reserved)
         .with_sandbox(sandbox, sandbox_view)
         .with_roll_timeout(Duration::from_secs(config.roll_timeout_seconds))
+        .with_operator(
+            Duration::from_secs(config.d1.migration_timeout_seconds),
+            config.operator.max_body_bytes,
+        )
         .with_ltx_retention(config.celld.ltx_retention_seconds)
         .with_node_limits(config.celld.node_limits())
         .with_max_request_body_bytes(config.limits.max_request_body_bytes)
