@@ -11,7 +11,8 @@ import { generateWorkflowName } from "@alchemy.run/cloudflare/Workflows/Workflow
 import { havePropsChanged, isResolved } from "alchemy/Diff";
 import { createPhysicalName } from "alchemy/PhysicalName";
 import * as Provider from "alchemy/Provider";
-import { Stack } from "alchemy/Stack";
+import { defaultProviderMode } from "alchemy/ProviderMode";
+import { CurrentStack, Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import type { BindingRow } from "./bindings.ts";
@@ -568,10 +569,23 @@ const refuseContainer = (id: string) =>
 export const ContainerLive = () =>
   Provider.effect(
     Cloudflare.Container,
-    Effect.succeed({
-      read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
-      diff: ({ id }) => refuseContainer(id),
-      reconcile: ({ id }) => refuseContainer(id),
-      delete: () => Effect.void,
+    Effect.gen(function* () {
+      // Alchemy resolves the provider mode before probing a fresh resource's
+      // props. It can skip both read and diff when those props are unresolved.
+      const stack = yield* CurrentStack;
+      const mode = yield* defaultProviderMode;
+      const declared = Object.values(stack?.resources ?? {}).find(
+        (resource) =>
+          resource.Type === Cloudflare.Container.Type && (resource.Mode ?? mode) === "live",
+      );
+      if (declared !== undefined) {
+        return yield* refuseContainer(declared.LogicalId).pipe(Effect.orDie);
+      }
+      return {
+        read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
+        diff: ({ id }) => refuseContainer(id),
+        reconcile: ({ id }) => refuseContainer(id),
+        delete: () => Effect.void,
+      };
     }),
   );
