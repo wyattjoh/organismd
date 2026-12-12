@@ -6,6 +6,7 @@ mod kv;
 #[path = "../../../src/lease.rs"]
 mod lease;
 
+mod queue;
 mod r2;
 mod snapshot;
 mod snapshot_capnp {

@@ -71,12 +71,21 @@ fn cli(bucket: &str, dir: &Path) -> Command {
 #[tokio::test]
 #[ignore = "requires pinned celld and SeaweedFS, plus free local migration ports"]
 async fn exports_sealed_celld_cells_and_imports_supported_snapshots() {
-    fixture(true).await;
-    fixture(false).await;
+    fixture(Case::Alarm).await;
+    fixture(Case::QueueState).await;
+    fixture(Case::RoundTrip).await;
 }
 
-async fn fixture(alarm: bool) {
-    for port in (30560..=30567).chain(31657..=31660).chain(41657..=41660) {
+#[derive(PartialEq, Eq)]
+enum Case {
+    Alarm,
+    QueueState,
+    RoundTrip,
+}
+
+async fn fixture(case: Case) {
+    let alarm = case == Case::Alarm;
+    for port in (30560..=30639).chain(31657..=31660).chain(41657..=41660) {
         TcpListener::bind(("127.0.0.1", port))
             .unwrap_or_else(|error| panic!("migration fixture port {port} is occupied: {error}"));
     }
@@ -172,6 +181,14 @@ async fn fixture(alarm: bool) {
             "durable_objects": {"bindings": [{"name":"OBJECT","class_name":"Fixture"}]},
             "kv_namespaces": [{"binding":"KV", "id":"fixture-kv"}],
             "r2_buckets": [{"binding":"R2", "bucket_name":"fixture-r2"}],
+            "d1_databases": [{"binding":"DB", "database_name":"fixture-db", "database_id":"42b388b0-b68a-4d63-a885-d32437dd4494", "migrations_table":"fixture_ledger"}],
+            "queues": if case == Case::QueueState { json!({
+                "producers": [{"binding":"QUEUE", "queue":"fixture-queue"}, {"binding":"LETTERS", "queue":"fixture-letters-in"}],
+                "consumers": [
+                    {"queue":"fixture-queue", "max_batch_size":1, "max_concurrency":1},
+                    {"queue":"fixture-letters-in", "max_batch_size":1, "max_retries":0, "dead_letter_queue":"fixture-queue"},
+                ],
+            }) } else { json!({"producers": [{"binding":"QUEUE", "queue":"fixture-queue"}]}) },
             "migrations": [{"tag":"v1","new_sqlite_classes":["Fixture"]}]
         })
         .to_string(),
@@ -190,7 +207,32 @@ export class Fixture {
   async alarm() {}
 }
 export default {
+  async queue(batch) {
+    for (const m of batch.messages) {
+      if (m.body === 'hold') await new Promise(resolve => setTimeout(resolve, 60000));
+      else m.retry({delaySeconds: 600});
+    }
+  },
   async fetch(req, env) {
+    const path = new URL(req.url).pathname;
+    if (path.startsWith('/queue-state/')) {
+      const value = path.split('/').pop();
+      const queue = value === 'dead' ? env.LETTERS : env.QUEUE;
+      await queue.send(value, {contentType: 'text'});
+      return new Response('queued');
+    }
+    if (path === '/queue') {
+      await env.QUEUE.sendBatch([
+        {body: 'delayed 🌍', contentType: 'text', delaySeconds: 100},
+        {body: {answer:42}, contentType: 'json'},
+        {body: new Uint8Array([0, 128, 255]), contentType: 'bytes'},
+        {body: 'ready 🌍', contentType: 'text'}
+      ]);
+      return new Response('queued');
+    }
+    if (new URL(req.url).pathname === '/d1') {
+      return Response.json(await readD1(env.DB));
+    }
     if (new URL(req.url).pathname === '/r2') {
       await env.R2.put('nested/mañana%~', 'celld R2', {
         md5: '71630f6b7f61462df76ed5fb8213782e',
@@ -214,7 +256,7 @@ export default {
     return new Response(new URL(req.url).pathname === '/unique' ? id.toString() : 'written');
   }
 };
-"#.replace("/* alarm fixture */", if alarm { "await this.state.storage.setAlarm(Date.now() + 600000);" } else { "" })).unwrap();
+"#.replace("/* alarm fixture */", if alarm { "await this.state.storage.setAlarm(Date.now() + 600000);" } else { "" }) + D1_READ).unwrap();
     let prefix = format!("{bucket}/{APP}");
     assert!(
         output(command(&celld).current_dir(root).args([
@@ -291,9 +333,41 @@ export default {
     .await;
     assert!(written.status.success());
     assert_eq!(written.stdout, b"written");
-    let unique = if alarm {
+    let unique = if case == Case::QueueState {
+        queue_states(root, &celld, &prefix).await;
+        None
+    } else if alarm {
         None
     } else {
+        let migrations = root.join("migrations");
+        fs::create_dir(&migrations).unwrap();
+        fs::write(migrations.join("0001_parent.sql"), "CREATE TABLE parent (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT); INSERT INTO parent (id,label) VALUES (9,'parent');").unwrap();
+        fs::write(migrations.join("0002_child.sql"), "CREATE TABLE child (parent_id INTEGER REFERENCES parent(id), payload BLOB); CREATE INDEX child_parent ON child(parent_id); INSERT INTO child (rowid,parent_id,payload) VALUES (42,9,X'002BFF');").unwrap();
+        let apply = output(command(&celld).current_dir(root).args([
+            "d1",
+            "migrations",
+            "apply",
+            "fixture-db",
+            ".",
+            "--bucket",
+            &prefix,
+            "--endpoint",
+            ENDPOINT,
+        ]))
+        .await;
+        assert!(apply.status.success(), "celld D1 migrations: {apply:?}");
+        let response = curl("http://127.0.0.1:30560/d1").await;
+        assert!(response.status.success(), "celld D1 read: {response:?}");
+        let data: Value = serde_json::from_slice(&response.stdout).unwrap();
+        assert_eq!(
+            data[0],
+            json!({"rowid":42,"label":"parent","payload":"002BFF"})
+        );
+        assert_eq!(data[1], json!({"name":"child_parent"}));
+        assert_eq!(data[2], json!({"table":"parent"}));
+        assert_eq!(data[3][0]["name"], "0001_parent.sql");
+        assert_eq!(data[3][1]["name"], "0002_child.sql");
+        fs::write(root.join("legacy-d1.json"), &response.stdout).unwrap();
         let response = curl("http://127.0.0.1:30560/r2").await;
         assert!(response.status.success(), "celld R2 write: {response:?}");
         fs::write(root.join("legacy-r2.json"), response.stdout).unwrap();
@@ -307,6 +381,25 @@ export default {
         fs::write(root.join("kv-expiration"), response.stdout).unwrap();
         let response = curl("http://127.0.0.1:30560/unique").await;
         assert!(response.status.success(), "unique write: {response:?}");
+        let queued = curl("http://127.0.0.1:30560/queue").await;
+        assert!(queued.status.success(), "celld Queue send: {queued:?}");
+        let rows = queue_peek(root, &celld, &prefix).await;
+        assert_eq!(rows.len(), 4);
+        for (row, (format, state)) in rows.iter().zip([
+            ("json", "visible"),
+            ("bytes", "visible"),
+            ("text", "visible"),
+            ("text", "delayed"),
+        ]) {
+            assert_eq!(row["contentType"], format);
+            assert_eq!(row["state"], state);
+            assert_eq!(row["attempts"], 0);
+        }
+        fs::write(
+            root.join("legacy-queue.json"),
+            serde_json::to_vec(&rows).unwrap(),
+        )
+        .unwrap();
         Some(String::from_utf8(response.stdout).unwrap())
     };
 
@@ -355,7 +448,7 @@ export default {
     })
     .await
     .expect("sealed celld Node leases did not expire");
-    if !alarm {
+    if case == Case::RoundTrip {
         r2_inventory(root, &store, &bucket).await;
     }
     let sealed = output(&mut cli(&bucket, &export)).await;
@@ -377,7 +470,32 @@ export default {
     let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
     assert_eq!(manifest["app"], APP);
     let cells = manifest["cells"].as_array().unwrap();
-    assert_eq!(cells.len(), if alarm { 1 } else { 3 });
+    if case == Case::QueueState {
+        use futures::TryStreamExt as _;
+        let actor = cells
+            .iter()
+            .find(|cell| cell["rows"]["__queue_messages"] == 3)
+            .expect("genuine legacy Queue backlog");
+        assert_eq!(actor["rows"]["__queue_transfer_receipts"], 1);
+        let hash = format!("{:x}", Sha256::digest(&manifest_bytes));
+        denied(
+            migrate("import", &bucket, &export, &hash),
+            "unsupported celld Queue state: leased or purging messages, retried messages, dead-letter or redrive state",
+        )
+        .await;
+        assert!(store.get(&"_organism/lease.json".into()).await.is_err());
+        assert!(
+            store
+                .list(Some(&format!("{APP}/v1").into()))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        weed.kill().await.unwrap();
+        return;
+    }
+    assert_eq!(cells.len(), if alarm { 1 } else { 5 });
     if !alarm {
         let blobs = manifest["kv_blobs"].as_array().unwrap();
         assert_eq!(blobs.len(), 1);
@@ -487,6 +605,52 @@ export default {
     store.delete(&facet).await.unwrap();
 
     weed.kill().await.unwrap();
+}
+
+async fn queue_peek(root: &Path, celld: &std::ffi::OsStr, prefix: &str) -> Vec<Value> {
+    let peek = output(command(celld).current_dir(root).args([
+        "queue",
+        "peek",
+        "fixture-queue",
+        "--json",
+        "--bucket",
+        prefix,
+        "--endpoint",
+        ENDPOINT,
+    ]))
+    .await;
+    assert!(peek.status.success(), "celld Queue peek: {peek:?}");
+    let rows: Value = serde_json::from_slice(&peek.stdout).unwrap();
+    rows["messages"]
+        .as_array()
+        .expect("celld peek JSON records")
+        .clone()
+}
+
+async fn queue_states(root: &Path, celld: &std::ffi::OsStr, prefix: &str) {
+    for (value, field, expected) in [
+        ("retry", "attempts", json!(1)),
+        ("hold", "state", json!("leased")),
+        ("dead", "deadLetterSource", json!("fixture-letters-in")),
+    ] {
+        let sent = curl(&format!("http://127.0.0.1:30560/queue-state/{value}")).await;
+        assert!(sent.status.success(), "celld Queue send {value}: {sent:?}");
+        let mut last = Vec::new();
+        let observed = timeout(Duration::from_secs(20), async {
+            loop {
+                last = queue_peek(root, celld, prefix).await;
+                if last.iter().any(|row| row[field] == expected) {
+                    break;
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await;
+        assert!(
+            observed.is_ok(),
+            "celld Queue did not reach {field}={expected}: {last:?}"
+        );
+    }
 }
 
 async fn r2_inventory(root: &Path, store: &dyn celld_ltx::object_store::ObjectStore, bucket: &str) {
@@ -762,7 +926,32 @@ async fn import_round_trip(
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(expected.len(), 6);
+    assert_eq!(expected.len(), 10);
+    // These namespace components come from workerd's cluster hash for the
+    // configured D1 and Queues unique keys. Verify both converted snapshots.
+    for namespace in ["fxgD4ldA2KgH0CAMzGduuA", "Iv2JiIrKge5U5qtG0Q0UFQ"] {
+        let prefix = format!("{APP}/v1/do/{namespace}/");
+        let key = &expected
+            .iter()
+            .find(|object| {
+                object.location.as_ref().starts_with(&prefix)
+                    && object.location.as_ref().ends_with("/snapshot/ze/zf")
+            })
+            .unwrap()
+            .location;
+        let bytes = store.get(key).await.unwrap().bytes().await.unwrap();
+        store
+            .put(key, "invalid bundled snapshot".into())
+            .await
+            .unwrap();
+        denied(cmd("verify"), "snapshot checksum or format mismatch").await;
+        store.put(key, bytes.into()).await.unwrap();
+    }
+    let expected = store
+        .list(Some(&do_prefix))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
     let stored = store.get(&snapshot).await.unwrap().bytes().await.unwrap();
     assert_eq!(
         store.get(&owner).await.unwrap().bytes().await.unwrap(),
@@ -894,6 +1083,18 @@ async fn import_round_trip(
     workerd_readback(root, bucket, unique, store).await;
 }
 
+const D1_READ: &str = r#"
+async function readD1(db) {
+  return [
+    await db.prepare('SELECT child.rowid, parent.label, hex(child.payload) AS payload FROM child JOIN parent ON parent.id = child.parent_id').first(),
+    await db.prepare("SELECT name FROM sqlite_schema WHERE name = 'child_parent'").first(),
+    await db.prepare('SELECT "table" FROM pragma_foreign_key_list(\'child\')').first(),
+    (await db.prepare('SELECT id, name, applied_at FROM fixture_ledger ORDER BY id').all()).results,
+    await db.prepare("SELECT seq FROM sqlite_sequence WHERE name='parent'").first(),
+  ];
+}
+"#;
+
 async fn workerd_readback(
     root: &Path,
     bucket: &str,
@@ -921,8 +1122,17 @@ export class Fixture {
     return Response.json({ row: row.value, count: value.count, bytes: Array.from(value.bytes) });
   }
 }
-export default { fetch(req, env) {
+const received = [];
+export default { queue(batch) {
+  for (const message of batch.messages) {
+    const {id, timestamp, attempts, body} = message;
+    received.push({queue: batch.queue, id, timestamp: +timestamp, attempts, body: body instanceof ArrayBuffer ? [...new Uint8Array(body)] : body, delivered: Date.now()});
+  }
+}, fetch(req, env) {
   const actor = new URL(req.url).pathname.slice(1);
+  if (actor === 'messages') return Response.json(received);
+  if (actor === 'wake-queue') return env.QUEUE.metrics().then(v => Response.json(v));
+  if (actor === 'd1') return readD1(env.DB).then(v => Response.json(v));
   if (actor === 'r2') return (async () => {
     const o = await env.R2.get('nested/mañana%~');
     const {key, version, etag, uploaded, httpMetadata, customMetadata, storageClass} = o;
@@ -941,7 +1151,19 @@ export default { fetch(req, env) {
   const id = actor ? env.OBJECT.idFromString(actor) : env.OBJECT.idFromName('fixture');
   return env.OBJECT.get(id).fetch(req);
 } };
-"#,
+"#.to_owned() + D1_READ,
+    )
+    .unwrap();
+    fs::create_dir(root.join("workerd-queues")).unwrap();
+    fs::write(
+        root.join("queues.js"),
+        include_str!("../../../.claude/references/workerd/src/workerd/server/queues/queues.js"),
+    )
+    .unwrap();
+    fs::create_dir(root.join("workerd-d1")).unwrap();
+    fs::write(
+        root.join("d1.js"),
+        include_str!("../../../.claude/references/workerd/src/workerd/server/d1/d1.js"),
     )
     .unwrap();
     fs::create_dir(root.join("workerd-kv")).unwrap();
@@ -963,12 +1185,33 @@ const config :Workerd.Config = (
       modules = [(name = "read.js", esModule = embed "read.js")],
       compatibilityDate = "2026-09-01",
       bindings = [(name = "OBJECT", durableObjectNamespace = "Fixture"),
+        (name = "DB", wrapped = (moduleName = "cloudflare-internal:d1-api", innerBindings = [
+          (name = "fetcher", service = (name = "d1", props = (json = "{{\"database\":\"42b388b0-b68a-4d63-a885-d32437dd4494\"}}")))
+        ])),
+        (name = "QUEUE", queue = (name = "queues", props = (json = "{{\"queue\":\"fixture-queue\"}}"))),
         (name = "KV", kvNamespace = (name = "kv", props = (json = "{{\"namespace\":\"fixture-kv\"}}"))),
         (name = "R2", r2Bucket = (name = "r2", props = (json = "{{\"bucket_name\":\"fixture-r2\"}}")))],
       durableObjectNamespaces = [(className = "Fixture", uniqueKey = "cells:v1:17:{APP}:Fixture", enableSql = true)],
       durableObjectStorage = (localDisk = "disk")
     )),
     (name = "disk", disk = (path = "workerd-disk", writable = true)),
+    (name = "d1", worker = (
+      modules = [(name = "d1.js", esModule = embed "d1.js")], compatibilityDate = "2026-11-17",
+      bindings = [(name = "DATABASE", durableObjectNamespace = "D1Database")],
+      durableObjectNamespaces = [(className = "D1Database", uniqueKey = "organism:d1", enableSql = true)],
+      durableObjectStorage = (localDisk = "d1-disk")
+    )),
+    (name = "d1-disk", disk = (path = "workerd-d1", writable = true)),
+    (name = "queues", worker = (
+      modules = [(name = "queues.js", esModule = embed "queues.js")], compatibilityDate = "2026-11-17",
+      compatibilityFlags = ["service_binding_extra_handlers"],
+      bindings = [(name = "SHARD", durableObjectNamespace = "QueueShard"), (name = "worker", service = "main"),
+        (name = "CONSUMERS", json = "{{\"fixture-queue\":{{\"consumer\":\"worker\",\"maxConcurrency\":1,\"maxBatchSize\":10,\"maxBatchTimeout\":1}}}}"),
+        (name = "CLUSTERED", json = "true")],
+      durableObjectNamespaces = [(className = "QueueShard", uniqueKey = "organism:queues", enableSql = true)],
+      durableObjectStorage = (localDisk = "queue-disk")
+    )),
+    (name = "queue-disk", disk = (path = "workerd-queues", writable = true)),
     (name = "kv", worker = (
       modules = [(name = "kv.js", esModule = embed "kv.js")],
       compatibilityDate = "2026-09-01",
@@ -1046,6 +1289,64 @@ const config :Workerd.Config = (
             json!({"row":"fixture row", "count":42, "bytes":[1,2,3]})
         );
     }
+    let messages = "http://127.0.0.1:30564/messages";
+    assert_eq!(curl(messages).await.stdout, b"[]");
+    // The alarm-index stage is separate. This fixture has one shard; a real
+    // producer binding's metrics call kicks shard #0 without enqueuing anything.
+    let wake = curl("http://127.0.0.1:30564/wake-queue").await;
+    assert!(
+        wake.status.success(),
+        "workerd Queue wake: {wake:?}: {}",
+        fs::read_to_string(root.join("workerd.log")).unwrap()
+    );
+    let legacy: Vec<Value> =
+        serde_json::from_slice(&fs::read(root.join("legacy-queue.json")).unwrap()).unwrap();
+    let delivered = timeout(Duration::from_secs(115), async {
+        loop {
+            let response = curl(messages).await;
+            assert!(
+                response.status.success(),
+                "workerd Queue consumer: {response:?}"
+            );
+            let rows: Vec<Value> = serde_json::from_slice(&response.stdout).unwrap();
+            if rows.len() >= legacy.len() {
+                break rows;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Queue did not deliver: {}",
+            fs::read_to_string(root.join("workerd.log")).unwrap()
+        )
+    });
+    assert_eq!(delivered.len(), legacy.len());
+    for ((target, source), body) in delivered.iter().zip(&legacy).zip([
+        json!({"answer":42}),
+        json!([0, 128, 255]),
+        json!("ready 🌍"),
+        json!("delayed 🌍"),
+    ]) {
+        assert_eq!(target["queue"], "fixture-queue");
+        assert_eq!(target["id"], source["id"]);
+        assert_eq!(target["timestamp"], source["enqueuedAt"]);
+        assert_eq!(target["attempts"], 1);
+        assert_eq!(target["body"], body);
+        assert!(target["delivered"].as_i64().unwrap() >= source["visibleAt"].as_i64().unwrap());
+    }
+    assert!(delivered[2]["delivered"].as_i64().unwrap() < legacy[3]["visibleAt"].as_i64().unwrap());
+    let d1 = curl("http://127.0.0.1:30564/d1").await;
+    assert!(
+        d1.status.success(),
+        "workerd D1: {d1:?}: {}",
+        fs::read_to_string(root.join("workerd.log")).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&d1.stdout).unwrap(),
+        serde_json::from_slice::<Value>(&fs::read(root.join("legacy-d1.json")).unwrap()).unwrap()
+    );
     let response = curl("http://127.0.0.1:30564/kv").await;
     assert!(
         response.status.success(),

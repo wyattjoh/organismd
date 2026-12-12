@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::bucket::{self, Bucket};
 use crate::export::{self, Manifest};
-use crate::{database, kv, lease, r2, snapshot};
+use crate::{database, kv, lease, queue, r2, snapshot};
 
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_DB: u64 = 256 * 1024 * 1024;
@@ -188,10 +188,16 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         let (owner_epoch, chain) = epochs
             .remove(&cell.cell)
             .context("unknown or duplicate manifest cell")?;
-        let bundled_kv = cell.cell.starts_with("__KvNamespace:");
+        let kind = match cell.cell.split_once(':').map(|(class, _)| class) {
+            Some(kv::CLASS) => database::Kind::Kv,
+            Some("__D1Database") => database::Kind::D1,
+            Some(queue::CLASS) => database::Kind::Queue,
+            _ => database::Kind::Object,
+        };
+        let bundled_kv = kind == database::Kind::Kv;
         ensure!(
-            !bundled_kv || manifest.format == 2,
-            "bundled KV requires a new Export"
+            kind == database::Kind::Object || manifest.format == 2,
+            "bundled cell requires a new Export"
         );
         let (mut namespace, id, actor) = coordinates(&cell.cell, &scripts)?;
         let mut id = id.to_owned();
@@ -215,13 +221,21 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             "current legacy replica differs from the Export"
         );
         fs::remove_file(restored)?;
-        let name = database::convert(&db, &cell.cell, bundled_kv)?;
+        let name = database::convert(&db, &cell.cell, kind)?;
         if let Some(name) = &name {
             let key = Sha256::digest(namespace.as_bytes());
             ensure!(
                 mac(&key, name.as_bytes())[..16] == actor[..16],
                 "legacy actor name does not match its ID"
             );
+        }
+        if kind == database::Kind::D1 {
+            let identity = name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .context("missing legacy D1 database identity")?;
+            namespace = "organism:d1".to_owned();
+            id = named_id(&namespace, identity);
         }
         let mut blobs = BTreeMap::new();
         if bundled_kv {
@@ -291,6 +305,14 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             fs::remove_file(db)?;
             db = stage.path().join("kv.sqlite");
             kv::target(&db, entries)?;
+        } else if kind == database::Kind::Queue {
+            let name = name.as_deref().context("missing legacy Queue actor name")?;
+            let target = stage.path().join("queue.sqlite");
+            queue::target(&target, &db, name)?;
+            fs::remove_file(db)?;
+            db = target;
+            namespace = queue::TARGET_NAMESPACE.to_owned();
+            id = named_id(&namespace, &format!("{name}#0"));
         }
         let prefix = Key::from(format!(
             "{}/v1/do/{}/{}",
@@ -411,7 +433,7 @@ fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &
         .split_once(':')
         .context("invalid celld cell coordinates")?;
     ensure!(
-        class == kv::CLASS
+        matches!(class, kv::CLASS | "__D1Database" | queue::CLASS)
             || (!class.is_empty() && !class.starts_with("__") && !class.contains('/')),
         "bundled or unsupported celld class; conversion is not implemented"
     );
@@ -428,13 +450,14 @@ fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &
     }
     // A class name alone doesn't identify its hosting Worker in celld's
     // bucket layout. The ID authenticates the candidate namespace key.
-    let candidates = if class == kv::CLASS {
-        vec![kv::SOURCE_NAMESPACE.to_owned()]
-    } else {
-        scripts
+    let candidates = match class {
+        kv::CLASS => vec![kv::SOURCE_NAMESPACE.to_owned()],
+        "__D1Database" => vec!["cells:v1:d1:__D1Database".to_owned()],
+        queue::CLASS => vec![queue::SOURCE_NAMESPACE.to_owned()],
+        _ => scripts
             .iter()
             .map(|s| format!("cells:v1:{}:{s}:{class}", s.len()))
-            .collect()
+            .collect(),
     }
     .into_iter();
     let mut matches = candidates

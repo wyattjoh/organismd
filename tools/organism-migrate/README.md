@@ -63,7 +63,8 @@ checksums. It also restores from the current sealed legacy inventory and
 compares every cell, referenced KV payload, and R2 object before acquiring the
 Bucket lease. The staged copies are private. The manifest limit is 16 MiB
 and the input image limit is 256 MiB per cell. Version 1 remains readable
-for snapshot-only Exports; re-export before migrating bundled KV or R2.
+for ordinary Durable Object snapshot Exports; re-export before migrating
+bundled data.
 
 `import` takes the daemon's `_organism/lease.json` lease (`--lease-ttl-seconds`
 must match its configuration, default 30) and uses its renewal and fence.
@@ -78,7 +79,7 @@ which advances ownership and can change the destination.
 
 The converter keeps user SQL and opaque Durable Object KV blobs, changing
 only the internal storage schema. It validates stored actor names against
-preserved IDs. It refuses pending application alarms/wakes, facets, D1, Queues,
+preserved IDs. It refuses pending application alarms/wakes, facets,
 Workflows, cron, and unsupported encodings.
 
 Bundled KV maps celld's authenticated shard `namespace/0` to workerd's
@@ -89,6 +90,26 @@ Identical values in different rows get distinct immutable workerd blobs.
 Legacy KV alarms only reclaimed space; they are not migrated. The target
 hides expired rows at read time even before a workerd maintenance alarm.
 Unreferenced legacy objects are left in place.
+
+Bundled D1 moves the authenticated celld database identity to its named actor
+under `organism:d1`. Keep the same identity in the target binding (`database_id`
+in the usual case). The SQL database is converted in place: tables, rowids,
+indexes, constraints, and the migration ledger (including a custom
+`migrations_table`) are retained. Celld's LTX operational tables are not copied.
+A database with no authenticated stored name is refused.
+
+Bundled Queue backlogs move to `<queue>#0` under `organism:queues`. The
+converter keeps message IDs, byte bodies, content types, enqueue time, absolute
+visibility time, and sequence within that visibility order. It supports text,
+JSON, and bytes; celld's `v8` tag is not the workerd serialization format.
+Paused queues, in-flight or retried deliveries, purge transitions, and
+DLQ/redrive state (including transfer receipts) are refused before taking the
+Bucket lease. Broker counters, old lease generations, and celld wakeups are not
+carried into workerd. A snapshot alone does **not** wake a shard on a cold start:
+production activation needs the workerd alarm index seeded for shard #0. The
+fixture uses a workerd producer's read-only `metrics()` call with a one-shard
+consumer configuration to wake exactly that shard, not a substitute for the
+production alarm-adoption step.
 
 ## Offline R2 copy
 

@@ -93,18 +93,27 @@ fn inspect_private(path: &Path) -> Result<Fingerprint> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Object,
+    Kv,
+    D1,
+    Queue,
+}
+
 /// Rewrite only celld's internal tables; leave application SQL, rowids, and
 /// opaque structured-clone bytes unchanged. A pending alarm needs its index
 /// entry and SQLite metadata installed together in a later migration stage.
-pub(crate) fn convert(path: &Path, scope: &str, bundled_kv: bool) -> Result<Option<String>> {
+pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Option<String>> {
     use rusqlite::OptionalExtension as _;
     (|| {
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=OFF; PRAGMA journal_mode=DELETE;")?;
         let tx = db.transaction()?;
         let app_schema = |db: &Connection| -> rusqlite::Result<Vec<(String, Option<String>)>> {
-            db.prepare("SELECT name, sql FROM sqlite_schema WHERE lower(substr(tbl_name,1,4)) <> '_cf_' ORDER BY name COLLATE BINARY")?
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            db.prepare("SELECT name, sql FROM sqlite_schema WHERE lower(substr(tbl_name,1,4)) <> '_cf_'
+                AND (NOT ?1 OR tbl_name NOT IN ('_litestream_seq','_litestream_lock')) ORDER BY name COLLATE BINARY")?
+                .query_map([kind == Kind::D1], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect()
         };
         let schema = app_schema(&tx)?;
@@ -134,14 +143,19 @@ pub(crate) fn convert(path: &Path, scope: &str, bundled_kv: bool) -> Result<Opti
         let facets: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_FACETS)", [], |row| row.get(0))?;
         ensure!(!facets, "facets are not supported");
         let alarm: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_ALARM)", [], |row| row.get(0))?;
-        if bundled_kv {
-            // The authenticated bundled KV actor uses alarms only for reclamation.
-            // The target preserves deadlines in its rows and filters reads itself.
+        if kind != Kind::Object {
+            let kv: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_KV)", [], |row| row.get(0))?;
+            ensure!(!kv, "unexpected bundled actor internal KV state");
+        }
+        if matches!(kind, Kind::Kv | Kind::Queue) {
+            // KV alarms reclaimed space; Queue alarms are broker wakeups.
+            // Rows carry their deadlines, not the legacy scheduler's time.
             let unexpected: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM _cf_KV) OR EXISTS(SELECT 1 FROM _cf_ALARM WHERE scope IS NOT ?1 OR typeof(at_ms) <> 'integer')",
-                [scope], |row| row.get(0),
+                "SELECT EXISTS(SELECT 1 FROM _cf_ALARM WHERE scope IS NOT ?1 OR typeof(at_ms) <> 'integer'
+                    OR (?2 AND (retry IS NOT 0 OR counted_retry IS NOT 0)))",
+                rusqlite::params![scope, kind == Kind::Queue], |row| row.get(0),
             )?;
-            ensure!(!unexpected, "unexpected bundled KV alarm or internal state");
+            ensure!(!unexpected, "unexpected bundled actor alarm state");
         } else {
             ensure!(!alarm, "pending celld alarms are not supported");
         }
@@ -171,6 +185,10 @@ pub(crate) fn convert(path: &Path, scope: &str, bundled_kv: bool) -> Result<Opti
              DROP TABLE _cf_FACETS;
              DROP TABLE IF EXISTS _cf_WAKE;",
         )?;
+        if kind == Kind::D1 {
+            // The celld SQL authorizer reserves these LTX operational tables.
+            tx.execute_batch("DROP TABLE IF EXISTS _litestream_seq; DROP TABLE IF EXISTS _litestream_lock;")?;
+        }
         ensure!(app_schema(&tx)? == schema, "conversion would change application SQL schema");
         let integrity: String = tx.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
         ensure!(integrity == "ok", "converted SQLite database failed integrity check");
