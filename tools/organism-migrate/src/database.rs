@@ -5,10 +5,8 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
-use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
-#[derive(Serialize)]
 pub(crate) struct Fingerprint {
     pub rows: BTreeMap<String, u64>,
     pub sha256: String,
@@ -112,6 +110,84 @@ fn inspect_private(path: &Path, is_kv: bool) -> Result<Fingerprint> {
         rows: counts,
         sha256: format!("{:x}", dump.finalize()),
         sqlite_sha256: format!("{:x}", file_digest.finalize()),
+    })
+}
+
+/// Rewrite only celld's internal tables; leave application SQL, rowids, and
+/// opaque structured-clone bytes unchanged. A pending alarm needs its index
+/// entry and SQLite metadata installed together in a later migration stage.
+pub(crate) fn convert(path: &Path, scope: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension as _;
+    (|| {
+        let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=OFF; PRAGMA journal_mode=DELETE;")?;
+        let tx = db.transaction()?;
+        let app_schema = |db: &Connection| -> rusqlite::Result<Vec<(String, Option<String>)>> {
+            db.prepare("SELECT name, sql FROM sqlite_schema WHERE lower(substr(tbl_name,1,4)) <> '_cf_' ORDER BY name COLLATE BINARY")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        };
+        let schema = app_schema(&tx)?;
+        let unknown: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+             WHERE (lower(substr(name,1,4))='_cf_' OR lower(substr(tbl_name,1,4))='_cf_')
+             AND NOT (type='table' AND name IN ('_cf_KV','_cf_ALARM','_cf_METADATA','_cf_FACETS','_cf_WAKE'))
+             AND NOT (type='index' AND sql IS NULL AND tbl_name IN ('_cf_KV','_cf_ALARM','_cf_METADATA','_cf_FACETS','_cf_WAKE'))
+             AND NOT (type='trigger' AND tbl_name='_cf_ALARM' AND name IN ('_cf_WAKE_insert','_cf_WAKE_update','_cf_WAKE_delete')))",
+            [], |row| row.get(0),
+        )?;
+        ensure!(!unknown, "unsupported celld internal schema");
+        for (table, columns) in [
+            ("_cf_KV", "scope,k,v"),
+            ("_cf_METADATA", "scope,actor_name"),
+            ("_cf_ALARM", "scope,at_ms,retry,counted_retry,generation"),
+            ("_cf_FACETS", "scope,path,image"),
+            ("_cf_WAKE", "scope,epoch,sequence,at_ms"),
+        ] {
+            let actual: Option<String> = tx.query_row(
+                "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_xinfo(?1, 'main') ORDER BY cid)",
+                [table], |row| row.get(0),
+            )?;
+            ensure!(actual.as_deref() == Some(columns) || (table == "_cf_WAKE" && actual.is_none()),
+                "unsupported celld internal columns");
+        }
+        for table in ["_cf_ALARM", "_cf_FACETS"] {
+            let nonempty: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get(0))?;
+            ensure!(!nonempty, "{}", if table == "_cf_ALARM" { "pending celld alarms are not supported" } else { "facets are not supported" });
+        }
+        let wake: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_cf_WAKE')", [], |row| row.get(0))?;
+        if wake {
+            let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_WAKE WHERE at_ms IS NOT NULL OR typeof(scope) <> 'text' OR scope <> ?1)", [scope], |row| row.get(0))?;
+            ensure!(!active, "active or unexpected celld wake records are not supported");
+        }
+        let foreign_scope: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _cf_KV WHERE typeof(scope) <> 'text' OR scope <> ?1 OR typeof(k) <> 'text' OR typeof(v) <> 'blob')
+             OR EXISTS(SELECT 1 FROM _cf_METADATA WHERE typeof(scope) <> 'text' OR scope <> ?1 OR typeof(actor_name) <> 'text')",
+            [scope], |row| row.get(0),
+        )?;
+        ensure!(!foreign_scope, "unexpected scope or encoding in celld internal rows");
+        let name = tx.query_row("SELECT actor_name FROM _cf_METADATA WHERE scope=?1", [scope], |row| row.get::<_, String>(0)).optional()?;
+        tx.execute_batch(
+            "ALTER TABLE _cf_KV RENAME TO _cf_celld_KV;
+             CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID;
+             INSERT INTO _cf_KV SELECT k,v FROM _cf_celld_KV;
+             DROP TABLE _cf_celld_KV;
+             DROP TABLE _cf_METADATA;
+             DROP TABLE _cf_ALARM;
+             DROP TABLE _cf_FACETS;
+             DROP TABLE IF EXISTS _cf_WAKE;",
+        )?;
+        ensure!(app_schema(&tx)? == schema, "conversion would change application SQL schema");
+        let integrity: String = tx.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+        ensure!(integrity == "ok", "converted SQLite database failed integrity check");
+        tx.commit()?;
+        Ok(name)
+    })().map_err(|error: anyhow::Error| {
+        if error.is::<rusqlite::Error>() {
+            anyhow::anyhow!("cannot convert celld SQLite schema to workerd")
+        } else {
+            error
+        }
     })
 }
 

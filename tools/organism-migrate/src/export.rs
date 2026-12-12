@@ -17,21 +17,58 @@ use sha2::{Digest as _, Sha256};
 
 use crate::database::{self, Fingerprint};
 
-#[derive(Serialize)]
-struct Manifest<'a> {
-    format: u32,
-    bucket: &'a str,
-    app: &'a str,
-    registry_sha256: String,
-    cells: Vec<Cell>,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    pub format: u32,
+    pub bucket: String,
+    pub app: String,
+    pub registry_sha256: String,
+    pub cells: Vec<Cell>,
 }
 
-#[derive(Serialize)]
-struct Cell {
-    cell: String,
-    file: String,
-    #[serde(flatten)]
-    fingerprint: Fingerprint,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Cell {
+    pub cell: String,
+    pub file: String,
+    #[serde(deserialize_with = "unique_rows")]
+    pub rows: BTreeMap<String, u64>,
+    pub sha256: String,
+    pub sqlite_sha256: String,
+}
+
+fn unique_rows<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, u64>, D::Error> {
+    struct Rows;
+    impl<'de> serde::de::Visitor<'de> for Rows {
+        type Value = BTreeMap<String, u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique table row counts")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut access: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut rows = BTreeMap::new();
+            while let Some((name, count)) = access.next_entry()? {
+                if rows.insert(name, count).is_some() {
+                    return Err(serde::de::Error::custom("duplicate table row count"));
+                }
+            }
+            Ok(rows)
+        }
+    }
+    d.deserialize_map(Rows)
+}
+
+impl Cell {
+    pub fn matches(&self, fingerprint: &Fingerprint) -> bool {
+        self.rows == fingerprint.rows
+            && self.sha256 == fingerprint.sha256
+            && self.sqlite_sha256 == fingerprint.sqlite_sha256
+    }
 }
 
 #[derive(Deserialize)]
@@ -74,7 +111,7 @@ struct Retired {
     retired_below: u64,
 }
 
-type Inventory = BTreeMap<Key, ObjectMeta>;
+pub(crate) type Inventory = BTreeMap<Key, ObjectMeta>;
 type Locations<'a> = BTreeMap<(i32, TXID, TXID), &'a ObjectMeta>;
 type CellEpochs<'a> = BTreeMap<String, BTreeMap<u64, Locations<'a>>>;
 
@@ -85,58 +122,13 @@ pub(crate) async fn run(
     app: String,
     out: PathBuf,
 ) -> Result<()> {
-    ensure!(valid_app(&app), "invalid App name");
-    ensure!(
-        !bucket.is_empty()
-            && bucket
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'),
-        "pass a bucket name, not a URL or Prefix"
-    );
     ensure!(
         out.symlink_metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
         "Export directory must not exist and must be accessible"
     );
-    let url = url::Url::parse(&endpoint).map_err(|_| anyhow::anyhow!("invalid S3 endpoint URL"))?;
-    ensure!(
-        url.username().is_empty()
-            && url.password().is_none()
-            && url.host().is_some()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && (url.scheme() == "https"
-                || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))),
-        "S3 endpoint must use HTTPS (HTTP is allowed only on IPv4 loopback), without credentials or URL parameters"
-    );
-    let config = ObjectStoreConfig {
-        bucket: bucket.clone(),
-        path: String::new(),
-        region,
-        endpoint,
-        access_key_id: credential("AWS_ACCESS_KEY_ID")?,
-        secret_access_key: credential("AWS_SECRET_ACCESS_KEY")?,
-        session_token: std::env::var("AWS_SESSION_TOKEN").unwrap_or_default(),
-        force_path_style: true,
-        skip_verify: false,
-        part_size: 0,
-        timestamp_metadata_key: Default::default(),
-    };
-    let store = config
-        .build_store()
-        .map_err(|_| anyhow::anyhow!("cannot configure S3 client"))?;
-    let registry_key = Key::from(format!("_organism/apps/{app}.json"));
-    let (record, registry_sha256) = registry(store.as_ref(), &registry_key).await?;
-    ensure!(
-        record.app.name == app
-            && !record.deleted
-            && !record.deleting
-            && record.access_commit_pending.is_none()
-            && matches!(record.runtime.as_deref(), None | Some("celld")),
-        "Registry record is not an active legacy App without an interrupted Commit"
-    );
-    let before = inventory(store.as_ref(), &app).await?;
-    check_nodes(store.as_ref(), &before, &app).await?;
+    let store = connect(endpoint, &bucket, region, &app)?;
+    let (registry_sha256, before) = source(store.as_ref(), &app).await?;
     let epochs = epochs(store.as_ref(), &before, &app).await?;
 
     let parent = out
@@ -150,8 +142,8 @@ pub(crate) async fn run(
         .context("create private staging directory for Export")?;
     let mut manifest = Manifest {
         format: 1,
-        bucket: &bucket,
-        app: &app,
+        bucket,
+        app: app.clone(),
         registry_sha256,
         cells: Vec::new(),
     };
@@ -163,30 +155,126 @@ pub(crate) async fn run(
         let (class, _) = cell
             .split_once(':')
             .context("invalid celld cell coordinates")?;
-        let fingerprint = database::inspect(&output, class == "__KvNamespace")?;
+        let Fingerprint {
+            rows,
+            sha256,
+            sqlite_sha256,
+        } = database::inspect(&output, class == "__KvNamespace")?;
         // The pinned celld version stores Workflow status in the structured-clone
         // __wf.meta value. Don't treat an undecoded ledger as terminal.
         ensure!(
-            !(class == "__Workflow" || class.starts_with("__Workflow."))
-                || fingerprint.rows["_cf_KV"] == 0,
+            !(class == "__Workflow" || class.starts_with("__Workflow.")) || rows["_cf_KV"] == 0,
             "cannot prove Workflow ledger is terminal; export refused"
         );
         manifest.cells.push(Cell {
             cell,
             file,
-            fingerprint,
+            rows,
+            sha256,
+            sqlite_sha256,
         });
     }
-    ensure!(
-        before == inventory(store.as_ref(), &app).await?,
-        "App Prefix changed during export"
-    );
-    ensure!(
-        manifest.registry_sha256 == registry(store.as_ref(), &registry_key).await?.1,
-        "Registry record changed during export"
-    );
+    check_source(
+        store.as_ref(),
+        &app,
+        &manifest.registry_sha256,
+        &before,
+        true,
+    )
+    .await?;
     publish(stage.path(), &out, manifest)?;
     Ok(())
+}
+
+pub(crate) fn connect(
+    endpoint: String,
+    bucket: &str,
+    region: String,
+    app: &str,
+) -> Result<std::sync::Arc<dyn ObjectStore>> {
+    ensure!(valid_app(app), "invalid App name");
+    ensure!(
+        !bucket.is_empty()
+            && bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'),
+        "pass a bucket name, not a URL or Prefix"
+    );
+    let url = url::Url::parse(&endpoint).map_err(|_| anyhow::anyhow!("invalid S3 endpoint URL"))?;
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.host().is_some()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && (url.scheme() == "https"
+                || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))),
+        "S3 endpoint must use HTTPS (HTTP is allowed only on IPv4 loopback), without credentials or URL parameters"
+    );
+    let config = ObjectStoreConfig {
+        bucket: bucket.to_owned(),
+        path: String::new(),
+        region,
+        endpoint,
+        access_key_id: credential("AWS_ACCESS_KEY_ID")?,
+        secret_access_key: credential("AWS_SECRET_ACCESS_KEY")?,
+        session_token: std::env::var("AWS_SESSION_TOKEN").unwrap_or_default(),
+        force_path_style: true,
+        skip_verify: false,
+        part_size: 0,
+        timestamp_metadata_key: Default::default(),
+    };
+    config
+        .build_store()
+        .map_err(|_| anyhow::anyhow!("cannot configure S3 client"))
+}
+
+pub(crate) async fn source(store: &dyn ObjectStore, app: &str) -> Result<(String, Inventory)> {
+    let registry_key = Key::from(format!("_organism/apps/{app}.json"));
+    let (record, registry_sha256) = registry(store, &registry_key).await?;
+    ensure!(
+        record.app.name == app
+            && !record.deleted
+            && !record.deleting
+            && record.access_commit_pending.is_none()
+            && matches!(record.runtime.as_deref(), None | Some("celld")),
+        "Registry record is not an active legacy App without an interrupted Commit"
+    );
+    let before = inventory(store, app).await?;
+    check_nodes(store, &before, app).await?;
+    Ok((registry_sha256, before))
+}
+
+pub(crate) async fn check_source(
+    store: &dyn ObjectStore,
+    app: &str,
+    registry_hash: &str,
+    before: &Inventory,
+    include_destination: bool,
+) -> Result<()> {
+    let registry_key = Key::from(format!("_organism/apps/{app}.json"));
+    let current = inventory(store, app).await?;
+    // Exclude the objects this import writes from the legacy view, not
+    // from destination verification. All other records must stay unchanged.
+    let included = |k: &Key| include_destination || !legacy_excluded(k, app);
+    ensure!(
+        before
+            .iter()
+            .filter(|(k, _)| included(k))
+            .eq(current.iter().filter(|(k, _)| included(k))),
+        "App Prefix changed"
+    );
+    ensure!(
+        registry_hash == registry(store, &registry_key).await?.1,
+        "Registry record changed"
+    );
+    Ok(())
+}
+
+fn legacy_excluded(key: &Key, app: &str) -> bool {
+    key.as_ref()
+        .strip_prefix(app)
+        .is_some_and(|suffix| suffix.starts_with("/v1/do/"))
 }
 
 fn credential(name: &str) -> Result<String> {
@@ -322,7 +410,7 @@ async fn check_nodes(store: &dyn ObjectStore, inventory: &Inventory, app: &str) 
     Ok(())
 }
 
-async fn epochs<'a>(
+pub(crate) async fn epochs<'a>(
     store: &dyn ObjectStore,
     inventory: &'a Inventory,
     app: &str,
@@ -399,7 +487,7 @@ async fn epochs<'a>(
     Ok(cells)
 }
 
-async fn restore<'a>(
+pub(crate) async fn restore<'a>(
     store: &'a dyn ObjectStore,
     epochs: BTreeMap<u64, Locations<'a>>,
     output: &Path,
@@ -475,7 +563,7 @@ fn read_only() -> LtxError {
     LtxError::Other("the export replica is read-only".into())
 }
 
-fn publish(stage: &Path, out: &Path, manifest: Manifest<'_>) -> Result<()> {
+fn publish(stage: &Path, out: &Path, manifest: Manifest) -> Result<()> {
     // Reserve a fresh name without replacing even an empty existing directory.
     // The last rename is the completion marker; a partial publication has none.
     let staged_manifest = stage.join("manifest.json");

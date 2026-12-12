@@ -1,5 +1,14 @@
+mod bucket;
 mod database;
 mod export;
+mod import;
+#[path = "../../../src/lease.rs"]
+mod lease;
+
+mod snapshot;
+mod snapshot_capnp {
+    include!(concat!(env!("OUT_DIR"), "/snapshot_capnp.rs"));
+}
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -7,7 +16,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(about = "Offline celld cutover tool (export only)")]
+#[command(about = "Offline celld cutover tool (object snapshots only)")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -28,6 +37,16 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Install snapshots for a stopped App while holding the Bucket lease.
+    Import {
+        #[command(flatten)]
+        input: import::Input,
+        /// Match the stopped Organism's configured Bucket lease TTL.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(3..=86400))]
+        lease_ttl_seconds: u64,
+    },
+    /// Read back the offline snapshots and ownership without writing.
+    Verify(import::Input),
 }
 
 #[tokio::main]
@@ -52,10 +71,21 @@ async fn main() -> std::process::ExitCode {
                 )),
             }
         }
+        Command::Import {
+            input,
+            lease_ttl_seconds,
+        } => migrate(input, Some(lease_ttl_seconds)).await,
+        Command::Verify(input) => migrate(input, None).await,
     };
     if let Err(error) = result {
         eprintln!("organism-migrate: {error:#}");
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+async fn migrate(input: import::Input, ttl: Option<u64>) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30 * 60), import::run(input, ttl))
+        .await
+        .map_err(|_| anyhow::anyhow!("snapshot operation timed out; do not start the App; retry after any Bucket lease has expired"))?
 }

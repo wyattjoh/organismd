@@ -13,6 +13,9 @@ use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
+#[path = "support/owner_put.rs"]
+mod owner_put;
+
 const ENDPOINT: &str = "http://127.0.0.1:31660";
 const ACCESS: &str = "migration-fixture";
 const SECRET: &str = "migration-fixture-not-a-real-secret";
@@ -67,8 +70,13 @@ fn cli(bucket: &str, dir: &Path) -> Command {
 
 #[tokio::test]
 #[ignore = "requires pinned celld and SeaweedFS, plus free local migration ports"]
-async fn exports_sealed_celld_cells_and_refuses_open_logs() {
-    for port in (30560..=30563).chain(31657..=31660).chain(41657..=41660) {
+async fn exports_sealed_celld_cells_and_imports_supported_snapshots() {
+    fixture(true).await;
+    fixture(false).await;
+}
+
+async fn fixture(alarm: bool) {
+    for port in (30560..=30567).chain(31657..=31660).chain(41657..=41660) {
         TcpListener::bind(("127.0.0.1", port))
             .unwrap_or_else(|error| panic!("migration fixture port {port} is occupied: {error}"));
     }
@@ -173,16 +181,21 @@ export class Fixture {
   async fetch() {
     this.state.storage.sql.exec('CREATE TABLE IF NOT EXISTS records (value TEXT)');
     this.state.storage.sql.exec('INSERT INTO records (rowid, value) VALUES (42, ?1)', 'fixture row');
-    await this.state.storage.put('counter', 42);
-    await this.state.storage.setAlarm(Date.now() + 600000);
+    await this.state.storage.put('counter', { count: 42, bytes: new Uint8Array([1, 2, 3]) });
+    /* alarm fixture */
     return new Response('written');
   }
   async alarm() {}
 }
 export default {
-  fetch(req, env) { return env.OBJECT.get(env.OBJECT.idFromName('fixture')).fetch(req); }
+  async fetch(req, env) {
+    const id = new URL(req.url).pathname === '/unique' ? env.OBJECT.newUniqueId() : env.OBJECT.idFromName('fixture');
+    const response = await env.OBJECT.get(id).fetch(req);
+    if (!response.ok) return response;
+    return new Response(new URL(req.url).pathname === '/unique' ? id.toString() : 'written');
+  }
 };
-"#).unwrap();
+"#.replace("/* alarm fixture */", if alarm { "await this.state.storage.setAlarm(Date.now() + 600000);" } else { "" })).unwrap();
     let prefix = format!("{bucket}/{APP}");
     assert!(
         output(command(&celld).current_dir(root).args([
@@ -259,6 +272,13 @@ export default {
     .await;
     assert!(written.status.success());
     assert_eq!(written.stdout, b"written");
+    let unique = if alarm {
+        None
+    } else {
+        let response = curl("http://127.0.0.1:30560/unique").await;
+        assert!(response.status.success(), "unique write: {response:?}");
+        Some(String::from_utf8(response.stdout).unwrap())
+    };
 
     let export = root.join("export");
     let open = output(&mut cli(&bucket, &export)).await;
@@ -324,11 +344,11 @@ export default {
     let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
     assert_eq!(manifest["app"], APP);
     let cells = manifest["cells"].as_array().unwrap();
-    assert_eq!(cells.len(), 1);
+    assert_eq!(cells.len(), if alarm { 1 } else { 2 });
     let cell = &cells[0];
     assert_eq!(cell["rows"]["records"], 1);
     assert_eq!(cell["rows"]["_cf_KV"], 1);
-    assert_eq!(cell["rows"]["_cf_ALARM"], 1);
+    assert_eq!(cell["rows"]["_cf_ALARM"], u64::from(alarm));
     assert_eq!(cell["sha256"].as_str().unwrap().len(), 64);
     let db = export.join(cell["file"].as_str().unwrap());
     assert_eq!(
@@ -348,9 +368,35 @@ export default {
         .unwrap(),
         "fixture row"
     );
+    drop(db);
     // The normal epoch GC marker is not a segment, and does not make a
     // sealed replica unreadable when the kept epoch covers the cell.
     let scope = cell["cell"].as_str().unwrap();
+    let manifest_hash = format!("{:x}", Sha256::digest(&manifest_bytes));
+    if alarm {
+        denied(
+            migrate("import", &bucket, &export, &manifest_hash),
+            "pending celld alarms",
+        )
+        .await;
+        assert!(
+            store.get(&"_organism/lease.json".into()).await.is_err(),
+            "invalid Export must not acquire a lease"
+        );
+    } else {
+        import_round_trip(
+            root,
+            &store,
+            &bucket,
+            &export,
+            &manifest_hash,
+            cell,
+            unique.as_deref().unwrap(),
+        )
+        .await;
+        weed.kill().await.unwrap();
+        return;
+    }
     store
         .put(
             &format!("{APP}/cells/{scope}/ltx/retired.json").into(),
@@ -395,4 +441,316 @@ export default {
     assert!(String::from_utf8_lossy(&result.stderr).contains("blob-backed KV"));
     assert!(!refused.exists());
     weed.kill().await.unwrap();
+}
+
+fn migrate(operation: &str, bucket: &str, export: &Path, hash: &str) -> Command {
+    migrate_at(operation, bucket, export, hash, ENDPOINT)
+}
+
+fn migrate_at(operation: &str, bucket: &str, export: &Path, hash: &str, endpoint: &str) -> Command {
+    let mut cmd = command(env!("CARGO_BIN_EXE_organism-migrate"));
+    cmd.args([
+        operation,
+        "--endpoint",
+        endpoint,
+        "--bucket",
+        bucket,
+        "--app",
+        APP,
+        "--script",
+        APP,
+        "--manifest-sha256",
+        hash,
+        "--from",
+    ])
+    .arg(export);
+    if operation == "import" {
+        cmd.args(["--lease-ttl-seconds", "3"]);
+    }
+    cmd
+}
+
+async fn denied(mut cmd: Command, expected: &str) {
+    let response = output(&mut cmd).await;
+    assert!(
+        !response.status.success(),
+        "unexpected success: {response:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&response.stderr).contains(expected),
+        "expected {expected}: {response:?}"
+    );
+}
+
+async fn succeeded(mut cmd: Command) {
+    let response = output(&mut cmd).await;
+    assert!(
+        response.status.success(),
+        "{response:?}: {}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+}
+
+async fn curl(url: &str) -> Output {
+    output(command("curl").args(["--noproxy", "*", "-fsS", "--max-time", "10", url])).await
+}
+
+async fn import_round_trip(
+    root: &Path,
+    store: &dyn celld_ltx::object_store::ObjectStore,
+    bucket: &str,
+    export: &Path,
+    hash: &str,
+    cell: &Value,
+    unique: &str,
+) {
+    use celld_ltx::object_store::path::Path as Key;
+    use futures::TryStreamExt as _;
+    let cmd = |operation| migrate(operation, bucket, export, hash);
+    let lease = Key::from("_organism/lease.json");
+    let (_, actor) = cell["cell"].as_str().unwrap().split_once(':').unwrap();
+    let prefix = format!("{APP}/v1/do/9yr3i95B82Kb-OLehEuISQ/{actor}");
+    let owner = Key::from(format!("{prefix}/own.json"));
+    let snapshot = Key::from(format!("{prefix}/snapshot/ze/zf"));
+
+    denied(
+        migrate("import", bucket, export, &"0".repeat(64)),
+        "manifest checksum mismatch",
+    )
+    .await;
+    let manifest_path = export.join("manifest.json");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let duplicate = manifest.replacen("\"format\": 1", "\"format\": 1, \"format\": 1", 1);
+    assert_ne!(manifest, duplicate);
+    fs::write(&manifest_path, &duplicate).unwrap();
+    let duplicate_hash = format!("{:x}", Sha256::digest(duplicate.as_bytes()));
+    denied(
+        migrate("import", bucket, export, &duplicate_hash),
+        "invalid Export manifest",
+    )
+    .await;
+    fs::write(&manifest_path, manifest).unwrap();
+    let registry = Key::from(format!("_organism/apps/{APP}.json"));
+    let original_registry = store.get(&registry).await.unwrap().bytes().await.unwrap();
+    let changed_registry = [original_registry.as_ref(), b"\n"].concat();
+    store.put(&registry, changed_registry.into()).await.unwrap();
+    denied(cmd("import"), "legacy Registry checksum mismatch").await;
+    store
+        .put(&registry, original_registry.into())
+        .await
+        .unwrap();
+    let local_db = export.join(cell["file"].as_str().unwrap());
+    fs::set_permissions(&local_db, fs::Permissions::from_mode(0o644)).unwrap();
+    denied(cmd("import"), "private files (0600)").await;
+    fs::set_permissions(&local_db, fs::Permissions::from_mode(0o600)).unwrap();
+    let original = fs::read(&local_db).unwrap();
+    let mut changed = original.clone();
+    changed.push(0);
+    fs::write(&local_db, changed).unwrap();
+    denied(cmd("import"), "checksum mismatch").await;
+    fs::write(&local_db, original).unwrap();
+    let link = root.join("export-link");
+    std::os::unix::fs::symlink(export, &link).unwrap();
+    denied(
+        migrate("import", bucket, &link, hash),
+        "without following a symlink",
+    )
+    .await;
+    assert!(store.get(&lease).await.is_err());
+    denied(cmd("verify"), "is missing").await;
+    assert!(store.get(&lease).await.is_err(), "verify is read-only");
+
+    let live_lease = r#"{"holder":"fixture daemon","expiresAt":4102444800000}"#;
+    store.put(&lease, live_lease.into()).await.unwrap();
+    denied(cmd("import"), "leased by another organismd").await;
+    assert_eq!(
+        store.get(&lease).await.unwrap().bytes().await.unwrap(),
+        live_lease
+    );
+    assert!(store.get(&snapshot).await.is_err());
+    store
+        .put(
+            &lease,
+            r#"{"holder":"fixture daemon","expiresAt":0}"#.into(),
+        )
+        .await
+        .unwrap();
+
+    let rival = r#"{"node":"rival","epoch":2,"from":2}"#;
+    store.put(&owner, rival.into()).await.unwrap();
+    denied(cmd("import"), "destination ownership mismatch").await;
+    assert_eq!(
+        store.get(&owner).await.unwrap().bytes().await.unwrap(),
+        rival
+    );
+    assert!(store.get(&snapshot).await.is_err());
+    store.delete(&owner).await.unwrap();
+    // A failed import leaves its lease to expire; the fixture uses 3s plus skew.
+    sleep(Duration::from_secs(4)).await;
+
+    succeeded(cmd("import")).await;
+    let do_prefix = Key::from(format!("{APP}/v1/do"));
+    let expected = store
+        .list(Some(&do_prefix))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(expected.len(), 4);
+    let stored = store.get(&snapshot).await.unwrap().bytes().await.unwrap();
+    assert_eq!(
+        store.get(&owner).await.unwrap().bytes().await.unwrap(),
+        r#"{"node":"","epoch":1,"from":1}"#
+    );
+    succeeded(cmd("verify")).await;
+    succeeded(cmd("import")).await;
+    assert_eq!(
+        expected,
+        store
+            .list(Some(&do_prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+    );
+
+    let original_meta = store.head(&snapshot).await.unwrap();
+    // Interrupt a real owner PUT while the fixture's snapshot still exists.
+    store.delete(&owner).await.unwrap();
+    let relay_key = format!("{bucket}/{owner}");
+    let fault = owner_put::Relay::start(relay_key.clone(), false).await;
+    let via_relay = || migrate_at("import", bucket, export, hash, owner_put::ENDPOINT);
+    denied(via_relay(), "owner create was not confirmed").await;
+    fault.assert_intercepted();
+    drop(fault);
+    assert_eq!(store.head(&snapshot).await.unwrap(), original_meta);
+    denied(cmd("verify"), "is missing").await;
+    sleep(Duration::from_secs(4)).await;
+    let fault = owner_put::Relay::start(relay_key, true).await;
+    succeeded(via_relay()).await;
+    fault.assert_intercepted();
+    drop(fault);
+    assert_eq!(store.head(&snapshot).await.unwrap(), original_meta);
+
+    store
+        .put(&snapshot, "invalid snapshot".into())
+        .await
+        .unwrap();
+    denied(cmd("verify"), "snapshot checksum or format mismatch").await;
+    denied(cmd("import"), "snapshot checksum or format mismatch").await;
+    assert_eq!(
+        store.get(&snapshot).await.unwrap().bytes().await.unwrap(),
+        "invalid snapshot"
+    );
+    store.put(&snapshot, stored.into()).await.unwrap();
+    succeeded(cmd("verify")).await;
+    sleep(Duration::from_secs(4)).await;
+
+    workerd_readback(root, bucket, unique, store).await;
+}
+
+async fn workerd_readback(
+    root: &Path,
+    bucket: &str,
+    unique: &str,
+    store: &dyn celld_ltx::object_store::ObjectStore,
+) {
+    use futures::TryStreamExt as _;
+    let workerd =
+        std::env::var_os("ORGANISM_MIGRATE_TEST_WORKERD").unwrap_or_else(|| "workerd".into());
+    let version = output(command(&workerd).arg("--version")).await;
+    assert!(
+        version.status.success() && version.stdout == b"workerd 2026-11-17\n",
+        "fixture requires workerd 1.20261117.1: {version:?}"
+    );
+    let disk = root.join("workerd-disk");
+    fs::create_dir(&disk).unwrap();
+    fs::write(
+        root.join("read.js"),
+        r#"
+export class Fixture {
+  constructor(ctx) { this.ctx = ctx; }
+  async fetch() {
+    const row = this.ctx.storage.sql.exec('SELECT value FROM records WHERE rowid = 42').one();
+    const value = await this.ctx.storage.get('counter');
+    return Response.json({ row: row.value, count: value.count, bytes: Array.from(value.bytes) });
+  }
+}
+export default { fetch(req, env) {
+  const actor = new URL(req.url).pathname.slice(1);
+  const id = actor ? env.OBJECT.idFromString(actor) : env.OBJECT.idFromName('fixture');
+  return env.OBJECT.get(id).fetch(req);
+} };
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("workerd.capnp"), format!(r#"
+using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [
+    (name = "main", worker = (
+      modules = [(name = "read.js", esModule = embed "read.js")],
+      compatibilityDate = "2026-09-01",
+      bindings = [(name = "OBJECT", durableObjectNamespace = "Fixture")],
+      durableObjectNamespaces = [(className = "Fixture", uniqueKey = "cells:v1:17:{APP}:Fixture", enableSql = true)],
+      durableObjectStorage = (localDisk = "disk")
+    )),
+    (name = "disk", disk = (path = "workerd-disk", writable = true))
+  ],
+  sockets = [(name = "http", address = "127.0.0.1:30564", http = (), service = "main")],
+  cluster = (
+    bucket = "s3://{bucket}/{APP}",
+    bucketOptions = ["aws_endpoint={ENDPOINT}", "aws_region=us-east-1"],
+    address = "127.0.0.1:30565",
+    key = "migration-fixture-local-cluster-key-not-a-secret"
+  ),
+);
+"#)).unwrap();
+    let mut process = command(workerd)
+        .current_dir(root)
+        .args(["serve", "--verbose", "--experimental", "workerd.capnp"])
+        .stdout(Stdio::null())
+        .stderr(File::create(root.join("workerd.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let ready = timeout(Duration::from_secs(20), async {
+        loop {
+            if process.try_wait().unwrap().is_some() {
+                break false;
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", 30564))
+                .await
+                .is_ok()
+            {
+                break true;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        matches!(ready, Ok(true)),
+        "workerd did not start: {}",
+        fs::read_to_string(root.join("workerd.log")).unwrap()
+    );
+    for actor in ["", unique] {
+        let response = curl(&format!("http://127.0.0.1:30564/{actor}")).await;
+        assert!(
+            response.status.success(),
+            "{actor}: {response:?}: {} (destination: {:?})",
+            fs::read_to_string(root.join("workerd.log")).unwrap(),
+            store
+                .list(None)
+                .map_ok(|meta| meta.location)
+                .try_filter(|key| std::future::ready(
+                    key.as_ref().contains("/do/") || key.as_ref().contains("nodes/")
+                ))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.stdout).unwrap(),
+            json!({"row":"fixture row", "count":42, "bytes":[1,2,3]})
+        );
+    }
+    process.kill().await.unwrap();
 }
