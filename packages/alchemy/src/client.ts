@@ -87,6 +87,8 @@ export type Status = {
    * The daemon's workerd Commit protocol version, absent on legacy daemons.
    */
   workerdCommitVersion?: number | undefined;
+  /** Whether native Workflow definitions may have multiple binding names. */
+  workerdWorkflowAliases?: boolean | undefined;
   /** Absent on a daemon predating Worker Access Commits. */
   workerAccessVersion?: number;
   sandbox?: { mode: "none" | "landlock" };

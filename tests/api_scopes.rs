@@ -449,11 +449,13 @@ fn status_advertises_workerd_commit_before_any_app_exists() {
     assert_eq!(code, 200, "{full}");
     assert_eq!(full["apps"], json!([]));
     assert_eq!(full["workerdCommitVersion"], 1);
+    assert_eq!(full["workerdWorkflowAliases"], true);
 
     let (code, scoped) = daemon.remote_request("GET", "/status", Some(&token), None);
     assert_eq!(code, 200, "{scoped}");
     assert_eq!(scoped["apps"], json!([]));
     assert_eq!(scoped["workerdCommitVersion"], 1);
+    assert_eq!(scoped["workerdWorkflowAliases"], true);
     assert!(scoped.get("stateReseal").is_none());
 }
 

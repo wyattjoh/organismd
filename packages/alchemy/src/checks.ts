@@ -911,7 +911,7 @@ const workerRefusal = Effect.fn(function* (
     selfUrlPropsRefusal(selfUrls, props as Cloudflare.WorkerProps) ??
     crossWorkerClassRefusal(stack, fqn) ??
     crossWorkerWorkflowSweep(stack, fqn) ??
-    workflowAliasRefusal(stack, fqn) ??
+    workflowAliasRefusal(declaredItemsOf(stack, fqn)) ??
     serviceTargetRefusal(stack, fqn) ??
     refusalOf(rows, {
       script: typeof props.name === "string" ? props.name : undefined,

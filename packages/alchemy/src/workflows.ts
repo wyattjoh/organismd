@@ -5,7 +5,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
-import { type BindingRow, crossWorkerWorkflowRefusal, isSet } from "./bindings.ts";
+import { type BindingRow, crossWorkerWorkflowRefusal, isSet, type Item } from "./bindings.ts";
 import {
   type Declared,
   declaredItemsOf,
@@ -141,13 +141,13 @@ export const workflowHostingRefusal = (stack: Declared) => {
  * Finds known class conflicts between a Worker's Workflow aliases. The daemon
  * checks the complete, resolved definitions at Commit.
  *
- * @param stack - The declared Stack.
- * @param fqn - The Worker whose bindings to check.
+ * @param items - One Worker's declared or resolved binding items.
+ * @param supported - Whether the daemon accepts separate aliases.
  * @returns A refusal naming both bindings, or `undefined` if none conflict.
  */
-export const workflowAliasRefusal = (stack: Declared, fqn: string) => {
-  const seen = new Map<string, { binding: string; className: string }>();
-  for (const item of declaredItemsOf(stack, fqn)) {
+export const workflowAliasRefusal = (items: readonly Item[], supported = true) => {
+  const seen = new Map<string, { binding: string; className: unknown }>();
+  for (const item of items) {
     if (item.type !== "workflow") {
       continue;
     }
@@ -162,13 +162,22 @@ export const workflowAliasRefusal = (stack: Declared, fqn: string) => {
               .join(", ")
           : "";
     const className = item.className ?? item.name;
-    if (key === "" || typeof className !== "string") {
+    if (key === "") {
       continue;
     }
     const identity = typeof name === "string" ? `name:${key}` : `resource:${key}`;
     const other = seen.get(identity);
-    if (other !== undefined && other.binding !== item.name && other.className !== className) {
-      return `Workflow ${key} has conflicting classes in bindings ${other.binding} and ${item.name}`;
+    if (other !== undefined && other.binding !== item.name) {
+      if (
+        typeof className === "string" &&
+        typeof other.className === "string" &&
+        other.className !== className
+      ) {
+        return `Workflow ${key} has conflicting classes in bindings ${other.binding} and ${item.name}`;
+      }
+      if (!supported) {
+        return `Workflow ${key} uses bindings ${other.binding} and ${item.name}; alias support requires a daemon advertising workerdWorkflowAliases at GET /status`;
+      }
     }
     seen.set(identity, { binding: item.name, className });
   }

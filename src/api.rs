@@ -397,6 +397,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
         "id": status["id"],
         "workerAccessVersion": status["workerAccessVersion"],
         "workerdCommitVersion": status["workerdCommitVersion"],
+        "workerdWorkflowAliases": status["workerdWorkflowAliases"],
         "apps": apps,
         "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix"]),
         "public": pick(&status["public"], &["enabled", "domains"]),

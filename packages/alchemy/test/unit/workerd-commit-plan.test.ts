@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 const cli = new URL("../../../node_modules/alchemy/bin/cli.js", import.meta.url).pathname;
 const fixture = new URL("./fixtures/workerd-commit-stack.ts", import.meta.url).pathname;
 
-for (const { label, capability, supported } of [
+for (const { label, capability, supported, aliases = false } of [
   { label: "legacy Worker Access only", capability: { workerAccessVersion: 1 }, supported: false },
   {
     label: "unsupported workerd Commit version",
@@ -11,6 +11,18 @@ for (const { label, capability, supported } of [
     supported: false,
   },
   { label: "workerd Commit v1", capability: { workerdCommitVersion: 1 }, supported: true },
+  {
+    label: "Workflow aliases without the daemon capability",
+    capability: { workerdCommitVersion: 1 },
+    supported: false,
+    aliases: true,
+  },
+  {
+    label: "Workflow aliases with the daemon capability",
+    capability: { workerdCommitVersion: 1, workerdWorkflowAliases: true },
+    supported: true,
+    aliases: true,
+  },
 ]) {
   test(`plan ${supported ? "accepts" : "refuses"} ${label}`, async () => {
     const requests: string[] = [];
@@ -34,6 +46,7 @@ for (const { label, capability, supported } of [
             ...process.env,
             ORGANISM_URL: server.url.href,
             ORGANISM_API_TOKEN: "test-token",
+            ORGANISM_TEST_WORKFLOW_ALIASES: aliases ? "1" : "0",
           },
           stdout: "pipe",
           stderr: "pipe",
@@ -51,6 +64,10 @@ for (const { label, capability, supported } of [
         expect(code, output).toBe(0);
         expect(output).toContain("[Worker] create");
         expect(requests).toContain("GET /status");
+        expect(requests.every((request) => request.startsWith("GET "))).toBe(true);
+      } else if (aliases) {
+        expect(code, output).toBe(1);
+        expect(output).toContain("requires a daemon advertising workerdWorkflowAliases");
         expect(requests.every((request) => request.startsWith("GET "))).toBe(true);
       } else {
         expect(code, output).toBe(1);

@@ -23,6 +23,8 @@ pub struct Status {
     pub worker_access_version: u32,
     /// Workerd Commit protocol supported by this daemon, independent of App health.
     pub workerd_commit_version: u32,
+    /// Whether one native Workflow definition can have multiple binding names.
+    pub workerd_workflow_aliases: bool,
     pub apps: Vec<AppStatus>,
     /// organismd's tailnet node, read from `tailscaled` at request time.
     pub tailscale: TailscaleView,
@@ -149,6 +151,7 @@ impl Supervisor {
             },
             worker_access_version: super::commit::WORKER_ACCESS_VERSION,
             workerd_commit_version: super::commit::WORKERD_COMMIT_VERSION,
+            workerd_workflow_aliases: true,
             storage_credentials: self.celld.credentials().view(),
             state_reseal,
         }

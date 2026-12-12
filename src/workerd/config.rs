@@ -618,7 +618,6 @@ const QUEUES_SERVICE: &str = "__organism-queues";
 const WORKFLOWS_SERVICE: &str = "__organism-workflows";
 const CRON_SERVICE: &str = "__organism-cron";
 
-#[derive(PartialEq)]
 struct WorkflowDefinition<'a> {
     name: &'a str,
     script: &'a str,
@@ -721,7 +720,9 @@ impl<'a> AppBundlePlan<'a> {
                             prior.script, definition.script
                         ));
                     }
-                    if *prior != definition {
+                    if prior.class_name != definition.class_name
+                        || !same_workflow_settings(&prior.settings, &definition.settings)
+                    {
                         return Err(format!(
                             "Workflow name {name:?} has conflicting definitions in Worker {:?}",
                             worker.script
@@ -1479,6 +1480,50 @@ fn workflow_settings_entry(item: &Value) -> Value {
     Value::Object(settings)
 }
 
+fn same_workflow_settings(left: &Value, right: &Value) -> bool {
+    // The defaults and duration units here match the pinned workflows.js.
+    // Compare the effective values, but emit the first row's original settings.
+    let equal = |path, default, parse: fn(&Value) -> Option<f64>| {
+        let resolve = |value: &Value| match value.pointer(path) {
+            None | Some(Value::Null) => Some(default),
+            Some(value) => parse(value),
+        };
+        left.pointer(path) == right.pointer(path)
+            || resolve(left).is_some_and(|value| Some(value) == resolve(right))
+    };
+    equal("/steps", 10_000.0, Value::as_f64)
+        && ["/retention/success", "/retention/error"]
+            .into_iter()
+            .all(|path| equal(path, 30.0 * 86_400_000.0, workflow_duration_ms))
+}
+
+fn workflow_duration_ms(value: &Value) -> Option<f64> {
+    if let Some(milliseconds) = value.as_f64() {
+        return Some(milliseconds);
+    }
+    let whitespace = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let text = value.as_str()?.trim_matches(whitespace);
+    let end = text.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+    let (number, unit) = text.split_at(end);
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
+    if whole.is_empty() || fraction.is_empty() || !fraction.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let unit = unit.trim_start_matches(whitespace);
+    let factor = match unit.strip_suffix('s').unwrap_or(unit) {
+        "millisecond" => 1.0,
+        "second" => 1_000.0,
+        "minute" => 60_000.0,
+        "hour" => 3_600_000.0,
+        "day" => 86_400_000.0,
+        "week" => 7.0 * 86_400_000.0,
+        "month" => 30.0 * 86_400_000.0,
+        "year" => 365.0 * 86_400_000.0,
+        _ => return None,
+    };
+    Some(number.parse::<f64>().ok()? * factor)
+}
+
 fn workflow_settings(workflows: &[Value]) -> Result<Value, String> {
     workflows
         .iter()
@@ -1902,7 +1947,9 @@ mod tests {
             "workflows".into(),
             json!([
                 {"binding":"FLOW_ONE","name":"flow-one","class_name":"FlowOne","limits":{"steps":10}},
-                {"binding":"FLOW_ALIAS","name":"flow-one","class_name":"FlowOne","script_name":"shop","limits":{"steps":10},"default_retention":{}}
+                {"binding":"FLOW_ALIAS","name":"flow-one","class_name":"FlowOne","script_name":"shop","limits":{"steps":10.0},"default_retention":{}},
+                {"binding":"FLOW_DEFAULT","name":"flow-default","class_name":"FlowDefault","default_retention":{"error_retention":30000}},
+                {"binding":"FLOW_DEFAULT_ALIAS","name":"flow-default","class_name":"FlowDefault","limits":{"steps":10000},"default_retention":{"error_retention":"30 seconds","success_retention":"1 month"}}
             ]),
         );
         first.config.insert(
@@ -2009,7 +2056,7 @@ mod tests {
             ));
         }
         let engine = worker.get_workflows_engine().unwrap();
-        assert_eq!(engine.get_workflows().unwrap().len(), 1);
+        assert_eq!(engine.get_workflows().unwrap().len(), 2);
         assert_eq!(
             engine.get_actor_class().unwrap().get_name().unwrap(),
             WORKFLOWS_SERVICE
@@ -2061,7 +2108,7 @@ mod tests {
             _ => panic!("expected bundled Workflows Worker"),
         };
         let bindings = workflows.get_bindings().unwrap();
-        assert_eq!(bindings.len(), 3);
+        assert_eq!(bindings.len(), 4);
         let namespace = bindings
             .iter()
             .find(|binding| binding.get_name().unwrap() == "workflow:flow-one")
@@ -2075,12 +2122,12 @@ mod tests {
             "miniflare-workflows-flow-one"
         );
         assert_eq!(namespace.get_service_name().unwrap(), "shop");
-        let binding::Which::Json(settings) = bindings.get(2).which().unwrap() else {
+        let binding::Which::Json(settings) = bindings.get(3).which().unwrap() else {
             panic!("expected native Workflow settings");
         };
         assert_eq!(
             serde_json::from_str::<Value>(settings.unwrap().to_str().unwrap()).unwrap(),
-            json!({"flow-one":{"steps":10},"flow-two":{}})
+            json!({"flow-one":{"steps":10},"flow-default":{"retention":{"error":30000}},"flow-two":{}})
         );
         assert!(
             workflows

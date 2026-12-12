@@ -26,10 +26,12 @@ import {
   consumerEntry,
   hostedBindings,
   hostedClasses,
+  itemsOf,
   refusalOf,
   retiredClasses,
 } from "./bindings.ts";
 import { planWarning } from "./warnings.ts";
+import { workflowAliasRefusal } from "./workflows.ts";
 import {
   assetOnlyDeploy,
   type BuildInput,
@@ -70,7 +72,13 @@ import {
   type Root,
 } from "./component.ts";
 import { workerMigrations } from "./d1.ts";
-import { componentOf, readRecordedWorkers, recordedAppsOf, recordedWorkersOf } from "./graph.ts";
+import {
+  componentOf,
+  declaredItemsOf,
+  readRecordedWorkers,
+  recordedAppsOf,
+  recordedWorkersOf,
+} from "./graph.ts";
 import { legacyPrimaryAlias } from "./legacy.ts";
 import { defaultScriptName } from "./name.ts";
 import { tagsRefusal } from "./settings.ts";
@@ -689,7 +697,7 @@ export const WorkerLive = () =>
       // Alchemy resolves the live provider during planning even when a Worker's
       // props are unresolved and it skips `read`. Reuse this status for URLs.
       const status = yield* Effect.cached(client.status());
-      const { workerdCommitVersion } = yield* status.pipe(Effect.orDie);
+      const { workerdCommitVersion, workerdWorkflowAliases } = yield* status.pipe(Effect.orDie);
       if (workerdCommitVersion !== 1) {
         return yield* Effect.die(
           new Client.WorkerdCommitVersionError({
@@ -697,6 +705,18 @@ export const WorkerLive = () =>
               "Organism: This provider is workerd-only and requires a daemon advertising workerdCommitVersion: 1 at GET /status.",
           }),
         );
+      }
+      const supportsWorkflowAliases = workerdWorkflowAliases === true;
+      if (!supportsWorkflowAliases) {
+        const stack = yield* Stack;
+        for (const resource of Object.values(stack.resources)) {
+          if (resource.Type === Cloudflare.Worker.Type) {
+            yield* refuseIf(
+              resource.FQN,
+              workflowAliasRefusal(declaredItemsOf(stack, resource.FQN), false),
+            ).pipe(Effect.orDie);
+          }
+        }
       }
       // For the deletes of one command: the Workers whose delete began, the
       // App each member is in as the Worker Committing it last recorded, and
@@ -771,6 +791,7 @@ export const WorkerLive = () =>
         // The plan checked these already; nothing unsupported is staged
         // even if a binding changed after planning.
         yield* validate(fqn, props, rows, name, output, true);
+        yield* refuseIf(fqn, workflowAliasRefusal(itemsOf(rows), supportsWorkflowAliases));
         yield* refuseIf(
           fqn,
           pinnedNameRefusal(
