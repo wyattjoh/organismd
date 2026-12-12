@@ -122,16 +122,11 @@ describe("a Worker binding another", () => {
       const view = (await api("GET", `/apps/${name}`)).body;
       committed = await greeterArtifact();
       expect(view.defaultScript).toBe(name);
-      expect(view.workers.map((worker: any) => worker.script)).toEqual([
-        greeter,
-        name,
-        "organism-router",
-      ]);
+      expect(view.workers.map((worker: any) => worker.script)).toEqual([greeter, name]);
       if (tailscaleEnabled) {
         expect(view.workers.map((worker: any) => worker.service?.service)).toEqual([
           `svc:${greeter}`,
           `svc:${name}`,
-          undefined,
         ]);
       }
       expect(await fetchAs(name, `${greeter}.fake-tailnet.ts.net`)).toBe(
@@ -204,12 +199,7 @@ describe("a Worker binding another", () => {
       const view = (await api("GET", `/apps/${name}`)).body;
       // The anchor stays the anchor, though Front is the root now.
       expect(view.defaultScript).toBe(name);
-      expect(view.workers.map((worker: any) => worker.script)).toEqual([
-        greeter,
-        name,
-        front,
-        "organism-router",
-      ]);
+      expect(view.workers.map((worker: any) => worker.script)).toEqual([greeter, name, front]);
       expect(await fetchAs(name, `${front}.fake-tailnet.ts.net`)).toBe(
         `front ${front}.fake-tailnet.ts.net`,
       );
@@ -364,7 +354,7 @@ export default Alchemy.Stack(
       expectSuccess("alchemy deploy", await shop.deploy());
       name = (await attributes(shop.stage, "Api")).workerName;
       greeter = (await attributes(shop.stage, "Greeter")).workerName;
-      expect(await scripts()).toHaveLength(4);
+      expect(await scripts()).toHaveLength(3);
       expect(await keys(name)).not.toBeEmpty();
     },
     DEPLOY_TIMEOUT,
@@ -375,7 +365,7 @@ export default Alchemy.Stack(
     async () => {
       shop.write("alchemy.run.ts", source({ api: true, leaf: false }));
       expectSuccess("alchemy deploy", await shop.deploy());
-      expect(await scripts()).toEqual([greeter, name, "organism-router"]);
+      expect(await scripts()).toEqual([greeter, name]);
       expect(await keys(name)).not.toBeEmpty();
       expect(await fetchAs(name, "elsewhere.example", "/greet")).toBe(
         "api: hello elsewhere.example",

@@ -4,10 +4,12 @@
 
 ## Alchemy beta.87 compatibility
 
-The next release after 0.8.0 requires the coordinated dependency versions below:
+The release-please configuration temporarily sets `release-as: 1.0.0` to create the workerd-only major release; the released manifest remains unchanged until its version PR is merged. Remove that one-shot override after the release PR updates `.release-please-manifest.json` to `1.0.0`, before preparing another release. Do not publish from this preparation branch.
 
-- `alchemy`, `@alchemy.run/cloudflare` and any other `@alchemy.run/*` dependencies: `2.0.0-beta.87`.
-- `effect` and any `@effect/*` dependencies or overrides: `4.1.4`.
+The `1.0.0` release requires the coordinated dependency versions below:
+
+- `alchemy`, `@alchemy.run/cloudflare` and any other `@alchemy.run/*` dependencies: `2.0.0-beta.88`.
+- `effect` and any `@effect/*` dependencies or overrides: `4.2.1`.
 
 Install `@alchemy.run/cloudflare` directly in stacks that import Cloudflare resources, and replace the removed Alchemy subpath:
 

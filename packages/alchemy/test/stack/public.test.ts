@@ -36,14 +36,16 @@ describe("a Worker's public hostname", () => {
     (await api("GET", `/apps/${name}`)).body.workers.map((worker: any) => worker.public?.hostnames);
 
   let name = "";
-  let pids: unknown[] = [];
+  let generation = 0;
 
   test(
     "set on create",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       name = (await appFor(shop.stage))!.name;
-      pids = (await api("GET", `/apps/${name}`)).body.nodes.map((node: any) => node.pid);
+      const node = (await api("GET", `/apps/${name}`)).body.nodes[0];
+      expect(node).toMatchObject({ running: true, healthy: true });
+      generation = node.generation;
       expect(await hostnames()).toEqual([[first]]);
       const attrs = await attributes(shop.stage, "Api");
       expect(attrs.url).toBe(`https://${first}`);
@@ -60,9 +62,10 @@ describe("a Worker's public hostname", () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
-      const current = app.nodes.map((node: any) => node.pid);
-      expect(current).not.toEqual(pids);
-      pids = current;
+      const node = app.nodes.find((node: any) => node.running && node.healthy);
+      expect(node).toBeDefined();
+      expect(node.generation).toBeGreaterThan(generation);
+      generation = node.generation;
       expect(await hostnames()).toEqual([[second]]);
       expect((await attributes(shop.stage, "Api")).url).toBe(`https://${second}`);
     },
@@ -77,7 +80,10 @@ describe("a Worker's public hostname", () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
-      expect(app.nodes.map((node: any) => node.pid)).not.toEqual(pids);
+      const node = app.nodes.find((node: any) => node.running && node.healthy);
+      expect(node).toBeDefined();
+      expect(node.generation).toBeGreaterThan(generation);
+      generation = node.generation;
       expect(await hostnames()).toEqual([undefined]);
       const attrs = await attributes(shop.stage, "Api");
       expect(attrs.organism.public).toBeUndefined();
