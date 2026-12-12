@@ -466,7 +466,9 @@ export type Stack = {
    * Each command takes environment overrides, such as another `ORGANISM_URL`,
    * and a deploy extra CLI arguments, such as `--adopt`.
    */
-  plan: (env?: Record<string, string>) => Promise<Run>;
+  plan: (env?: Record<string, string>, ...args: string[]) => Promise<Run>;
+  /** Reads a resource through the stock Alchemy State CLI. */
+  readState: (fqn: string, ...args: string[]) => Promise<Run>;
   deploy: (env?: Record<string, string>, ...args: string[]) => Promise<Run>;
   /**
    * Starts a deploy without waiting for it.
@@ -602,7 +604,8 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
     }
     // Tests match the CLI's plain output, and FORCE_COLOR overrides NO_COLOR.
     delete childEnv.FORCE_COLOR;
-    const child = Bun.spawn([process.execPath, ALCHEMY_CLI, command, "--stage", stage, ...args], {
+    const target = command === "state" ? [command] : [command, "--stage", stage];
+    const child = Bun.spawn([process.execPath, ALCHEMY_CLI, ...target, ...args], {
       cwd: dir,
       env: childEnv,
       stdout: "pipe",
@@ -640,7 +643,8 @@ export const stack = (files: Record<string, string>, stage = unique("t")): Stack
     dir,
     stage,
     write,
-    plan: (env) => run("plan", env),
+    plan: (env, ...args) => run("plan", env, ...args),
+    readState: (fqn, ...args) => run("state", {}, "read", `OrganismTest/${stage}/${fqn}`, ...args),
     deploy: (env, ...args) => run("deploy", env, "--yes", ...args),
     startDeploy: (env) => start("deploy", env, "--yes"),
     startDev: (env) => start("dev", env),

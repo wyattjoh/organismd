@@ -109,9 +109,33 @@ describe("bindingConfig", () => {
     const propsBinding = (value: unknown) =>
       row("Api", { type: "service", name: "Api", service: "api", props: { nested: [value] } });
     expect(refusal([propsBinding(UNRESOLVED)])).toBeUndefined();
-    const message = refusal([propsBinding(Redacted.make("test-only-secret"))]);
-    expect(message).toContain("JSON object without secrets");
-    expect(message).not.toContain("test-only-secret");
+    const canary = "test-only-secret";
+    for (const marker of [
+      Redacted.make(canary),
+      { __redacted__: canary },
+      { _tag: "Redacted", value: canary },
+    ]) {
+      for (const value of [marker, { pending: UNRESOLVED, known: [marker] }]) {
+        const message = refusal([propsBinding(value)]);
+        expect(message?.includes("JSON object without secrets")).toBe(true);
+        expect(message?.includes(canary)).toBe(false);
+      }
+    }
+  });
+
+  test("compares duplicate service props structurally and only once both are resolved", () => {
+    const service = (props: unknown) =>
+      row("Api", { type: "service", name: "Api", service: "api", props });
+    const first = service({ outer: [{ a: 1, b: 2 }, true] });
+    const reordered = service({ outer: [{ b: 2, a: 1 }, true] });
+    const pending = service({ outer: [{ a: UNRESOLVED, b: 2 }, true] });
+    const conflict = service({ outer: [true, { a: 1, b: 2 }] });
+    expect(refusal([first, reordered])).toBeUndefined();
+    expect(bindingConfig([first, reordered], "shop").services).toHaveLength(1);
+    expect(refusal([pending, first])).toBeUndefined();
+    expect(refusal([first, pending])).toBeUndefined();
+    expect(refusal([first, pending, conflict])).toContain("bound twice");
+    expect(refusal([first, conflict])).toContain("bound twice");
   });
 
   test("translates a Dynamic Worker loader into its binding name alone", () => {

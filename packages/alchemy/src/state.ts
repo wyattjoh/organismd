@@ -6,11 +6,13 @@ import os from "node:os";
 import { defaultProviderMode } from "alchemy/ProviderMode";
 import { Stack } from "alchemy/Stack";
 import { localState, makeHttpStateStore, State, type StateService } from "alchemy/State";
+import { isPlainData } from "alchemy/Util/data";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import type * as HttpClient from "effect/http/HttpClient";
@@ -81,6 +83,30 @@ const liveState = (options: StateOptions): Layer.Layer<State, never, any> =>
       return Context.make(State, service).pipe(Context.add(Client.StackLeaseFence, fence));
     }),
   );
+
+// Stock beta.88 SecretKey props and binding rows carry plain key material.
+// Restore its Redacted representation on reads so both the State CLI and
+// plan views of old props recognize it. The HTTP and Bucket shapes are unchanged.
+const redactStoredKeys = <A>(value: A): A => {
+  // These are fresh HTTP decodes. Keep their identity for Alchemy's codec marks.
+  const visit = (input: unknown): void => {
+    if (!isPlainData(input)) return;
+    if (Array.isArray(input)) {
+      input.forEach(visit);
+      return;
+    }
+    const key = input.kind === "Cloudflare.Workers.SecretKey" || input.type === "secret_key";
+    for (const [name, field] of Object.entries(input)) {
+      if (key && (name === "keyBase64" || name === "keyJwk") && !Redacted.isRedacted(field)) {
+        input[name] = Redacted.make(field);
+      } else {
+        visit(field);
+      }
+    }
+  };
+  visit(value);
+  return value;
+};
 
 type Fence = ReturnType<typeof makeFence>;
 
@@ -229,13 +255,20 @@ const open = Effect.fn(function* (
   }).pipe(Effect.forkIn(scope));
   yield* fence.watch.pipe(Effect.forkIn(scope));
 
-  const store = yield* makeHttpStateStore({
+  const httpStore = yield* makeHttpStateStore({
     id: "organism",
     url,
     authToken: token,
     transformClient: (request) =>
       HttpClientRequest.setHeader(request, Client.STACK_LEASE_HEADER, leaseToken!),
   });
+  const store: StateService = {
+    ...httpStore,
+    get: (request) => httpStore.get(request).pipe(Effect.map(redactStoredKeys)),
+    getOutput: (request) => httpStore.getOutput(request).pipe(Effect.map(redactStoredKeys)),
+    getReplacedResources: (request) =>
+      httpStore.getReplacedResources(request).pipe(Effect.map(redactStoredKeys)),
+  };
   // Every state request stops too once the lease is lost, and none is sent
   // past its deadline.
   return Object.fromEntries(

@@ -169,14 +169,16 @@ fn visit(
                 let name = (object.get("name").and_then(Value::as_str))
                     .unwrap_or(name)
                     .to_string();
-                for field in fields {
-                    if let Some(inner) = object.get_mut(*field)
-                        && !is_envelope(inner)
-                    {
-                        path.push(Value::from(*field));
-                        on(inner, &name, path)?;
-                        path.pop();
+                for (key, inner) in object.iter_mut() {
+                    path.push(Value::from(key.as_str()));
+                    if fields.contains(&key.as_str()) {
+                        if !is_envelope(inner) {
+                            on(inner, &name, path)?;
+                        }
+                    } else {
+                        visit(inner, key, path, on)?;
                     }
+                    path.pop();
                 }
                 Ok(())
             }
@@ -428,21 +430,23 @@ mod tests {
     }
 
     #[test]
-    fn seals_stock_secret_key_props_and_opens_them_unchanged() {
+    fn seals_secret_key_material_and_redacted_siblings() {
         let sealer = sealer();
         let original = json!({ "props": { "env": {
-            "RAW": { "kind": "Cloudflare.Workers.SecretKey", "format": "raw", "keyBase64": CANARY },
-            "JWK": { "kind": "Cloudflare.Workers.SecretKey", "format": "jwk", "keyJwk": { "k": CANARY } },
+            "RAW": { "kind": "Cloudflare.Workers.SecretKey", "format": "raw", "keyBase64": CANARY,
+                "algorithm": { "label": { "__redacted__": CANARY } } },
+            "JWK": { "type": "secret_key", "format": "jwk", "keyJwk": { "k": CANARY },
+                "algorithm": [{ "_tag": "Redacted", "value": CANARY }] },
         } } });
         let mut value = original.clone();
         let scope = at("resources/SecretKeys.json");
         assert_eq!(
             seal(scope, &mut value, &sealer, &mut Vec::new()).unwrap(),
-            2
+            4
         );
         assert!(!value.to_string().contains(CANARY));
         open(scope, &mut value, Some(&sealer)).unwrap();
-        assert_eq!(value, original);
+        assert!(value == original);
     }
 
     #[test]

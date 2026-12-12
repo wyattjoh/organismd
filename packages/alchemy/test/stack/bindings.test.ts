@@ -102,10 +102,15 @@ test(
         preamble: `const target = yield* Cloudflare.Worker("Target", {
           main: "./target.ts", compatibility: { date: "2026-09-01" },
         });`,
-        statements: `yield* worker.bind("Target", { bindings: [{
-          type: "service", name: "Model.Service", service: target.workerName,
-          entrypoint: "Named", props: { tenant: "synthetic", flags: [true, false] },
-        }] });`,
+        statements: `for (const [sid, props] of [
+          ["Target", { tenant: "synthetic", flags: [true, false] }],
+          ["SameTarget", { flags: [true, false], tenant: "synthetic" }],
+        ]) {
+          yield* worker.bind(sid, { bindings: [{
+            type: "service", name: "Model.Service", service: target.workerName,
+            entrypoint: "Named", props,
+          }] });
+        }`,
       }),
       "target.ts": `import { WorkerEntrypoint } from "cloudflare:workers";
 export class Named extends WorkerEntrypoint {
@@ -119,6 +124,35 @@ export default { fetch() { return new Response("wrong entrypoint"); } };`,
       const result = await serve(app.stage, "/");
       expect(result.status).toBe(200);
       expect(JSON.parse(result.body)).toEqual({ tenant: "synthetic", flags: [true, false] });
+    } finally {
+      await app.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test(
+  "refuses secret service props alongside a pending output before staging",
+  async () => {
+    const canary = "fake-service-props-canary";
+    const app = stack({
+      "alchemy.run.ts": stackSource({
+        preamble: `const target = yield* Cloudflare.Worker("Target", { main: "./worker.ts" });`,
+        statements: `yield* worker.bind("Target", { bindings: [{
+          type: "service", name: "Service", service: target.workerName,
+          props: { pending: target.workerName, nested: [{ __redacted__: ${JSON.stringify(canary)} }] },
+        }] });`,
+      }),
+      "worker.ts": workerSource("service"),
+    });
+    try {
+      const artifacts = await keys("_organism/artifacts");
+      const run = await app.deploy();
+      expect(run.output.includes(canary)).toBe(false);
+      expect(run.exitCode).not.toBe(0);
+      expect(run.output.includes("JSON object without secrets")).toBe(true);
+      expect(await appFor(app.stage)).toBeUndefined();
+      expect(await keys("_organism/artifacts")).toEqual(artifacts);
     } finally {
       await app.dispose();
     }

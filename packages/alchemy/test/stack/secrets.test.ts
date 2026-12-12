@@ -2,6 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   allKeys,
   api,
+  commits,
+  countingProxy,
   DEPLOY_TIMEOUT,
   fixture,
   appFor,
@@ -204,28 +206,88 @@ test(
 );
 
 test(
-  "a stock SecretKey reaches workerd as a CryptoKey without persisting its material in plaintext",
+  "stock raw and JWK SecretKeys deploy, stay out of the Bucket, and require explicit State CLI reveal",
   async () => {
-    const material = Buffer.from(unique("synthetic-key")).toString("base64");
+    const raw = Buffer.from(unique("synthetic-raw")).toString("base64");
+    const jwk = Buffer.from(unique("synthetic-jwk")).toString("base64url");
+    const includesAny = (text: string) => text.includes(raw) || text.includes(jwk);
+    const includesBoth = (text: string) => text.includes(raw) && text.includes(jwk);
     const shop = stack({
       "alchemy.run.ts": stackSource({
-        workerProps: `env: { SIGNER: Cloudflare.Workers.SecretKey("SIGNER", {
-        format: "raw", keyBase64: Redacted.make(${JSON.stringify(material)}),
-        algorithm: { name: "HMAC", hash: "SHA-256" }, usages: ["sign"],
-      }) },`,
+        workerProps: `env: {
+          RAW: Cloudflare.Workers.SecretKey("RAW", {
+            format: "raw", keyBase64: Redacted.make(${JSON.stringify(raw)}),
+            algorithm: { name: "HMAC", hash: "SHA-256" }, usages: ["sign"],
+          }),
+          JWK: Cloudflare.Workers.SecretKey("JWK", {
+            format: "jwk", keyJwk: Redacted.make({ kty: "oct", k: ${JSON.stringify(jwk)} }),
+            algorithm: { name: "HMAC", hash: "SHA-256" }, usages: ["sign"],
+          }),
+        },`,
       }),
       "worker.ts": `export default { async fetch(_request, env) {
-      const signature = await crypto.subtle.sign("HMAC", env.SIGNER, new TextEncoder().encode("message"));
-      return new Response(String(signature.byteLength));
-    } };`,
+        const lengths = await Promise.all([env.RAW, env.JWK].map(async key =>
+          (await crypto.subtle.sign("HMAC", key, new TextEncoder().encode("message"))).byteLength));
+        return new Response(lengths.join(","));
+      } };`,
+    });
+    const stage = (method: string, path: string) => method === "POST" && path === "/artifacts";
+    const state = (method: string, path: string) =>
+      method === "PUT" && path.endsWith("/resources/Api");
+    let stageLeaked = false;
+    let commitHadKeys = false;
+    let stateHadKeys = false;
+    const proxy = countingProxy((method, path, body) => {
+      if (stage(method, path)) stageLeaked ||= includesAny(body);
+      if (commits(method, path)) commitHadKeys ||= includesBoth(body);
+      if (state(method, path)) stateHadKeys ||= includesBoth(body);
+      return false;
     });
     try {
-      const deploy = await shop.deploy();
-      expect(deploy.output.includes(material)).toBe(false);
-      expectSuccess("alchemy deploy", deploy);
-      expect(await serve(shop.stage, "/")).toEqual({ status: 200, body: "32" });
-      expect(await holding(material)).toEqual([]);
+      const deploy = await shop.deploy(proxy.env);
+      expect(includesAny(deploy.output)).toBe(false);
+      expect(deploy.exitCode).toBe(0);
+      expect(proxy.count(stage)).toBeGreaterThan(0);
+      expect(stageLeaked).toBe(false);
+      expect(commitHadKeys).toBe(true);
+      expect(stateHadKeys).toBe(true);
+      expect(await serve(shop.stage, "/")).toEqual({ status: 200, body: "32,32" });
+      const keys = await allKeys();
+      for (const prefix of [
+        "_organism/artifacts/",
+        `_organism/state/OrganismTest/${shop.stage}/`,
+        `_organism/state-journal/OrganismTest/${shop.stage}/`,
+      ]) {
+        expect(keys.some((key) => key.startsWith(prefix))).toBe(true);
+      }
+      expect((await holding(raw, jwk)).length).toBe(0);
+
+      const masked = await shop.readState("Api");
+      expect(masked.exitCode).toBe(0);
+      expect(includesAny(masked.output)).toBe(false);
+      expect(masked.output.includes('"keyBase64": {')).toBe(true);
+      expect(masked.output.includes('"keyJwk": {')).toBe(true);
+      expect(masked.output.includes('"__redacted__": "<redacted>"')).toBe(true);
+      const revealed = await shop.readState("Api", "--reveal");
+      expect(revealed.exitCode).toBe(0);
+      expect(includesBoth(revealed.output)).toBe(true);
+
+      // Beta.88 may compare the masked old props to the plain desired ones.
+      // An unchanged deployment must still not Commit another Version.
+      const committed = proxy.count(commits);
+      const unchanged = await shop.deploy(proxy.env);
+      expect(unchanged.exitCode).toBe(0);
+      expect(includesAny(unchanged.output)).toBe(false);
+      expect(proxy.count(commits)).toBe(committed);
+
+      // Force a property diff that formats the old props after both keys are removed.
+      shop.write("alchemy.run.ts", stackSource({}));
+      const plan = await shop.plan(undefined, "--detailed");
+      expect(plan.exitCode).toBe(0);
+      expect(plan.output.includes("properties:")).toBe(true);
+      expect(includesAny(plan.output)).toBe(false);
     } finally {
+      proxy.stop();
       await shop.dispose();
     }
   },

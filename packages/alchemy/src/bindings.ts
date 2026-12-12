@@ -4,6 +4,11 @@
 // refused by name before anything is written.
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
+import { isExpr } from "alchemy/Output";
+import { REDACTED_MARKER } from "alchemy/State";
+import { isPlainData } from "alchemy/Util/data";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { CONTAINERS_UNSUPPORTED } from "./unsupported-container.ts";
 import { RESERVED_PREFIX } from "./runtime.ts";
@@ -103,13 +108,42 @@ const bindingNameRefusal = (name: string) => {
 
 const isServiceProps = Schema.is(Schema.JsonObject);
 
-// The sweep replaces unfinished Outputs with UNRESOLVED even inside props.
-const hasUnresolvedProps = (value: unknown, visited = new Set<object>()): boolean => {
-  if (!known(value)) return true;
-  if (typeof value !== "object" || value === null || visited.has(value)) return false;
-  visited.add(value);
-  return Object.values(value).some((child) => hasUnresolvedProps(child, visited));
+// Keep searching known branches for secrets even when another is unresolved.
+const inspectServiceProps = (props: unknown) => {
+  let unresolved = false;
+  const visited = new Set<object>();
+  const containsSecret = (value: unknown): boolean => {
+    if (Redacted.isRedacted(value)) return true;
+    if (value === UNRESOLVED || isExpr(value) || Effect.isEffect(value)) {
+      unresolved = true;
+      return false;
+    }
+    if (typeof value !== "object" || value === null) return false;
+    if (visited.has(value)) return false;
+    visited.add(value);
+    if (
+      Object.hasOwn(value, REDACTED_MARKER) ||
+      ("_tag" in value && value._tag === "Redacted" && Object.hasOwn(value, "value"))
+    ) {
+      return true;
+    }
+    return Object.values(value).some(containsSecret);
+  };
+  const secret = containsSecret(props);
+  return { secret, unresolved };
 };
+
+// Use the resolved wire shape, sorting object keys but never array items.
+const serviceKey = (entry: Record<string, unknown>) =>
+  JSON.stringify(entry, (_key, value: unknown) =>
+    isPlainData(value) && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value,
+  );
 
 /**
  * The refusal for a Workflow binding `name` whose class `className` is
@@ -250,18 +284,19 @@ export const refusalOf = (
     }
   }
 
-  const seen = new Map<string, string>();
+  const seen = new Map<string, Item>();
   for (const item of itemsOf(rows)) {
     const { type, name } = item;
+    let unresolvedProps = false;
     // A service binding reaches another member of this Worker's App, which
     // the App Commits beside this one; the stack sweep (`checks.ts`) checks it is one.
     if (type === "service") {
-      if (
-        item.props !== undefined &&
-        !hasUnresolvedProps(item.props) &&
-        !isServiceProps(item.props)
-      ) {
-        return `service binding ${name}'s \`props\` must be a JSON object without secrets; props are stored in the Artifact`;
+      if (item.props !== undefined) {
+        const { secret, unresolved } = inspectServiceProps(item.props);
+        if (secret || (!unresolved && !isServiceProps(item.props))) {
+          return `service binding ${name}'s \`props\` must be a JSON object without secrets; props are stored in the Artifact`;
+        }
+        unresolvedProps = unresolved;
       }
       const entrypoint = item.entrypoint;
       if (known(entrypoint) && entrypoint !== undefined && typeof entrypoint !== "string") {
@@ -317,12 +352,19 @@ export const refusalOf = (
     }
     // Stock layers bind the same resource from several places; identical
     // entries collapse, but one name can't mean two things.
-    const key = JSON.stringify(celldEntry(item));
     const previous = seen.get(name);
-    if (previous !== undefined && Object.values(item).every(known) && previous !== key) {
-      return `binding name ${name} is bound twice to different resources`;
+    if (!unresolvedProps && Object.values(item).every(known)) {
+      if (previous !== undefined) {
+        const old = celldEntry(previous);
+        const next = celldEntry(item);
+        const service = type === "service" || previous.type === "service";
+        const equal = service
+          ? type === previous.type && serviceKey(old) === serviceKey(next)
+          : JSON.stringify(old) === JSON.stringify(next);
+        if (!equal) return `binding name ${name} is bound twice to different resources`;
+      }
+      seen.set(name, item);
     }
-    seen.set(name, key);
   }
 
   const current = new Set(hostedClasses(rows, options.script));
