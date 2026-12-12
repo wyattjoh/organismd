@@ -9,7 +9,6 @@ import {
   type Status,
 } from "../../src/client.ts";
 import { accessMarker, type Committed, commitWorkers } from "../../src/commit.ts";
-import { ACCESS_VAR, routerArtifact } from "../../src/router.ts";
 import { compileWorkerAccess } from "../../src/worker-access.ts";
 
 type Outcome = "ok" | "failed";
@@ -98,25 +97,15 @@ describe("commitWorkers", () => {
     if (policy === undefined) throw new Error("expected a compiled gate");
     const digest = new Bun.CryptoHasher("sha256").update(JSON.stringify(policy)).digest("hex");
     const access = accessMarker({ policy, digest });
-    const router = routerArtifact({
-      defaultScript: "api",
-      services: {},
-      access: {
-        app: "shop",
-        policies: { api: policy, open: null },
-      },
+    const expectedPolicy =
+      '{"version":1,"policies":[{"include":[{"kind":"everyone"}],"require":[],"exclude":[]}]}';
+    expect(access).toEqual({
+      version: 1,
+      digest,
+      policyCount: 1,
+      requiresCaps: true,
+      policy: expectedPolicy,
     });
-    expect(router.artifact.config.vars).toMatchObject({
-      [ACCESS_VAR]: JSON.stringify({
-        version: 1,
-        app: "shop",
-        bindings: {
-          __ORGANISM_WORKER_0: { script: "api", policy: JSON.stringify(policy) },
-          __ORGANISM_WORKER_1: { script: "open", policy: null },
-        },
-      }),
-    });
-    expect(router.artifact.module?.content).toContain("readAccessTable");
     const submit = (organism: ReturnType<typeof fakeOrganism>) =>
       Effect.runPromiseExit(
         commitWorkers(
@@ -124,9 +113,13 @@ describe("commitWorkers", () => {
           "shop",
           {
             workers: [
-              { ...worker("a1", "api"), access },
+              {
+                ...worker("a1", "api"),
+                public: { hostnames: ["api.example.test"] },
+                service: { tags: ["tag:api"] },
+                access,
+              },
               worker("a2", "open"),
-              { artifact: router.digest, router: true },
             ],
             secrets: { api: { KEY: { type: "secret_text", text: "test" } } },
             defaultScript: "api",
@@ -153,7 +146,15 @@ describe("commitWorkers", () => {
       sandbox: { mode: "landlock" },
     });
     succeeded(await submit(supported));
-    expect(supported.commits[0]?.workers[0]).toEqual({ ...worker("a1", "api"), access });
+    expect(supported.commits[0]?.workers).toEqual([
+      {
+        ...worker("a1", "api"),
+        public: { hostnames: ["api.example.test"] },
+        service: { tags: ["tag:api"] },
+        access,
+      },
+      worker("a2", "open"),
+    ]);
   });
 
   test("Commits a single Worker's Artifact as a list of one", async () => {
@@ -176,29 +177,6 @@ describe("commitWorkers", () => {
       [worker("g1", "greeter"), worker("a1", "api")],
       [worker("g2", "greeter"), worker("a1", "api")],
     ]);
-  });
-
-  test("Commits a router last and records the last other Worker's Artifact", async () => {
-    const organism = fakeOrganism();
-    const workers = [
-      worker("g1", "greeter"),
-      worker("a1", "api"),
-      { artifact: "r1", router: true as const },
-    ];
-    const run = (previous: Committed | undefined) =>
-      Effect.runPromiseExit(
-        commitWorkers(
-          organism.client,
-          "shop",
-          { workers, secrets: {}, defaultScript: "api", exposureChanged: false },
-          previous,
-        ),
-      );
-    const first = succeeded(await run(undefined));
-    expect(first).toMatchObject({ artifact: "a1", artifacts: ["g1", "a1", "r1"] });
-    expect(organism.commits.map((commit) => commit.workers)).toEqual([workers]);
-    succeeded(await run(first));
-    expect(organism.commits).toHaveLength(1);
   });
 
   test("Commits nothing while a Worker has no Artifact yet", async () => {

@@ -10,8 +10,7 @@ import { type AccessClause, type WorkerAccess, WORKER_ACCESS_VERSION } from "./w
  */
 export type Committed = {
   /**
-   * The Artifact of the last Worker the App last Committed before its
-   * router.
+   * The Artifact of the last Worker the App Committed.
    */
   artifact: string | undefined;
   /**
@@ -30,15 +29,15 @@ export type Committed = {
 };
 
 /**
- * One Worker an App Commits: its staged Artifact, unknown while it waits on
- * a Container's settings, its script name and its exposure; or, last, the
- * App's router.
+ * The Access program and summary validated by organismd before generating
+ * the App's ingress router.
  */
 export type AccessMarker = {
   version: typeof WORKER_ACCESS_VERSION;
   digest: string;
   policyCount: number;
   requiresCaps: boolean;
+  policy: string;
 };
 
 const usesCaps = (clause: AccessClause): boolean =>
@@ -48,6 +47,9 @@ const usesCaps = (clause: AccessClause): boolean =>
       : rule.kind === "everyone" || rule.kind === "capGroup" || rule.kind === "capService",
   );
 
+/**
+ * Encode the compiled Access program as the exact JSON the digest covers.
+ */
 export const accessMarker = ({
   policy,
   digest,
@@ -59,21 +61,19 @@ export const accessMarker = ({
   digest,
   policyCount: policy.policies.length,
   requiresCaps: policy.policies.some(usesCaps),
+  policy: JSON.stringify(policy),
 });
 
 export class WorkerAccessError extends Data.TaggedError("WorkerAccessError")<{
   readonly message: string;
 }> {}
 
-export type WorkerArtifact =
-  | {
-      artifact: string | undefined;
-      script: string;
-      service: { tags?: string[] } | null;
-      public: { hostnames: string[] } | null;
-      access?: AccessMarker;
-    }
-  | { artifact: string; router: true };
+/**
+ * A member to Commit, which may not have staged an Artifact yet.
+ */
+export type WorkerArtifact = Omit<Client.CommitWorker, "artifact"> & {
+  artifact: string | undefined;
+};
 
 /**
  * Whether `artifacts`, in Commit order, are what the App last Committed.
@@ -132,7 +132,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
   const workers = want.workers.flatMap((worker) =>
     worker.artifact === undefined ? [] : [{ ...worker, artifact: worker.artifact }],
   );
-  const last = workers.findLast((worker) => !("router" in worker));
+  const last = workers.at(-1);
   // A Worker waiting on a Container's settings has no Artifact yet; Alchemy
   // reconciles it, and then the App, again once it does.
   if (last === undefined || workers.length < want.workers.length) {

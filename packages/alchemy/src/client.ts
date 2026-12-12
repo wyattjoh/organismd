@@ -213,19 +213,16 @@ export type CommitSecrets = Record<string, Record<string, NativeBinding>>;
 /**
  * One Worker of a Commit: its staged Artifact and its script name, which it
  * deploys under and the App's service bindings reach it by, with its own
- * Service (`null` for none) and public hostnames (`null` for none). A
- * router entry, last, deploys after them under organismd's reserved router
- * script.
+ * Service (`null` for none), public hostnames (`null` for none), and optional
+ * Access program. The daemon generates the router, not the provider.
  */
-export type CommitWorker =
-  | {
-      artifact: string;
-      script: string;
-      service: { tags?: string[] } | null;
-      public: { hostnames: string[] } | null;
-      access?: import("./commit.ts").AccessMarker;
-    }
-  | { artifact: string; router: true };
+export type CommitWorker = {
+  artifact: string;
+  script: string;
+  service: { tags?: string[] } | null;
+  public: { hostnames: string[] } | null;
+  access?: import("./commit.ts").AccessMarker;
+};
 
 /**
  * A Commit's outcome.

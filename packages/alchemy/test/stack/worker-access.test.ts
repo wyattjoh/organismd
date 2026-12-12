@@ -2,7 +2,6 @@ import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { Artifact } from "../../src/client.ts";
 import { accessMarker } from "../../src/commit.ts";
-import { routerArtifact } from "../../src/router.ts";
 import { compileWorkerAccess } from "../../src/worker-access.ts";
 import {
   api,
@@ -74,11 +73,10 @@ const scopedPolicy = () => {
     ],
   });
   if (!policy) throw new Error("expected a policy");
-  const access = accessMarker({
+  return accessMarker({
     policy,
     digest: createHash("sha256").update(JSON.stringify(policy)).digest("hex"),
   });
-  return { access, policy };
 };
 afterAll(() => fixture.dispose(), DEPLOY_TIMEOUT);
 
@@ -214,25 +212,14 @@ test(
     expect(await websocketExchange(name, "/worker-socket", ["direct Worker echo"])).toEqual([
       "direct Worker echo",
     ]);
-    const { policy, access } = scopedPolicy();
-    const router = await stage(
-      routerArtifact({
-        defaultScript: name,
-        services: { [name]: name },
-        hostnames: { [publicHost]: name },
-        access: { app: name, policies: { [name]: policy } },
-      }).artifact,
-    );
+    const access = scopedPolicy();
     const worker = { artifact, script: name, service: {}, public: { hostnames: [publicHost] } };
     const commit = (workers: unknown[]) =>
       api("POST", `${path}/commit`, { defaultScript: name, workers });
-    const added = await commit([
-      { ...worker, access },
-      { artifact: router, router: true },
-    ]);
+    const added = await commit([{ ...worker, access }]);
     expect(added.status, JSON.stringify(added.body)).toBe(200);
     const gated = await topology();
-    expect(roles(gated)).toEqual(["anchor", "router"]);
+    expect(roles(gated)).toEqual(["anchor"]);
     expect(gated.version).not.toBe(initial.version);
     const refused = await reach({
       headers: { "Cf-Access-Authenticated-User-Email": "spoof@example.com" },
@@ -311,7 +298,7 @@ test(
     expect(failedRemoval.status, JSON.stringify(failedRemoval.body)).toBe(500);
     expect(failedRemoval.body.error).toContain("rolled back");
     const rolledBack = await topology();
-    expect(roles(rolledBack)).toEqual(["anchor", "router"]);
+    expect(roles(rolledBack)).toEqual(["anchor"]);
     expect(rolledBack.version).toBe(gated.version);
     expect((await reach()).status).toBe(403);
 
@@ -337,29 +324,16 @@ test(
       topology.body.workers as { role: string; script: string; artifact: string }[]
     ).filter((worker) => worker.role !== "router");
     const files = workers.find((worker) => worker.role === "member")!.script;
-    const { access, policy } = scopedPolicy();
-    const router = await stage(
-      routerArtifact({
-        defaultScript: name,
-        services: Object.fromEntries(workers.map(({ script }) => [script, script])),
-        access: {
-          app: name,
-          policies: Object.fromEntries(workers.map(({ script }) => [script, policy])),
-        },
-      }).artifact,
-    );
+    const access = scopedPolicy();
     const gated = await api("POST", `${path}/commit`, {
       defaultScript: name,
-      workers: [
-        ...workers.map(({ artifact, script }) => ({
-          artifact,
-          script,
-          access,
-          service: {},
-          public: null,
-        })),
-        { artifact: router, router: true },
-      ],
+      workers: workers.map(({ artifact, script }) => ({
+        artifact,
+        script,
+        access,
+        service: {},
+        public: null,
+      })),
     });
     expect(gated.status, JSON.stringify(gated.body)).toBe(200);
     const address = await nodeAddress(name);

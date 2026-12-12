@@ -22,7 +22,6 @@ import * as Redacted from "effect/Redacted";
 import { UnsupportedWorkerError, workerAccessWithin } from "./checks.ts";
 import type * as Client from "./client.ts";
 import { accessMarker, type Committed, commitWorkers } from "./commit.ts";
-import { needsRouter, routerArtifact } from "./router.ts";
 import { type AppService, oneServiceOf, serviceNotice, settledView } from "./service.ts";
 import {
   type AppSettings,
@@ -593,7 +592,6 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       ),
     ),
   );
-  const gated = [...access.values()].some((entry) => entry !== undefined);
   // The anchor owns the App it names; it Commits on a first deploy.
   const owner = rootOf(anchor.fqn) ?? committing[0]!;
   const settings = yield* settingsOf(members);
@@ -623,6 +621,9 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       ...(policy === undefined ? {} : { access: accessMarker(policy) }),
     };
   });
+  const policies = workers.flatMap(({ script, access }) =>
+    access === undefined ? [] : [[script, access.digest]],
+  );
   const exposure = JSON.stringify({
     defaultScript,
     services: members.map((member) => [
@@ -632,53 +633,18 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       // Left out without tags, as state from before them records it.
       ...(tagsOf(member) === undefined ? [] : [tagsOf(member)]),
     ]),
+    // A policy-only change does not stage a new Artifact.
+    ...(policies.length === 0 ? {} : { policies }),
   });
   const roots = component.roots.map((fqn) => rootOf(fqn)?.previous ?? memberOf(fqn)?.own);
   const previousExposures = new Set(
     component.roots.flatMap((fqn, index) => exposureOf(roots[index], memberOf(fqn)!.script) ?? []),
   );
-  // The router is staged each reconcile, which costs nothing when its
-  // content-addressed Artifact is already there.
-  const router = !needsRouter(members.length, gated)
-    ? undefined
-    : yield* client.stage(
-        routerArtifact({
-          defaultScript,
-          access: gated
-            ? {
-                app,
-                policies: Object.fromEntries(
-                  [...access].map(([script, entry]) => [script, entry?.policy ?? null]),
-                ),
-              }
-            : undefined,
-          services: Object.fromEntries(
-            members
-              .filter((member) => member.workersDev)
-              .map((member) => [member.script, member.script]),
-          ),
-          // Pingap forwards a public hostname's Host unchanged, so the
-          // router, not its first label, picks the member it names.
-          hostnames: Object.fromEntries(
-            members.flatMap((member) =>
-              member.hostnames.map((hostname) => [hostname, member.script]),
-            ),
-          ),
-          crons: Object.fromEntries(
-            members
-              .filter((member) => member.crons.length > 0)
-              .map((member) => [member.script, [...member.crons]]),
-          ),
-        }).artifact,
-      );
   const result = yield* commitWorkers(
     client,
     app,
     {
-      workers: [
-        ...workers,
-        ...(router === undefined ? [] : [{ artifact: router, router: true as const }]),
-      ],
+      workers,
       secrets: secretsOf(members),
       defaultScript,
       exposureChanged:
