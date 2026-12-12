@@ -102,6 +102,7 @@ pub struct Supervisor {
     /// celld's idle eviction, resident-cell cap and request body limit for
     /// every Node whose App's `env` sets none of its own.
     node_limits: Vec<(&'static str, String)>,
+    max_request_body_bytes: u64,
     registry: Registry,
     /// The identity for native Commit bindings, also used by State and storage.
     sealer: Option<Sealer>,
@@ -388,6 +389,7 @@ impl Supervisor {
             roll_timeout: Duration::from_secs(120),
             ltx_retention_seconds: None,
             node_limits: Vec::new(),
+            max_request_body_bytes: crate::config::MAX_REQUEST_BODY_BYTES,
             registry,
             sealer,
             apps: Mutex::new(BTreeMap::new()),
@@ -442,6 +444,11 @@ impl Supervisor {
     /// resident-cell cap, request body limit) its App's `env` doesn't set.
     pub fn with_node_limits(mut self, limits: Vec<(&'static str, String)>) -> Self {
         self.node_limits = limits;
+        self
+    }
+
+    pub fn with_max_request_body_bytes(mut self, bytes: u64) -> Self {
+        self.max_request_body_bytes = bytes;
         self
     }
 

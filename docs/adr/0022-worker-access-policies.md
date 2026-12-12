@@ -8,6 +8,8 @@ status: accepted
 
 Compile the supported identity subset of the stock Worker `access` declaration and stack-local Access Policy and Group resources into the App's router Artifact. Resolve the destination first, then evaluate that Worker's policy before dispatch, including for the default Worker. A gated single-Worker App also gets a router. Only a matching allow policy admits the request: at least one include, no exclude, every require. An exclusion vetoes its own policy, not another matching policy. Refuse unsupported or unresolved declarations before deployment. No policy means existing ingress behavior. This is an external fetch policy: one Worker can still deliberately call or expose another inside its App.
 
+For stock workerd the Commit carries the compiled V1 IR as the `policy` JSON string beside each Worker's Access summary; organismd checks it against the summary and builds the internal router service when generating the App Config. A missing or invalid IR never opens a gated Worker's route. The provenance requirements below still apply.
+
 ## Policy and ingress contract
 
 The Worker accepts `access: { policies, name? }`, with inline policies or references to stack-local Policy declarations. Group references resolve only to declared Groups or `cap-group:<slug>` labels. Policies are allow-only. V1 supports `email`, `emailDomain`, `everyone`, `group`, and `serviceToken` with `cap-service:<slug>` IDs. `everyone` still requires a proven principal. Email predicates accept only ASCII email-shaped Serve logins: local parts match exactly, and domains match the complete DNS name case-insensitively. Standalone or shared Applications, remote lookups, session and identity-provider options, and other selectors are not supported.
@@ -26,6 +28,6 @@ Require Landlock and a loopback origin. Serve removes supplied identity headers;
 
 A grant to one Service no longer suffices for external access to a *gated* sibling. Ungated siblings, shared state and internal bindings retain ADR 0019 semantics; use separate Apps when trust differs. Asset-only gated Workers cost a router dispatch; `assets.runWorkerFirst` is refused in Apps routed for Access. A policy-only edit produces a new committed router configuration. The Worker view, CLI and console report only the committed mode, policy count and digest, not principals or the viewer's authorization. Fail deployment rather than approximate unsupported policy options, unsafe origin configurations or incompatible daemon versions.
 
-Keep WebSockets in Durable Objects for gated Workers and all members of multi-Worker Apps: celld 0.6.3 drops Worker-owned upgrades across the router's service binding.
+The WebSocket-in-Durable-Object caveat applies only to celld 0.6.3, which drops Worker-owned upgrades across the router's service binding. Stock workerd preserves Worker-owned upgrades through the generated router; `public_router_preserves_worker_owned_websocket_upgrade` in `tests/workerd_activation.rs` opens the public socket and exchanges a message with a Worker's `WebSocketPair`.
 
 A Commit can serve the requested gate change before D1 migrations finish; if a migration fails, rollback restores the previous gate state but does not make the ingress change atomic.

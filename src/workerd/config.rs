@@ -9,11 +9,13 @@ use sha2::{Digest, Sha256};
 
 mod classes;
 mod r2;
+mod router;
 mod secret_bindings;
 
 pub(crate) use self::r2::R2Store;
 
 pub(crate) use self::classes::{ClassPlan, preflight_class_update, restore_class_plan};
+pub(crate) use self::router::{RouterPlan, SERVICE as ROUTER_SERVICE};
 use crate::app_config::{ClassId, ClassKeys};
 use crate::artifact::Artifact;
 use crate::secrets::commit_sets::{SecretBinding, SecretBindings};
@@ -37,20 +39,22 @@ pub struct AppConfigInput<'a> {
 }
 
 /// Public and Operator HTTP socket routes.
-pub struct SocketBindings {
+pub struct SocketBindings<'a> {
     pub public_name: String,
     pub public_service: String,
     pub operator_name: String,
     pub operator_service: String,
+    pub(crate) router: Option<&'a RouterPlan<'a>>,
 }
 
-impl Default for SocketBindings {
+impl Default for SocketBindings<'_> {
     fn default() -> Self {
         Self {
             public_name: "public".into(),
             public_service: "shop".into(),
             operator_name: "operator".into(),
             operator_service: "shop".into(),
+            router: None,
         }
     }
 }
@@ -207,7 +211,8 @@ fn encode_config(
         + asset_service_count
         + bundled_service_count
         + durable_object_storage_count
-        + r2_service_count;
+        + r2_service_count
+        + usize::from(sockets.router.is_some());
     let mut config_services = config.reborrow().init_services(total_services as u32);
     let mut names = BTreeSet::new();
     for worker in workers {
@@ -219,7 +224,7 @@ fn encode_config(
             ));
         }
         if worker.artifact.config.contains_key("assets") {
-            let generated = format!("{}-assets", worker.script);
+            let generated = asset_service_name(worker.script);
             if !names.insert(generated.clone()) {
                 return Err(format!(
                     "generated assets service name {generated:?} collides with another service"
@@ -386,7 +391,7 @@ fn encode_config(
             binding_index += 1;
         }
         if let Some(binding) = asset_binding {
-            let asset_service_name = format!("{}-assets", worker.script);
+            let asset_service_name = asset_service_name(worker.script);
             let mut binding_config = bindings.reborrow().get(binding_index as u32);
             binding_config.set_name(binding);
             let mut designator = binding_config.init_service();
@@ -447,7 +452,7 @@ fn encode_config(
         let Some(assets) = worker.artifact.config.get("assets") else {
             continue;
         };
-        let service_name = format!("{}-assets", worker.script);
+        let service_name = asset_service_name(worker.script);
         let mut asset_service = config_services
             .reborrow()
             .get((worker_service_count + asset_index) as u32);
@@ -524,7 +529,7 @@ fn encode_config(
     if r2_service_count > 0 {
         r2::write_services(
             &mut config_services,
-            total_services - r2_service_count,
+            bundled_index + bundled_service_count + durable_object_storage_count,
             cluster
                 .r2_store
                 .as_ref()
@@ -532,9 +537,16 @@ fn encode_config(
             redact_secrets,
         )?;
     }
+    if let Some(router) = sockets.router {
+        router.write(config_services.get((total_services - 1) as u32), workers);
+    }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
     Ok(capnp::serialize::write_message_to_words(&message))
+}
+
+fn asset_service_name(script: &str) -> String {
+    format!("{script}-assets")
 }
 
 const DO_STORAGE_SERVICE: &str = "__organism-durable-object-storage";
@@ -2391,6 +2403,7 @@ mod tests {
             public_service: "site-assets".into(),
             operator_name: "operator".into(),
             operator_service: "site-assets".into(),
+            router: None,
         };
         let encoded =
             encode_app_config_with_runtime(&input, &sockets, &ClusterSettings::default()).unwrap();

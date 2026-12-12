@@ -34,6 +34,8 @@ pub struct Config {
     /// Seconds allowed for a replacement Instance to become ready.
     #[serde(default = "default_roll_timeout_seconds")]
     pub roll_timeout_seconds: u64,
+    #[serde(default)]
+    pub limits: LimitsConfig,
     pub budget: Budget,
     /// The host's container engine, which every App's containers share.
     #[serde(default)]
@@ -53,6 +55,21 @@ pub struct Config {
     /// Node holds organismd's own, as `shared` does, with a warning.
     #[serde(default)]
     pub storage_credentials: Option<StorageCredentialsConfig>,
+}
+
+/// Request limits enforced by the generated workerd router.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct LimitsConfig {
+    pub max_request_body_bytes: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
+        }
+    }
 }
 
 /// Which bucket credentials each App's Nodes, `celld deploy` and operator
@@ -752,6 +769,12 @@ impl Config {
         {
             bail!(
                 "celld.maxRequestBodyBytes: must be between 1 and {MAX_REQUEST_BODY_BYTES} (celld's 1 GiB ceiling); got {bytes}"
+            );
+        }
+        if !(1..=MAX_REQUEST_BODY_BYTES).contains(&self.limits.max_request_body_bytes) {
+            bail!(
+                "limits.maxRequestBodyBytes: must be between 1 and {MAX_REQUEST_BODY_BYTES}; got {}",
+                self.limits.max_request_body_bytes
             );
         }
         let ports = self.celld.port_range;

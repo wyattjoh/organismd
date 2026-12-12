@@ -59,7 +59,7 @@ pub struct CommitWorker {
     pub service: Option<WorkerService>,
     /// The Worker's public hostnames; `None` for none.
     pub public: Option<WorkerPublic>,
-    /// Program and capabilities expected in the router's policy table.
+    /// The Worker's compiled Access program and its summary.
     pub access: Option<WorkerAccess>,
 }
 
@@ -182,7 +182,7 @@ impl From<WorkerEntry> for CommitWorker {
 /// deploys and the part it plays: the router, last when it carries the
 /// router flag, under [`ROUTER_SCRIPT`]; every other Worker under its own
 /// script, the one `defaultScript` names as the anchor.
-/// [`worker_scripts`] checks a Commit takes this shape.
+/// [`workerd_worker_scripts`] checks a Commit takes this shape.
 ///
 /// REGISTRY-COMPAT (ADR 0013) Legacy: a record's `deployed` from before per-Worker Commits has no
 /// `defaultScript`. Its Primary Worker, the last but the router, deployed
@@ -199,7 +199,7 @@ fn layout<'a>(
     (workers.iter().enumerate()).map(move |(index, worker)| {
         // Every Worker but the router names its script in a Commit of
         // `workers`, and in a legacy record every Worker but its anchor
-        // does; see `worker_scripts`.
+        // does; see `workerd_worker_scripts`.
         let own = worker.script.as_deref().unwrap_or_default();
         if Some(index) == router {
             (WorkerRole::Router, ROUTER_SCRIPT)
@@ -217,38 +217,23 @@ fn layout<'a>(
     })
 }
 
-/// Checks `commit`, the App `name`'s, and returns the script each of its
-/// Workers deploys under, as [`layout`] places them: a Commit has an
-/// anchor, a router only last, and a distinct, valid script for each
-/// member. Every Worker but the router names its own script, and
-/// `defaultScript` names one of them, the last unless a router follows; a
-/// legacy record's `deployed` has no `defaultScript` and exposes no Worker
-/// (see [`layout`]).
-fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str>, Error> {
+/// Validate the native Commit's Worker layout and return the effective script names.
+fn workerd_worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str>, Error> {
     let workers = &commit.workers;
+    if workers.iter().any(|worker| worker.router) {
+        return Err(Error::Invalid(
+            "workers: a workerd App generates its own router; remove the router Artifact".into(),
+        ));
+    }
     // REGISTRY-COMPAT (ADR 0013): every `!per_worker` branch below checks a legacy record's
     // `deployed` for its rollback; remove them once no record has one.
     let per_worker = commit.default_script.is_some();
     let field = if per_worker { "workers" } else { "artifacts" };
-    let (router, routed) = match workers.split_last() {
-        Some((last, routed)) if last.router => (true, routed),
-        _ => (false, workers.as_slice()),
-    };
-    let Some((anchor, members)) = routed.split_last() else {
+    let Some((anchor, members)) = workers.split_last() else {
         return Err(Error::Invalid(format!(
             "{field}: a Commit takes at least one Worker Artifact besides a router"
         )));
     };
-    if let Some(index) = routed.iter().position(|worker| worker.router) {
-        return Err(Error::Invalid(format!(
-            "{field}[{index}]: only the last Worker of a Commit can be the App's router"
-        )));
-    }
-    if router && name == ROUTER_SCRIPT {
-        return Err(Error::Invalid(format!(
-            "{field}: App {name} is named like the script its router deploys under; choose another App name"
-        )));
-    }
     if !per_worker
         && let Some(index) = (workers.iter()).position(|worker| {
             worker.service.is_some() || worker.public.is_some() || worker.access.is_some()
@@ -260,7 +245,11 @@ fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str
     }
     // Every Worker deploys under its own script, but a legacy record's
     // Primary Worker, which took the App's.
-    let named = if per_worker { routed } else { members };
+    let named = if per_worker {
+        workers.as_slice()
+    } else {
+        members
+    };
     let mut seen = Vec::with_capacity(named.len());
     for (index, worker) in named.iter().enumerate() {
         let Some(script) = worker.script.as_deref() else {
@@ -301,22 +290,8 @@ fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str
                 "defaultScript: {default} names no Worker of this Commit"
             )));
         }
-        if !router && anchor.script.as_deref() != Some(default) {
-            return Err(Error::Invalid(format!(
-                "defaultScript: {default} must be the last Worker of a Commit without a router, which the App serves"
-            )));
-        }
     }
     Ok(layout(name, commit).map(|(_, script)| script).collect())
-}
-
-/// The App Config's ingress service: the router's, or else the default
-/// script, or the App's name for a legacy record.
-fn served_script<'a>(name: &'a str, commit: &'a Deployed) -> &'a str {
-    match commit.workers.last() {
-        Some(last) if last.router => ROUTER_SCRIPT,
-        _ => commit.default_script.as_deref().unwrap_or(name),
-    }
 }
 
 /// A Commit's outcome.
@@ -494,23 +469,24 @@ impl Supervisor {
                 "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
             )));
         }
-        worker_scripts(name, &commit)?;
-        self.require_access_sandbox(&commit)?;
         let commit = exposure::checked(commit)?;
         self.commit_workerd(name, created, commit, &secrets, claim.as_ref())
             .await
     }
 
-    /// Loads the staged Artifacts of `workers`, a Commit's in deploy order,
-    /// pointing a service binding that reaches a legacy record's Primary
-    /// Worker's script at the App's name, and refusing one that reaches a
-    /// script the Commit doesn't deploy.
-    async fn load_workers(&self, name: &str, commit: &Deployed) -> Result<Vec<Artifact>, Error> {
+    /// Load the native Artifacts in Commit order, preflighting routing and
+    /// refusing service bindings to Workers outside the Commit.
+    async fn load_workerd_workers(
+        &self,
+        name: &str,
+        commit: &Deployed,
+    ) -> Result<Vec<Artifact>, Error> {
+        worker_access::router_plan(name, commit, self.max_request_body_bytes)?;
         self.require_access_sandbox(commit)?;
-        let scripts = worker_scripts(name, commit)?;
+        let scripts = workerd_worker_scripts(name, commit)?;
         let anchor = (layout(name, commit).zip(&commit.workers))
             .find_map(|((role, _), worker)| (role == WorkerRole::Anchor).then_some(worker))
-            .expect("checked by worker_scripts");
+            .expect("checked by workerd_worker_scripts");
         // Only a legacy record's Primary Worker, deployed under the App's
         // name, is reached by another script than its own (REGISTRY-COMPAT (ADR 0013)).
         let alias = (anchor.script.as_deref()).filter(|_| commit.default_script.is_none());
@@ -538,7 +514,7 @@ impl Supervisor {
                 )));
             }
         }
-        worker_access::check(name, commit, &artifacts)?;
+        worker_access::reject_legacy_policy_vars(commit, &artifacts)?;
         Ok(artifacts)
     }
 

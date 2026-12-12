@@ -626,10 +626,9 @@ async fn missing_assets(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommitRequest {
-    /// The Workers to deploy, in order, callees before callers and the
-    /// App's router, `{"artifact", "router": true}`, last; each other
-    /// `{"artifact", "script", "service", "public"}`, deployed under its own
-    /// script and exposed as it says.
+    /// The Workers to deploy, each with its own `artifact`, `script`,
+    /// optional `service` and `public` routes, and optional compiled `access`.
+    /// A workerd App generates its own internal router, never a Worker entry.
     #[serde(default)]
     workers: Option<Vec<supervisor::CommitWorker>>,
     /// The script of the Worker that serves the Hosts naming no Worker.

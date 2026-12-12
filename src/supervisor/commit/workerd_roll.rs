@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::candidate::CandidateClasses;
-use super::{Committed, Error, Supervisor, check_incarnation, deployed_scripts, worker_scripts};
+use super::{
+    Committed, Error, Supervisor, check_incarnation, deployed_scripts, workerd_worker_scripts,
+};
 use crate::artifact::Artifact;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
@@ -35,13 +37,13 @@ impl Supervisor {
         let claimed = || state::check_for(claim, name, fallback.managed_by.as_ref());
         claimed().await?;
         self.finish_repair(name).await?;
-        let artifacts = self.load_workers(name, &commit).await?;
+        let artifacts = self.load_workerd_workers(name, &commit).await?;
         let after = inputs(name, &commit, &artifacts)?;
         let classes =
             preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?;
         let mut next = fallback.clone();
         let stop_first = if let Some(previous) = &fallback.deployed {
-            let previous_artifacts = self.load_workers(name, previous).await?;
+            let previous_artifacts = self.load_workerd_workers(name, previous).await?;
             let before = inputs(name, previous, &previous_artifacts)?;
             let previous_classes =
                 restore_class_plan(&before, &fallback.class_keys).map_err(Error::Invalid)?;
@@ -87,7 +89,7 @@ impl Supervisor {
             let record = Record {
                 port: candidate.port,
                 version: Some(candidate.version.clone()),
-                artifact: Some(commit.workers.last().expect("checked by worker_scripts").artifact.clone()),
+                artifact: Some(commit.workers.last().expect("checked by workerd_worker_scripts").artifact.clone()),
                 deployed: Some(commit),
                 class_keys: candidate.class_keys,
                 sqlite_class_keys: candidate.sqlite_class_keys,
@@ -219,7 +221,7 @@ fn inputs<'a>(
     commit: &'a Deployed,
     artifacts: &'a [Artifact],
 ) -> Result<Vec<WorkerInput<'a>>, Error> {
-    Ok(worker_scripts(name, commit)?
+    Ok(workerd_worker_scripts(name, commit)?
         .into_iter()
         .zip(artifacts)
         .map(|(script, artifact)| WorkerInput { script, artifact })

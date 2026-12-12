@@ -271,6 +271,367 @@ fn late_secret_put_after_a_bucket_lease_handoff_and_delete_is_reclaimed() {
     assert_eq!(
         daemon.request("GET", &format!("/apps/{name}"), None).1["version"],
         Value::Null
+}
+
+#[test]
+fn public_router_preserves_worker_owned_websocket_upgrade() {
+    use std::net::TcpStream;
+    use tungstenite::{Message, client};
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let socket = daemon.stage(json!({
+        "module": {"name": "socket.js", "content": r#"
+            export default {
+              fetch(request) {
+                if (request.headers.get('upgrade') !== 'websocket') return new Response('socket');
+                const [client, server] = Object.values(new WebSocketPair());
+                server.accept();
+                server.addEventListener('message', event => server.send('worker: ' + event.data));
+                return new Response(null, { status: 101, webSocket: client });
+              },
+            };
+        "#},
+        "config": {"compatibility_date": "2026-09-01"},
+    }));
+    let shop = daemon.stage(greeter("default"));
+    let (status, result) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "defaultScript": "shop",
+            "workers": [
+                {"artifact": socket, "script": "socket", "service": {}},
+                {"artifact": shop, "script": "shop"},
+            ],
+        })),
+    );
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    let (status, workers) = daemon.request("GET", "/apps/shop/workers", None);
+    assert_eq!(status, 200, "{workers}");
+    assert_eq!(workers["workers"].as_array().unwrap().len(), 2, "{workers}");
+    for name in ["__organism-router", "organism-router"] {
+        let (status, body) = daemon.request("GET", &format!("/apps/shop/logs?worker={name}"), None);
+        assert_eq!(status, 404, "{body}");
+    }
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    let port = view["port"].as_u64().unwrap() as u16;
+    let timeout = Duration::from_secs(5);
+    let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    let (mut ws, response) = client(format!("ws://socket.example:{port}/"), stream).unwrap();
+    assert_eq!(response.status().as_u16(), 101);
+    ws.send(Message::Text("hello".into())).unwrap();
+    assert_eq!(ws.read().unwrap().into_text().unwrap(), "worker: hello");
+}
+
+fn raw_router_request(address: &str, request: &str) -> (u16, String) {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+
+    let timeout = Duration::from_secs(5);
+    let mut stream = TcpStream::connect_timeout(&address.parse().unwrap(), timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    (
+        head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        body.into(),
+    )
+}
+
+#[test]
+fn public_router_caps_announced_and_chunked_bodies_before_dispatch() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            router_body_limit: Some(5),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact(
+        "shop",
+        json!({
+            "module": {"name": "worker.js", "content": r#"
+            let ignored = 0;
+            export default {
+              async fetch(request) {
+                switch (new URL(request.url).pathname) {
+                  case '/ignore': ignored++; return new Response('ignored');
+                  case '/hits': return new Response(String(ignored));
+                  default: return new Response(await request.text());
+                }
+              }
+            };
+        "#},
+            "config": {"compatibility_date": "2026-09-01"},
+        }),
+    );
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    let address = format!("127.0.0.1:{}", view["port"]);
+    let post = |path, framing, body| {
+        raw_router_request(
+            &address,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\n{framing}\r\n\r\n{body}"
+            ),
+        )
+    };
+    assert_eq!(
+        post("/echo", "Content-Length: 5", "12345"),
+        (200, "12345".into())
+    );
+    assert_eq!(
+        post(
+            "/echo",
+            "Transfer-Encoding: chunked",
+            "2\r\n12\r\n3\r\n345\r\n0\r\n\r\n"
+        ),
+        (200, "12345".into())
+    );
+    assert_eq!(post("/ignore", "Content-Length: 6", "123456").0, 413);
+    assert_eq!(
+        post(
+            "/ignore",
+            "Transfer-Encoding: chunked",
+            "3\r\n123\r\n3\r\n456\r\n0\r\n\r\n"
+        )
+        .0,
+        413
+    );
+    assert_eq!(http_get(&address, "/hits"), (200, "0".into()));
+}
+
+#[test]
+fn public_router_resolves_exact_hosts_before_service_labels_and_default() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let public = FakePublic::default();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            public: Some(public.config(&["example.test"])),
+            env: vec![("PATH".into(), public.path())],
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let label = daemon.stage(greeter("service"));
+    let exact = daemon.stage(greeter("exact"));
+    let fallback = daemon.stage(greeter("default"));
+    let (status, result) = daemon.request("POST", "/apps/shop/commit", Some(json!({
+        "defaultScript": "shop",
+        "workers": [
+            {"artifact": fallback, "script": "shop"},
+            {"artifact": label, "script": "service", "service": {}},
+            {"artifact": exact, "script": "exact", "public": {"hostnames": ["service.example.test"]}},
+        ],
+    })));
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    let address = format!("127.0.0.1:{}", view["port"]);
+    for (host, expected) in [
+        ("SeRvIcE.example.test.:443", "exact"),
+        ("service.tailnet", "service"),
+        ("exact.tailnet", "default"),
+        ("elsewhere.example", "default"),
+    ] {
+        let response = raw_router_request(
+            &address,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(response, (200, expected.into()), "{host}");
+    }
+}
+
+#[test]
+fn public_router_authorizes_the_selected_worker_and_isolates_access_headers() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let public = FakePublic::default();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            public: Some(public.config(&["example.test"])),
+            env: vec![("PATH".into(), public.path())],
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let stage = |script: &str| {
+        daemon.stage(json!({
+            "module": {"name": "access.js", "content": format!(r#"
+            export default {{ fetch(request) {{
+                const email = request.headers.get('Cf-Access-Authenticated-User-Email');
+                const jwt = request.headers.get('Cf-Access-Jwt-Assertion');
+                return new Response('{script} ' + email + ' ' + jwt);
+            }} }};
+        "#)},
+            "config": {"compatibility_date": "2026-09-01"},
+        }))
+    };
+    let open = stage("open");
+    let gated = stage("shop");
+    let policy = json!({"version": 1, "policies": [
+        {"include": [{"kind": "emailDomain", "value": "example.org"}], "require": [],
+         "exclude": [{"kind": "email", "value": "denied@example.org"}]},
+        {"include": [{"kind": "capService", "value": "ci"}], "require": [], "exclude": []},
+    ]})
+    .to_string();
+    let digest: String = Sha256::digest(policy.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mut commit = json!({
+        "defaultScript": "shop",
+        "workers": [
+            {"artifact": open, "script": "open", "service": {}},
+            {"artifact": gated, "script": "shop", "public": {"hostnames": ["open.example.test"]},
+             "access": {"version": 1, "digest": digest, "policyCount": 2, "requiresCaps": true}},
+        ],
+    });
+    let (status, result) = daemon.request("POST", "/apps/shop/commit", Some(commit.clone()));
+    assert_eq!(status, 400, "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing compiled policy IR")
+    );
+    commit["workers"][1]["access"]["policy"] = json!(policy);
+    let (status, result) = daemon.request("POST", "/apps/shop/commit", Some(commit));
+    if harness::sandbox_mode() != "landlock" {
+        assert_eq!(status, 409, "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("requires the Landlock sandbox")
+        );
+        eprintln!("No Landlock; verified refusal, not gated fetch dispatch");
+        return;
+    }
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    let address = format!("127.0.0.1:{}", view["port"]);
+    let spoof = "Cf-Access-Authenticated-User-Email: fake@example.org\r\nCf-Access-Jwt-Assertion: not-a-jwt\r\n";
+    let get = |host: &str, headers: &str| {
+        raw_router_request(
+            &address,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{spoof}{headers}\r\n"),
+        )
+    };
+    assert_eq!(
+        get(
+            "open.tailnet",
+            "Tailscale-User-Login: Alice@EXAMPLE.ORG\r\n"
+        ),
+        (200, "open null null".into())
+    );
+    assert_eq!(get("open.example.test", "").0, 403);
+    assert_eq!(
+        get(
+            "open.example.test",
+            "Tailscale-User-Login:\r\nTailscale-App-Capabilities:\r\nTailscale-Funnel-Request:\r\n"
+        )
+        .0,
+        403
+    );
+    assert_eq!(get("unmatched.example.test", "").0, 403);
+    assert_eq!(
+        get(
+            "open.example.test",
+            "Tailscale-User-Login: denied@example.org\r\n"
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        get(
+            "open.example.test",
+            "Tailscale-User-Login: Alice@EXAMPLE.ORG\r\n"
+        ),
+        (200, "shop Alice@EXAMPLE.ORG null".into())
+    );
+    let capability = |worker| {
+        format!(
+            "Tailscale-App-Capabilities: {}\r\n",
+            json!({
+                "organism.dev/cap/access": [{"v": 1, "app": "shop", "worker": worker, "service": "ci"}],
+            })
+        )
+    };
+    assert_eq!(get("open.example.test", &capability("open")).0, 403);
+    assert_eq!(
+        get("open.example.test", &capability("shop")),
+        (200, "shop null null".into())
+    );
+    assert_eq!(get("open.example.test", "Tailscale-App-Capabilities: {\"organism.dev/cap/access\":[],\"organism.dev/cap/access\":[{\"v\":1,\"app\":\"shop\",\"worker\":\"shop\",\"service\":\"ci\"}]}\r\n").0, 403);
+}
+
+#[test]
+fn bundled_cron_dispatches_to_each_declaring_worker() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let stage = |script: &str| {
+        daemon.stage(json!({
+            "module": {"name": "worker.js", "content": format!(r#"
+            export default {{
+              async fetch(request, env) {{
+                return new Response(await env.CACHE.get('{script}') ?? 'pending');
+              }},
+              async scheduled(event, env) {{ await env.CACHE.put('{script}', event.cron); }},
+            }};
+        "#)},
+            "config": {
+                "compatibility_date": "2026-09-01",
+                "kv_namespaces": [{"binding": "CACHE", "id": "cron-test"}],
+                "triggers": {"crons": ["* * * * *"]},
+            },
+        }))
+    };
+    let other = stage("other");
+    let shop = stage("shop");
+    let (status, result) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "defaultScript": "shop",
+            "workers": [
+                {"artifact": other, "script": "other", "service": {}},
+                {"artifact": shop, "script": "shop"},
+            ],
+        })),
+    );
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    let address = format!("127.0.0.1:{}", view["port"]);
+    let read = |host| {
+        raw_router_request(
+            &address,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    wait_until(
+        "both Workers' scheduled handlers",
+        Duration::from_secs(75),
+        || {
+            (["other.tailnet", "default.tailnet"]
+                .into_iter()
+                .all(|host| read(host) == (200, "* * * * *".into())))
+            .then_some(())
+        },
     );
 }
 

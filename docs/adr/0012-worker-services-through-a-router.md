@@ -14,6 +14,10 @@ The Primary Worker still deploys under the App's name, before the router. celld 
 
 `Organism.App`'s `workerServices` names Workers of the App by Service name, and organismd keeps the names in the App's `workerServices`. Each name gets a Tailscale Service, `svc:<name>`, beside the App's own, defined with the App's service tags and the marker `organismd: Organism <id>, App <app>, Worker Service <name>`, and served by proxying straight to the App's one Node, under ADR 0010's definition, ownership, drain and delete rules. Without Tailscale the names only reserve themselves and route, behind the operator's ingress.
 
+## Amendment: stock workerd (ADR 0023)
+
+The mechanism below describes celld. Every workerd App instead serves its public socket through a daemon-generated `__organism-router` service in the App Config. That service is not a Worker of the Commit: it has no Artifact, log tag or Worker view. The Commit's Worker exposure and `defaultScript` determine its routes (exact public hostname, then first Host label matching a Worker Service, then default). A Worker with assets is reached through its workerd Assets service. The generated router has no scheduled handler: the bundled Cron service invokes each declaring Worker's `scheduled()` directly.
+
 ## Considered Options
 
 - **The router under the App's name, the Primary Worker under its own.** The spec's first reading. Needs no change to the Commit, but moves the Primary Worker's Durable Objects to a namespace keyed by another script name, losing their data.

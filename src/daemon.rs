@@ -237,6 +237,7 @@ async fn serve(
         .with_roll_timeout(Duration::from_secs(config.roll_timeout_seconds))
         .with_ltx_retention(config.celld.ltx_retention_seconds)
         .with_node_limits(config.celld.node_limits())
+        .with_max_request_body_bytes(config.limits.max_request_body_bytes)
         .with_tailscale(tailscaled.clone())
         .with_public(public.clone())
         .with_state_reseal(stacks.resealing()),

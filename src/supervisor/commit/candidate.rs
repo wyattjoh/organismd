@@ -6,15 +6,15 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, anyhow};
 
-use super::{Error, Supervisor, served_script, with_vars, worker_scripts};
+use super::{Error, Supervisor, with_vars, worker_access, workerd_worker_scripts};
 use crate::app_config::ClassKeys;
 use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record, Runtime};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::supervisor::{Placement, check_incarnation, not_found, remove_dir};
 use crate::workerd::config::{
-    AppConfigInput, ClassPlan, ClusterSettings, R2Store, SocketBindings, WorkerInput,
-    encode_preflighted_app_config, restore_class_plan,
+    AppConfigInput, ClassPlan, ClusterSettings, R2Store, ROUTER_SERVICE, SocketBindings,
+    WorkerInput, encode_preflighted_app_config, restore_class_plan,
 };
 use crate::workerd::launcher::{
     CredentialsFile, Instance, InstanceSockets, InstanceSpec, SocketNames,
@@ -146,7 +146,8 @@ impl Supervisor {
         }
         self.require_access_sandbox(deployed)?;
         let app = &record.app.name;
-        let scripts = worker_scripts(app, deployed)?;
+        let router = worker_access::router_plan(app, deployed, self.max_request_body_bytes)?;
+        let scripts = workerd_worker_scripts(app, deployed)?;
         if scripts.len() != artifacts.len() {
             return Err(Error::Internal(anyhow!(
                 "loaded Artifact count does not match Commit"
@@ -197,19 +198,6 @@ impl Supervisor {
         class_plan.retain_sqlite(&record.sqlite_class_keys);
         let mut sqlite_class_keys = record.sqlite_class_keys.clone();
         sqlite_class_keys.extend(class_plan.sqlite_keys().cloned());
-        let target = served_script(app, deployed);
-        let ingress = workers
-            .iter()
-            .find(|worker| worker.script == target)
-            .context("Commit has no ingress Worker")
-            .map_err(Error::Internal)?;
-        let target = if !deployed.workers.last().is_some_and(|worker| worker.router)
-            && ingress.artifact.config.contains_key("assets")
-        {
-            format!("{target}-assets")
-        } else {
-            target.to_owned()
-        };
 
         let generation = record.generation;
         let (public, cluster, key, reservation) =
@@ -262,9 +250,10 @@ impl Supervisor {
             },
             &SocketBindings {
                 public_name: socket_names.public.clone(),
-                public_service: target.clone(),
+                public_service: ROUTER_SERVICE.into(),
                 operator_name: socket_names.operator.clone(),
-                operator_service: target,
+                operator_service: ROUTER_SERVICE.into(),
+                router: Some(&router),
             },
             &ClusterSettings {
                 bucket: bucket.clone(),
@@ -542,14 +531,10 @@ mod tests {
             Some(libc::ESRCH)
         );
 
-        let mut router = artifacts[1].clone();
-        router.module.as_mut().unwrap().content =
-            "export default { fetch() { return new Response('router'); } };".into();
         deployed.workers.push(
-            serde_json::from_value(json!({"artifact": router.id(), "router": true})).unwrap(),
+            serde_json::from_value(json!({"artifact": artifacts[1].id(), "router": true})).unwrap(),
         );
-        artifacts.push(router);
-        let routed = supervisor
+        let refused = supervisor
             .start_workerd_candidate(
                 &record,
                 &deployed,
@@ -558,17 +543,9 @@ mod tests {
                 &Default::default(),
             )
             .await
-            .unwrap_or_else(|error| panic!("{}", error.message()));
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            reqwest::get(format!("http://127.0.0.1:{}/hello.txt", routed.port))
-                .await?
-                .error_for_status()?
-                .text()
-                .await
-        })
-        .await;
-        routed.instance.kill().await.unwrap();
-        assert_eq!(response.unwrap().unwrap(), "router");
+            .err()
+            .expect("workerd refuses a staged router");
+        assert!(refused.message().contains("remove the router Artifact"));
     }
 
     #[tokio::test]

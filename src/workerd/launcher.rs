@@ -960,6 +960,7 @@ export class MovedCounter {
                 public_service: app.into(),
                 operator_name: "operator".into(),
                 operator_service: app.into(),
+                router: None,
             },
             &ClusterSettings {
                 bucket: format!("s3://{bucket}/{app}"),
