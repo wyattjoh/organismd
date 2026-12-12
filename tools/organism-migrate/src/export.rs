@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::database::{self, Fingerprint};
-use crate::{kv, r2};
+use crate::{kv, r2, workflow};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,12 +195,11 @@ pub(crate) async fn run(
                 }
             }
         }
-        // The pinned celld version stores Workflow status in the structured-clone
-        // __wf.meta value. Don't treat an undecoded ledger as terminal.
-        ensure!(
-            !(class == "__Workflow" || class.starts_with("__Workflow.")) || rows["_cf_KV"] == 0,
-            "cannot prove Workflow ledger is terminal; export refused"
-        );
+        if workflow::is_class(class) {
+            workflow::inspect(&output, &cell)
+                .await
+                .with_context(|| format!("Workflow cell {cell}"))?;
+        }
         manifest.cells.push(Cell {
             cell,
             file,

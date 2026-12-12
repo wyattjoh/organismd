@@ -9,6 +9,7 @@ mod lease;
 mod queue;
 mod r2;
 mod snapshot;
+mod workflow;
 mod snapshot_capnp {
     include!(concat!(env!("OUT_DIR"), "/snapshot_capnp.rs"));
 }

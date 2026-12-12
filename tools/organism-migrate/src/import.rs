@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::bucket::{self, Bucket};
 use crate::export::{self, Manifest};
-use crate::{database, kv, lease, queue, r2, snapshot};
+use crate::{database, kv, lease, queue, r2, snapshot, workflow};
 
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_DB: u64 = 256 * 1024 * 1024;
@@ -180,6 +180,7 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         );
     }
     let mut used_blobs = BTreeSet::new();
+    let mut workflow_workers = BTreeMap::new();
     for (index, cell) in manifest.cells.iter().enumerate() {
         ensure!(
             cell.file == format!("{index:08}.sqlite"),
@@ -192,6 +193,7 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             Some(kv::CLASS) => database::Kind::Kv,
             Some("__D1Database") => database::Kind::D1,
             Some(queue::CLASS) => database::Kind::Queue,
+            Some(class) if workflow::is_class(class) => database::Kind::Workflow,
             _ => database::Kind::Object,
         };
         let bundled_kv = kind == database::Kind::Kv;
@@ -221,6 +223,13 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             "current legacy replica differs from the Export"
         );
         fs::remove_file(restored)?;
+        let terminal_workflow = if kind == database::Kind::Workflow {
+            workflow::inspect(&db, &cell.cell)
+                .await
+                .with_context(|| format!("Workflow cell {}", cell.cell))?
+        } else {
+            None
+        };
         let name = database::convert(&db, &cell.cell, kind)?;
         if let Some(name) = &name {
             let key = Sha256::digest(namespace.as_bytes());
@@ -313,6 +322,23 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             db = target;
             namespace = queue::TARGET_NAMESPACE.to_owned();
             id = named_id(&namespace, &format!("{name}#0"));
+        } else if kind == database::Kind::Workflow {
+            let Some(terminal) = terminal_workflow else {
+                // celld leaves an empty cell after deletion or expiry, with
+                // no Workflow instance to publish at the sealed boundary.
+                fs::remove_file(db)?;
+                continue;
+            };
+            let worker = workflow_workers
+                .entry(terminal.workflow.clone())
+                .or_insert_with(|| namespace.clone());
+            ensure!(
+                *worker == namespace,
+                "duplicate legacy Workflow name across Workers"
+            );
+            namespace = format!("miniflare-workflows-{}", terminal.workflow);
+            id = named_id(&namespace, &terminal.id);
+            workflow::target(&db, terminal)?;
         }
         let prefix = Key::from(format!(
             "{}/v1/do/{}/{}",
@@ -434,6 +460,7 @@ fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &
         .context("invalid celld cell coordinates")?;
     ensure!(
         matches!(class, kv::CLASS | "__D1Database" | queue::CLASS)
+            || workflow::is_class(class)
             || (!class.is_empty() && !class.starts_with("__") && !class.contains('/')),
         "bundled or unsupported celld class; conversion is not implemented"
     );
@@ -454,6 +481,16 @@ fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &
         kv::CLASS => vec![kv::SOURCE_NAMESPACE.to_owned()],
         "__D1Database" => vec!["cells:v1:d1:__D1Database".to_owned()],
         queue::CLASS => vec![queue::SOURCE_NAMESPACE.to_owned()],
+        class if let Some(script) = workflow::hosting_script(class) => {
+            ensure!(
+                !script.is_empty()
+                    && script
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "invalid legacy Workflow Worker name"
+            );
+            vec![format!("cells:v1:{}:{script}:{class}", script.len())]
+        }
         _ => scripts
             .iter()
             .map(|s| format!("cells:v1:{}:{s}:{class}", s.len()))

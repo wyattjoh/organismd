@@ -38,8 +38,8 @@ source objects available for server-side copy. A partial publication without
 a manifest is not usable.
 
 Export refuses facets, legacy TEXT values in celld's internal storage KV
-(reporting the count, not the values), unsafe decoded R2 keys, and nonempty
-Workflow ledgers (no terminal-status decoder yet). Pending alarms are
+(reporting the count, not the values), unsafe decoded R2 keys, and any
+non-terminal Workflow ledger. Drain Workflows before sealing celld. Pending alarms are
 preserved in the SQLite images; no workerd alarm index is written.
 
 ## Offline object snapshots
@@ -79,8 +79,8 @@ which advances ownership and can change the destination.
 
 The converter keeps user SQL and opaque Durable Object KV blobs, changing
 only the internal storage schema. It validates stored actor names against
-preserved IDs. It refuses pending application alarms/wakes, facets,
-Workflows, cron, and unsupported encodings.
+preserved IDs. It refuses pending application alarms/wakes, facets, cron,
+and unsupported encodings.
 
 Bundled KV maps celld's authenticated shard `namespace/0` to workerd's
 `organism:kv` actor for `namespace`. Values, metadata, and absolute expiration
@@ -113,6 +113,28 @@ production activation needs the workerd alarm index seeded for shard #0. The
 fixture uses a workerd producer's non-enqueuing `metrics()` call with a one-shard
 consumer configuration to wake exactly that shard, not a substitute for the
 production alarm-adoption step.
+
+Bundled Workflows convert only celld's `complete`, `errored`, and `terminated`
+ledgers. A missing ledger with residual tasks is refused; an empty cell after
+instance deletion or expiry does not get a snapshot. Import authenticates
+celld's `<workflow>/<instance-id>` name under its legacy Worker namespace,
+then derives the target actor from the **unchanged public instance ID** under
+`miniflare-workflows-<workflow>`. Keep that Workflow name in the target App
+Config. Populated legacy Workflows of the same name on different Workers
+cannot share this target namespace and are refused.
+
+Workflow conversion needs Node.js 24 on `PATH` for its V8 wire-v15 codec. The
+converter runs the codec locally with no Bucket credentials. Params, output,
+errors, retained step values and errors, and event payloads keep their
+structured-clone types rather than passing through JSON. The 64 MiB codec
+input limit is per Workflow cell. Workerd gets a terminal instance and
+ordered subscription summaries from celld's step ledger, not an invented
+attempt/status timeline: celld does not retain per-step wall times or exact
+attempt history on settled steps. The summaries use the recorded terminal
+time; the original creation, terminal, event, and expiry times are preserved.
+The legacy retention alarm is not copied. Workerd enforces expiry and arms
+retention on access; idle terminal instances are not proactively cleaned up
+by this import alone. No live celld task is restarted by the import.
 
 ## Offline R2 copy
 

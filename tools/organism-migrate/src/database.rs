@@ -99,6 +99,7 @@ pub(crate) enum Kind {
     Kv,
     D1,
     Queue,
+    Workflow,
 }
 
 /// Rewrite only celld's internal tables; leave application SQL, rowids, and
@@ -113,7 +114,7 @@ pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Option<Str
         let app_schema = |db: &Connection| -> rusqlite::Result<Vec<(String, Option<String>)>> {
             db.prepare("SELECT name, sql FROM sqlite_schema WHERE lower(substr(tbl_name,1,4)) <> '_cf_'
                 AND (NOT ?1 OR tbl_name NOT IN ('_litestream_seq','_litestream_lock')) ORDER BY name COLLATE BINARY")?
-                .query_map([kind == Kind::D1], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map([matches!(kind, Kind::D1 | Kind::Workflow)], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect()
         };
         let schema = app_schema(&tx)?;
@@ -143,17 +144,18 @@ pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Option<Str
         let facets: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_FACETS)", [], |row| row.get(0))?;
         ensure!(!facets, "facets are not supported");
         let alarm: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_ALARM)", [], |row| row.get(0))?;
-        if kind != Kind::Object {
+        if matches!(kind, Kind::Kv | Kind::D1 | Kind::Queue) {
             let kv: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_KV)", [], |row| row.get(0))?;
             ensure!(!kv, "unexpected bundled actor internal KV state");
         }
-        if matches!(kind, Kind::Kv | Kind::Queue) {
+        if matches!(kind, Kind::Kv | Kind::Queue | Kind::Workflow) {
             // KV alarms reclaimed space; Queue alarms are broker wakeups.
-            // Rows carry their deadlines, not the legacy scheduler's time.
+            // Workflow alarms are validated against terminal retention before
+            // conversion. None of these use the legacy alarm in workerd.
             let unexpected: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM _cf_ALARM WHERE scope IS NOT ?1 OR typeof(at_ms) <> 'integer'
                     OR (?2 AND (retry IS NOT 0 OR counted_retry IS NOT 0)))",
-                rusqlite::params![scope, kind == Kind::Queue], |row| row.get(0),
+                rusqlite::params![scope, matches!(kind, Kind::Queue | Kind::Workflow)], |row| row.get(0),
             )?;
             ensure!(!unexpected, "unexpected bundled actor alarm state");
         } else {
@@ -185,7 +187,7 @@ pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Option<Str
              DROP TABLE _cf_FACETS;
              DROP TABLE IF EXISTS _cf_WAKE;",
         )?;
-        if kind == Kind::D1 {
+        if matches!(kind, Kind::D1 | Kind::Workflow) {
             // The celld SQL authorizer reserves these LTX operational tables.
             tx.execute_batch("DROP TABLE IF EXISTS _litestream_seq; DROP TABLE IF EXISTS _litestream_lock;")?;
         }

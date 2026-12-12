@@ -15,6 +15,8 @@ use tokio::time::{sleep, timeout};
 
 #[path = "support/owner_put.rs"]
 mod owner_put;
+#[path = "support/workflow.rs"]
+mod workflow;
 
 const ENDPOINT: &str = "http://127.0.0.1:31660";
 const ACCESS: &str = "migration-fixture";
@@ -71,6 +73,7 @@ fn cli(bucket: &str, dir: &Path) -> Command {
 #[tokio::test]
 #[ignore = "requires pinned celld and SeaweedFS, plus free local migration ports"]
 async fn exports_sealed_celld_cells_and_imports_supported_snapshots() {
+    fixture(Case::WorkflowPending).await;
     fixture(Case::Alarm).await;
     fixture(Case::QueueState).await;
     fixture(Case::RoundTrip).await;
@@ -81,6 +84,7 @@ enum Case {
     Alarm,
     QueueState,
     RoundTrip,
+    WorkflowPending,
 }
 
 async fn fixture(case: Case) {
@@ -189,6 +193,7 @@ async fn fixture(case: Case) {
                     {"queue":"fixture-letters-in", "max_batch_size":1, "max_retries":0, "dead_letter_queue":"fixture-queue"},
                 ],
             }) } else { json!({"producers": [{"binding":"QUEUE", "queue":"fixture-queue"}]}) },
+            "workflows": [{"binding":"FLOW","name":"fixture-flow","class_name":"Flow"}],
             "migrations": [{"tag":"v1","new_sqlite_classes":["Fixture"]}]
         })
         .to_string(),
@@ -217,6 +222,7 @@ export default {
   },
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
+    if (path.startsWith('/flow/')) return sourceFlow(path, env);
     if (path.startsWith('/queue-state/')) {
       const value = path.split('/').pop();
       const queue = value === 'dead' ? env.LETTERS : env.QUEUE;
@@ -260,7 +266,7 @@ export default {
     return new Response(new URL(req.url).pathname === '/unique' ? id.toString() : 'written');
   }
 };
-"#.replace("/* alarm fixture */", if alarm { "await this.state.storage.setAlarm(Date.now() + 600000);" } else { "" }) + D1_READ).unwrap();
+"#.replace("/* alarm fixture */", if alarm { "await this.state.storage.setAlarm(Date.now() + 600000);" } else { "" }) + D1_READ + workflow::CLASS + workflow::SOURCE).unwrap();
     let prefix = format!("{bucket}/{APP}");
     assert!(
         output(command(&celld).current_dir(root).args([
@@ -341,6 +347,9 @@ export default {
     let unique = if case == Case::QueueState {
         queue_states(root, &celld, &prefix).await;
         None
+    } else if case == Case::WorkflowPending {
+        workflow::create_pending().await;
+        None
     } else if alarm {
         None
     } else {
@@ -406,6 +415,11 @@ export default {
             serde_json::to_vec(&rows).unwrap(),
         )
         .unwrap();
+        fs::write(
+            root.join("legacy-workflows.json"),
+            workflow::create_terminal().await.to_string(),
+        )
+        .unwrap();
         Some(String::from_utf8(response.stdout).unwrap())
     };
 
@@ -458,6 +472,17 @@ export default {
         r2_inventory(root, &store, &bucket).await;
     }
     let sealed = output(&mut cli(&bucket, &export)).await;
+    if case == Case::WorkflowPending {
+        assert!(!sealed.status.success());
+        assert!(
+            String::from_utf8_lossy(&sealed.stderr).contains("non-terminal Workflow (waiting)"),
+            "{sealed:?}"
+        );
+        assert!(!export.exists());
+        assert!(store.get(&"_organism/lease.json".into()).await.is_err());
+        weed.kill().await.unwrap();
+        return;
+    }
     assert!(
         sealed.status.success(),
         "{}",
@@ -501,7 +526,7 @@ export default {
         weed.kill().await.unwrap();
         return;
     }
-    assert_eq!(cells.len(), if alarm { 1 } else { 5 });
+    assert_eq!(cells.len(), if alarm { 1 } else { 9 });
     if !alarm {
         let blobs = manifest["kv_blobs"].as_array().unwrap();
         assert_eq!(blobs.len(), 1);
@@ -949,10 +974,14 @@ async fn import_round_trip(
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(expected.len(), 10);
+    assert_eq!(expected.len(), 16);
     // These namespace components come from workerd's cluster hash for the
-    // configured D1 and Queues unique keys. Verify both converted snapshots.
-    for namespace in ["fxgD4ldA2KgH0CAMzGduuA", "Iv2JiIrKge5U5qtG0Q0UFQ"] {
+    // configured D1, Queue and Workflow unique keys. Verify each conversion.
+    for namespace in [
+        "fxgD4ldA2KgH0CAMzGduuA",
+        "Iv2JiIrKge5U5qtG0Q0UFQ",
+        "zy6b4gMKWPBl57ofqs8S1g",
+    ] {
         let prefix = format!("{APP}/v1/do/{namespace}/");
         let key = &expected
             .iter()
@@ -1153,7 +1182,9 @@ export default { queue(batch) {
     received.push({queue: batch.queue, id, timestamp: +timestamp, attempts, bodyType: body.constructor.name, body: binary ? [...body] : body, delivered: Date.now()});
   }
 }, fetch(req, env) {
-  const actor = new URL(req.url).pathname.slice(1);
+  const path = new URL(req.url).pathname;
+  if (path.startsWith('/flow/')) return targetFlow(path, env);
+  const actor = path.slice(1);
   if (actor === 'messages') return Response.json(received);
   if (actor === 'wake-queue') return env.QUEUE.metrics().then(v => Response.json(v));
   if (actor === 'd1') return readD1(env.DB).then(v => Response.json(v));
@@ -1175,13 +1206,21 @@ export default { queue(batch) {
   const id = actor ? env.OBJECT.idFromString(actor) : env.OBJECT.idFromName('fixture');
   return env.OBJECT.get(id).fetch(req);
 } };
-"#.to_owned() + D1_READ,
+"#.to_owned() + D1_READ + workflow::CLASS + workflow::SOURCE + workflow::TARGET,
     )
     .unwrap();
     fs::create_dir(root.join("workerd-queues")).unwrap();
     fs::write(
         root.join("queues.js"),
         include_str!("../../../.claude/references/workerd/src/workerd/server/queues/queues.js"),
+    )
+    .unwrap();
+    fs::create_dir(root.join("workerd-workflows")).unwrap();
+    fs::write(
+        root.join("workflows.js"),
+        include_str!(
+            "../../../.claude/references/workerd/src/workerd/server/workflows/workflows.js"
+        ),
     )
     .unwrap();
     fs::create_dir(root.join("workerd-d1")).unwrap();
@@ -1201,6 +1240,7 @@ export default { queue(batch) {
         include_str!("../../../src/workerd/config/r2.js"),
     )
     .unwrap();
+    let flow_binding = r#"(name = "workflows", entrypoint = "WorkflowBinding", props = (json = "{\"workflow\":\"fixture-flow\"}"))"#;
     fs::write(root.join("workerd.capnp"), format!(r#"
 using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
@@ -1208,7 +1248,10 @@ const config :Workerd.Config = (
     (name = "main", worker = (
       modules = [(name = "read.js", esModule = embed "read.js")],
       compatibilityDate = "2026-09-01",
+      workflowsEngine = (actorClass = (name = "workflows", entrypoint = "Engine"), workflows = [
+        (className = "Flow", name = "fixture-flow", bindingService = {flow_binding})]),
       bindings = [(name = "OBJECT", durableObjectNamespace = "Fixture"),
+        (name = "FLOW", wrapped = (moduleName = "cloudflare-internal:workflows-api", innerBindings = [(name = "fetcher", service = {flow_binding})])),
         (name = "DB", wrapped = (moduleName = "cloudflare-internal:d1-api", innerBindings = [
           (name = "fetcher", service = (name = "d1", props = (json = "{{\"database\":\"42b388b0-b68a-4d63-a885-d32437dd4494\"}}")))
         ])),
@@ -1219,6 +1262,13 @@ const config :Workerd.Config = (
       durableObjectStorage = (localDisk = "disk")
     )),
     (name = "disk", disk = (path = "workerd-disk", writable = true)),
+    (name = "workflows", worker = (
+      modules = [(name = "workflows.js", esModule = embed "workflows.js")], compatibilityDate = "2026-11-17",
+      compatibilityFlags = ["service_binding_extra_handlers"],
+      bindings = [(name = "workflow:fixture-flow", durableObjectNamespace = (className = "miniflare-workflows-fixture-flow", serviceName = "main"))],
+      durableObjectStorage = (localDisk = "workflow-disk")
+    )),
+    (name = "workflow-disk", disk = (path = "workerd-workflows", writable = true)),
     (name = "d1", worker = (
       modules = [(name = "d1.js", esModule = embed "d1.js")], compatibilityDate = "2026-11-17",
       bindings = [(name = "DATABASE", durableObjectNamespace = "D1Database")],
@@ -1313,6 +1363,7 @@ const config :Workerd.Config = (
             json!({"row":"fixture row", "count":42, "bytes":[1,2,3]})
         );
     }
+    workflow::check_target(root).await;
     let messages = "http://127.0.0.1:30564/messages";
     assert_eq!(curl(messages).await.stdout, b"[]");
     // The alarm-index stage is separate. This fixture has one shard; a real
