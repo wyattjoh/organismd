@@ -6,6 +6,7 @@ use anyhow::{Context as _, Result, ensure};
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode, PutOptions, UpdateVersion};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
 use crate::{bucket, lease};
@@ -43,7 +44,7 @@ struct Legacy {
     #[serde(rename = "migrationError")]
     _migration_error: Option<String>,
     #[serde(default, rename = "nonce")]
-    _nonce: String,
+    nonce: String,
 }
 
 // Validate the celld-era Registry wire shape without turning the old
@@ -282,6 +283,7 @@ pub struct Plan {
     active: Stored,
     backup: Option<Stored>,
     stub: Vec<u8>,
+    rollback_nonce_prefix: Option<String>,
 }
 
 impl Plan {
@@ -290,11 +292,21 @@ impl Plan {
         app: &str,
         legacy_hash: &str,
         manifest_hash: &str,
+        rollback: bool,
     ) -> Result<Self> {
         let key = active_key(app);
         let backup_key = Path::from(format!("_organism/celld-backup/apps/{app}.json"));
         let active = active(store, &key).await?;
         let backup = read(store, &backup_key).await?;
+        if rollback {
+            let backup = backup
+                .as_ref()
+                .context("legacy Registry backup is missing")?;
+            ensure!(
+                active.version.version.is_none() && backup.version.version.is_none(),
+                "rollback requires unversioned Registry objects with conditional PUT"
+            );
+        }
         let bytes = if let Some(backup) = &backup {
             ensure!(
                 digest(&backup.bytes) == legacy_hash,
@@ -322,16 +334,25 @@ impl Plan {
             // is not a Version and will be replaced by the daemon's next CAS.
             nonce: format!("celld-migrate-v1:{manifest_hash}"),
         })?;
-        ensure!(
-            active.bytes == *bytes || (backup.is_some() && active.bytes == stub),
-            "live Registry record conflicts with the checked legacy record and intended workerd stub"
-        );
+        let rollback_nonce_prefix = rollback.then(|| format!("celld-rollback-v1:{manifest_hash}:"));
+        if let Some(prefix) = &rollback_nonce_prefix {
+            ensure!(
+                active.bytes == stub || restored(&active.bytes, bytes, app, prefix)?,
+                "rollback requires the exact idle workerd Registry stub or its completed restore; live Registry record conflicts"
+            );
+        } else {
+            ensure!(
+                active.bytes == *bytes || (backup.is_some() && active.bytes == stub),
+                "live Registry record conflicts with the checked legacy record and intended workerd stub"
+            );
+        }
         Ok(Self {
             key,
             backup_key,
             active,
             backup,
             stub,
+            rollback_nonce_prefix,
         })
     }
 
@@ -346,6 +367,62 @@ impl Plan {
         );
         let backup = read(store, &self.backup_key).await?;
         ensure!(backup == self.backup, "legacy Registry backup changed");
+        Ok(())
+    }
+
+    pub fn report_rollback_preview(&self) {
+        if self.published() {
+            println!(
+                "dry run: would restore {} from {} with a fresh nonce; no data or backup objects would change",
+                self.key, self.backup_key
+            );
+        } else {
+            println!("dry run: {} already restored; no changes", self.key);
+        }
+    }
+
+    pub async fn rollback(&self, store: &dyn ObjectStore, lease: &lease::Lease) -> Result<()> {
+        let prefix = self
+            .rollback_nonce_prefix
+            .as_ref()
+            .context("missing rollback plan")?;
+        let backup = self.backup.as_ref().context("missing rollback backup")?;
+        self.check(store).await?;
+        if !self.published() {
+            println!("{} already restored; no Registry changes", self.key);
+            return Ok(());
+        }
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|_| anyhow::anyhow!("generate a Registry restore nonce"))?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let body = with_nonce(&backup.bytes, &format!("{prefix}{suffix}"))?;
+        // An exact copy would revive the legacy ETag and could admit an old
+        // conditional write. A retry never CASes from a newly read predecessor.
+        lease.check()?;
+        put(
+            store,
+            &self.key,
+            &body,
+            PutMode::Update(self.active.version.clone()),
+        )
+        .await;
+        let written = active(store, &self.key).await?;
+        ensure!(
+            written.bytes == body,
+            "legacy Registry restore CAS was not confirmed"
+        );
+        ensure!(
+            read(store, &self.backup_key).await?.as_ref() == Some(backup),
+            "legacy Registry backup changed"
+        );
+        lease.check()?;
+        println!(
+            "restored legacy Registry {} SHA-256 {} {:?}; backup and both data layouts retained",
+            self.key,
+            digest(&written.bytes),
+            written.version
+        );
         Ok(())
     }
 
@@ -411,6 +488,30 @@ impl Plan {
             backup.version
         );
     }
+}
+
+fn with_nonce(bytes: &[u8], nonce: &str) -> Result<Vec<u8>> {
+    // Keep values (including nested deployment metadata) as JSON fragments;
+    // only the top-level envelope and the nonce are serialized anew.
+    let mut record: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(bytes)?;
+    record.insert(
+        "nonce".into(),
+        RawValue::from_string(serde_json::to_string(nonce)?)?,
+    );
+    Ok(serde_json::to_vec(&record)?)
+}
+
+fn restored(active: &[u8], backup: &[u8], app: &str, prefix: &str) -> Result<bool> {
+    let Ok(record) = legacy(active, app) else {
+        return Ok(false);
+    };
+    let valid_nonce = record.nonce.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    });
+    Ok(valid_nonce && active == with_nonce(backup, &record.nonce)?)
 }
 
 async fn put(store: &dyn ObjectStore, key: &Path, bytes: &[u8], mode: PutMode) {

@@ -114,7 +114,14 @@ impl Owner {
     }
 }
 
-pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
+#[derive(Clone, Copy)]
+pub enum Operation {
+    Import(u64),
+    Verify,
+    Rollback(Option<u64>),
+}
+
+pub async fn run(input: Input, operation: Operation) -> Result<()> {
     let store = export::connect(
         input.endpoint.clone(),
         &input.bucket,
@@ -178,16 +185,24 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         &input.app,
         &manifest.registry_sha256,
         &input.manifest_sha256,
+        matches!(operation, Operation::Rollback(_)),
     )
     .await?;
     let source = export::source(store.as_ref(), &input.app).await?;
+    if matches!(operation, Operation::Rollback(_)) {
+        let receipts = format!("{}/r2-multipart/", input.app);
+        ensure!(
+            !source.keys().any(|key| key.as_ref().starts_with(&receipts)),
+            "workerd R2 multipart state is present; rollback refused"
+        );
+    }
     let r2_prefix = r2::source_prefix(&input.app);
     let source_r2 = manifest.r2_objects.as_deref().unwrap_or_default();
     let has_r2 = !source_r2.is_empty()
         || source
             .keys()
             .any(|key| key.as_ref().starts_with(&r2_prefix));
-    let copier = if has_r2 && lease_ttl.is_some() && !registry.published() {
+    let copier = if has_r2 && matches!(operation, Operation::Import(_)) && !registry.published() {
         ensure!(
             input.r2_seaweedfs_single_gateway,
             "R2 publication requires --r2-seaweedfs-single-gateway and a verified SeaweedFS 4.53 single gateway"
@@ -412,6 +427,11 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
     export::check_source(store.as_ref(), &input.app, &source, false).await?;
     registry.check(store.as_ref()).await?;
 
+    let lease_ttl = match operation {
+        Operation::Verify => None,
+        Operation::Import(ttl) => Some(ttl),
+        Operation::Rollback(ttl) => ttl,
+    };
     match lease_ttl {
         None => {
             verify_all(store.as_ref(), &input.app, &objects).await?;
@@ -420,13 +440,18 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
                 source_r2 == r2::inventory(store.as_ref(), &input.app, &source).await?,
                 "legacy R2 inventory checksum changed"
             );
-            export::check_source(store.as_ref(), &input.app, &source, false).await?;
+            let rollback = matches!(operation, Operation::Rollback(_));
+            export::check_source(store.as_ref(), &input.app, &source, rollback).await?;
             registry.check(store.as_ref()).await?;
-            ensure!(
-                registry.published(),
-                "verified data but workerd Registry stub is not published"
-            );
-            registry.report_existing();
+            if rollback {
+                registry.report_rollback_preview();
+            } else {
+                ensure!(
+                    registry.published(),
+                    "verified data but workerd Registry stub is not published"
+                );
+                registry.report_existing();
+            }
         }
         Some(ttl) => {
             let lease = lease::Lease::acquire(
@@ -437,9 +462,10 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             .await?;
             let renewal = lease.spawn_renewal();
             let result = lease::guard(&lease.fence(), async {
-                export::check_source(store.as_ref(), &input.app, &source, false).await?;
+                let rollback = matches!(operation, Operation::Rollback(_));
+                export::check_source(store.as_ref(), &input.app, &source, rollback).await?;
                 registry.check(store.as_ref()).await?;
-                if registry.published() {
+                if rollback || registry.published() {
                     // A published stub is a completed cut. Do not repair data
                     // that may have changed during a subsequent activation.
                     verify_all(store.as_ref(), &input.app, &objects).await?;
@@ -459,8 +485,13 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
                     source_r2 == r2::inventory(store.as_ref(), &input.app, &source).await?,
                     "legacy R2 inventory checksum changed"
                 );
-                export::check_source(store.as_ref(), &input.app, &source, false).await?;
-                registry.publish(store.as_ref(), &lease).await?;
+                export::check_source(store.as_ref(), &input.app, &source, rollback).await?;
+                if rollback {
+                    registry.rollback(store.as_ref(), &lease).await?;
+                    export::check_source(store.as_ref(), &input.app, &source, true).await?;
+                } else {
+                    registry.publish(store.as_ref(), &lease).await?;
+                }
                 lease.check()
             })
             .await;

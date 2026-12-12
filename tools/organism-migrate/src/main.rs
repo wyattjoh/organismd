@@ -52,6 +52,20 @@ enum Command {
     },
     /// Read back offline data and the Registry handoff without writing.
     Verify(import::Input),
+    /// Preview restoring the legacy Registry before workerd activation.
+    Rollback {
+        #[command(flatten)]
+        input: import::Input,
+        /// Apply the restore instead of doing a read-only preview.
+        #[arg(long, requires = "stopped_and_sealed")]
+        confirm: bool,
+        /// Attest all writers are stopped, celld is sealed, and the App never ran on workerd.
+        #[arg(long)]
+        stopped_and_sealed: bool,
+        /// Match the stopped Organism's configured Bucket lease TTL.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(3..=86400))]
+        lease_ttl_seconds: u64,
+    },
 }
 
 #[tokio::main]
@@ -79,8 +93,20 @@ async fn main() -> std::process::ExitCode {
         Command::Import {
             input,
             lease_ttl_seconds,
-        } => migrate(input, Some(lease_ttl_seconds)).await,
-        Command::Verify(input) => migrate(input, None).await,
+        } => migrate(input, import::Operation::Import(lease_ttl_seconds)).await,
+        Command::Verify(input) => migrate(input, import::Operation::Verify).await,
+        Command::Rollback {
+            input,
+            confirm,
+            stopped_and_sealed: _,
+            lease_ttl_seconds,
+        } => {
+            migrate(
+                input,
+                import::Operation::Rollback(confirm.then_some(lease_ttl_seconds)),
+            )
+            .await
+        }
     };
     if let Err(error) = result {
         eprintln!("organism-migrate: {error:#}");
@@ -89,8 +115,8 @@ async fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-async fn migrate(input: import::Input, ttl: Option<u64>) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(30 * 60), import::run(input, ttl))
+async fn migrate(input: import::Input, operation: import::Operation) -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30 * 60), import::run(input, operation))
         .await
         .map_err(|_| anyhow::anyhow!("offline migration timed out; do not start the App; retry after any Bucket lease has expired"))?
 }

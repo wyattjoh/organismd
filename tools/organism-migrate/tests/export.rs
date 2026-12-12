@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use celld_ltx::object_store::aws::AmazonS3Builder;
 use celld_ltx::object_store::{Attribute, ObjectStore as _, path::Path as Key};
+use futures::TryStreamExt as _;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -904,7 +905,7 @@ async fn registry_cas(
         legacy
     );
     // Out-of-band fixture reset, not the rollback protocol.
-    store.put(&registry, legacy.into()).await.unwrap();
+    store.put(&registry, legacy.clone().into()).await.unwrap();
     sleep(Duration::from_secs(4)).await;
     let relay = Relay::start_update(live_path, Fault::LoseResponse, &etag).await;
     succeeded(via_relay()).await;
@@ -916,7 +917,134 @@ async fn registry_cas(
     assert_eq!(store.head(&backup).await.unwrap(), backup_meta);
     if let Some(binary) = std::env::var_os("ORGANISM_MIGRATE_TEST_ORGANISMCTL") {
         idle_daemon(root, &binary, bucket).await;
+        sleep(Duration::from_secs(4)).await;
     }
+    let active_meta = store.head(&registry).await.unwrap();
+    let lease = Key::from("_organism/lease.json");
+    let lease_meta = store.head(&lease).await.unwrap();
+    let preview = output(&mut migrate("rollback", bucket, export, hash)).await;
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("would restore"));
+    assert_eq!(store.head(&registry).await.unwrap(), active_meta);
+    assert_eq!(store.head(&backup).await.unwrap(), backup_meta);
+    assert_eq!(store.head(&lease).await.unwrap(), lease_meta);
+
+    let apply = |endpoint| {
+        let mut cmd = migrate_at("rollback", bucket, export, hash, endpoint);
+        cmd.args([
+            "--confirm",
+            "--stopped-and-sealed",
+            "--lease-ttl-seconds",
+            "3",
+        ]);
+        cmd
+    };
+    let mut no_seal = migrate("rollback", bucket, export, hash);
+    no_seal.arg("--confirm");
+    denied(no_seal, "--stopped-and-sealed").await;
+    let stub = store.get(&registry).await.unwrap().bytes().await.unwrap();
+    let unrelated = Key::from(format!("{APP}-unrelated/v1/do/sentinel"));
+    store.put(&unrelated, "unrelated".into()).await.unwrap();
+    // All faults below are deliberate writes to this disposable Bucket.
+    assert_eq!(
+        store.get(&backup).await.unwrap().bytes().await.unwrap(),
+        legacy
+    );
+    store.delete(&backup).await.unwrap();
+    denied(apply(ENDPOINT), "legacy Registry backup is missing").await;
+    store
+        .put(&backup, "synthetic wrong backup".into())
+        .await
+        .unwrap();
+    denied(apply(ENDPOINT), "legacy Registry backup checksum mismatch").await;
+    store.put(&backup, legacy.clone().into()).await.unwrap();
+    denied(
+        migrate("rollback", bucket, export, &"0".repeat(64)),
+        "manifest checksum mismatch",
+    )
+    .await;
+    let newer = Key::from(format!("{APP}/v1/nodes/other.json"));
+    store
+        .put(&newer, "synthetic workerd run marker".into())
+        .await
+        .unwrap();
+    denied(
+        apply(ENDPOINT),
+        "unexpected or unversioned workerd destination object",
+    )
+    .await;
+    assert_eq!(
+        store.get(&newer).await.unwrap().bytes().await.unwrap(),
+        "synthetic workerd run marker"
+    );
+    store.delete(&newer).await.unwrap();
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(store.head(&registry).await.unwrap(), active_meta);
+
+    let live_path = format!("{bucket}/{registry}");
+    let stub_etag = active_meta.e_tag.as_deref().unwrap();
+    let relay = Relay::start_update(live_path.clone(), Fault::CompetingOwner, stub_etag).await;
+    tokio::join!(
+        denied(apply(owner_put::ENDPOINT), "restore CAS was not confirmed"),
+        async {
+            relay.wait_until_paused().await;
+            store.put(&registry, rival.into()).await.unwrap();
+            relay.resume();
+        }
+    );
+    relay.assert_intercepted();
+    drop(relay);
+    assert_eq!(
+        store.get(&registry).await.unwrap().bytes().await.unwrap(),
+        rival
+    );
+    denied(apply(ENDPOINT), "live Registry record conflicts").await;
+    store.put(&registry, stub.into()).await.unwrap();
+    sleep(Duration::from_secs(4)).await;
+
+    let preserved = || async {
+        store
+            .list(None)
+            .try_filter(|meta| {
+                std::future::ready(meta.location != lease && meta.location != registry)
+            })
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+    };
+    let before = preserved().await;
+    let relay = Relay::start_update(live_path, Fault::LoseResponse, stub_etag).await;
+    succeeded(apply(owner_put::ENDPOINT)).await;
+    relay.assert_intercepted();
+    drop(relay);
+    let restored_meta = store.head(&registry).await.unwrap();
+    assert_ne!(restored_meta.e_tag.as_deref(), Some(stub_etag));
+    assert_ne!(restored_meta.e_tag.as_ref(), Some(&etag));
+    let mut restored: Value =
+        serde_json::from_slice(&store.get(&registry).await.unwrap().bytes().await.unwrap())
+            .unwrap();
+    let mut original: Value = serde_json::from_slice(&legacy).unwrap();
+    let nonce = restored.as_object_mut().unwrap().remove("nonce").unwrap();
+    assert!(
+        nonce
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("celld-rollback-v1:{hash}:"))
+    );
+    original.as_object_mut().unwrap().remove("nonce");
+    assert_eq!(restored, original);
+    succeeded(apply(ENDPOINT)).await;
+    assert_eq!(store.head(&registry).await.unwrap(), restored_meta);
+    assert_eq!(before, preserved().await);
+    assert_eq!(
+        store.get(&backup).await.unwrap().bytes().await.unwrap(),
+        legacy
+    );
+    denied(
+        migrate("import", bucket, export, hash),
+        "live Registry record conflicts",
+    )
+    .await;
 }
 
 async fn idle_daemon(root: &Path, binary: &std::ffi::OsStr, bucket: &str) {

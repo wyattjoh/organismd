@@ -195,9 +195,49 @@ matching immutable backup. A successful `import` or `verify` prints the
 keys, SHA-256 digests and storage versions to retain with the Export.
 
 The legacy layouts and Artifacts stay untouched. Stage workerd deployment
-inputs from the settled Stack, not by replaying old Registry intents. No
-Artifact publication, Stack redeploy, rollback, or prune is performed here.
-Do not use this tool to cut over an actual App yet.
+inputs from the settled Stack, not by replaying old Registry intents. Neither
+Artifact publication nor Stack redeploy is part of this tool. Do not use it
+to cut over an actual App yet.
+
+## Offline rollback (before workerd activation only)
+
+`rollback` takes the same Export, independent manifest SHA-256, Bucket, App
+and hosting Worker arguments as `verify`. By default it only previews; it
+does not take the Bucket lease or write to the Bucket. Apply by adding both
+`--confirm` and `--stopped-and-sealed`, with the daemon's matching
+`--lease-ttl-seconds`. Keep organismd, both runtimes and every direct writer
+stopped from verification through completion. The flag is an operator
+attestation, not a process probe; the tool checks sealed celld logs, expired
+celld Node leases and the offline workerd layout. The Bucket lease fences
+cooperating daemon writers, not arbitrary S3 clients. Use a backend that
+enforces conditional PUT and unversioned Registry objects.
+
+Rollback requires the immutable legacy Registry backup to match the checked
+manifest and the live record to match the exact idle workerd stub. It also
+verifies legacy data and the imported workerd layout against the Export. A
+newer workerd Registry record or visible divergence (including workerd Node
+records or R2 multipart receipts) is grounds for refusal, not a new CAS
+predecessor. The only App mutation is one conditional PUT of the legacy
+Registry body, using the verified stub's ETag and a fresh nonce in the
+restored body to avoid reviving the legacy ETag. Readback confirms the write;
+a verified retry of the same restore is a no-op on the Registry. Keep the
+runtimes stopped after failure; inspect again after any held lease expires
+plus skew. Failure can mean the restore write reached the Bucket but could
+not be verified.
+
+This restores the celld Registry and keeps the pre-cutover data in place. It
+never deletes a key, restores an Artifact, rewinds Stack state, or replays
+workerd writes into celld. **Do not use it after starting workerd for this
+App.** Verification can detect divergence, not prove that workerd never ran
+or undo events it sent outside the Bucket. Restarting a legacy daemon and
+recovering after activation require a separate operational decision. Retain
+the Export, backup and both layouts. The restored record is not an accepted
+predecessor for re-importing the original Export.
+
+Prune is not implemented: the Export has logical replica images and an R2
+inventory, not a restorable, exact raw legacy object inventory and archive.
+Do not substitute a recursive Prefix delete, which can remove workerd or
+unrelated objects as well as the only copy of legacy data.
 
 ## Disposable fixture
 
