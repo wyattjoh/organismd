@@ -1022,65 +1022,60 @@ impl Supervisor {
         Ok(entry.logs.clone())
     }
 
-    /// Tells the tailnet node which Apps are live, so each, and only those,
-    /// has a service, which tags each App's service carries, and the port of
-    /// the App's Node it proxies to, and which Apps' deletes are running, so
-    /// their services drain. Called without the `apps` lock held.
+    /// Send Serve and Pingap the same acknowledged snapshot. Serialize the
+    /// snapshot and sends so no exit can lose its subsequent withdrawal.
     pub(crate) fn publish_services(&self) {
         let _publishing = self.publishing.lock().unwrap();
-        if self.bucket.fence().is_cancelled() {
+        if self.bucket.fence().is_cancelled() || (self.public.is_none() && self.tailscale.is_none())
+        {
             return;
         }
-        self.publish_routes();
-        let Some(tailscale) = &self.tailscale else {
-            return;
-        };
-        // An App whose delete is running drains: its Node may still be
-        // finishing requests Serve proxied to it.
-        let public = self.public.as_ref().map(|public| public.config());
-        let apps = (self.apps.lock().unwrap().values())
-            .filter(|entry| entry.can_publish())
-            .map(|entry| {
-                let service = AppService {
-                    services: entry.exposure(public).services,
-                    port: entry.public_port(),
-                    accept_access_cap: entry.deployed.as_ref().is_some_and(|commit| {
+        let public_config = self.public.as_ref().map(|public| public.config());
+        let mut routes = crate::public::Routes::new();
+        let mut services = crate::tailscale::Apps::new();
+        {
+            let apps = self.apps.lock().unwrap();
+            for (name, entry) in apps.iter().filter(|(_, entry)| entry.can_publish()) {
+                let exposure = entry.exposure(public_config);
+                let port = entry.public_port();
+                let draining = entry.deletion == Deletion::Active;
+                if !exposure.hostnames.is_empty() {
+                    routes.insert(
+                        name.clone(),
+                        Route {
+                            hostnames: exposure.hostnames,
+                            port,
+                            draining,
+                        },
+                    );
+                }
+                if self.tailscale.is_some() {
+                    let accept_access_cap = entry.deployed.as_ref().is_some_and(|commit| {
                         commit.workers.iter().any(|worker| {
                             worker
                                 .access
                                 .as_ref()
                                 .is_some_and(|access| access.requires_caps)
                         })
-                    }),
-                    draining: entry.deletion == Deletion::Active,
-                };
-                (entry.app.name.clone(), service)
-            })
-            .collect();
-        tailscale.set_services(apps);
-    }
-
-    /// Tells the public endpoint which Apps are live with a public hostname,
-    /// so each, and only those, has a route to its Node, and which Apps'
-    /// deletes are running, whose routes drain. Called with every
-    /// [`Self::publish_services`], without the `apps` lock held.
-    fn publish_routes(&self) {
-        let Some(public) = &self.public else {
-            return;
-        };
-        let routes = (self.apps.lock().unwrap().values())
-            .filter(|entry| entry.can_publish())
-            .filter_map(|entry| {
-                let hostnames = entry.exposure(Some(public.config())).hostnames;
-                let route = Route {
-                    hostnames,
-                    port: entry.public_port(),
-                    draining: entry.deletion == Deletion::Active,
-                };
-                (!route.hostnames.is_empty()).then(|| (entry.app.name.clone(), route))
-            })
-            .collect();
-        public.set_routes(routes);
+                    });
+                    services.insert(
+                        name.clone(),
+                        AppService {
+                            services: exposure.services,
+                            port,
+                            accept_access_cap,
+                            draining,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(public) = &self.public {
+            public.set_routes(routes);
+        }
+        if let Some(tailscale) = &self.tailscale {
+            tailscale.set_services(services);
+        }
     }
 
     /// Refuses an App named as the Organism's API Service: an App's name

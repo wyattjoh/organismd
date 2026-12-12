@@ -54,7 +54,9 @@ impl Supervisor {
             false
         };
         let same_block = old.as_ref().is_some_and(|node| node.running());
-        self.expose(name, &commit)?;
+        self.reserve_exposure(name, &commit)?;
+        let candidate_generation = next.generation;
+        let mut acknowledged = false;
         let result = async {
             self.live_entry(name, |entry| {
                 entry.logs.set_scripts(deployed_scripts(entry.deployed.iter().chain([&commit])));
@@ -71,6 +73,8 @@ impl Supervisor {
                     if stop_first && let Some(old) = &old {
                         old.retired.cancel();
                         old.stop().await;
+                        claimed().await?;
+                        self.live_entry(name, |_| self.refuse_while_closing())??;
                     }
                     Ok(())
                 },
@@ -98,6 +102,7 @@ impl Supervisor {
                 return Err(error);
             }
 
+            acknowledged = true;
             let installed = {
                 let mut apps = self.apps.lock().unwrap();
                 let entry = apps.get_mut(name).expect("Roll lock holds the App");
@@ -151,7 +156,10 @@ impl Supervisor {
                     entry.generation == fallback.generation
                         && old.as_ref().is_some_and(|old| old.retired.is_cancelled())
                 });
-            self.exposed(name);
+            self.release_exposure(name);
+            if !acknowledged {
+                self.remove_workerd_generation(name, candidate_generation);
+            }
             if restart {
                 // A refused candidate after stop-first must restore the last
                 // acknowledged Commit, not run its operations a second time.

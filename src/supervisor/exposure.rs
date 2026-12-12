@@ -75,21 +75,6 @@ impl Exposure {
         self.services.iter().map(|service| service.label.as_str())
     }
 
-    /// What both expose, each service with `self`'s tags: what stays
-    /// exposed while a Commit changing `self` to `other` deploys.
-    fn common(&self, other: &Self) -> Self {
-        Self {
-            services: (self.services.iter())
-                .filter(|service| other.labels().any(|other| other == service.label))
-                .cloned()
-                .collect(),
-            hostnames: (self.hostnames.iter())
-                .filter(|hostname| other.hostnames.contains(hostname))
-                .cloned()
-                .collect(),
-        }
-    }
-
     /// Everything either exposes: what an App holds, so no other App takes
     /// it, while a Commit changing `self` to `other` deploys.
     fn joined(&self, other: &Self) -> Self {
@@ -109,17 +94,9 @@ impl Exposure {
 }
 
 impl Entry {
-    /// How the App is exposed now: as its last Commit left it, less what a
-    /// Commit under way drops.
+    /// Publish only the acknowledged Commit's exposure.
     pub(super) fn exposure(&self, public: Option<&PublicConfig>) -> Exposure {
-        let current = Exposure::of(&self.app, self.deployed.as_ref(), public);
-        match &self.exposing {
-            Some(next) if self.runtime != Some(crate::registry::Runtime::Workerd) => {
-                current.common(next)
-            }
-            Some(_) => current,
-            None => current,
-        }
+        Exposure::of(&self.app, self.deployed.as_ref(), public)
     }
 
     /// What the App holds: how it is exposed, and what a Commit under way
@@ -134,7 +111,7 @@ impl Entry {
 }
 
 /// Checks the exposure of each Worker of `commit` and returns it with its service tags deduplicated and its hostnames
-/// normalized. Whether another App holds them is [`Supervisor::expose`]'s
+/// normalized. Whether another App holds them is [`Supervisor::reserve_exposure`]'s
 /// to check.
 pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {
     let mut hostnames = Vec::new();
@@ -173,40 +150,22 @@ pub(super) fn checked(mut commit: Deployed) -> Result<Deployed, Error> {
 }
 
 impl Supervisor {
-    /// Takes up `commit`, the App `name`'s Commit about to deploy: what it
-    /// drops stops being exposed now, and what it adds is held for the App
-    /// until [`Self::exposed`]. Refused when it adds a Service the
-    /// Organism's API Service or another App holds (409), a Service with
-    /// tags on an Organism without Tailscale (400), or a public hostname
-    /// without the `public` config or outside its domains (400) or one
-    /// another App holds (409), as an App's own settings are.
-    pub(super) fn expose(&self, name: &str, commit: &Deployed) -> Result<(), Error> {
+    /// Validate and reserve the incoming Commit's exposure without changing ingress.
+    pub(super) fn reserve_exposure(&self, name: &str, commit: &Deployed) -> Result<(), Error> {
         let public = self.public.as_ref().map(|public| public.config());
-        {
-            let mut apps = self.apps.lock().unwrap();
-            let entry = apps.get(name).ok_or_else(|| super::not_found(name))?;
-            let next = Exposure::of(&entry.app, Some(commit), public);
-            let current = Exposure::of(&entry.app, entry.deployed.as_ref(), public);
-            if next == current {
-                return Ok(());
-            }
+        let mut apps = self.apps.lock().unwrap();
+        let entry = super::live_in(&apps, name)?;
+        let next = Exposure::of(&entry.app, Some(commit), public);
+        if next != entry.exposure(public) {
             self.check_exposure(&apps, name, commit, &next)?;
             apps.get_mut(name).expect("tracked").exposing = Some(next);
         }
-        self.publish_services();
         Ok(())
     }
 
-    /// Lets go of what a Commit under way held for the App `name`, once it
-    /// deployed and its record holds it, or failed.
-    pub(super) fn exposed(&self, name: &str) {
-        let taken = {
-            let mut apps = self.apps.lock().unwrap();
-            let entry = apps.get_mut(name);
-            entry.and_then(|entry| entry.exposing.take()).is_some()
-        };
-        if taken {
-            self.publish_services();
+    pub(super) fn release_exposure(&self, name: &str) {
+        if let Some(entry) = self.apps.lock().unwrap().get_mut(name) {
+            entry.exposing = None;
         }
     }
 

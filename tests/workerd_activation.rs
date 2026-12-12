@@ -483,6 +483,56 @@ fn class_rename_stops_before_launch_restores_on_failure_and_preserves_sql() {
 }
 
 #[test]
+fn worker_service_rename_stops_the_old_instance_even_without_classes() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let id = daemon.stage(greeter("before"));
+    daemon.commit("shop", &id);
+    let (_, old) = daemon.request("GET", "/apps/shop", None);
+    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let before = bucket.get("_organism/apps/shop.json").unwrap();
+    let id = daemon.stage(greeter("after"));
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
+    thread::scope(|scope| {
+        let roll = scope.spawn(|| {
+            daemon.request(
+                "POST",
+                "/apps/shop/commit",
+                Some(only_worker("new-name", &id)),
+            )
+        });
+        wait_until(
+            "the renamed service candidate Registry write",
+            Duration::from_secs(15),
+            || proxy.holding().then_some(()),
+        );
+        let during = bucket.get("_organism/apps/shop.json").unwrap();
+        let stopped = !process_alive(old_pid);
+        proxy.forward_held();
+        let (status, result) = roll.join().unwrap();
+        assert_eq!(status, 200, "{result}");
+        assert!(stopped);
+        assert_eq!(during, before);
+    });
+    let (_, current) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(current["defaultScript"], "new-name");
+    assert_eq!(current["nodes"][0]["generation"], 1);
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{}", current["port"]), "/"),
+        (200, "after".into())
+    );
+}
+
+#[test]
 fn asset_body_rolls_even_when_the_config_version_is_equal() {
     let harness = Harness::start();
     let bucket = harness.bucket();
