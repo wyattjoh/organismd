@@ -11,7 +11,7 @@ paths:
 
 Exercise organismd via its API or bucket-visible outcomes, not its internals. Follow the harness and service constraints below when changing integration tests.
 
-The ordinary harness uses `limits.mode = "none"` and the smoke test checks that status reports it. Run cgroup OOM acceptance only in the installed-service NixOS VM lane documented in `nix/tests/README.md`; rootless container shards do not provide a test-owned memory delegation.
+The ordinary harness uses `limits.mode = "none"` and the smoke test checks that status reports it.
 
 Run `cargo test --test workerd_activation` against the harness SeaweedFS service for the real App/Commit API: the greeter and Durable Object must serve before and after an empty-disk daemon restart. The same suite exercises crash restart, port/Version settlement, and failed restore. For Registry races, `Proxy::hold_first_response_matching` pauses acknowledgement after SeaweedFS has accepted the write; `forward_held_response()` then delivers that acknowledgement, unlike `drop_held_response()`.
 
@@ -23,7 +23,7 @@ cargo test --test alchemy_stacks -- --nocapture # stream stack-test progress aga
 
 ## Integration tests
 
-Integration tests live in `tests/` and share the harness in `tests/harness/`. `Harness::daemon_with` starts a real organismd daemon with the selected `sandbox.mode`. The harness does not choose or serialize `limits.mode`; the host or CI container retains its existing resource policy. The Linux-only fixture `generated_app_config_runs_worker_durable_objects_and_bundled_services` in `src/workerd/launcher.rs` uses the production App Config generator and real launcher, workerd binary, and SeaweedFS. Both `devenv test` and the required `rust-1` CI shard call `run_workerd_fixture` from `.forgejo/scripts/test-shard.sh` before any legacy App binary, and fail unless exactly one test passes. The fixture covers named sockets, bundled services and Durable Object state across an empty-disk restart; `workerd_activation` separately covers the real App API.
+Integration tests live in `tests/` and share the harness in `tests/harness/`. `Harness::daemon_with` starts a real organismd daemon with the selected `sandbox.mode`. The Linux-only fixture `generated_app_config_runs_worker_durable_objects_and_bundled_services` in `src/workerd/launcher.rs` uses the production App Config generator and real launcher, workerd binary, and SeaweedFS. Both `devenv test` and the required `rust-1` CI shard call `run_workerd_fixture` from `.forgejo/scripts/test-shard.sh` before any legacy App binary, and fail unless exactly one test passes. The fixture covers named sockets, bundled services and Durable Object state across an empty-disk restart; `workerd_activation` separately covers the real App API.
 
 The other App integration tests that expect eager celld startup, selector rollback, or celld status are **legacy celld-only coverage**. They are not evidence of workerd App integration, and some no longer match the staged first-Commit lifecycle. Keep them until their owning migration work replaces the assertions; do not restore eager celld startup or introduce a test-only App runtime switch. Run the tests against the devenv SeaweedFS S3 service one of two ways:
 

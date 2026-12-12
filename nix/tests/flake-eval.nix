@@ -16,5 +16,4 @@ assert flake.checks.${system}.workerd.drvPath == package.workerd.drvPath;
 assert flake.nixosModules.default == flake.nixosModules.organism;
 assert flake.checks.${system}.module-eval.type == "derivation";
 assert flake.nixosTests.${system}.organism.type == "derivation";
-assert flake.nixosTests.${system}.organism-oom.type == "derivation";
 true

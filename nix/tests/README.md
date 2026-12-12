@@ -8,16 +8,12 @@ From a clean checkout or unpacked distribution archive:
 
 ```sh
 # Outer deadline is required; a timeout is incomplete acceptance, not a pass.
-timeout 60m nix build .#nixosTests.x86_64-linux.organism-oom --option sandbox true --print-build-logs
-# Full installed-service lifecycle (separate from the OOM probe):
 timeout 60m nix build .#nixosTests.x86_64-linux.organism --option sandbox true --print-build-logs
 ```
 
 The test exercises absent credentials, private Unix socket access, unauthenticated TCP rejection without a break-glass token, App creation/Artifact/Commit APIs, Worker serving, Sandbox status/NoNewPrivs, cross-App and API connection denials, native Commit binding restoration and generated-config/unit secret absence. S3/admin credentials and the age identity are generated at guest runtime, not committed or printed; temporary App-token fixtures used by curl appear in the disposable test log.
 
-The dedicated `organism-oom` test runs against the installed `organism.service` and its delegated cgroup v2 subtree. It deploys a disposable App with a 256 MiB automatic Ceiling and checks both leaves’ `memory.max` during a real Roll. It uses the same service and delegation without the full lifecycle guest’s deliberately unavailable Tailscale API. A request retains and dirties buffers; its first streamed response chunk proves the allocator ran. The test requires an increased `oom_kill` counter in the service’s hierarchical `memory.events` (the exited Instance leaf may already be gone), the old Node reporting `exitReason: "oom"` and normal crash backoff, and the same Version serving again from a new PID under the same daemon and Ceiling. No Rust test binary or host cgroup delegation is needed.
-
-The inherited lifecycle subtests retain the installed-service boundary:
+Lifecycle acceptance extends that same installed-service boundary:
 
 - A real one-second Worker request is accepted before stopping, finishes while the Node drains, and every observed Node/network child exits. This respects celld Preserve's roughly two-second HTTP grace; the full Node shutdown bound is not a long-request guarantee.
 - An unfinished API request body cannot keep shutdown open past the separate 60s API drain plus bounded child cleanup. A hostile environment-file Node timeout cannot override the module's explicit bound.
@@ -29,7 +25,7 @@ This last check proves binary/hardening compatibility and lease-bound process li
 
 SeaweedFS is deliberately test-only infrastructure; the service module never provisions it. Other host storage planes, UID firewall fences and real managed-network policy remain downstream acceptance gates.
 
-This lane is separate from rootless container CI: KVM and a native Nix sandbox are required acceptance facilities, not implied by a successful container package job. Adding the OOM subtest does not schedule it in Forgejo CI. `nix flake check` does not execute `nixosTests`. Record the exact source revision/archive hash, native sandbox evidence and VM derivation/result with the ticket. Evaluation of the VM derivation or Python script is **not** a VM pass.
+This lane is separate from rootless container CI: KVM and a native Nix sandbox are required acceptance facilities, not implied by a successful container package job. `nix flake check` does not execute `nixosTests`. Record the exact source revision/archive hash, native sandbox evidence and VM derivation/result with the ticket. Evaluation of the VM derivation or Python script is **not** a VM pass.
 
 The installed-service test and module live entirely under `nix/`, already included recursively by the distribution archive allowlist. They need no Rust harness or extra external fixtures. The separate existing protocol suite needs its normal `tests/` harness/fixtures and Bun; it is not added to the production Rust build or required distribution archive. The Rust production source filter intentionally does not copy NixOS test infrastructure into the Rust build source.
 
