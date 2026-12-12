@@ -126,8 +126,10 @@ function asciiJson(value) {
 }
 
 function writeMetadata(op) {
-  // Multipart is not uploaded until S3 commits it; null selects Last-Modified on reads.
-  const uploaded = op.method === "put" ? Date.now() : null;
+  // Stamp the version when its metadata is written. For multipart that is
+  // initiation: neither S3's completion HTTP Date nor a later HEAD proves
+  // the commit timestamp of this exact version.
+  const uploaded = Date.now();
   const envelope = {
     version: crypto.randomUUID(),
     uploaded,
@@ -588,8 +590,7 @@ async function multipart(env, key, op, length, body, ctx) {
   const etag = element(xml, "ETag");
   if (!etag) throw new Error();
   ctx.waitUntil(cleanupReceipts(env, root).catch(() => {}));
-  const uploaded = Date.parse(response.headers.get("date")) || Date.now();
-  return Response.json({ ...metadata, etag: bareEtag(etag), uploaded, size });
+  return Response.json({ ...metadata, etag: bareEtag(etag), size });
 }
 
 async function dispatch(env, root, { op, length, body }, ctx) {

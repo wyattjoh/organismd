@@ -111,6 +111,7 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
                         const upload = await bucket.createMultipartUpload('multipart/doc', {
                             customMetadata: {Folder:'archive'}, httpMetadata: {contentType: 'text/plain', contentEncoding: 'gzip'},
                         });
+                        const initiated = Date.now();
                         const key = upload.key;
                         let wrongBucketRejected = false;
                         try { await env.OTHER.resumeMultipartUpload(key, upload.uploadId).uploadPart(1, 'wrong bucket'); }
@@ -119,7 +120,10 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
                         const first = await resumed.uploadPart(1, new Uint8Array(5 * 1024 * 1024).fill(97));
                         const second = await resumed.uploadPart(2, 'tail');
                         const before = await bucket.head(key);
+                        await new Promise(resolve => setTimeout(resolve, 1100));
                         const complete = await resumed.complete([first, second]);
+                        const head = await bucket.head(key);
+                        const conditional = await bucket.get(key, {onlyIf:{uploadedAfter:complete.uploaded}});
                         const ranged = await bucket.get(key, {range:{suffix:6}});
                         const abandoned = await bucket.createMultipartUpload('abandoned');
                         await abandoned.uploadPart(1, 'discard');
@@ -129,6 +133,8 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
                         return Response.json({
                             before, aborted, wrongBucketRejected, absent: (await bucket.head('abandoned')) === null,
                             size: complete.size, version: complete.version === ranged.version,
+                            timestamp: complete.uploaded.getTime() === head.uploaded.getTime() &&
+                                complete.uploaded.getTime() <= initiated && !('body' in conditional),
                             metadata: complete.customMetadata, contentEncoding: ranged.httpMetadata.contentEncoding,
                             range: await ranged.text(),
                         });
@@ -308,7 +314,7 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
         serde_json::from_str::<serde_json::Value>(&response.body).unwrap(),
         json!({
             "before": null, "aborted": true, "wrongBucketRejected": true, "absent": true, "size": 5 * 1024 * 1024 + 4,
-            "version": true, "metadata": {"Folder":"archive"}, "contentEncoding": "gzip", "range":"aatail",
+            "version": true, "timestamp": true, "metadata": {"Folder":"archive"}, "contentEncoding": "gzip", "range":"aatail",
         })
     );
     wait_until("multipart receipt cleanup", Duration::from_secs(5), || {
