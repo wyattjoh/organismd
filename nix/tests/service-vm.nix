@@ -174,6 +174,10 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("curl --silent --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
         assert machine.succeed("curl --silent --max-time 3 -H 'Authorization: Bearer invalid-test-token' -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
 
+    unit = machine.succeed("systemctl show -p ControlGroup --value organism.service").strip()
+    service_cgroup = "/sys/fs/cgroup" + unit
+  ''
+  + pkgs.lib.optionalString oomOnly ''
     with subtest("workerd Instance hits its delegated memory Ceiling and restarts after OOM"):
         assert api("GET", "/status")["limits"]["mode"] == "cgroup"
         assert machine.succeed("cat /proc/sys/vm/panic_on_oom").strip() == "1"
@@ -209,8 +213,6 @@ pkgs.testers.runNixOSTest {
         assert node["running"] and node["sandboxed"] and node["pid"] > 0, node
         assert node["memoryMb"] == ceiling and node["cgroup"]["oomKills"] == 0, node
         parent_pid = machine.succeed("systemctl show -p MainPID --value organism.service").strip()
-        unit = machine.succeed("systemctl show -p ControlGroup --value organism.service").strip()
-        service_cgroup = "/sys/fs/cgroup" + unit
 
         def memory_leaf(pid, limit=ceiling):
             membership = machine.succeed("grep '^0::' /proc/" + str(pid) + "/cgroup").strip()[3:]

@@ -81,27 +81,23 @@ impl Supervisor {
                 _ = stop.cancelled() => None,
                 status = instance.wait() => Some(status),
             };
-            let mut reason = None;
-            let mut cgroup = None;
             let status = match status {
-                Some(status) => {
-                    if status.is_ok() {
-                        reason = instance.exit_reason();
-                        cgroup = instance
-                            .cgroup()
-                            .map(|group| CgroupStats::read(group.path()));
-                    }
-                    if let Some(reason) = reason {
-                        eprintln!("organismd: workerd Instance {pid} exited (reason: {reason})");
-                    }
-                    drop(instance);
-                    status
-                }
+                Some(status) => status,
                 None if published.load(Ordering::Acquire) || handoff.load(Ordering::Acquire) => {
                     instance.stop_fenced(&fence).await
                 }
-                None => instance.kill().await,
+                None => instance.kill_for_supervision().await,
             };
+            // A failed graceful handoff can also be an OOM. Sample before
+            // dropping the leaf without treating its exit as a clean drain.
+            let reason = instance.exit_reason();
+            let cgroup = instance
+                .cgroup()
+                .map(|group| CgroupStats::read(group.path()));
+            if let Some(reason) = reason {
+                eprintln!("organismd: workerd Instance {pid} exited (reason: {reason})");
+            }
+            drop(instance);
             exited.send_replace(Some(InstanceExit {
                 status: status.map_err(|error| format!("{error:#}")),
                 reason,

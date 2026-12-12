@@ -325,7 +325,7 @@ impl Instance {
                 .await
                 .ok();
         });
-        let instance = Self {
+        let mut instance = Self {
             child,
             sockets: Some(spec.sockets),
             control,
@@ -423,6 +423,10 @@ impl Instance {
     /// Immediately kills and reaps a candidate that must not be published.
     /// Unlike `stop`, this does not allow a graceful cluster handoff.
     pub async fn kill(mut self) -> anyhow::Result<ExitStatus> {
+        self.kill_for_supervision().await
+    }
+
+    pub(crate) async fn kill_for_supervision(&mut self) -> anyhow::Result<ExitStatus> {
         self.kill_and_reap().await.map(|(status, _)| status)
     }
 
@@ -437,7 +441,7 @@ impl Instance {
     }
 
     /// Abort an unready Instance while preserving its startup diagnostics.
-    pub(crate) async fn discard(mut self, error: anyhow::Error) -> anyhow::Error {
+    pub(crate) async fn discard(&mut self, error: anyhow::Error) -> anyhow::Error {
         let result = self.kill_and_reap().await;
         if self.exit_reason() == Some("oom") {
             eprintln!("organismd: workerd candidate exited (reason: oom)");
@@ -485,18 +489,18 @@ impl Instance {
         self.child.wait().await.context("reap workerd")
     }
 
-    pub async fn stop(self) -> anyhow::Result<ExitStatus> {
+    pub async fn stop(mut self) -> anyhow::Result<ExitStatus> {
         self.stop_fenced(&CancellationToken::new()).await
     }
 
     /// SIGTERM allows workerd's cluster handoff. Kill and reap immediately
     /// on a Bucket fence, or if workerd does not exit before the deadline.
     pub(crate) async fn stop_fenced(
-        mut self,
+        &mut self,
         fence: &CancellationToken,
     ) -> anyhow::Result<ExitStatus> {
         if fence.is_cancelled() {
-            return self.kill().await;
+            return self.kill_for_supervision().await;
         }
         let pid = self.child.id().context("workerd exited before stop")? as i32;
         // SAFETY: pid is the live child process id.
@@ -506,7 +510,7 @@ impl Instance {
         }
         let status = tokio::select! {
             biased;
-            _ = fence.cancelled() => return self.kill().await,
+            _ = fence.cancelled() => return self.kill_for_supervision().await,
             status = tokio::time::timeout(STOP_TIMEOUT, self.child.wait()) => match status {
                 Ok(status) => status?,
                 Err(_) => {
@@ -515,8 +519,8 @@ impl Instance {
                 },
             }
         };
-        let _ = self.stdout_task.await;
-        let stderr = self.stderr_task.await.unwrap_or_default();
+        let _ = (&mut self.stdout_task).await;
+        let stderr = (&mut self.stderr_task).await.unwrap_or_default();
         if !status.success() {
             bail!(
                 "workerd exited with {status}: {}",
