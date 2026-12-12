@@ -384,9 +384,25 @@ fn encode_config(
             let mut binding = bindings.reborrow().get(binding_index as u32);
             binding.set_name(binding_name);
             let mut designator = binding.init_service();
-            designator.set_name(service_name);
-            if let Some(entrypoint) = service_binding.get("entrypoint").and_then(Value::as_str) {
-                designator.set_entrypoint(entrypoint);
+            let entrypoint = service_binding.get("entrypoint").and_then(Value::as_str);
+            // A module-less member has only the generated assets service.
+            let asset_only = workers.iter().any(|target| {
+                target.script == service_name
+                    && target.artifact.module.is_none()
+                    && target.artifact.config.contains_key("assets")
+            });
+            if asset_only {
+                if entrypoint.is_some_and(|name| name != "default") {
+                    return Err(format!(
+                        "service binding {binding_name:?} cannot select a named entrypoint on asset-only Worker {service_name:?}"
+                    ));
+                }
+                designator.set_name(asset_service_name(service_name));
+            } else {
+                designator.set_name(service_name);
+                if let Some(entrypoint) = entrypoint {
+                    designator.set_entrypoint(entrypoint);
+                }
             }
             if let Some(props) = service_binding.get("props") {
                 designator.init_props().set_json(props.to_string());
@@ -2478,6 +2494,38 @@ mod tests {
                 .iter()
                 .any(|flag| flag.unwrap() == "nodejs_compat")
         );
+    }
+
+    #[test]
+    fn refuses_named_entrypoint_on_asset_only_service_target() {
+        let mut caller = artifact();
+        caller.config.insert(
+            "services".into(),
+            json!([{"binding": "SITE", "service": "site", "entrypoint": "Named"}]),
+        );
+        let site: Artifact = serde_json::from_value(json!({
+            "config": {"compatibility_date":"2026-01-01", "assets":{}},
+            "assets": []
+        }))
+        .unwrap();
+        let input = AppConfigInput {
+            workers: &[
+                WorkerInput {
+                    script: "caller",
+                    artifact: &caller,
+                },
+                WorkerInput {
+                    script: "site",
+                    artifact: &site,
+                },
+            ],
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+        };
+        let Err(error) = encode_app_config(&input) else {
+            panic!("named entrypoint on an asset-only target accepted");
+        };
+        assert!(error.contains("cannot select a named entrypoint on asset-only Worker"));
     }
 
     #[test]
