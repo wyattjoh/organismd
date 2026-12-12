@@ -551,11 +551,17 @@ async fn import_round_trip(
     fs::write(&local_db, original).unwrap();
     let link = root.join("export-link");
     std::os::unix::fs::symlink(export, &link).unwrap();
-    denied(
-        migrate("import", bucket, &link, hash),
-        "without following a symlink",
-    )
-    .await;
+    for alias in [
+        &link,
+        &link.join("."),
+        &PathBuf::from(format!("{}/", link.display())),
+    ] {
+        denied(
+            migrate("import", bucket, alias, hash),
+            "without following a symlink",
+        )
+        .await;
+    }
     assert!(store.get(&lease).await.is_err());
     denied(cmd("verify"), "is missing").await;
     assert!(store.get(&lease).await.is_err(), "verify is read-only");
@@ -616,7 +622,8 @@ async fn import_round_trip(
     // Interrupt a real owner PUT while the fixture's snapshot still exists.
     store.delete(&owner).await.unwrap();
     let relay_key = format!("{bucket}/{owner}");
-    let fault = owner_put::Relay::start(relay_key.clone(), false).await;
+    use owner_put::{Fault, Relay};
+    let fault = Relay::start(relay_key.clone(), Fault::Refuse).await;
     let via_relay = || migrate_at("import", bucket, export, hash, owner_put::ENDPOINT);
     denied(via_relay(), "owner create was not confirmed").await;
     fault.assert_intercepted();
@@ -624,7 +631,38 @@ async fn import_round_trip(
     assert_eq!(store.head(&snapshot).await.unwrap(), original_meta);
     denied(cmd("verify"), "is missing").await;
     sleep(Duration::from_secs(4)).await;
-    let fault = owner_put::Relay::start(relay_key, true).await;
+    let fault = Relay::start(relay_key.clone(), Fault::CompetingOwner).await;
+    tokio::join!(
+        denied(via_relay(), "destination ownership mismatch"),
+        async {
+            fault.wait_until_paused().await;
+            assert!(store.get(&owner).await.is_err());
+            assert_eq!(store.head(&snapshot).await.unwrap(), original_meta);
+            use celld_ltx::object_store::{PutMode, PutOptions};
+            store
+                .put_opts(
+                    &owner,
+                    rival.into(),
+                    PutOptions {
+                        mode: PutMode::Create,
+                        ..PutOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            fault.resume();
+        }
+    );
+    fault.assert_intercepted();
+    drop(fault);
+    assert_eq!(
+        store.get(&owner).await.unwrap().bytes().await.unwrap(),
+        rival
+    );
+    assert_eq!(store.head(&snapshot).await.unwrap(), original_meta);
+    store.delete(&owner).await.unwrap();
+    sleep(Duration::from_secs(4)).await;
+    let fault = Relay::start(relay_key, Fault::LoseResponse).await;
     succeeded(via_relay()).await;
     fault.assert_intercepted();
     drop(fault);

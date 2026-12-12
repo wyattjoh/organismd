@@ -6,21 +6,36 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 pub const ENDPOINT: &str = "http://127.0.0.1:30566";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    Refuse,
+    LoseResponse,
+    CompetingOwner,
+}
+
+#[derive(Default)]
+struct Signals {
+    conditional: AtomicBool,
+    paused: Notify,
+    resume: Notify,
+}
+
 pub struct Relay {
     task: JoinHandle<()>,
-    intercepted: Arc<AtomicBool>,
+    signals: Arc<Signals>,
 }
 
 impl Relay {
-    pub async fn start(key: String, lose_response: bool) -> Self {
+    pub async fn start(key: String, fault: Fault) -> Self {
         let listener = TcpListener::bind("127.0.0.1:30566").await.unwrap();
-        let intercepted = Arc::new(AtomicBool::new(false));
-        let seen = intercepted.clone();
+        let signals = Arc::new(Signals::default());
+        let seen = signals.clone();
         let task = tokio::spawn(async move {
             let mut clients = JoinSet::new();
             loop {
@@ -30,19 +45,29 @@ impl Relay {
                         let key = key.clone();
                         let seen = seen.clone();
                         clients.spawn(async move {
-                            let _ = timeout(Duration::from_secs(12), forward(client, &key, &seen, lose_response)).await;
+                            let _ = timeout(Duration::from_secs(12), forward(client, &key, &seen, fault)).await;
                         });
                     }
                     _ = clients.join_next(), if !clients.is_empty() => {}
                 }
             }
         });
-        Self { task, intercepted }
+        Self { task, signals }
+    }
+
+    pub async fn wait_until_paused(&self) {
+        timeout(Duration::from_secs(15), self.signals.paused.notified())
+            .await
+            .expect("owner PUT did not reach the relay");
+    }
+
+    pub fn resume(&self) {
+        self.signals.resume.notify_one();
     }
 
     pub fn assert_intercepted(&self) {
         assert!(
-            self.intercepted.load(Ordering::SeqCst),
+            self.signals.conditional.load(Ordering::SeqCst),
             "the fixture did not interrupt a create-only owner PUT"
         );
     }
@@ -54,12 +79,7 @@ impl Drop for Relay {
     }
 }
 
-async fn forward(
-    client: TcpStream,
-    key: &str,
-    seen: &AtomicBool,
-    lose_response: bool,
-) -> io::Result<()> {
+async fn forward(client: TcpStream, key: &str, signals: &Signals, fault: Fault) -> io::Result<()> {
     let mut client = BufReader::new(client);
     let mut headers = String::new();
     client.read_line(&mut headers).await?;
@@ -83,16 +103,21 @@ async fn forward(
         }
     }
     headers.push_str("Connection: close\r\n\r\n");
-    if target && !lose_response {
-        seen.store(conditional, Ordering::SeqCst);
+    if target && fault == Fault::Refuse {
+        signals.conditional.store(conditional, Ordering::SeqCst);
         client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await?;
         return Ok(());
     }
+    if target && fault == Fault::CompetingOwner && !signals.conditional.load(Ordering::SeqCst) {
+        signals.conditional.store(conditional, Ordering::SeqCst);
+        signals.paused.notify_one();
+        signals.resume.notified().await;
+    }
     let mut backend = TcpStream::connect("127.0.0.1:31660").await?;
     backend.write_all(headers.as_bytes()).await?;
-    if !target || seen.load(Ordering::SeqCst) {
+    if !target || fault != Fault::LoseResponse || signals.conditional.load(Ordering::SeqCst) {
         tokio::io::copy_bidirectional(&mut client, &mut backend).await?;
         return Ok(());
     }
@@ -107,7 +132,7 @@ async fn forward(
         result = tokio::io::copy(&mut client_read, &mut backend_write) => { result?; }
     }
     if status.starts_with("HTTP/1.1 200 ") && conditional {
-        seen.store(true, Ordering::SeqCst);
+        signals.conditional.store(true, Ordering::SeqCst);
     }
     Ok(())
 }

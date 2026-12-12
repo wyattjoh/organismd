@@ -71,9 +71,13 @@ impl Owner {
 
 pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
     let store = export::connect(input.endpoint, &input.bucket, input.region, &input.app)?;
+    // POSIX treats a trailing `/` or `/.` as a directory walk, which can
+    // make O_NOFOLLOW check the wrong component. Normalize that spelling
+    // before opening, then address every member relative to this descriptor.
+    let from: PathBuf = input.from.components().collect();
     let dir = File::from(
         open(
-            &input.from,
+            &from,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
@@ -107,8 +111,7 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
                 .all(|s| !s.is_empty() && !s.contains('/') && !s.contains(':')),
         "invalid or duplicate legacy Worker name"
     );
-    let parent = input
-        .from
+    let parent = from
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
