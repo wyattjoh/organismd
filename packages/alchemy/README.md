@@ -2,7 +2,7 @@
 
 `@wyattjoh/organism-alchemy` supplies Alchemy providers and state for deploying Workers to organismd. It is published as TypeScript source for Bun consumers. Version 1 requires organismd's workerd Commit protocol (`workerdCommitVersion: 1` in `/status`). The live provider does not support celld or Containers. See the [repository README](https://git.trex-neon.ts.net/wyattjoh/organismd#readme) for setup, deployment and migration instructions.
 
-## Alchemy beta.87 compatibility
+## Alchemy beta.88 compatibility
 
 The release-please configuration temporarily sets `release-as: 1.0.0` to create the workerd-only major release; the released manifest remains unchanged until its version PR is merged. Remove that one-shot override after the release PR updates `.release-please-manifest.json` to `1.0.0`, before preparing another release. Do not publish from this preparation branch.
 
