@@ -41,7 +41,7 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Install snapshots for a stopped App while holding the Bucket lease.
+    /// Install snapshots and pending alarms for a stopped App under the Bucket lease.
     Import {
         #[command(flatten)]
         input: import::Input,
@@ -49,7 +49,7 @@ enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(3..=86400))]
         lease_ttl_seconds: u64,
     },
-    /// Read back the offline snapshots and ownership without writing.
+    /// Read back offline snapshots, ownership, and alarms without writing.
     Verify(import::Input),
 }
 

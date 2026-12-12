@@ -20,6 +20,8 @@ use crate::bucket::{self, Bucket};
 use crate::export::{self, Manifest};
 use crate::{database, kv, lease, queue, r2, snapshot, workflow};
 
+pub(crate) const ALARM_PREFIX: &str = "/v1/alarms/organism-migrate/";
+
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_DB: u64 = 256 * 1024 * 1024;
 
@@ -53,6 +55,39 @@ struct Object {
     size: u64,
     checksum: String,
     blobs: BTreeMap<Key, Payload>,
+    alarm: Option<Alarm>,
+}
+
+struct Alarm {
+    key: Key,
+    body: Vec<u8>,
+}
+
+impl Alarm {
+    fn new(app: &str, namespace: &str, id: &str, at_ms: i64, name: Option<&str>) -> Self {
+        // workerd cluster/log.rs ascending(): lowercase hex with a length prefix.
+        let hex = format!("{at_ms:x}");
+        let at = char::from(b'a' + hex.len() as u8 - 1);
+        // No nodes/ record: stock workerd discovers this synthetic node via its
+        // orphan scan. A real Node's ID is random hex, so it cannot collide.
+        // The time, namespace and actor already distinguish every imported alarm.
+        Self {
+            key: Key::from(format!("{app}{ALARM_PREFIX}{at}{hex}/{namespace}/{id}/a1")),
+            body: name.unwrap_or_default().as_bytes().to_vec(),
+        }
+    }
+
+    async fn check(&self, store: &dyn ObjectStore, expected: Option<&ObjectMeta>) -> Result<bool> {
+        let Some(object) = bucket::get(store, &self.key).await? else {
+            return Ok(false);
+        };
+        version_matches(&object.meta, expected)?;
+        ensure!(
+            object.meta.size == self.body.len() as u64 && object.bytes().await? == self.body,
+            "destination alarm index mismatch"
+        );
+        Ok(true)
+    }
 }
 
 struct Payload {
@@ -230,7 +265,8 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         } else {
             None
         };
-        let name = database::convert(&db, &cell.cell, kind)?;
+        let database::Converted { name, mut alarm_ms } = database::convert(&db, &cell.cell, kind)?;
+        let mut alarm_name = name.clone();
         if let Some(name) = &name {
             let key = Sha256::digest(namespace.as_bytes());
             ensure!(
@@ -317,11 +353,13 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         } else if kind == database::Kind::Queue {
             let name = name.as_deref().context("missing legacy Queue actor name")?;
             let target = stage.path().join("queue.sqlite");
-            queue::target(&target, &db, name)?;
+            alarm_ms = queue::target(&target, &db, name)?;
             fs::remove_file(db)?;
             db = target;
             namespace = queue::TARGET_NAMESPACE.to_owned();
-            id = named_id(&namespace, &format!("{name}#0"));
+            let shard = format!("{name}#0");
+            id = named_id(&namespace, &shard);
+            alarm_name = Some(shard);
         } else if kind == database::Kind::Workflow {
             let Some(terminal) = terminal_workflow else {
                 // celld leaves an empty cell after deletion or expiry, with
@@ -340,12 +378,10 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             id = named_id(&namespace, &terminal.id);
             workflow::target(&db, terminal)?;
         }
-        let prefix = Key::from(format!(
-            "{}/v1/do/{}/{}",
-            input.app,
-            namespace_hash(&namespace),
-            id
-        ));
+        let namespace = namespace_hash(&namespace);
+        let prefix = Key::from(format!("{}/v1/do/{namespace}/{id}", input.app));
+        let alarm = alarm_ms
+            .map(|at_ms| Alarm::new(&input.app, &namespace, &id, at_ms, alarm_name.as_deref()));
         let gzip = stage.path().join(format!("{index:08}.gz"));
         let (size, checksum) = snapshot::write(&db, &gzip)?;
         fs::remove_file(db)?;
@@ -359,6 +395,7 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
                         size,
                         checksum,
                         blobs,
+                        alarm,
                     }
                 )
                 .is_none(),
@@ -461,7 +498,10 @@ fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &
     ensure!(
         matches!(class, kv::CLASS | "__D1Database" | queue::CLASS)
             || workflow::is_class(class)
-            || (!class.is_empty() && !class.starts_with("__") && !class.contains('/')),
+            || (!class.is_empty()
+                && class != ".cron"
+                && !class.starts_with("__")
+                && !class.contains('/')),
         "bundled or unsupported celld class; conversion is not implemented"
     );
     ensure!(
@@ -550,10 +590,11 @@ async fn destination(
             [o.key(snapshot::KEY), o.key("own.json")]
                 .into_iter()
                 .chain(o.blobs.keys().cloned())
+                .chain(o.alarm.iter().map(|alarm| alarm.key.clone()))
         })
         .collect::<BTreeSet<_>>();
-    // The cluster adds `v1/` beneath the configured App Prefix. A prior
-    // Node lease, alarm, or other cluster record isn't part of this import.
+    // Live Node leases, alarms outside the import plan, and other cluster
+    // records aren't part of this offline destination.
     let prefix = Key::from(format!("{app}/v1"));
     let mut listed = store.list(Some(&prefix));
     let mut inventory = BTreeMap::new();
@@ -594,42 +635,57 @@ async fn install(
             .await?;
     }
     for object in objects.values() {
-        let (has_snapshot, has_owner) = object.state(store).await?;
-        if has_owner {
-            continue;
-        }
-        for (key, blob) in &object.blobs {
-            if !blob.check(store, key, None).await? {
-                let bytes = fs::read(&blob.path)?;
+        let (has_snapshot, has_owner, has_alarm) = object.state(store).await?;
+        if !has_owner {
+            for (key, blob) in &object.blobs {
+                if !blob.check(store, key, None).await? {
+                    let bytes = fs::read(&blob.path)?;
+                    lease.check()?;
+                    create(store, key, bytes).await;
+                    ensure!(
+                        blob.check(store, key, None).await?,
+                        "KV BLOBS create was not confirmed"
+                    );
+                }
+            }
+            if !has_snapshot {
+                let payload = fs::read(&object.gzip)?;
                 lease.check()?;
-                create(store, key, bytes).await;
+                create(store, &object.key(snapshot::KEY), payload).await;
+                // Settle a conflict or uncertain response strictly by readback.
                 ensure!(
-                    blob.check(store, key, None).await?,
-                    "KV BLOBS create was not confirmed"
+                    object.check_snapshot(store, None).await?,
+                    "snapshot create was not confirmed"
                 );
             }
-        }
-        if !has_snapshot {
-            let payload = fs::read(&object.gzip)?;
             lease.check()?;
-            create(store, &object.key(snapshot::KEY), payload).await;
-            // Settle a conflict or uncertain response strictly by readback.
+            create(
+                store,
+                &object.key("own.json"),
+                serde_json::to_vec(&Owner::imported())?,
+            )
+            .await;
             ensure!(
-                object.check_snapshot(store, None).await?,
-                "snapshot create was not confirmed"
+                object.check_owner(store, None).await?,
+                "owner create was not confirmed"
             );
         }
-        lease.check()?;
-        create(
-            store,
-            &object.key("own.json"),
-            serde_json::to_vec(&Owner::imported())?,
-        )
-        .await;
-        ensure!(
-            object.check_owner(store, None).await?,
-            "owner create was not confirmed"
-        );
+        if let Some(alarm) = &object.alarm
+            && !has_alarm
+        {
+            // A retry can fill in a missing index entry only after confirming
+            // the matching snapshot and imported owner. Never arm a rival's DO.
+            ensure!(
+                object.check_owner(store, None).await?,
+                "destination ownership disappeared"
+            );
+            lease.check()?;
+            create(store, &alarm.key, alarm.body.clone()).await;
+            ensure!(
+                alarm.check(store, None).await?,
+                "alarm index create was not confirmed"
+            );
+        }
     }
     verify_all(store, app, objects).await?;
     r2::verify(store, app, r2).await
@@ -645,9 +701,9 @@ async fn verify_all(
         before.len()
             == objects
                 .values()
-                .map(|object| 2 + object.blobs.len())
+                .map(|object| 2 + object.blobs.len() + usize::from(object.alarm.is_some()))
                 .sum::<usize>(),
-        "destination snapshot or ownership record is missing"
+        "destination snapshot, ownership record, or alarm index entry is missing"
     );
     for object in objects.values() {
         ensure!(
@@ -659,6 +715,12 @@ async fn verify_all(
                     .await?,
             "destination snapshot or ownership record is missing"
         );
+        if let Some(alarm) = &object.alarm {
+            ensure!(
+                alarm.check(store, before.get(&alarm.key)).await?,
+                "destination alarm index entry is missing"
+            );
+        }
     }
     for (key, blob) in objects.values().flat_map(|object| &object.blobs) {
         ensure!(
@@ -720,7 +782,7 @@ impl Object {
         Key::from(format!("{}/{suffix}", self.prefix))
     }
 
-    async fn state(&self, store: &dyn ObjectStore) -> Result<(bool, bool)> {
+    async fn state(&self, store: &dyn ObjectStore) -> Result<(bool, bool, bool)> {
         let owner = self.check_owner(store, None).await?;
         for (key, blob) in &self.blobs {
             ensure!(
@@ -733,7 +795,16 @@ impl Object {
             !owner || snapshot,
             "destination ownership exists without its snapshot"
         );
-        Ok((snapshot, owner))
+        let alarm = if let Some(alarm) = &self.alarm {
+            alarm.check(store, None).await?
+        } else {
+            false
+        };
+        ensure!(
+            !alarm || snapshot,
+            "destination alarm exists without its snapshot"
+        );
+        Ok((snapshot, owner, alarm))
     }
 
     async fn check_owner(

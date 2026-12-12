@@ -73,9 +73,9 @@ fn cli(bucket: &str, dir: &Path) -> Command {
 #[tokio::test]
 #[ignore = "requires pinned celld and SeaweedFS, plus free local migration ports"]
 async fn exports_sealed_celld_cells_and_imports_supported_snapshots() {
+    fixture(Case::Alarm).await;
     fixture(Case::WorkflowSparse).await;
     fixture(Case::WorkflowPending).await;
-    fixture(Case::Alarm).await;
     fixture(Case::QueueState).await;
     fixture(Case::RoundTrip).await;
 }
@@ -204,7 +204,12 @@ async fn fixture(case: Case) {
     fs::write(root.join("index.js"), r#"
 export class Fixture {
   constructor(state) { this.state = state; }
-  async fetch() {
+  async fetch(req) {
+    if (new URL(req.url).pathname === '/arm') {
+      const at = Date.now() + 40000;
+      await this.state.storage.setAlarm(at);
+      return Response.json(at);
+    }
     this.state.storage.sql.exec('CREATE TABLE IF NOT EXISTS records (value TEXT)');
     this.state.storage.sql.exec('INSERT INTO records (rowid, value) VALUES (42, ?1)', 'fixture row');
     await this.state.storage.put('counter', { count: 42, bytes: new Uint8Array([1, 2, 3]) });
@@ -264,7 +269,7 @@ export default {
     }
     const id = new URL(req.url).pathname === '/unique' ? env.OBJECT.newUniqueId() : env.OBJECT.idFromName('fixture');
     const response = await env.OBJECT.get(id).fetch(req);
-    if (!response.ok) return response;
+    if (!response.ok || path === '/arm') return response;
     return new Response(new URL(req.url).pathname === '/unique' ? id.toString() : 'written');
   }
 };
@@ -425,6 +430,9 @@ export default {
             workflow::create_terminal().await.to_string(),
         )
         .unwrap();
+        let armed = curl("http://127.0.0.1:30560/arm").await;
+        assert!(armed.status.success(), "celld DO arm: {armed:?}");
+        fs::write(root.join("legacy-alarm.json"), armed.stdout).unwrap();
         Some(String::from_utf8(response.stdout).unwrap())
     };
 
@@ -562,7 +570,11 @@ export default {
     let cell = &cells[0];
     assert_eq!(cell["rows"]["records"], 1);
     assert_eq!(cell["rows"]["_cf_KV"], 1);
-    assert_eq!(cell["rows"]["_cf_ALARM"], u64::from(alarm));
+    assert!(
+        cells
+            .iter()
+            .any(|cell| cell["rows"]["records"] == 1 && cell["rows"]["_cf_ALARM"] == 1)
+    );
     assert_eq!(cell["sha256"].as_str().unwrap().len(), 64);
     let db = export.join(cell["file"].as_str().unwrap());
     assert_eq!(
@@ -582,21 +594,75 @@ export default {
         .unwrap(),
         "fixture row"
     );
+    let alarm_at = alarm.then(|| {
+        db.query_row("SELECT at_ms FROM _cf_ALARM", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    });
     drop(db);
     // The normal epoch GC marker is not a segment, and does not make a
     // sealed replica unreadable when the kept epoch covers the cell.
     let scope = cell["cell"].as_str().unwrap();
     let manifest_hash = format!("{:x}", Sha256::digest(&manifest_bytes));
-    if alarm {
-        denied(
-            migrate("import", &bucket, &export, &manifest_hash),
-            "pending celld alarms",
-        )
-        .await;
-        assert!(
-            store.get(&"_organism/lease.json".into()).await.is_err(),
-            "invalid Export must not acquire a lease"
+    if let Some(at) = alarm_at {
+        let cmd = |operation| migrate(operation, &bucket, &export, &manifest_hash);
+        succeeded(cmd("import")).await;
+        succeeded(cmd("verify")).await;
+        let actor = scope.split_once(':').unwrap().1;
+        // Independently pin the workerd namespace hash, 11-digit millisecond
+        // timestamp (length tag 'k'), and initial sequence. No Node record.
+        let key = Key::from(format!(
+            "{APP}/v1/alarms/organism-migrate/k{at:x}/9yr3i95B82Kb-OLehEuISQ/{actor}/a1"
+        ));
+        assert_eq!(
+            store.get(&key).await.unwrap().bytes().await.unwrap(),
+            "fixture"
         );
+        let prefix = format!("{APP}/v1/do/9yr3i95B82Kb-OLehEuISQ/{actor}");
+        let snapshot = Key::from(format!("{prefix}/snapshot/ze/zf"));
+        let db = unpack_snapshot(root, &store, &snapshot).await;
+        assert_eq!(
+            db.query_row("SELECT value FROM _cf_METADATA WHERE key=1", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            at * 1_000_000
+        );
+        let owner = Key::from(format!("{prefix}/own.json"));
+        let owner_meta = store.head(&owner).await.unwrap();
+        let original = store.head(&key).await.unwrap();
+        succeeded(cmd("import")).await;
+        assert_eq!(store.head(&key).await.unwrap(), original);
+        store.delete(&key).await.unwrap();
+        denied(cmd("verify"), "alarm index entry is missing").await;
+        succeeded(cmd("import")).await;
+        assert_eq!(store.head(&owner).await.unwrap(), owner_meta);
+        let fault =
+            owner_put::Relay::start(format!("{bucket}/{key}"), owner_put::Fault::CompetingOwner)
+                .await;
+        store.delete(&key).await.unwrap();
+        tokio::join!(
+            denied(
+                migrate_at(
+                    "import",
+                    &bucket,
+                    &export,
+                    &manifest_hash,
+                    owner_put::ENDPOINT
+                ),
+                "destination alarm index mismatch"
+            ),
+            async {
+                fault.wait_until_paused().await;
+                store.put(&key, "rival!!".into()).await.unwrap();
+                fault.resume();
+            }
+        );
+        fault.assert_intercepted();
+        drop(fault);
+        assert_eq!(
+            store.get(&key).await.unwrap().bytes().await.unwrap(),
+            "rival!!"
+        );
+        denied(cmd("verify"), "destination alarm index mismatch").await;
     } else {
         import_round_trip(
             root,
@@ -816,6 +882,24 @@ async fn curl(url: &str) -> Output {
     output(command("curl").args(["--noproxy", "*", "-fsS", "--max-time", "10", url])).await
 }
 
+async fn unpack_snapshot(
+    root: &Path,
+    store: &dyn celld_ltx::object_store::ObjectStore,
+    key: &Key,
+) -> Connection {
+    let bytes = store.get(key).await.unwrap().bytes().await.unwrap();
+    let path = root.join("target-check.sqlite");
+    let mut decoded = flate2::read::GzDecoder::new(bytes.as_ref());
+    // Skip the standard Cap'n Proto message; the single SQLite lane follows.
+    capnp::serialize::read_message(&mut decoded, Default::default()).unwrap();
+    std::io::copy(&mut decoded, &mut File::create(&path).unwrap()).unwrap();
+    println!(
+        "fixture snapshot {key}: SQLite SHA-256 {:x}",
+        Sha256::digest(fs::read(&path).unwrap())
+    );
+    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+}
+
 async fn import_round_trip(
     root: &Path,
     store: &dyn celld_ltx::object_store::ObjectStore,
@@ -984,6 +1068,57 @@ async fn import_round_trip(
         .await
         .unwrap();
     assert_eq!(expected.len(), 16);
+    let legacy: Vec<Value> =
+        serde_json::from_slice(&fs::read(root.join("legacy-queue.json")).unwrap()).unwrap();
+    let at = legacy[0]["visibleAt"].as_i64().unwrap();
+    let queue =
+        "Iv2JiIrKge5U5qtG0Q0UFQ/24b39b85733c85088f3d04f3226c8eb5cb94972abd407a8f44497a4b14d366c2";
+    let alarm = Key::from(format!(
+        "{APP}/v1/alarms/organism-migrate/k{at:x}/{queue}/a1"
+    ));
+    assert_eq!(
+        store.get(&alarm).await.unwrap().bytes().await.unwrap(),
+        "fixture-queue#0"
+    );
+    let queue_snapshot = Key::from(format!("{APP}/v1/do/{queue}/snapshot/ze/zf"));
+    let db = unpack_snapshot(root, store, &queue_snapshot).await;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*), sum(size), min(visible_at) FROM messages",
+            [],
+            |r| Ok((
+                r.get::<_, usize>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, f64>(2)?
+            ))
+        )
+        .unwrap(),
+        (
+            legacy.len(),
+            legacy
+                .iter()
+                .map(|row| row["size"].as_u64().unwrap())
+                .sum::<u64>(),
+            at as f64,
+        )
+    );
+    assert_eq!(
+        db.query_row("SELECT value FROM _cf_METADATA WHERE key=1", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        at * 1_000_000
+    );
+    drop(db);
+    // Exactly the Queue and ordinary DO alarm; no Workflow/maintenance alarms.
+    assert_eq!(
+        store
+            .list(Some(&format!("{APP}/v1/alarms").into()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     // These namespace components come from workerd's cluster hash for the
     // configured D1, Queue and Workflow unique keys. Verify each conversion.
     for namespace in [
@@ -1180,9 +1315,16 @@ export class Fixture {
   async fetch() {
     const row = this.ctx.storage.sql.exec('SELECT value FROM records WHERE rowid = 42').one();
     const value = await this.ctx.storage.get('counter');
-    return Response.json({ row: row.value, count: value.count, bytes: Array.from(value.bytes) });
+    const alarms = await this.ctx.storage.get('alarms') ?? 0;
+    return Response.json({ row: row.value, count: value.count, bytes: Array.from(value.bytes), alarms });
+  }
+  async alarm() {
+    const n = await this.ctx.storage.get('alarms') ?? 0;
+    await this.ctx.storage.put('alarms', n + 1);
+    fired.push({name: this.ctx.id.name, at: Date.now()});
   }
 }
+const fired = [];
 const received = [];
 export default { queue(batch) {
   for (const message of batch.messages) {
@@ -1195,7 +1337,7 @@ export default { queue(batch) {
   if (path.startsWith('/flow/')) return targetFlow(path, env);
   const actor = path.slice(1);
   if (actor === 'messages') return Response.json(received);
-  if (actor === 'wake-queue') return env.QUEUE.metrics().then(v => Response.json(v));
+  if (actor === 'fired') return Response.json(fired);
   if (actor === 'd1') return readD1(env.DB).then(v => Response.json(v));
   if (actor === 'r2') return (async () => {
     const o = await env.R2.get('nested/mañana%~');
@@ -1264,7 +1406,6 @@ const config :Workerd.Config = (
         (name = "DB", wrapped = (moduleName = "cloudflare-internal:d1-api", innerBindings = [
           (name = "fetcher", service = (name = "d1", props = (json = "{{\"database\":\"42b388b0-b68a-4d63-a885-d32437dd4494\"}}")))
         ])),
-        (name = "QUEUE", queue = (name = "queues", props = (json = "{{\"queue\":\"fixture-queue\"}}"))),
         (name = "KV", kvNamespace = (name = "kv", props = (json = "{{\"namespace\":\"fixture-kv\"}}"))),
         (name = "R2", r2Bucket = (name = "r2", props = (json = "{{\"bucket_name\":\"fixture-r2\"}}")))],
       durableObjectNamespaces = [(className = "Fixture", uniqueKey = "cells:v1:17:{APP}:Fixture", enableSql = true)],
@@ -1351,6 +1492,33 @@ const config :Workerd.Config = (
         "workerd did not start: {}",
         fs::read_to_string(root.join("workerd.log")).unwrap()
     );
+    // The observation routes do not open a DO or call the Queue service.
+    let fired_url = "http://127.0.0.1:30564/fired";
+    let at: i64 =
+        serde_json::from_slice(&fs::read(root.join("legacy-alarm.json")).unwrap()).unwrap();
+    let fired = timeout(Duration::from_secs(60), async {
+        loop {
+            let response = curl(fired_url).await;
+            assert!(
+                response.status.success(),
+                "workerd DO observation: {response:?}"
+            );
+            if response.stdout != b"[]" {
+                break serde_json::from_slice::<Vec<Value>>(&response.stdout).unwrap();
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "cold DO alarm did not fire: {}",
+            fs::read_to_string(root.join("workerd.log")).unwrap()
+        )
+    });
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0]["name"], "fixture");
+    assert!(fired[0]["at"].as_i64().unwrap() >= at);
     for actor in ["", unique] {
         let response = curl(&format!("http://127.0.0.1:30564/{actor}")).await;
         assert!(
@@ -1369,31 +1537,13 @@ const config :Workerd.Config = (
         );
         assert_eq!(
             serde_json::from_slice::<Value>(&response.stdout).unwrap(),
-            json!({"row":"fixture row", "count":42, "bytes":[1,2,3]})
+            json!({"row":"fixture row", "count":42, "bytes":[1,2,3], "alarms":u8::from(actor.is_empty())})
         );
     }
     workflow::check_target(root).await;
     let messages = "http://127.0.0.1:30564/messages";
-    assert_eq!(curl(messages).await.stdout, b"[]");
-    // The alarm-index stage is separate. This fixture has one shard; a real
-    // producer binding's metrics call kicks shard #0 without enqueuing anything.
-    let wake = curl("http://127.0.0.1:30564/wake-queue").await;
-    assert!(
-        wake.status.success(),
-        "workerd Queue wake: {wake:?}: {}",
-        fs::read_to_string(root.join("workerd.log")).unwrap()
-    );
     let legacy: Vec<Value> =
         serde_json::from_slice(&fs::read(root.join("legacy-queue.json")).unwrap()).unwrap();
-    let metrics: Value = serde_json::from_slice(&wake.stdout).unwrap();
-    assert_eq!(metrics["backlogCount"], legacy.len());
-    assert_eq!(
-        metrics["backlogBytes"],
-        legacy
-            .iter()
-            .map(|row| row["size"].as_u64().unwrap())
-            .sum::<u64>()
-    );
     let delivered = timeout(Duration::from_secs(115), async {
         loop {
             let response = curl(messages).await;
@@ -1432,6 +1582,23 @@ const config :Workerd.Config = (
         assert!(target["delivered"].as_i64().unwrap() >= source["visibleAt"].as_i64().unwrap());
     }
     assert!(delivered[3]["delivered"].as_i64().unwrap() < legacy[4]["visibleAt"].as_i64().unwrap());
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&curl(fired_url).await.stdout).unwrap(),
+        fired
+    );
+    assert!(
+        store
+            .list(Some(&format!("{APP}/v1/alarms/organism-migrate").into()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    println!(
+        "cold stock workerd adopted DO once (scheduled {at}, observed {}) and pumped {} Queue messages without a producer",
+        fired[0]["at"],
+        delivered.len()
+    );
     let d1 = curl("http://127.0.0.1:30564/d1").await;
     assert!(
         d1.status.success(),

@@ -69,18 +69,28 @@ bundled data.
 `import` takes the daemon's `_organism/lease.json` lease (`--lease-ttl-seconds`
 must match its configuration, default 30) and uses its renewal and fence.
 It uploads and reads back a gzipped workerd snapshot, then creates
-`own.json` for an opened, unowned epoch under `<app>/v1/do/<namespace>/<actor>/`. Both PUTs are create-only. A matching
-snapshot is reused after an interruption; an existing different snapshot or
-owner is refused, never replaced. A failed import may leave a snapshot and
-may leave the lease active until expiry. Do not start an App on partial
-results. `verify` is read-only and requires both the original legacy source
+`own.json` for an opened, unowned epoch under `<app>/v1/do/<namespace>/<actor>/`.
+For actors with pending alarms it then creates the matching index entry. All
+writes are create-only. An offline retry reuses matching records and repairs a
+missing index entry; conflicting snapshots, owners or index entries are never
+replaced. A failed import may leave partial results and the lease may remain
+active until expiry. Do not start an App on partial results. `verify` is read-only and requires both the original legacy source
 and the exact offline destination state; verify before starting workerd,
 which advances ownership and can change the destination.
 
 The converter keeps user SQL and opaque Durable Object KV blobs, changing
 only the internal storage schema. It validates stored actor names against
-preserved IDs. It refuses pending application alarms/wakes, facets, cron,
-and unsupported encodings.
+preserved IDs. A pending ordinary Durable Object alarm keeps its original Unix
+millisecond deadline, stored as signed Unix nanoseconds in the SQLite snapshot.
+Retried alarms, ambiguous or inconsistent alarm/wake records, and deadlines out
+of range for workerd are refused. Facets and unsupported encodings are refused;
+legacy cron is not seeded.
+
+Alarm entries live under `<app>/v1/alarms/organism-migrate/`. No Node lease is
+created for this synthetic identity: stock workerd finds its entries through
+the orphan scan and adopts them without opening the actors first. The Bucket
+lease fences cooperative organismd writers, not workerd Nodes or out-of-band
+writers. Keep those stopped throughout offline import and verify.
 
 Bundled KV maps celld's authenticated shard `namespace/0` to workerd's
 `organism:kv` actor for `namespace`. Values, metadata, and absolute expiration
@@ -108,11 +118,9 @@ format and are refused.
 Paused queues, in-flight or retried deliveries, purge transitions, and
 DLQ/redrive state (including transfer receipts) are refused before taking the
 Bucket lease. Broker counters, old lease generations, and celld wakeups are not
-carried into workerd. A snapshot alone does **not** wake a shard on a cold start:
-production activation needs the workerd alarm index seeded for shard #0. The
-fixture uses a workerd producer's non-enqueuing `metrics()` call with a one-shard
-consumer configuration to wake exactly that shard, not a substitute for the
-production alarm-adoption step.
+carried into workerd. A nonempty shard gets a workerd alarm for its earliest
+message visibility time, so stock workerd starts the Queue pump without a
+producer request. Empty shards get no alarm.
 
 Bundled Workflows convert only celld's `complete`, `errored`, and `terminated`
 ledgers. A missing ledger with residual tasks is refused; an empty cell after
@@ -160,8 +168,8 @@ content MD5. Multipart or versioned sources, non-Standard storage classes,
 and checksums other than MD5 are not convertible in this slice. `verify`
 needs no gateway opt-in because it does not write.
 
-Alarm adoption, Registry transformation, rollback, and prune remain later
-slices. Do not use this tool to cut over an actual App yet.
+Registry transformation, rollback, and prune remain later slices. Do not use
+this tool to cut over an actual App yet.
 
 ## Disposable fixture
 

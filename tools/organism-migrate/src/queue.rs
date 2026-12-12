@@ -30,7 +30,7 @@ CREATE INDEX leased ON messages (lease) WHERE lease IS NOT NULL;
 CREATE INDEX retried ON messages (visible_at) WHERE lease IS NULL AND dead = 0 AND attempts > 0;
 CREATE INDEX age ON messages (timestamp);";
 
-pub(crate) fn target(path: &Path, source: &Path, name: &str) -> Result<()> {
+pub(crate) fn target(path: &Path, source: &Path, name: &str) -> Result<Option<i64>> {
     convert(path, source, name).map_err(|error| {
         if error.is::<rusqlite::Error>() {
             anyhow::anyhow!("cannot convert celld Queue SQLite schema to workerd")
@@ -40,7 +40,7 @@ pub(crate) fn target(path: &Path, source: &Path, name: &str) -> Result<()> {
     })
 }
 
-fn convert(path: &Path, source: &Path, name: &str) -> Result<()> {
+fn convert(path: &Path, source: &Path, name: &str) -> Result<Option<i64>> {
     ensure!(
         !name.is_empty()
             && name.len() <= 255
@@ -61,6 +61,7 @@ fn convert(path: &Path, source: &Path, name: &str) -> Result<()> {
         "INSERT INTO _cf_KV VALUES ('queue', ?1)",
         [queue_name_value(name)],
     )?;
+    let mut earliest = None::<i64>;
     {
         let mut select = old.prepare(
             "SELECT seq,id,content_type,body,size,enqueued_at,visible_at FROM __queue_messages ORDER BY seq",
@@ -83,10 +84,11 @@ fn convert(path: &Path, source: &Path, name: &str) -> Result<()> {
                     && !id.is_empty()
                     && size == body.len() as i64
                     && size <= 128_000
-                    && (1..=8_640_000_000_000_000).contains(&timestamp)
-                    && (timestamp..=8_640_000_000_000_000).contains(&visible_at),
+                    && timestamp > 0
+                    && (timestamp..=crate::database::MAX_ALARM_MS).contains(&visible_at),
                 "invalid celld Queue message data"
             );
+            earliest = Some(earliest.map_or(visible_at, |at| at.min(visible_at)));
             // Text and JSON wire bytes match. Stock workerd's raw bytes
             // format delivers ArrayBuffer, whereas celld delivers Uint8Array.
             // Use serializedBody for that known type, not for opaque __sc_encode.
@@ -113,8 +115,13 @@ fn convert(path: &Path, source: &Path, name: &str) -> Result<()> {
             ])?;
         }
     }
+    // Wake a nonempty shard at its first visibility time, not at a legacy
+    // broker's wakeup. The stock Queue pump schedules later work itself.
+    if let Some(at_ms) = earliest {
+        crate::database::seed_alarm(&tx, at_ms)?;
+    }
     tx.commit()?;
-    Ok(())
+    Ok(earliest)
 }
 
 fn validate(db: &Connection) -> Result<()> {

@@ -102,10 +102,30 @@ pub(crate) enum Kind {
     Workflow,
 }
 
+pub(crate) const MAX_ALARM_MS: i64 = i64::MAX / 1_000_000;
+
+/// Pinned workerd util/sqlite-metadata: key 1 stores signed Unix nanoseconds.
+pub(crate) fn seed_alarm(db: &Connection, at_ms: i64) -> Result<()> {
+    ensure!(
+        (1..=MAX_ALARM_MS).contains(&at_ms),
+        "alarm time out of workerd range"
+    );
+    db.execute_batch("CREATE TABLE _cf_METADATA (key INTEGER PRIMARY KEY, value BLOB);")?;
+    db.execute(
+        "INSERT INTO _cf_METADATA VALUES(1, ?1)",
+        [at_ms * 1_000_000],
+    )?;
+    Ok(())
+}
+
+pub(crate) struct Converted {
+    pub name: Option<String>,
+    pub alarm_ms: Option<i64>,
+}
+
 /// Rewrite only celld's internal tables; leave application SQL, rowids, and
-/// opaque structured-clone bytes unchanged. A pending alarm needs its index
-/// entry and SQLite metadata installed together in a later migration stage.
-pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Option<String>> {
+/// opaque structured-clone bytes unchanged.
+pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Converted> {
     use rusqlite::OptionalExtension as _;
     (|| {
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -148,31 +168,46 @@ pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Option<Str
             let kv: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_KV)", [], |row| row.get(0))?;
             ensure!(!kv, "unexpected bundled actor internal KV state");
         }
-        if matches!(kind, Kind::Kv | Kind::Queue | Kind::Workflow) {
-            // KV alarms reclaimed space; Queue alarms are broker wakeups.
-            // Workflow alarms are validated against terminal retention before
-            // conversion. None of these use the legacy alarm in workerd.
-            let unexpected: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM _cf_ALARM WHERE scope IS NOT ?1 OR typeof(at_ms) <> 'integer'
-                    OR (?2 AND (retry IS NOT 0 OR counted_retry IS NOT 0)))",
-                rusqlite::params![scope, matches!(kind, Kind::Queue | Kind::Workflow)], |row| row.get(0),
-            )?;
-            ensure!(!unexpected, "unexpected bundled actor alarm state");
-        } else {
-            ensure!(!alarm, "pending celld alarms are not supported");
+        if kind == Kind::D1 {
+            ensure!(!alarm, "pending celld alarms are not supported for D1");
         }
+        if alarm {
+            // Celld retries replace the due time. Their original alarm and
+            // retry state cannot be represented by workerd's cold index.
+            // The generation itself is a signed SQLite random() token.
+            let unexpected: bool = tx.query_row(
+                "SELECT (SELECT count(*) FROM _cf_ALARM) <> 1
+                    OR EXISTS(SELECT 1 FROM _cf_ALARM WHERE scope COLLATE BINARY IS NOT ?1 OR typeof(at_ms) <> 'integer'
+                    OR (?2 AND (typeof(retry) <> 'integer' OR retry IS NOT 0
+                       OR typeof(counted_retry) <> 'integer' OR counted_retry IS NOT 0
+                       OR typeof(generation) <> 'integer')))",
+                rusqlite::params![scope, kind != Kind::Kv], |row| row.get(0),
+            )?;
+            ensure!(!unexpected, "unexpected or retried celld alarm state");
+        }
+        let alarm_ms = if alarm && kind == Kind::Object {
+            Some(tx.query_row("SELECT at_ms FROM _cf_ALARM", [], |row| row.get(0))?)
+        } else {
+            None
+        };
         let wake: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_cf_WAKE')", [], |row| row.get(0))?;
         if wake {
             let active: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM _cf_WAKE WHERE scope IS NOT ?1
-                 OR at_ms IS NOT (SELECT at_ms FROM _cf_ALARM WHERE scope=?1))",
-                [scope], |row| row.get(0),
+                "SELECT (SELECT count(*) FROM _cf_WAKE) > 1
+                 OR (?2 AND NOT EXISTS(SELECT 1 FROM _cf_WAKE))
+                 OR EXISTS(SELECT 1 FROM _cf_WAKE WHERE scope COLLATE BINARY IS NOT ?1
+                   OR at_ms IS NOT (SELECT at_ms FROM _cf_ALARM)
+                   OR typeof(epoch) <> 'text' OR length(epoch) <> 16
+                   OR epoch GLOB '*[^0-9a-f]*' OR epoch = '0000000000000000'
+                   OR typeof(sequence) <> 'integer' OR sequence < 0)",
+                rusqlite::params![scope, alarm], |row| row.get(0),
             )?;
             ensure!(!active, "active or unexpected celld wake records are not supported");
         }
         let foreign_scope: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM _cf_KV WHERE typeof(scope) <> 'text' OR scope <> ?1 OR typeof(k) <> 'text' OR typeof(v) <> 'blob')
-             OR EXISTS(SELECT 1 FROM _cf_METADATA WHERE typeof(scope) <> 'text' OR scope <> ?1 OR typeof(actor_name) <> 'text')",
+             OR (SELECT count(*) FROM _cf_METADATA) > 1
+             OR EXISTS(SELECT 1 FROM _cf_METADATA WHERE typeof(scope) <> 'text' OR scope COLLATE BINARY <> ?1 OR typeof(actor_name) <> 'text')",
             [scope], |row| row.get(0),
         )?;
         ensure!(!foreign_scope, "unexpected scope or encoding in celld internal rows");
@@ -187,6 +222,10 @@ pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Option<Str
              DROP TABLE _cf_FACETS;
              DROP TABLE IF EXISTS _cf_WAKE;",
         )?;
+        if let Some(at_ms) = alarm_ms {
+            ensure!(name.as_deref() != Some(""), "empty actor name cannot be carried by the workerd alarm index");
+            seed_alarm(&tx, at_ms)?;
+        }
         if matches!(kind, Kind::D1 | Kind::Workflow) {
             // The celld SQL authorizer reserves these LTX operational tables.
             tx.execute_batch("DROP TABLE IF EXISTS _litestream_seq; DROP TABLE IF EXISTS _litestream_lock;")?;
@@ -195,7 +234,7 @@ pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Option<Str
         let integrity: String = tx.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
         ensure!(integrity == "ok", "converted SQLite database failed integrity check");
         tx.commit()?;
-        Ok(name)
+        Ok(Converted { name, alarm_ms })
     })().map_err(|error: anyhow::Error| {
         if error.is::<rusqlite::Error>() {
             anyhow::anyhow!("cannot convert celld SQLite schema to workerd")

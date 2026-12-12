@@ -309,6 +309,7 @@ pub(crate) async fn check_source(
 fn legacy_excluded(key: &Key, app: &str) -> bool {
     key.as_ref().strip_prefix(app).is_some_and(|suffix| {
         suffix.starts_with("/v1/do/")
+            || suffix.starts_with(crate::import::ALARM_PREFIX)
             || suffix.starts_with("/v1/services/kv/blobs/")
             || suffix.starts_with("/buckets/")
     })
