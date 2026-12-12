@@ -577,28 +577,13 @@ impl Supervisor {
             nonce: String::new(),
             stored: None,
         };
-        // A record left by an App that failed to restore stays as it was
-        // should the write fail; without one, or with one that no longer
-        // reads as a record and so restores nothing, a tombstone finishes
-        // the new App off, should its write land after it was refused. A
-        // repair still pending for the name goes first, under the changing
-        // lock, so the record read is the repaired one and never a refused
-        // write that landed late, which this create's own repair would
-        // otherwise write back.
+        // Repair a pending write before reading the previous record, so a
+        // refused create that landed late is never used as its own fallback.
+        // Keep a prior deleted record intact; a fresh create has nothing to
+        // clean up, so its fallback is already marked deleted.
         self.finish_repair(&name).await?;
-        let fallback = match self.registry.get(&name).await {
-            Ok(Some(stale)) if stale.deleted => stale,
-            Ok(Some(_)) => {
-                return Err(Error::Conflict(format!(
-                    "App {name} already has a Registry record"
-                )));
-            }
-            Ok(None) => Record {
-                deleting: true,
-                ..record.clone()
-            },
-            Err(error) => return Err(Error::Internal(error)),
-        };
+        let existing = self.registry.get(&name).await.map_err(Error::Internal)?;
+        let fallback = create_fallback(&record, existing)?;
         // Creating an App is record-only. No runtime credentials, listener,
         // process or exposure exists until its first valid Commit.
         let stored = match self.write_record(&record, claim.as_ref(), fallback).await {
@@ -1939,6 +1924,21 @@ impl Error {
     }
 }
 
+fn create_fallback(record: &Record, existing: Option<Record>) -> Result<Record, Error> {
+    match existing {
+        Some(stale) if stale.deleted => Ok(stale),
+        Some(_) => Err(Error::Conflict(format!(
+            "App {} already has a Registry record",
+            record.app.name
+        ))),
+        None => Ok(Record {
+            deleting: false,
+            deleted: true,
+            ..record.clone()
+        }),
+    }
+}
+
 /// Every App whose Nodes count against the host budget.
 fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
     apps.values()
@@ -2456,6 +2456,45 @@ mod port_tests {
         assert!(error.downcast_ref::<PortsExhausted>().is_some(), "{error}");
         let freed = apps.into_iter().filter(|(name, _)| name != "one").collect();
         assert_eq!(supervisor.new_block(&freed, "shop").unwrap(), first);
+    }
+}
+
+#[cfg(test)]
+mod create_fallback_tests {
+    use super::*;
+
+    fn undeployed_record() -> Record {
+        serde_json::from_value(serde_json::json!({
+            "app": { "name": "shop" },
+            "runtime": "workerd",
+            "created": 2,
+            "generation": 0,
+            "port": 4100
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_fresh_create_falls_back_to_an_inactive_record() {
+        let record = undeployed_record();
+        let fallback = create_fallback(&record, None).ok().unwrap();
+        let mut expected = serde_json::to_value(&record).unwrap();
+        expected["deleted"] = true.into();
+        assert_eq!(serde_json::to_value(fallback).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_replacement_create_falls_back_to_the_previous_deleted_record() {
+        let record = undeployed_record();
+        let previous = Record {
+            created: 1,
+            deleted: true,
+            nonce: "previous-write".to_string(),
+            ..undeployed_record()
+        };
+        let expected = serde_json::to_value(&previous).unwrap();
+        let fallback = create_fallback(&record, Some(previous)).ok().unwrap();
+        assert_eq!(serde_json::to_value(fallback).unwrap(), expected);
     }
 }
 
