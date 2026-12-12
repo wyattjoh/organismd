@@ -1625,7 +1625,7 @@ fn a_lost_registry_ack_with_blocked_repair_keeps_the_possible_secret_set() {
 }
 
 #[test]
-fn refused_overlap_roll_preserves_the_old_instance_and_record() {
+fn mixed_overlap_roll_acknowledges_settings_and_workers_together() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -1638,6 +1638,15 @@ fn refused_overlap_roll_preserves_the_old_instance_and_record() {
     );
     daemon.create_app("shop");
     daemon.commit_artifact("shop", greeter("old"));
+    let (status, patched) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({
+            "memoryMb": 128,
+            "env": { "PREVIOUS": "keep until ACK" },
+        })),
+    );
+    assert_eq!(status, 200, "{patched}");
     let (_, old) = daemon.request("GET", "/apps/shop", None);
     let port = old["port"].as_u64().unwrap() as u16;
     let pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
@@ -1645,12 +1654,25 @@ fn refused_overlap_roll_preserves_the_old_instance_and_record() {
     let key = "_organism/apps/shop.json";
     let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
     proxy.refuse_first_matching(&format!("PUT /{}/{key}", bucket.name));
-    let (status, error) =
-        daemon.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id)));
+    let mut mixed = only_worker("shop", &id);
+    for field in ["owner", "adopt", "placementWeight"] {
+        mixed["settings"] = json!({ (field): null });
+        let (status, error) = daemon.request("POST", "/apps/shop/commit", Some(mixed.clone()));
+        assert_eq!(status, 400, "{field}: {error}");
+    }
+    mixed["settings"] = json!({ "memoryMb": null });
+    let (status, error) = daemon.request("POST", "/apps/shop/commit", Some(mixed.clone()));
     assert_eq!(status, 500, "{error}");
     assert_eq!(proxy.refused_matches(), 1);
     let stored: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
-    for field in ["deployed", "version", "generation", "port", "artifact"] {
+    for field in [
+        "app",
+        "deployed",
+        "version",
+        "generation",
+        "port",
+        "artifact",
+    ] {
         assert_eq!(stored[field], record[field], "{field}");
     }
     let (_, retained) = daemon.request("GET", "/apps/shop", None);
@@ -1662,6 +1684,80 @@ fn refused_overlap_roll_preserves_the_old_instance_and_record() {
     for port in [port + 2, port + 3] {
         assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
+    assert_eq!(retained["memoryMb"], 128);
+    assert_eq!(retained["env"], old["env"]);
+
+    let (status, accepted) = daemon.request("POST", "/apps/shop/commit", Some(mixed));
+    assert_eq!(status, 200, "{accepted}");
+    let stored: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    assert!(stored["app"]["memoryMb"].is_null());
+    assert_eq!(stored["app"]["env"], old["env"]);
+    assert_eq!(
+        stored["generation"],
+        record["generation"].as_u64().unwrap() + 1
+    );
+    assert_eq!(stored["artifact"], id);
+    let (_, current) = daemon.request("GET", "/apps/shop", None);
+    assert!(current["memoryMb"].is_null());
+    assert_eq!(current["env"], old["env"]);
+    assert_eq!(current["artifact"], id);
+    let current_port = current["port"].as_u64().unwrap();
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{current_port}"), "/"),
+        (200, "new".into())
+    );
+}
+
+#[test]
+fn mixed_roll_rechecks_budget_after_another_apps_patch() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            budget_memory_mb: Some(2048),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("old"));
+    daemon.create_app("neighbor");
+    let id = daemon.stage(greeter("new"));
+    let mut commit = only_worker("shop", &id);
+    commit["settings"] = json!({ "memoryMb": 1536 });
+    let key = "_organism/apps/shop.json";
+    let before = bucket.get(key).unwrap();
+    // Suspend after the initial budget check but before candidate launch. An
+    // independent accepted PATCH must neither wait for the Roll nor be undone.
+    proxy.hold_first_response_matching(&format!(
+        "GET /{}/_organism/artifacts/{id}.json",
+        bucket.name
+    ));
+    let (status, error) = thread::scope(|scope| {
+        let roll = scope.spawn(|| daemon.request("POST", "/apps/shop/commit", Some(commit)));
+        wait_until(
+            "the mixed Commit's Artifact read",
+            Duration::from_secs(10),
+            || proxy.holding_response().then_some(()),
+        );
+        let (status, patched) =
+            daemon.request("PATCH", "/apps/neighbor", Some(json!({ "memoryMb": 1024 })));
+        proxy.forward_held_response();
+        assert_eq!(status, 200, "{patched}");
+        roll.join().unwrap()
+    });
+    assert_eq!(status, 409, "{error}");
+    assert!(
+        error["error"].as_str().unwrap().contains("host budget"),
+        "{error}"
+    );
+    assert_eq!(bucket.get(key).unwrap(), before);
+    assert_eq!(
+        daemon.request("GET", "/apps/neighbor", None).1["memoryMb"],
+        1024
+    );
 }
 
 #[test]

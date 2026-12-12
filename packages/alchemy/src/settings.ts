@@ -122,21 +122,28 @@ export const appSettingsOf = (members: readonly Declaring[]): AppSettings => {
 };
 
 /**
- * Whether the App's settings as organismd reports them in `view` differ from
- * `settings`.
+ * The App settings changed by this deploy.
  */
-export const settingsChanged = (settings: AppSettings, view: Client.AppView) =>
-  (view.memoryMb ?? undefined) !== settings.memoryMb ||
-  keyOf(view.env ?? {}) !== keyOf(settings.nodeEnv);
+export type SettingsChange = Client.CommitSettings;
 
 /**
- * The `PATCH /apps/{name}` body that applies `settings`, `null` clearing a
- * limit an earlier deploy set.
+ * Returns the changed fields to send, or undefined when no settings changed.
+ * A missing desired limit clears a previously set one; a missing env clears
+ * a previously nonempty map. Do not send fields already at their desired value.
  */
-export const settingsBody = (settings: AppSettings) => ({
-  memoryMb: settings.memoryMb ?? null,
-  env: settings.nodeEnv,
-});
+export const settingsChange = (
+  settings: AppSettings,
+  view: Client.AppView,
+): SettingsChange | undefined => {
+  const changed: SettingsChange = {};
+  if ((view.memoryMb ?? undefined) !== settings.memoryMb) {
+    changed.memoryMb = settings.memoryMb ?? null;
+  }
+  if (keyOf(view.env ?? {}) !== keyOf(settings.nodeEnv)) {
+    changed.env = settings.nodeEnv;
+  }
+  return Object.keys(changed).length === 0 ? undefined : changed;
+};
 
 /**
  * Tailscale's tag form, as organismd checks it: `tag:`, a letter, then

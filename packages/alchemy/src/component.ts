@@ -28,8 +28,7 @@ import {
   appSettingsOf,
   appSettingsRefusal,
   type OrganismWorkerOptions,
-  settingsBody,
-  settingsChanged,
+  settingsChange,
 } from "./settings.ts";
 import { hostnamesOf, workersDevOf } from "./url.ts";
 
@@ -552,7 +551,7 @@ const committedOfRoots = (roots: readonly (OwnApp | undefined)[]): Committed | u
  * Deploys a component as its own App from the roots Committing it now:
  * creates the App under the anchor's script name unless a member already
  * records one, with the App-wide settings its members' `organism` keys give
- * (or updates an existing App's to them), then Commits every member under
+ * and Commits every member under
  * its own script with its own Service, tagged as its
  * `organism.tailscale.tags` say, when `workersDev` is on and its public
  * hostnames from `domain`, the anchor's script as the default, behind a
@@ -604,12 +603,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
           settings,
         )
       : false;
-  // Settings change in place, before the Commit, which organismd checks
-  // against the Node's memory.
   const current = created ? undefined : yield* client.getApp(app);
-  if (current !== undefined && settingsChanged(settings, current)) {
-    yield* client.updateApp(app, settingsBody(settings));
-  }
   const defaultScript = anchor.script;
   const workers = members.map((member) => {
     const policy = access.get(member.script);
@@ -647,6 +641,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       workers,
       secrets: secretsOf(members),
       defaultScript,
+      settings: current === undefined ? undefined : settingsChange(settings, current),
       exposureChanged:
         previousExposures.size > 1 ||
         (previousExposures.size === 1 && !previousExposures.has(exposure)),

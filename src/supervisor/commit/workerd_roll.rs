@@ -10,7 +10,7 @@ use super::{
     Committed, Error, Supervisor, check_incarnation, commit_default_artifact, deployed_scripts,
     workerd_worker_scripts,
 };
-use crate::app::App;
+use crate::app::{self, App, CommitSettings};
 use crate::artifact::Artifact;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
@@ -50,6 +50,7 @@ impl Supervisor {
         created: u64,
         commit: Deployed,
         change: RollChange<'_>,
+        settings: Option<CommitSettings>,
         claim: Option<&Claim>,
     ) -> Result<Committed, Error> {
         let (fallback, old, tracked) = self.live_entry(name, |entry| {
@@ -70,6 +71,14 @@ impl Supervisor {
         let claimed = || state::check_for(claim, name, fallback.managed_by.as_ref());
         claimed().await?;
         self.finish_repair(name).await?;
+        let mut next = fallback.clone();
+        let changes_settings = settings.is_some();
+        if let Some(settings) = settings {
+            let (app, warnings) = settings.applied(&fallback.app).map_err(Error::Invalid)?;
+            self.check_budget(&self.apps.lock().unwrap(), &app)?;
+            app::log_warnings(&warnings);
+            next.app = app;
+        }
         let artifacts = self.load_workerd_workers(name, &commit).await?;
         let after = inputs(name, &commit, &artifacts)?;
         let settings_roll = matches!(&change, RollChange::Settings(_));
@@ -78,7 +87,6 @@ impl Supervisor {
         } else {
             d1::plan(&after)?
         };
-        let mut next = fallback.clone();
         if let RollChange::Settings(app) = &change {
             next.app = app.clone();
         }
@@ -217,6 +225,12 @@ impl Supervisor {
                         }
                         record.migration_error = Some(failure);
                     }
+                }
+                if changes_settings {
+                    // Other Apps could change the budget during readiness or D1
+                    // handoff. Hold it stable only from settlement through install.
+                    settings_guard = Some(self.app_settings.lock().await);
+                    self.check_budget(&self.apps.lock().unwrap(), &record.app)?;
                 }
                 claimed().await?;
                 self.live_entry(name, |_| self.refuse_while_closing())??;

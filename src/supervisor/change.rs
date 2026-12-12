@@ -61,7 +61,7 @@ impl Supervisor {
                         .flatten()
                 })?;
                 if let Some(committed) = workerd {
-                    supervisor.commit_workerd(&name, created, committed, super::commit::RollChange::Settings(app), claim.as_ref()).await?;
+                    supervisor.commit_workerd(&name, created, committed, super::commit::RollChange::Settings(app), None, claim.as_ref()).await?;
                 } else {
                     supervisor.roll(&name, app, claim.as_ref()).await?;
                 }

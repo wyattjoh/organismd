@@ -4,6 +4,7 @@ import * as Exit from "effect/Exit";
 import {
   type Client,
   type CommitSecrets,
+  type CommitSettings,
   type CommitWorker,
   OrganismApiError,
   type Status,
@@ -11,11 +12,15 @@ import {
 import { accessMarker, type Committed, commitWorkers } from "../../src/commit.ts";
 import { compileWorkerAccess } from "../../src/worker-access.ts";
 
-type Outcome = "ok" | "failed";
+type Outcome = "ok" | "failed" | "lost";
 
 const fakeOrganism = (status: Status = { id: "old" }) => {
-  const commits: { workers: ReadonlyArray<CommitWorker>; secrets: CommitSecrets | undefined }[] =
-    [];
+  const commits: {
+    workers: ReadonlyArray<CommitWorker>;
+    secrets: CommitSecrets | undefined;
+    settings: CommitSettings | undefined;
+  }[] = [];
+  const patches: Record<string, unknown>[] = [];
   const commitOutcomes: Outcome[] = [];
   let versions = 0;
   const failure = (status: number | undefined, message = "failed") =>
@@ -24,11 +29,20 @@ const fakeOrganism = (status: Status = { id: "old" }) => {
   const client = {
     status: () => Effect.succeed(status),
     digestKey: () => Effect.succeed(undefined),
-    commit: (_name: string, workers: ReadonlyArray<CommitWorker>, secrets?: CommitSecrets) =>
+    updateApp: (_name: string, body: Record<string, unknown>) =>
+      Effect.sync(() => patches.push(body)),
+    commit: (
+      _name: string,
+      workers: ReadonlyArray<CommitWorker>,
+      secrets: CommitSecrets | undefined,
+      _defaultScript: string,
+      settings: CommitSettings | undefined,
+    ) =>
       Effect.suspend(() => {
-        commits.push({ workers, secrets });
+        commits.push({ workers, secrets, settings });
         const outcome = commitOutcomes.shift() ?? "ok";
         if (outcome === "failed") return Effect.fail(failure(500));
+        if (outcome === "lost") return Effect.fail(failure(undefined));
         versions += 1;
         return Effect.succeed({ version: `v${versions}` });
       }),
@@ -37,6 +51,7 @@ const fakeOrganism = (status: Status = { id: "old" }) => {
   return {
     client,
     commits,
+    patches,
     nextCommit: (outcome: Outcome) => commitOutcomes.push(outcome),
   };
 };
@@ -58,6 +73,7 @@ const deploy = (
   artifact: string | undefined = "a1",
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
   callees: ReturnType<typeof worker<string | undefined>>[] = [],
+  settings?: CommitSettings,
 ) =>
   Effect.runPromiseExit(
     commitWorkers(
@@ -78,6 +94,7 @@ const deploy = (
               },
         defaultScript: "api",
         exposureChanged: false,
+        settings,
       },
       previous,
       onFailedFirstCommit,
@@ -155,6 +172,49 @@ describe("commitWorkers", () => {
       },
       worker("a2", "open"),
     ]);
+  });
+
+  test("refuses a mixed update on a daemon without Commit settings, without writing", async () => {
+    const organism = fakeOrganism({ id: "old", workerdCommitVersion: 1 });
+    const previous = succeeded(await deploy(organism, undefined, {}));
+    const result = await deploy(organism, previous, {}, "a2", Effect.void, [], { memoryMb: 256 });
+    expect(Exit.isFailure(result) && String(result.cause)).toContain("workerdCommitSettings");
+    expect(organism.commits).toHaveLength(1);
+    expect(organism.patches).toEqual([]);
+  });
+
+  test("does not fall back or compensate when a mixed Commit fails or its response is lost", async () => {
+    const organism = fakeOrganism({ id: "new", workerdCommitSettings: true });
+    const previous = succeeded(await deploy(organism, undefined, {}));
+    const settings = { memoryMb: null, env: {} };
+    const retry = () => deploy(organism, previous, {}, "a2", Effect.void, [], settings);
+    for (const [index, outcome] of (["failed", "lost"] as const).entries()) {
+      organism.nextCommit(outcome);
+      expect(Exit.isFailure(await retry())).toBe(true);
+      expect(organism.commits).toHaveLength(index + 2);
+      expect(organism.patches).toEqual([]);
+    }
+    expect(succeeded(await retry()).artifact).toBe("a2");
+    expect(organism.commits.map((commit) => commit.settings)).toEqual([
+      undefined,
+      settings,
+      settings,
+      settings,
+    ]);
+    expect(organism.patches).toEqual([]);
+  });
+
+  test("PATCHes a settings-only change without capability but defers settings for pending Workers", async () => {
+    const organism = fakeOrganism();
+    const previous = succeeded(await deploy(organism, undefined, {}));
+    const settings = { memoryMb: 256 };
+    const pending = [worker(undefined, "greeter")];
+    succeeded(await deploy(organism, previous, {}, "a2", Effect.void, pending, settings));
+    expect(organism.patches).toEqual([]);
+    succeeded(await deploy(organism, previous, {}, "a1", Effect.void, [], settings));
+    succeeded(await deploy(organism, previous, {}));
+    expect(organism.patches).toEqual([settings]);
+    expect(organism.commits).toHaveLength(1);
   });
 
   test("Commits a single Worker's Artifact as a list of one", async () => {

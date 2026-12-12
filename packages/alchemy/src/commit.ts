@@ -3,6 +3,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import type * as Client from "./client.ts";
 import { secretsDigest } from "./env.ts";
+import type { SettingsChange } from "./settings.ts";
 import { type AccessClause, type WorkerAccess, WORKER_ACCESS_VERSION } from "./worker-access.ts";
 
 /**
@@ -69,6 +70,13 @@ export class WorkerAccessError extends Data.TaggedError("WorkerAccessError")<{
 }> {}
 
 /**
+ * The component's settings cannot be applied alongside its Worker update.
+ */
+export class CommitSettingsError extends Data.TaggedError("CommitSettingsError")<{
+  readonly message: string;
+}> {}
+
+/**
  * A member to Commit, which may not have staged an Artifact yet.
  */
 export type WorkerArtifact = Omit<Client.CommitWorker, "artifact"> & {
@@ -92,7 +100,8 @@ export const isCommitted = (
 };
 
 /**
- * Commits the Workers when their Artifact, bindings or exposure changes.
+ * Commits the Workers when their Artifact, bindings or exposure changes,
+ * including any changed settings. With no Worker change, PATCH settings alone.
  *
  * @param client - The organismd client.
  * @param name - The App's name.
@@ -101,6 +110,7 @@ export const isCommitted = (
  *   no Worker reach; each Worker deploys under its own script with its
  *   exposure, and `exposureChanged` says whether that exposure differs from
  *   the last Commit's, which Commits again even when no Artifact changed.
+ *   `settings` names only the changed App-wide settings, if any.
  * @param previous - What the App last Committed; `undefined` for a new App.
  * @param onFailedFirstCommit - Runs when the App's first Commit fails, such
  *   as deleting the App just created for it.
@@ -114,6 +124,7 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
     secrets: Client.CommitSecrets;
     defaultScript: string;
     exposureChanged: boolean;
+    settings?: SettingsChange | undefined;
   },
   previous: Committed | undefined,
   onFailedFirstCommit: Effect.Effect<void> = Effect.void,
@@ -149,11 +160,25 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
     digest === previous.secrets &&
     !want.exposureChanged
   ) {
+    if (want.settings !== undefined) {
+      yield* client.updateApp(name, want.settings);
+    }
     return previous;
   }
 
+  if (want.settings !== undefined && (yield* client.status()).workerdCommitSettings !== true) {
+    return yield* new CommitSettingsError({
+      message: `Organism: App ${name} needs a daemon advertising workerdCommitSettings at GET /status to change App settings and Workers together.`,
+    });
+  }
   const result = yield* client
-    .commit(name, workers, digest === undefined ? undefined : want.secrets, want.defaultScript)
+    .commit(
+      name,
+      workers,
+      digest === undefined ? undefined : want.secrets,
+      want.defaultScript,
+      want.settings,
+    )
     .pipe(Effect.tapError(() => (previous === undefined ? onFailedFirstCommit : Effect.void)));
   return {
     artifact: last.artifact,

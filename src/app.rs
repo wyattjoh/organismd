@@ -165,7 +165,7 @@ pub struct ManagedBy {
 
 /// A change to a running App: every field present replaces the App's own,
 /// and a `null` limit clears it. The name never changes.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Patch {
     #[serde(default, deserialize_with = "present")]
@@ -244,6 +244,29 @@ impl Patch {
             worker_services: app.worker_services.clone(),
             owner: app.owner.clone(),
         }
+    }
+}
+
+/// The settings a Worker Commit can apply alongside its Config. This is
+/// deliberately narrower than PATCH: no takeover or legacy placement.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommitSettings {
+    #[serde(default, deserialize_with = "present")]
+    memory_mb: Option<Option<u64>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+}
+
+impl CommitSettings {
+    /// Uses the same settings validation and clear/replace semantics as PATCH.
+    pub fn applied(self, app: &App) -> Result<(App, Vec<String>), String> {
+        Patch {
+            memory_mb: self.memory_mb,
+            env: self.env,
+            ..Patch::default()
+        }
+        .applied(app)
     }
 }
 

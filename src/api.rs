@@ -399,6 +399,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
         "workerdCommitVersion": status["workerdCommitVersion"],
         "workerdWorkflowAliases": status["workerdWorkflowAliases"],
         "workerdDurableObjectMoves": status["workerdDurableObjectMoves"],
+        "workerdCommitSettings": status["workerdCommitSettings"],
         "apps": apps,
         "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix"]),
         "public": pick(&status["public"], &["enabled", "domains"]),
@@ -602,6 +603,9 @@ struct CommitRequest {
     /// Native App secrets by Worker script and binding name. Never enter Deployed.
     #[serde(default)]
     secrets: crate::secrets::commit_sets::SecretBindings,
+    /// App settings to acknowledge with the Worker Config.
+    #[serde(default)]
+    settings: Option<crate::app::CommitSettings>,
     /// The shape from before per-Worker exposure, refused by name.
     #[serde(default)]
     artifacts: Retired,
@@ -611,7 +615,14 @@ impl CommitRequest {
     /// The Commit it asks for.
     fn into_commit(
         self,
-    ) -> Result<(Deployed, crate::secrets::commit_sets::SecretBindings), supervisor::Error> {
+    ) -> Result<
+        (
+            Deployed,
+            crate::secrets::commit_sets::SecretBindings,
+            Option<crate::app::CommitSettings>,
+        ),
+        supervisor::Error,
+    > {
         let refused = |why: &str| Err(supervisor::Error::Invalid(why.to_string()));
         if self.artifacts.present() {
             return refused(
@@ -634,6 +645,7 @@ impl CommitRequest {
                 default_script: self.default_script,
             },
             self.secrets,
+            self.settings,
         ))
     }
 }
@@ -655,20 +667,23 @@ async fn commit(
             return error(status, "invalid Commit request body".into());
         }
     };
-    let (commit, secrets) = match request.into_commit() {
+    let (commit, secrets, settings) = match request.into_commit() {
         Ok(commit) => commit,
         Err(refused) => return refused.into_response(),
     };
     // A disconnected caller must not abandon a live candidate or Registry CAS.
     let app_name = name.clone();
-    let committed =
-        tokio::spawn(async move { supervisor.commit(&app_name, commit, secrets, claim).await })
+    let committed = tokio::spawn(async move {
+        supervisor
+            .commit(&app_name, commit, secrets, settings, claim)
             .await
-            .unwrap_or_else(|error| {
-                Err(supervisor::Error::Internal(anyhow::anyhow!(
-                    "the Commit failed: {error}"
-                )))
-            });
+    })
+    .await
+    .unwrap_or_else(|error| {
+        Err(supervisor::Error::Internal(anyhow::anyhow!(
+            "the Commit failed: {error}"
+        )))
+    });
     respond(committed.map(|committed| {
         json!({
             "app": name,

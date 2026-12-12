@@ -6,13 +6,85 @@ import {
   DEPLOY_TIMEOUT,
   api,
   appFor,
+  commits,
+  countingProxy,
   expectSuccess,
+  memoryBudgetMb,
   oneBlock,
   serve,
   stack,
   stackSource,
   workerSource,
 } from "./harness.ts";
+
+describe.skipIf(oneBlock !== undefined)("an App with two free Slots", () => {
+  test(
+    "applies a mixed deploy in one generation and keeps settings-only deploys independent",
+    async () => {
+      const shop = stack({
+        "alchemy.run.ts": stackSource({}),
+        "worker.ts": workerSource("hello"),
+      });
+      const proxy = countingProxy();
+      try {
+        expectSuccess("first deploy", await shop.deploy());
+        const app = await appFor(shop.stage);
+        const path = `/apps/${app!.name}`;
+        const view = async () => (await api("GET", path)).body;
+        const generation = (app: any) =>
+          app.nodes.find((node: any) => node.publicPort === app.port).generation;
+        const patches = () => proxy.count((method, route) => method === "PATCH" && route === path);
+        const before = await view();
+        const memoryMb = Math.floor(memoryBudgetMb / 2);
+        shop.write(
+          "alchemy.run.ts",
+          stackSource({
+            workerProps: `organism: { memoryMb: ${memoryMb}, nodeEnv: { MODE: "mixed" } },`,
+          }),
+        );
+        shop.write("worker.ts", workerSource("rolled"));
+        expectSuccess("mixed deploy", await shop.deploy(proxy.env));
+        const mixed = await view();
+        expect(mixed.memoryMb).toBe(memoryMb);
+        expect(mixed.env).toEqual({ MODE: "mixed" });
+        expect(generation(mixed)).toBe(generation(before) + 1);
+        expect(mixed.artifact).not.toBe(before.artifact);
+        expect(await serve(shop.stage)).toEqual({ status: 200, body: "rolled" });
+        expect(proxy.count(commits)).toBe(1);
+        expect(patches()).toBe(0);
+
+        shop.write("alchemy.run.ts", stackSource({}));
+        expectSuccess("settings-only deploy", await shop.deploy(proxy.env));
+        const cleared = await view();
+        expect(cleared.memoryMb ?? null).toBeNull();
+        expect(cleared.env ?? {}).toEqual({});
+        expect(cleared.artifact).toBe(mixed.artifact);
+        expect(proxy.count(commits)).toBe(1);
+        expect(patches()).toBe(1);
+
+        expectSuccess("no-op deploy", await shop.deploy(proxy.env));
+        expect(generation(await view())).toBe(generation(cleared));
+        expect(proxy.count(commits)).toBe(1);
+        expect(patches()).toBe(1);
+
+        const set = await api("PATCH", path, { memoryMb, env: { FOO: "bar" } });
+        expect(set.status).toBe(200);
+        expect(set.body.env).toEqual({ FOO: "bar" });
+        expect((await api("PATCH", path, { env: {} })).status).toBe(200);
+        const patched = await view();
+        expect(patched.memoryMb).toBe(memoryMb);
+        expect(patched.env ?? {}).toEqual({});
+        expect((await api("PATCH", path, { memoryMb: null })).status).toBe(200);
+        expect((await view()).memoryMb ?? null).toBeNull();
+        expect((await view()).artifact).toBe(mixed.artifact);
+      } finally {
+        proxy.stop();
+        await shop.dispose();
+      }
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
 
 describe.skipIf(oneBlock === undefined)("an App on an Organism with one port block", () => {
   test(
@@ -36,10 +108,14 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
         // replacement Node cannot start with its Slot occupied.
         shop.write(
           "alchemy.run.ts",
-          stackSource({ workerProps: 'organism: { nodeEnv: { ORGANISM_TEST: "rolled" } },' }),
+          stackSource({
+            workerProps: `organism: { memoryMb: ${Math.floor(memoryBudgetMb / 2)} },`,
+          }),
         );
         shop.write("worker.ts", workerSource("rolled"));
-        const run = await shop.deploy();
+        const proxy = countingProxy();
+        const run = await shop.deploy(proxy.env).finally(proxy.stop);
+        expect(proxy.count(commits)).toBe(1);
         expect(run.exitCode).not.toBe(0);
         expect(run.output).toContain(
           `public port ${Number(oneBlock) + 2} or operator port ${Number(oneBlock) + 3}, the Node's slot of the App's port block, is taken`,
@@ -57,7 +133,8 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
           healthy: true,
         });
         expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello" });
-        expect(view.env ?? {}).toEqual({});
+        expect(view.memoryMb).toBe(before.memoryMb);
+        expect(proxy.count((method, route) => method === "PATCH" && route === path)).toBe(0);
       } finally {
         await shop.dispose();
       }

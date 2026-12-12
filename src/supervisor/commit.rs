@@ -464,6 +464,7 @@ impl Supervisor {
         name: &str,
         commit: Deployed,
         mut secrets: SecretBindings,
+        settings: Option<crate::app::CommitSettings>,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
@@ -493,6 +494,7 @@ impl Supervisor {
             created,
             commit,
             workerd_roll::RollChange::Commit(&secrets),
+            settings,
             claim.as_ref(),
         )
         .await

@@ -91,6 +91,10 @@ export type Status = {
   workerdWorkflowAliases?: boolean | undefined;
   /** Whether the daemon can settle replayed Durable Object moves. */
   workerdDurableObjectMoves?: boolean | undefined;
+  /**
+   * Whether a Commit can acknowledge App settings alongside its Workers.
+   */
+  workerdCommitSettings?: boolean | undefined;
   /** Absent on a daemon predating Worker Access Commits. */
   workerAccessVersion?: number;
   sandbox?: { mode: "none" | "landlock" };
@@ -124,6 +128,15 @@ export type CommittedWorkers = {
       }[];
     };
   })[];
+};
+
+/**
+ * The settings an App Commit can replace. Omitted fields stay unchanged;
+ * null memory selects automatic allocation and an empty env clears it.
+ */
+export type CommitSettings = {
+  memoryMb?: number | null | undefined;
+  env?: Record<string, string> | undefined;
 };
 
 /**
@@ -173,6 +186,7 @@ export type Client = {
     workers: ReadonlyArray<CommitWorker>,
     secrets: CommitSecrets | undefined,
     defaultScript: string,
+    settings?: CommitSettings | undefined,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
    * The key, hex, that the deploy's stack and stage key their secrets
@@ -551,7 +565,7 @@ export const make = (
       ),
     stageAsset: (sha256, body) =>
       request("PUT", `/artifacts/assets/${sha256}`, body, { leased: true }).pipe(Effect.asVoid),
-    commit: (name, workers, secrets, defaultScript) =>
+    commit: (name, workers, secrets, defaultScript, settings) =>
       request<CommitResult>(
         "POST",
         `${app(name)}/commit`,
@@ -559,6 +573,7 @@ export const make = (
           workers,
           defaultScript,
           ...(secrets === undefined ? {} : { secrets }),
+          ...(settings === undefined ? {} : { settings }),
         },
         { leased: true },
       ).pipe(Effect.map((response) => response.body)),
