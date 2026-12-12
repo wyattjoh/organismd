@@ -89,6 +89,8 @@ export type Status = {
   workerdCommitVersion?: number | undefined;
   /** Whether native Workflow definitions may have multiple binding names. */
   workerdWorkflowAliases?: boolean | undefined;
+  /** Whether the daemon can settle replayed Durable Object moves. */
+  workerdDurableObjectMoves?: boolean | undefined;
   /** Absent on a daemon predating Worker Access Commits. */
   workerAccessVersion?: number;
   sandbox?: { mode: "none" | "landlock" };
@@ -102,6 +104,26 @@ export type Status = {
    * tailnet's MagicDNS suffix once the node has read it.
    */
   tailscale?: { enabled: boolean; magicDnsSuffix?: string | null | undefined } | undefined;
+};
+
+/**
+ * A scoped projection of the App's acknowledged Artifacts and held classes.
+ * No uniqueKeys or Commit-only bindings leave the daemon.
+ */
+export type CommittedWorkers = {
+  owner: string | null;
+  managedBy: { stack: string; stage: string } | null;
+  durableObjectClasses: { script: string; className: string }[];
+  workers: (WorkerView & {
+    config: {
+      durable_objects?: { bindings?: { name: string; class_name: string }[] };
+      migrations?: {
+        tag?: string;
+        renamed_classes?: { from: string; to: string }[];
+        transferred_classes?: { from_script: string; from: string; to: string }[];
+      }[];
+    };
+  })[];
 };
 
 /**
@@ -120,6 +142,8 @@ export type Client = {
    * The App, or `undefined` when it doesn't exist.
    */
   getApp: (name: string) => Effect.Effect<AppView | undefined, OrganismApiError>;
+  /** Reads the App's acknowledged Workers and DO class holders together. */
+  committedWorkers: (name: string) => Effect.Effect<CommittedWorkers | undefined, OrganismApiError>;
   createApp: (body: Record<string, unknown>) => Effect.Effect<AppView, OrganismApiError>;
   updateApp: (
     name: string,
@@ -498,6 +522,10 @@ export const make = (
       request<Status>("GET", "/status", undefined).pipe(Effect.map((response) => response.body)),
     getApp: (name) =>
       request<AppView>("GET", app(name), undefined, {
+        accept: (status) => status === 200 || status === 404,
+      }).pipe(Effect.map((response) => (response.status === 404 ? undefined : response.body))),
+    committedWorkers: (name) =>
+      request<CommittedWorkers>("GET", `${app(name)}/workers`, undefined, {
         accept: (status) => status === 200 || status === 404,
       }).pipe(Effect.map((response) => (response.status === 404 ? undefined : response.body))),
     createApp: (body) =>

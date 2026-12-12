@@ -72,6 +72,7 @@ import {
   type Root,
 } from "./component.ts";
 import { workerMigrations } from "./d1.ts";
+import { movedFrom, moveSteps, planClassMoves } from "./do-moves.ts";
 import {
   componentOf,
   declaredItemsOf,
@@ -120,8 +121,7 @@ const refuseIf = (fqn: string, refusal: string | undefined) =>
  * Refuses props, binding data or env values an Organism can't deploy, so the
  * plan fails before anything is written, naming the prop, binding, class or
  * value, then warns about the Durable Object classes it retires or hosts
- * again. `output` is what the Worker last deployed, whose classes may be
- * retired but not renamed.
+ * again. Class moves are checked separately against the App's Commit.
  */
 const validate = (
   fqn: string,
@@ -129,24 +129,19 @@ const validate = (
   rows: readonly BindingRow[],
   script: string | undefined,
   output: WorkerAttributes | undefined,
+  departures: readonly string[],
   requireResolvedServiceProps = false,
 ) =>
   refuseIf(
     fqn,
     workerPropsRefusal(props) ??
-      refusalOf(rows, { script, ...previousOf(output), requireResolvedServiceProps }) ??
+      refusalOf(rows, {
+        script,
+        previousClasses: classesOf(output),
+        requireResolvedServiceProps,
+      }) ??
       envRefusal(workerEnv(props.env, rows, undefined)),
-  ).pipe(Effect.andThen(warnRetirements(fqn, rows, script, output)));
-
-/**
- * The Durable Object classes and bindings a deployed Worker hosted, as
- * {@link refusalOf} compares them.
- */
-const previousOf = (output: WorkerAttributes | undefined) => ({
-  previousClasses: classesOf(output),
-  previousBindings: output?.organism?.classBindings,
-  retiredClasses: output?.organism?.retiredClasses,
-});
+  ).pipe(Effect.andThen(warnRetirements(fqn, rows, script, output, departures)));
 
 /**
  * Warns, at plan time, about each Durable Object class the Worker stops
@@ -158,10 +153,11 @@ const warnRetirements = (
   rows: readonly BindingRow[],
   script: string | undefined,
   output: WorkerAttributes | undefined,
+  departures: readonly string[],
 ) =>
   Effect.gen(function* () {
     const current = hostedClasses(rows, script);
-    for (const className of retiredClasses(classesOf(output), [], current)) {
+    for (const className of retiredClasses(classesOf(output), [], [...current, ...departures])) {
       yield* planWarning(
         `Worker ${fqn} retires Durable Object class ${className}; its objects stay in the App's Prefix, and hosting the class again under this Worker serves them again`,
       );
@@ -184,15 +180,15 @@ const withClasses = (
   rows: readonly BindingRow[],
   script: string,
   output: WorkerAttributes | undefined,
+  departures: readonly string[],
 ): WorkerAttributes => {
   if (attributes.organism === undefined) {
     return attributes;
   }
-  const retired = retiredClasses(
-    classesOf(output),
-    output?.organism?.retiredClasses ?? [],
-    hostedClasses(rows, script),
-  );
+  const retired = retiredClasses(classesOf(output), output?.organism?.retiredClasses ?? [], [
+    ...hostedClasses(rows, script),
+    ...departures,
+  ]);
   const bindings = hostedBindings(rows, script);
   return {
     ...attributes,
@@ -605,12 +601,13 @@ const buildWithBindings = Effect.fn(function* (
   script: string,
   consumers: readonly Record<string, unknown>[],
   selfUrl: string | undefined,
+  moves: ReturnType<typeof moveSteps>,
   planned = false,
 ) {
   const env = workerEnv(props.env, rows, selfUrl);
   const configured = withD1Migrations(
     withConfig(yield* build(fqn, props, rows, script, selfUrl, planned), {
-      ...bindingConfig(rows, script, consumers),
+      ...bindingConfig(rows, script, consumers, moves),
       ...envConfig(env),
     }),
     yield* d1MigrationsFor(fqn, rows),
@@ -697,7 +694,8 @@ export const WorkerLive = () =>
       // Alchemy resolves the live provider during planning even when a Worker's
       // props are unresolved and it skips `read`. Reuse this status for URLs.
       const status = yield* Effect.cached(client.status());
-      const { workerdCommitVersion, workerdWorkflowAliases } = yield* status.pipe(Effect.orDie);
+      const { workerdCommitVersion, workerdWorkflowAliases, workerdDurableObjectMoves } =
+        yield* status.pipe(Effect.orDie);
       if (workerdCommitVersion !== 1) {
         return yield* Effect.die(
           new Client.WorkerdCommitVersionError({
@@ -718,6 +716,9 @@ export const WorkerLive = () =>
           }
         }
       }
+      const classMoves = yield* planClassMoves(client, workerdDurableObjectMoves === true).pipe(
+        Effect.orDie,
+      );
       // For the deletes of one command: the Workers whose delete began, the
       // App each member is in as the Worker Committing it last recorded, and
       // the Apps deleted, so concurrent deletes delete each App once.
@@ -790,7 +791,9 @@ export const WorkerLive = () =>
         const name = yield* knownScriptName(id, instanceId, props, output);
         // The plan checked these already; nothing unsupported is staged
         // even if a binding changed after planning.
-        yield* validate(fqn, props, rows, name, output, true);
+        const classPlan = yield* classMoves.resolved({ fqn, rows, script: name });
+        const departures = movedFrom(classPlan, fqn, name);
+        yield* validate(fqn, props, rows, name, output, departures, true);
         yield* refuseIf(fqn, workflowAliasRefusal(itemsOf(rows), supportsWorkflowAliases));
         yield* refuseIf(
           fqn,
@@ -808,6 +811,7 @@ export const WorkerLive = () =>
             `the Queues its Queue Consumers name were not all known within ${Duration.format(QUEUE_WAIT)}`,
           );
         }
+        const moves = classPlan.get(fqn) ?? [];
         const built = yield* buildWithBindings(
           client,
           fqn,
@@ -816,6 +820,7 @@ export const WorkerLive = () =>
           name,
           consumers,
           yield* selfUrlFor(props, rows, name),
+          moveSteps(moves),
         );
         if (built.site !== undefined) {
           yield* stageAssets(client, built.site);
@@ -865,7 +870,7 @@ export const WorkerLive = () =>
             others,
             previous,
           );
-          return withClasses({ ...attributes, ...own }, rows, name, output);
+          return withClasses({ ...attributes, ...own }, rows, name, output, departures);
         }
         const member: Member = {
           id,
@@ -909,7 +914,13 @@ export const WorkerLive = () =>
               );
             }),
         );
-        return withClasses({ ...attributes, ...deployed.get(fqn)! }, rows, name, output);
+        return withClasses(
+          { ...attributes, ...deployed.get(fqn)! },
+          rows,
+          name,
+          output,
+          departures,
+        );
       });
       return {
         stables: ["workerId", "workerName", "accountId"],
@@ -950,7 +961,14 @@ export const WorkerLive = () =>
           const props = olds as Props;
           const rows = (stack.bindings[fqn] ?? []) as BindingRow[];
           const script = yield* scriptName(id, instanceId, props, output);
-          yield* validate(fqn, props, rows, script, output);
+          yield* validate(
+            fqn,
+            props,
+            rows,
+            script,
+            output,
+            movedFrom(classMoves.planned, fqn, script),
+          );
           yield* validateUrls(fqn, props, rows);
           // A pinned name not resolved yet builds under the physical name,
           // for checking alone; the reconcile builds under the real one.
@@ -987,14 +1005,21 @@ export const WorkerLive = () =>
           if (!isResolved(withoutEnvEffects(news as Props))) {
             yield* refuseIf(
               fqn,
-              refusalOf(rows, { script: output?.workerName, ...previousOf(output) }),
+              refusalOf(rows, { script: output?.workerName, previousClasses: classesOf(output) }),
             );
-            yield* warnRetirements(fqn, rows, output?.workerName, output);
+            yield* warnRetirements(
+              fqn,
+              rows,
+              output?.workerName,
+              output,
+              movedFrom(classMoves.planned, fqn, output?.workerName),
+            );
             return UPDATE;
           }
           const props = news as Props;
           const script = yield* knownScriptName(id, instanceId, props, output);
-          yield* validate(fqn, props, rows, script, output);
+          const classPlan = yield* classMoves.resolved({ fqn, rows, script });
+          yield* validate(fqn, props, rows, script, output, movedFrom(classPlan, fqn, script));
           yield* validateUrls(fqn, props, rows);
           if (!isResolved(newBindings)) {
             return UPDATE;
@@ -1006,15 +1031,35 @@ export const WorkerLive = () =>
             return UPDATE;
           }
           const selfUrl = yield* selfUrlFor(props, rows, script);
+          const moves = moveSteps(classPlan.get(fqn) ?? []);
           // An unchanged Website plans no build; a changed one builds, so a
           // build an Organism can't deploy fails the plan.
           const planned = !isWebsite(props)
             ? undefined
-            : yield* buildWithBindings(client, fqn, props, rows, script, consumers, selfUrl, true);
+            : yield* buildWithBindings(
+                client,
+                fqn,
+                props,
+                rows,
+                script,
+                consumers,
+                selfUrl,
+                moves,
+                true,
+              );
           const built =
             planned !== undefined && planned.digest === output?.hash?.input
               ? planned
-              : yield* buildWithBindings(client, fqn, props, rows, script, consumers, selfUrl);
+              : yield* buildWithBindings(
+                  client,
+                  fqn,
+                  props,
+                  rows,
+                  script,
+                  consumers,
+                  selfUrl,
+                  moves,
+                );
           const renamed = (olds as Props | undefined)?.name !== props.name;
           if (ownAppOf(output) === undefined) {
             yield* refuseForeignAppOf(client, { id, fqn, instanceId }, script);

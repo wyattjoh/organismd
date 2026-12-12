@@ -187,18 +187,6 @@ describe("refusalOf", () => {
       'R2 binding Files sets jurisdiction "eu"',
     ],
     [
-      "a Durable Object transfer",
-      [
-        row("Counter", {
-          type: "durable_object_namespace",
-          name: "Counter",
-          className: "Counter",
-          transferredFrom: "OldApi",
-        }),
-      ],
-      "Durable Object class Counter is transferred from another Worker",
-    ],
-    [
       "a Durable Object on another Worker",
       [
         row("Counter", {
@@ -243,22 +231,13 @@ describe("refusalOf", () => {
     });
   });
 
-  test("refuses renaming a Durable Object class", () => {
-    const message =
-      "Durable Object class Counter would be renamed to Tally, which an Organism does not support";
-    // `renamedFrom` names the class the Worker hosted before.
-    expect(refusal([hosted("Tally", "Tally", { renamedFrom: "Counter" })], ["Counter"])).toContain(
-      message,
-    );
-    // A new `className` under the binding that held the class before.
-    expect(refusal([hosted("Counter", "Tally")], ["Counter"])).toContain(message);
-    expect(
-      refusalOf([hosted("Store", "Tally")], {
-        script: "shop",
-        previousClasses: ["Counter"],
-        previousBindings: { Store: "Counter" },
-      }),
-    ).toContain(message);
+  test("keeps move metadata out of the native binding", () => {
+    for (const hint of [{ renamedFrom: "Counter" }, { transferredFrom: "OldApi" }]) {
+      expect(bindingConfig([hosted("Store", "Tally", hint)], "shop")).toEqual({
+        durable_objects: { bindings: [{ name: "Store", class_name: "Tally" }] },
+        migrations: [{ tag: "class:Tally", new_sqlite_classes: ["Tally"] }],
+      });
+    }
   });
 
   test("leaves out Domain's retiring classes the Worker doesn't host, and refuses one it does", () => {
@@ -277,42 +256,8 @@ describe("refusalOf", () => {
     );
   });
 
-  test("refuses renaming a class an earlier deploy retired", () => {
-    expect(
-      refusalOf([hosted("Tally", "Tally", { renamedFrom: "Counter" })], {
-        script: "shop",
-        previousClasses: [],
-        retiredClasses: ["Counter"],
-      }),
-    ).toContain("Durable Object class Counter would be renamed to Tally");
-  });
-
-  test("hosts a retired class again under a binding that held another class", () => {
-    expect(
-      refusalOf([hosted("Store", "Counter")], {
-        script: "shop",
-        previousClasses: ["Tally"],
-        previousBindings: { Store: "Tally" },
-        retiredClasses: ["Counter"],
-      }),
-    ).toBeUndefined();
-  });
-
-  test("leaves an inert `renamedFrom` alone", () => {
-    // The Worker never hosted the old class, or still does.
-    expect(refusal([hosted("Tally", "Tally", { renamedFrom: "Counter" })])).toBeUndefined();
-    expect(
-      refusal(
-        [hosted("Tally", "Tally", { renamedFrom: "Counter" }), hosted("Counter", "Counter")],
-        ["Counter"],
-      ),
-    ).toBeUndefined();
-  });
-
-  test("still refuses transferring a Durable Object class", () => {
-    expect(refusal([hosted("Tally", "Tally", { transferredFrom: ["Other"] })])).toContain(
-      "Durable Object class Tally is transferred from another Worker",
-    );
+  test("does not require a migration to rebind a retired class", () => {
+    expect(refusal([hosted("Store", "Counter")], ["Tally"])).toBeUndefined();
   });
 
   test("allows env values, which the Entry wrapper delivers", () => {

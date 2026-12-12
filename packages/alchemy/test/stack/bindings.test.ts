@@ -263,7 +263,7 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
   [
     "a Durable Object transfer",
     `yield* worker.bind("Counter", { bindings: [{ type: "durable_object_namespace", name: "Counter", className: "Counter", transferredFrom: "OldApi" }] });`,
-    "Durable Object class Counter is transferred from another Worker",
+    "Durable Object class Counter cannot verify a source in its existing App",
   ],
   [
     "a Container binding",

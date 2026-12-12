@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 const cli = new URL("../../../node_modules/alchemy/bin/cli.js", import.meta.url).pathname;
 const fixture = new URL("./fixtures/workerd-commit-stack.ts", import.meta.url).pathname;
 
-for (const { label, capability, supported, aliases = false } of [
+for (const { label, capability, supported, aliases = false, moveRefusal } of [
   { label: "legacy Worker Access only", capability: { workerAccessVersion: 1 }, supported: false },
   {
     label: "unsupported workerd Commit version",
@@ -11,6 +11,18 @@ for (const { label, capability, supported, aliases = false } of [
     supported: false,
   },
   { label: "workerd Commit v1", capability: { workerdCommitVersion: 1 }, supported: true },
+  {
+    label: "a Durable Object move without replay support",
+    capability: { workerdCommitVersion: 1 },
+    supported: false,
+    moveRefusal: "require a daemon advertising workerdDurableObjectMoves",
+  },
+  {
+    label: "a Durable Object transfer without an existing App",
+    capability: { workerdCommitVersion: 1, workerdDurableObjectMoves: true },
+    supported: false,
+    moveRefusal: "cannot verify a source in its existing App",
+  },
   {
     label: "Workflow aliases without the daemon capability",
     capability: { workerdCommitVersion: 1 },
@@ -47,6 +59,7 @@ for (const { label, capability, supported, aliases = false } of [
             ORGANISM_URL: server.url.href,
             ORGANISM_API_TOKEN: "test-token",
             ORGANISM_TEST_WORKFLOW_ALIASES: aliases ? "1" : "0",
+            ORGANISM_TEST_DO_MOVE: moveRefusal === undefined ? "0" : "1",
           },
           stdout: "pipe",
           stderr: "pipe",
@@ -64,6 +77,10 @@ for (const { label, capability, supported, aliases = false } of [
         expect(code, output).toBe(0);
         expect(output).toContain("[Worker] create");
         expect(requests).toContain("GET /status");
+        expect(requests.every((request) => request.startsWith("GET "))).toBe(true);
+      } else if (moveRefusal !== undefined) {
+        expect(code, output).toBe(1);
+        expect(output).toContain(moveRefusal);
         expect(requests.every((request) => request.startsWith("GET "))).toBe(true);
       } else if (aliases) {
         expect(code, output).toBe(1);

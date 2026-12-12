@@ -49,6 +49,17 @@ impl ClassKeys {
     pub(crate) fn get(&self, class: &ClassId) -> Option<&String> {
         self.0.get(&class.registry_key())
     }
+
+    /// Held classes, including retired classes, without their storage keys.
+    pub(crate) fn holders(&self) -> impl Iterator<Item = ClassId> + '_ {
+        self.0.keys().filter_map(|key| {
+            let (len, rest) = key.split_once(':')?;
+            let len: usize = len.parse().ok()?;
+            let script = rest.get(..len)?;
+            let class_name = rest.get(len..)?.strip_prefix(':')?;
+            Some(ClassId::new(script, class_name))
+        })
+    }
 }
 
 /// Bundled namespaces are fixed and outside the App class-key namespace.

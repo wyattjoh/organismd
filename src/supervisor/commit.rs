@@ -416,6 +416,9 @@ pub fn worker_views(name: &str, commit: &Deployed) -> Vec<WorkerView> {
 /// The Workers an App's last Commit deployed, each with its staged config.
 pub struct CommittedWorkers {
     pub version: Option<String>,
+    pub owner: Option<String>,
+    pub managed_by: Option<crate::app::ManagedBy>,
+    pub durable_object_classes: Vec<crate::app_config::ClassId>,
     /// In deploy order; empty before any Commit, when the Version was
     /// adopted from celld, or for a record from before an App could have
     /// several Workers.
@@ -586,18 +589,30 @@ impl Supervisor {
         name: &str,
         scope: Option<&Scope>,
     ) -> Result<CommittedWorkers, Error> {
-        let (version, views) = {
+        let (version, owner, managed_by, durable_object_classes, views) = {
             let apps = self.apps.lock().unwrap();
             let entry = apps.get(name).ok_or_else(|| not_found(name))?;
             access::reach_app(scope, name, entry.managed_by.as_ref())?;
-            (entry.version.clone(), entry.worker_views())
+            (
+                entry.version.clone(),
+                entry.app.owner.clone(),
+                entry.managed_by.clone(),
+                entry.class_keys.holders().collect(),
+                entry.worker_views(),
+            )
         };
         let mut workers = Vec::with_capacity(views.len());
         for view in views {
             let config = self.recorded_config(name, &view.artifact).await?;
             workers.push((view, config));
         }
-        Ok(CommittedWorkers { version, workers })
+        Ok(CommittedWorkers {
+            version,
+            owner,
+            managed_by,
+            durable_object_classes,
+            workers,
+        })
     }
 
     /// The config of `id`, an Artifact the App `name`'s record names, which

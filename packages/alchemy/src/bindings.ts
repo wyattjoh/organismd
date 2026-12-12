@@ -239,9 +239,7 @@ export const workflowClasses = (rows: readonly BindingRow[]) =>
  *
  * @param rows - The Worker's binding data.
  * @param options - `script` is the Worker's script name, when known;
- *   `previousClasses` are the Durable Object classes it hosted before, and
- *   `previousBindings` the class each of its Durable Object bindings held
- *   then, when it recorded them, and `retiredClasses` those it had retired.
+ *   `previousClasses` are the Durable Object classes it hosted before.
  *   Set `requireResolvedServiceProps` at reconcile, where no placeholders may stage.
  * @returns The first refusal, naming the binding or class.
  */
@@ -250,8 +248,6 @@ export const refusalOf = (
   options: {
     script: string | undefined;
     previousClasses: readonly string[];
-    previousBindings?: Readonly<Record<string, string>> | undefined;
-    retiredClasses?: readonly string[] | undefined;
     requireResolvedServiceProps?: boolean | undefined;
   },
 ): string | undefined => {
@@ -353,9 +349,6 @@ export const refusalOf = (
     }
     if (type === "durable_object_namespace") {
       const className = String(item.className ?? name);
-      if (item.transferredFrom !== UNRESOLVED && !isEmpty(item.transferredFrom)) {
-        return `Durable Object class ${className} is transferred from another Worker, which an Organism does not support`;
-      }
       if (!isHosted(item, options.script)) {
         return crossWorkerRefusal(name, className, String(item.scriptName));
       }
@@ -377,41 +370,7 @@ export const refusalOf = (
     }
   }
 
-  const current = new Set(hostedClasses(rows, options.script));
-  // A class left out is retired, its objects kept (`retiredClasses`), but
-  // celld can't carry them over to a class that takes its place, as Alchemy
-  // reads `renamedFrom` or a new `className` under the same binding.
-  // A class retired earlier keeps its objects too, so taking it over is a
-  // rename, and hosting it again is not.
-  const before = new Set([...options.previousClasses, ...(options.retiredClasses ?? [])]);
-  const removed = new Set([...before].filter((className) => !current.has(className)));
-  for (const { item, className } of hostedItems(rows, options.script)) {
-    const from = [item.renamedFrom, heldBy(item.name, removed, options.previousBindings)].find(
-      (name): name is string => typeof name === "string" && removed.has(name),
-    );
-    if (from !== undefined && from !== className && !before.has(className)) {
-      return `Durable Object class ${from} would be renamed to ${className}, which an Organism does not support; keep the class's name, or bind ${className} as a new class beside it`;
-    }
-  }
   return undefined;
-};
-
-/**
- * The class the binding `name` held as the Worker last deployed. State
- * recorded before `classBindings` has no such map, so a binding is taken to
- * have held a removed class of its own name; a new `className` under a
- * binding named otherwise passes once, as a retirement beside a new class,
- * and the deploy records the map from then on.
- */
-const heldBy = (
-  name: string,
-  removed: ReadonlySet<string>,
-  previousBindings: Readonly<Record<string, string>> | undefined,
-) => {
-  if (previousBindings !== undefined) {
-    return previousBindings[name];
-  }
-  return removed.has(name) ? name : undefined;
 };
 
 /**
@@ -518,12 +477,14 @@ export const consumerEntry = (props: Cloudflare.Queues.ConsumerProps): Record<st
  * @param script - The Worker's script name.
  * @param consumers - The Worker's Queue Consumers, as {@link consumerEntry}
  *   gives them.
+ * @param moves - Validated class moves for this Worker's Artifact.
  * @returns The config keys, empty when the Worker binds nothing.
  */
 export const bindingConfig = (
   rows: readonly BindingRow[],
   script: string | undefined,
   consumers: readonly Record<string, unknown>[] = [],
+  moves: readonly Record<string, unknown>[] = [],
 ): Record<string, unknown> => {
   const byName = new Map<string, Item>();
   for (const item of itemsOf(rows)) {
@@ -554,10 +515,13 @@ export const bindingConfig = (
     workflows: entries("workflow").map((entry) => ({ ...entry, script_name: script })),
     // celld keeps no migration history of its own, so each class gets the
     // step that creates it, every time.
-    migrations: classes.map((className) => ({
-      tag: `class:${className}`,
-      new_sqlite_classes: [className],
-    })),
+    migrations: [
+      ...classes.map((className) => ({
+        tag: `class:${className}`,
+        new_sqlite_classes: [className],
+      })),
+      ...moves,
+    ],
   };
   return Object.fromEntries(Object.entries(config).filter(([, value]) => !isEmpty(value)));
 };

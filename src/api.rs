@@ -398,6 +398,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
         "workerAccessVersion": status["workerAccessVersion"],
         "workerdCommitVersion": status["workerdCommitVersion"],
         "workerdWorkflowAliases": status["workerdWorkflowAliases"],
+        "workerdDurableObjectMoves": status["workerdDurableObjectMoves"],
         "apps": apps,
         "tailscale": pick(&status["tailscale"], &["enabled", "magicDnsSuffix"]),
         "public": pick(&status["public"], &["enabled", "domains"]),
@@ -478,6 +479,9 @@ async fn app_workers(
         AppWorkers {
             app: name,
             version: committed.version,
+            owner: committed.owner,
+            managed_by: committed.managed_by,
+            durable_object_classes: committed.durable_object_classes,
             workers: (committed.workers.into_iter())
                 .map(|(view, config)| CommittedWorker { view, config })
                 .collect(),
@@ -487,9 +491,13 @@ async fn app_workers(
 
 /// `GET /apps/{name}/workers`'s body.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct AppWorkers {
     app: String,
     version: Option<String>,
+    owner: Option<String>,
+    managed_by: Option<crate::app::ManagedBy>,
+    durable_object_classes: Vec<crate::app_config::ClassId>,
     workers: Vec<CommittedWorker>,
 }
 

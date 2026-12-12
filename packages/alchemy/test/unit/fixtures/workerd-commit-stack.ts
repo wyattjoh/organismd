@@ -14,6 +14,18 @@ export default Alchemy.Stack(
         ? { env: { FLOW: flow, ALIAS: flow } }
         : {}),
     });
+    if (process.env.ORGANISM_TEST_DO_MOVE === "1") {
+      yield* worker.bind("Counter", {
+        bindings: [
+          {
+            type: "durable_object_namespace",
+            name: "Counter",
+            className: "Counter",
+            transferredFrom: "FormerHost",
+          },
+        ],
+      });
+    }
     return { url: worker.url };
   }),
 );
