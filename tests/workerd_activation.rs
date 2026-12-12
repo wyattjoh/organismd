@@ -978,8 +978,40 @@ fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object(
     let (status, result) = daemon.request("POST", "/apps/shop/commit", Some(invalid));
     assert_eq!(status, 400, "{result}");
     assert!(result["error"].as_str().unwrap().contains("does not match"));
+    let predicate = r#"{"kind":"email","value":"test@example.org"}"#;
+    let clause = format!(r#"{{"include":[{predicate}],"require":[],"exclude":[]}}"#);
+    for policy in [
+        format!(r#"[1,[{clause}]]"#),
+        format!(r#"{{"version":1,"policies":[[[{predicate}],[],[]]]}}"#),
+        format!(
+            r#"{{"version":1,"policies":[{{"include":[{{"kind":"group","clause":[[{predicate}],[],[]]}}],"require":[],"exclude":[]}}]}}"#
+        ),
+        format!(r#"{{"version":1,"version":1,"policies":[{clause}]}}"#),
+    ] {
+        let mut invalid = commit.clone();
+        let digest: String = Sha256::digest(policy.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        invalid["workers"][1]["access"] = json!({
+            "version": 1, "digest": digest, "policyCount": 1, "requiresCaps": false,
+            "policy": policy,
+        });
+        let (status, result) = daemon.request("POST", "/apps/shop/commit", Some(invalid));
+        assert_eq!(status, 400, "{policy}: {result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("malformed policy IR")
+        );
+    }
     assert_eq!(bucket.get(key).unwrap(), original);
     assert!(process_alive(pid));
+    assert_eq!(
+        fetch(&old_addr, "old.example.test"),
+        (200, "old catalog".into())
+    );
     // SeaweedFS has stored the Roll, but the daemon has not acknowledged it yet.
     proxy.hold_first_response_matching(&format!("PUT /{}/{key}", bucket.name));
     let pending_record = thread::scope(|scope| {
