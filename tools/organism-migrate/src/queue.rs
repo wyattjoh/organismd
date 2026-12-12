@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
@@ -86,20 +87,30 @@ fn convert(path: &Path, source: &Path, name: &str) -> Result<()> {
                     && (timestamp..=8_640_000_000_000_000).contains(&visible_at),
                 "invalid celld Queue message data"
             );
-            // Celld's __sc_encode is not workerd's serializedBody format.
-            // Both producers use identical wire bytes for the other tags.
-            let format = match kind.as_str() {
-                "text" if std::str::from_utf8(body).is_ok() => 1,
+            // Text and JSON wire bytes match. Stock workerd's raw bytes
+            // format delivers ArrayBuffer, whereas celld delivers Uint8Array.
+            // Use serializedBody for that known type, not for opaque __sc_encode.
+            let (format, body) = match kind.as_str() {
+                "text" if std::str::from_utf8(body).is_ok() => (1, Cow::Borrowed(body)),
                 "json"
                     if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
                         && std::str::from_utf8(body).is_ok() =>
                 {
-                    2
+                    (2, Cow::Borrowed(body))
                 }
-                "bytes" => 3,
+                "bytes" => (0, Cow::Owned(byte_view_value(body))),
                 _ => anyhow::bail!("unsupported celld Queue message encoding"),
             };
-            insert.execute(params![seq, id, format, body, size, timestamp, visible_at])?;
+            // Keep the payload size used for backlog metrics, not the V8 framing length.
+            insert.execute(params![
+                seq,
+                id,
+                format,
+                body.as_ref(),
+                size,
+                timestamp,
+                visible_at
+            ])?;
         }
     }
     tx.commit()?;
@@ -193,13 +204,29 @@ fn validate(db: &Connection) -> Result<()> {
 fn queue_name_value(name: &str) -> Vec<u8> {
     // workerd's pinned ActorStorage uses V8 wire version 15. This is only
     // its ASCII one-byte string form: header, string tag, varint length, bytes.
-    let len = name.len() as u8;
     let mut bytes = vec![0xff, 15, b'"'];
-    if len < 128 {
-        bytes.push(len);
-    } else {
-        bytes.extend([len, 1]);
-    }
+    write_varint(&mut bytes, name.len());
     bytes.extend(name.as_bytes());
     bytes
+}
+
+fn byte_view_value(body: &[u8]) -> Vec<u8> {
+    // V8 v15: a fixed ArrayBuffer followed by a Uint8Array view of the
+    // entire buffer (offset 0, same byte length, no resizable/tracking flags).
+    let mut bytes = Vec::with_capacity(body.len() + 12);
+    bytes.extend([0xff, 15, b'B']);
+    write_varint(&mut bytes, body.len());
+    bytes.extend(body);
+    bytes.extend([b'V', b'B', 0]);
+    write_varint(&mut bytes, body.len());
+    bytes.push(0);
+    bytes
+}
+
+fn write_varint(bytes: &mut Vec<u8>, mut value: usize) {
+    while value >= 128 {
+        bytes.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
 }

@@ -101,13 +101,16 @@ A database with no authenticated stored name is refused.
 Bundled Queue backlogs move to `<queue>#0` under `organism:queues`. The
 converter keeps message IDs, byte bodies, content types, enqueue time, absolute
 visibility time, and sequence within that visibility order. It supports text,
-JSON, and bytes; celld's `v8` tag is not the workerd serialization format.
+JSON, and bytes. For `bytes`, it encodes a workerd serialized `Uint8Array` so
+consumers retain celld's bytes value instead of receiving stock workerd's
+`ArrayBuffer`. Arbitrary celld `v8` payloads use a different serialization
+format and are refused.
 Paused queues, in-flight or retried deliveries, purge transitions, and
 DLQ/redrive state (including transfer receipts) are refused before taking the
 Bucket lease. Broker counters, old lease generations, and celld wakeups are not
 carried into workerd. A snapshot alone does **not** wake a shard on a cold start:
 production activation needs the workerd alarm index seeded for shard #0. The
-fixture uses a workerd producer's read-only `metrics()` call with a one-shard
+fixture uses a workerd producer's non-enqueuing `metrics()` call with a one-shard
 consumer configuration to wake exactly that shard, not a substitute for the
 production alarm-adoption step.
 

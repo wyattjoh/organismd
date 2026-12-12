@@ -209,7 +209,9 @@ export class Fixture {
 export default {
   async queue(batch) {
     for (const m of batch.messages) {
-      if (m.body === 'hold') await new Promise(resolve => setTimeout(resolve, 60000));
+      if (typeof m.body === 'object') {
+        console.log('queue-bytes-observed:' + m.body.constructor.name + ':' + m.body[1]);
+      } else if (m.body === 'hold') await new Promise(resolve => setTimeout(resolve, 60000));
       else m.retry({delaySeconds: 600});
     }
   },
@@ -218,7 +220,8 @@ export default {
     if (path.startsWith('/queue-state/')) {
       const value = path.split('/').pop();
       const queue = value === 'dead' ? env.LETTERS : env.QUEUE;
-      await queue.send(value, {contentType: 'text'});
+      if (value === 'bytes') await queue.send(new Uint8Array([0, 128, 255]), {contentType: 'bytes'});
+      else await queue.send(value, {contentType: 'text'});
       return new Response('queued');
     }
     if (path === '/queue') {
@@ -226,6 +229,7 @@ export default {
         {body: 'delayed 🌍', contentType: 'text', delaySeconds: 100},
         {body: {answer:42}, contentType: 'json'},
         {body: new Uint8Array([0, 128, 255]), contentType: 'bytes'},
+        {body: new Uint8Array(130).fill(246), contentType: 'bytes'},
         {body: 'ready 🌍', contentType: 'text'}
       ]);
       return new Response('queued');
@@ -275,6 +279,7 @@ export default {
     let mut nodes = Vec::new();
     for (index, port) in [(1, 30560), (2, 30562)] {
         let name = format!("migration-fixture.{index}");
+        let log = File::create(root.join(format!("{name}.log"))).unwrap();
         nodes.push(
             command(&celld)
                 .current_dir(root)
@@ -292,8 +297,8 @@ export default {
                     "--internal-listen",
                     &format!("127.0.0.1:{}", port + 1),
                 ])
-                .stdout(Stdio::null())
-                .stderr(File::create(root.join(format!("{name}.log"))).unwrap())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
                 .spawn()
                 .unwrap(),
         );
@@ -384,9 +389,10 @@ export default {
         let queued = curl("http://127.0.0.1:30560/queue").await;
         assert!(queued.status.success(), "celld Queue send: {queued:?}");
         let rows = queue_peek(root, &celld, &prefix).await;
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         for (row, (format, state)) in rows.iter().zip([
             ("json", "visible"),
+            ("bytes", "visible"),
             ("bytes", "visible"),
             ("text", "visible"),
             ("text", "delayed"),
@@ -628,6 +634,23 @@ async fn queue_peek(root: &Path, celld: &std::ffi::OsStr, prefix: &str) -> Vec<V
 }
 
 async fn queue_states(root: &Path, celld: &std::ffi::OsStr, prefix: &str) {
+    let sent = curl("http://127.0.0.1:30560/queue-state/bytes").await;
+    assert!(sent.status.success(), "celld Queue bytes send: {sent:?}");
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if [1, 2].iter().any(|node| {
+                fs::read_to_string(root.join(format!("migration-fixture.{node}.log")))
+                    .unwrap()
+                    .contains("queue-bytes-observed:Uint8Array:128")
+            }) && queue_peek(root, celld, prefix).await.is_empty()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("celld consumer did not receive and acknowledge Uint8Array");
     for (value, field, expected) in [
         ("retry", "attempts", json!(1)),
         ("hold", "state", json!("leased")),
@@ -1126,7 +1149,8 @@ const received = [];
 export default { queue(batch) {
   for (const message of batch.messages) {
     const {id, timestamp, attempts, body} = message;
-    received.push({queue: batch.queue, id, timestamp: +timestamp, attempts, body: body instanceof ArrayBuffer ? [...new Uint8Array(body)] : body, delivered: Date.now()});
+    const binary = body instanceof Uint8Array;
+    received.push({queue: batch.queue, id, timestamp: +timestamp, attempts, bodyType: body.constructor.name, body: binary ? [...body] : body, delivered: Date.now()});
   }
 }, fetch(req, env) {
   const actor = new URL(req.url).pathname.slice(1);
@@ -1301,6 +1325,15 @@ const config :Workerd.Config = (
     );
     let legacy: Vec<Value> =
         serde_json::from_slice(&fs::read(root.join("legacy-queue.json")).unwrap()).unwrap();
+    let metrics: Value = serde_json::from_slice(&wake.stdout).unwrap();
+    assert_eq!(metrics["backlogCount"], legacy.len());
+    assert_eq!(
+        metrics["backlogBytes"],
+        legacy
+            .iter()
+            .map(|row| row["size"].as_u64().unwrap())
+            .sum::<u64>()
+    );
     let delivered = timeout(Duration::from_secs(115), async {
         loop {
             let response = curl(messages).await;
@@ -1323,20 +1356,22 @@ const config :Workerd.Config = (
         )
     });
     assert_eq!(delivered.len(), legacy.len());
-    for ((target, source), body) in delivered.iter().zip(&legacy).zip([
-        json!({"answer":42}),
-        json!([0, 128, 255]),
-        json!("ready 🌍"),
-        json!("delayed 🌍"),
+    for ((target, source), (body, body_type)) in delivered.iter().zip(&legacy).zip([
+        (json!({"answer":42}), "Object"),
+        (json!([0, 128, 255]), "Uint8Array"),
+        (json!(vec![246; 130]), "Uint8Array"),
+        (json!("ready 🌍"), "String"),
+        (json!("delayed 🌍"), "String"),
     ]) {
         assert_eq!(target["queue"], "fixture-queue");
         assert_eq!(target["id"], source["id"]);
         assert_eq!(target["timestamp"], source["enqueuedAt"]);
         assert_eq!(target["attempts"], 1);
+        assert_eq!(target["bodyType"], body_type);
         assert_eq!(target["body"], body);
         assert!(target["delivered"].as_i64().unwrap() >= source["visibleAt"].as_i64().unwrap());
     }
-    assert!(delivered[2]["delivered"].as_i64().unwrap() < legacy[3]["visibleAt"].as_i64().unwrap());
+    assert!(delivered[3]["delivered"].as_i64().unwrap() < legacy[4]["visibleAt"].as_i64().unwrap());
     let d1 = curl("http://127.0.0.1:30564/d1").await;
     assert!(
         d1.status.success(),
