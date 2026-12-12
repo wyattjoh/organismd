@@ -166,13 +166,9 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
         &daemon,
         "PATCH",
         "/apps/shop",
-        Some(json!({ "placementWeight": 2 })),
+        Some(json!({ "memoryMb": 512 })),
     );
-    assert_eq!(
-        (status, &body["placementWeight"]),
-        (200, &json!(2)),
-        "{body}"
-    );
+    assert_eq!((status, &body["memoryMb"]), (200, &json!(512)), "{body}");
 
     // The deploy lost its lease, so its PATCH and delete change nothing.
     lease.release(&daemon);
@@ -180,13 +176,13 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
         &daemon,
         "PATCH",
         "/apps/shop",
-        Some(json!({ "placementWeight": 1 })),
+        Some(json!({ "memoryMb": 256 })),
     );
     assert_eq!(status, 409, "{body}");
     let (status, body) = lease.request(&daemon, "DELETE", "/apps/shop", None);
     assert_eq!(status, 409, "{body}");
     let (_, app) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(app["placementWeight"], 2, "{app}");
+    assert_eq!(app["memoryMb"], 512, "{app}");
     assert_eq!(app["deleting"], false);
 
     // Another stage's live lease doesn't manage the App.
@@ -195,7 +191,7 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
         &daemon,
         "PATCH",
         "/apps/shop",
-        Some(json!({ "placementWeight": 1 })),
+        Some(json!({ "memoryMb": 256 })),
     );
     assert_eq!(status, 409, "{body}");
     assert!(
@@ -225,7 +221,7 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
             "PATCH",
             "/apps/shop",
             headers,
-            Some(json!({ "placementWeight": 1 })),
+            Some(json!({ "memoryMb": 256 })),
         );
         assert_eq!(status, 400, "{headers:?}: {body}");
     }
@@ -243,20 +239,19 @@ fn a_change_under_a_lost_or_foreign_lease_is_refused() {
         &daemon,
         "PATCH",
         "/apps/shop",
-        Some(json!({ "placementWeight": 1 })),
+        Some(json!({ "memoryMb": 256 })),
     );
     assert_eq!(status, 409);
 
     // An operator presents no lease, and changes and deletes the App as before.
-    let (status, body) =
-        daemon.request("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 })));
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 256 })));
     assert_eq!(status, 200, "{body}");
     let lease = Lease::take(&daemon, "dev", 60);
     let (status, body) = lease.request(
         &daemon,
         "PATCH",
         "/apps/shop",
-        Some(json!({ "placementWeight": 2 })),
+        Some(json!({ "memoryMb": 512 })),
     );
     assert_eq!(status, 200, "the managing stage's new lease: {body}");
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
@@ -305,7 +300,7 @@ fn an_owner_changes_only_through_an_adopt_under_a_held_lease() {
         &daemon,
         "PATCH",
         "/apps/shop",
-        Some(json!({ "owner": "alchemy:worker", "adopt": true, "placementWeight": 2 })),
+        Some(json!({ "owner": "alchemy:worker", "adopt": true, "memoryMb": 512 })),
     );
     assert_eq!(status, 400, "{body}");
     let (status, body) = dev.request(
@@ -340,7 +335,7 @@ fn an_owner_changes_only_through_an_adopt_under_a_held_lease() {
         &daemon,
         "PATCH",
         "/apps/shop",
-        Some(json!({ "placementWeight": 2 })),
+        Some(json!({ "memoryMb": 512 })),
     );
     assert_eq!(status, 409, "the old stage no longer manages it: {body}");
 
@@ -375,7 +370,7 @@ fn a_change_whose_lease_is_taken_over_while_it_writes_is_abandoned() {
                 &daemon,
                 "PATCH",
                 "/apps/shop",
-                Some(json!({ "placementWeight": 2 })),
+                Some(json!({ "memoryMb": 512 })),
             )
         });
         wait_held(&proxy);
@@ -390,13 +385,13 @@ fn a_change_whose_lease_is_taken_over_while_it_writes_is_abandoned() {
         "{body}"
     );
     let (_, app) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(app["placementWeight"], Value::Null, "{app}");
+    assert_eq!(app["memoryMb"], Value::Null, "{app}");
 
     // Nor did it land in the Registry.
     daemon.stop();
     let daemon = proxied(&harness, &bucket, &proxy);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(app["placementWeight"], Value::Null, "{app}");
+    assert_eq!(app["memoryMb"], Value::Null, "{app}");
 }
 
 /// A Worker that sends to Queue `jobs`, and consumes it when `consume`.
@@ -512,7 +507,7 @@ fn a_refused_write_landing_late_never_survives(replacement_write: bool) {
                 &daemon,
                 "PATCH",
                 "/apps/shop",
-                Some(json!({ "placementWeight": 2 })),
+                Some(json!({ "memoryMb": 512 })),
             )
         });
         wait_held(&proxy);
@@ -526,7 +521,7 @@ fn a_refused_write_landing_late_never_survives(replacement_write: bool) {
             &daemon,
             "PATCH",
             "/apps/shop",
-            Some(json!({ "placementWeight": 1 })),
+            Some(json!({ "memoryMb": 256 })),
         );
         assert_eq!(status, 200, "the next deploy's write: {body}");
     }
@@ -536,11 +531,11 @@ fn a_refused_write_landing_late_never_survives(replacement_write: bool) {
     let daemon = proxied(&harness, &bucket, &proxy);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     let expected = if replacement_write {
-        json!(1)
+        json!(256)
     } else {
         Value::Null
     };
-    assert_eq!(app["placementWeight"], expected, "{app}");
+    assert_eq!(app["memoryMb"], expected, "{app}");
 }
 
 #[test]
@@ -688,7 +683,7 @@ fn lost_lease_cannot_repair_an_uncommitted_delete_into_a_tombstone() {
         "the uncertain App remains delete-only: {app}"
     );
     let (status, response) =
-        daemon.request("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 })));
+        daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 256 })));
     assert_eq!(status, 409, "{response}");
 
     let successor = Lease::take(&daemon, "dev", 60);

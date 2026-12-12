@@ -881,7 +881,7 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, artifact: &str) {
     assert_ne!(record["deleted"], true, "{record}");
     assert!(bucket.keys("shop").is_empty());
     for (method, path, body) in [
-        ("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 }))),
+        ("PATCH", "/apps/shop", Some(json!({ "memoryMb": 256 }))),
         (
             "POST",
             "/apps/shop/commit",
@@ -1061,7 +1061,7 @@ fn a_committed_tombstone_with_a_lost_response_cannot_be_repaired_live() {
     assert_eq!(record["deleting"], true, "{record}");
     assert!(bucket.keys("shop").is_empty());
     let (status, response) =
-        daemon.request("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 })));
+        daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 256 })));
     assert_eq!(status, 409, "{response}");
     proxy.refuse_matching(None);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
@@ -1126,7 +1126,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
     assert!(bucket.get("shop/leftover").is_some());
     proxy.refuse_matching(None);
     for (method, path, body) in [
-        ("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 }))),
+        ("PATCH", "/apps/shop", Some(json!({ "memoryMb": 256 }))),
         ("GET", "/apps/shop/kv/cache/list", None),
     ] {
         let (status, response) = daemon.request(method, path, body);

@@ -1637,7 +1637,7 @@ async fn idle_daemon(root: &Path, binary: &std::ffi::OsStr, bucket: &str) {
         "api": {"socket": "run/daemon.sock", "listen": "127.0.0.1:30567"},
         "lease": {"ttlSeconds": 3}, "celld": {"version": "0.6.3"},
         "sandbox": {"mode": "none"}, "storageCredentials": {"mode": "shared"},
-        "budget": {"memoryMb": 2048, "placementWeight": 16},
+        "limits": {"mode": "none"}, "budget": {"memoryMb": 2048},
     });
     fs::write(root.join("daemon.json"), config.to_string()).unwrap();
     let log = root.join("daemon.log");

@@ -377,38 +377,26 @@ fn apps_split_the_host_budget() {
             ..DaemonConfig::default()
         },
     );
-    let pinned =
-        daemon.create_app_with(json!({ "name": "pinned", "memoryMb": 512, "placementWeight": 1 }));
+    let pinned = daemon.create_app_with(json!({ "name": "pinned", "memoryMb": 512 }));
     let node = &pinned["nodes"][0];
     assert_eq!(node["memoryMb"], 512, "{pinned}");
-    assert_eq!(node["placementWeight"], 1, "{pinned}");
     let pid = node["pid"].as_u64().unwrap();
     assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("512"));
-    assert_eq!(
-        process_env(pid, "CELLD_PLACEMENT_WEIGHT").as_deref(),
-        Some("1")
-    );
 
     // Alone, an App without limits takes the rest.
     let shared = daemon.create_app("shared");
     assert_eq!(shared["nodes"][0]["memoryMb"], 1536, "{shared}");
-    assert_eq!(shared["nodes"][0]["placementWeight"], 63, "{shared}");
 
     // A second one halves it. Creating it never interrupts the first, whose
     // Node takes its new share when it next starts.
     let other = daemon.create_app("other");
     assert_eq!(other["nodes"][0]["memoryMb"], 768, "{other}");
-    assert_eq!(other["nodes"][0]["placementWeight"], 31, "{other}");
     let node = get(&daemon, "shared")["nodes"][0].clone();
     assert_eq!(node["pid"], shared["nodes"][0]["pid"]);
     assert_eq!(node["memoryMb"], 1536, "{node}");
     let changed = update(&daemon, "shared", json!({ "env": { "TUNED": "1" } }));
     let pid = changed["nodes"][0]["pid"].as_u64().unwrap();
     assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("768"));
-    assert_eq!(
-        process_env(pid, "CELLD_PLACEMENT_WEIGHT").as_deref(),
-        Some("31")
-    );
 
     // Explicit limits past the budget are refused, on create and on update.
     let (status, body) = daemon.request(
@@ -553,10 +541,8 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_th
     // the keys and warn again as the restore did.
     let durability = "organismd: warning: App forced env sets CELLD_DURABILITY";
     let warned = second.logs().matches(durability).count();
-    // Not memoryMb: a small limit would leave the Node shedding on a busy
-    // runner. A changed explicit weight Rolls the Node all the same.
-    let rolled = update(&second, "forced", json!({ "placementWeight": 2 }));
-    assert_eq!(rolled["placementWeight"], 2, "{rolled}");
+    let rolled = update(&second, "forced", json!({ "memoryMb": 768 }));
+    assert_eq!(rolled["memoryMb"], 768, "{rolled}");
     assert_ne!(pids(&rolled), [pid], "{rolled}");
     assert_eq!(rolled["env"]["CELLD_DURABILITY"], "fleet", "{rolled}");
     assert_eq!(second.logs().matches(durability).count(), warned + 1);
@@ -593,8 +579,8 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_th
     // A change without `env` keeps the key, warning again.
     let gate = "organismd: warning: App stale env sets CELLD_OUTPUT_GATE";
     let warned = second.logs().matches(gate).count();
-    let kept = update(&second, "stale", json!({ "placementWeight": 2 }));
-    assert_eq!(kept["placementWeight"], 2, "{kept}");
+    let kept = update(&second, "stale", json!({ "memoryMb": 768 }));
+    assert_eq!(kept["memoryMb"], 768, "{kept}");
     assert_eq!(kept["env"]["CELLD_OUTPUT_GATE"], "1", "{kept}");
     assert_eq!(second.logs().matches(gate).count(), warned + 1);
     // A change whose own env names the key is refused, as on any App.
@@ -676,8 +662,7 @@ fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    let app =
-        first.create_app_with(json!({ "name": "grow", "memoryMb": 256, "placementWeight": 1 }));
+    let app = first.create_app_with(json!({ "name": "grow", "memoryMb": 256 }));
     let original = pids(&app)[0];
 
     // Raising the App's own limits rolls them out, though the share grows.
@@ -691,16 +676,6 @@ fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
         process_env(raised_pid, "CELLD_MAX_RSS_MB").as_deref(),
         Some("512")
     );
-    let weighted = update(&first, "grow", json!({ "placementWeight": 2 }));
-    let weighted_pid = pids(&weighted)[0];
-    assert_ne!(
-        weighted_pid, raised_pid,
-        "a raised placement weight replaces the Node"
-    );
-    assert_eq!(
-        process_env(weighted_pid, "CELLD_PLACEMENT_WEIGHT").as_deref(),
-        Some("2")
-    );
 
     let changed = update(&first, "grow", json!({ "env": { "STAGE": "two" } }));
     first.stop();
@@ -708,7 +683,6 @@ fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
     let second = harness.daemon(&bucket);
     let restored = get(&second, "grow");
     assert_eq!(restored["memoryMb"], 512, "{restored}");
-    assert_eq!(restored["placementWeight"], 2, "{restored}");
     assert_eq!(restored["env"], json!({ "STAGE": "two" }), "{restored}");
     let restored_pids = pids(&restored);
     assert_eq!(restored_pids.len(), 1, "{restored}");

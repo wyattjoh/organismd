@@ -25,7 +25,9 @@ pub(in crate::supervisor) enum CandidateClasses {
     #[cfg(test)]
     Commit,
     Restore,
-    SettingsRoll { same_block: bool },
+    SettingsRoll {
+        same_block: bool,
+    },
     Roll {
         plan: ClassPlan,
         same_block: bool,

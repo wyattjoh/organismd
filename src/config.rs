@@ -994,16 +994,36 @@ mod tests {
         assert_eq!(config.roll_timeout_seconds, 120);
         assert!(config.containers.docker_host.is_none());
         assert_eq!(config.limits.mode, LimitsMode::Cgroup);
-        assert_eq!(
-            Config::parse(&VALID.replace(
-                "\"budget\"",
-                "\"limits\": { \"mode\": \"none\" }, \"budget\""
-            ))
-            .unwrap()
-            .limits
-            .mode,
-            LimitsMode::None
-        );
+        assert_eq!(config.limits.max_request_body_bytes, 1 << 30);
+    }
+
+    #[test]
+    fn memory_mode_and_router_request_limit_can_be_set_independently() {
+        let with = |limits: &str| {
+            VALID.replace("\"budget\"", &format!("\"limits\": {limits}, \"budget\""))
+        };
+        for (input, mode, bytes) in [
+            (r#"{"mode":"none"}"#, LimitsMode::None, 1 << 30),
+            (r#"{"maxRequestBodyBytes":5}"#, LimitsMode::Cgroup, 5),
+            (
+                r#"{"mode":"none","maxRequestBodyBytes":5}"#,
+                LimitsMode::None,
+                5,
+            ),
+        ] {
+            let limits = Config::parse(&with(input)).unwrap().limits;
+            assert_eq!((limits.mode, limits.max_request_body_bytes), (mode, bytes));
+        }
+        for bytes in [0, (1 << 30) + 1] {
+            let input = format!(r#"{{"mode":"none","maxRequestBodyBytes":{bytes}}}"#);
+            let error = Config::parse(&with(&input)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("limits.maxRequestBodyBytes: "),
+                "{error}"
+            );
+        }
     }
 
     #[test]

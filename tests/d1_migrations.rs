@@ -333,6 +333,13 @@ fn a_first_commit_migration_failure_keeps_the_version_and_reports_it() {
         assert!(stdout.contains("0002_bad.sql"), "{args:?}: {stdout}");
     }
 
+    // A memory-only Roll keeps the acknowledged Config and its D1 failure.
+    let (status, rolled) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 192 })));
+    assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
+    assert_eq!(rolled["version"], view["version"]);
+    assert_eq!(rolled["migrationError"], view["migrationError"]);
+    assert_eq!(json_at(&daemon, "/applied"), json!(["0001_items.sql"]));
+
     // A later Commit whose migrations fail too rolls back onto the first,
     // which keeps its error: no Commit succeeded.
     let fixed = ("migrations/0002_bad.sql", "INSERT INTO items VALUES (2);");

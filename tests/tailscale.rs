@@ -2141,11 +2141,7 @@ fn conflicts_and_failures_never_fail_an_apps_changes() {
             && error.contains("someone else's"),
         "{error}"
     );
-    let (status, body) = daemon.request(
-        "PATCH",
-        "/apps/taken",
-        Some(json!({ "placementWeight": 1 })),
-    );
+    let (status, body) = daemon.request("PATCH", "/apps/taken", Some(json!({ "memoryMb": 256 })));
     assert_eq!(status, 200, "{body}");
     assert_eq!(own_service(&body)["state"], "conflict", "{body}");
     assert_eq!(api.service("svc:taken").unwrap(), theirs);

@@ -161,7 +161,7 @@ impl WorkerdInstance {
     /// Migrations need a successful handoff, not just a reaped predecessor.
     pub(super) async fn finish_handoff(&self) -> anyhow::Result<()> {
         self.stop().await;
-        match self.exit.borrow().as_ref() {
+        match self.exit.borrow().as_ref().map(|exit| &exit.status) {
             Some(Ok(status)) if status.success() => Ok(()),
             Some(Err(error)) => Err(anyhow!("{error}")),
             Some(Ok(status)) => Err(anyhow!("workerd exited with {status}")),

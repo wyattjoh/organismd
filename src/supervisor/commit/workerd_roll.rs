@@ -90,9 +90,7 @@ impl Supervisor {
                 Error::Conflict(format!("App {name} has no remaining generations"))
             })?;
         }
-        let stop_first = if let (Some(previous), Some(classes)) =
-            (&fallback.deployed, &plan)
-        {
+        let stop_first = if let (Some(previous), Some(classes)) = (&fallback.deployed, &plan) {
             let previous_artifacts = self.load_workerd_workers(name, previous).await?;
             let before = inputs(name, previous, &previous_artifacts)?;
             let previous_classes =
@@ -115,12 +113,16 @@ impl Supervisor {
             self.live_entry(name, |entry| {
                 entry.logs.set_scripts(deployed_scripts(entry.deployed.iter().chain([&commit])));
             })?;
+            let restored_secrets;
             let secrets = match change {
                 RollChange::Commit(secrets) => {
                     staged = self.stage_workerd_secrets(&fallback, secrets).await?;
-                    secrets.clone()
+                    secrets
                 }
-                RollChange::Settings(_) => self.load_workerd_secrets(&fallback).await?,
+                RollChange::Settings(_) => {
+                    restored_secrets = self.load_workerd_secrets(&fallback).await?;
+                    &restored_secrets
+                }
             };
             let candidate = self.launch_workerd_candidate(
                 &next,
@@ -130,7 +132,7 @@ impl Supervisor {
                     Some(plan) => CandidateClasses::Roll { plan, same_block },
                     None => CandidateClasses::SettingsRoll { same_block },
                 },
-                &secrets,
+                secrets,
                 async {
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
@@ -237,7 +239,7 @@ impl Supervisor {
                 if let Some(old) = entry.workerd.take() {
                     old.retired.cancel();
                 }
-                entry.app = record.app;
+                entry.app.clone_from(&record.app);
                 entry.port = record.port;
                 entry.generation = record.generation;
                 entry.version.clone_from(&record.version);

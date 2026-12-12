@@ -482,8 +482,14 @@ impl Supervisor {
             )));
         }
         let commit = exposure::checked(commit)?;
-        self.commit_workerd(name, created, commit, workerd_roll::RollChange::Commit(&secrets), claim.as_ref())
-            .await
+        self.commit_workerd(
+            name,
+            created,
+            commit,
+            workerd_roll::RollChange::Commit(&secrets),
+            claim.as_ref(),
+        )
+        .await
     }
 
     /// Load the native Artifacts in Commit order, preflighting routing and

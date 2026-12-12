@@ -1169,6 +1169,18 @@ fn native_secret_rotation_keeps_both_sets_until_the_predecessor_is_reaped() {
     };
     let (status, original) = daemon.request("POST", commit_url, Some(request(first)));
     assert_eq!(status, 200, "{original}\n{}", daemon.logs());
+    let initial = stored();
+    let initial_key = set_key(&initial);
+    let initial_ciphertext = bucket.get(&initial_key).unwrap();
+    let (status, rolled) = daemon.request("PATCH", app_url, Some(json!({ "memoryMb": 192 })));
+    assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
+    assert_eq!(rolled["version"], original["version"]);
+    assert_eq!(set_key(&stored()), initial_key);
+    assert_eq!(
+        bucket.get(&initial_key).as_deref(),
+        Some(initial_ciphertext.as_str())
+    );
+    assert_eq!(bucket.keys(prefix), [initial_key.as_str()]);
     let (_, old) = daemon.request("GET", app_url, None);
     let old_port = old["port"].as_u64().unwrap();
     let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
@@ -1207,7 +1219,7 @@ fn native_secret_rotation_keeps_both_sets_until_the_predecessor_is_reaped() {
         let new_port = next["port"].as_u64().unwrap();
         assert_ne!(new_key, old_key);
         assert_eq!(next["version"], original["version"]);
-        assert_eq!(next["generation"], 1);
+        assert_eq!(next["generation"], 2);
         assert_eq!(daemon.request("GET", app_url, None).1["port"], old_port);
         assert_binding(old_port, first);
         assert_binding(new_port, second);

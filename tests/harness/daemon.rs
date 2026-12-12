@@ -27,7 +27,6 @@ pub struct DaemonConfig {
     pub celld_version: String,
     /// Override the host budget for tests of a specific budget boundary.
     pub budget_memory_mb: Option<u64>,
-    /// Override the host placement budget for many-App benchmarks.
     /// Enable only in a test-owned delegated Linux cgroup.
     pub limits_mode: Option<String>,
     /// API read timeout; benchmarks can fail promptly on stuck setup requests.
