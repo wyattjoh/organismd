@@ -1,0 +1,29 @@
+{
+  "app": {
+    "name": "migration-fixture",
+    "owner": "fixture",
+    "memoryMb": 1024,
+    "env": {
+      "CELLD_IDLE_EVICT_S": "70"
+    }
+  },
+  "managedBy": {
+    "stack": "fixture-stack",
+    "stage": "fixture-stage"
+  },
+  "version": "ce77660bc43402b4",
+  "artifact": "572672cca38a12ddf0c7e0a6c065f28f53d73a95156d085d08da967d3f613874",
+  "deployed": {
+    "workers": [
+      {
+        "artifact": "572672cca38a12ddf0c7e0a6c065f28f53d73a95156d085d08da967d3f613874",
+        "script": "migration-fixture"
+      }
+    ],
+    "defaultScript": "migration-fixture"
+  },
+  "created": 0,
+  "generation": 0,
+  "port": 30460,
+  "nonce": "0f787004603a56b229f2f45521b7ce92"
+}

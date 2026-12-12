@@ -176,14 +176,9 @@ async fn fixture(case: Case) {
         .with_secret_access_key(SECRET)
         .build()
         .unwrap();
-    let legacy = br#"{
-  "app": { "name": "migration-fixture", "owner": "fixture", "memoryMb": 128,
-           "env": {"CELLD_IDLE_EVICT_S": "70"} },
-  "managedBy": { "stack": "fixture-stack", "stage": "fixture-stage" },
-  "version": "celld-version",
-  "created": 1, "generation": 1, "port": 30560, "nonce": "legacy-write"
-}
-"#;
+    // Frozen S3 GET from the legacy daemon after a real Commit with celld
+    // 0.6.3. See fixtures/README.md; do not reserialize these bytes.
+    let legacy = include_bytes!("fixtures/legacy-registry.json");
     store
         .put(
             &format!("_organism/apps/{APP}.json").into(),
@@ -705,7 +700,7 @@ export default {
         assert_eq!(stub["runtime"], "workerd");
         assert!(stub.get("version").is_none());
         assert!(stub.get("deployed").is_none());
-        assert_eq!(stub["created"], 1);
+        assert_eq!(stub["created"], 0);
         assert_eq!(
             stub["managedBy"],
             json!({"stack":"fixture-stack","stage":"fixture-stage"})
@@ -1225,6 +1220,37 @@ async fn import_round_trip(
     fs::write(&manifest_path, manifest).unwrap();
     let registry = Key::from(format!("_organism/apps/{APP}.json"));
     let original_registry = store.get(&registry).await.unwrap().bytes().await.unwrap();
+    let mut invalid: Value = serde_json::from_slice(&original_registry).unwrap();
+    invalid["deployed"] = json!({"workers":[null]});
+    let invalid = serde_json::to_vec(&invalid).unwrap();
+    store.put(&registry, invalid.clone().into()).await.unwrap();
+    let manifest_bytes = fs::read(&manifest_path).unwrap();
+    let mut forged: Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    forged["registry_sha256"] = json!(format!("{:x}", Sha256::digest(&invalid)));
+    let forged = serde_json::to_vec(&forged).unwrap();
+    fs::write(&manifest_path, &forged).unwrap();
+    let mut attempt = migrate(
+        "import",
+        bucket,
+        export,
+        &format!("{:x}", Sha256::digest(&forged)),
+    );
+    attempt.arg("--r2-seaweedfs-single-gateway");
+    denied(attempt, "invalid legacy Registry record").await;
+    assert_eq!(
+        store.get(&registry).await.unwrap().bytes().await.unwrap(),
+        invalid
+    );
+    assert!(
+        store
+            .head(&Key::from(format!(
+                "_organism/celld-backup/apps/{APP}.json"
+            )))
+            .await
+            .is_err()
+    );
+    assert!(store.head(&snapshot).await.is_err());
+    fs::write(&manifest_path, manifest_bytes).unwrap();
     let changed_registry = [original_registry.as_ref(), b"\n"].concat();
     store.put(&registry, changed_registry.into()).await.unwrap();
     denied(cmd("import"), "legacy Registry checksum mismatch").await;

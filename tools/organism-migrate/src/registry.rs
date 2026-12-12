@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context as _, Result, ensure};
 use object_store::path::Path;
 use object_store::{ObjectStore, PutMode, PutOptions, UpdateVersion};
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::{bucket, lease};
@@ -42,23 +42,86 @@ struct Legacy {
     _deployed: Option<LegacyDeployed>,
     #[serde(rename = "migrationError")]
     _migration_error: Option<String>,
-    #[serde(rename = "nonce")]
-    _nonce: Option<String>,
+    #[serde(default, rename = "nonce")]
+    _nonce: String,
 }
 
-// The old Commit is not an input to this conversion. Check its envelope,
-// but leave interpretation of its Worker entries to the Stack redeploy.
+// Validate the celld-era Registry wire shape without turning the old
+// deployment into workerd inputs. See the legacy Record and WorkerEntry.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LegacyDeployed {
     #[serde(rename = "workers")]
-    _workers: Vec<IgnoredAny>,
-    #[serde(rename = "vars")]
-    _vars: Option<BTreeMap<String, String>>,
+    _workers: Vec<LegacyWorker>,
+    #[serde(default, rename = "vars")]
+    _vars: BTreeMap<String, String>,
     #[serde(rename = "secrets")]
     _secrets: Option<LegacySecrets>,
     #[serde(rename = "defaultScript")]
     _default_script: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+#[allow(
+    dead_code,
+    reason = "validate the legacy wire variants, never replay them"
+)]
+enum LegacyWorker {
+    Artifact(String),
+    Named(LegacyNamedWorker),
+    Router(LegacyRouter),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyNamedWorker {
+    #[serde(rename = "artifact")]
+    _artifact: String,
+    #[serde(rename = "script")]
+    _script: String,
+    #[serde(rename = "service")]
+    _service: Option<LegacyService>,
+    #[serde(rename = "public")]
+    _public: Option<LegacyWorkerPublic>,
+    #[serde(rename = "access")]
+    _access: Option<LegacyWorkerAccess>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyRouter {
+    #[serde(rename = "artifact")]
+    _artifact: String,
+    #[serde(rename = "router")]
+    _router: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyService {
+    #[serde(rename = "tags")]
+    _tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyWorkerPublic {
+    #[serde(rename = "hostnames")]
+    _hostnames: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyWorkerAccess {
+    #[serde(rename = "version")]
+    _version: u32,
+    #[serde(rename = "digest")]
+    _digest: String,
+    #[serde(rename = "policyCount")]
+    _policy_count: usize,
+    #[serde(rename = "requiresCaps")]
+    _requires_caps: bool,
 }
 
 #[derive(Deserialize)]
@@ -82,14 +145,28 @@ struct LegacyApp {
     placement_weight: Option<u64>,
     // Retain these in the byte backup only. The Stack re-establishes
     // workerd environment and per-Worker exposure at its first Commit.
-    #[serde(rename = "env", skip_serializing)]
-    _env: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing)]
+    env: BTreeMap<String, String>,
     #[serde(rename = "tailscale", skip_serializing)]
-    _tailscale: Option<IgnoredAny>,
-    #[serde(rename = "workerServices", skip_serializing)]
-    _worker_services: Option<Vec<String>>,
+    _tailscale: Option<LegacyTailscale>,
+    #[serde(default, rename = "workerServices", skip_serializing)]
+    _worker_services: Vec<String>,
     #[serde(rename = "public", skip_serializing)]
-    _public: Option<IgnoredAny>,
+    _public: Option<LegacyAppPublic>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyTailscale {
+    #[serde(rename = "tags")]
+    _tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyAppPublic {
+    #[serde(rename = "hostname")]
+    _hostname: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -128,6 +205,10 @@ fn legacy(bytes: &[u8], app: &str) -> Result<Legacy> {
                 .is_none_or(|owner| !owner.is_empty() && owner.len() <= 512)
             && settings.memory_mb != Some(0)
             && settings.placement_weight != Some(0)
+            && settings.env.iter().all(|(key, value)| {
+                !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0')
+            })
+            && record.created < u64::MAX
             && !record.deleted
             && !record.deleting
             && record.committing.is_none()
