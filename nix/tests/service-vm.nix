@@ -27,7 +27,7 @@ pkgs.testers.runNixOSTest {
       enable = true;
       environmentFiles = [ "/run/fixtures/organism.env" ];
       secretsIdentityFile = "/run/fixtures/identity";
-      extraPackages = [ pkgs.tailscale ];
+      extraPackages = lib.optional (!oomOnly) pkgs.tailscale;
       # Keep crash-recovery acceptance bounded while exercising a nondefault TTL.
       settings.lease.ttlSeconds = 12;
       settings = {
@@ -37,17 +37,20 @@ pkgs.testers.runNixOSTest {
         api.listen = "127.0.0.1:3004";
         secrets = { };
         sandbox.mode = "landlock";
+        storageCredentials = {
+          mode = "prefix";
+          backend = "seaweedfs";
+        };
+        budget.memoryMb = 2048;
+      } // lib.optionalAttrs (!oomOnly) {
+        # Only the full lifecycle tests manage network services. An OOM probe
+        # must be able to delete its Apps without contacting the refusing API.
         tailscale = {
           tags = [ "tag:organism" ];
           port = 41642;
           # Never reach an external OAuth API or join a real tailnet.
           apiUrl = "http://127.0.0.1:9";
         };
-        storageCredentials = {
-          mode = "prefix";
-          backend = "seaweedfs";
-        };
-        budget.memoryMb = 2048;
       };
     };
     specialisation.disabled.configuration.services.organism.enable = lib.mkForce false;
