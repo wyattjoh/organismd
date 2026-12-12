@@ -2,9 +2,11 @@ mod bucket;
 mod database;
 mod export;
 mod import;
+mod kv;
 #[path = "../../../src/lease.rs"]
 mod lease;
 
+mod r2;
 mod snapshot;
 mod snapshot_capnp {
     include!(concat!(env!("OUT_DIR"), "/snapshot_capnp.rs"));
@@ -16,7 +18,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(about = "Offline celld cutover tool (object snapshots only)")]
+#[command(about = "Offline celld export and workerd snapshot migration tool")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

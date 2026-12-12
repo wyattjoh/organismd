@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::database::{self, Fingerprint};
+use crate::{kv, r2};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,10 @@ pub(crate) struct Manifest {
     pub app: String,
     pub registry_sha256: String,
     pub cells: Vec<Cell>,
+    #[serde(default)]
+    pub kv_blobs: Option<Vec<kv::Blob>>,
+    #[serde(default)]
+    pub r2_objects: Option<Vec<r2::Object>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,6 +119,7 @@ struct Retired {
 pub(crate) type Inventory = BTreeMap<Key, ObjectMeta>;
 type Locations<'a> = BTreeMap<(i32, TXID, TXID), &'a ObjectMeta>;
 type CellEpochs<'a> = BTreeMap<String, BTreeMap<u64, Locations<'a>>>;
+type Replicas<'a> = BTreeMap<String, (u64, BTreeMap<u64, Locations<'a>>)>;
 
 pub(crate) async fn run(
     endpoint: String,
@@ -141,13 +147,17 @@ pub(crate) async fn run(
         .tempdir_in(parent)
         .context("create private staging directory for Export")?;
     let mut manifest = Manifest {
-        format: 1,
+        format: 2,
         bucket,
         app: app.clone(),
         registry_sha256,
         cells: Vec::new(),
+        kv_blobs: None,
+        r2_objects: Some(r2::inventory(store.as_ref(), &app, &before).await?),
     };
-    for (cell, epochs) in epochs {
+    let mut kv_blobs = Vec::new();
+    let mut blobs = BTreeSet::new();
+    for (cell, (owner_epoch, epochs)) in epochs {
         let file = format!("{:08}.sqlite", manifest.cells.len());
         let output = stage.path().join(&file);
         restore(store.as_ref(), epochs, &output).await?;
@@ -159,7 +169,32 @@ pub(crate) async fn run(
             rows,
             sha256,
             sqlite_sha256,
-        } = database::inspect(&output, class == "__KvNamespace")?;
+        } = database::inspect(&output)?;
+        if class == kv::CLASS {
+            for entry in kv::entries(&output, &app, &cell, owner_epoch)? {
+                if let Some((key, sha256)) = entry.blob {
+                    let bytes =
+                        read_kv_blob(store.as_ref(), &before, &key, entry.size, &sha256).await?;
+                    if blobs.insert(key.clone()) {
+                        let file = format!("kv-{:08}.blob", kv_blobs.len());
+                        let output = stage.path().join(&file);
+                        let mut payload = OpenOptions::new()
+                            .mode(0o600)
+                            .write(true)
+                            .create_new(true)
+                            .open(output)?;
+                        payload.write_all(&bytes)?;
+                        payload.sync_all()?;
+                        kv_blobs.push(kv::Blob {
+                            key: key.to_string(),
+                            file,
+                            sha256,
+                            size: entry.size,
+                        });
+                    }
+                }
+            }
+        }
         // The pinned celld version stores Workflow status in the structured-clone
         // __wf.meta value. Don't treat an undecoded ledger as terminal.
         ensure!(
@@ -182,6 +217,7 @@ pub(crate) async fn run(
         true,
     )
     .await?;
+    manifest.kv_blobs = Some(kv_blobs);
     publish(stage.path(), &out, manifest)?;
     Ok(())
 }
@@ -272,12 +308,14 @@ pub(crate) async fn check_source(
 }
 
 fn legacy_excluded(key: &Key, app: &str) -> bool {
-    key.as_ref()
-        .strip_prefix(app)
-        .is_some_and(|suffix| suffix.starts_with("/v1/do/"))
+    key.as_ref().strip_prefix(app).is_some_and(|suffix| {
+        suffix.starts_with("/v1/do/")
+            || suffix.starts_with("/v1/services/kv/blobs/")
+            || suffix.starts_with("/buckets/")
+    })
 }
 
-fn credential(name: &str) -> Result<String> {
+pub(crate) fn credential(name: &str) -> Result<String> {
     let value = std::env::var(name).with_context(|| format!("set {name} for the source bucket"))?;
     ensure!(!value.is_empty(), "{name} must not be empty");
     Ok(value)
@@ -326,6 +364,25 @@ async fn read(
         .await
         .map_err(|_| anyhow::anyhow!("cannot read source object body"))?
         .to_vec())
+}
+
+pub(crate) async fn read_kv_blob(
+    store: &dyn ObjectStore,
+    source: &Inventory,
+    key: &Key,
+    size: usize,
+    sha256: &str,
+) -> Result<Vec<u8>> {
+    let meta = source
+        .get(key)
+        .context("referenced legacy KV blob is missing")?;
+    ensure!(meta.size == size as u64, "legacy KV blob size mismatch");
+    let bytes = read(store, key, Some(meta)).await?;
+    ensure!(
+        bytes.len() == size && format!("{:x}", Sha256::digest(&bytes)) == sha256,
+        "legacy KV blob checksum mismatch"
+    );
+    Ok(bytes)
 }
 
 async fn inventory(store: &dyn ObjectStore, app: &str) -> Result<Inventory> {
@@ -398,14 +455,6 @@ async fn check_nodes(store: &dyn ObjectStore, inventory: &Inventory, app: &str) 
                 "celld Node log is missing its sealed Node lease record"
             );
         }
-        ensure!(
-            !relative.starts_with("r2/"),
-            "R2 manifest capture is not implemented; export refused rather than omitting data"
-        );
-        ensure!(
-            !relative.starts_with("kv/blobs/") && !relative.starts_with("kv/blobs-v2/"),
-            "blob-backed KV capture is not implemented; export refused rather than omitting data"
-        );
     }
     Ok(())
 }
@@ -414,7 +463,7 @@ pub(crate) async fn epochs<'a>(
     store: &dyn ObjectStore,
     inventory: &'a Inventory,
     app: &str,
-) -> Result<CellEpochs<'a>> {
+) -> Result<Replicas<'a>> {
     let prefix = format!("{app}/cells/");
     let mut owners = BTreeMap::new();
     let mut retired = BTreeMap::new();
@@ -484,7 +533,13 @@ pub(crate) async fn epochs<'a>(
                     .is_some_and(|(latest, _)| latest <= owner))),
         "celld cell ownership and LTX inventory do not agree"
     );
-    Ok(cells)
+    Ok(cells
+        .into_iter()
+        .map(|(cell, epochs)| {
+            let epoch = owners[&cell];
+            (cell, (epoch, epochs))
+        })
+        .collect())
 }
 
 pub(crate) async fn restore<'a>(
@@ -582,6 +637,10 @@ fn publish(stage: &Path, out: &Path, manifest: Manifest) -> Result<()> {
     for cell in &manifest.cells {
         fs::rename(stage.join(&cell.file), out.join(&cell.file))
             .context("publish restored SQLite image")?;
+    }
+    for blob in manifest.kv_blobs.iter().flatten() {
+        fs::rename(stage.join(&blob.file), out.join(&blob.file))
+            .context("publish checksummed KV blob")?;
     }
     fs::rename(staged_manifest, out.join("manifest.json")).context("publish Export manifest")?;
     Ok(())

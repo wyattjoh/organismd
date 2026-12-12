@@ -13,9 +13,9 @@ pub(crate) struct Fingerprint {
     pub sqlite_sha256: String,
 }
 
-pub(crate) fn inspect(path: &Path, is_kv: bool) -> Result<Fingerprint> {
+pub(crate) fn inspect(path: &Path) -> Result<Fingerprint> {
     // SQLite errors can contain database content (e.g. a malformed schema).
-    inspect_private(path, is_kv).map_err(|error| {
+    inspect_private(path).map_err(|error| {
         if error.is::<rusqlite::Error>() {
             anyhow::anyhow!("cannot read or validate restored SQLite database")
         } else {
@@ -24,7 +24,7 @@ pub(crate) fn inspect(path: &Path, is_kv: bool) -> Result<Fingerprint> {
     })
 }
 
-fn inspect_private(path: &Path, is_kv: bool) -> Result<Fingerprint> {
+fn inspect_private(path: &Path) -> Result<Fingerprint> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // Sorting the canonical rows must not spill plaintext into a shared temp directory.
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
@@ -83,26 +83,6 @@ fn inspect_private(path: &Path, is_kv: bool) -> Result<Fingerprint> {
     )?;
     ensure!(unsupported == 0, "unsupported storage encoding in _cf_KV");
 
-    if is_kv && counts.contains_key("__kv") {
-        // A missing S3 blob must not make a dangling SQLite reference look inline.
-        let has_reference_column: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo('__kv','main') WHERE name='blob_id')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_reference_column {
-            let has_reference: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM __kv WHERE blob_id IS NOT NULL)",
-                [],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                !has_reference,
-                "blob-backed KV capture is not implemented; export refused rather than omitting data"
-            );
-        }
-    }
-
     let mut file = File::open(path)?;
     let mut file_digest = Sha256::new();
     io::copy(&mut file, &mut DigestWriter(&mut file_digest))?;
@@ -116,7 +96,7 @@ fn inspect_private(path: &Path, is_kv: bool) -> Result<Fingerprint> {
 /// Rewrite only celld's internal tables; leave application SQL, rowids, and
 /// opaque structured-clone bytes unchanged. A pending alarm needs its index
 /// entry and SQLite metadata installed together in a later migration stage.
-pub(crate) fn convert(path: &Path, scope: &str) -> Result<Option<String>> {
+pub(crate) fn convert(path: &Path, scope: &str, bundled_kv: bool) -> Result<Option<String>> {
     use rusqlite::OptionalExtension as _;
     (|| {
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -151,13 +131,27 @@ pub(crate) fn convert(path: &Path, scope: &str) -> Result<Option<String>> {
             ensure!(actual.as_deref() == Some(columns) || (table == "_cf_WAKE" && actual.is_none()),
                 "unsupported celld internal columns");
         }
-        for table in ["_cf_ALARM", "_cf_FACETS"] {
-            let nonempty: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table})"), [], |row| row.get(0))?;
-            ensure!(!nonempty, "{}", if table == "_cf_ALARM" { "pending celld alarms are not supported" } else { "facets are not supported" });
+        let facets: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_FACETS)", [], |row| row.get(0))?;
+        ensure!(!facets, "facets are not supported");
+        let alarm: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_ALARM)", [], |row| row.get(0))?;
+        if bundled_kv {
+            // The authenticated bundled KV actor uses alarms only for reclamation.
+            // The target preserves deadlines in its rows and filters reads itself.
+            let unexpected: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM _cf_KV) OR EXISTS(SELECT 1 FROM _cf_ALARM WHERE scope IS NOT ?1 OR typeof(at_ms) <> 'integer')",
+                [scope], |row| row.get(0),
+            )?;
+            ensure!(!unexpected, "unexpected bundled KV alarm or internal state");
+        } else {
+            ensure!(!alarm, "pending celld alarms are not supported");
         }
         let wake: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_cf_WAKE')", [], |row| row.get(0))?;
         if wake {
-            let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_WAKE WHERE at_ms IS NOT NULL OR typeof(scope) <> 'text' OR scope <> ?1)", [scope], |row| row.get(0))?;
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM _cf_WAKE WHERE scope IS NOT ?1
+                 OR at_ms IS NOT (SELECT at_ms FROM _cf_ALARM WHERE scope=?1))",
+                [scope], |row| row.get(0),
+            )?;
             ensure!(!active, "active or unexpected celld wake records are not supported");
         }
         let foreign_scope: bool = tx.query_row(

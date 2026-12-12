@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use celld_ltx::object_store::ObjectStore as _;
 use celld_ltx::object_store::aws::AmazonS3Builder;
+use celld_ltx::object_store::{Attribute, ObjectStore as _, path::Path as Key};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -170,6 +170,8 @@ async fn fixture(alarm: bool) {
         json!({
             "name": APP, "main": "index.js", "no_bundle": true, "compatibility_date": "2026-09-01",
             "durable_objects": {"bindings": [{"name":"OBJECT","class_name":"Fixture"}]},
+            "kv_namespaces": [{"binding":"KV", "id":"fixture-kv"}],
+            "r2_buckets": [{"binding":"R2", "bucket_name":"fixture-r2"}],
             "migrations": [{"tag":"v1","new_sqlite_classes":["Fixture"]}]
         })
         .to_string(),
@@ -189,6 +191,23 @@ export class Fixture {
 }
 export default {
   async fetch(req, env) {
+    if (new URL(req.url).pathname === '/r2') {
+      await env.R2.put('nested/mañana%~', 'celld R2', {
+        md5: '71630f6b7f61462df76ed5fb8213782e',
+        customMetadata: {MixedCase: '🌍'}, httpMetadata: {contentType:'text/plain', cacheControl:'public, max-age=600', cacheExpiry: new Date(1800000000123)}
+      });
+      const o = await env.R2.get('nested/mañana%~');
+      const {key, version, etag, uploaded, httpMetadata, customMetadata} = o;
+      return Response.json({key, version, etag, uploaded, httpMetadata, customMetadata, body: await o.text()});
+    }
+    if (new URL(req.url).pathname === '/kv') {
+      const expiration = Math.floor(Date.now() / 1000) + 600;
+      await env.KV.put('small', 'celld KV', {metadata: {World: '🌍'}, expiration});
+      await env.KV.put('inline-to-blob', new Uint8Array(65537).fill(97));
+      await env.KV.put('external', new Uint8Array(1048577).fill(123));
+      await env.KV.put('external-twin', new Uint8Array(1048577).fill(123));
+      return new Response(String(expiration));
+    }
     const id = new URL(req.url).pathname === '/unique' ? env.OBJECT.newUniqueId() : env.OBJECT.idFromName('fixture');
     const response = await env.OBJECT.get(id).fetch(req);
     if (!response.ok) return response;
@@ -275,6 +294,17 @@ export default {
     let unique = if alarm {
         None
     } else {
+        let response = curl("http://127.0.0.1:30560/r2").await;
+        assert!(response.status.success(), "celld R2 write: {response:?}");
+        fs::write(root.join("legacy-r2.json"), response.stdout).unwrap();
+        let response = curl("http://127.0.0.1:30560/kv").await;
+        assert!(
+            response.status.success(),
+            "celld KV write: {response:?}: {}\n{}",
+            fs::read_to_string(root.join("migration-fixture.1.log")).unwrap(),
+            fs::read_to_string(root.join("migration-fixture.2.log")).unwrap()
+        );
+        fs::write(root.join("kv-expiration"), response.stdout).unwrap();
         let response = curl("http://127.0.0.1:30560/unique").await;
         assert!(response.status.success(), "unique write: {response:?}");
         Some(String::from_utf8(response.stdout).unwrap())
@@ -325,6 +355,9 @@ export default {
     })
     .await
     .expect("sealed celld Node leases did not expire");
+    if !alarm {
+        r2_inventory(root, &store, &bucket).await;
+    }
     let sealed = output(&mut cli(&bucket, &export)).await;
     assert!(
         sealed.status.success(),
@@ -344,7 +377,30 @@ export default {
     let manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
     assert_eq!(manifest["app"], APP);
     let cells = manifest["cells"].as_array().unwrap();
-    assert_eq!(cells.len(), if alarm { 1 } else { 2 });
+    assert_eq!(cells.len(), if alarm { 1 } else { 3 });
+    if !alarm {
+        let blobs = manifest["kv_blobs"].as_array().unwrap();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0]["size"], 1048577);
+        let blob = export.join(blobs[0]["file"].as_str().unwrap());
+        assert_eq!(
+            fs::metadata(&blob).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let original = fs::read(&blob).unwrap();
+        assert_eq!(original, vec![123; 1048577]);
+        fs::write(&blob, vec![42; 1048577]).unwrap();
+        let mut cmd = migrate(
+            "import",
+            &bucket,
+            &export,
+            &format!("{:x}", Sha256::digest(&manifest_bytes)),
+        );
+        cmd.arg("--r2-seaweedfs-single-gateway");
+        denied(cmd, "KV blob checksum mismatch").await;
+        fs::write(&blob, original).unwrap();
+        assert!(store.get(&"_organism/lease.json".into()).await.is_err());
+    }
     let cell = &cells[0];
     assert_eq!(cell["rows"]["records"], 1);
     assert_eq!(cell["rows"]["_cf_KV"], 1);
@@ -430,17 +486,61 @@ export default {
     assert!(!refused.exists());
     store.delete(&facet).await.unwrap();
 
-    let blob = format!("{APP}/kv/blobs-v2/__KvNamespace:fixture/e1/blob").into();
+    weed.kill().await.unwrap();
+}
+
+async fn r2_inventory(root: &Path, store: &dyn celld_ltx::object_store::ObjectStore, bucket: &str) {
+    let export = root.join("r2-export");
+    let receipt = format!("{APP}/r2-multipart/receipt").into();
     store
-        .put(&blob, "synthetic external payload".into())
+        .put(&receipt, "not an R2 object".into())
         .await
         .unwrap();
-    let refused = root.join("blob-refused");
-    let result = output(&mut cli(&bucket, &refused)).await;
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("blob-backed KV"));
+    succeeded(cli(bucket, &export)).await;
+    let bytes = fs::read(export.join("manifest.json")).unwrap();
+    let document: Value = serde_json::from_slice(&bytes).unwrap();
+    let objects = document["r2_objects"].as_array().unwrap();
+    assert_eq!(objects.len(), 1);
+    let legacy = format!("{APP}/r2/fixture-r2/nested/ma%C3%B1ana%25%7E");
+    assert_eq!(objects[0]["source_key"], legacy);
+    assert_eq!(
+        objects[0]["destination_key"],
+        format!("{APP}/buckets/fixture-r2/nested/mañana%~")
+    );
+    assert_eq!(objects[0]["size"], 8);
+    assert_eq!(
+        objects[0]["sha256"],
+        format!("{:x}", Sha256::digest(b"celld R2"))
+    );
+    assert_eq!(objects[0]["metadata_sha256"].as_str().unwrap().len(), 64);
+    denied(
+        migrate(
+            "import",
+            bucket,
+            &export,
+            &format!("{:x}", Sha256::digest(&bytes)),
+        ),
+        "R2 publication requires",
+    )
+    .await;
+    assert!(store.get(&"_organism/lease.json".into()).await.is_err());
+    assert_eq!(
+        store.get(&receipt).await.unwrap().bytes().await.unwrap(),
+        "not an R2 object"
+    );
+    let unsafe_key = celld_ltx::object_store::path::Path::parse(format!(
+        "{APP}/r2/fixture-r2/nested/%2E%2E/alias"
+    ))
+    .unwrap();
+    store
+        .put(&unsafe_key, "must not reach aliased destination".into())
+        .await
+        .unwrap();
+    let refused = root.join("r2-unsafe");
+    denied(cli(bucket, &refused), "unsafe decoded R2 key").await;
     assert!(!refused.exists());
-    weed.kill().await.unwrap();
+    store.delete(&unsafe_key).await.unwrap();
+    assert!(store.get(&Key::parse(legacy).unwrap()).await.is_ok());
 }
 
 fn migrate(operation: &str, bucket: &str, export: &Path, hash: &str) -> Command {
@@ -506,7 +606,13 @@ async fn import_round_trip(
 ) {
     use celld_ltx::object_store::path::Path as Key;
     use futures::TryStreamExt as _;
-    let cmd = |operation| migrate(operation, bucket, export, hash);
+    let cmd = |operation| {
+        let mut cmd = migrate(operation, bucket, export, hash);
+        cmd.arg("--r2-seaweedfs-single-gateway");
+        cmd
+    };
+    let r2_source = Key::parse(format!("{APP}/r2/fixture-r2/nested/ma%C3%B1ana%25%7E")).unwrap();
+    let r2_target = Key::parse(format!("{APP}/buckets/fixture-r2/nested/mañana%~")).unwrap();
     let lease = Key::from("_organism/lease.json");
     let (_, actor) = cell["cell"].as_str().unwrap().split_once(':').unwrap();
     let prefix = format!("{APP}/v1/do/9yr3i95B82Kb-OLehEuISQ/{actor}");
@@ -520,7 +626,7 @@ async fn import_round_trip(
     .await;
     let manifest_path = export.join("manifest.json");
     let manifest = fs::read_to_string(&manifest_path).unwrap();
-    let duplicate = manifest.replacen("\"format\": 1", "\"format\": 1, \"format\": 1", 1);
+    let duplicate = manifest.replacen("\"format\":", "\"format\": 2, \"format\":", 1);
     assert_ne!(manifest, duplicate);
     fs::write(&manifest_path, &duplicate).unwrap();
     let duplicate_hash = format!("{:x}", Sha256::digest(duplicate.as_bytes()));
@@ -594,14 +700,69 @@ async fn import_round_trip(
     // A failed import leaves its lease to expire; the fixture uses 3s plus skew.
     sleep(Duration::from_secs(4)).await;
 
+    // Pause the actual CopyObject before SeaweedFS sees it, then let another
+    // create win. An unconditional copy would replace these bytes.
+    use owner_put::{Fault, Relay};
+    let relay_path = format!("{bucket}/{APP}/buckets/fixture-r2/nested/ma%C3%B1ana%25~");
+    let fault = Relay::start(relay_path, Fault::CompetingOwner).await;
+    let copy_via_relay = || {
+        let mut cmd = migrate_at("import", bucket, export, hash, owner_put::ENDPOINT);
+        cmd.arg("--r2-seaweedfs-single-gateway");
+        cmd
+    };
+    tokio::join!(denied(copy_via_relay(), "destination R2"), async {
+        fault.wait_until_paused().await;
+        store
+            .put(&r2_target, "competing R2 writer".into())
+            .await
+            .unwrap();
+        fault.resume();
+    });
+    fault.assert_intercepted();
+    drop(fault);
+    assert_eq!(
+        store.get(&r2_target).await.unwrap().bytes().await.unwrap(),
+        "competing R2 writer"
+    );
+    assert!(store.get(&snapshot).await.is_err());
+    store.delete(&r2_target).await.unwrap();
+    sleep(Duration::from_secs(4)).await;
     succeeded(cmd("import")).await;
+    let copied = store.get(&r2_target).await.unwrap();
+    let original = store.get(&r2_source).await.unwrap();
+    assert_eq!(copied.meta.e_tag, original.meta.e_tag);
+    assert_eq!(
+        copied
+            .attributes
+            .get(&Attribute::ContentType)
+            .unwrap()
+            .as_ref(),
+        "text/plain"
+    );
+    let envelope: Value = serde_json::from_str(
+        copied
+            .attributes
+            .get(&Attribute::Metadata("r2".into()))
+            .unwrap()
+            .as_ref(),
+    )
+    .unwrap();
+    assert_eq!(envelope["customMetadata"], json!({"MixedCase":"🌍"}));
+    assert_eq!(
+        envelope["uploaded"],
+        original.meta.last_modified.timestamp_millis()
+    );
+    let r2_meta = copied.meta.clone();
+    let r2_attributes = copied.attributes.clone();
+    assert_eq!(copied.bytes().await.unwrap(), b"celld R2".as_slice());
+    assert_eq!(original.bytes().await.unwrap(), b"celld R2".as_slice());
     let do_prefix = Key::from(format!("{APP}/v1/do"));
     let expected = store
         .list(Some(&do_prefix))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(expected.len(), 4);
+    assert_eq!(expected.len(), 6);
     let stored = store.get(&snapshot).await.unwrap().bytes().await.unwrap();
     assert_eq!(
         store.get(&owner).await.unwrap().bytes().await.unwrap(),
@@ -609,6 +770,55 @@ async fn import_round_trip(
     );
     succeeded(cmd("verify")).await;
     succeeded(cmd("import")).await;
+    assert_eq!(
+        store.head(&r2_target).await.unwrap(),
+        r2_meta,
+        "matching R2 copies are not replaced"
+    );
+    assert_eq!(
+        store
+            .get(&format!("{APP}/r2-multipart/receipt").into())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        "not an R2 object"
+    );
+    // Keep the data and ETag but substitute metadata. A body-only verification
+    // would miss this change to the binding response.
+    use celld_ltx::object_store::PutOptions;
+    store.put(&r2_target, "celld R2".into()).await.unwrap();
+    denied(cmd("verify"), "destination R2 metadata mismatch").await;
+    store
+        .put_opts(
+            &r2_target,
+            "celld R2".into(),
+            PutOptions {
+                attributes: r2_attributes,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let blobs = store
+        .list(Some(&format!("{APP}/v1/services/kv/blobs").into()))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        blobs.len(),
+        3,
+        "identical values for different rows cannot share workerd blobs"
+    );
+    let blob = &blobs[0].location;
+    let old_blob = store.get(blob).await.unwrap().bytes().await.unwrap();
+    store
+        .put(blob, vec![0; old_blob.len()].into())
+        .await
+        .unwrap();
+    denied(cmd("verify"), "destination KV blob checksum mismatch").await;
+    store.put(blob, old_blob.into()).await.unwrap();
     assert_eq!(
         expected,
         store
@@ -622,9 +832,8 @@ async fn import_round_trip(
     // Interrupt a real owner PUT while the fixture's snapshot still exists.
     store.delete(&owner).await.unwrap();
     let relay_key = format!("{bucket}/{owner}");
-    use owner_put::{Fault, Relay};
     let fault = Relay::start(relay_key.clone(), Fault::Refuse).await;
-    let via_relay = || migrate_at("import", bucket, export, hash, owner_put::ENDPOINT);
+    let via_relay = copy_via_relay;
     denied(via_relay(), "owner create was not confirmed").await;
     fault.assert_intercepted();
     drop(fault);
@@ -714,10 +923,36 @@ export class Fixture {
 }
 export default { fetch(req, env) {
   const actor = new URL(req.url).pathname.slice(1);
+  if (actor === 'r2') return (async () => {
+    const o = await env.R2.get('nested/mañana%~');
+    const {key, version, etag, uploaded, httpMetadata, customMetadata} = o;
+    return Response.json({key, version, etag, uploaded, httpMetadata, customMetadata, body: await o.text()});
+  })();
+  if (actor === 'kv') return (async () => {
+    const {value, metadata} = await env.KV.getWithMetadata('small');
+    const {keys} = await env.KV.list({prefix:'small'});
+    const large = [];
+    for (const key of ['inline-to-blob', 'external', 'external-twin']) {
+      const data = new Uint8Array(await env.KV.get(key, 'arrayBuffer'));
+      large.push([data.length, data[0], data.every(v => v === data[0])]);
+    }
+    return Response.json({value, metadata, keys, large});
+  })();
   const id = actor ? env.OBJECT.idFromString(actor) : env.OBJECT.idFromName('fixture');
   return env.OBJECT.get(id).fetch(req);
 } };
 "#,
+    )
+    .unwrap();
+    fs::create_dir(root.join("workerd-kv")).unwrap();
+    fs::write(
+        root.join("kv.js"),
+        include_str!("../../../.claude/references/workerd/src/workerd/server/kv/kv.js"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("r2.js"),
+        include_str!("../../../src/workerd/config/r2.js"),
     )
     .unwrap();
     fs::write(root.join("workerd.capnp"), format!(r#"
@@ -727,11 +962,32 @@ const config :Workerd.Config = (
     (name = "main", worker = (
       modules = [(name = "read.js", esModule = embed "read.js")],
       compatibilityDate = "2026-09-01",
-      bindings = [(name = "OBJECT", durableObjectNamespace = "Fixture")],
+      bindings = [(name = "OBJECT", durableObjectNamespace = "Fixture"),
+        (name = "KV", kvNamespace = (name = "kv", props = (json = "{{\"namespace\":\"fixture-kv\"}}"))),
+        (name = "R2", r2Bucket = (name = "r2", props = (json = "{{\"bucket_name\":\"fixture-r2\"}}")))],
       durableObjectNamespaces = [(className = "Fixture", uniqueKey = "cells:v1:17:{APP}:Fixture", enableSql = true)],
       durableObjectStorage = (localDisk = "disk")
     )),
-    (name = "disk", disk = (path = "workerd-disk", writable = true))
+    (name = "disk", disk = (path = "workerd-disk", writable = true)),
+    (name = "kv", worker = (
+      modules = [(name = "kv.js", esModule = embed "kv.js")],
+      compatibilityDate = "2026-09-01",
+      bindings = [(name = "SHARD", durableObjectNamespace = "KVNamespace"),
+        (name = "BLOBS", service = "blobs"), (name = "CLUSTERED", json = "true")],
+      durableObjectNamespaces = [(className = "KVNamespace", uniqueKey = "organism:kv", enableSql = true)],
+      durableObjectStorage = (localDisk = "kv-disk")
+    )),
+    (name = "kv-disk", disk = (path = "workerd-kv", writable = true)),
+    (name = "blobs", bucket = (path = "kv/blobs")),
+    (name = "r2", worker = (
+      modules = [(name = "r2.js", esModule = embed "r2.js")], compatibilityDate = "2026-11-17",
+      globalOutbound = "s3",
+      bindings = [(name = "ORIGIN", text = "{ENDPOINT}"), (name = "APP", text = "{APP}"),
+        (name = "REGION", text = "us-east-1"), (name = "BUCKET", text = "{bucket}"),
+        (name = "ACCESS_KEY", text = "{ACCESS}"), (name = "SECRET_KEY", text = "{SECRET}"),
+        (name = "SESSION_TOKEN", text = "")]
+    )),
+    (name = "s3", external = (address = "127.0.0.1:31660", http = ()))
   ],
   sockets = [(name = "http", address = "127.0.0.1:30564", http = (), service = "main")],
   cluster = (
@@ -790,5 +1046,31 @@ const config :Workerd.Config = (
             json!({"row":"fixture row", "count":42, "bytes":[1,2,3]})
         );
     }
+    let response = curl("http://127.0.0.1:30564/kv").await;
+    assert!(
+        response.status.success(),
+        "workerd KV: {response:?}: {}",
+        fs::read_to_string(root.join("workerd.log")).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response.stdout).unwrap(),
+        json!({
+            "value":"celld KV", "metadata":{"World":"🌍"},
+            "keys":[{"name":"small", "metadata":{"World":"🌍"}, "expiration":fs::read_to_string(root.join("kv-expiration")).unwrap().parse::<u64>().unwrap()}],
+            "large":[[65537,97,true], [1048577,123,true], [1048577,123,true]]
+        })
+    );
+    let response = curl("http://127.0.0.1:30564/r2").await;
+    assert!(
+        response.status.success(),
+        "workerd R2: {response:?}: {}",
+        fs::read_to_string(root.join("workerd.log")).unwrap()
+    );
+    let source: Value =
+        serde_json::from_slice(&fs::read(root.join("legacy-r2.json")).unwrap()).unwrap();
+    let migrated: Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(source["body"], "celld R2");
+    assert_eq!(source["customMetadata"], json!({"MixedCase":"🌍"}));
+    assert_eq!(source, migrated);
     process.kill().await.unwrap();
 }

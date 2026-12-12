@@ -14,7 +14,11 @@ base64 = "0.22"
 capnp = "0.21"
 flate2 = "1"
 hmac = "0.12"
+http = "1"
+md-5 = "0.10"
 object_store = { version = "=0.12.5", default-features = false, features = ["aws"] }
+percent-encoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustix = { version = "1", features = ["fs", "process"] }
 celld-ltx = { git = "https://github.com/denoland/celld", rev = "8702f6d186c77698dbfb30cf29e3b1922a88f008" }
 clap = { version = "4", features = ["derive", "env"] }

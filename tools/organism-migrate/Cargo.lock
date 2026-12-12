@@ -756,6 +756,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1141,8 +1142,12 @@ dependencies = [
  "flate2",
  "futures",
  "hmac",
+ "http",
  "libc",
+ "md-5",
  "object_store",
+ "percent-encoding",
+ "reqwest",
  "rusqlite",
  "rustix",
  "serde",
@@ -1413,6 +1418,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
+ "webpki-roots",
 ]
 
 [[package]]

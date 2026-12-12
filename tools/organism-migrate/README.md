@@ -19,23 +19,28 @@ Use the standard AWS credential environment variables (not command-line
 credentials) with an explicit S3 endpoint. Run `organism-migrate export --help`
 for the arguments. HTTP is accepted only on IPv4 loopback for the disposable
 fixture. The destination must be a new directory in a trusted parent. Its
-mode is 0700; the SQLite files and manifest are 0600. Keep the entire Export
+mode is 0700; the SQLite files, KV payload files, and manifest are 0600. Keep the entire Export
 and any interrupted staging directory out of Git and logs. The command does
 not write a logical plaintext dump to disk.
 
 `manifest.json` is published last and is required to accept an Export. Its
-version-1 entries identify the celld cell and local SQLite file and record
+version-2 cell entries identify the celld cell and local SQLite file and record
 per-table row counts, the exact SQLite byte digest, and the logical SHA-256
 digest. The logical digest covers the SQLite schema, user/application version,
 and typed, length-framed values in binary order within each table, including
 SQL-addressable rowids. The Registry digest covers the original bytes without
-storing the Registry body locally. A partial publication without a manifest is not usable.
+storing the Registry body locally. The manifest records each referenced
+external KV value's local file, size, and SHA-256. It also inventories legacy
+R2 objects by source and destination key, size, body SHA-256, and metadata
+SHA-256 (original ETag, version, last-modified time, and S3 attributes). R2
+bodies are streamed for the digest, not saved in the Export; keep the exact
+source objects available for server-side copy. A partial publication without
+a manifest is not usable.
 
-Export refuses facets, legacy TEXT values in celld's storage KV (reporting the
-count, not the values), blob-backed KV, App R2 objects (no external data
-capture yet), and nonempty Workflow ledgers (no terminal-status decoder yet).
-Unsupported data is not silently omitted. Pending alarms are preserved in the SQLite images; no
-workerd alarm index is written in this increment.
+Export refuses facets, legacy TEXT values in celld's internal storage KV
+(reporting the count, not the values), unsafe decoded R2 keys, and nonempty
+Workflow ledgers (no terminal-status decoder yet). Pending alarms are
+preserved in the SQLite images; no workerd alarm index is written.
 
 ## Offline object snapshots
 
@@ -54,10 +59,11 @@ Repeat `--script` for co-hosted Workers. The actor ID must match exactly one
 candidate namespace, derived as in ADR 0025. Keep the Export in a trusted
 parent. The reader opens the 0700 directory and its 0600 single-link files
 without following symlinks and checks the manifest, image and logical
-checksums. Since v1 does not contain an inventory digest, it also restores
-from the current sealed legacy inventory and compares every cell before
-acquiring the Bucket lease. The staged copies are private. The manifest
-limit is 16 MiB and the input image limit is 256 MiB per cell.
+checksums. It also restores from the current sealed legacy inventory and
+compares every cell, referenced KV payload, and R2 object before acquiring the
+Bucket lease. The staged copies are private. The manifest limit is 16 MiB
+and the input image limit is 256 MiB per cell. Version 1 remains readable
+for snapshot-only Exports; re-export before migrating bundled KV or R2.
 
 `import` takes the daemon's `_organism/lease.json` lease (`--lease-ttl-seconds`
 must match its configuration, default 30) and uses its renewal and fence.
@@ -70,11 +76,42 @@ results. `verify` is read-only and requires both the original legacy source
 and the exact offline destination state; verify before starting workerd,
 which advances ownership and can change the destination.
 
-The converter keeps user SQL and opaque KV blobs, changing only the internal
-storage schema. It validates stored actor names against the preserved IDs;
-workerd derives the name from `idFromName` rather than a SQLite metadata row. It refuses pending alarms/wakes, facets, bundled classes
-(including Workflows) and unsupported encodings. R2, bundled services, alarm
-adoption, Registry transformation, rollback and prune are not implemented.
+The converter keeps user SQL and opaque Durable Object KV blobs, changing
+only the internal storage schema. It validates stored actor names against
+preserved IDs. It refuses pending application alarms/wakes, facets, D1, Queues,
+Workflows, cron, and unsupported encodings.
+
+Bundled KV maps celld's authenticated shard `namespace/0` to workerd's
+`organism:kv` actor for `namespace`. Values, metadata, and absolute expiration
+milliseconds are preserved. Values over 64 KiB are written create-only to
+`<app>/v1/services/kv/blobs/` and verified before their snapshot is installed.
+Identical values in different rows get distinct immutable workerd blobs.
+Legacy KV alarms only reclaimed space; they are not migrated. The target
+hides expired rows at read time even before a workerd maintenance alarm.
+Unreferenced legacy objects are left in place.
+
+## Offline R2 copy
+
+For R2 publication, add `--r2-seaweedfs-single-gateway` to `import` **only**
+after verifying that the endpoint routes every request to one SeaweedFS 4.53
+S3 gateway. A provider that ignores the destination `If-None-Match: *`, or
+other writers bypassing the enforced endpoint and lock, invalidate the
+no-overwrite guarantee. No generic S3 fallback is attempted. Stop all App
+and out-of-band writers; the daemon lease fences cooperative writers only.
+
+Copy uses the legacy source ETag and a create-only destination at
+`<app>/buckets/<bucket_name>/<decoded-key>`. It translates the five HTTP
+headers and legacy envelope into the ADR 0024 `x-amz-meta-r2` format and
+checks the body, ETag, and metadata of the resulting object. Matching copies
+are reused; a conflicting or ambiguous destination is never replaced. Source
+objects and the proxy's private `<app>/r2-multipart/` receipts are left alone.
+The copy path supports unversioned, single-part objects whose ETag matches
+content MD5. Multipart or versioned sources, non-Standard storage classes,
+and checksums other than MD5 are not convertible in this slice. `verify`
+needs no gateway opt-in because it does not write.
+
+Alarm adoption, Registry transformation, rollback, and prune remain later
+slices. Do not use this tool to cut over an actual App yet.
 
 ## Disposable fixture
 

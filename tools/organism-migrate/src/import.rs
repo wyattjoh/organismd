@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::bucket::{self, Bucket};
 use crate::export::{self, Manifest};
-use crate::{database, lease, snapshot};
+use crate::{database, kv, lease, r2, snapshot};
 
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_DB: u64 = 256 * 1024 * 1024;
@@ -42,6 +42,9 @@ pub struct Input {
     /// A legacy hosting Worker name. Repeat for a co-hosted Worker.
     #[arg(long, required = true)]
     script: Vec<String>,
+    /// Authorize R2 CopyObject only on a single SeaweedFS 4.53 S3 gateway.
+    #[arg(long)]
+    r2_seaweedfs_single_gateway: bool,
 }
 
 struct Object {
@@ -49,6 +52,13 @@ struct Object {
     gzip: PathBuf,
     size: u64,
     checksum: String,
+    blobs: BTreeMap<Key, Payload>,
+}
+
+struct Payload {
+    path: PathBuf,
+    size: u64,
+    sha256: String,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -70,7 +80,12 @@ impl Owner {
 }
 
 pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
-    let store = export::connect(input.endpoint, &input.bucket, input.region, &input.app)?;
+    let store = export::connect(
+        input.endpoint.clone(),
+        &input.bucket,
+        input.region.clone(),
+        &input.app,
+    )?;
     // POSIX treats a trailing `/` or `/.` as a directory walk, which can
     // make O_NOFOLLOW check the wrong component. Normalize that spelling
     // before opening, then address every member relative to this descriptor.
@@ -100,7 +115,11 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
     let manifest: Manifest =
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid Export manifest"))?;
     ensure!(
-        manifest.format == 1 && manifest.bucket == input.bucket && manifest.app == input.app,
+        matches!(
+            (manifest.format, &manifest.kv_blobs, &manifest.r2_objects),
+            (1, None, None) | (2, Some(_), Some(_))
+        ) && manifest.bucket == input.bucket
+            && manifest.app == input.app,
         "manifest format, Bucket or App mismatch"
     );
     let scripts: BTreeSet<_> = input.script.iter().map(String::as_str).collect();
@@ -124,30 +143,67 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         registry == manifest.registry_sha256,
         "legacy Registry checksum mismatch"
     );
+    let r2_prefix = r2::source_prefix(&input.app);
+    let source_r2 = manifest.r2_objects.as_deref().unwrap_or_default();
+    let has_r2 = !source_r2.is_empty()
+        || source
+            .keys()
+            .any(|key| key.as_ref().starts_with(&r2_prefix));
+    let copier = if has_r2 && lease_ttl.is_some() {
+        ensure!(
+            input.r2_seaweedfs_single_gateway,
+            "R2 publication requires --r2-seaweedfs-single-gateway and a verified SeaweedFS 4.53 single gateway"
+        );
+        Some(r2::Copier::seaweed_single_gateway(
+            &input.endpoint,
+            &input.bucket,
+            &input.region,
+        )?)
+    } else {
+        None
+    };
+    let r2 = r2::prepare(store.as_ref(), &input.app, &source, source_r2).await?;
     let mut epochs = export::epochs(store.as_ref(), &source, &input.app).await?;
     ensure!(
         epochs.len() == manifest.cells.len(),
         "manifest does not cover the legacy cells"
     );
     let mut objects = BTreeMap::new();
+    let mut manifest_blobs = BTreeMap::new();
+    for (index, blob) in manifest.kv_blobs.iter().flatten().enumerate() {
+        ensure!(
+            blob.file == format!("kv-{index:08}.blob")
+                && manifest_blobs
+                    .insert(Key::parse(&blob.key)?, blob)
+                    .is_none(),
+            "unexpected or duplicate KV blob in manifest"
+        );
+    }
+    let mut used_blobs = BTreeSet::new();
     for (index, cell) in manifest.cells.iter().enumerate() {
         ensure!(
             cell.file == format!("{index:08}.sqlite"),
             "unexpected or duplicate SQLite filename in manifest"
         );
-        let chain = epochs
+        let (owner_epoch, chain) = epochs
             .remove(&cell.cell)
             .context("unknown or duplicate manifest cell")?;
-        let (namespace, id, actor) = coordinates(&cell.cell, &scripts)?;
+        let bundled_kv = cell.cell.starts_with("__KvNamespace:");
+        ensure!(
+            !bundled_kv || manifest.format == 2,
+            "bundled KV requires a new Export"
+        );
+        let (mut namespace, id, actor) = coordinates(&cell.cell, &scripts)?;
+        let mut id = id.to_owned();
         let mut file = export_file(&dir, &cell.file)?;
-        let db = stage.path().join("convert.sqlite");
+        let mut db = stage.path().join("convert.sqlite");
         let copied = io::copy(&mut (&mut file).take(MAX_DB + 1), &mut File::create(&db)?)?;
         ensure!(
             copied <= MAX_DB && copied == file.metadata()?.len(),
             "SQLite image exceeds the size limit or changed"
         );
         ensure!(
-            cell.matches(&database::inspect(&db, false)?),
+            cell.matches(&database::inspect(&db)?),
             "SQLite image or logical checksum mismatch"
         );
         // Version 1 didn't record an inventory digest. Re-restore under the
@@ -155,17 +211,86 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         let restored = stage.path().join("source.sqlite");
         export::restore(store.as_ref(), chain, &restored).await?;
         ensure!(
-            cell.matches(&database::inspect(&restored, false)?),
+            cell.matches(&database::inspect(&restored)?),
             "current legacy replica differs from the Export"
         );
         fs::remove_file(restored)?;
-        let name = database::convert(&db, &cell.cell)?;
-        if let Some(name) = name {
+        let name = database::convert(&db, &cell.cell, bundled_kv)?;
+        if let Some(name) = &name {
             let key = Sha256::digest(namespace.as_bytes());
             ensure!(
                 mac(&key, name.as_bytes())[..16] == actor[..16],
                 "legacy actor name does not match its ID"
             );
+        }
+        let mut blobs = BTreeMap::new();
+        if bundled_kv {
+            let name = name.as_deref().context("missing legacy KV actor name")?;
+            let kv_namespace = name
+                .strip_suffix("/0")
+                .filter(|ns| !ns.is_empty() && !ns.contains('/'))
+                .context("unsupported celld KV shard or namespace")?;
+            namespace = kv::TARGET_NAMESPACE.to_owned();
+            id = named_id(&namespace, kv_namespace);
+            let mut entries = Vec::new();
+            for (n, mut entry) in kv::entries(&db, &input.app, &cell.cell, owner_epoch)?
+                .into_iter()
+                .enumerate()
+            {
+                let mut path = None;
+                if entry.size > kv::INLINE {
+                    let bytes = if let Some((key, digest)) = &entry.blob {
+                        let record = manifest_blobs
+                            .get(key)
+                            .context("manifest omits a referenced KV blob")?;
+                        ensure!(
+                            record.size == entry.size && &record.sha256 == digest,
+                            "KV blob manifest does not match the restored row"
+                        );
+                        let mut bytes = Vec::new();
+                        export_file(&dir, &record.file)?
+                            .take(record.size as u64 + 1)
+                            .read_to_end(&mut bytes)?;
+                        ensure!(
+                            bytes.len() == record.size && self::digest(&bytes) == *digest,
+                            "KV blob checksum mismatch"
+                        );
+                        export::read_kv_blob(store.as_ref(), &source, key, entry.size, digest)
+                            .await?;
+                        used_blobs.insert(key.clone());
+                        bytes
+                    } else {
+                        entry.inline.take().context("missing inline KV value")?
+                    };
+                    let sha256 = digest(&bytes);
+                    // A distinct stable blob per row: deleting one row must
+                    // not let workerd collect another row's identical value.
+                    let blob_name =
+                        digest(format!("organism-kv-import-v1:{sha256}:{}", entry.name).as_bytes());
+                    let relative = format!("{id}/b/{blob_name}");
+                    let key = Key::from(format!("{}/v1/services/kv/blobs/{relative}", input.app));
+                    let file = stage.path().join(format!("{index:08}-kv-{n:08}"));
+                    fs::write(&file, &bytes)?;
+                    ensure!(
+                        blobs
+                            .insert(
+                                key,
+                                Payload {
+                                    path: file,
+                                    size: bytes.len() as u64,
+                                    sha256
+                                }
+                            )
+                            .is_none(),
+                        "duplicate workerd KV blob path"
+                    );
+                    path = Some(relative);
+                }
+                entries.push((entry, path));
+            }
+            fs::remove_file(db)?;
+            db = stage.path().join("kv.sqlite");
+            kv::target(&db, entries)?;
         }
         let prefix = Key::from(format!(
             "{}/v1/do/{}/{}",
@@ -184,18 +309,28 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
                         prefix,
                         gzip,
                         size,
-                        checksum
+                        checksum,
+                        blobs,
                     }
                 )
                 .is_none(),
             "duplicate destination actor"
         );
     }
+    ensure!(
+        used_blobs.len() == manifest_blobs.len(),
+        "manifest has unreferenced KV blobs"
+    );
     export::check_source(store.as_ref(), &input.app, &registry, &source, false).await?;
 
     match lease_ttl {
         None => {
             verify_all(store.as_ref(), &input.app, &objects).await?;
+            r2::verify(store.as_ref(), &input.app, &r2).await?;
+            ensure!(
+                source_r2 == r2::inventory(store.as_ref(), &input.app, &source).await?,
+                "legacy R2 inventory checksum changed"
+            );
             export::check_source(store.as_ref(), &input.app, &registry, &source, false).await?;
         }
         Some(ttl) => {
@@ -208,7 +343,19 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             let renewal = lease.spawn_renewal();
             let result = lease::guard(&lease.fence(), async {
                 export::check_source(store.as_ref(), &input.app, &registry, &source, false).await?;
-                install(store.as_ref(), &input.app, &objects, &lease).await?;
+                install(
+                    store.as_ref(),
+                    &input.app,
+                    &objects,
+                    &r2,
+                    copier.as_ref(),
+                    &lease,
+                )
+                .await?;
+                ensure!(
+                    source_r2 == r2::inventory(store.as_ref(), &input.app, &source).await?,
+                    "legacy R2 inventory checksum changed"
+                );
                 export::check_source(store.as_ref(), &input.app, &registry, &source, false).await?;
                 lease.check()
             })
@@ -225,7 +372,11 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             result?;
         }
     }
-    println!("verified {} object snapshot(s)", objects.len());
+    println!(
+        "verified {} object snapshot(s) and {} R2 object(s)",
+        objects.len(),
+        r2.len()
+    );
     Ok(())
 }
 
@@ -260,7 +411,8 @@ fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &
         .split_once(':')
         .context("invalid celld cell coordinates")?;
     ensure!(
-        !class.is_empty() && !class.starts_with("__") && !class.contains('/'),
+        class == kv::CLASS
+            || (!class.is_empty() && !class.starts_with("__") && !class.contains('/')),
         "bundled or unsupported celld class; conversion is not implemented"
     );
     ensure!(
@@ -276,9 +428,15 @@ fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &
     }
     // A class name alone doesn't identify its hosting Worker in celld's
     // bucket layout. The ID authenticates the candidate namespace key.
-    let candidates = scripts
-        .iter()
-        .map(|s| format!("cells:v1:{}:{s}:{class}", s.len()));
+    let candidates = if class == kv::CLASS {
+        vec![kv::SOURCE_NAMESPACE.to_owned()]
+    } else {
+        scripts
+            .iter()
+            .map(|s| format!("cells:v1:{}:{s}:{class}", s.len()))
+            .collect()
+    }
+    .into_iter();
     let mut matches = candidates
         .filter(|ns| mac(&Sha256::digest(ns.as_bytes()), &actor[..16])[..16] == actor[16..]);
     let namespace = matches
@@ -295,6 +453,17 @@ fn mac(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut signer = Hmac::<Sha256>::new_from_slice(key).expect("SHA-256 accepts this key length");
     signer.update(data);
     signer.finalize().into_bytes().into()
+}
+
+fn named_id(namespace: &str, name: &str) -> String {
+    let key = Sha256::digest(namespace.as_bytes());
+    let first = mac(&key, name.as_bytes());
+    let second = mac(&key, &first[..16]);
+    first[..16]
+        .iter()
+        .chain(&second[..16])
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -317,7 +486,11 @@ async fn destination(
 ) -> Result<BTreeMap<Key, ObjectMeta>> {
     let allowed = objects
         .values()
-        .flat_map(|o| [o.key(snapshot::KEY), o.key("own.json")])
+        .flat_map(|o| {
+            [o.key(snapshot::KEY), o.key("own.json")]
+                .into_iter()
+                .chain(o.blobs.keys().cloned())
+        })
         .collect::<BTreeSet<_>>();
     // The cluster adds `v1/` beneath the configured App Prefix. A prior
     // Node lease, alarm, or other cluster record isn't part of this import.
@@ -341,17 +514,40 @@ async fn install(
     store: &dyn ObjectStore,
     app: &str,
     objects: &BTreeMap<Key, Object>,
+    r2: &[r2::CopyPlan],
+    copier: Option<&r2::Copier>,
     lease: &lease::Lease,
 ) -> Result<()> {
     destination(store, app, objects).await?;
+    r2::destination_inventory(store, app, r2).await?;
     // Check every existing destination before writing the first one.
     for object in objects.values() {
         object.state(store).await?;
+    }
+    for plan in r2 {
+        plan.check(store, None).await?;
+    }
+    for plan in r2 {
+        copier
+            .context("no authorized R2 copy backend")?
+            .install(store, plan, lease)
+            .await?;
     }
     for object in objects.values() {
         let (has_snapshot, has_owner) = object.state(store).await?;
         if has_owner {
             continue;
+        }
+        for (key, blob) in &object.blobs {
+            if !blob.check(store, key, None).await? {
+                let bytes = fs::read(&blob.path)?;
+                lease.check()?;
+                create(store, key, bytes).await;
+                ensure!(
+                    blob.check(store, key, None).await?,
+                    "KV BLOBS create was not confirmed"
+                );
+            }
         }
         if !has_snapshot {
             let payload = fs::read(&object.gzip)?;
@@ -375,7 +571,8 @@ async fn install(
             "owner create was not confirmed"
         );
     }
-    verify_all(store, app, objects).await
+    verify_all(store, app, objects).await?;
+    r2::verify(store, app, r2).await
 }
 
 async fn verify_all(
@@ -385,7 +582,11 @@ async fn verify_all(
 ) -> Result<()> {
     let before = destination(store, app, objects).await?;
     ensure!(
-        before.len() == 2 * objects.len(),
+        before.len()
+            == objects
+                .values()
+                .map(|object| 2 + object.blobs.len())
+                .sum::<usize>(),
         "destination snapshot or ownership record is missing"
     );
     for object in objects.values() {
@@ -397,6 +598,12 @@ async fn verify_all(
                     .check_snapshot(store, before.get(&object.key(snapshot::KEY)))
                     .await?,
             "destination snapshot or ownership record is missing"
+        );
+    }
+    for (key, blob) in objects.values().flat_map(|object| &object.blobs) {
+        ensure!(
+            blob.check(store, key, before.get(key)).await?,
+            "destination KV blob is missing"
         );
     }
     ensure!(
@@ -429,6 +636,25 @@ fn version_matches(observed: &ObjectMeta, expected: Option<&ObjectMeta>) -> Resu
     Ok(())
 }
 
+impl Payload {
+    async fn check(
+        &self,
+        store: &dyn ObjectStore,
+        key: &Key,
+        expected: Option<&ObjectMeta>,
+    ) -> Result<bool> {
+        let Some(body) = bucket::get(store, key).await? else {
+            return Ok(false);
+        };
+        version_matches(&body.meta, expected)?;
+        ensure!(
+            body.meta.size == self.size && digest(&body.bytes().await?) == self.sha256,
+            "destination KV blob checksum mismatch"
+        );
+        Ok(true)
+    }
+}
+
 impl Object {
     fn key(&self, suffix: &str) -> Key {
         Key::from(format!("{}/{suffix}", self.prefix))
@@ -436,6 +662,12 @@ impl Object {
 
     async fn state(&self, store: &dyn ObjectStore) -> Result<(bool, bool)> {
         let owner = self.check_owner(store, None).await?;
+        for (key, blob) in &self.blobs {
+            ensure!(
+                blob.check(store, key, None).await? || !owner,
+                "owned KV snapshot has a missing blob"
+            );
+        }
         let snapshot = self.check_snapshot(store, None).await?;
         ensure!(
             !owner || snapshot,
