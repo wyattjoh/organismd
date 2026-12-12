@@ -162,6 +162,7 @@ function objectMetadata(key, headers) {
     version: envelope.version ?? etag,
     etag,
     size: range ? Number(range[3]) : Number(headers.get("content-length")),
+    storageClass: "Standard",
     uploaded: envelope.uploaded ?? (Date.parse(headers.get("last-modified")) || 0),
     httpFields: { ...http, cacheExpiry: envelope.cacheExpiry },
     customFields: Object.entries(envelope.customMetadata ?? {}).map(([k, v]) => ({ k, v })),

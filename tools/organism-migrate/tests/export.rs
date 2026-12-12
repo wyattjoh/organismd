@@ -197,8 +197,8 @@ export default {
         customMetadata: {MixedCase: '🌍'}, httpMetadata: {contentType:'text/plain', cacheControl:'public, max-age=600', cacheExpiry: new Date(1800000000123)}
       });
       const o = await env.R2.get('nested/mañana%~');
-      const {key, version, etag, uploaded, httpMetadata, customMetadata} = o;
-      return Response.json({key, version, etag, uploaded, httpMetadata, customMetadata, body: await o.text()});
+      const {key, version, etag, uploaded, httpMetadata, customMetadata, storageClass} = o;
+      return Response.json({key, version, etag, uploaded, httpMetadata, customMetadata, storageClass, md5: o.checksums.toJSON().md5, body: await o.text()});
     }
     if (new URL(req.url).pathname === '/kv') {
       const expiration = Math.floor(Date.now() / 1000) + 600;
@@ -925,8 +925,8 @@ export default { fetch(req, env) {
   const actor = new URL(req.url).pathname.slice(1);
   if (actor === 'r2') return (async () => {
     const o = await env.R2.get('nested/mañana%~');
-    const {key, version, etag, uploaded, httpMetadata, customMetadata} = o;
-    return Response.json({key, version, etag, uploaded, httpMetadata, customMetadata, body: await o.text()});
+    const {key, version, etag, uploaded, httpMetadata, customMetadata, storageClass} = o;
+    return Response.json({key, version, etag, uploaded, httpMetadata, customMetadata, storageClass, md5: o.checksums.toJSON().md5, body: await o.text()});
   })();
   if (actor === 'kv') return (async () => {
     const {value, metadata} = await env.KV.getWithMetadata('small');
@@ -1070,6 +1070,8 @@ const config :Workerd.Config = (
         serde_json::from_slice(&fs::read(root.join("legacy-r2.json")).unwrap()).unwrap();
     let migrated: Value = serde_json::from_slice(&response.stdout).unwrap();
     assert_eq!(source["body"], "celld R2");
+    assert_eq!(source["md5"], "71630f6b7f61462df76ed5fb8213782e");
+    assert_eq!(source["storageClass"], "Standard");
     assert_eq!(source["customMetadata"], json!({"MixedCase":"🌍"}));
     assert_eq!(source, migrated);
     process.kill().await.unwrap();
