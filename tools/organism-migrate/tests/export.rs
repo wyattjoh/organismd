@@ -73,6 +73,7 @@ fn cli(bucket: &str, dir: &Path) -> Command {
 #[tokio::test]
 #[ignore = "requires pinned celld and SeaweedFS, plus free local migration ports"]
 async fn exports_sealed_celld_cells_and_imports_supported_snapshots() {
+    fixture(Case::WorkflowSparse).await;
     fixture(Case::WorkflowPending).await;
     fixture(Case::Alarm).await;
     fixture(Case::QueueState).await;
@@ -85,6 +86,7 @@ enum Case {
     QueueState,
     RoundTrip,
     WorkflowPending,
+    WorkflowSparse,
 }
 
 async fn fixture(case: Case) {
@@ -350,6 +352,9 @@ export default {
     } else if case == Case::WorkflowPending {
         workflow::create_pending().await;
         None
+    } else if case == Case::WorkflowSparse {
+        workflow::create_sparse().await;
+        None
     } else if alarm {
         None
     } else {
@@ -472,11 +477,15 @@ export default {
         r2_inventory(root, &store, &bucket).await;
     }
     let sealed = output(&mut cli(&bucket, &export)).await;
-    if case == Case::WorkflowPending {
-        assert!(!sealed.status.success());
+    let workflow_refusal = match case {
+        Case::WorkflowPending => Some("non-terminal Workflow (waiting)"),
+        Case::WorkflowSparse => Some("Workflow sparse step occurrences"),
+        _ => None,
+    };
+    if let Some(message) = workflow_refusal {
         assert!(
-            String::from_utf8_lossy(&sealed.stderr).contains("non-terminal Workflow (waiting)"),
-            "{sealed:?}"
+            !sealed.status.success() && String::from_utf8_lossy(&sealed.stderr).contains(message),
+            "expected {message}: {sealed:?}"
         );
         assert!(!export.exists());
         assert!(store.get(&"_organism/lease.json".into()).await.is_err());

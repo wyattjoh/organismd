@@ -8,7 +8,30 @@ import { NonRetryableError } from 'cloudflare:workflows';
 export class Flow extends WorkflowEntrypoint {
   async run(event, step) {
     if (event.instanceId === 'failed') {
+      try { await step.waitForEvent('timeout', {type: 'missing', timeout: 1000}); }
+      catch (error) { if (!error.message.includes('timed out')) throw error; }
       return step.do('failure', () => { throw new NonRetryableError('exact failure 🌍'); });
+    }
+    if (event.instanceId === 'stopped') {
+      const isTarget = typeof targetFlow === 'function';
+      let entered;
+      const ready = new Promise(resolve => { entered = resolve; });
+      const first = step.do('interrupted', {retries: {limit: 0, delay: 0}}, async ({attempt}) => {
+        entered();
+        if (!isTarget) await new Promise(() => {});
+        return attempt;
+      });
+      if (!isTarget) await ready;
+      const pivot = await step.do('pivot', () => 'pivot');
+      if (!isTarget) await this.env.KV.put('workflow-stopped-ready', 'ready');
+      return {attempt: await first, pivot};
+    }
+    if (event.instanceId === 'sparse') {
+      let rejected = false;
+      try { await step.sleepUntil('sparse', new Date(0)); } catch { rejected = true; }
+      await step.sleep('sparse', 1);
+      await step.do('pivot', () => {});
+      return rejected;
     }
     const first = await step.do('repeat', () => {
       if (typeof targetFlow === 'function') throw new NonRetryableError('previous step reran');
@@ -28,6 +51,7 @@ export class Flow extends WorkflowEntrypoint {
 pub const SOURCE: &str = r#"
 async function sourceFlow(path, env) {
   const [, , action, id] = path.split('/');
+  if (action === 'ready') return Response.json(await env.KV.get('workflow-stopped-ready'));
   if (action === 'create') {
     const instance = await env.FLOW.create({id, params: new Map([['key', 42n]])});
     if (id === 'complete') await instance.sendEvent({type: 'reply', payload: new Uint8Array([3, 9])});
@@ -38,7 +62,7 @@ async function sourceFlow(path, env) {
   if (action === 'delete') { await instance.delete(); return Response.json('deleted'); }
   const status = await instance.status();
   return Response.json({status: status.status, error: status.error,
-    output: status.output && summarize(status.output)});
+    output: status.output && id === 'complete' ? summarize(status.output) : status.output});
 }
 function summarize({first, received, payload, created}) {
   return {bytes: [...first.bytes], bytesType: first.bytes.constructor.name,
@@ -56,7 +80,8 @@ async function targetFlow(path, env) {
   try {
     const instance = await env.FLOW.get(id);
     if (action === 'restart') {
-      await instance.restart({from: {name: 'repeat', count: 2}});
+      const from = id === 'stopped' ? {name: 'pivot'} : {name: 'repeat', count: 2};
+      await instance.restart({from});
       return Response.json('restarted');
     }
     const status = await instance.status();
@@ -68,14 +93,14 @@ async function targetFlow(path, env) {
     for (;;) {
       const {done, value} = await sub.next();
       if (done) break;
-      const {type, stepName, eventId, instanceId} = value;
+      const {type, stepName, eventId, instanceId, eventType, durationMs} = value;
       const first = type === 'step_completed' && stepName === 'repeat-1' && value.output;
-      events.push({type, stepName, eventId, instanceId,
+      events.push({type, stepName, eventId, instanceId, eventType, durationMs,
         bytes: first ? [...first.bytes] : undefined,
         cyclic: first ? first.self === first && first.bytes === first.alias : undefined});
     }
     return Response.json({id: instance.id, status: status.status, error: status.error,
-      output: status.output && summarize(status.output), events});
+      output: status.output && id === 'complete' ? summarize(status.output) : status.output, events});
   } catch (error) {
     return new Response(String(error), {status: 500});
   }
@@ -110,13 +135,25 @@ pub async fn create_pending() {
     wait("pending", "waiting").await;
 }
 
+pub async fn create_sparse() {
+    assert_eq!(source("create", "sparse").await, "sparse");
+    assert_eq!(wait("sparse", "complete").await["output"], true);
+}
+
 pub async fn create_terminal() -> Value {
     for id in ["complete", "failed", "stopped", "deleted"] {
         assert_eq!(source("create", id).await, id);
     }
     let completed = wait("complete", "complete").await;
     let failed = wait("failed", "errored").await;
-    wait("stopped", "waiting").await;
+    timeout(Duration::from_secs(12), async {
+        while source("ready", "stopped").await != "ready" {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("celld did not complete the pivot while the first step was in flight");
+    assert_eq!(source("status", "stopped").await["status"], "running");
     assert_eq!(source("terminate", "stopped").await["status"], "terminated");
     wait("deleted", "waiting").await;
     assert_eq!(source("delete", "deleted").await, "deleted");
@@ -168,43 +205,56 @@ pub async fn check_target(root: &std::path::Path) {
                 assert_eq!(steps[0]["bytes"], json!([0, 128, 255]));
                 assert_eq!(steps[0]["cyclic"], true);
                 assert_eq!(events_of("sleep_completed")[0]["stepName"], "repeat-1");
+                assert!(
+                    events_of("sleep_started").is_empty(),
+                    "celld retained no sleep start duration"
+                );
+                assert_eq!(events_of("wait_started")[0]["eventType"], "reply");
                 assert_eq!(events_of("wait_completed")[0]["stepName"], "receive-1");
                 assert_eq!(events.last().unwrap()["type"], "workflow_completed");
             }
             "failed" => {
                 assert_eq!(state["error"], original["failed"]);
+                assert_eq!(events_of("wait_started")[0]["eventType"], "missing");
+                assert_eq!(events_of("wait_timed_out")[0]["stepName"], "timeout-1");
                 assert_eq!(events_of("step_errored")[0]["stepName"], "failure-1");
                 assert_eq!(events.last().unwrap()["type"], "workflow_errored");
             }
             _ => {
-                assert_eq!(
-                    events_of("sleep_started").last().unwrap()["stepName"],
-                    "long-1"
-                );
+                assert_eq!(events_of("step_started")[0]["stepName"], "interrupted-1");
+                assert_eq!(events_of("step_completed")[0]["stepName"], "pivot-1");
                 assert_eq!(events.last().unwrap()["type"], "workflow_terminated");
             }
         }
     }
     let missing = curl("http://127.0.0.1:30564/flow/status/deleted").await;
     assert!(!missing.status.success());
-    let restart = curl("http://127.0.0.1:30564/flow/restart/complete").await;
-    assert!(restart.status.success(), "selected restart: {restart:?}");
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let response = curl("http://127.0.0.1:30564/flow/status/complete").await;
-            assert!(
-                response.status.success(),
-                "restarted Workflow: {response:?}"
-            );
-            let state: Value = serde_json::from_slice(&response.stdout).unwrap();
-            assert_ne!(state["status"], "errored", "{state}");
-            if state["status"] == "complete" {
-                assert_eq!(state["output"], original["completed"]);
-                break;
+    for (id, expected) in [
+        ("stopped", json!({"attempt": 1, "pivot": "pivot"})),
+        ("complete", original["completed"].clone()),
+    ] {
+        let restart = curl(&format!("http://127.0.0.1:30564/flow/restart/{id}")).await;
+        assert!(
+            restart.status.success(),
+            "selected restart {id}: {restart:?}"
+        );
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let response = curl(&format!("http://127.0.0.1:30564/flow/status/{id}")).await;
+                assert!(
+                    response.status.success(),
+                    "restarted Workflow: {response:?}"
+                );
+                let state: Value = serde_json::from_slice(&response.stdout).unwrap();
+                assert_ne!(state["status"], "errored", "restart {id}: {state}");
+                if state["status"] == "complete" {
+                    assert_eq!(state["output"], expected);
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
             }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("selected restart did not finish with cached steps and event");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("selected restart did not finish for {id}"));
+    }
 }

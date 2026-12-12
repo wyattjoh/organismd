@@ -132,6 +132,10 @@ ordered subscription summaries from celld's step ledger, not an invented
 attempt/status timeline: celld does not retain per-step wall times or exact
 attempt history on settled steps. The summaries use the recorded terminal
 time; the original creation, terminal, event, and expiry times are preserved.
+If a legacy step consumed an occurrence without recording its kind, a later
+same-name step creates a gap. These ledgers are refused rather than assigning
+cached results to potentially wrong replay slots. Sleep-start events are
+omitted because celld does not retain the original duration.
 The legacy retention alarm is not copied. Workerd enforces expiry and arms
 retention on access; idle terminal instances are not proactively cleaned up
 by this import alone. No live celld task is restarted by the import.

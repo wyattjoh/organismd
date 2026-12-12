@@ -166,10 +166,15 @@ function convert(input) {
 
   // celld counts occurrences across kinds; workerd counts per (kind, name).
   // Rebase the occurrence within each kind using the stored per-name count.
+  // A failed call can consume a legacy occurrence without persisting its kind.
+  // With such a gap we cannot know which workerd replay slot to populate.
+  const occurrences = new Map();
   const counts = new Map();
   const counted = steps
     .toSorted((a, b) => a[1] - b[1])
-    .map(([name, , step]) => {
+    .map(([name, occurrence, step]) => {
+      check(occurrence === (occurrences.get(name) ?? 0) + 1, "sparse step occurrences");
+      occurrences.set(name, occurrence);
       const { kind } = step;
       check(kind === "do" || kind === "sleep" || kind === "event", "step kind");
       const type = kind === "event" ? "waitForEvent" : kind;
@@ -210,11 +215,14 @@ function convert(input) {
             (!retrying || (typeof step.nextAt === "number" && step.nextAt >= 0)),
           "step attempt",
         );
-        record.attempts = step.attempt + (retrying ? 0 : 1);
-        if (retrying) record.retryAt = step.nextAt;
+        // A legacy running record counts only prior attempts. On selected
+        // restart the interrupted attempt is eligible immediately, not a
+        // failed attempt that stock workerd should charge to the retry limit.
+        record.attempts = step.attempt;
+        record.retryAt = retrying ? step.nextAt : 0;
       }
     } else if (type === "sleep") {
-      stepLog("sleep_started");
+      // The original duration is not available, even for a stored deadline.
       if (step.status === "completed") {
         check(shape(step, allowed), "sleep");
         record.done = true;
@@ -229,7 +237,6 @@ function convert(input) {
         record.deadline = step.deadline;
       }
     } else {
-      stepLog("wait_started", { eventType: step.value?.type ?? step.type });
       if (step.status === "completed") {
         const value = step.value;
         check(
@@ -241,10 +248,18 @@ function convert(input) {
           "received event",
         );
         Object.assign(record, { done: true, value });
+        stepLog("wait_started", { eventType: value.type });
         stepLog("wait_completed");
       } else if (step.status === "failed") {
         check(shape(step, [...allowed, "error"]) && errorRecord(step.error), "wait error");
+        // celld replaces the waiting record with an error, which still names
+        // the original event type using a JSON-encoded string.
+        const prefix = `waitForEvent ${JSON.stringify(name)} timed out waiting for an event of type `;
+        check(step.error.message.startsWith(prefix), "wait error");
+        const eventType = JSON.parse(step.error.message.slice(prefix.length));
+        check(identifier(eventType, 100), "wait error");
         record.error = step.error;
+        stepLog("wait_started", { eventType });
         stepLog("wait_timed_out", { error: step.error });
       } else {
         check(
@@ -255,6 +270,7 @@ function convert(input) {
           "live wait",
         );
         Object.assign(record, { deadline: step.deadline, legacyEventType: step.type });
+        stepLog("wait_started", { eventType: step.type });
       }
     }
     put(`s:${type}:${count}:${name}`, record);
