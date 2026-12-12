@@ -24,10 +24,8 @@ import {
   type BindingRow,
   bindingConfig,
   consumerEntry,
-  containerItemsOf,
   hostedBindings,
   hostedClasses,
-  pendingContainers,
   refusalOf,
   retiredClasses,
 } from "./bindings.ts";
@@ -48,7 +46,6 @@ import {
 } from "./build.ts";
 import {
   consumersOf,
-  containersOf,
   pinnedNameRefusal,
   refuseUnsupported,
   resolveKnown,
@@ -59,7 +56,6 @@ import {
 } from "./checks.ts";
 import * as Client from "./client.ts";
 import { makeCoordinator } from "./coordinator.ts";
-import { decodeSettings, imageRefusal, materializedFiles } from "./containers.ts";
 import { envConfig, envRefusal, nativeBindings, withSecrets, workerEnv } from "./env.ts";
 import {
   type Deployed,
@@ -198,40 +194,6 @@ const withClasses = (
     },
   };
 };
-
-/**
- * Refuses a Container image that names one of the files organismd
- * materializes for the Worker's Artifact, which celld would take for a
- * Dockerfile. The images are the declared Containers' (as far as they are
- * known) and those the resolved binding data carries.
- */
-const validateImages = Effect.fn(function* (
-  fqn: string,
-  artifact: Built["artifact"],
-  rows: readonly BindingRow[],
-) {
-  const stack = yield* Stack;
-  const images = new Map<string, string>();
-  for (const { className, resource } of containersOf(stack, fqn)) {
-    const image = yield* resolveKnown((resource.Props as { image?: unknown } | undefined)?.image);
-    if (typeof image === "string") {
-      images.set(image, className);
-    }
-  }
-  for (const { className, hash } of containerItemsOf(rows)) {
-    const image = decodeSettings(hash)?.image;
-    if (image !== undefined) {
-      images.set(image, String(className));
-    }
-  }
-  const files = materializedFiles(artifact);
-  for (const [image, className] of images) {
-    const refusal = imageRefusal(image, files);
-    if (refusal !== undefined) {
-      return yield* refuse(fqn, `Container class ${className}: ${refusal}`);
-    }
-  }
-});
 
 const refuse = (fqn: string, message: string) =>
   Effect.fail(new UnsupportedWorkerError({ message: `Organism: Worker ${fqn}: ${message}` }));
@@ -833,28 +795,19 @@ export const WorkerLive = () =>
           consumers,
           yield* selfUrlFor(props, rows, name),
         );
-        yield* validateImages(fqn, built.artifact, rows);
-        // A Container precreated while its settings waited on another
-        // resource carries none yet. Nothing is staged for it; Alchemy
-        // reconciles the Worker again once the Container's are known, and
-        // until then the App has no new Artifact to Commit.
-        const pending = pendingContainers(rows).length > 0;
-        if (!pending && built.site !== undefined) {
+        if (built.site !== undefined) {
           yield* stageAssets(client, built.site);
         }
-        const artifact = pending ? undefined : yield* client.stage(built.artifact);
+        const artifact = yield* client.stage(built.artifact);
         const attributes = attributesOf(name, rows, yield* client.organismId(), {
           tags: props.tags,
           crons: cronsOf(props, rows),
-          hash:
-            artifact === undefined
-              ? undefined
-              : {
-                  assets: assetsHash(built),
-                  bundle: artifact,
-                  input: built.digest,
-                  additionalWorkspaces: undefined,
-                },
+          hash: {
+            assets: assetsHash(built),
+            bundle: artifact,
+            input: built.digest,
+            additionalWorkspaces: undefined,
+          },
           // Native bindings reach organismd only in Commit, never in the Artifact.
           secrets:
             Object.keys(built.secrets).length === 0 ? undefined : Redacted.make(built.secrets),
@@ -986,12 +939,7 @@ export const WorkerLive = () =>
             script ?? (yield* knownScriptName(id, instanceId, props, output)),
             script === undefined ? undefined : yield* selfUrlFor(props, rows, script),
           );
-          const site = yield* siteOf(props, built);
-          yield* validateImages(
-            fqn,
-            (site === undefined ? built : withAssets(built, site)).artifact,
-            rows,
-          );
+          yield* siteOf(props, built);
           if (script !== undefined && ownAppOf(output) === undefined) {
             yield* refuseForeignAppOf(client, { id, fqn, instanceId }, script);
             return yield* interrupted(script, rows);
@@ -1026,9 +974,7 @@ export const WorkerLive = () =>
           const script = yield* knownScriptName(id, instanceId, props, output);
           yield* validate(fqn, props, rows, script, output);
           yield* validateUrls(fqn, props, rows);
-          // A Container whose settings aren't known yet changes the Worker
-          // once they are.
-          if (!isResolved(newBindings) || pendingContainers(rows).length > 0) {
+          if (!isResolved(newBindings)) {
             return UPDATE;
           }
           // A Consumer whose Queue this deploy creates is new, so the Worker
@@ -1047,7 +993,6 @@ export const WorkerLive = () =>
             planned !== undefined && planned.digest === output?.hash?.input
               ? planned
               : yield* buildWithBindings(client, fqn, props, rows, script, consumers, selfUrl);
-          yield* validateImages(fqn, built.artifact, rows);
           const renamed = (olds as Props | undefined)?.name !== props.name;
           if (ownAppOf(output) === undefined) {
             yield* refuseForeignAppOf(client, { id, fqn, instanceId }, script);
@@ -1073,11 +1018,6 @@ export const WorkerLive = () =>
           }
           return UPDATE;
         }),
-        // A Container bound to one of the Worker's classes reads the
-        // Worker's `durableObjectNamespaces` while the Worker reads the
-        // Container's settings, so both precreate. Nothing is staged yet;
-        // Alchemy reconciles the Worker once the Container's attributes are
-        // known.
         precreate: Effect.fn(function* ({ id, instanceId, news, bindings }) {
           const name = yield* knownScriptName(id, instanceId, news as Props, undefined);
           return attributesOf(name, bindings as BindingRow[], yield* client.organismId(), {

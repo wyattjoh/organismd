@@ -71,51 +71,6 @@ describe("a stack setting props an Organism ignores", () => {
 });
 
 test(
-  "warns about a Container's scheduling, rollout and affinity settings",
-  async () => {
-    const scheduled = stack({
-      "alchemy.run.ts": stackSource({
-        workerProps: `env: {
-        Web: Cloudflare.Container("Web", {
-          image: "docker.io/library/busybox:1.37",
-          schedulingPolicy: "regional",
-          constraints: { tier: 1 },
-          affinities: { colocation: "datacenter" },
-          rollout: { kind: "rolling" },
-        }),
-      },`,
-      }),
-      "worker.ts": `
-import { Container, getContainer } from "@cloudflare/containers";
-
-export class Web extends Container {
-  defaultPort = 8080;
-}
-
-export default {
-  fetch(request, env) {
-    return getContainer(env.Web, "web").fetch(request);
-  },
-};
-`,
-    });
-    try {
-      const plan = await scheduled.plan();
-      expectSuccess("alchemy plan", plan);
-      expect(
-        count(
-          plan.output,
-          "Organism: Container Web sets `schedulingPolicy`, `constraints`, `affinities`, `rollout`, which have no effect on an Organism",
-        ),
-      ).toBe(1);
-    } finally {
-      await scheduled.dispose();
-    }
-  },
-  DEPLOY_TIMEOUT,
-);
-
-test(
   "a stack setting none of them plans without these warnings",
   async () => {
     const plain = stack({

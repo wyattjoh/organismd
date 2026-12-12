@@ -5,7 +5,7 @@
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
 import * as Schema from "effect/Schema";
-import { decodeSettings } from "./containers.ts";
+import { CONTAINERS_UNSUPPORTED } from "./unsupported-container.ts";
 import { RESERVED_PREFIX } from "./runtime.ts";
 
 /**
@@ -125,45 +125,6 @@ export const crossWorkerWorkflowRefusal = (name: string, className: string, host
   `Workflow binding ${name} reaches Workflow class ${className} on another Worker (${host}), which an Organism does not support; celld runs a Workflow only in the Worker that declares it, so expose RPC methods on ${host} that use it and call them through \`bindWorker\``;
 
 /**
- * One container-backed class in a row's `containers`, as Alchemy's
- * Container binding records it: the class, and the bound Container's
- * `hash.image`, which carries its settings.
- */
-type ContainerItem = { className: unknown; hash: unknown };
-
-/**
- * Every container-backed class the Worker's binding data records, each with
- * the `sid` of the row that recorded it.
- *
- * @param rows - The Worker's binding data.
- * @returns The classes, in row order, duplicates included.
- */
-export const containerItemsOf = (rows: readonly BindingRow[]) =>
-  rows.flatMap((row) =>
-    ((row.data?.containers as ContainerItem[] | undefined) ?? []).map((container) => ({
-      sid: row.sid,
-      ...container,
-    })),
-  );
-
-/**
- * The container-backed classes whose Container's settings aren't known yet:
- * its precreate ran while its image, type or cap waited on another resource.
- * Alchemy reconciles the Worker again once they are known.
- *
- * @param rows - The Worker's resolved binding data.
- * @returns The class names, sorted.
- */
-export const pendingContainers = (rows: readonly BindingRow[]) =>
-  [
-    ...new Set(
-      containerItemsOf(rows)
-        .filter((container) => container.hash === undefined)
-        .map((container) => String(container.className)),
-    ),
-  ].sort();
-
-/**
  * Every binding the Worker's binding data records, in row order.
  *
  * @param rows - The Worker's binding data.
@@ -267,7 +228,7 @@ export const refusalOf = (
         continue;
       }
       if (key === "containers") {
-        continue;
+        return CONTAINERS_UNSUPPORTED;
       }
       if (key === "retiringClasses" && Array.isArray(value)) {
         // Domain's old classes (beta.88's one class per model): a deploy
@@ -365,28 +326,6 @@ export const refusalOf = (
   }
 
   const current = new Set(hostedClasses(rows, options.script));
-  const settingsByClass = new Map<string, { sid: string; hash: unknown }>();
-  for (const { sid, className, hash } of containerItemsOf(rows)) {
-    if (!known(className)) {
-      continue;
-    }
-    if (!current.has(String(className))) {
-      return `Container class ${String(className)} is not a Durable Object class this Worker hosts; bind the class to this Worker`;
-    }
-    // A precreated Container whose settings wait on another resource has no
-    // hash yet; the Worker stages nothing until it does.
-    if (!known(hash) || hash === undefined) {
-      continue;
-    }
-    if (decodeSettings(hash) === undefined) {
-      return `Container class ${String(className)}'s Container has no settings from the Organism provider; declare it with \`Cloudflare.Container\` in a stack using \`Organism.providers()\``;
-    }
-    const other = settingsByClass.get(String(className));
-    if (other !== undefined && other.hash !== hash) {
-      return `Container class ${String(className)} is declared by two Containers with different settings (${JSON.stringify(other.sid)} and ${JSON.stringify(sid)}); celld runs one container per class, so bind one Container to it`;
-    }
-    settingsByClass.set(String(className), { sid, hash });
-  }
   // A class left out is retired, its objects kept (`retiredClasses`), but
   // celld can't carry them over to a class that takes its place, as Alchemy
   // reads `renamedFrom` or a new `className` under the same binding.
@@ -516,27 +455,11 @@ export const consumerEntry = (props: Cloudflare.Queues.ConsumerProps): Record<st
 };
 
 /**
- * The Worker's containers in celld's `containers` shape, one per class,
- * sorted by class. Assumes {@link refusalOf} found nothing and every value
- * is resolved.
- */
-const containerEntries = (rows: readonly BindingRow[]) => {
-  const byClass = new Map<string, Record<string, unknown>>();
-  for (const container of containerItemsOf(rows)) {
-    const className = String(container.className);
-    byClass.set(className, { class_name: className, ...decodeSettings(container.hash) });
-  }
-  return [...byClass.values()].sort((a, b) =>
-    String(a.class_name).localeCompare(String(b.class_name)),
-  );
-};
-
-/**
  * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
  * databases, R2 buckets, Queue producers and consumers, service bindings to
  * the App's other Workers, Dynamic Worker loaders, the Workflows it hosts,
  * and the Durable Object namespaces it hosts, each of whose classes a migration
- * creates as SQLite-backed, and the containers those classes run. Assumes {@link refusalOf} found nothing and every
+ * creates as SQLite-backed. Assumes {@link refusalOf} found nothing and every
  * value is resolved.
  *
  * @param rows - The Worker's binding data.
@@ -577,7 +500,6 @@ export const bindingConfig = (
     // celld keeps a Workflow's instances as cells of a hidden class of this
     // script, so each one is hosted here.
     workflows: entries("workflow").map((entry) => ({ ...entry, script_name: script })),
-    containers: containerEntries(rows),
     // celld keeps no migration history of its own, so each class gets the
     // step that creates it, every time.
     migrations: classes.map((className) => ({

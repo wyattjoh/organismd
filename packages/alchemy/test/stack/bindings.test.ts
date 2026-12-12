@@ -195,9 +195,9 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
     "Durable Object class Counter is transferred from another Worker",
   ],
   [
-    "a container on a class the Worker doesn't host",
+    "a Container binding",
     `yield* worker.bind("Box", { containers: [{ className: "Box" }] });`,
-    "Container class Box is not a Durable Object class this Worker hosts",
+    "Containers are not supported",
   ],
   [
     "a binding name celld rejects",

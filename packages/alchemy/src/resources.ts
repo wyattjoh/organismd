@@ -3,9 +3,8 @@
 // is just a name that celld resolves inside the binding App's Prefix, so
 // creating one writes nothing, its id is its name, and deleting it is a
 // no-op; the data goes when the App's Prefix does (ADR 0007). Queue Consumers
-// are identity-only too: the consuming Worker's Artifact carries them, and so
-// are Containers: the Worker hosting a Container's class carries it, and
-// Workflows: the Worker declaring one carries it. Domain's backfill reports
+// are identity-only too: the consuming Worker's Artifact carries them, as
+// it carries the Workflows it declares. Domain's backfill reports
 // complete at once (`domain.ts`).
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { generateWorkflowName } from "@alchemy.run/cloudflare/Workflows/WorkflowName";
@@ -38,13 +37,7 @@ import {
   sameTargets,
 } from "./domain.ts";
 import { componentsOf, localAccessId } from "./graph.ts";
-import {
-  type ContainerProps,
-  containerRefusal,
-  DEFAULT_MAX_INSTANCES,
-  encodeSettings,
-  provisionalSettings,
-} from "./containers.ts";
+import { CONTAINERS_UNSUPPORTED } from "./unsupported-container.ts";
 import { planWarning } from "./warnings.ts";
 import { workflowPropsRefusal, workflowRemovalWarning } from "./workflows.ts";
 
@@ -564,84 +557,21 @@ export const BackfillLive = () =>
     }),
   );
 
-type ContainerAttributes = Cloudflare.ContainerApplication["Attributes"];
+const refuseContainer = (id: string) =>
+  Effect.fail(
+    new UnsupportedResourceError({
+      message: `Organism: Container ${id}: ${CONTAINERS_UNSUPPORTED}`,
+    }),
+  );
 
-/**
- * The Container provider. A container is nothing on its own on an Organism:
- * the Worker hosting its Durable Object class carries it in its Artifact, and
- * `celld deploy` pulls its image when the App Commits it. So it writes
- * nothing, its application id is its name, delete is a no-op, and its
- * `hash.image` hands its settings to that Worker. A bound Container and its
- * Worker read each other's attributes, so it precreates, with the same
- * attributes its reconcile gives.
- */
+// Retain the provider so a State row from the former provider can be removed.
 export const ContainerLive = () =>
   Provider.effect(
     Cloudflare.Container,
-    Effect.gen(function* () {
-      const client = yield* Client.fromEnv().pipe(Effect.orDie);
-      // Refuses props an Organism can't run a container with.
-      const check = (id: string, props: ContainerProps) => {
-        const refusal = containerRefusal(props);
-        return refusal === undefined
-          ? Effect.void
-          : Effect.fail(
-              new UnsupportedResourceError({ message: `Organism: Container ${id}: ${refusal}` }),
-            );
-      };
-      const attributes = Effect.fn(function* (
-        id: string,
-        props: ContainerProps,
-        output: ContainerAttributes | undefined,
-      ) {
-        const name =
-          typeof props.name === "string"
-            ? props.name
-            : (output?.applicationName ?? (yield* createPhysicalName({ id })));
-        // A precreate may see props that wait on another resource, so it
-        // gives the settings as soon as the image, type and cap are known,
-        // whatever else waits; while they aren't, the Worker stages nothing.
-        const settings = provisionalSettings(props);
-        return {
-          applicationId: name,
-          applicationName: name,
-          accountId: yield* client.organismId(),
-          schedulingPolicy: "default",
-          instances: 0,
-          maxInstances: settings?.max_instances ?? DEFAULT_MAX_INSTANCES,
-          constraints: undefined,
-          affinities: undefined,
-          configuration: {
-            image: settings?.image ?? "",
-            instanceType: settings?.instance_type,
-          } as ContainerAttributes["configuration"],
-          durableObjects: undefined,
-          createdAt: "",
-          version: 0,
-          hash: settings === undefined ? undefined : { image: encodeSettings(settings) },
-          dev: undefined,
-        } satisfies ContainerAttributes;
-      });
-      return {
-        stables: ["applicationId", "applicationName", "accountId"],
-        read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
-        diff: Effect.fn(function* ({ id, news }) {
-          yield* refuseUnsupported();
-          if (!isResolved(news)) {
-            return undefined;
-          }
-          yield* check(id, news as ContainerProps);
-          return undefined;
-        }),
-        precreate: Effect.fn(function* ({ id, news }) {
-          return yield* attributes(id, news as ContainerProps, undefined);
-        }),
-        reconcile: Effect.fn(function* ({ id, news, output }) {
-          const props = news as ContainerProps;
-          yield* check(id, props);
-          return yield* attributes(id, props, output);
-        }),
-        delete: () => Effect.void,
-      };
+    Effect.succeed({
+      read: ({ fqn, output }) => refuseUnsupportedIfDeclared(fqn).pipe(Effect.as(output)),
+      diff: ({ id }) => refuseContainer(id),
+      reconcile: ({ id }) => refuseContainer(id),
+      delete: () => Effect.void,
     }),
   );

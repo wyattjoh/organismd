@@ -5,19 +5,9 @@ import {
   bindingConfig,
   consumerEntry,
   hostedClasses,
-  pendingContainers,
   refusalOf,
   UNRESOLVED,
 } from "../../src/bindings.ts";
-import { encodeSettings } from "../../src/containers.ts";
-
-// A bound Container's `hash.image`, as the Organism's provider gives it.
-const boxSettings = encodeSettings({
-  image: "docker.io/library/busybox:1.37",
-  instance_type: "basic",
-  max_instances: 3,
-});
-
 const row = (sid: string, ...bindings: Record<string, unknown>[]): BindingRow => ({
   sid,
   data: { bindings },
@@ -88,46 +78,6 @@ describe("bindingConfig", () => {
         ],
       },
     });
-  });
-
-  test("gives each container-backed class its container, SQLite-backed", () => {
-    const bound: BindingRow[] = [
-      {
-        sid: "Box",
-        data: {
-          bindings: [{ type: "durable_object_namespace", name: "Box", className: "Box" }],
-          containers: [{ className: "Box", dev: undefined, hash: boxSettings }],
-        },
-      },
-    ];
-    expect(refusal(bound)).toBeUndefined();
-    expect(bindingConfig(bound, "shop")).toEqual({
-      durable_objects: { bindings: [{ name: "Box", class_name: "Box" }] },
-      containers: [
-        {
-          class_name: "Box",
-          image: "docker.io/library/busybox:1.37",
-          instance_type: "basic",
-          max_instances: 3,
-        },
-      ],
-      migrations: [{ tag: "class:Box", new_sqlite_classes: ["Box"] }],
-    });
-  });
-
-  test("waits for a Container whose settings aren't known yet", () => {
-    const bound: BindingRow[] = [
-      {
-        sid: "Box",
-        data: {
-          bindings: [{ type: "durable_object_namespace", name: "Box", className: "Box" }],
-          containers: [{ className: "Box", dev: undefined, hash: undefined }],
-        },
-      },
-    ];
-    expect(refusal(bound)).toBeUndefined();
-    expect(pendingContainers(bound)).toEqual(["Box"]);
-    expect(pendingContainers(rows)).toEqual([]);
   });
 
   test("translates service bindings, with or without an entrypoint", () => {
@@ -226,40 +176,9 @@ describe("refusalOf", () => {
       "Durable Object binding Counter reaches class Counter on another Worker (other), which an Organism does not support; expose RPC methods on other that use it and call them through `bindWorker`",
     ],
     [
-      "a container on a class the Worker doesn't host",
-      [{ sid: "Box", data: { containers: [{ className: "Box", hash: boxSettings }] } }],
-      "Container class Box is not a Durable Object class this Worker hosts",
-    ],
-    [
-      "a container without the Organism provider's settings",
-      [
-        row("Box", { type: "durable_object_namespace", name: "Box", className: "Box" }),
-        { sid: "Box", data: { containers: [{ className: "Box", hash: "sha256:abc" }] } },
-      ],
-      "Container class Box's Container has no settings from the Organism provider",
-    ],
-    [
-      "two Containers with different settings for one class",
-      [
-        row("Box", { type: "durable_object_namespace", name: "Box", className: "Box" }),
-        { sid: "One", data: { containers: [{ className: "Box", hash: boxSettings }] } },
-        {
-          sid: "Two",
-          data: {
-            containers: [
-              {
-                className: "Box",
-                hash: encodeSettings({
-                  image: "docker.io/library/busybox:1.36",
-                  instance_type: "basic",
-                  max_instances: 3,
-                }),
-              },
-            ],
-          },
-        },
-      ],
-      'Container class Box is declared by two Containers with different settings ("One" and "Two")',
+      "a Container binding",
+      [{ sid: "Box", data: { containers: [{ className: "Box", hash: UNRESOLVED }] } }],
+      "Containers are not supported",
     ],
     [
       "one name bound to two resources",
