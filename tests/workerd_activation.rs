@@ -271,6 +271,7 @@ fn late_secret_put_after_a_bucket_lease_handoff_and_delete_is_reclaimed() {
     assert_eq!(
         daemon.request("GET", &format!("/apps/{name}"), None).1["version"],
         Value::Null
+    );
 }
 
 #[test]
@@ -409,6 +410,22 @@ fn public_router_caps_announced_and_chunked_bodies_before_dispatch() {
         413
     );
     assert_eq!(http_get(&address, "/hits"), (200, "0".into()));
+    for (method, chunk) in [
+        ("GET", "0\r\n\r\n"),
+        ("GET", "2\r\nab\r\n0\r\n\r\n"),
+        ("HEAD", "0\r\n\r\n"),
+    ] {
+        let (status, body) = raw_router_request(
+            &address,
+            &format!(
+                "{method} /echo HTTP/1.1\r\nHost: shop.example\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}"
+            ),
+        );
+        assert_eq!(status, 200, "{method} {chunk:?}: {body}");
+        if method == "GET" && chunk.starts_with('2') {
+            assert_eq!(body, "ab");
+        }
+    }
 }
 
 #[test]
@@ -438,6 +455,8 @@ fn public_router_resolves_exact_hosts_before_service_labels_and_default() {
     })));
     assert_eq!(status, 200, "{result}\n{}", daemon.logs());
     let (_, view) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(result["artifact"], fallback);
+    assert_eq!(view["artifact"], fallback);
     let address = format!("127.0.0.1:{}", view["port"]);
     for (host, expected) in [
         ("SeRvIcE.example.test.:443", "exact"),

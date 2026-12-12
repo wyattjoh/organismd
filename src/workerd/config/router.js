@@ -201,33 +201,23 @@ const jwtHeader = "Cf-Access-Jwt-Assertion";
 
 // workerd's HTTP framing bounds a Content-Length body; without a length we
 // must count to EOF before dispatch, even if the destination ignores its body.
-// Retain chunks only up to the limit and replay without a second full copy.
-const countBody = async (body, limit) => {
+// Keep the cloned branch for dispatch; cancel both branches on overflow.
+const withinLimit = async (body, replay, limit) => {
   const reader = body.getReader();
-  const chunks = [];
   let remaining = limit;
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) return true;
       remaining -= value.byteLength;
       if (remaining < 0) {
-        await reader.cancel().catch(() => {});
-        return null;
+        await Promise.allSettled([reader.cancel(), replay.cancel()]);
+        return false;
       }
-      chunks.push(value);
     }
   } finally {
     reader.releaseLock();
   }
-  let index = 0;
-  return new ReadableStream({
-    pull(controller) {
-      if (index === chunks.length) return controller.close();
-      controller.enqueue(chunks[index]);
-      chunks[index++] = undefined;
-    },
-  });
 };
 
 let routes, accessTable;
@@ -268,14 +258,16 @@ export default {
 
     let forwarded = request;
     if (length === null && request.body !== null) {
-      let body;
       try {
-        body = await countBody(request.body, env.MAX_REQUEST_BODY_BYTES);
+        // Clone before reading the original. Unlike assigning an explicit
+        // body in RequestInit, this preserves framed GET and HEAD bodies.
+        forwarded = new Request(request.clone());
+        if (!(await withinLimit(request.body, forwarded.body, env.MAX_REQUEST_BODY_BYTES))) {
+          return tooLarge();
+        }
       } catch {
         return new Response(null, { status: 400 });
       }
-      if (body === null) return tooLarge();
-      forwarded = new Request(request, { body });
     } else if (
       login != null ||
       request.headers.has(emailHeader) ||
