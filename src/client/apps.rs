@@ -59,9 +59,6 @@ pub struct Update {
     /// The Node's memory limit in MB, or auto to restore automatic sharing.
     #[arg(long, value_name = "MB|auto", value_parser = parse_limit)]
     memory_mb: Option<Limit>,
-    /// The Node's placement weight, or auto to restore automatic sharing.
-    #[arg(long, value_name = "WEIGHT|auto", value_parser = parse_limit)]
-    placement_weight: Option<Limit>,
     /// Replace the whole Node environment; repeat for each variable to keep.
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_env, conflicts_with = "clear_env")]
     env: Vec<(String, String)>,
@@ -99,17 +96,12 @@ fn parse_env(value: &str) -> Result<(String, String), String> {
 impl Update {
     fn patch(self) -> anyhow::Result<Value> {
         let mut patch = Map::new();
-        for (key, limit) in [
-            ("memoryMb", self.memory_mb),
-            ("placementWeight", self.placement_weight),
-        ] {
-            if let Some(limit) = limit {
-                let value = match limit {
-                    Limit::Auto => Value::Null,
-                    Limit::Explicit(value) => json!(value),
-                };
-                patch.insert(key.into(), value);
-            }
+        if let Some(limit) = self.memory_mb {
+            let value = match limit {
+                Limit::Auto => Value::Null,
+                Limit::Explicit(value) => json!(value),
+            };
+            patch.insert("memoryMb".into(), value);
         }
         if self.clear_env || !self.env.is_empty() {
             let mut env = Map::new();
@@ -211,11 +203,6 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
         [
             "MEMORY MB / NODE".into(),
             app.memory_mb
-                .map_or_else(|| "auto".into(), |value| value.to_string()),
-        ],
-        [
-            "PLACEMENT WEIGHT / NODE".into(),
-            app.placement_weight
                 .map_or_else(|| "auto".into(), |value| value.to_string()),
         ],
         [

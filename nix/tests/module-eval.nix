@@ -34,6 +34,12 @@ let
       celld.ltxRetentionSeconds = 86400;
     };
   };
+  unenforced = enabled {
+    settings = {
+      bucket = "fixture";
+      limits.mode = "none";
+    };
+  };
   custom = enabled {
     user = "worker-host";
     group = "worker-host";
@@ -49,14 +55,11 @@ let
 in
 assert !(evaluate { }).systemd.services ? organism;
 assert failures base == [ ];
-# Freeform runtime policy passes through alongside the typed version. Enabling
-# the module must not opt an operator into Epoch GC by inventing a default.
-assert !(base.services.organism.settings.celld ? ltxRetentionSeconds);
-assert failures retention == [ ];
-assert retention.services.organism.settings.celld.ltxRetentionSeconds == 86400;
-assert
-  retention.services.organism.settings.celld.version
-  == retention.services.organism.package.celld.version;
+assert rejects "ltxRetentionSeconds" retention;
+assert !(base.services.organism.settings.budget ? placementWeight);
+assert failures unenforced == [ ];
+assert !unenforced.systemd.services.organism.serviceConfig.Delegate;
+assert unenforced.systemd.services.organism.serviceConfig.ProtectControlGroups;
 assert
   base.services.organism.settings.celld.version == base.services.organism.package.celld.version;
 assert base.services.organism.settings.limits.mode == "cgroup";
@@ -64,6 +67,8 @@ assert base.systemd.services.organism.serviceConfig.User == "organism";
 assert lib.elem base.services.organism.package.workerd base.systemd.services.organism.path;
 assert base.systemd.services.organism.serviceConfig.RuntimeDirectoryMode == "0700";
 assert base.systemd.services.organism.serviceConfig.Delegate == true;
+assert base.systemd.services.organism.serviceConfig.DelegateSubgroup == "organismd";
+assert base.systemd.services.organism.serviceConfig.OOMPolicy == "continue";
 assert base.systemd.services.organism.serviceConfig.ProtectControlGroups == false;
 assert base.systemd.services.organism.serviceConfig.MemoryDenyWriteExecute == false;
 assert lib.elem "AF_NETLINK" base.systemd.services.organism.serviceConfig.RestrictAddressFamilies;

@@ -155,7 +155,6 @@ fn shop() -> Value {
         "owner": "resource-id",
         "managedBy": { "stack": "Store", "stage": "prod" },
         "memoryMb": 256,
-        "placementWeight": 2,
         "env": { "RUST_LOG": "info" },
         "deleting": false,
         "cleanupError": null,
@@ -169,7 +168,7 @@ fn shop() -> Value {
             "publicPort": 4000, "internalPort": 4001,
             "running": true, "healthy": true,
             "exitCode": null, "error": null, "restarts": 0,
-            "memoryMb": 256, "placementWeight": 2
+            "memoryMb": 256
         }]
     })
 }
@@ -287,8 +286,6 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
             "shop",
             "--memory-mb",
             "512",
-            "--placement-weight",
-            "4",
             "--env",
             "RUST_LOG=debug",
             "--env",
@@ -303,8 +300,6 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
             "update",
             "shop",
             "--memory-mb",
-            "auto",
-            "--placement-weight",
             "auto",
             "--clear-env",
             "--json",
@@ -323,14 +318,14 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
                 "PATCH".into(),
                 "/apps/shop".into(),
                 json!({
-                    "memoryMb": 512, "placementWeight": 4,
+                    "memoryMb": 512,
                     "env": { "RUST_LOG": "debug", "OTEL_RESOURCE_ATTRIBUTES": "a=b" }
                 })
             ),
             (
                 "PATCH".into(),
                 "/apps/shop".into(),
-                json!({ "memoryMb": null, "placementWeight": null, "env": {} })
+                json!({ "memoryMb": null, "env": {} })
             ),
         ]
     );
@@ -497,7 +492,8 @@ async fn invalid_updates_and_timeouts_are_rejected_before_any_request() {
         vec!["--json"],
         vec!["--nodes", "1"],
         vec!["--memory-mb", "0"],
-        vec!["--placement-weight", "invalid"],
+        vec!["--placement-weight", "2"],
+        vec!["--placement-weight", "auto"],
         vec!["--env", "invalid"],
         vec!["--env", "=value"],
         vec!["--env", "KEY=value", "--clear-env"],

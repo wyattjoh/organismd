@@ -15,7 +15,7 @@ use super::{
     live_in_mut, remove_dir, start_failed,
 };
 use crate::app::{self, App, Patch};
-use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown};
+use crate::celld::{MAX_RSS_ENV, Node, Shutdown};
 use crate::log::log_line;
 use crate::registry::Record;
 use crate::state::{self, Claim};
@@ -194,11 +194,7 @@ impl Supervisor {
                     app::log_warnings(&warnings);
                     if let Some(node) = &entry.node {
                         let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;
-                        let exact = Limits {
-                            memory: app.memory_mb != entry.app.memory_mb || app.memory_mb.is_some(),
-                            weight: app.placement_weight != entry.app.placement_weight
-                                || app.placement_weight.is_some(),
-                        };
+                        let exact = app.memory_mb != entry.app.memory_mb || app.memory_mb.is_some();
                         if outdated(node, &wanted, exact) {
                             return Ok(Some(app));
                         }
@@ -528,36 +524,21 @@ fn rolled_back(name: &str, generation: u64, error: Error) -> Error {
     }
 }
 
-/// The settings that are the Node's share of the host.
-const SHARE_ENV: [&str; 2] = [MAX_RSS_ENV, PLACEMENT_WEIGHT_ENV];
-
-/// One flag per share of the host: memory, then placement weight.
-#[derive(Clone, Copy)]
-struct Limits {
-    memory: bool,
-    weight: bool,
-}
-
-/// Whether the Node must be replaced to run with the `wanted` environment:
-/// the App's own settings changed, a share in `exact` differs, or another
-/// share shrank. A share that only grew waits for the Node's next start, so
-/// it costs no restart.
-fn outdated(node: &Node, wanted: &[(String, String)], exact: Limits) -> bool {
+/// Whether a legacy Node must be replaced: the App's own settings changed,
+/// its explicit Ceiling changed, or its automatic share shrank.
+fn outdated(node: &Node, wanted: &[(String, String)], exact: bool) -> bool {
     let own = |env: &[(String, String)]| {
         env.iter()
-            .filter(|(key, _)| !SHARE_ENV.contains(&key.as_str()))
+            .filter(|(key, _)| key != MAX_RSS_ENV)
             .cloned()
             .collect::<Vec<_>>()
     };
-    let moved = SHARE_ENV
-        .into_iter()
-        .zip([exact.memory, exact.weight])
-        .any(
-            |(key, exact)| match (env_setting(&node.env, key), env_setting(wanted, key)) {
-                (Some(held), Some(share)) if exact => held != share,
-                (Some(held), Some(share)) => held > share,
-                (held, share) => held != share,
-            },
-        );
+    let moved = match (
+        env_setting(&node.env, MAX_RSS_ENV),
+        env_setting(wanted, MAX_RSS_ENV),
+    ) {
+        (Some(held), Some(share)) if !exact => held > share,
+        (held, share) => held != share,
+    };
     own(&node.env) != own(wanted) || moved
 }

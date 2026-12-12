@@ -11,6 +11,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{BackoffView, Deletion, Entry, NodeView, Supervisor};
+use crate::workerd::cgroup::CgroupStats;
 use crate::workerd::launcher::Instance;
 
 pub(super) struct WorkerdInstance {
@@ -25,7 +26,14 @@ pub(super) struct WorkerdInstance {
     pub(super) retired: CancellationToken,
     published: Arc<AtomicBool>,
     handoff: Arc<AtomicBool>,
-    exit: watch::Receiver<Option<Result<ExitStatus, String>>>,
+    exit: watch::Receiver<Option<InstanceExit>>,
+    cgroup: Option<(PathBuf, u64)>,
+}
+
+struct InstanceExit {
+    status: Result<ExitStatus, String>,
+    reason: Option<&'static str>,
+    cgroup: Option<CgroupStats>,
 }
 
 impl Supervisor {
@@ -53,7 +61,11 @@ impl Supervisor {
             published: Arc::default(),
             handoff: Arc::default(),
             exit,
+            cgroup: instance
+                .cgroup()
+                .map(|group| (group.path().to_path_buf(), group.ceiling_mb())),
         };
+        let pid = handle.pid;
         let stop = handle.stop.clone();
         let published = handle.published.clone();
         let handoff = handle.handoff.clone();
@@ -68,8 +80,19 @@ impl Supervisor {
                 _ = stop.cancelled() => None,
                 status = instance.wait() => Some(status),
             };
+            let mut reason = None;
+            let mut cgroup = None;
             let status = match status {
                 Some(status) => {
+                    if status.is_ok() {
+                        reason = instance.exit_reason();
+                        cgroup = instance
+                            .cgroup()
+                            .map(|group| CgroupStats::read(group.path()));
+                    }
+                    if let Some(reason) = reason {
+                        eprintln!("organismd: workerd Instance {pid} exited (reason: {reason})");
+                    }
                     drop(instance);
                     status
                 }
@@ -78,7 +101,11 @@ impl Supervisor {
                 }
                 None => instance.kill().await,
             };
-            exited.send_replace(Some(status.map_err(|error| format!("{error:#}"))));
+            exited.send_replace(Some(InstanceExit {
+                status: status.map_err(|error| format!("{error:#}")),
+                reason,
+                cgroup,
+            }));
             refresh(supervisor.upgrade(), &published);
             drop(tracked);
         });
@@ -167,15 +194,23 @@ impl WorkerdInstance {
             healthy: running,
             exit_code: exit
                 .as_ref()
-                .and_then(|result| result.as_ref().ok()?.code()),
-            error: exit.as_ref().and_then(|result| match result {
+                .and_then(|exit| exit.status.as_ref().ok()?.code()),
+            exit_reason: exit.as_ref().and_then(|exit| exit.reason),
+            error: exit.as_ref().and_then(|exit| match &exit.status {
                 Err(error) => Some(error.clone()),
                 Ok(status) if !status.success() => Some(format!("workerd exited with {status}")),
                 Ok(_) => None,
             }),
             restarts: self.restarts,
-            memory_mb: None,
+            memory_mb: self.cgroup.as_ref().map(|(_, ceiling)| *ceiling),
             placement_weight: None,
+            cgroup: match exit.as_ref() {
+                Some(exit) => exit.cgroup.clone(),
+                None => self
+                    .cgroup
+                    .as_ref()
+                    .map(|(path, _)| CgroupStats::read(path)),
+            },
             uptime_seconds: running.then(|| self.uptime().as_secs()),
             backoff: self.backoff.lock().unwrap().map(|(at, delay)| BackoffView {
                 delay_ms: delay.as_millis() as u64,

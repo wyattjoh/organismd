@@ -4,7 +4,7 @@
 //! loses the lease.
 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,7 +52,9 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     secrets::refuse_identity_env()?;
     let celld_path = celld::locate()?;
     let cgroup_parent = match config.limits.mode {
-        LimitsMode::Cgroup => Some(workerd::cgroup::delegated_parent()?),
+        LimitsMode::Cgroup => Some(workerd::cgroup::delegated_parent().context(
+            "limits.mode is cgroup; delegate a cgroup v2 memory subtree or set limits.mode to none",
+        )?),
         LimitsMode::None => None,
     };
     let sandbox = match config.sandbox.mode {
@@ -146,6 +148,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let app_credentials = Arc::new(app_credentials.stored_in(bucket.clone().fenced(lease.fence())));
     let celld = Celld::new(&config, celld_path, app_credentials.clone())?;
     let checked = Checked {
+        cgroup_parent,
         celld,
         credentials: app_credentials,
         sandbox: sandbox_view,
@@ -169,6 +172,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
 
 /// What [`run`] checked and built before it took the Bucket lease.
 struct Checked {
+    cgroup_parent: Option<PathBuf>,
     celld: Celld,
     /// The same as `celld`'s, for the startup check.
     credentials: Arc<AppCredentials>,
@@ -190,6 +194,7 @@ async fn serve(
     lease: Arc<Lease>,
 ) -> anyhow::Result<()> {
     let Checked {
+        cgroup_parent,
         celld,
         credentials,
         sandbox: sandbox_view,
@@ -245,7 +250,7 @@ async fn serve(
             sealer,
         )
         .with_organism_id(config.organism_id())
-        .with_limits_mode(config.limits.mode)
+        .with_cgroup_parent(cgroup_parent)
         .with_port_range(config.celld.port_range)
         .with_reserved_ports(reserved)
         .with_sandbox(sandbox, sandbox_view)
@@ -254,9 +259,8 @@ async fn serve(
             Duration::from_secs(config.d1.migration_timeout_seconds),
             config.operator.max_body_bytes,
         )
-        .with_ltx_retention(config.celld.ltx_retention_seconds)
-        .with_node_limits(config.celld.node_limits())
         .with_max_request_body_bytes(config.limits.max_request_body_bytes)
+        .with_max_celld_request_body_bytes(config.celld.max_request_body_bytes)
         .with_tailscale(tailscaled.clone())
         .with_public(public.clone())
         .with_state_reseal(stacks.resealing()),

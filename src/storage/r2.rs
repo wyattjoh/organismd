@@ -493,7 +493,7 @@ pub(super) mod tests {
                 "endpoint": "https://acct.r2.cloudflarestorage.com",
                 "region": "auto",
                 "celld": { "version": "0.6.3" },
-                "budget": { "memoryMb": 4096, "placementWeight": 8 },
+                "budget": { "memoryMb": 4096 },
             }"#,
         )
         .unwrap()

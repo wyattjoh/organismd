@@ -492,7 +492,7 @@ mod tests {
 
         fn backend(&self) -> Prefix {
             let config = Config::parse(
-                r#"{ "bucket": "organism", "celld": { "version": "0.6.3" }, "budget": { "memoryMb": 4096, "placementWeight": 8 } }"#,
+                r#"{ "bucket": "organism", "celld": { "version": "0.6.3" }, "budget": { "memoryMb": 4096 } }"#,
             )
             .unwrap();
             let admin = crate::config::Credentials {

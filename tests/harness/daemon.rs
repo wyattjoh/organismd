@@ -28,7 +28,8 @@ pub struct DaemonConfig {
     /// Override the host budget for tests of a specific budget boundary.
     pub budget_memory_mb: Option<u64>,
     /// Override the host placement budget for many-App benchmarks.
-    pub budget_placement_weight: Option<u64>,
+    /// Enable only in a test-owned delegated Linux cgroup.
+    pub limits_mode: Option<String>,
     /// API read timeout; benchmarks can fail promptly on stuck setup requests.
     pub request_timeout: Option<Duration>,
     /// The mode of the directory holding the API socket.
@@ -95,7 +96,7 @@ impl Default for DaemonConfig {
         Self {
             celld_version: CELLD_VERSION.to_string(),
             budget_memory_mb: None,
-            budget_placement_weight: None,
+            limits_mode: None,
             request_timeout: None,
             socket_dir_mode: 0o700,
             lease_ttl_seconds: None,
@@ -252,10 +253,8 @@ impl Harness {
             "dataDir": config.data_dir.clone().unwrap_or_else(|| dir.join("data")),
             "api": api,
             "celld": { "version": config.celld_version },
-            "budget": {
-                "memoryMb": config.budget_memory_mb.unwrap_or_else(Harness::memory_budget_mb),
-                "placementWeight": config.budget_placement_weight.unwrap_or(64),
-            },
+            "limits": { "mode": config.limits_mode.as_deref().unwrap_or("none") },
+            "budget": { "memoryMb": config.budget_memory_mb.unwrap_or_else(Harness::memory_budget_mb) },
         });
         let credentials = dir.join("credentials");
         if let Some(identity) = &config.secrets_identity {

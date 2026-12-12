@@ -37,13 +37,6 @@ organismd relies on celld behaviour its docs don't promise (ADR 0001: stock cell
 
 **Removed keys.** Diff `REMOVED_ENV` and `REMOVED_ENV_PREFIXES` (`src/celld.rs`) against `env_vars.rs`' `REMOVED` and `REMOVED_PREFIX`: add each newly removed key with the first release tag that refuses it. At 0.6.3 every entry, and the `CELLD_VAR_` prefix, is 0.5.0's. `app.rs`' `refuses_env_keys_celld_removed_naming_the_release` covers the refusal.
 
-**`celld.*` config variables.** The daemon config sets these on every Node whose App's `env` doesn't, in `Supervisor::node_env` (`celld.ltxRetentionSeconds` on its own, the other three through `CelldConfig::node_limits`); each must still exist in `env_vars.rs` with the same unit:
-
-| Config key                  | celld variable                 | Unit                        |
-| --------------------------- | ------------------------------ | --------------------------- |
-| `celld.ltxRetentionSeconds` | `CELLD_LTX_RETENTION_SECS`     | seconds (`ltx_repl.rs`)     |
-| `celld.idleEvictSeconds`    | `CELLD_IDLE_EVICT_S`           | seconds, positive (`actor.rs`) |
-| `celld.maxResidentCells`    | `CELLD_MAX_RESIDENT_CELLS`     | count (`main.rs`)           |
-| `celld.maxRequestBodyBytes` | `CELLD_MAX_REQUEST_BODY_BYTES` | bytes (`main.rs`)           |
+**`celld.*` config variables.** `Supervisor::node_env` sets `CELLD_MAX_REQUEST_BODY_BYTES` from `celld.maxRequestBodyBytes` for each legacy Node whose App's `env` doesn't. Do not restore the retired `ltxRetentionSeconds`, `idleEvictSeconds`, or `maxResidentCells` daemon settings (ADR 0026).
 
 `Config::validate` bounds `celld.maxRequestBodyBytes` by `config::MAX_REQUEST_BODY_BYTES` (1 GiB), which mirrors celld's `DEFAULT_MAX_REQUEST_BODY_BYTES` (`actor.rs`), the default and ceiling `main.rs` enforces; update it when celld's moves, since a Node given more refuses to start.

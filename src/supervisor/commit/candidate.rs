@@ -53,6 +53,8 @@ impl Drop for PortReservation<'_> {
             && entry.created == self.created
         {
             entry.workerd_pending_port = None;
+            entry.workerd_roll = None;
+            self.supervisor.changed.notify_one();
         }
     }
 }
@@ -62,7 +64,7 @@ impl Supervisor {
         &self,
         record: &Record,
         same_block: bool,
-    ) -> Result<(SocketAddr, SocketAddr, String, PortReservation<'_>), Error> {
+    ) -> Result<(SocketAddr, SocketAddr, String, u64, PortReservation<'_>), Error> {
         // A CREATE holds `app_settings` from slot selection until its Entry is
         // visible. Only the slot selection/reservation, not child I/O, needs
         // to wait on that lock; other allocations then see the pending slot.
@@ -85,6 +87,10 @@ impl Supervisor {
         let (public, cluster) = self
             .node_ports(&apps, app, record.generation, placement)
             .map_err(Error::Internal)?;
+        let budgeted: Vec<_> = crate::supervisor::live(&apps).collect();
+        let ceiling =
+            crate::supervisor::resources::ceiling_mb(&self.budget, &budgeted, &record.app)
+                .map_err(Error::Conflict)?;
         let entry = apps.get_mut(app).ok_or_else(|| not_found(app))?;
         if entry.workerd_peer_key.is_none() {
             entry.workerd_peer_key =
@@ -98,6 +104,7 @@ impl Supervisor {
                 .workerd_peer_key
                 .clone()
                 .expect("cluster key initialized"),
+            ceiling,
             PortReservation {
                 supervisor: self,
                 app: app.clone(),
@@ -195,7 +202,7 @@ impl Supervisor {
         sqlite_class_keys.extend(class_plan.sqlite_keys().cloned());
 
         let generation = record.generation;
-        let (public, cluster, key, reservation) =
+        let (public, cluster, key, ceiling, reservation) =
             self.reserve_workerd_slot(record, same_block).await?;
         let data_dir = self.node_dir(app, generation);
         fs::create_dir_all(&data_dir).map_err(|error| Error::Internal(error.into()))?;
@@ -287,6 +294,15 @@ impl Supervisor {
         let sockets = InstanceSockets::bind_private(public, cluster).map_err(Error::Internal)?;
         before_launch.await?;
         self.refuse_while_closing()?;
+        let cgroup = self
+            .cgroup_parent
+            .as_ref()
+            .map(|parent| {
+                let name = format!("instance-{}", token::hex(&token::random::<16>()?));
+                workerd::cgroup::InstanceCgroup::create(parent, &name, ceiling)
+            })
+            .transpose()
+            .map_err(Error::Internal)?;
         let mut instance = Instance::launch_until(
             InstanceSpec {
                 program,
@@ -299,7 +315,7 @@ impl Supervisor {
                 sockets,
                 socket_names,
                 sandbox,
-                cgroup: None,
+                cgroup,
             },
             fence,
             &self.cleanup_stop,
@@ -315,6 +331,12 @@ impl Supervisor {
         };
         if let Err(error) = ready {
             return Err(Error::Internal(instance.discard(error).await));
+        }
+        if let Some(entry) = self.apps.lock().unwrap().get_mut(app)
+            && generation > entry.generation
+        {
+            entry.workerd_roll = Some((generation, ceiling));
+            self.changed.notify_one();
         }
         Ok(WorkerdCandidate {
             instance,
@@ -354,7 +376,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::parse(
-            r#"{"bucket":"test-candidate","endpoint":"http://127.0.0.1:1","celld":{"version":"test"},"budget":{"memoryMb":2048,"placementWeight":64}}"#,
+            r#"{"bucket":"test-candidate","endpoint":"http://127.0.0.1:1","celld":{"version":"test"},"budget":{"memoryMb":2048}}"#,
         )
         .unwrap();
         config.data_dir = dir.path().join("data");

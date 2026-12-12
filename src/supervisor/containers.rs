@@ -29,13 +29,14 @@ impl Supervisor {
         let memory = {
             let apps = self.apps.lock().unwrap();
             let entry = apps.get(name).ok_or_else(|| not_found(name))?;
-            let share = resources::of(&self.budget, &live(&apps).collect::<Vec<_>>(), &entry.app)
-                .map_err(Error::Conflict)?;
+            let ceiling =
+                resources::ceiling_mb(&self.budget, &live(&apps).collect::<Vec<_>>(), &entry.app)
+                    .map_err(Error::Conflict)?;
             entry
                 .node
                 .iter()
                 .filter_map(|node| env_setting(&node.env, MAX_RSS_ENV))
-                .fold(share.memory_mb, u64::min)
+                .fold(ceiling, u64::min)
         };
         if memory >= needed {
             return Ok(());

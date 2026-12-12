@@ -1027,7 +1027,15 @@ fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object(
         let pending = pingap_routes(&daemon.data_dir);
         assert_eq!(pending.get("old.example.test"), Some(&old_addr));
         assert!(!pending.contains_key("new.example.test"));
-        assert_eq!(daemon.request("GET", "/apps/shop", None).1["port"], port);
+        let (_, app) = daemon.request("GET", "/apps/shop", None);
+        assert_eq!(app["port"], port);
+        assert_eq!(app["roll"]["state"], "rolling", "{app}");
+        assert_eq!(
+            app["roll"]["overcommitMb"],
+            Harness::memory_budget_mb(),
+            "{app}"
+        );
+        assert!(app["nodes"][0]["cgroup"].is_null(), "{app}");
         let still_old = fetch(&pending["old.example.test"], "old.example.test");
         let candidate_catalog = fetch(&new_addr, "new.example.test");
         // Only the old Instance owns this object. This call crosses the peer socket.
@@ -1055,6 +1063,7 @@ fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object(
         (200, "new catalog".into())
     );
     assert_eq!(fetch(&new_addr, "old.example.test"), (200, "1".into()));
+    assert!(app["roll"].is_null(), "{app}");
     assert_eq!(http_get(&new_addr, "/count?name=a"), (200, "3".into()));
     assert!(daemon.stop().success());
     let restored = boot();

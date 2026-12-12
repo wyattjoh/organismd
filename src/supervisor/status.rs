@@ -139,7 +139,11 @@ impl Supervisor {
             },
             sandbox: self.sandbox_view,
             limits: LimitsView {
-                mode: self.limits_mode,
+                mode: if self.cgroup_parent.is_some() {
+                    LimitsMode::Cgroup
+                } else {
+                    LimitsMode::None
+                },
             },
             worker_access_version: super::commit::WORKER_ACCESS_VERSION,
             storage_credentials: self.celld.credentials().view(),

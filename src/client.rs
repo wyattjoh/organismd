@@ -84,7 +84,6 @@ struct App {
     owner: Option<String>,
     managed_by: Option<ManagedBy>,
     memory_mb: Option<u64>,
-    placement_weight: Option<u64>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]

@@ -1,16 +1,12 @@
 //! Per-Instance cgroup v2 memory ceilings and OOM-kill accounting.
 
-#![allow(
-    dead_code,
-    reason = "the public launcher seam is consumed by INFRA-446 production wiring"
-)]
-
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
+use serde::Serialize;
 
 /// Locate the current process's delegated cgroup v2 directory.
 pub fn delegated_parent() -> anyhow::Result<PathBuf> {
@@ -27,8 +23,16 @@ pub fn delegated_parent() -> anyhow::Result<PathBuf> {
             .lines()
             .find_map(|line| line.strip_prefix("0::"))
             .context("no unified cgroup v2 membership was found")?;
-        let parent = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-        if !parent.join("cgroup.controllers").is_file() {
+        let root = Path::new("/sys/fs/cgroup");
+        let member = root.join(path.trim_start_matches('/'));
+        // systemd's DelegateSubgroup keeps organismd and its auxiliary
+        // processes out of the domain distributing the memory controller.
+        let parent = if member.file_name().is_some_and(|name| name == "organismd") {
+            member.parent().unwrap().to_path_buf()
+        } else {
+            member.clone()
+        };
+        if parent == root || !parent.join("cgroup.controllers").is_file() {
             bail!("{} is not a cgroup v2 directory", parent.display());
         }
         let controllers = fs::read_to_string(parent.join("cgroup.controllers"))
@@ -48,15 +52,24 @@ pub fn delegated_parent() -> anyhow::Result<PathBuf> {
             .split_ascii_whitespace()
             .any(|controller| controller == "memory")
         {
-            bail!(
-                "delegated cgroup {} has not enabled the memory controller for child cgroups",
-                parent.display()
-            );
+            if parent == member {
+                bail!(
+                    "cgroup {} must delegate memory and run organismd in a leaf (systemd DelegateSubgroup=organismd)",
+                    parent.display()
+                );
+            }
+            fs::write(parent.join("cgroup.subtree_control"), "+memory").with_context(|| {
+                format!("enable memory below delegated cgroup {}", parent.display())
+            })?;
         }
         OpenOptions::new()
             .write(true)
             .open(parent.join("cgroup.procs"))
             .with_context(|| format!("delegated cgroup {} is not writable", parent.display()))?;
+        // An open cgroup.procs alone does not prove we can create a child
+        // or write memory.max. Refuse startup before acquiring the lease.
+        let probe = format!("organism-probe-{}", std::process::id());
+        drop(InstanceCgroup::create(&parent, &probe, 1)?);
         Ok(parent)
     }
 }
@@ -65,6 +78,7 @@ pub fn delegated_parent() -> anyhow::Result<PathBuf> {
 /// delegated parent whose memory controller is already enabled.
 pub struct InstanceCgroup {
     path: PathBuf,
+    ceiling_mb: u64,
     processes: File,
     oom_kill_before: u64,
 }
@@ -105,6 +119,12 @@ impl InstanceCgroup {
             .context("Instance memory Ceiling overflows bytes")?;
         fs::write(path.join("memory.max"), bytes.to_string())
             .with_context(|| format!("set Instance memory Ceiling in {}", path.display()))?;
+        // This is a single Instance, including all of its subprocesses.
+        // Do not use swap to extend its physical memory Ceiling.
+        if path.join("memory.swap.max").exists() {
+            fs::write(path.join("memory.swap.max"), "0")?;
+        }
+        fs::write(path.join("memory.oom.group"), "1")?;
         let oom_kill_before = oom_kill_count(&path.join("memory.events"))?;
         let processes = OpenOptions::new()
             .write(true)
@@ -112,6 +132,7 @@ impl InstanceCgroup {
             .with_context(|| format!("open Instance cgroup processes in {}", path.display()))?;
         Ok(Self {
             path,
+            ceiling_mb,
             processes,
             oom_kill_before,
         })
@@ -155,13 +176,45 @@ impl InstanceCgroup {
         Ok(oom_kill_count(&self.path.join("memory.events"))? > self.oom_kill_before)
     }
 
-    /// The cgroup's current OOM kill count, for private status reporting.
-    pub fn oom_kill_count(&self) -> anyhow::Result<u64> {
-        oom_kill_count(&self.path.join("memory.events"))
+    pub fn ceiling_mb(&self) -> u64 {
+        self.ceiling_mb
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CgroupStats {
+    memory_current_bytes: Option<u64>,
+    memory_peak_bytes: Option<u64>,
+    oom_kills: Option<u64>,
+    cpu_usage_usec: Option<u64>,
+}
+
+impl CgroupStats {
+    pub fn read(path: &Path) -> Self {
+        let read_number = |name| {
+            fs::read_to_string(path.join(name))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        let cpu = fs::read_to_string(path.join("cpu.stat")).ok();
+        Self {
+            memory_current_bytes: read_number("memory.current"),
+            memory_peak_bytes: read_number("memory.peak"),
+            oom_kills: oom_kill_count(&path.join("memory.events")).ok(),
+            cpu_usage_usec: cpu.as_deref().and_then(|cpu| {
+                cpu.lines()
+                    .find_map(|line| line.strip_prefix("usage_usec "))?
+                    .parse()
+                    .ok()
+            }),
+        }
     }
 }
 
@@ -224,15 +277,24 @@ mod tests {
         use std::time::{Duration, Instant};
 
         if std::env::var_os("ORGANISM_TEST_OOM_CHILD").is_some() {
-            let _memory = vec![1u8; 256 * 1024 * 1024];
-            std::thread::sleep(Duration::from_secs(30));
-            return;
+            let marker = std::env::var_os("ORGANISM_TEST_OOM_MARKER").expect("probe marker path");
+            let mut chunks = vec![vec![1u8; 8 * 1024 * 1024]];
+            std::hint::black_box(&chunks);
+            fs::write(marker, b"allocator ran").unwrap();
+            for _ in 0..31 {
+                chunks.push(vec![1u8; 8 * 1024 * 1024]);
+                std::hint::black_box(&chunks);
+            }
+            panic!("allocator surpassed its cgroup Ceiling");
         }
 
         let parent = std::env::var_os("ORGANISM_TEST_CGROUP")
             .expect("ORGANISM_TEST_CGROUP must name an isolated delegated cgroup v2 parent");
+        let delegated = delegated_parent().expect("test must run in its delegated unit");
+        assert_eq!(Path::new(&parent).canonicalize().unwrap(), delegated);
+        let marker = tempfile::NamedTempFile::new().unwrap();
         let cgroup = InstanceCgroup::create(
-            Path::new(&parent),
+            &delegated,
             &format!("organism-oom-{}", std::process::id()),
             64,
         )
@@ -243,12 +305,14 @@ mod tests {
             .args([
                 "--exact",
                 "workerd::cgroup::tests::actual_linux_cgroup_oom_kills_child_and_increments_memory_events",
+                "--ignored",
                 "--nocapture",
             ])
-            .env("ORGANISM_TEST_OOM_CHILD", "1");
+            .env("ORGANISM_TEST_OOM_CHILD", "1")
+            .env("ORGANISM_TEST_OOM_MARKER", marker.path());
         unsafe {
             use std::os::unix::process::CommandExt as _;
-            command.pre_exec(move || unsafe { InstanceCgroup::attach_current_process(fd) });
+            command.pre_exec(move || InstanceCgroup::attach_current_process(fd));
         }
         let mut child = command.spawn().expect("spawn cgroup OOM probe");
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -263,6 +327,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        assert_eq!(fs::read(marker.path()).unwrap(), b"allocator ran");
         assert_eq!(
             status.signal(),
             Some(libc::SIGKILL),

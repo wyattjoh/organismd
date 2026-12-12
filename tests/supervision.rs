@@ -775,38 +775,34 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
 }
 
 #[test]
-fn the_daemons_celld_defaults_reach_every_node_whose_app_sets_none() {
+fn the_daemon_refuses_retired_celld_defaults() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            ltx_retention_seconds: Some(86400),
-            idle_evict_seconds: Some(600),
-            max_resident_cells: Some(1000),
-            max_request_body_bytes: Some(104_857_600),
-            ..DaemonConfig::default()
-        },
-    );
-    let default = daemon.create_app_with(json!({ "name": "default" }));
-    let own = daemon.create_app_with(json!({
-        "name": "own",
-        "env": {
-            "CELLD_LTX_RETENTION_SECS": "600",
-            "CELLD_IDLE_EVICT_S": "30",
-            "CELLD_MAX_RESIDENT_CELLS": "50",
-            "CELLD_MAX_REQUEST_BODY_BYTES": "1024",
-        },
-    }));
-
-    let (default, own) = (pids(&default)[0], pids(&own)[0]);
-    for (key, daemons, apps) in [
-        ("CELLD_LTX_RETENTION_SECS", "86400", "600"),
-        ("CELLD_IDLE_EVICT_S", "600", "30"),
-        ("CELLD_MAX_RESIDENT_CELLS", "1000", "50"),
-        ("CELLD_MAX_REQUEST_BODY_BYTES", "104857600", "1024"),
+    for (name, config) in [
+        (
+            "ltxRetentionSeconds",
+            DaemonConfig {
+                ltx_retention_seconds: Some(86400),
+                ..DaemonConfig::default()
+            },
+        ),
+        (
+            "idleEvictSeconds",
+            DaemonConfig {
+                idle_evict_seconds: Some(600),
+                ..DaemonConfig::default()
+            },
+        ),
+        (
+            "maxResidentCells",
+            DaemonConfig {
+                max_resident_cells: Some(1000),
+                ..DaemonConfig::default()
+            },
+        ),
     ] {
-        assert_eq!(process_env(default, key).as_deref(), Some(daemons), "{key}");
-        assert_eq!(process_env(own, key).as_deref(), Some(apps), "{key}");
+        let output = harness.daemon_refusal(&bucket, config);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(name), "{error}");
     }
 }

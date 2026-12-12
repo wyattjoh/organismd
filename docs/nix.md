@@ -73,7 +73,7 @@ Import `nixosModules.organism` (also `nixosModules.default`) or the same ordinar
       bucket = "existing-organism-bucket";
       endpoint = "https://s3.example.net";
       region = "us-east-1";
-      budget = { memoryMb = 8192; placementWeight = 8; };
+      budget.memoryMb = 8192;
       secrets = { }; # Read the systemd credential provisioned above.
       # Deliberate storage policy, not implicitly selected by this module.
       storageCredentials = { mode = "prefix"; backend = "seaweedfs"; };
@@ -96,7 +96,7 @@ Landlock is fail-closed by default and needs **ABI 9 or newer plus an enabled La
 
 The unit supplies a CA bundle, selected celld and packaged workerd on PATH. Add optional child tools through `extraPackages` (for example `pkgs.tailscale` >=1.98.9 for managed Tailscale). organismd owns managed tailscaled's lease-bound lifecycle; the module does not enable or reuse the host Tailscale service. No API/Node TCP ports open automatically. `openTailscaleFirewall = true` opens **only** the explicit nonzero `settings.tailscale.port` UDP port; host interfaces, UID fences, egress, sidecars, grants, media-proxy exceptions, storage provisioning and backups remain downstream.
 
-The foreground unit uses empty capabilities, strict filesystem protection, private temporary/device namespaces and compatible syscall/address-family restrictions. V8 executable mappings and `@pkey` remain allowed, as do Landlock and `AF_NETLINK` for managed tailscaled. Do not add `MemoryDenyWriteExecute=true` through a shared hardening layer. There is no service memory cap equal to the Node budget: Rolls and daemon/network overhead require extra headroom. Extend `systemd.services.organism` for host ordering and policy using normal NixOS merging; extensions must preserve these contracts.
+The foreground unit uses empty capabilities, strict filesystem protection, private temporary/device namespaces and compatible syscall/address-family restrictions. V8 executable mappings and `@pkey` remain allowed, as do Landlock and `AF_NETLINK` for managed tailscaled. Do not add `MemoryDenyWriteExecute=true` through a shared hardening layer. There is no service memory cap equal to the Instance budget: Rolls and daemon/network overhead require extra headroom. In the default `limits.mode = "cgroup"`, preserve `Delegate`, `DelegateSubgroup = "organismd"`, and `OOMPolicy = "continue"` so Instance cgroups can enforce their own Ceilings without stopping the daemon. `limits.mode = "none"` disables delegation and restores `ProtectControlGroups`. Extend `systemd.services.organism` for host ordering and policy using normal NixOS merging; extensions must preserve these contracts.
 
 ### Stop, failure and recovery
 

@@ -26,9 +26,7 @@ pub struct App {
     /// explicit limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
-    /// The App's Node's placement weight, which sets celld's
-    /// `CELLD_PLACEMENT_WEIGHT`. Unset shares out the host budget like
-    /// `memory_mb`.
+    /// Legacy Registry field only; it no longer participates in allocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_weight: Option<u64>,
     /// Extra environment for the App's Nodes, such as celld tuning, OTEL, or
@@ -66,7 +64,7 @@ pub struct NewApp {
     #[serde(default)]
     pub memory_mb: Option<u64>,
     #[serde(default)]
-    pub placement_weight: Option<u64>,
+    placement_weight: Retired,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -82,11 +80,12 @@ impl NewApp {
     /// field. Not yet validated.
     pub fn into_app(self) -> Result<App, String> {
         refuse_retired(&self.tailscale, &self.public, &self.worker_services)?;
+        refuse_weight(&self.placement_weight)?;
         Ok(App {
             name: self.name,
             owner: self.owner,
             memory_mb: self.memory_mb,
-            placement_weight: self.placement_weight,
+            placement_weight: None,
             env: self.env,
             tailscale: None,
             worker_services: Vec::new(),
@@ -171,8 +170,8 @@ pub struct ManagedBy {
 pub struct Patch {
     #[serde(default, deserialize_with = "present")]
     pub memory_mb: Option<Option<u64>>,
-    #[serde(default, deserialize_with = "present")]
-    pub placement_weight: Option<Option<u64>>,
+    #[serde(default)]
+    placement_weight: Retired,
     #[serde(default)]
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default)]
@@ -190,6 +189,13 @@ pub struct Patch {
     pub adopt: bool,
 }
 
+fn refuse_weight(field: &Retired) -> Result<(), String> {
+    if field.present() {
+        return Err("placementWeight: retired; workerd does not split CPU placement".into());
+    }
+    Ok(())
+}
+
 /// Tells a field set to `null` (`Some(None)`) from an absent one (`None`).
 fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -202,12 +208,13 @@ where
 impl Patch {
     /// Refuses a change setting an App-level exposure field.
     pub fn refused(&self) -> Result<(), String> {
-        refuse_retired(&self.tailscale, &self.public, &self.worker_services)
+        refuse_retired(&self.tailscale, &self.public, &self.worker_services)?;
+        refuse_weight(&self.placement_weight)
     }
 
     /// Whether the change sets anything but the owner.
     pub fn changes_settings(&self) -> bool {
-        self.memory_mb.is_some() || self.placement_weight.is_some() || self.env.is_some()
+        self.memory_mb.is_some() || self.env.is_some()
     }
 
     /// The App as it is once this change applies, validated. An `env` key
@@ -230,7 +237,7 @@ impl Patch {
         App {
             name: app.name.clone(),
             memory_mb: self.memory_mb.unwrap_or(app.memory_mb),
-            placement_weight: self.placement_weight.unwrap_or(app.placement_weight),
+            placement_weight: app.placement_weight,
             env: self.env.unwrap_or_else(|| app.env.clone()),
             tailscale: app.tailscale.clone(),
             public: app.public.clone(),
@@ -283,9 +290,6 @@ impl App {
         }
         if self.memory_mb == Some(0) {
             return Err("memoryMb: must be greater than 0".to_string());
-        }
-        if self.placement_weight == Some(0) {
-            return Err("placementWeight: must be greater than 0".to_string());
         }
         Ok(())
     }
@@ -538,14 +542,28 @@ mod tests {
     }
 
     #[test]
+    fn retired_placement_weight_is_refused_on_new_requests_but_decodes_from_records() {
+        for value in ["3", "null"] {
+            let input = format!(r#"{{"name":"shop","placementWeight":{value}}}"#);
+            let create: NewApp = serde_json::from_str(&input).unwrap();
+            assert!(create.into_app().unwrap_err().contains("placementWeight"));
+            let patch: Patch =
+                serde_json::from_str(&format!(r#"{{"placementWeight":{value}}}"#)).unwrap();
+            assert!(patch.refused().unwrap_err().contains("placementWeight"));
+        }
+        let record: App = serde_json::from_str(r#"{"name":"shop","placementWeight":3}"#).unwrap();
+        assert_eq!(record.restored().unwrap().0.placement_weight, Some(3));
+    }
+
+    #[test]
     fn a_patch_replaces_only_what_it_names() {
         let base = App {
             memory_mb: Some(256),
+            placement_weight: Some(3),
             env: BTreeMap::from([("A".to_string(), "1".to_string())]),
             ..app("shop")
         };
-        let patch: Patch =
-            serde_json::from_str(r#"{ "memoryMb": null, "placementWeight": 3 }"#).unwrap();
+        let patch: Patch = serde_json::from_str(r#"{ "memoryMb": null }"#).unwrap();
         let changed = patch.apply(&base);
         assert_eq!(changed.memory_mb, None);
         assert_eq!(changed.placement_weight, Some(3));

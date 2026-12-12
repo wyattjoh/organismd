@@ -51,21 +51,17 @@ let
         description = "Bucket lease lifetime; also determines restart delay.";
       };
       limits.mode = mkOption {
-        type = types.enum [ "cgroup" "none" ];
+        type = types.enum [
+          "cgroup"
+          "none"
+        ];
         default = "cgroup";
         description = "Whether workerd Instances receive a delegated cgroup v2 memory Ceiling.";
       };
-      budget = {
-        memoryMb = mkOption {
-          type = types.ints.positive;
-          default = 8192;
-          description = "Node allocation budget, not a service memory cap.";
-        };
-        placementWeight = mkOption {
-          type = types.ints.positive;
-          default = 8;
-          description = "Default Node placement weight.";
-        };
+      budget.memoryMb = mkOption {
+        type = types.ints.positive;
+        default = 8192;
+        description = "Instance allocation budget, not a service memory cap.";
       };
     };
   };
@@ -195,6 +191,18 @@ in
         message = "services.organism age identity accepts only one credential source.";
       }
       {
+        assertion = !(cfg.settings.budget ? placementWeight);
+        message = "services.organism.settings.budget.placementWeight is retired.";
+      }
+      {
+        assertion = lib.all (key: !(builtins.hasAttr key cfg.settings.celld)) [
+          "idleEvictSeconds"
+          "maxResidentCells"
+          "ltxRetentionSeconds"
+        ];
+        message = "services.organism.settings.celld idleEvictSeconds, maxResidentCells and ltxRetentionSeconds are retired.";
+      }
+      {
         assertion = !(cfg.settings.secrets or { }) ? identityFile;
         message = "services.organism age identity must use a systemd credential, not settings.secrets.identityFile.";
       }
@@ -266,8 +274,13 @@ in
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
         ProtectKernelLogs = true;
-        Delegate = true;
-        ProtectControlGroups = false;
+        Delegate = cfg.settings.limits.mode == "cgroup";
+        DelegateSubgroup = lib.mkIf (cfg.settings.limits.mode == "cgroup") "organismd";
+        OOMPolicy = lib.mkIf (cfg.settings.limits.mode == "cgroup") "continue";
+        ProtectControlGroups = cfg.settings.limits.mode == "none";
+        # ProtectKernelTunables keeps /sys read-only. Reopen only the
+        # cgroup mount; the service UID can write only its delegated subtree.
+        ReadWritePaths = lib.optional (cfg.settings.limits.mode == "cgroup") "/sys/fs/cgroup";
         ProtectClock = true;
         ProtectHostname = true;
         ProtectProc = "invisible";

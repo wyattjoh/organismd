@@ -11,6 +11,8 @@ paths:
 
 Exercise organismd via its API or bucket-visible outcomes, not its internals. Follow the harness and service constraints below when changing integration tests.
 
+The ordinary harness uses `limits.mode = "none"` and the smoke test checks that status reports it. Run cgroup OOM acceptance only in the installed-service NixOS VM lane documented in `nix/tests/README.md`; rootless container shards do not provide a test-owned memory delegation.
+
 Run `cargo test --test workerd_activation` against the harness SeaweedFS service for the real App/Commit API: the greeter and Durable Object must serve before and after an empty-disk daemon restart. The same suite exercises crash restart, port/Version settlement, and failed restore. For Registry races, `Proxy::hold_first_response_matching` pauses acknowledgement after SeaweedFS has accepted the write; `forward_held_response()` then delivers that acknowledgement, unlike `drop_held_response()`.
 
 ```sh

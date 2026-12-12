@@ -1,94 +1,47 @@
-//! Splitting the host's budget between Apps (ADR 0002), so no Node assumes
-//! it owns the whole machine. An explicit limit comes off the budget first;
-//! each App without one gets an even share of what is left for its Node.
-
-use serde::Serialize;
+//! Split the host's memory budget between Apps (ADR 0026). Explicit limits
+//! come off the budget first; other Apps get an even share of what is left.
 
 use crate::app::App;
 use crate::config::Budget;
 
-/// What one App's Node may use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Resources {
-    pub memory_mb: u64,
-    pub placement_weight: u64,
+fn explicit_mb(apps: &[&App]) -> u128 {
+    apps.iter()
+        .filter_map(|app| app.memory_mb)
+        .map(u128::from)
+        .sum()
 }
 
-struct Dimension {
-    what: &'static str,
-    budget: u64,
-    limit: fn(&App) -> Option<u64>,
+/// The Ceiling at Instance launch. Both Instances of a Roll take their own
+/// full Ceiling; the App counts only once when dividing the budget.
+pub fn ceiling_mb(budget: &Budget, apps: &[&App], app: &App) -> Result<u64, String> {
+    if let Some(limit) = app.memory_mb {
+        return Ok(limit);
+    }
+    let automatic = apps
+        .iter()
+        .filter(|app| app.memory_mb.is_none())
+        .count()
+        .max(1) as u64;
+    let left = u128::from(budget.memory_mb).saturating_sub(explicit_mb(apps)) as u64;
+    match left / automatic {
+        0 => Err(format!(
+            "the host budget leaves App {} no memory (MB); lower another App's limit, give this App its own, or raise the budget",
+            app.name
+        )),
+        share => Ok(share),
+    }
 }
 
-fn dimensions(budget: &Budget) -> [Dimension; 2] {
-    [
-        Dimension {
-            what: "memory (MB)",
-            budget: budget.memory_mb,
-            limit: |app| app.memory_mb,
-        },
-        Dimension {
-            what: "placement weight",
-            budget: budget.placement_weight,
-            limit: |app| app.placement_weight,
-        },
-    ]
-}
-
-/// The share of `app`'s Node, where `apps` is every App the host
-/// runs, `app` among them. Fails when an App without a limit would be left
-/// nothing.
-pub fn of(budget: &Budget, apps: &[&App], app: &App) -> Result<Resources, String> {
-    let [memory, weight] = dimensions(budget);
-    Ok(Resources {
-        memory_mb: memory.share(apps, app)?,
-        placement_weight: weight.share(apps, app)?,
-    })
-}
-
-/// Refuses a set of Apps whose explicit limits exceed the host budget, or
-/// that leaves an App without a limit nothing.
 pub fn check(budget: &Budget, apps: &[&App]) -> Result<(), String> {
-    for dimension in dimensions(budget) {
-        let explicit = dimension.explicit(apps);
-        if explicit > dimension.budget {
-            return Err(format!(
-                "the Apps' explicit {} limits total {explicit}, more than the host budget of {}",
-                dimension.what, dimension.budget
-            ));
-        }
+    let explicit = explicit_mb(apps);
+    if explicit > u128::from(budget.memory_mb) {
+        return Err(format!(
+            "the Apps' explicit memory (MB) limits total {explicit}, more than the host budget of {}",
+            budget.memory_mb
+        ));
     }
     apps.iter()
-        .try_for_each(|app| of(budget, apps, app).map(|_| ()))
-}
-
-impl Dimension {
-    /// The explicit limits of every App together.
-    fn explicit(&self, apps: &[&App]) -> u64 {
-        apps.iter()
-            .filter_map(|app| (self.limit)(app))
-            .fold(0, u64::saturating_add)
-    }
-
-    fn share(&self, apps: &[&App], app: &App) -> Result<u64, String> {
-        if let Some(limit) = (self.limit)(app) {
-            return Ok(limit);
-        }
-        let unlimited = apps
-            .iter()
-            .filter(|app| (self.limit)(app).is_none())
-            .count()
-            .max(1) as u64;
-        let left = self.budget.saturating_sub(self.explicit(apps));
-        match left / unlimited {
-            0 => Err(format!(
-                "the host budget leaves App {} no {}; lower another App's limit, give this App its own, or raise the budget",
-                app.name, self.what
-            )),
-            share => Ok(share),
-        }
-    }
+        .try_for_each(|app| ceiling_mb(budget, apps, app).map(|_| ()))
 }
 
 #[cfg(test)]
@@ -108,36 +61,18 @@ mod tests {
         }
     }
 
-    const BUDGET: Budget = Budget {
-        memory_mb: 4096,
-        placement_weight: 8,
-    };
+    const BUDGET: Budget = Budget { memory_mb: 4096 };
 
     #[test]
-    fn explicit_limits_come_first_and_the_rest_is_shared_evenly() {
-        let pinned = app("pinned", Some(1024), Some(2));
-        let one = app("one", None, None);
-        let two = app("two", None, None);
-        let apps = [&pinned, &one, &two];
+    fn legacy_weights_neither_limit_admission_nor_change_a_ceiling() {
+        let pinned = app("pinned", Some(1024), Some(u64::MAX));
+        let first = app("first", None, Some(7));
+        let second = app("second", None, None);
+        let apps = [&pinned, &first, &second];
         assert!(check(&BUDGET, &apps).is_ok());
-        let share = |app| of(&BUDGET, &apps, app).unwrap();
-        assert_eq!(
-            share(&pinned),
-            Resources {
-                memory_mb: 1024,
-                placement_weight: 2
-            }
-        );
-        // 4096 - 1024 = 3072 over two Apps; 8 - 2 over two Apps.
-        for app in [&one, &two] {
-            assert_eq!(
-                share(app),
-                Resources {
-                    memory_mb: 1536,
-                    placement_weight: 3
-                }
-            );
-        }
+        assert_eq!(ceiling_mb(&BUDGET, &apps, &pinned).unwrap(), 1024);
+        assert_eq!(ceiling_mb(&BUDGET, &apps, &first).unwrap(), 1536);
+        assert_eq!(ceiling_mb(&BUDGET, &apps, &second).unwrap(), 1536);
     }
 
     #[test]
@@ -145,8 +80,6 @@ mod tests {
         let big = app("big", Some(4097), None);
         let error = check(&BUDGET, &[&big]).unwrap_err();
         assert!(error.contains("memory"), "{error}");
-        let heavy = app("heavy", None, Some(9));
-        assert!(check(&BUDGET, &[&heavy]).is_err());
     }
 
     #[test]

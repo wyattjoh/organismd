@@ -438,7 +438,12 @@ impl Instance {
 
     /// Abort an unready Instance while preserving its startup diagnostics.
     pub(crate) async fn discard(mut self, error: anyhow::Error) -> anyhow::Error {
-        match self.kill_and_reap().await {
+        let result = self.kill_and_reap().await;
+        if self.exit_reason() == Some("oom") {
+            eprintln!("organismd: workerd candidate exited (reason: oom)");
+            return error.context("workerd candidate exited (reason: oom)");
+        }
+        match result {
             Ok((status, stderr)) if !stderr.is_empty() => error.context(format!(
                 "workerd candidate exited with {status}: {}",
                 String::from_utf8_lossy(&stderr).trim(),
@@ -450,32 +455,28 @@ impl Instance {
         }
     }
 
-    /// Whether the kernel recorded an OOM kill in this Instance's cgroup.
-    pub fn oom_killed(&self) -> anyhow::Result<bool> {
-        self.cgroup
-            .as_ref()
-            .map(InstanceCgroup::oom_killed)
-            .unwrap_or(Ok(false))
+    pub(crate) fn cgroup(&self) -> Option<&InstanceCgroup> {
+        self.cgroup.as_ref()
     }
 
-    /// The normalized last exit reason exposed to supervision and status.
-    pub fn exit_reason(&self) -> anyhow::Result<Option<&'static str>> {
-        Ok(self.oom_killed()?.then_some("oom"))
+    /// Inspect the kernel OOM counter after reaping, before removing the cgroup.
+    pub(crate) fn exit_reason(&self) -> Option<&'static str> {
+        match self.cgroup.as_ref()?.oom_killed() {
+            Ok(true) => Some("oom"),
+            Ok(false) => None,
+            Err(error) => {
+                eprintln!("organismd: could not read workerd Instance's OOM counter: {error:#}");
+                None
+            }
+        }
     }
 
     async fn failure(&mut self, status: ExitStatus) -> anyhow::Error {
         let stderr = std::mem::replace(&mut self.stderr_task, tokio::spawn(async { Vec::new() }))
             .await
             .unwrap_or_default();
-        let reason = match self.exit_reason() {
-            Ok(Some(reason)) => {
-                eprintln!("organismd: workerd Instance exited (reason: {reason})");
-                format!(" (reason: {reason})")
-            }
-            _ => String::new(),
-        };
         anyhow::anyhow!(
-            "workerd exited{reason} with {status}: {}",
+            "workerd exited with {status}: {}",
             String::from_utf8_lossy(&stderr).trim()
         )
     }
@@ -600,6 +601,7 @@ mod tests {
             expected_sockets: [String::new(), String::new()],
             stderr_task,
             stdout_task,
+            cgroup: None,
         };
 
         assert_eq!(candidate.pid(), Some(pid));

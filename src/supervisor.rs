@@ -31,7 +31,7 @@ use crate::access::{self, Scope};
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
-use crate::config::{BLOCK_PORTS, Budget, LimitsMode, PortRange, SandboxMode};
+use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::{AppLogs, log_line};
 use crate::public::{Public, Route};
@@ -40,6 +40,7 @@ use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Sealer};
 use crate::state::{self, Claim};
 use crate::tailscale::{AppService, Tailscaled};
+use crate::workerd::cgroup::CgroupStats;
 use backoff::Backoff;
 use workerd_instance::WorkerdInstance;
 
@@ -100,12 +101,9 @@ pub struct Supervisor {
     roll_timeout: Duration,
     d1_migration_timeout: Duration,
     operator_max_body_bytes: usize,
-    /// celld's epoch GC grace for every Node whose App's `env` sets none.
-    ltx_retention_seconds: Option<u64>,
-    /// celld's idle eviction, resident-cell cap and request body limit for
-    /// every Node whose App's `env` sets none of its own.
-    node_limits: Vec<(&'static str, String)>,
     max_request_body_bytes: u64,
+    /// The request limit for legacy celld Nodes, not workerd's router.
+    max_celld_request_body_bytes: Option<u64>,
     registry: Registry,
     /// The identity for native Commit bindings, also used by State and storage.
     sealer: Option<Sealer>,
@@ -140,7 +138,7 @@ pub struct Supervisor {
     /// Confines every Node; `None` with `sandbox.mode` `none`.
     sandbox: Option<Sandbox>,
     sandbox_view: SandboxView,
-    limits_mode: LimitsMode,
+    cgroup_parent: Option<PathBuf>,
     /// The config's `public` section, when Apps may have public hostnames.
     public: Option<Arc<Public>>,
     /// The State reseal pass and its rotation report, for status.
@@ -180,6 +178,7 @@ struct Entry {
     workerd_pending_port: Option<u16>,
     /// Distinguishes a Commit Roll from an unpublished crash restore for Operator admission.
     workerd_committing: bool,
+    workerd_roll: Option<(u64, u64)>,
     /// The App's Roll in progress, or the last one, should it have failed.
     roll: Option<Roll>,
     /// Why a restored App's Node could not start; retried with the crash
@@ -253,8 +252,6 @@ pub struct AppView {
     pub managed_by: Option<ManagedBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub placement_weight: Option<u64>,
     pub env: BTreeMap<String, String>,
     pub deleting: bool,
     /// Latest cleanup failure for this incarnation, not durable authority.
@@ -343,7 +340,12 @@ pub struct NodeView {
     pub restarts: u32,
     /// The Node's share of the host, as it started with it.
     pub memory_mb: Option<u64>,
+    /// Compatibility field for older Status consumers, always null.
     pub placement_weight: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<CgroupStats>,
     /// How long the Node has been running; `None` once it exited.
     pub uptime_seconds: Option<u64>,
     /// Set while organismd waits out a backoff before restarting the Node.
@@ -388,9 +390,8 @@ impl Supervisor {
                 crate::config::D1Config::default().migration_timeout_seconds,
             ),
             operator_max_body_bytes: crate::config::OperatorConfig::default().max_body_bytes,
-            ltx_retention_seconds: None,
-            node_limits: Vec::new(),
             max_request_body_bytes: crate::config::MAX_REQUEST_BODY_BYTES,
+            max_celld_request_body_bytes: None,
             registry,
             sealer,
             apps: Mutex::new(BTreeMap::new()),
@@ -410,7 +411,7 @@ impl Supervisor {
                 mode: SandboxMode::None,
                 abi: None,
             },
-            limits_mode: LimitsMode::Cgroup,
+            cgroup_parent: None,
             public: None,
             reseal: None,
         }
@@ -445,17 +446,8 @@ impl Supervisor {
         self
     }
 
-    /// Gives every Node whose App's `env` sets no `CELLD_LTX_RETENTION_SECS`
-    /// that many `seconds` of epoch GC grace; `None` leaves epoch GC off.
-    pub fn with_ltx_retention(mut self, seconds: Option<u64>) -> Self {
-        self.ltx_retention_seconds = seconds;
-        self
-    }
-
-    /// Gives every Node each of celld's variables in `limits` (idle eviction,
-    /// resident-cell cap, request body limit) its App's `env` doesn't set.
-    pub fn with_node_limits(mut self, limits: Vec<(&'static str, String)>) -> Self {
-        self.node_limits = limits;
+    pub fn with_max_celld_request_body_bytes(mut self, bytes: Option<u64>) -> Self {
+        self.max_celld_request_body_bytes = bytes;
         self
     }
 
@@ -464,9 +456,8 @@ impl Supervisor {
         self
     }
 
-    /// Reports the configured Instance memory-limit mode.
-    pub fn with_limits_mode(mut self, mode: LimitsMode) -> Self {
-        self.limits_mode = mode;
+    pub fn with_cgroup_parent(mut self, parent: Option<PathBuf>) -> Self {
+        self.cgroup_parent = parent;
         self
     }
 
@@ -1877,9 +1868,8 @@ impl Supervisor {
     /// The environment a Node of `app` starts with: the App's own, less any
     /// key organism controls (which only a record restored from before its
     /// refusal holds; see `App::restored`), its share
-    /// of the host, and its OTEL service name, the daemon's epoch GC grace and
-    /// its idle eviction, resident-cell cap and request body limit unless the
-    /// App sets them.
+    /// of the host, its OTEL service name, and the legacy request body limit
+    /// unless the App sets it.
     fn node_env(
         &self,
         apps: &BTreeMap<String, Entry>,
@@ -1889,25 +1879,19 @@ impl Supervisor {
         let live: Vec<&App> = live(apps)
             .map(|other| if other.name == app.name { app } else { other })
             .collect();
-        let share = resources::of(&self.budget, &live, app).map_err(anyhow::Error::msg)?;
+        let ceiling =
+            resources::ceiling_mb(&self.budget, &live, app).map_err(anyhow::Error::msg)?;
         let mut env: BTreeMap<String, String> = (app.env.iter())
             .filter(|(key, _)| !celld::controlled_env(key))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         env.entry("OTEL_SERVICE_NAME".to_string())
             .or_insert_with(|| app.name.clone());
-        if let Some(seconds) = self.ltx_retention_seconds {
-            env.entry(celld::LTX_RETENTION_ENV.to_string())
-                .or_insert_with(|| seconds.to_string());
+        if let Some(bytes) = self.max_celld_request_body_bytes {
+            env.entry(celld::MAX_REQUEST_BODY_ENV.to_string())
+                .or_insert_with(|| bytes.to_string());
         }
-        for (key, value) in &self.node_limits {
-            env.entry(key.to_string()).or_insert_with(|| value.clone());
-        }
-        env.insert(celld::MAX_RSS_ENV.to_string(), share.memory_mb.to_string());
-        env.insert(
-            celld::PLACEMENT_WEIGHT_ENV.to_string(),
-            share.placement_weight.to_string(),
-        );
+        env.insert(celld::MAX_RSS_ENV.to_string(), ceiling.to_string());
         Ok(env.into_iter().collect())
     }
 }
@@ -2068,6 +2052,7 @@ impl Entry {
             workerd: None,
             workerd_pending_port: None,
             workerd_committing: false,
+            workerd_roll: None,
             roll: None,
             start_error: None,
             deletion: if record.deleting {
@@ -2166,7 +2151,6 @@ impl Entry {
             previous_owner: self.previous_owner.clone(),
             managed_by: self.managed_by.clone(),
             memory_mb: self.app.memory_mb,
-            placement_weight: self.app.placement_weight,
             env: self.app.env.clone(),
             deleting: self.deletion != Deletion::Live,
             cleanup_error: self.cleanup_error.clone(),
@@ -2196,7 +2180,9 @@ impl Entry {
                     error: node.failure(),
                     restarts: node.restarts,
                     memory_mb: env_setting(&node.env, celld::MAX_RSS_ENV),
-                    placement_weight: env_setting(&node.env, celld::PLACEMENT_WEIGHT_ENV),
+                    placement_weight: None,
+                    exit_reason: None,
+                    cgroup: None,
                     uptime_seconds: node.running().then(|| node.started.elapsed().as_secs()),
                     backoff: node.restart().map(|(at, delay)| BackoffView {
                         delay_ms: delay.as_millis() as u64,
@@ -2212,18 +2198,33 @@ impl Entry {
                         .map(|node| node.view(&self.app.name, self.generation)),
                 )
                 .collect(),
-            roll: self.roll.as_ref().map(|roll| RollView {
-                state: match roll.node {
-                    Some(_) => RollState::Rolling,
-                    None => RollState::Failed,
-                },
-                generation: roll.generation,
-                overcommit_mb: (roll.node.as_ref())
-                    .and(self.node.as_ref())
-                    .filter(|node| node.running())
-                    .and_then(|node| env_setting(&node.env, celld::MAX_RSS_ENV)),
-                error: roll.error.clone(),
-            }),
+            roll: self
+                .workerd_roll
+                .filter(|(generation, _)| *generation > self.generation)
+                .map(|(generation, ceiling)| RollView {
+                    state: RollState::Rolling,
+                    generation,
+                    overcommit_mb: self
+                        .workerd
+                        .as_ref()
+                        .filter(|node| node.running())
+                        .map(|_| ceiling),
+                    error: None,
+                })
+                .or_else(|| {
+                    self.roll.as_ref().map(|roll| RollView {
+                        state: match roll.node {
+                            Some(_) => RollState::Rolling,
+                            None => RollState::Failed,
+                        },
+                        generation: roll.generation,
+                        overcommit_mb: (roll.node.as_ref())
+                            .and(self.node.as_ref())
+                            .filter(|node| node.running())
+                            .and_then(|node| env_setting(&node.env, celld::MAX_RSS_ENV)),
+                        error: roll.error.clone(),
+                    })
+                }),
             // Filled in by `Supervisor::with_service`, which holds them.
             storage_credentials: None,
         }
@@ -2352,7 +2353,7 @@ mod port_tests {
             .find(|first| (0..3 * BLOCK_PORTS).all(|offset| bindable(first + offset)))
             .expect("twelve free consecutive ports");
         let config = crate::config::Config::parse(
-            r#"{"bucket":"test-ports","endpoint":"http://127.0.0.1:1","celld":{"version":"test"},"budget":{"memoryMb":2048,"placementWeight":64}}"#,
+            r#"{"bucket":"test-ports","endpoint":"http://127.0.0.1:1","celld":{"version":"test"},"budget":{"memoryMb":2048}}"#,
         )
         .unwrap();
         let credentials = crate::config::Credentials {
@@ -2515,7 +2516,7 @@ mod cleanup_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let config = crate::config::Config::parse(&format!(
-            r#"{{"bucket":"test-delete","endpoint":"http://{}","celld":{{"version":"test"}},"budget":{{"memoryMb":2048,"placementWeight":64}}}}"#,
+            r#"{{"bucket":"test-delete","endpoint":"http://{}","celld":{{"version":"test"}},"budget":{{"memoryMb":2048}}}}"#,
             listener.local_addr().unwrap()
         ))
         .unwrap();
