@@ -81,9 +81,16 @@ async fn exports_sealed_celld_cells_and_imports_supported_snapshots() {
     fixture(Case::RoundTrip).await;
 }
 
+#[tokio::test]
+#[ignore = "requires pinned celld and SeaweedFS, plus free local migration ports"]
+async fn previews_prune_without_deleting_legacy_objects() {
+    fixture(Case::Prune).await;
+}
+
 #[derive(PartialEq, Eq)]
 enum Case {
     Alarm,
+    Prune,
     QueueState,
     RoundTrip,
     WorkflowPending,
@@ -484,6 +491,14 @@ export default {
         fs::metadata(&export).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    if case == Case::Prune {
+        prune_fixture(&store, &bucket, &export).await;
+        timeout(Duration::from_secs(10), weed.kill())
+            .await
+            .unwrap()
+            .unwrap();
+        return;
+    }
     let manifest_path = export.join("manifest.json");
     assert_eq!(
         fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
@@ -851,6 +866,322 @@ async fn fixture_bucket(root: &Path, bucket: &str) -> celld_ltx::object_store::a
         .with_secret_access_key(SECRET)
         .build()
         .unwrap()
+}
+
+async fn prune_fixture(
+    store: &dyn celld_ltx::object_store::ObjectStore,
+    bucket: &str,
+    export: &Path,
+) {
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(fs::read(export.join("manifest.json")).unwrap())
+    );
+    let mut import = migrate("import", bucket, export, &hash);
+    import.arg("--r2-seaweedfs-single-gateway");
+    succeeded(import).await;
+    for key in [
+        format!("{APP}/unrecognized/keep"),
+        format!("{APP}-other/cells/keep"),
+    ] {
+        store.put(&Key::from(key), "keep".into()).await.unwrap();
+    }
+    let prefix = Key::from(format!("{APP}/cells"));
+    let mut source = store
+        .list(Some(&prefix))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    source.sort_by(|a, b| a.location.cmp(&b.location));
+    let mut objects = Vec::new();
+    for meta in source.into_iter().filter(|meta| {
+        meta.location.as_ref().contains("/ltx/") && meta.location.as_ref().ends_with(".ltx")
+    }) {
+        let object = store.get(&meta.location).await.unwrap();
+        let content_type = object
+            .attributes
+            .get(&Attribute::ContentType)
+            .map(AsRef::<str>::as_ref)
+            .map(str::to_owned);
+        let litestream_timestamp = object
+            .attributes
+            .get(&Attribute::Metadata("litestream-timestamp".into()))
+            .map(AsRef::<str>::as_ref)
+            .map(str::to_owned);
+        let bytes = object.bytes().await.unwrap();
+        write_private(
+            &export.join(format!("prune-{:08}.ltx", objects.len())),
+            &bytes,
+        );
+        objects.push(json!({"key":meta.location.as_ref(),"sha256":format!("{:x}",Sha256::digest(&bytes)),
+            "size":meta.size,"etag":meta.e_tag,"last_modified":meta.last_modified.to_rfc3339(),"content_type":content_type,
+            "litestream_timestamp":litestream_timestamp}));
+    }
+    assert!(!objects.is_empty());
+    let allowlist = serde_json::to_vec(
+        &json!({"format":1,"endpoint":ENDPOINT,"bucket":bucket,"region":"us-east-1","app":APP,
+        "manifest_sha256":hash,"objects":objects}),
+    )
+    .unwrap();
+    write_private(&export.join("prune.json"), &allowlist);
+    let allowlist_hash = format!("{:x}", Sha256::digest(&allowlist));
+    let preview = || {
+        let mut cmd = migrate("prune", bucket, export, &hash);
+        cmd.args(["--allowlist-sha256", &allowlist_hash]);
+        cmd
+    };
+    let inventory = || async {
+        let mut meta = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+        meta.sort_by(|a, b| a.location.cmp(&b.location));
+        meta
+    };
+    let before = inventory().await;
+    let result = output(&mut preview()).await;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report = String::from_utf8(result.stdout).unwrap();
+    let candidates: Vec<String> = report
+        .lines()
+        .filter_map(|line| line.strip_prefix("candidate: "))
+        .map(|key| serde_json::from_str(key).unwrap())
+        .collect();
+    assert_eq!(
+        candidates,
+        objects
+            .iter()
+            .map(|object| object["key"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    );
+    let plan = report
+        .lines()
+        .find_map(|line| line.strip_prefix("plan SHA-256: "))
+        .unwrap();
+    assert_eq!(plan.len(), 64);
+    let confirm = |digest: &str| {
+        let mut cmd = preview();
+        cmd.args(["--stopped-and-sealed", "--confirm", digest]);
+        cmd
+    };
+    let mut missing_attestation = preview();
+    missing_attestation.args(["--confirm", plan]);
+    denied(missing_attestation, "--stopped-and-sealed").await;
+    denied(confirm(&"0".repeat(64)), "confirmation does not match").await;
+    denied(
+        confirm(plan),
+        "no verified generation-conditional single-key DELETE",
+    )
+    .await;
+    assert_eq!(inventory().await, before);
+
+    let mut foreign: Value = serde_json::from_slice(&allowlist).unwrap();
+    foreign["objects"][0]["key"] = json!(candidates[0].replacen(APP, &format!("{APP}-other"), 1));
+    let foreign = serde_json::to_vec(&foreign).unwrap();
+    fs::write(export.join("prune.json"), &foreign).unwrap();
+    denied(confirm(plan), "prune allowlist checksum mismatch").await;
+    let mut outside = migrate("prune", bucket, export, &hash);
+    outside.args([
+        "--allowlist-sha256",
+        &format!("{:x}", Sha256::digest(foreign)),
+    ]);
+    denied(outside, "not canonical celld LTX for this App").await;
+    fs::write(export.join("prune.json"), &allowlist).unwrap();
+
+    let backup = export.join("prune-00000000.ltx");
+    let original = fs::read(&backup).unwrap();
+    let mut corrupt = original.clone();
+    corrupt[0] ^= 1;
+    fs::write(&backup, corrupt).unwrap();
+    denied(confirm(plan), "raw backup checksum mismatch").await;
+    fs::write(&backup, &original).unwrap();
+    assert_eq!(inventory().await, before);
+
+    let registry = Key::from(format!("_organism/apps/{APP}.json"));
+    let stub = store.get(&registry).await.unwrap().bytes().await.unwrap();
+    let mut rival: Value = serde_json::from_slice(&stub).unwrap();
+    rival["created"] = json!(999_999_999);
+    store
+        .put(&registry, serde_json::to_vec(&rival).unwrap().into())
+        .await
+        .unwrap();
+    denied(confirm(plan), "live Registry record conflicts").await;
+    store.put(&registry, stub.into()).await.unwrap();
+
+    let key = Key::parse(&candidates[0]).unwrap();
+    let unrelated = Key::parse(candidates[0].replace("/e1/", "/e999999999/")).unwrap();
+    assert_ne!(key, unrelated);
+    store
+        .put_opts(
+            &unrelated,
+            "unexplained synthetic replica".into(),
+            celld_ltx::object_store::PutMode::Create.into(),
+        )
+        .await
+        .unwrap();
+    let with_extra = inventory().await;
+    denied(confirm(plan), "unexplained legacy LTX key").await;
+    assert_eq!(inventory().await, with_extra);
+    store.delete(&unrelated).await.unwrap(); // Fixture-only sentinel; exact bytes above.
+
+    prune_delete_probe(store, bucket, &key, original, preview(), confirm(plan)).await;
+    succeeded(migrate("verify", bucket, export, &hash)).await;
+    let after = inventory().await;
+    assert_eq!(
+        before
+            .iter()
+            .filter(|meta| meta.location != key && meta.location != registry)
+            .collect::<Vec<_>>(),
+        after
+            .iter()
+            .filter(|meta| meta.location != key && meta.location != registry)
+            .collect::<Vec<_>>()
+    );
+}
+
+async fn prune_delete_probe(
+    store: &dyn celld_ltx::object_store::ObjectStore,
+    bucket: &str,
+    key: &Key,
+    recovery: Vec<u8>,
+    preview: Command,
+    confirm: Command,
+) {
+    use celld_ltx::object_store::{PutMode, PutOptions, UpdateVersion};
+
+    let object = store.get(key).await.unwrap();
+    let original_etag = object.meta.e_tag.clone().unwrap();
+    let original_attributes = object.attributes.clone();
+    assert_eq!(object.bytes().await.unwrap(), recovery);
+    let changed = b"synthetic different-body replacement";
+    let written = store
+        .put_opts(
+            key,
+            changed.as_slice().into(),
+            PutMode::Update(UpdateVersion {
+                e_tag: Some(original_etag.clone()),
+                version: None,
+            })
+            .into(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(written.e_tag.as_deref(), Some(original_etag.as_str()));
+    let delete = |etag: &str| {
+        let mut cmd = command("curl");
+        cmd.args([
+            "--silent",
+            "--show-error",
+            "--noproxy",
+            "*",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+            "--request",
+            "DELETE",
+            "--aws-sigv4",
+            "aws:amz:us-east-1:s3",
+            "--user",
+            &format!("{ACCESS}:{SECRET}"),
+            "--header",
+            &format!("If-Match: {etag}"),
+            &format!("{ENDPOINT}/{bucket}/{}", key.as_ref().replace(':', "%3A")),
+        ]);
+        cmd
+    };
+    let response = output(&mut delete(&original_etag)).await;
+    assert_eq!(response.stdout, b"412", "{response:?}");
+    assert_eq!(
+        store.get(key).await.unwrap().bytes().await.unwrap(),
+        changed.as_slice()
+    );
+    denied(confirm, "legacy LTX source metadata drift").await;
+
+    let mut replacement = original_attributes.clone();
+    replacement.insert(
+        Attribute::Metadata("fixture-replacement".into()),
+        "same ETag, new metadata".into(),
+    );
+    let written = store
+        .put_opts(
+            key,
+            recovery.clone().into(),
+            PutOptions {
+                mode: PutMode::Update(UpdateVersion {
+                    e_tag: written.e_tag,
+                    version: None,
+                }),
+                attributes: replacement,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let object = store.get(key).await.unwrap();
+    assert_eq!(written.e_tag.as_deref(), Some(original_etag.as_str()));
+    assert_eq!(
+        object
+            .attributes
+            .get(&Attribute::Metadata("fixture-replacement".into()))
+            .unwrap()
+            .as_ref(),
+        "same ETag, new metadata"
+    );
+    assert_eq!(object.bytes().await.unwrap(), recovery);
+
+    // Deliberately exercise the unsafe backend behavior on this one synthetic
+    // key. Both the payload and the replacement metadata are recoverable above.
+    let response = output(&mut delete(&original_etag)).await;
+    assert_eq!(response.stdout, b"204", "{response:?}");
+    assert!(matches!(
+        store.head(key).await,
+        Err(celld_ltx::object_store::Error::NotFound { .. })
+    ));
+    println!(
+        "SeaweedFS: stale different ETag returned 412; stale same-ETag replacement returned 204 and was deleted"
+    );
+    let before = store.list(None).try_collect::<Vec<_>>().await.unwrap();
+    denied(
+        preview,
+        "partial legacy LTX inventory; missing checked keys",
+    )
+    .await;
+    assert_eq!(
+        store.list(None).try_collect::<Vec<_>>().await.unwrap(),
+        before
+    );
+    store
+        .put_opts(
+            key,
+            recovery.clone().into(),
+            PutOptions {
+                mode: PutMode::Create,
+                attributes: original_attributes.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let restored = store.get(key).await.unwrap();
+    assert_eq!(restored.meta.e_tag.as_deref(), Some(original_etag.as_str()));
+    assert_eq!(restored.attributes, original_attributes);
+    assert_eq!(restored.bytes().await.unwrap(), recovery);
+    println!("recovered the test key with exact raw bytes and object attributes");
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
 }
 
 async fn registry_cas(

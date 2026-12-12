@@ -6,6 +6,7 @@ mod kv;
 #[path = "../../../src/lease.rs"]
 mod lease;
 
+mod prune;
 mod queue;
 mod r2;
 mod registry;
@@ -52,6 +53,13 @@ enum Command {
     },
     /// Read back offline data and the Registry handoff without writing.
     Verify(import::Input),
+    /// Preview backed-up legacy LTX keys; applying is unsupported.
+    Prune {
+        #[command(flatten)]
+        input: import::Input,
+        #[command(flatten)]
+        prune: prune::Input,
+    },
     /// Preview restoring the legacy Registry of a never-deployed App.
     Rollback {
         #[command(flatten)]
@@ -95,6 +103,7 @@ async fn main() -> std::process::ExitCode {
             lease_ttl_seconds,
         } => migrate(input, import::Operation::Import(lease_ttl_seconds)).await,
         Command::Verify(input) => migrate(input, import::Operation::Verify).await,
+        Command::Prune { input, prune } => migrate(input, import::Operation::Prune(prune)).await,
         Command::Rollback {
             input,
             confirm,

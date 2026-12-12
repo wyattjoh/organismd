@@ -238,17 +238,59 @@ recovering after activation require a separate operational decision. Retain
 the Export, backup and both layouts. The restored record is not an accepted
 predecessor for re-importing the original Export.
 
-Prune is not implemented: the Export has logical replica images and an R2
-inventory, not a restorable, exact raw legacy object inventory and archive.
-Do not substitute a recursive Prefix delete, which can remove workerd or
-unrelated objects as well as the only copy of legacy data.
+## Offline prune preview (no apply)
 
-## Disposable fixture
+`prune` takes the same arguments as `verify`, plus `--allowlist-sha256`.
+It reports exact celld LTX segment keys only. Keep organismd, both runtimes,
+and direct writers stopped and the celld logs sealed. The preview checks
+expired celld Node leases, the destination data, the exact idle Registry
+stub, and the original Registry backup authenticated by the Export. It does
+not cover an App after its first workerd Commit. The preview takes no Bucket
+lease and issues no Bucket writes.
+
+The Export alone is not a raw archive. Before previewing, retain a separately
+reviewed capture of the exact source and originals from the stopped App,
+bound to that Export. Do not use a fresh LIST of an already changed or
+partially removed layout to replace the capture. Put these files in the
+private Export directory as singly linked 0600 regular files:
+
+- `prune.json`: format `1`, with `endpoint`, `bucket`, `region`, `app`,
+  `manifest_sha256` (the pinned Export manifest SHA-256), and `objects`.
+  `objects` lists **all** canonical legacy `<app>/cells/<cell>/ltx/e<epoch>/<level>/<file>.ltx`
+  keys, including historical segments. Each entry has `key`, `sha256` (of
+  the raw body), `size` (bytes), `etag` (including quotes), `last_modified`
+  (RFC 3339, UTC `+00:00`), and `content_type` and `litestream_timestamp`
+  (strings or null). Pin the exact allowlist bytes independently and pass
+  their SHA-256 as `--allowlist-sha256`.
+- `prune-00000000.ltx`, `prune-00000001.ltx`, …: exact raw bodies in allowlist
+  order. The preview matches both backup and live bytes to the approved hash
+  and checks the live ETag, timestamp, version, size and supported metadata.
+  Only ordinary unversioned objects with a single-part-shaped ETag and
+  Standard storage are supported. Preserve `Content-Type` and the
+  `litestream-timestamp` user metadata when restoring; tags, ACLs and other
+  provider-specific state are outside this preview's recovery scope.
+
+A successful preview prints the exact keys and the plan SHA-256. A missing
+checked key is reported as a partial inventory, not skipped or treated as a
+completed prune. Preserve the originals and investigate; no new plan is
+issued for the remaining keys. The preview does not authorize deleting Node
+leases/logs, ownership or retirement records, legacy KV or R2, deploy data,
+Artifacts, backups, workerd objects, or unrelated keys.
+
+`--confirm <plan SHA-256> --stopped-and-sealed` rechecks the same plan but
+**always refuses to apply**, even when confirmation matches. SeaweedFS 4.53
+single-key `If-Match` rejected a changed ETag on the disposable test gateway
+but deleted a replacement with the same body ETag and new metadata. The
+Bucket lease is cooperative and cannot make that request generation-
+conditional or fence a request already delivered to storage. Do not use a
+manual DELETE, recursive Prefix removal, or batch delete as a fallback.
+
+## Disposable fixtures
 
 With `capnp`, pinned celld v0.6.3, workerd 1.20261117.1 and SeaweedFS on `PATH`, run:
 
 ```sh
-cargo test --locked --manifest-path tools/organism-migrate/Cargo.toml --test export -- --ignored
+cargo test --locked --manifest-path tools/organism-migrate/Cargo.toml --test export -- --ignored --test-threads=1
 ```
 
 `ORGANISM_MIGRATE_TEST_CELLD`, `ORGANISM_MIGRATE_TEST_WORKERD`, and
@@ -258,4 +300,7 @@ binary to also verify that the daemon reads the migrated App as idle (this
 check needs the pinned celld and workerd on `PATH`). The test creates its own
 loopback SeaweedFS and celld and workerd Nodes, uses synthetic credentials
 and private scratch directories, and refuses to start on occupied ports. It
-does not connect to an existing S3 service.
+does not connect to an existing S3 service. The prune fixture uses `curl`
+with SigV4 support to exercise the backend on one synthetic key, restores
+that key from checked raw bytes and metadata, and verifies the migrated App
+again. The CLI itself never sends a DELETE.

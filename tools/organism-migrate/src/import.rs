@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::bucket::{self, Bucket};
 use crate::export::{self, Manifest};
-use crate::{database, kv, lease, queue, r2, registry, snapshot, workflow};
+use crate::{database, kv, lease, prune, queue, r2, registry, snapshot, workflow};
 
 pub(crate) const ALARM_PREFIX: &str = "/v1/alarms/organism-migrate/";
 
@@ -114,10 +114,10 @@ impl Owner {
     }
 }
 
-#[derive(Clone, Copy)]
 pub enum Operation {
     Import(u64),
     Verify,
+    Prune(prune::Input),
     Rollback(Option<u64>),
 }
 
@@ -201,6 +201,35 @@ pub async fn run(input: Input, operation: Operation) -> Result<()> {
             "workerd R2 multipart state is present; rollback refused"
         );
     }
+    let prune = if let Operation::Prune(args) = &operation {
+        let anchors = registry.prune_anchors()?;
+        let receipts = Key::from(format!("{}/r2-multipart", input.app));
+        ensure!(
+            !source.keys().any(|key| key.prefix_matches(&receipts)),
+            "workerd R2 multipart state is present; prune refused"
+        );
+        let scope = prune::Scope {
+            endpoint: &input.endpoint,
+            bucket: &input.bucket,
+            region: &input.region,
+            app: &input.app,
+            manifest_sha256: &input.manifest_sha256,
+        };
+        Some(
+            prune::Plan::load(
+                args,
+                scope,
+                anchors,
+                &scripts,
+                &dir,
+                store.as_ref(),
+                &source,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let r2_prefix = r2::source_prefix(&input.app);
     let source_r2 = manifest.r2_objects.as_deref().unwrap_or_default();
     let has_r2 = !source_r2.is_empty()
@@ -433,7 +462,7 @@ pub async fn run(input: Input, operation: Operation) -> Result<()> {
     registry.check(store.as_ref()).await?;
 
     let lease_ttl = match operation {
-        Operation::Verify => None,
+        Operation::Verify | Operation::Prune(_) => None,
         Operation::Import(ttl) => Some(ttl),
         Operation::Rollback(ttl) => ttl,
     };
@@ -446,9 +475,17 @@ pub async fn run(input: Input, operation: Operation) -> Result<()> {
                 "legacy R2 inventory checksum changed"
             );
             let rollback = matches!(operation, Operation::Rollback(_));
-            export::check_source(store.as_ref(), &input.app, &source, rollback).await?;
+            export::check_source(
+                store.as_ref(),
+                &input.app,
+                &source,
+                rollback || prune.is_some(),
+            )
+            .await?;
             registry.check(store.as_ref()).await?;
-            if rollback {
+            if let (Operation::Prune(args), Some(plan)) = (&operation, prune) {
+                plan.report(args)?;
+            } else if rollback {
                 registry.report_rollback_preview();
             } else {
                 ensure!(
@@ -528,7 +565,7 @@ fn private(meta: &Metadata, mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn export_file(dir: &File, name: &str) -> Result<File> {
+pub(crate) fn export_file(dir: &File, name: &str) -> Result<File> {
     let fd = openat(
         dir,
         name,

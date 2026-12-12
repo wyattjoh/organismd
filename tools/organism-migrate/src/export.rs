@@ -448,25 +448,7 @@ pub(crate) async fn epochs<'a>(
             retired.insert(cell.to_owned(), mark.retired_below);
             continue;
         }
-        let parts = payload.split('/').collect::<Vec<_>>();
-        let ["ltx", epoch, level, name] = parts.as_slice() else {
-            bail!("unexpected celld cell storage key")
-        };
-        let epoch_number = epoch
-            .strip_prefix('e')
-            .and_then(|str| str.parse::<u64>().ok())
-            .filter(|n| *n > 0 && format!("e{n}") == *epoch)
-            .context("invalid celld cell epoch")?;
-        let level = i32::from_str_radix(level, 16)
-            .ok()
-            .filter(|n| (0..=replica::SNAPSHOT_LEVEL).contains(n) && format!("{n:04x}") == *level)
-            .context("invalid celld LTX level")?;
-        let (min, max) = celld_ltx::ltx::parse_filename(name)
-            .ok()
-            .filter(|(min, max)| {
-                *min > TXID(0) && min <= max && celld_ltx::ltx::format_filename(*min, *max) == *name
-            })
-            .context("invalid celld LTX filename")?;
+        let (epoch_number, level, min, max) = ltx_coordinates(payload)?;
         cells
             .entry(cell.to_owned())
             .or_default()
@@ -496,6 +478,37 @@ pub(crate) async fn epochs<'a>(
             (cell, (epoch, epochs))
         })
         .collect())
+}
+
+fn ltx_coordinates(payload: &str) -> Result<(u64, i32, TXID, TXID)> {
+    let parts = payload.split('/').collect::<Vec<_>>();
+    let ["ltx", epoch, level, name] = parts.as_slice() else {
+        bail!("unexpected celld cell storage key")
+    };
+    let epoch = epoch
+        .strip_prefix('e')
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0 && format!("e{n}") == *epoch)
+        .context("invalid celld cell epoch")?;
+    let level = i32::from_str_radix(level, 16)
+        .ok()
+        .filter(|n| (0..=replica::SNAPSHOT_LEVEL).contains(n) && format!("{n:04x}") == *level)
+        .context("invalid celld LTX level")?;
+    let (min, max) = celld_ltx::ltx::parse_filename(name)
+        .ok()
+        .filter(|(min, max)| {
+            *min > TXID(0) && min <= max && celld_ltx::ltx::format_filename(*min, *max) == *name
+        })
+        .context("invalid celld LTX filename")?;
+    Ok((epoch, level, min, max))
+}
+
+pub(crate) fn legacy_ltx_key(key: &Key, app: &str) -> bool {
+    key.as_ref()
+        .strip_prefix(app)
+        .and_then(|suffix| suffix.strip_prefix("/cells/"))
+        .and_then(|suffix| suffix.split_once('/'))
+        .is_some_and(|(cell, payload)| cell.contains(':') && ltx_coordinates(payload).is_ok())
 }
 
 pub(crate) async fn restore<'a>(

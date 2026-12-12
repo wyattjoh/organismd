@@ -373,6 +373,34 @@ impl Plan {
         Ok(())
     }
 
+    pub fn prune_anchors(&self) -> Result<(String, &str, &str)> {
+        let backup = self
+            .backup
+            .as_ref()
+            .context("legacy Registry backup is missing")?;
+        ensure!(
+            self.published(),
+            "prune requires the exact idle workerd Registry stub"
+        );
+        ensure!(
+            self.active.version.version.is_none() && backup.version.version.is_none(),
+            "prune preview requires unversioned Registry objects"
+        );
+        Ok((
+            digest(&self.active.bytes),
+            self.active
+                .version
+                .e_tag
+                .as_deref()
+                .context("idle Registry stub has no ETag")?,
+            backup
+                .version
+                .e_tag
+                .as_deref()
+                .context("legacy Registry backup has no ETag")?,
+        ))
+    }
+
     pub fn report_rollback_preview(&self) {
         if self.published() {
             println!(
