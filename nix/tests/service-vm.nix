@@ -119,7 +119,6 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import json
     import shlex
-    import urllib.parse
     import time
 
     start_all()
@@ -329,6 +328,8 @@ pkgs.testers.runNixOSTest {
             apps[name] = app
 
     def probe(target):
+        import urllib.parse
+
         url = "http://127.0.0.1:" + str(apps["alpha"]["port"]) + "/?url=" + urllib.parse.quote(target, safe="")
         return machine.succeed("curl --fail --silent --max-time 15 " + shlex.quote(url), timeout=20)
 
