@@ -168,6 +168,11 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
         command
             .env("ORGANISM_TEST_TAILSCALE_API", &tailscale_api.url)
             .env("ORGANISM_TEST_TAILSCALE_TOKEN", ACCESS_TOKEN)
+            // Where fake tailscaled announces its loopback Serve listener.
+            .env(
+                "ORGANISM_TEST_TAILSCALE_PROXY",
+                daemon.data_dir.join("tailscale/fake-proxy.json"),
+            )
             // Where organismd writes Pingap's config, so a stack test can
             // read the public routes it keeps.
             .env(

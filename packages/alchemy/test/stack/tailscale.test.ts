@@ -6,7 +6,6 @@ import {
   attributes,
   expectSuccess,
   fetchApp,
-  fetchHost,
   pollUntil,
   putTailscaleService,
   stack,
@@ -68,8 +67,30 @@ describe("a Worker's service tags", () => {
     expect(node).toMatchObject({ healthy: true });
     expect(node.generation).toBeGreaterThan(generation);
     generation = node.generation;
-    // The Stack harness uses fake tailscaled; reach Serve's Node with the Service Host.
-    expect(await fetchHost(name, hostname)).toEqual({ status: 200, body: "hello" });
+    const proxy = process.env.ORGANISM_TEST_TAILSCALE_PROXY;
+    if (!proxy) throw new Error("the Stack harness must supply the fake Serve listener");
+    const { port } = await Bun.file(proxy).json();
+    const expected = { status: 200, body: "hello", target: `http://127.0.0.1:${app.port}` };
+    expect(
+      await pollUntil(
+        async () => {
+          const response = await fetch(`http://127.0.0.1:${port}/`, {
+            headers: { host: hostname },
+            signal: AbortSignal.timeout(2_000),
+          });
+          return {
+            status: response.status,
+            body: await response.text(),
+            target: response.headers.get("Fake-Serve-Proxy"),
+          };
+        },
+        (seen) =>
+          seen.status === expected.status &&
+          seen.body === expected.body &&
+          seen.target === expected.target,
+        { timeoutMs: 15_000, intervalMs: 250 },
+      ),
+    ).toEqual(expected);
   };
 
   test(
