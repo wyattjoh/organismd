@@ -12,8 +12,8 @@ use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record, Runtime};
 use crate::supervisor::{Placement, check_incarnation, not_found, remove_dir};
 use crate::workerd::config::{
-    AppConfigInput, ClusterSettings, SocketBindings, WorkerInput, encode_preflighted_app_config,
-    preflight_class_update, restore_class_plan,
+    AppConfigInput, ClusterSettings, R2Store, SocketBindings, WorkerInput,
+    encode_preflighted_app_config, preflight_class_update, restore_class_plan,
 };
 use crate::workerd::launcher::{
     CredentialsFile, Instance, InstanceSockets, InstanceSpec, SocketNames,
@@ -117,16 +117,14 @@ impl Supervisor {
             )));
         }
         for (script, artifact) in scripts.iter().zip(&artifacts) {
-            for field in ["containers", "r2_buckets"] {
-                if artifact
-                    .config
-                    .get(field)
-                    .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-                {
-                    return Err(Error::Invalid(format!(
-                        "Worker {script}: workerd does not support config.{field}"
-                    )));
-                }
+            if artifact
+                .config
+                .get("containers")
+                .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(Error::Invalid(format!(
+                    "Worker {script}: workerd does not support config.containers"
+                )));
             }
             if !artifact.d1_migrations.is_empty() {
                 return Err(Error::Invalid(format!(
@@ -175,19 +173,25 @@ impl Supervisor {
         let base = crate::lease::guard(fence, self.node_base(app, record.created))
             .await
             .map_err(Error::Internal)?;
-        let credentials = self
-            .app_credentials(app)
-            .and_then(|credentials| {
-                CredentialsFile::new(
-                    &data_dir,
-                    &credentials.access_key_id,
-                    &credentials.secret_access_key,
-                    credentials.session_token.as_deref(),
-                )
-            })
-            .map_err(Error::Internal)?;
+        let app_credentials = self.app_credentials(app).map_err(Error::Internal)?;
+        let credentials = CredentialsFile::new(
+            &data_dir,
+            &app_credentials.access_key_id,
+            &app_credentials.secret_access_key,
+            app_credentials.session_token.as_deref(),
+        )
+        .map_err(Error::Internal)?;
         let (endpoint, region) = self.celld.storage_location();
-        let bucket = format!("s3://{}", self.fleet_bucket(app));
+        let fleet = self.fleet_bucket(app);
+        let bucket = format!("s3://{fleet}");
+        let (store_bucket, _) = fleet.split_once('/').expect("Fleet has an App Prefix");
+        let r2_store = R2Store {
+            endpoint: endpoint.map(str::to_owned),
+            bucket: store_bucket.to_owned(),
+            prefix: app.clone(),
+            region: region.to_owned(),
+            credentials: app_credentials,
+        };
         let mut bucket_options = vec![
             format!("aws_region={region}"),
             format!("aws_credentials_file={}", credentials.path().display()),
@@ -216,6 +220,7 @@ impl Supervisor {
                 bucket_options,
                 key: token::hex(&token::random::<32>().map_err(Error::Internal)?),
                 storage_root: data_dir.clone(),
+                r2_store: Some(r2_store),
             },
             class_plan,
         )

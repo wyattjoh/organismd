@@ -17,6 +17,8 @@ Run `cargo test --test workerd_activation` against the harness SeaweedFS service
 cargo test --test alchemy_stacks -- --nocapture # stream stack-test progress against a real organismd
 ```
 
+`cargo test --test workerd_r2` commits an App using SeaweedFS `prefix` credentials and exercises the R2 protocol across the public App binding, including a missing-object 404, raw keys, conditional and ranged access, listings, batch delete, and multipart. Use an isolated store; never use a production R2 endpoint for this test.
+
 ## Integration tests
 
 Integration tests live in `tests/` and share the harness in `tests/harness/`. `Harness::daemon_with` starts a real organismd daemon with the selected `sandbox.mode`. The harness does not choose or serialize `limits.mode`; the host or CI container retains its existing resource policy. The Linux-only fixture `generated_app_config_runs_worker_durable_objects_and_bundled_services` in `src/workerd/launcher.rs` uses the production App Config generator and real launcher, workerd binary, and SeaweedFS. Both `devenv test` and the required `rust-1` CI shard call `run_workerd_fixture` from `.forgejo/scripts/test-shard.sh` before any legacy App binary, and fail unless exactly one test passes. The fixture covers named sockets, bundled services and Durable Object state across an empty-disk restart; `workerd_activation` separately covers the real App API.

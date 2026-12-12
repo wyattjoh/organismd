@@ -8,6 +8,9 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 mod classes;
+mod r2;
+
+pub(crate) use self::r2::R2Store;
 
 pub(crate) use self::classes::{ClassPlan, preflight_class_update, restore_class_plan};
 use crate::app_config::{ClassId, ClassKeys};
@@ -57,6 +60,7 @@ pub struct ClusterSettings {
     pub key: String,
     /// Per-Instance writable workerd storage root for generated disk services.
     pub storage_root: PathBuf,
+    pub(crate) r2_store: Option<R2Store>,
 }
 
 impl Default for ClusterSettings {
@@ -66,6 +70,7 @@ impl Default for ClusterSettings {
             bucket_options: Vec::new(),
             key: "test-cluster-key-that-is-at-least-32-bytes".into(),
             storage_root: "/var/lib/organism/shop".into(),
+            r2_store: None,
         }
     }
 }
@@ -159,6 +164,13 @@ fn encode_config(
         .filter(|worker| worker.artifact.config.contains_key("assets"))
         .count();
     let bundled_service_count = bundle_plan.service_count();
+    let r2_service_count = r2::service_count(workers)?;
+    if [&sockets.public_service, &sockets.operator_service]
+        .iter()
+        .any(|name| r2::private_service(name))
+    {
+        return Err("R2 infrastructure cannot be a socket target".into());
+    }
     let durable_object_storage_count = usize::from(workers.iter().any(|worker| {
         worker.artifact.module.is_some()
             && durable_object_bindings(worker.artifact).is_ok_and(|bindings| {
@@ -170,7 +182,8 @@ fn encode_config(
     let total_services = worker_service_count
         + asset_service_count
         + bundled_service_count
-        + durable_object_storage_count;
+        + durable_object_storage_count
+        + r2_service_count;
     let mut config_services = config.reborrow().init_services(total_services as u32);
     let mut names = BTreeSet::new();
     for worker in workers {
@@ -255,6 +268,7 @@ fn encode_config(
             "queues.producers",
         )?;
         let workflows = array(config.get("workflows"), "workflows")?;
+        let r2_buckets = r2::bindings(worker)?;
         let binding_count = vars.len()
             + service_bindings.len()
             + worker_loaders.len()
@@ -263,7 +277,8 @@ fn encode_config(
             + kv_namespaces.len()
             + d1_databases.len()
             + queue_producers.len()
-            + workflows.len();
+            + workflows.len()
+            + r2_buckets.len();
         let mut bindings = target.reborrow().init_bindings(binding_count as u32);
         for (index, (name, value)) in vars.iter().enumerate() {
             let mut binding = bindings.reborrow().get(index as u32);
@@ -320,6 +335,9 @@ fn encode_config(
                 .get("service")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "services[].service must be a string".to_string())?;
+            if r2::private_service(service_name) {
+                return Err("R2 infrastructure cannot be an App service binding target".into());
+            }
             let mut binding = bindings.reborrow().get(binding_index as u32);
             binding.set_name(binding_name);
             let mut designator = binding.init_service();
@@ -351,7 +369,7 @@ fn encode_config(
             designator.set_entrypoint("AssetWorker");
             binding_index += 1;
         }
-        write_bundled_bindings(
+        let r2_index = write_bundled_bindings(
             &mut bindings,
             binding_index,
             kv_namespaces,
@@ -359,6 +377,9 @@ fn encode_config(
             queue_producers,
             workflows,
         )?;
+        for (index, bucket) in r2_buckets.iter().enumerate() {
+            r2::write_binding(bindings.reborrow().get((r2_index + index) as u32), bucket)?;
+        }
         if !workflows.is_empty() {
             write_workflows_engine(&mut target, workflows)?;
         }
@@ -463,6 +484,17 @@ fn encode_config(
             DO_STORAGE_SERVICE.into(),
             &path,
         );
+    }
+    if r2_service_count > 0 {
+        r2::write_services(
+            &mut config_services,
+            total_services - r2_service_count,
+            cluster
+                .r2_store
+                .as_ref()
+                .ok_or("R2 bindings require App storage settings")?,
+            redact_secrets,
+        )?;
     }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
@@ -1480,6 +1512,9 @@ fn validate_binding_names(artifact: &Artifact) -> Result<(), String> {
     for binding in array(artifact.config.get("workflows"), "workflows")? {
         insert_binding_name(&mut names, binding, "workflows")?;
     }
+    for binding in array(artifact.config.get("r2_buckets"), "r2_buckets")? {
+        insert_binding_name(&mut names, binding, "r2_buckets")?;
+    }
     if let Some(name) = asset_binding(artifact)?
         && !names.insert(name)
     {
@@ -2154,6 +2189,7 @@ mod tests {
                 "aws_region=auto".into(),
             ],
             key: "first-secret-cluster-key-long-enough".into(),
+            r2_store: None,
         };
         let two_cluster = ClusterSettings {
             storage_root: PathBuf::from("/another-instance/apps/shop"),
@@ -2163,6 +2199,7 @@ mod tests {
                 "aws_credentials_file=/var/run/two".into(),
             ],
             key: "second-secret-cluster-key-long-enough".into(),
+            r2_store: None,
         };
         let one = encode_app_config_with_runtime(&input, &sockets, &one_cluster).unwrap();
         let two = encode_app_config_with_runtime(&input, &sockets, &two_cluster).unwrap();
