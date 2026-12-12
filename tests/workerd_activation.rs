@@ -980,13 +980,17 @@ fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object(
     assert!(result["error"].as_str().unwrap().contains("does not match"));
     assert_eq!(bucket.get(key).unwrap(), original);
     assert!(process_alive(pid));
-    proxy.hold_first_matching(&format!("PUT /{}/{key}", bucket.name));
-    thread::scope(|scope| {
+    // SeaweedFS has stored the Roll, but the daemon has not acknowledged it yet.
+    proxy.hold_first_response_matching(&format!("PUT /{}/{key}", bucket.name));
+    let pending_record = thread::scope(|scope| {
         let roll = scope.spawn(|| daemon.request("POST", "/apps/shop/commit", Some(commit)));
-        wait_until("the Roll Registry PUT", Duration::from_secs(12), || {
-            proxy.holding().then_some(())
+        wait_until("the Roll Registry ACK", Duration::from_secs(12), || {
+            proxy.holding_response().then_some(())
         });
-        assert_eq!(bucket.get(key).unwrap(), original);
+        let pending_record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+        assert_eq!(pending_record["generation"], 1);
+        assert_eq!(pending_record["port"], port + 2);
+        assert_eq!(pending_record["artifact"], default);
         assert!(process_alive(pid));
         let pending = pingap_routes(&daemon.data_dir);
         assert_eq!(pending.get("old.example.test"), Some(&old_addr));
@@ -996,13 +1000,14 @@ fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object(
         let candidate_catalog = fetch(&new_addr, "new.example.test");
         // Only the old Instance owns this object. This call crosses the peer socket.
         let through_candidate = http_get(&new_addr, "/count?name=a");
-        proxy.forward_held();
+        proxy.forward_held_response();
         let (status, result) = roll.join().unwrap();
         assert_eq!(status, 200, "{result}\n{}", daemon.logs());
         assert_eq!(result["artifact"], default);
         assert_eq!(still_old, (200, "old catalog".into()));
         assert_eq!(candidate_catalog, (200, "new catalog".into()));
         assert_eq!(through_candidate, (200, "2".into()));
+        pending_record
     });
     assert!(!process_alive(pid));
     let routes = pingap_routes(&daemon.data_dir);
@@ -1010,10 +1015,8 @@ fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object(
     assert!(!routes.contains_key("old.example.test"));
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
-    assert_eq!(record["generation"], 1);
-    assert_eq!(record["port"], port + 2);
+    assert_eq!(record, pending_record);
     assert_eq!(app["port"], record["port"]);
-    assert_eq!(record["artifact"], default);
     assert_eq!(app["artifact"], default);
     assert_eq!(
         fetch(&routes["new.example.test"], "new.example.test"),
