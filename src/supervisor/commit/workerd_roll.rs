@@ -16,6 +16,7 @@ use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::state::{self, Claim};
 use crate::supervisor::workerd_instance::WorkerdInstance;
+use crate::supervisor::{Deletion, resources};
 use crate::workerd::config::{
     ClassPlan, WorkerInput, preflight_class_roll, preflight_class_update, restore_class_plan,
 };
@@ -75,7 +76,7 @@ impl Supervisor {
         let changes_settings = settings.is_some();
         if let Some(settings) = settings {
             let (app, warnings) = settings.applied(&fallback.app).map_err(Error::Invalid)?;
-            self.check_budget(&self.apps.lock().unwrap(), &app)?;
+            self.check_commit_budget(&app)?;
             app::log_warnings(&warnings);
             next.app = app;
         }
@@ -230,7 +231,7 @@ impl Supervisor {
                     // Other Apps could change the budget during readiness or D1
                     // handoff. Hold it stable only from settlement through install.
                     settings_guard = Some(self.app_settings.lock().await);
-                    self.check_budget(&self.apps.lock().unwrap(), &record.app)?;
+                    self.check_commit_budget(&record.app)?;
                 }
                 claimed().await?;
                 self.live_entry(name, |_| self.refuse_while_closing())??;
@@ -342,6 +343,21 @@ impl Supervisor {
             }
         }
         result
+    }
+
+    /// Don't spend the share of an App whose DELETE is in flight. It can
+    /// return to Live without taking `app_settings` if the tombstone is
+    /// refused. Pending means a durable tombstone and completed drain.
+    fn check_commit_budget(&self, app: &App) -> Result<(), Error> {
+        let apps = self.apps.lock().unwrap();
+        let mut charged: Vec<_> = apps
+            .values()
+            .filter(|entry| entry.app.name != app.name && entry.deletion != Deletion::Pending)
+            .map(|entry| &entry.app)
+            .collect();
+        charged.push(app);
+        resources::check(&self.budget, &charged)
+            .map_err(|error| Error::Conflict(format!("App {}: {error}", app.name)))
     }
 
     async fn await_workerd_ingress(&self, name: &str, port: u16) {

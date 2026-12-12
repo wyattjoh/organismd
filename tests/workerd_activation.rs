@@ -1761,6 +1761,73 @@ fn mixed_roll_rechecks_budget_after_another_apps_patch() {
 }
 
 #[test]
+fn mixed_roll_cannot_spend_memory_from_a_delete_that_can_still_be_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            budget_memory_mb: Some(2048),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app_with(json!({ "name": "shop", "memoryMb": 512 }));
+    daemon.commit_artifact("shop", greeter("old"));
+    daemon.create_app_with(json!({ "name": "neighbor", "memoryMb": 1024 }));
+    let id = daemon.stage(greeter("new"));
+    let mut commit = only_worker("shop", &id);
+    commit["settings"] = json!({ "memoryMb": 1536 });
+    let key = "_organism/apps/shop.json";
+    let before = bucket.get(key).unwrap();
+    let lease_path = "/state/stacks/neighbor/stages/test/lease";
+    let (status, lease) = daemon.request("POST", lease_path, Some(json!({ "ttlSeconds": 60 })));
+    assert_eq!(status, 201, "{lease}");
+    let headers = [
+        ("Organism-Stack-Lease", lease["token"].as_str().unwrap()),
+        ("Organism-Stack", "neighbor"),
+        ("Organism-Stage", "test"),
+    ];
+    proxy.hold_first_matching(&format!(
+        "PUT /{}/_organism/apps/neighbor.json",
+        bucket.name
+    ));
+    let (status, error) = thread::scope(|scope| {
+        let deleting =
+            scope.spawn(|| daemon.request_with("DELETE", "/apps/neighbor", &headers, None));
+        wait_until(
+            "the neighbor's DELETE tombstone PUT",
+            Duration::from_secs(12),
+            || proxy.holding().then_some(()),
+        );
+        let result = daemon.request("POST", "/apps/shop/commit", Some(commit));
+        let released = daemon.request_with("DELETE", lease_path, &headers, None);
+        let (status, error) = deleting.join().unwrap();
+        proxy.release_held();
+        assert_eq!(released.0, 204, "{released:?}");
+        assert_eq!(status, 409, "{error}");
+        result
+    });
+    let (_, neighbor) = daemon.request("GET", "/apps/neighbor", None);
+    assert_eq!(neighbor["deleting"], false, "{neighbor}");
+    assert_eq!(neighbor["memoryMb"], 1024, "{neighbor}");
+    assert_eq!(status, 409, "{error}");
+    assert!(
+        error["error"].as_str().unwrap().contains("host budget"),
+        "{error}"
+    );
+    assert_eq!(bucket.get(key).unwrap(), before);
+    let (_, shop) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(shop["memoryMb"], 512);
+    let port = shop["port"].as_u64().unwrap();
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{port}"), "/"),
+        (200, "old".into())
+    );
+}
+
+#[test]
 fn class_rename_stops_before_launch_restores_on_failure_and_preserves_sql() {
     let harness = Harness::start();
     let bucket = harness.bucket();
