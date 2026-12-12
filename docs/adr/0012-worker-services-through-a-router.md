@@ -16,7 +16,7 @@ The Primary Worker still deploys under the App's name, before the router. celld 
 
 ## Amendment: stock workerd (ADR 0023)
 
-The mechanism below describes celld. Every workerd App instead serves its public socket through a daemon-generated `__organism-router` service in the App Config. That service is not a Worker of the Commit: it has no Artifact, log tag or Worker view. The Commit's Worker exposure and `defaultScript` determine its routes (exact public hostname, then first Host label matching a Worker Service, then default). A Worker with assets is reached through its workerd Assets service. The generated router has no scheduled handler: the bundled Cron service invokes each declaring Worker's `scheduled()` directly.
+The staged router mechanism describes celld. Every workerd App instead serves its public socket through a daemon-generated `__organism-router` service in the App Config. That service is not a Worker of the Commit: it has no Artifact, log tag or Worker view. The Commit's Worker exposure and `defaultScript` determine its routes (exact public hostname, then first Host label matching a Worker Service, then default). A Worker with assets is reached through its workerd Assets service. The generated router has no scheduled handler: the bundled Cron service invokes each declaring Worker's `scheduled()` directly.
 
 ## Considered Options
 

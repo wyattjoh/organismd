@@ -1,9 +1,7 @@
 //! Where an App is exposed: its Tailscale Services and its public
-//! hostnames, as each Worker of its last Commit says. A Commit changes it
-//! in two steps: what it drops goes before its first deploy, and what it
-//! adds comes after its last. An App with a legacy record, from before
-//! per-Worker exposure, stays exposed as that record says until its first
-//! Commit.
+//! hostnames, as each Worker of its acknowledged Commit says. A pending
+//! Roll reserves the new names without publishing them. An App with a
+//! legacy record from before per-Worker exposure keeps its recorded exposure.
 
 use std::collections::BTreeMap;
 

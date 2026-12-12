@@ -920,30 +920,42 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
 }
 
 #[test]
-fn commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object() {
+fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
     let public = FakePublic::default();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            public: Some(public.config(&["example.test"])),
-            env: vec![("PATH".into(), public.path())],
-            ..DaemonConfig::default()
-        },
-    );
+    let boot = || {
+        harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                endpoint: Some(proxy.endpoint.clone()),
+                public: Some(public.config(&["example.test"])),
+                env: vec![("PATH".into(), public.path())],
+                ..DaemonConfig::default()
+            },
+        )
+    };
+    let mut daemon = boot();
     daemon.create_app("shop");
-    let id = daemon.stage(counter());
-    let mut commit = only_worker("shop", &id);
-    commit["workers"][0]["public"] = json!({"hostnames": ["old.example.test"]});
-    assert_eq!(
-        daemon
-            .request("POST", "/apps/shop/commit", Some(commit.clone()))
-            .0,
-        200
-    );
+    let default = daemon.stage(counter());
+    let mut commit = json!({
+        "defaultScript": "shop",
+        "workers": [
+            {"script": "shop", "artifact": default},
+            {"script": "catalog", "artifact": daemon.stage(greeter("old catalog")),
+             "public": {"hostnames": ["old.example.test"]}},
+        ],
+    });
+    let fetch = |address: &str, host: &str| {
+        raw_router_request(
+            address,
+            &format!("GET /hello HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    let (status, result) = daemon.request("POST", "/apps/shop/commit", Some(commit.clone()));
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    assert_eq!(result["artifact"], default);
     let (_, old) = daemon.request("GET", "/apps/shop", None);
     let port = old["port"].as_u64().unwrap() as u16;
     let pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
@@ -953,9 +965,21 @@ fn commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object() {
     wait_until("old route", Duration::from_secs(10), || {
         (pingap_routes(&daemon.data_dir).get("old.example.test") == Some(&old_addr)).then_some(())
     });
-    commit["workers"][0]["public"] = json!({"hostnames": ["new.example.test"]});
+    commit["workers"][1]["public"] = json!({"hostnames": ["new.example.test"]});
+    commit["workers"][1]["artifact"] = json!(daemon.stage(greeter("new catalog")));
     let key = "_organism/apps/shop.json";
     let original = bucket.get(key).unwrap();
+    // A malformed gated replacement may not change the acknowledged exposure.
+    let mut invalid = commit.clone();
+    invalid["workers"][1]["access"] = json!({
+        "version": 1, "digest": "0".repeat(64), "policyCount": 1, "requiresCaps": false,
+        "policy": r#"{"version":1,"policies":[{"include":[{"kind":"email","value":"test@example.org"}],"require":[],"exclude":[]}]}"#,
+    });
+    let (status, result) = daemon.request("POST", "/apps/shop/commit", Some(invalid));
+    assert_eq!(status, 400, "{result}");
+    assert!(result["error"].as_str().unwrap().contains("does not match"));
+    assert_eq!(bucket.get(key).unwrap(), original);
+    assert!(process_alive(pid));
     proxy.hold_first_matching(&format!("PUT /{}/{key}", bucket.name));
     thread::scope(|scope| {
         let roll = scope.spawn(|| daemon.request("POST", "/apps/shop/commit", Some(commit)));
@@ -968,12 +992,17 @@ fn commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object() {
         assert_eq!(pending.get("old.example.test"), Some(&old_addr));
         assert!(!pending.contains_key("new.example.test"));
         assert_eq!(daemon.request("GET", "/apps/shop", None).1["port"], port);
+        let still_old = fetch(&pending["old.example.test"], "old.example.test");
+        let candidate_catalog = fetch(&new_addr, "new.example.test");
         // Only the old Instance owns this object. This call crosses the peer socket.
         let through_candidate = http_get(&new_addr, "/count?name=a");
         proxy.forward_held();
-        assert_eq!(through_candidate, (200, "2".into()));
         let (status, result) = roll.join().unwrap();
         assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+        assert_eq!(result["artifact"], default);
+        assert_eq!(still_old, (200, "old catalog".into()));
+        assert_eq!(candidate_catalog, (200, "new catalog".into()));
+        assert_eq!(through_candidate, (200, "2".into()));
     });
     assert!(!process_alive(pid));
     let routes = pingap_routes(&daemon.data_dir);
@@ -984,7 +1013,29 @@ fn commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object() {
     assert_eq!(record["generation"], 1);
     assert_eq!(record["port"], port + 2);
     assert_eq!(app["port"], record["port"]);
+    assert_eq!(record["artifact"], default);
+    assert_eq!(app["artifact"], default);
+    assert_eq!(
+        fetch(&routes["new.example.test"], "new.example.test"),
+        (200, "new catalog".into())
+    );
+    assert_eq!(fetch(&new_addr, "old.example.test"), (200, "1".into()));
     assert_eq!(http_get(&new_addr, "/count?name=a"), (200, "3".into()));
+    assert!(daemon.stop().success());
+    let restored = boot();
+    let (_, app) = restored.request("GET", "/apps/shop", None);
+    assert_eq!(app["artifact"], default);
+    assert_eq!(app["version"], record["version"]);
+    let target = wait_until("restored routed ingress", Duration::from_secs(10), || {
+        let routes = pingap_routes(&restored.data_dir);
+        assert!(!routes.contains_key("old.example.test"));
+        routes.get("new.example.test").cloned()
+    });
+    assert_eq!(
+        fetch(&target, "new.example.test"),
+        (200, "new catalog".into())
+    );
+    assert_eq!(http_get(&target, "/count?name=a"), (200, "4".into()));
 }
 
 #[test]

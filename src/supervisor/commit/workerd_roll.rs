@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use super::candidate::CandidateClasses;
 use super::{
-    Committed, Error, Supervisor, check_incarnation, deployed_scripts, workerd_worker_scripts,
+    Committed, Error, Supervisor, check_incarnation, commit_default_artifact, deployed_scripts,
+    workerd_worker_scripts,
 };
 use crate::artifact::Artifact;
 use crate::registry::{Deployed, Record};
@@ -86,10 +87,11 @@ impl Supervisor {
                 },
             ).await?;
             let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, 0, tracked.clone()));
+            let artifact = commit_default_artifact(name, &commit);
             let record = Record {
                 port: candidate.port,
                 version: Some(candidate.version.clone()),
-                artifact: Some(commit.workers.last().expect("checked by workerd_worker_scripts").artifact.clone()),
+                artifact: Some(artifact.clone()),
                 deployed: Some(commit),
                 class_keys: candidate.class_keys,
                 sqlite_class_keys: candidate.sqlite_class_keys,
@@ -155,7 +157,7 @@ impl Supervisor {
             claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
                 "App {name} committed Version {}, but the Commit's Stack lease was lost before it finished: {why}", candidate.version
             )))?;
-            Ok(Committed { version: candidate.version })
+            Ok(Committed { version: candidate.version, artifact })
         }.await;
         if result.is_err() {
             let restart = self

@@ -30,4 +30,4 @@ A grant to one Service no longer suffices for external access to a *gated* sibli
 
 The WebSocket-in-Durable-Object caveat applies only to celld 0.6.3, which drops Worker-owned upgrades across the router's service binding. Stock workerd preserves Worker-owned upgrades through the generated router; `public_router_preserves_worker_owned_websocket_upgrade` in `tests/workerd_activation.rs` opens the public socket and exchanges a message with a Worker's `WebSocketPair`.
 
-A Commit can serve the requested gate change before D1 migrations finish; if a migration fails, rollback restores the previous gate state but does not make the ingress change atomic.
+The celld Commit could serve the requested gate change before D1 migrations finished. Workerd uses the acknowledged Commit for published ingress ([ADR 0027](0027-commit-rolls-the-app-config.md)); it does not accept a legacy policy table in Commit vars or staged Artifacts as native Access metadata.

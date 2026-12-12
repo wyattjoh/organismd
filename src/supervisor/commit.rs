@@ -217,6 +217,16 @@ fn layout<'a>(
     })
 }
 
+/// The public fallback Worker's Artifact, for a validated workerd Commit.
+fn commit_default_artifact(name: &str, commit: &Deployed) -> String {
+    layout(name, commit)
+        .zip(&commit.workers)
+        .find_map(|((role, _), worker)| {
+            (role == WorkerRole::Anchor).then(|| worker.artifact.clone())
+        })
+        .expect("validated Commit has a default Worker")
+}
+
 /// Validate the native Commit's Worker layout and return the effective script names.
 fn workerd_worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str>, Error> {
     let workers = &commit.workers;
@@ -225,13 +235,12 @@ fn workerd_worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec
             "workers: a workerd App generates its own router; remove the router Artifact".into(),
         ));
     }
-    // REGISTRY-COMPAT (ADR 0013): every `!per_worker` branch below checks a legacy record's
-    // `deployed` for its rollback; remove them once no record has one.
+    // REGISTRY-COMPAT (ADR 0013): older Artifact lists have no `defaultScript`.
     let per_worker = commit.default_script.is_some();
     let field = if per_worker { "workers" } else { "artifacts" };
     let Some((anchor, members)) = workers.split_last() else {
         return Err(Error::Invalid(format!(
-            "{field}: a Commit takes at least one Worker Artifact besides a router"
+            "{field}: a Commit takes at least one Worker Artifact"
         )));
     };
     if !per_worker
@@ -284,12 +293,12 @@ fn workerd_worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec
         }
         seen.push(script);
     }
-    if let Some(default) = commit.default_script.as_deref() {
-        if !seen.contains(&default) {
-            return Err(Error::Invalid(format!(
-                "defaultScript: {default} names no Worker of this Commit"
-            )));
-        }
+    if let Some(default) = commit.default_script.as_deref()
+        && !seen.contains(&default)
+    {
+        return Err(Error::Invalid(format!(
+            "defaultScript: {default} names no Worker of this Commit"
+        )));
     }
     Ok(layout(name, commit).map(|(_, script)| script).collect())
 }
@@ -297,6 +306,7 @@ fn workerd_worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec
 /// A Commit's outcome.
 pub struct Committed {
     pub version: String,
+    pub artifact: String,
 }
 
 /// The config of the Artifact an App's last Commit deployed.

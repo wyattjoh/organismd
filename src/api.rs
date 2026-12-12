@@ -697,17 +697,6 @@ async fn commit(
         Ok(commit) => commit,
         Err(refused) => return refused.into_response(),
     };
-    let artifact = commit
-        .workers
-        .last()
-        .filter(|worker| worker.router)
-        .or_else(|| {
-            commit
-                .workers
-                .iter()
-                .find(|worker| worker.script == commit.default_script)
-        })
-        .map(|worker| worker.artifact.clone());
     // A disconnected caller must not abandon a live candidate or Registry CAS.
     let app_name = name.clone();
     let committed =
@@ -721,7 +710,7 @@ async fn commit(
     respond(committed.map(|committed| {
         json!({
             "app": name,
-            "artifact": artifact,
+            "artifact": committed.artifact,
             "version": committed.version,
         })
     }))
