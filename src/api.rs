@@ -1,11 +1,11 @@
 //! organismd's HTTP/JSON API.
 
+mod operator;
 mod state;
 mod tokens;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -16,25 +16,21 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio::process::Child;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use crate::access::{self, ApiTokens, Principal, Scope};
 use crate::app::{NewApp, Patch, Retired};
 use crate::artifact::Artifact;
 use crate::registry::Deployed;
 use crate::state::Stacks;
-use crate::supervisor::{self, Operator, Supervisor};
+use crate::supervisor::{self, Supervisor};
+use operator::{Route, forward};
 use state::Leased;
 
-/// Flips to `true` once organismd starts stopping, so a running operator
-/// command is killed instead of holding the shutdown open.
+/// Flips to `true` once organismd starts stopping, ending live feeds.
 #[derive(Clone)]
 pub struct Stopping(pub watch::Receiver<bool>);
 
@@ -60,7 +56,45 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         .route("/apps/{name}/config", get(app_config))
         .route("/apps/{name}/workers", get(app_workers))
         .route("/apps/{name}/logs", get(app_logs))
-        .route("/apps/{name}/celld", post(run_celld))
+        .route(
+            "/apps/{name}/kv/{namespace}/keys/{key}",
+            get(forward)
+                .put(forward)
+                .delete(forward)
+                .layer(Extension(Route::KvKey)),
+        )
+        .route(
+            "/apps/{name}/kv/{namespace}/list",
+            get(forward).layer(Extension(Route::KvList)),
+        )
+        .route(
+            "/apps/{name}/kv/{namespace}/bulk/get",
+            post(forward).layer(Extension(Route::KvBulkGet)),
+        )
+        .route(
+            "/apps/{name}/kv/{namespace}/bulk/put",
+            post(forward).layer(Extension(Route::KvBulkPut)),
+        )
+        .route(
+            "/apps/{name}/kv/{namespace}/bulk/delete",
+            post(forward).layer(Extension(Route::KvBulkDelete)),
+        )
+        .route(
+            "/apps/{name}/r2/{bucket}/objects/{key}",
+            get(forward)
+                .head(forward)
+                .put(forward)
+                .delete(forward)
+                .layer(Extension(Route::R2Object)),
+        )
+        .route(
+            "/apps/{name}/r2/{bucket}/list",
+            get(forward).layer(Extension(Route::R2List)),
+        )
+        .route(
+            "/apps/{name}/r2/{bucket}/multi-delete",
+            post(forward).layer(Extension(Route::R2MultiDelete)),
+        )
         .route(
             "/apps/{name}/d1/{database}/query",
             post(d1_query).layer(DefaultBodyLimit::max(operator_limit)),
@@ -170,7 +204,7 @@ async fn d1_query(
     Path((name, database)): Path<(String, String)>,
     request: Request,
 ) -> Response {
-    let session = match supervisor.d1_session(&name, scope_of(&principal)) {
+    let session = match supervisor.operator_session(&name, scope_of(&principal)) {
         Ok(session) => session,
         Err(refused) => return refused.into_response(),
     };
@@ -190,7 +224,7 @@ async fn d1_query(
         }
     };
     session
-        .request(database, Some(body))
+        .d1_request(database, Some(body))
         .await
         .map(Json)
         .into_response()
@@ -200,138 +234,9 @@ async fn d1_migrations(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(principal): Extension<Principal>,
     Path((name, database)): Path<(String, String)>,
-) -> Result<Json<serde_json::Value>, supervisor::d1::D1Error> {
-    let session = supervisor.d1_session(&name, scope_of(&principal))?;
-    session.request(database, None).await.map(Json)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OperatorCommand {
-    args: Vec<String>,
-}
-
-/// One line of an operator command's NDJSON response. Output is base64 so
-/// binary values (`kv get`, `r2 get`) survive; `exit` is always last.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-enum Frame {
-    Stdout(String),
-    Stderr(String),
-    Exit(i32),
-}
-
-impl Frame {
-    fn line(&self) -> Bytes {
-        let mut line = serde_json::to_vec(self).expect("a frame serializes");
-        line.push(b'\n');
-        line.into()
-    }
-}
-
-/// Runs `celld <args>` against the App's Fleet and streams its stdout,
-/// stderr and exit code back as they happen.
-async fn run_celld(
-    State(supervisor): State<Arc<Supervisor>>,
-    Extension(Stopping(stopping)): Extension<Stopping>,
-    Extension(principal): Extension<Principal>,
-    Path(name): Path<String>,
-    JsonBody(command): JsonBody<OperatorCommand>,
-) -> Response {
-    let operator = match supervisor.operator(&name, &command.args, scope_of(&principal)) {
-        Ok(operator) => operator,
-        Err(failure) => return failure.into_response(),
-    };
-    let (frames, body) = mpsc::channel(16);
-    tokio::spawn(stream_output(operator, frames, stopping));
-    let body = futures::stream::unfold(body, |mut body| async move {
-        let frame = body.recv().await?;
-        Some((Ok::<_, Infallible>(frame), body))
-    });
-    (
-        [(header::CONTENT_TYPE, "application/x-ndjson")],
-        Body::from_stream(body),
-    )
-        .into_response()
-}
-
-/// Streams the command's output and exit code into `frames`. The command is
-/// killed, and reaped, when the client goes away, its App is deleted, or
-/// organismd stops, including while a frame waits on a client that isn't
-/// reading.
-async fn stream_output(
-    operator: Operator,
-    frames: mpsc::Sender<Bytes>,
-    mut stopping: watch::Receiver<bool>,
-) {
-    let Operator {
-        mut child,
-        mut cancelled,
-    } = operator;
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let stderr = child.stderr.take().expect("stderr is piped");
-    let finished = tokio::select! {
-        finished = pump(stdout, stderr, &frames) => finished,
-        _ = frames.closed() => false,
-        _ = cancelled.wait_for(|cancelled| *cancelled) => false,
-        _ = stopping.wait_for(|stopping| *stopping) => false,
-    };
-    if !finished {
-        kill_group(&child);
-    }
-    let code = match child.wait().await {
-        Ok(status) => status
-            .code()
-            .or_else(|| status.signal().map(|signal| 128 + signal))
-            .unwrap_or(1),
-        Err(_) => 1,
-    };
-    // The command is reaped, so a waiting delete may go on now, whatever
-    // happens to the exit frame.
-    drop(cancelled);
-    tokio::select! {
-        _ = frames.send(Frame::Exit(code).line()) => {}
-        _ = frames.closed() => {}
-        _ = stopping.wait_for(|stopping| *stopping) => {}
-    }
-}
-
-/// Copies stdout and stderr into `frames` until both close. Returns `false`
-/// if the client went away first.
-async fn pump(
-    mut stdout: impl AsyncRead + Unpin,
-    mut stderr: impl AsyncRead + Unpin,
-    frames: &mpsc::Sender<Bytes>,
-) -> bool {
-    let (mut out, mut err) = (vec![0; 8192], vec![0; 8192]);
-    let (mut out_open, mut err_open) = (true, true);
-    while out_open || err_open {
-        let frame = tokio::select! {
-            read = stdout.read(&mut out), if out_open => match read {
-                Ok(0) | Err(_) => { out_open = false; None }
-                Ok(n) => Some(Frame::Stdout(BASE64.encode(&out[..n]))),
-            },
-            read = stderr.read(&mut err), if err_open => match read {
-                Ok(0) | Err(_) => { err_open = false; None }
-                Ok(n) => Some(Frame::Stderr(BASE64.encode(&err[..n]))),
-            },
-        };
-        let Some(frame) = frame else { continue };
-        if frames.send(frame.line()).await.is_err() {
-            return false;
-        }
-    }
-    true
-}
-
-/// Kills the command and anything it started; it leads its own group.
-fn kill_group(child: &Child) {
-    if let Some(pid) = child.id() {
-        // SAFETY: kill has no memory-safety preconditions.
-        unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
-    }
+) -> Result<Json<serde_json::Value>, supervisor::operator::OperatorError> {
+    let session = supervisor.operator_session(&name, scope_of(&principal))?;
+    session.d1_request(database, None).await.map(Json)
 }
 
 /// An authenticated, latest-value NDJSON feed. Each connection starts with
@@ -763,7 +668,7 @@ async fn commit(
     }))
 }
 
-impl IntoResponse for supervisor::d1::D1Error {
+impl IntoResponse for supervisor::operator::OperatorError {
     fn into_response(self) -> Response {
         match self {
             Self::Failure(error) => error.into_response(),

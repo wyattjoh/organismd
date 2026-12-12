@@ -19,7 +19,7 @@ Deploy the application's Workers through Alchemy to the intended Organism and st
 ## Boundaries
 
 - Explore the application's existing stack, dependencies, entry point, bindings, and deployment configuration before proposing changes. Present the recommended integration and obtain confirmation before writing or deploying.
-- Alchemy is the supported deployment path. `organismctl` provides status and celld operator commands, not a deploy command; leave Artifact staging and Commit to the provider.
+- Alchemy is the supported deployment path. `organismctl` provides status and D1, KV, and R2 Operator commands, not a deploy command; leave Artifact staging and Commit to the provider.
 - Keep credentials in the user's environment or secret manager. Check their presence without printing values; never embed them in config or source.
 - Preserve stack name, explicit stage, resource logical IDs, and state backend for updates. Destroying an App's last Worker deletes the App's Prefix and data, and a deployed Worker never moves to another App. Obtain specific approval before either operation. Never destroy as a recovery shortcut.
 - `Organism.state()` owns deployment state and the Stack lease in live deploys. Preserve both; do not bypass a lease conflict by switching to local state or deleting state. `alchemy dev` uses Alchemy's local state instead, with no lease.
@@ -102,7 +102,7 @@ curl --fail-with-body --max-time 15 \
 curl --fail-with-body --max-time 15 "$APP_URL/"
 ```
 
-`APP_URL` is the stack's `url` output (test every entry of `urls` for a Worker with a `domain`); without Tailscale, run the request on the daemon host, or through the operator's ingress, using the App's current `port`. Match the App by its returned physical name; confirm its Version and its Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json` and `organismctl celld APP_NAME -- diagnose` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
+`APP_URL` is the stack's `url` output (test every entry of `urls` for a Worker with a `domain`); without Tailscale, run the request on the daemon host, or through the operator's ingress, using the App's current `port`. Match the App by its returned physical name; confirm its Version and its Node's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json`, `organismctl app show APP_NAME`, and `organismctl app logs APP_NAME` use the local Unix socket; in a source checkout use `cargo run --` in place of `organismctl`.
 
 Give deploy/diagnostic commands an explicit execution timeout and bound any readiness wait. If a timeout expires, inspect status and report what is live before retrying: a lost response does not prove that Commit failed.
 
@@ -112,7 +112,7 @@ Give deploy/diagnostic commands an explicit execution timeout and bound any read
 - **Stack lease conflict:** identify the reported holder and let it finish; after a crashed deployment, wait for its lease to expire (default 60 seconds, configurable in `Organism.state()`). After lease loss, restore connectivity and inspect the live App before retrying.
 - **Interrupted deploy:** retry the same stack and stage after inspection. The provider recovers an App only when its owner matches the anchor Worker's resource instance. For a pinned-name conflict with a different owner, choose another name or leave it unset, unless the user confirms this deploy is taking that App over (`--adopt`, as when migrating from `Organism.App`); do not delete the other App.
 - **Plan refuses moving a Worker between Apps:** a binding added or removed would join two deployed Apps or split one. Its data stays in its App's Prefix, so keep the binding topology, or confirm with the user a separate deploy plan; never destroy to get around it.
-- **API looks healthy but HTTP fails:** verify the App's URL (its Service state, or its current `port` and the operator's ingress), then Node health and celld diagnostics. Starting a second daemon against the same bucket is refused by the Bucket lease.
+- **API looks healthy but HTTP fails:** verify the App's URL (its Service state, or its current `port` and the operator's ingress), then Node health and App logs. Starting a second daemon against the same bucket is refused by the Bucket lease.
 - **A Worker's outbound fetch or file access fails only on the Organism:** suspect the sandbox. Check the target port against `celld.portRange` and the API port, and ask the operator to read `journalctl -k` on the daemon host for Landlock denials.
 - **Ordinary code/config update:** repeat plan, approval, deploy, and verification with the same identities. Use `Alchemy.renamedFrom` for an intentional logical-ID rename that must preserve the Worker; review the resulting plan.
 - **Approved destruction:** use the same stack and stage's Alchemy `destroy --stage STAGE --yes`. A failed DELETE may already be irreversible: inspect `deleting`, `cleanupError`, and cleanup retry diagnostics. organismd retries durable tombstones automatically. Report completion only after the App is absent, not after a cleanup error.

@@ -9,6 +9,7 @@ mod events;
 mod exposure;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
 pub(crate) mod d1;
+pub(crate) mod operator;
 mod resources;
 mod status;
 mod workerd_instance;
@@ -23,7 +24,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 use object_store::UpdateVersion;
 use serde::Serialize;
-use tokio::process::Child;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -212,8 +212,7 @@ struct Entry {
     /// The App's recent Node output, across its Nodes; closed when the
     /// entry goes, so followers' streams end with the App.
     logs: Arc<AppLogs>,
-    /// Tells the App's running operator commands to stop; each holds a
-    /// receiver until its process is reaped.
+    /// Cancels the App's Operator requests. The receiver lives with the Roll hold.
     operators: watch::Sender<bool>,
     /// How long the next cleanup retry waits. Only the Registry tombstone
     /// grants authority to retry cleanup.
@@ -236,14 +235,6 @@ struct Roll {
     /// The new Node while the Roll runs; gone once it failed.
     node: Option<Arc<Node>>,
     error: Option<String>,
-}
-
-/// A running celld operator command. Deleting its App kills it, and waits
-/// until this is dropped before removing the Prefix.
-pub struct Operator {
-    pub child: Child,
-    /// Flips to `true` when the App is being deleted.
-    pub cancelled: watch::Receiver<bool>,
 }
 
 #[derive(Serialize)]
@@ -1162,7 +1153,7 @@ impl Supervisor {
         })
     }
 
-    /// Kills and reaps the App's operator commands, marks the App deleted in
+    /// Cancels and waits for the App's Operator requests, marks the App deleted in
     /// the Registry, drains its Nodes, then deletes its data directories,
     /// Prefix, and record. A Commit in progress finishes first, so nothing is
     /// removed while celld deploy writes; marking the App deleting refuses
@@ -1477,37 +1468,6 @@ impl Supervisor {
         Ok(read(live_in_mut(&mut apps, name)?))
     }
 
-    /// Starts a celld operator command against the App's Fleet, refused to
-    /// a deploy token whose `scope` doesn't reach the App it runs against.
-    pub fn operator(
-        &self,
-        name: &str,
-        args: &[String],
-        scope: Option<&Scope>,
-    ) -> Result<Operator, Error> {
-        crate::celld::check_operator_args(args).map_err(Error::Invalid)?;
-        let apps = self.apps.lock().unwrap();
-        // Under the lock `close` sets it with, so a command either starts
-        // before a fence cancels every App's commands or not at all.
-        self.refuse_while_closing()?;
-        let entry = live_in(&apps, name)?;
-        access::reach_app(scope, name, entry.managed_by.as_ref())?;
-        if entry.runtime != Some(crate::registry::Runtime::Celld) {
-            return Err(Error::Conflict(format!("App {name} does not run celld")));
-        }
-        let credentials = self.app_credentials(name).map_err(|error| {
-            Error::Conflict(format!("App {name} can't run celld commands yet: {error}"))
-        })?;
-        let child = self
-            .celld
-            .operator(&self.fleet_bucket(name), args, &credentials)
-            .map_err(Error::Internal)?;
-        Ok(Operator {
-            child,
-            cancelled: entry.operators.subscribe(),
-        })
-    }
-
     /// Drains every Node. Apps and their Prefixes are kept.
     pub async fn shutdown(&self) {
         let nodes = self.close();
@@ -1522,8 +1482,7 @@ impl Supervisor {
     /// organismd no longer owns the bucket and must stop writing to it.
     pub async fn kill(&self) {
         let nodes = self.close();
-        // Operator commands carry the bucket credentials, so they die with
-        // the Nodes rather than outlive the lease.
+        // Operator sessions release their Roll holds when the Nodes are fenced.
         let operators = self.cancel_operators();
         tokio::join!(
             futures::future::join_all(nodes.iter().map(|node| node.kill())),
@@ -1532,8 +1491,8 @@ impl Supervisor {
         );
     }
 
-    /// Tells every App's operator commands to stop, and returns the senders
-    /// whose `closed` resolves once each command is reaped.
+    /// Cancels every App's Operator requests and returns their senders
+    /// so the caller can wait for all sessions to release their holds.
     fn cancel_operators(&self) -> Vec<watch::Sender<bool>> {
         let apps = self.apps.lock().unwrap();
         apps.values()

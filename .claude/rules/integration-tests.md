@@ -17,7 +17,7 @@ Run `cargo test --test workerd_activation` against the harness SeaweedFS service
 cargo test --test alchemy_stacks -- --nocapture # stream stack-test progress against a real organismd
 ```
 
-`cargo test --test workerd_r2` commits an App using SeaweedFS `prefix` credentials and exercises the R2 protocol across the public App binding, including a missing-object 404, raw keys, conditional and ranged access, listings, batch delete, and multipart. Use an isolated store; never use a production R2 endpoint for this test.
+`cargo test --test workerd_r2` commits an App using SeaweedFS `prefix` credentials and exercises the R2 protocol across the public App binding, including a missing-object 404, raw keys, conditional and ranged access, listings, batch delete, and multipart. The same suite exercises `organismctl r2`, including binary streams, content-length and chunked body ceilings, HEAD and bucket isolation. `cargo test --test api_scopes` covers KV against the bundled service and the shared D1/KV/R2 Operator capability, App Scope, Roll (409) and unavailable Instance (503). Use an isolated store; never use a production R2 endpoint for these tests.
 
 ## Integration tests
 

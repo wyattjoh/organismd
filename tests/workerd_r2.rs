@@ -9,6 +9,193 @@ use harness::{DaemonConfig, Harness, only_worker, try_http_get, wait_until};
 use serde_json::json;
 
 #[test]
+fn r2_operator_streams_objects_and_confines_deletes_to_bound_buckets() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+
+    let harness = Harness::start();
+    let store = harness.bucket();
+    let daemon = harness.daemon_with(
+        &store,
+        DaemonConfig {
+            operator_body_limit: Some(131_072),
+            storage_credentials: Some(json!({"mode":"prefix", "backend":"seaweedfs"})),
+            secrets_identity: Some(
+                age::x25519::Identity::generate()
+                    .to_string()
+                    .expose_secret()
+                    .to_owned(),
+            ),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let bucket = "/apps/shop/r2/photos";
+    let path = format!("{bucket}/objects/raw%2F%E9%9B%AA%20%3F%23%25%2Bname");
+    assert_eq!(daemon.request("HEAD", &path, None).0, 503);
+    let artifact = daemon.stage(json!({
+        "module":{"name":"worker.js", "content": r#"
+            export default {async fetch(request, env) {
+                const key = 'raw/雪 ?#%+name';
+                if (new URL(request.url).pathname === '/seed') {
+                    await env.OTHER.put(key, 'other');
+                    await env.PHOTOS.put('also', 'worker');
+                    return new Response('seeded');
+                }
+                const found = await env.PHOTOS.head(key);
+                return Response.json(found && {size: found.size, type: found.httpMetadata.contentType});
+            }};
+        "# },
+        "config":{"compatibility_date":"2026-11-17", "r2_buckets":[
+            {"binding":"PHOTOS", "bucket_name":"photos"}, {"binding":"OTHER", "bucket_name":"other"}
+        ]}
+    }));
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(only_worker("shop", &artifact)),
+    );
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(daemon.app_get("shop", "/seed"), (200, "seeded".into()));
+    let cli = |args: &[&str]| {
+        let output = daemon.organismctl(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            daemon.logs()
+        );
+        output.stdout
+    };
+    let key = "raw/雪 ?#%+name";
+    daemon.create_app("second");
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/second/commit",
+        Some(only_worker("second", &artifact)),
+    );
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    cli(&["r2", "second", "put", "photos", key, "second App"]);
+    assert_eq!(daemon.request("HEAD", &path, None).0, 404);
+    let input: Vec<u8> = (0..=255).cycle().take(131_072).collect();
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&input).unwrap();
+    let uploaded = cli(&[
+        "r2",
+        "shop",
+        "put",
+        "photos",
+        key,
+        "--file",
+        file.path().to_str().unwrap(),
+        "--content-type",
+        "application/octet-stream",
+    ]);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&uploaded).unwrap()["size"],
+        131_072
+    );
+    assert_eq!(cli(&["r2", "shop", "get", "photos", key]), input);
+    assert_eq!(
+        cli(&["r2", "shop", "get", "photos", key, "--range", "bytes=17-20"]),
+        [17, 18, 19, 20]
+    );
+    let head = String::from_utf8(cli(&["r2", "shop", "head", "photos", key])).unwrap();
+    assert!(head.contains("content-length: 131072"), "{head}");
+    assert!(
+        head.contains("content-type: application/octet-stream"),
+        "{head}"
+    );
+    assert!(head.contains("etag: "), "{head}");
+    assert_eq!(
+        daemon.app_get("shop", "/"),
+        (
+            200,
+            "{\"size\":131072,\"type\":\"application/octet-stream\"}".into()
+        )
+    );
+    // Refuse the advertised length without waiting for any payload bytes.
+    let mut oversized = UnixStream::connect(&daemon.socket).unwrap();
+    oversized
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(oversized, "PUT {path} HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nContent-Length: 131073\r\n\r\n").unwrap();
+    let mut refused = String::new();
+    oversized.read_to_string(&mut refused).unwrap();
+    assert!(refused.starts_with("HTTP/1.1 413"), "{refused}");
+    assert_eq!(cli(&["r2", "shop", "get", "photos", key]), input);
+
+    let batch = |args: &[&str], bytes: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_organismctl"))
+            .args(args)
+            .env("ORGANISM_SOCKET", &daemon.socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let too_large = batch(&["r2", "shop", "put", "photos", "oversized"], &[7; 131_073]);
+    assert!(!too_large.status.success());
+    assert!(String::from_utf8_lossy(&too_large.stderr).contains("413"));
+    assert_eq!(
+        daemon
+            .request("HEAD", &format!("{bucket}/objects/oversized"), None)
+            .0,
+        404
+    );
+    let piped = batch(&["r2", "shop", "put", "photos", "piped"], b"\x00\xffpipe");
+    assert!(
+        piped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&piped.stderr)
+    );
+    assert_eq!(
+        cli(&["r2", "shop", "get", "photos", "piped"]),
+        b"\x00\xffpipe"
+    );
+    assert_eq!(
+        daemon
+            .request("DELETE", &format!("{bucket}/objects/piped"), None)
+            .0,
+        204
+    );
+    let (_, page) = daemon.request("GET", &format!("{bucket}/list?prefix=raw"), None);
+    assert_eq!(page["objects"][0]["name"], key);
+    assert_eq!(
+        daemon.request("GET", "/apps/shop/r2/PHOTOS/list", None).0,
+        404
+    );
+    assert_eq!(
+        daemon
+            .request("GET", "/apps/shop/r2/constructor/list", None)
+            .0,
+        404
+    );
+    let deleted = batch(
+        &["r2", "shop", "multi-delete", "photos"],
+        &serde_json::to_vec(&json!({"keys":[key,"also","missing"]})).unwrap(),
+    );
+    assert!(
+        deleted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    assert_eq!(daemon.request("HEAD", &path, None).0, 404);
+    assert_eq!(
+        daemon
+            .request("HEAD", &format!("{bucket}/objects/also"), None)
+            .0,
+        404
+    );
+    assert_eq!(cli(&["r2", "shop", "get", "other", key]), b"other");
+    assert_eq!(cli(&["r2", "second", "get", "photos", key]), b"second App");
+}
+
+#[test]
 fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
     let harness = Harness::start();
     let store = harness.bucket();

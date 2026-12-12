@@ -67,11 +67,47 @@ In another devenv shell, inspect the running Organism:
 
 ```sh
 cargo run -- status --json
-# After deploying an App, use its name from status to inspect its Fleet:
-cargo run -- celld APP_NAME -- diagnose
+# After deploying an App, inspect its state and logs by name:
+cargo run -- app show APP_NAME
+cargo run -- app logs APP_NAME
 ```
 
 The daemon's configuration is global; Alchemy supplies each App's Node settings. An age identity (`secrets.identityFile`, or `"secrets": {}` with the systemd credential `organism-secrets-identity`) seals native Commit bindings, Redacted State and scoped storage credentials. Remove the retired `secrets.listen` setting from older configs. organismd refuses to start with the identity in `ORGANISM_SECRETS_IDENTITY`. Container Apps additionally need a reachable rootful Docker or Podman engine, registry-pullable images, and `sandbox.mode` `none`: under the sandbox a Commit with containers is refused (409). See [AGENTS.md](AGENTS.md) for development-specific behavior and constraints.
+
+## Work with an App's data
+
+Use `organismctl d1`, `organismctl kv`, and `organismctl r2` on the daemon host. They connect to organismd's management socket (`--socket` or `ORGANISM_SOCKET`), not to the App's public URL. Use the deployed database identity, KV namespace ID (the binding name if the Artifact has no `id`), or R2 bucket name. The same names in another App refer to different storage.
+
+```sh
+organismctl d1 shop execute orders --command 'select count(*) from orders'
+organismctl kv shop put cache images/logo --file logo.png
+organismctl kv shop get cache images/logo > logo.png
+organismctl kv shop list cache --prefix images/
+printf '%s' '{"keys":["old-a","old-b"]}' | organismctl kv shop bulk delete cache
+organismctl r2 shop put photos images/original --file original.jpg --content-type image/jpeg
+organismctl r2 shop head photos images/original
+organismctl r2 shop get photos images/original > original.jpg
+printf '%s' '{"keys":["old-a","old-b"]}' | organismctl r2 shop multi-delete photos
+```
+
+`put` reads an inline value, `--file PATH`, or stdin when neither is given. `get` writes raw bytes to stdout. Bulk commands read JSON from `--file PATH` or stdin. `--timeout-seconds` defaults to 60 for CLI requests.
+
+The management HTTP API exposes these methods below `/apps/{name}`. Percent-encode each resource and key as one path segment, including any `/` inside a key.
+
+| Method | Path | Request / response |
+| --- | --- | --- |
+| GET, PUT, DELETE | `/kv/{namespace}/keys/{key}` | Raw value bytes for GET/PUT; PUT and DELETE return 204. Optional PUT `CF-KV-Metadata` JSON header and `expiration` or `expiration_ttl` query. |
+| GET | `/kv/{namespace}/list` | JSON page; optional `prefix`, `cursor`, `limit`. |
+| POST | `/kv/{namespace}/bulk/get` | `{ "keys": ["a"], "type": "text", "withMetadata": false }`; value map, with `null` for missing keys. `type` and `withMetadata` are optional. |
+| POST | `/kv/{namespace}/bulk/put` | `{ "entries": [{ "key": "a", "value": "hello" }] }`; optional per-entry `base64`, `metadata`, `expiration`, `expirationTtl`. |
+| POST | `/kv/{namespace}/bulk/delete` | `{ "keys": ["a"] }`. |
+| GET, HEAD, PUT, DELETE | `/r2/{bucket}/objects/{key}` | GET streams bytes and accepts `Range`; HEAD returns object headers; PUT streams raw bytes and returns JSON metadata; DELETE returns 204. |
+| GET | `/r2/{bucket}/list` | JSON page; optional `prefix`, `cursor`, `limit`, `delimiter`, `startAfter`. |
+| POST | `/r2/{bucket}/multi-delete` | `{ "keys": ["a"] }` (1–1000 keys); returns 204. |
+
+KV bulk puts and deletes accept 1–1000 entries and try each key independently and return `{"results":[{"key":"a","status":204}]}` in input order, with an `error` on each failed entry. They are not transactions; the CLI prints these results and exits nonzero if any entry fails.
+
+On TCP, a deploy token must have `operator` and reach the App's Scope; observers cannot use these routes. An unbound resource returns 404, a Roll returns 409, and no acknowledged Instance returns 503. `operator.maxBodyBytes` limits management request bodies to 100 MiB by default; the underlying protocols may have smaller limits (for example, 25 MiB per KV value). Known-length uploads stream directly, while the daemon stages an unknown-length upload in a temporary file to enforce the ceiling before forwarding it. The old `organismctl celld` and `POST /apps/{name}/celld` are no longer available.
 
 ## Sandbox Nodes
 
@@ -104,7 +140,7 @@ After upgrading from a release that stored them in plaintext:
 
 ## Scope storage credentials
 
-In `shared` mode every App's Nodes, `celld deploy` and celld operator commands hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`. A fresh install has to choose a mode: while `storageCredentials` is unset and the Registry holds no live App, organismd refuses to start (`storageCredentials: unset on an Organism with no Apps yet; …`), naming the choices. An existing Organism, one with Apps, that leaves it unset keeps running in `shared` mode, as before, and organismd logs a warning at startup; set `"mode": "shared"` to keep that deliberately and silence the warning. On MinIO, AWS S3 and SeaweedFS, `prefix` mode gives each App credentials of its own that reach only its Prefix:
+In `shared` mode every App's Nodes hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state under `_organism/`. A fresh install has to choose a mode: while `storageCredentials` is unset and the Registry holds no live App, organismd refuses to start (`storageCredentials: unset on an Organism with no Apps yet; …`), naming the choices. An existing Organism, one with Apps, that leaves it unset keeps running in `shared` mode, as before, and organismd logs a warning at startup; set `"mode": "shared"` to keep that deliberately and silence the warning. On MinIO, AWS S3 and SeaweedFS, `prefix` mode gives each App credentials of its own that reach only its Prefix:
 
 ```jsonc
 "storageCredentials": {

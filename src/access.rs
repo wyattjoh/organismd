@@ -266,8 +266,68 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
         Reach::Capable(Capability::Operator),
     ),
     (
+        "GET",
+        "/apps/{name}/kv/{namespace}/keys/{key}",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "PUT",
+        "/apps/{name}/kv/{namespace}/keys/{key}",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "DELETE",
+        "/apps/{name}/kv/{namespace}/keys/{key}",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "GET",
+        "/apps/{name}/kv/{namespace}/list",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
         "POST",
-        "/apps/{name}/celld",
+        "/apps/{name}/kv/{namespace}/bulk/get",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "POST",
+        "/apps/{name}/kv/{namespace}/bulk/put",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "POST",
+        "/apps/{name}/kv/{namespace}/bulk/delete",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "GET",
+        "/apps/{name}/r2/{bucket}/objects/{key}",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "HEAD",
+        "/apps/{name}/r2/{bucket}/objects/{key}",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "PUT",
+        "/apps/{name}/r2/{bucket}/objects/{key}",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "DELETE",
+        "/apps/{name}/r2/{bucket}/objects/{key}",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "GET",
+        "/apps/{name}/r2/{bucket}/list",
+        Reach::Capable(Capability::Operator),
+    ),
+    (
+        "POST",
+        "/apps/{name}/r2/{bucket}/multi-delete",
         Reach::Capable(Capability::Operator),
     ),
     (

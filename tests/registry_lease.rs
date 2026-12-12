@@ -887,11 +887,7 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, artifact: &str) {
             "/apps/shop/commit",
             Some(only_worker("shop", artifact)),
         ),
-        (
-            "POST",
-            "/apps/shop/celld",
-            Some(json!({ "args": ["diagnose"] })),
-        ),
+        ("GET", "/apps/shop/kv/cache/list", None),
     ] {
         let (status, response) = daemon.request(method, path, body);
         assert_eq!(status, 409, "{method} {path}: {response}");
@@ -1131,11 +1127,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
     proxy.refuse_matching(None);
     for (method, path, body) in [
         ("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 }))),
-        (
-            "POST",
-            "/apps/shop/celld",
-            Some(json!({ "args": ["diagnose"] })),
-        ),
+        ("GET", "/apps/shop/kv/cache/list", None),
     ] {
         let (status, response) = daemon.request(method, path, body);
         assert_eq!(status, 409, "{method} {path}: {response}");

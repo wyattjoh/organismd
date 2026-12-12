@@ -9,6 +9,164 @@ use harness::{Daemon, DaemonConfig, Harness, greeter, only_worker};
 use serde_json::{Value, json};
 
 #[test]
+fn kv_operator_round_trips_a_bound_namespace() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let key = "/apps/shop/kv/cache/keys/path%2F%E9%9B%AA";
+    assert_eq!(daemon.request("GET", key, None).0, 503);
+    let mut artifact = greeter("ready");
+    artifact["module"]["content"] = json!(
+        r#"
+        export default { async fetch(request, env) {
+            return new Response(await env.CACHE.get('path/雪') ?? 'absent');
+        }};
+    "#
+    );
+    artifact["config"]["kv_namespaces"] =
+        json!([{"binding":"CACHE","id":"cache"},{"binding":"FALLBACK"}]);
+    let artifact = daemon.stage(artifact);
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(only_worker("shop", &artifact)),
+    );
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(
+        daemon.request("GET", "/apps/shop/kv/other/list", None).0,
+        404
+    );
+    let (status, body) = daemon.request_bytes("PUT", key, b"value");
+    assert!(
+        matches!(status, 200 | 204),
+        "{status} {body}\n{}",
+        daemon.logs()
+    );
+    let output = daemon.organismctl(&["kv", "shop", "get", "cache", "path/雪"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"value");
+    assert_eq!(daemon.app_get("shop", "/"), (200, "value".into()));
+    use std::io::Write as _;
+    let blob: Vec<u8> = (0..=255).cycle().take(70_000).collect();
+    let mut input = tempfile::NamedTempFile::new().unwrap();
+    input.write_all(&blob).unwrap();
+    let output = daemon.organismctl(&[
+        "kv",
+        "shop",
+        "put",
+        "cache",
+        "blob",
+        "--file",
+        input.path().to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        daemon.logs()
+    );
+    let output = daemon.organismctl(&["kv", "shop", "get", "cache", "blob"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, blob);
+    let fallback = "/apps/shop/kv/FALLBACK/keys/path%2F%E9%9B%AA";
+    assert_eq!(daemon.request("GET", fallback, None).0, 404);
+    assert_eq!(daemon.request_bytes("PUT", fallback, b"separate").0, 204);
+    assert_eq!(
+        daemon.request("GET", "/apps/shop/kv/CACHE/list", None).0,
+        404
+    );
+    assert_eq!(
+        daemon
+            .request("GET", "/apps/shop/kv/constructor/list", None)
+            .0,
+        404
+    );
+    let bulk = |verb: &str, body| {
+        daemon.request(
+            "POST",
+            &format!("/apps/shop/kv/cache/bulk/{verb}"),
+            Some(body),
+        )
+    };
+    let (status, response) = bulk(
+        "put",
+        json!({"entries":[
+            {"key":"good", "value":"b2s=", "base64":true,"metadata":{"label":"雪"}},
+            {"key":"invalid", "value":"???", "base64":true},
+            {"key":"bad-ttl", "value":"no", "expirationTtl":1},
+            {"key":"last", "value":"last value"}
+        ]}),
+    );
+    assert_eq!(status, 200, "{response}");
+    let statuses: Vec<_> = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["status"].as_u64().unwrap())
+        .collect();
+    assert_eq!(statuses, [204, 400, 400, 204]);
+    assert_eq!(
+        bulk(
+            "get",
+            json!({"keys":["good","invalid","last"],"withMetadata":true})
+        ),
+        (
+            200,
+            json!({
+                "good":{"value":"ok","metadata":{"label":"雪"}},"invalid":null,
+                "last":{"value":"last value","metadata":null}
+            })
+        )
+    );
+    let listed = daemon.organismctl(&[
+        "kv", "shop", "list", "cache", "--prefix", "pa", "--limit", "1",
+    ]);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed.stdout).unwrap()["keys"],
+        json!([{"name":"path/雪"}])
+    );
+    let mut batch = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(&mut batch, &json!({"keys":["good", "..", "last"]})).unwrap();
+    let deleted = daemon.organismctl(&[
+        "kv",
+        "shop",
+        "bulk",
+        "delete",
+        "cache",
+        "--file",
+        batch.path().to_str().unwrap(),
+    ]);
+    assert!(!deleted.status.success());
+    let response: Value = serde_json::from_slice(&deleted.stdout).unwrap();
+    assert_eq!(response["results"][0], json!({"key":"good","status":204}));
+    assert_eq!(response["results"][1]["status"], 400);
+    assert_eq!(response["results"][2], json!({"key":"last","status":204}));
+    assert_eq!(
+        bulk("get", json!({"keys":["good","last"]})),
+        (200, json!({"good":null,"last":null}))
+    );
+    assert_eq!(daemon.request("DELETE", key, None).0, 204);
+    assert_eq!(daemon.request("GET", key, None).0, 404);
+    let output = daemon.organismctl(&["kv", "shop", "get", "FALLBACK", "path/雪"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"separate");
+}
+
+#[test]
 fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
     use std::time::Duration;
     let harness = Harness::start();
@@ -46,6 +204,14 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
         daemon.remote_request("POST", path, Some(token), Some(sql.clone()))
     };
     assert_eq!(run(&shop, query).0, 503);
+    let kv_list = "/apps/shop/kv/cache/list";
+    let r2_list = "/apps/shop/r2/photos/list";
+    let r2_head = "/apps/shop/r2/photos/objects/absent";
+    let storage = |token: &str| {
+        [kv_list, r2_list].map(|path| daemon.remote_request("GET", path, Some(token), None).0)
+    };
+    assert_eq!(storage(&shop), [503, 503]);
+    assert_eq!(storage(&other), [403, 403]);
 
     let stage = |greeting, migrations| {
         let mut artifact = greeter(greeting);
@@ -53,6 +219,10 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
         artifact["config"]["d1_databases"] = json!([{
             "binding": "DB", "database_name": "display", "database_id": "main/ü", "preview_database_id": "preview"
         }]);
+        if greeting == "v1" {
+            artifact["config"]["kv_namespaces"] = json!([{"binding":"CACHE","id":"cache"}]);
+        }
+        artifact["config"]["r2_buckets"] = json!([{"binding":"PHOTOS","bucket_name":"photos"}]);
         daemon.stage(artifact)
     };
     let commit = |artifact: &str| {
@@ -74,9 +244,59 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
         daemon.remote_request("GET", list, Some(&shop), None),
         (200, json!([]))
     );
+    assert_eq!(storage(&shop), [200, 200]);
+    let kv_key = "/apps/shop/kv/cache/keys/authorized";
+    let r2_key = "/apps/shop/r2/photos/objects/authorized";
+    assert_eq!(
+        daemon
+            .remote_request("PUT", kv_key, Some(&shop), Some(json!("kv value")))
+            .0,
+        204
+    );
+    assert_eq!(
+        daemon.remote_request("GET", kv_key, Some(&shop), None),
+        (200, json!("kv value"))
+    );
+    assert_eq!(
+        daemon
+            .remote_request("PUT", r2_key, Some(&shop), Some(json!("r2 value")))
+            .0,
+        200
+    );
+    assert_eq!(
+        daemon.remote_request("GET", r2_key, Some(&shop), None),
+        (200, json!("r2 value"))
+    );
+    assert_eq!(
+        daemon.remote_request("HEAD", r2_head, Some(&shop), None).0,
+        404
+    );
     for token in [&plain, &other, &observer] {
         assert_eq!(run(token, query).0, 403);
         assert_eq!(daemon.remote_request("GET", list, Some(token), None).0, 403);
+        assert_eq!(storage(token), [403, 403]);
+        assert_eq!(
+            daemon.remote_request("HEAD", r2_head, Some(token), None).0,
+            403
+        );
+        for (method, path) in [
+            ("PUT", "/apps/shop/kv/cache/keys/forbidden"),
+            ("DELETE", "/apps/shop/kv/cache/keys/forbidden"),
+            ("POST", "/apps/shop/kv/cache/bulk/get"),
+            ("POST", "/apps/shop/kv/cache/bulk/put"),
+            ("POST", "/apps/shop/kv/cache/bulk/delete"),
+            ("PUT", "/apps/shop/r2/photos/objects/forbidden"),
+            ("DELETE", "/apps/shop/r2/photos/objects/forbidden"),
+            ("POST", "/apps/shop/r2/photos/multi-delete"),
+        ] {
+            assert_eq!(
+                daemon
+                    .remote_request(method, path, Some(token), Some(json!(null)))
+                    .0,
+                403,
+                "{method} {path}"
+            );
+        }
     }
     for unbound in ["preview", "display", "constructor"] {
         assert_eq!(run(&shop, &format!("/apps/shop/d1/{unbound}/query")).0, 404);
@@ -126,6 +346,7 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
         );
         let query_status = run(&shop, query).0;
         let list_status = daemon.remote_request("GET", list, Some(&shop), None).0;
+        let storage_status = storage(&shop);
         let old_endpoint_closed = harness::try_http_get(
             &old_address,
             &old_address,
@@ -140,12 +361,18 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
         );
         assert_eq!(query_status, 409);
         assert_eq!(list_status, 409);
+        assert_eq!(storage_status, [409, 409]);
         let (status, body) = rolling.join().unwrap();
         assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     });
     let (status, history) = daemon.remote_request("GET", list, Some(&shop), None);
     assert_eq!(status, 200, "{history}");
     assert_eq!(history[0]["name"], "1_items.sql");
+    assert_eq!(
+        storage(&shop),
+        [404, 200],
+        "KV was removed from the acknowledged Config"
+    );
 
     // Crash restore also owns the lifecycle lock, but is not a Roll.
     let (_, view) = daemon.request("GET", "/apps/shop", None);
@@ -164,8 +391,10 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
         run(&shop, query).0,
         daemon.remote_request("GET", list, Some(&shop), None).0,
     );
+    let storage_during_restore = storage(&shop);
     proxy.forward_held();
     assert_eq!(during_restore, (503, 503));
+    assert_eq!(storage_during_restore, [503, 503]);
 }
 
 /// The break-glass admin token in organismd's environment.
@@ -475,11 +704,7 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
         ("GET", "/apps/shop".into(), None),
         ("GET", "/apps/shop/config".into(), None),
         ("GET", "/apps/shop/workers".into(), None),
-        (
-            "POST",
-            "/apps/shop/celld".into(),
-            Some(json!({ "args": ["kv", "list", "values"] })),
-        ),
+        ("GET", "/apps/shop/kv/values/list".into(), None),
         ("POST", "/apps/shop/storage-credentials/rotate".into(), None),
     ];
     for (method, path, body) in &refused {
@@ -679,12 +904,8 @@ fn capabilities_and_app_names_bound_a_deploy_token() {
     assert_eq!(status, 201, "{body}");
     let (status, _) = lease.send(&daemon, &plain, "DELETE", "/apps/shop-a", None);
     assert_eq!(status, 403);
-    let (status, _) = daemon.remote_request(
-        "POST",
-        "/apps/shop-a/celld",
-        Some(&plain),
-        Some(json!({ "args": ["kv", "list", "values"] })),
-    );
+    let (status, _) =
+        daemon.remote_request("GET", "/apps/shop-a/kv/values/list", Some(&plain), None);
     assert_eq!(status, 403, "operator commands need `operator`");
     let (status, _) = lease.send(
         &daemon,

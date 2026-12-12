@@ -1,13 +1,14 @@
 //! One-shot HTTP/1.1 requests over an already connected stream, used for the
 //! daemon's Unix socket and for celld's internal operator listener.
 
+use axum::body::Body;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{HeaderMap, HeaderName};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 pub async fn request<S>(
     stream: S,
@@ -43,21 +44,6 @@ where
     Ok((status, headers, body))
 }
 
-/// Like [`request`], but hands back the response as soon as its head
-/// arrives, so a streamed body can be read as it comes.
-pub async fn send<S>(
-    stream: S,
-    method: Method,
-    authority: &str,
-    path: &str,
-    body: Option<Bytes>,
-) -> anyhow::Result<Response<Incoming>>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    send_with(stream, method, authority, path, &[], body).await
-}
-
 async fn send_with<S>(
     stream: S,
     method: Method,
@@ -69,9 +55,6 @@ async fn send_with<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(connection);
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
@@ -82,6 +65,35 @@ where
     for (name, value) in headers {
         builder = builder.header(name, value);
     }
-    let request = builder.body(Full::new(body.unwrap_or_default()))?;
+    send_request(stream, builder.body(Full::new(body.unwrap_or_default()))?).await
+}
+
+/// Send one request and return as soon as the response head arrives.
+pub async fn send_request<S, B>(
+    stream: S,
+    request: Request<B>,
+) -> anyhow::Result<Response<Incoming>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(connection);
     Ok(sender.send_request(request).await?)
+}
+
+/// Read files in bounded chunks on demand.
+pub fn reader_body(reader: impl AsyncRead + Unpin + Send + 'static) -> Body {
+    Body::from_stream(futures::stream::try_unfold(
+        reader,
+        |mut reader| async move {
+            let mut bytes = bytes::BytesMut::with_capacity(64 * 1024);
+            if reader.read_buf(&mut bytes).await? == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            Ok(Some((bytes.freeze(), reader)))
+        },
+    ))
 }

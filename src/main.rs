@@ -88,17 +88,29 @@ enum Command {
         #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
     },
-    /// Run a celld operator command (cell, diagnose, kv, queue, r2)
-    /// against an App's Fleet, e.g. `organismctl celld shop -- kv list ns`.
-    Celld {
-        /// The App to run it against.
+    /// Read and manage KV namespaces bound by an App.
+    Kv {
         app: String,
-        /// celld's arguments, after `--`.
-        #[arg(last = true, required = true)]
-        args: Vec<String>,
+        #[command(subcommand)]
+        command: client::operator::Kv,
         /// organismd's API socket.
-        #[arg(long, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
+        #[arg(long, global = true, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
         socket: PathBuf,
+        /// Maximum seconds for each API request.
+        #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_seconds: u64,
+    },
+    /// Read and manage R2 buckets bound by an App.
+    R2 {
+        app: String,
+        #[command(subcommand)]
+        command: client::operator::R2,
+        /// organismd's API socket.
+        #[arg(long, global = true, env = "ORGANISM_SOCKET", default_value_os_t = config::default_socket())]
+        socket: PathBuf,
+        /// Maximum seconds for each API request.
+        #[arg(long, global = true, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_seconds: u64,
     },
 }
 
@@ -120,7 +132,32 @@ async fn main() -> ExitCode {
         )
         .await
         .map(|()| 0),
-        Command::Celld { app, args, socket } => client::celld(&socket, &app, args).await,
+        Command::Kv {
+            app,
+            command,
+            socket,
+            timeout_seconds,
+        } => client::operator::kv(
+            &socket,
+            std::time::Duration::from_secs(timeout_seconds),
+            &app,
+            command,
+        )
+        .await
+        .map(|()| 0),
+        Command::R2 {
+            app,
+            command,
+            socket,
+            timeout_seconds,
+        } => client::operator::r2(
+            &socket,
+            std::time::Duration::from_secs(timeout_seconds),
+            &app,
+            command,
+        )
+        .await
+        .map(|()| 0),
         Command::App {
             command,
             socket,

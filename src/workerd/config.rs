@@ -194,8 +194,8 @@ fn encode_config(
         .count();
     let bundled_service_count = bundle_plan.service_count();
     let r2_service_count = r2::service_count(workers)?;
-    let operator_databases = (sockets.operator_service == operator::SERVICE)
-        .then(|| operator::databases(workers))
+    let operator_bindings = (sockets.operator_service == operator::SERVICE)
+        .then(|| operator::Bindings::collect(workers))
         .transpose()?;
     if sockets.public_service == operator::SERVICE {
         return Err("Operator infrastructure cannot be a public socket target".into());
@@ -220,7 +220,7 @@ fn encode_config(
         + durable_object_storage_count
         + r2_service_count
         + usize::from(sockets.router.is_some())
-        + usize::from(operator_databases.is_some());
+        + usize::from(operator_bindings.is_some());
     let mut config_services = config.reborrow().init_services(total_services as u32);
     let mut names = BTreeSet::new();
     for worker in workers {
@@ -552,7 +552,7 @@ fn encode_config(
     }
     let mut infrastructure_index = total_services
         - usize::from(sockets.router.is_some())
-        - usize::from(operator_databases.is_some());
+        - usize::from(operator_bindings.is_some());
     if let Some(router) = sockets.router {
         router.write(
             config_services.reborrow().get(infrastructure_index as u32),
@@ -560,8 +560,8 @@ fn encode_config(
         );
         infrastructure_index += 1;
     }
-    if let Some(databases) = operator_databases {
-        operator::write(config_services.get(infrastructure_index as u32), databases);
+    if let Some(bindings) = operator_bindings {
+        operator::write(config_services.get(infrastructure_index as u32), bindings);
     }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
@@ -702,6 +702,17 @@ impl<'a> AppBundlePlan<'a> {
     }
 }
 
+fn kv_identity(item: &Value) -> Result<(&str, &str), String> {
+    let binding = item
+        .get("binding")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "kv_namespaces[].binding must be a string".to_string())?;
+    Ok((
+        binding,
+        item.get("id").and_then(Value::as_str).unwrap_or(binding),
+    ))
+}
+
 fn write_bundled_bindings(
     bindings: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::worker::binding::Owned>,
     mut at: usize,
@@ -711,11 +722,7 @@ fn write_bundled_bindings(
     workflows: &[Value],
 ) -> Result<usize, String> {
     for item in kv {
-        let binding = item
-            .get("binding")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "kv_namespaces[].binding must be a string".to_string())?;
-        let id = item.get("id").and_then(Value::as_str).unwrap_or(binding);
+        let (binding, id) = kv_identity(item)?;
         let mut target = bindings.reborrow().get(at as u32);
         target.set_name(binding);
         let mut designator = target.init_kv_namespace();

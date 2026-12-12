@@ -2,19 +2,15 @@
 
 pub mod apps;
 pub mod d1;
+pub mod operator;
 pub mod tokens;
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::Path;
 
-use anyhow::{Context, bail};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use http_body_util::BodyExt as _;
+use anyhow::Context;
 use hyper::{Method, StatusCode};
 use serde::Deserialize;
-use serde_json::json;
 use tokio::net::UnixStream;
 
 #[derive(Deserialize)]
@@ -244,60 +240,6 @@ pub async fn status(socket: &Path, json: bool) -> anyhow::Result<()> {
     }
     let status: Status = serde_json::from_slice(&body).context("decode the status")?;
     print!("{}", render(&status));
-    Ok(())
-}
-
-/// One line of organismd's streamed operator-command response.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Frame {
-    Stdout(String),
-    Stderr(String),
-    Exit(i32),
-}
-
-/// Runs `celld <args>` against the App's Fleet through organismd, copying
-/// its output here as it arrives, and returns celld's exit code.
-pub async fn celld(socket: &Path, app: &str, args: Vec<String>) -> anyhow::Result<i32> {
-    let body = json!({ "args": args }).to_string().into();
-    let path = format!("{}/celld", apps::app_path(app));
-    let response = crate::http::send(
-        connect(socket).await?,
-        Method::POST,
-        "organismd",
-        &path,
-        Some(body),
-    )
-    .await?;
-    let status = response.status();
-    let mut body = response.into_body();
-    if !status.is_success() {
-        let body = body.collect().await?.to_bytes();
-        return Err(answered(status, &body));
-    }
-    let mut pending = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let Ok(data) = frame?.into_data() else {
-            continue;
-        };
-        pending.extend_from_slice(&data);
-        while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
-            let line: Vec<u8> = pending.drain(..=end).collect();
-            let frame: Frame = serde_json::from_slice(&line).context("decode celld's output")?;
-            match frame {
-                Frame::Stdout(data) => write_all(&mut std::io::stdout().lock(), &data)?,
-                Frame::Stderr(data) => write_all(&mut std::io::stderr().lock(), &data)?,
-                Frame::Exit(code) => return Ok(code),
-            }
-        }
-    }
-    bail!("organismd closed the connection before celld exited")
-}
-
-fn write_all(out: &mut impl Write, data: &str) -> anyhow::Result<()> {
-    let bytes = BASE64.decode(data).context("decode celld's output")?;
-    out.write_all(&bytes)?;
-    out.flush()?;
     Ok(())
 }
 

@@ -9,7 +9,7 @@ use crate::workerd_capnp::{service, worker};
 #[cfg(test)]
 mod tests;
 
-const PROXY: &str = "__organism-r2";
+pub(super) const PROXY: &str = "__organism-r2";
 const STORE: &str = "__organism-r2-store";
 const MODULE: &str = include_str!("r2.js");
 
@@ -50,16 +50,7 @@ pub(super) fn write_binding(
         .get("binding")
         .and_then(Value::as_str)
         .ok_or("r2_buckets[].binding must be a string")?;
-    let bucket = item
-        .get("bucket_name")
-        .and_then(Value::as_str)
-        .filter(|name| {
-            !name.is_empty()
-                && !matches!(*name, "." | "..")
-                && !name.contains(['/', '\\'])
-                && !name.chars().any(char::is_control)
-        })
-        .ok_or("r2_buckets[].bucket_name must be a nonempty path segment")?;
+    let bucket = bucket_identity(item)?;
     if ["jurisdiction", "storage_class"]
         .iter()
         .any(|field| item.get(field).is_some())
@@ -69,10 +60,24 @@ pub(super) fn write_binding(
     binding.set_name(name);
     let mut target = binding.init_r2_bucket();
     target.set_name(PROXY);
-    target
-        .init_props()
-        .set_json(json!({"bucket_name": bucket}).to_string());
+    target.init_props().set_json(props(bucket));
     Ok(())
+}
+
+pub(super) fn props(bucket: &str) -> String {
+    json!({"bucket_name": bucket}).to_string()
+}
+
+pub(super) fn bucket_identity(item: &Value) -> Result<&str, String> {
+    item.get("bucket_name")
+        .and_then(Value::as_str)
+        .filter(|name| {
+            !name.is_empty()
+                && !matches!(*name, "." | "..")
+                && !name.contains(['/', '\\'])
+                && !name.chars().any(char::is_control)
+        })
+        .ok_or_else(|| "r2_buckets[].bucket_name must be a nonempty path segment".into())
 }
 
 pub(super) fn write_services(

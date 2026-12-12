@@ -1,7 +1,6 @@
 //! D1 management requests use the acknowledged Instance's private socket.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
 use bytes::Bytes;
@@ -9,22 +8,9 @@ use hyper::{Method, StatusCode};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 use tokio::net::UnixStream;
-use tokio::sync::{OwnedMutexGuard, watch};
 
-use super::workerd_instance::WorkerdInstance;
-use super::{Error, Supervisor, live_in, not_found};
-use crate::access::{Scope, reach_app};
-
-pub(crate) enum D1Error {
-    Failure(Error),
-    Unavailable(String),
-}
-
-impl From<Error> for D1Error {
-    fn from(error: Error) -> Self {
-        Self::Failure(error)
-    }
-}
+use super::Error;
+use super::operator::{OperatorError, Session};
 
 pub(super) enum QueryError {
     Reply(Error),
@@ -41,60 +27,12 @@ impl QueryError {
     }
 }
 
-pub(crate) struct Session {
-    supervisor: Arc<Supervisor>,
-    node: Arc<WorkerdInstance>,
-    cancelled: watch::Receiver<bool>,
-    _roll: OwnedMutexGuard<()>,
-}
-
-impl Supervisor {
-    pub(crate) fn d1_session(
-        self: &Arc<Self>,
-        name: &str,
-        scope: Option<&Scope>,
-    ) -> Result<Session, D1Error> {
-        let apps = self.apps.lock().unwrap();
-        // Check the Scope before disclosing whether the App can serve a query.
-        let entry = apps.get(name).ok_or_else(|| not_found(name))?;
-        reach_app(scope, name, entry.managed_by.as_ref())?;
-        let entry = live_in(&apps, name)?;
-        self.refuse_while_closing()?;
-        let busy = || {
-            Error::Conflict(format!(
-                "App {name} has a Roll or another exclusive operation in progress"
-            ))
-        };
-        if entry.workerd_committing {
-            return Err(busy().into());
-        }
-        let node = entry
-            .workerd
-            .clone()
-            .filter(|node| node.running())
-            .ok_or_else(|| {
-                D1Error::Unavailable(format!("App {name} has no running workerd Instance"))
-            })?;
-        let roll = entry
-            .roll_lock
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| busy())?;
-        Ok(Session {
-            supervisor: self.clone(),
-            node,
-            cancelled: entry.operators.subscribe(),
-            _roll: roll,
-        })
-    }
-}
-
 impl Session {
-    pub(crate) async fn request(
+    pub(crate) async fn d1_request(
         self,
         database: String,
         body: Option<Bytes>,
-    ) -> Result<Value, D1Error> {
+    ) -> Result<Value, OperatorError> {
         // Once sent, SQL may run even if the HTTP caller disconnects. Keep
         // the Roll lock until the Operator answers or the request is fenced.
         tokio::spawn(async move { self.run(&database, body).await })
@@ -102,7 +40,7 @@ impl Session {
             .map_err(|error| Error::Internal(anyhow!("D1 Operator task failed: {error}")))?
     }
 
-    async fn run(mut self, database: &str, body: Option<Bytes>) -> Result<Value, D1Error> {
+    async fn run(mut self, database: &str, body: Option<Bytes>) -> Result<Value, OperatorError> {
         let writes_sql = body.is_some();
         let request = match body {
             Some(body) => request(
@@ -125,13 +63,13 @@ impl Session {
         };
         tokio::select! {
             biased;
-            _ = self.supervisor.bucket.fence().cancelled() => Err(D1Error::Unavailable("organismd no longer holds the Bucket lease".into())),
-            _ = self.supervisor.cleanup_stop.cancelled() => Err(D1Error::Unavailable("organismd is stopping".into())),
+            _ = self.supervisor.bucket.fence().cancelled() => Err(OperatorError::Unavailable("organismd no longer holds the Bucket lease".into())),
+            _ = self.supervisor.cleanup_stop.cancelled() => Err(OperatorError::Unavailable("organismd is stopping".into())),
             _ = deleting => {
                 if writes_sql { self.node.stop().await; }
                 Err(Error::Conflict("the App is being deleted".into()).into())
             },
-            _ = self.node.exited() => Err(D1Error::Unavailable("the workerd Instance exited".into())),
+            _ = self.node.exited() => Err(OperatorError::Unavailable("the workerd Instance exited".into())),
             result = tokio::time::timeout(self.supervisor.roll_timeout, request) => {
                 match result {
                     Ok(Ok(reply)) => Ok(reply),
@@ -144,7 +82,7 @@ impl Session {
                         // Dropping the client future does not cancel SQL in
                         // workerd. Reap before giving up our Roll exclusion.
                         if writes_sql { self.node.stop().await; }
-                        Err(D1Error::Unavailable("the D1 Operator request timed out; its SQL may have run".into()))
+                        Err(OperatorError::Unavailable("the D1 Operator request timed out; its SQL may have run".into()))
                     }
                 }
             }

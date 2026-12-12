@@ -63,6 +63,8 @@ pub struct DaemonConfig {
     pub max_request_body_bytes: Option<u64>,
     /// `limits.maxRequestBodyBytes`; unset leaves the workerd router's default.
     pub router_body_limit: Option<u64>,
+    /// `operator.maxBodyBytes`; unset keeps the Operator default.
+    pub operator_body_limit: Option<u64>,
     /// `celld.portRange` as its first and last port; unset takes
     /// [`super::daemon_port_range`], else organismd's default.
     pub port_range: Option<(u16, u16)>,
@@ -110,6 +112,7 @@ impl Default for DaemonConfig {
             max_resident_cells: None,
             max_request_body_bytes: None,
             router_body_limit: None,
+            operator_body_limit: None,
             port_range: None,
             log_file: None,
             tailscale: None,
@@ -296,6 +299,9 @@ impl Harness {
         }
         if let Some(bytes) = config.router_body_limit {
             body["limits"]["maxRequestBodyBytes"] = json!(bytes);
+        }
+        if let Some(bytes) = config.operator_body_limit {
+            body["operator"]["maxBodyBytes"] = json!(bytes);
         }
         if let Some((first, last)) = config.port_range.or_else(super::daemon_port_range) {
             body["celld"]["portRange"] = json!({ "first": first, "last": last });
