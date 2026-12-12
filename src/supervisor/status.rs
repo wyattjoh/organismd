@@ -21,6 +21,8 @@ pub struct Status {
     pub id: String,
     /// Worker Access Commit/Artifact protocol supported by this daemon.
     pub worker_access_version: u32,
+    /// Workerd Commit protocol supported by this daemon, independent of App health.
+    pub workerd_commit_version: u32,
     pub apps: Vec<AppStatus>,
     /// organismd's tailnet node, read from `tailscaled` at request time.
     pub tailscale: TailscaleView,
@@ -146,6 +148,7 @@ impl Supervisor {
                 },
             },
             worker_access_version: super::commit::WORKER_ACCESS_VERSION,
+            workerd_commit_version: super::commit::WORKERD_COMMIT_VERSION,
             storage_credentials: self.celld.credentials().view(),
             state_reseal,
         }

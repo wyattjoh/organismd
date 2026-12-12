@@ -36,10 +36,17 @@ const cases = [
 for (const phase of ["diff", "reconcile"] as const) {
   describe(`WorkerLive.${phase} legacy alias guard`, () => {
     for (const [label, rows] of cases) {
-      test(`refuses ${label} before any HTTP or staging`, async () => {
-        const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((() => {
-          throw new Error("fixture must not access HTTP");
-        }) as unknown as typeof globalThis.fetch);
+      test(`refuses ${label} before App requests or staging`, async () => {
+        const calls: string[] = [];
+        const fetchStatus = (...[input, init]: Parameters<typeof fetch>) => {
+          const path = new URL(String(input)).pathname;
+          calls.push(`${init?.method} ${path}`);
+          if (path !== "/status") throw new Error(`unexpected request: ${path}`);
+          return Promise.resolve(Response.json({ id: "test-organism", workerdCommitVersion: 1 }));
+        };
+        const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(
+          Object.assign(fetchStatus, { preconnect: fetch.preconnect }),
+        );
         try {
           const run = Effect.gen(function* () {
             const provider = yield* Provider.Provider("Cloudflare.Worker");
@@ -83,7 +90,7 @@ for (const phase of ["diff", "reconcile"] as const) {
           await expect(Effect.runPromise(run as Effect.Effect<unknown>)).rejects.toThrow(
             "pinned name",
           );
-          expect(fetchSpy).toHaveBeenCalledTimes(0);
+          expect(calls).toEqual(["GET /status"]);
         } finally {
           fetchSpy.mockRestore();
         }

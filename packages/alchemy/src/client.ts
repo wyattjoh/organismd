@@ -83,6 +83,10 @@ export type Status = {
    * The Organism's id, derived from its bucket.
    */
   id: string;
+  /**
+   * The daemon's workerd Commit protocol version, absent on legacy daemons.
+   */
+  workerdCommitVersion?: number | undefined;
   /** Absent on a daemon predating Worker Access Commits. */
   workerAccessVersion?: number;
   sandbox?: { mode: "none" | "landlock" };
@@ -317,6 +321,15 @@ export class StackLeaseError extends Data.TaggedError("StackLeaseError")<{
  * its Scope allows it.
  */
 export class OrganismScopeError extends Data.TaggedError("OrganismScopeError")<{
+  readonly message: string;
+}> {
+  readonly [UserFacing] = true;
+}
+
+/**
+ * The daemon does not advertise a workerd Commit protocol this provider supports.
+ */
+export class WorkerdCommitVersionError extends Data.TaggedError("WorkerdCommitVersionError")<{
   readonly message: string;
 }> {
   readonly [UserFacing] = true;

@@ -734,10 +734,18 @@ export const WorkerLive = () =>
     Cloudflare.Worker,
     Effect.gen(function* () {
       const client = yield* Client.fromEnv().pipe(Effect.orDie);
-      // Read once per command, and only by a Worker with a `domain`, Service
-      // tags, or a binding to its own URL, and by a member with its own
-      // Service that doesn't Commit its App.
+      // Alchemy resolves the live provider during planning even when a Worker's
+      // props are unresolved and it skips `read`. Reuse this status for URLs.
       const status = yield* Effect.cached(client.status());
+      const { workerdCommitVersion } = yield* status.pipe(Effect.orDie);
+      if (workerdCommitVersion !== 1) {
+        return yield* Effect.die(
+          new Client.WorkerdCommitVersionError({
+            message:
+              "Organism: This provider is workerd-only and requires a daemon advertising workerdCommitVersion: 1 at GET /status.",
+          }),
+        );
+      }
       // For the deletes of one command: the Workers whose delete began, the
       // App each member is in as the Worker Committing it last recorded, and
       // the Apps deleted, so concurrent deletes delete each App once.

@@ -344,7 +344,9 @@ describe("Organism profiles", () => {
           });
         }
         if (pathname === "/version") return Response.json({ version: 5 });
-        if (pathname === "/status") return Response.json({ id: "test-organism" });
+        if (pathname === "/status") {
+          return Response.json({ id: "test-organism", workerdCommitVersion: 1 });
+        }
         if (pathname.startsWith("/apps/"))
           return Response.json({ error: "not found" }, { status: 404 });
         if (pathname.endsWith("/resources") || pathname.endsWith("/replaced-resources"))

@@ -30,6 +30,9 @@ use crate::state::{self, Claim};
 use crate::tailscale::ServiceView;
 
 pub(crate) use worker_access::VERSION as WORKER_ACCESS_VERSION;
+
+/// The workerd Commit protocol advertised by this daemon at `GET /status`.
+pub(super) const WORKERD_COMMIT_VERSION: u32 = 1;
 pub use worker_access::WorkerAccess;
 pub(super) use worker_access::gated as gated_access;
 

@@ -438,6 +438,25 @@ fn deploy(name: &str, stack: &str, stages: &[&str], allow: &[&str]) -> Value {
     })
 }
 
+#[test]
+fn status_advertises_workerd_commit_before_any_app_exists() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = daemon(&harness, &bucket, ADMIN);
+    let (_, token) = mint(&daemon, deploy("shop-ci", "Shop", &["prod"], &[]));
+
+    let (code, full) = daemon.request("GET", "/status", None);
+    assert_eq!(code, 200, "{full}");
+    assert_eq!(full["apps"], json!([]));
+    assert_eq!(full["workerdCommitVersion"], 1);
+
+    let (code, scoped) = daemon.remote_request("GET", "/status", Some(&token), None);
+    assert_eq!(code, 200, "{scoped}");
+    assert_eq!(scoped["apps"], json!([]));
+    assert_eq!(scoped["workerdCommitVersion"], 1);
+    assert!(scoped.get("stateReseal").is_none());
+}
+
 /// A Stack lease a deploy token took over TCP.
 struct Lease {
     stack: String,
