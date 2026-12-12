@@ -11,6 +11,8 @@ The `1.0.0` release requires the coordinated dependency versions below:
 - `alchemy`, `@alchemy.run/cloudflare` and any other `@alchemy.run/*` dependencies: `2.0.0-beta.88`.
 - `effect` and any `@effect/*` dependencies or overrides: `4.2.1`.
 
+Avoid `alchemy plan --detailed` for stacks declaring stock raw/JWK `SecretKey` props: Alchemy beta.88 unwraps those values before rendering the detailed plan, so they may be displayed. The default `alchemy state read` view masks values. This is the known INFRA-466 limitation; do not treat the default State masking as protection for detailed plans.
+
 Install `@alchemy.run/cloudflare` directly in stacks that import Cloudflare resources, and replace the removed Alchemy subpath:
 
 ```ts
