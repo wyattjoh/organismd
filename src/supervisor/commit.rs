@@ -6,6 +6,7 @@ mod candidate;
 mod worker_access;
 mod workerd_restore;
 mod workerd_roll;
+mod workerd_secrets;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use crate::access::{self, Scope};
 use crate::app;
 use crate::artifact::{self, Artifact};
 use crate::registry::Deployed;
+use crate::secrets::commit_sets::{SecretBindings, identity_required};
 use crate::state::{self, Claim};
 use crate::tailscale::ServiceView;
 
@@ -472,6 +474,7 @@ impl Supervisor {
         self: &Arc<Self>,
         name: &str,
         commit: Deployed,
+        mut secrets: SecretBindings,
         claim: Option<Claim>,
     ) -> Result<Committed, Error> {
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
@@ -483,6 +486,10 @@ impl Supervisor {
         })?;
         let claimed = || state::check_for(claim.as_ref(), name, managed_by.as_ref());
         claimed().await?;
+        secrets.retain(|_, bindings| !bindings.is_empty());
+        if !secrets.is_empty() && self.secrets.commit_sealer().is_none() {
+            return Err(Error::Conflict(identity_required()));
+        }
         let _rolling = lock.lock().await;
         let (current, runtime) = self.live_entry(name, |entry| (entry.created, entry.runtime))?;
         check_incarnation(name, created, current)?;

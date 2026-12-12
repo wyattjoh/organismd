@@ -172,12 +172,14 @@ impl Supervisor {
             _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
             artifacts = self.load_workers(name, deployed) => artifacts?,
         };
+        let secrets = self.load_workerd_secrets(&fallback).await?;
         let candidate = self
             .start_workerd_candidate(
                 &fallback,
                 deployed,
                 artifacts,
                 super::candidate::CandidateClasses::Restore,
+                &secrets,
             )
             .await?;
         let node = Arc::new(self.own_workerd(
@@ -223,8 +225,8 @@ impl Supervisor {
             // acknowledged fields after this lock holder reaps the child.
             let entry = apps.get_mut(name).expect("Commit lock holds the App");
             entry.port = record.port;
-            entry.version = record.version;
-            entry.sqlite_class_keys = record.sqlite_class_keys;
+            entry.version = record.version.clone();
+            entry.sqlite_class_keys = record.sqlite_class_keys.clone();
             self.install_workerd(entry, &node)
         };
         self.changed.notify_one();
@@ -241,6 +243,7 @@ impl Supervisor {
             );
         }
         self.publish_services();
+        self.prune_workerd_secrets(&record).await;
         Ok(node)
     }
 }

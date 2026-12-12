@@ -10,6 +10,7 @@ use super::{Error, Supervisor, served_script, with_vars, worker_scripts};
 use crate::app_config::ClassKeys;
 use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record, Runtime};
+use crate::secrets::commit_sets::SecretBindings;
 use crate::supervisor::{Placement, check_incarnation, not_found, remove_dir};
 use crate::workerd::config::{
     AppConfigInput, ClassPlan, ClusterSettings, R2Store, SocketBindings, WorkerInput,
@@ -113,6 +114,7 @@ impl Supervisor {
         deployed: &Deployed,
         artifacts: Vec<Artifact>,
         classes: CandidateClasses,
+        secrets: &SecretBindings,
     ) -> Result<WorkerdCandidate<'_>, Error> {
         self.launch_workerd_candidate(record, deployed, artifacts, classes, false, async {
             Ok(())
@@ -136,7 +138,7 @@ impl Supervisor {
         }
         if deployed.secrets.is_some() {
             return Err(Error::Invalid(
-                "workerd Commit secrets require INFRA-447".into(),
+                "workerd does not support legacy token-based Commit secrets".into(),
             ));
         }
         self.require_access_sandbox(deployed)?;
@@ -262,6 +264,7 @@ impl Supervisor {
                 r2_store: Some(r2_store),
             },
             class_plan,
+            secrets,
         )
         .map_err(Error::Invalid)?;
 
@@ -294,6 +297,7 @@ impl Supervisor {
             InstanceSpec {
                 program,
                 config: encoded.bytes,
+                confidential_config: !secrets.is_empty(),
                 data_dir,
                 bucket,
                 region: region.to_owned(),
@@ -440,7 +444,13 @@ mod tests {
         let (_dir, supervisor, mut record, deployed, artifacts) = fixture(None);
         record.deployed = Some(deployed.clone());
         let error = supervisor
-            .start_workerd_candidate(&record, &deployed, artifacts, CandidateClasses::Restore)
+            .start_workerd_candidate(
+                &record,
+                &deployed,
+                artifacts,
+                CandidateClasses::Restore,
+                &Default::default(),
+            )
             .await
             .err()
             .expect("restore cannot assign a new key");
@@ -485,6 +495,7 @@ mod tests {
                 &deployed,
                 artifacts.clone(),
                 CandidateClasses::Commit,
+                &Default::default(),
             )
             .await
             .unwrap_or_else(|error| panic!("{}", error.message()));
@@ -530,7 +541,13 @@ mod tests {
         );
         artifacts.push(router);
         let routed = supervisor
-            .start_workerd_candidate(&record, &deployed, artifacts, CandidateClasses::Commit)
+            .start_workerd_candidate(
+                &record,
+                &deployed,
+                artifacts,
+                CandidateClasses::Commit,
+                &Default::default(),
+            )
             .await
             .unwrap_or_else(|error| panic!("{}", error.message()));
         let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -550,7 +567,13 @@ mod tests {
     async fn failed_workerd_candidate_releases_its_slot() {
         let (_dir, supervisor, record, deployed, artifacts) = fixture(None);
         let error = supervisor
-            .start_workerd_candidate(&record, &deployed, artifacts, CandidateClasses::Commit)
+            .start_workerd_candidate(
+                &record,
+                &deployed,
+                artifacts,
+                CandidateClasses::Commit,
+                &Default::default(),
+            )
             .await
             .err()
             .expect("an unreachable bucket cannot become ready");

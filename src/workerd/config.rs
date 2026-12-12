@@ -9,12 +9,14 @@ use sha2::{Digest, Sha256};
 
 mod classes;
 mod r2;
+mod secret_bindings;
 
 pub(crate) use self::r2::R2Store;
 
 pub(crate) use self::classes::{ClassPlan, preflight_class_update, restore_class_plan};
 use crate::app_config::{ClassId, ClassKeys};
 use crate::artifact::Artifact;
+use crate::secrets::commit_sets::{SecretBinding, SecretBindings};
 
 /// One Worker in an App Config, with its stable service name and Artifact.
 pub struct WorkerInput<'a> {
@@ -30,7 +32,7 @@ pub struct AppConfigInput<'a> {
     /// this pure producer only places the resulting path in the Config.
     pub assets_root: &'a Path,
     /// Names of secret vars by `(script, binding)`. Artifact vars have no secret classification;
-    /// the caller supplies this explicitly. Native secret values are not available until INFRA-447.
+    /// the caller supplies this explicitly. Commit-only bindings are separate.
     pub secret_vars: &'a BTreeSet<(String, String)>,
 }
 
@@ -75,13 +77,20 @@ impl Default for ClusterSettings {
     }
 }
 
-/// The exact encoded Config and its content hash.
-#[derive(Debug)]
+/// The exact encoded Config and its content hash. Encoded bytes can contain secrets.
 pub struct EncodedConfig {
     pub bytes: Vec<u8>,
     pub version: String,
     /// Registry map after applying the current class requests.
     pub class_keys: ClassKeys,
+}
+
+impl std::fmt::Debug for EncodedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedConfig")
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Encodes a deterministic fixture Config using the vendored workerd schema.
@@ -102,7 +111,7 @@ fn encode_app_config_with_runtime(
     cluster: &ClusterSettings,
 ) -> Result<EncodedConfig, String> {
     let classes = preflight_class_update(input.workers, &ClassKeys::default())?;
-    encode_preflighted_app_config(input, sockets, cluster, classes)
+    encode_preflighted_app_config(input, sockets, cluster, classes, &SecretBindings::new())
 }
 
 /// Encodes a Config with preflighted active namespaces and Instance settings.
@@ -111,6 +120,7 @@ pub(crate) fn encode_preflighted_app_config(
     sockets: &SocketBindings,
     cluster: &ClusterSettings,
     classes: ClassPlan,
+    secrets: &SecretBindings,
 ) -> Result<EncodedConfig, String> {
     if sockets.public_name.is_empty()
         || sockets.operator_name.is_empty()
@@ -127,8 +137,21 @@ pub(crate) fn encode_preflighted_app_config(
         worker.artifact.validate()?;
         validate_worker_config(worker)?;
     }
-    let bytes = encode_config(input, &classes, sockets, cluster, false)?;
-    let version = hex_digest(&encode_config(input, &classes, sockets, cluster, true)?);
+    for script in secrets.keys() {
+        if !input
+            .workers
+            .iter()
+            .any(|worker| worker.script == script && worker.artifact.module.is_some())
+        {
+            return Err(format!(
+                "secret bindings target {script:?}, which has no Worker module"
+            ));
+        }
+    }
+    let bytes = encode_config(input, &classes, sockets, cluster, secrets, false)?;
+    let version = hex_digest(&encode_config(
+        input, &classes, sockets, cluster, secrets, true,
+    )?);
     Ok(EncodedConfig {
         bytes,
         version,
@@ -149,6 +172,7 @@ fn encode_config(
     classes: &ClassPlan,
     sockets: &SocketBindings,
     cluster: &ClusterSettings,
+    secrets: &SecretBindings,
     redact_secrets: bool,
 ) -> Result<Vec<u8>, String> {
     let mut message = Builder::new(HeapAllocator::new());
@@ -202,7 +226,7 @@ fn encode_config(
                 ));
             }
         }
-        validate_binding_names(worker.artifact)?;
+        validate_binding_names(worker.artifact, secrets.get(worker.script))?;
     }
     let mut worker_service_index = 0;
     for worker in workers {
@@ -278,7 +302,8 @@ fn encode_config(
             + d1_databases.len()
             + queue_producers.len()
             + workflows.len()
-            + r2_buckets.len();
+            + r2_buckets.len()
+            + secrets.get(worker.script).map_or(0, BTreeMap::len);
         let mut bindings = target.reborrow().init_bindings(binding_count as u32);
         for (index, (name, value)) in vars.iter().enumerate() {
             let mut binding = bindings.reborrow().get(index as u32);
@@ -379,6 +404,17 @@ fn encode_config(
         )?;
         for (index, bucket) in r2_buckets.iter().enumerate() {
             r2::write_binding(bindings.reborrow().get((r2_index + index) as u32), bucket)?;
+        }
+        if let Some(secrets) = secrets.get(worker.script) {
+            let start = binding_count - secrets.len();
+            for (i, (name, value)) in secrets.iter().enumerate() {
+                secret_bindings::write(
+                    bindings.reborrow().get((start + i) as u32),
+                    name,
+                    value,
+                    redact_secrets,
+                )?;
+            }
         }
         if !workflows.is_empty() {
             write_workflows_engine(&mut target, workflows)?;
@@ -1480,8 +1516,19 @@ fn validate_worker_config(worker: &WorkerInput<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_binding_names(artifact: &Artifact) -> Result<(), String> {
+fn validate_binding_names(
+    artifact: &Artifact,
+    secrets: Option<&BTreeMap<String, SecretBinding>>,
+) -> Result<(), String> {
     let mut names = BTreeSet::new();
+    if let Some(secrets) = secrets {
+        for name in secrets.keys() {
+            if name.is_empty() || name.contains('\0') {
+                return Err("a secret binding name must be nonempty and contain no NUL".into());
+            }
+            names.insert(name.as_str());
+        }
+    }
     for name in object(artifact.config.get("vars"), "vars")?.keys() {
         if !names.insert(name.as_str()) {
             return Err(format!("Worker binding name {name:?} is duplicated"));
@@ -2023,6 +2070,71 @@ mod tests {
             error.contains("Workflow name") && error.contains("declared more than once"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn native_secret_bindings_keep_their_types_and_exclude_values_from_version() {
+        use crate::workerd_capnp::worker::binding;
+
+        let mut artifact = artifact();
+        artifact.config.remove("services");
+        let workers = [WorkerInput {
+            script: "shop",
+            artifact: &artifact,
+        }];
+        let input = AppConfigInput {
+            workers: &workers,
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+        };
+        let encode = |value, key| {
+            let secrets = serde_json::from_value(json!({"shop": {
+                "TOKEN": {"type": "secret_text", "text": value},
+                "SETTINGS": {"type": "json", "json": {"token": value}},
+                "KEY": {"type": "secret_key", "keyBase64": key,
+                    "algorithm": {"name": "HMAC", "hash": "SHA-256"}, "usages": ["sign"]},
+            }}))
+            .unwrap();
+            encode_preflighted_app_config(
+                &input,
+                &SocketBindings::default(),
+                &ClusterSettings::default(),
+                preflight_class_update(&workers, &ClassKeys::default()).unwrap(),
+                &secrets,
+            )
+            .unwrap()
+        };
+        let one = encode("synthetic-one", "YWJj");
+        let two = encode("synthetic-two", "ZGVm");
+        assert!(one.bytes != two.bytes);
+        assert_eq!(one.version, two.version);
+        let reader =
+            capnp::serialize::read_message(one.bytes.as_slice(), ReaderOptions::new()).unwrap();
+        let root = reader
+            .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+            .unwrap();
+        let crate::workerd_capnp::service::Worker(worker) =
+            root.get_services().unwrap().get(0).which().unwrap()
+        else {
+            panic!("expected a Worker");
+        };
+        let bindings = worker.unwrap().get_bindings().unwrap();
+        let get = |name| {
+            bindings
+                .iter()
+                .find(|b| b.get_name().unwrap().to_str().unwrap() == name)
+                .unwrap()
+        };
+        assert!(
+            matches!(get("TOKEN").which().unwrap(), binding::Text(Ok(value)) if value.to_str().unwrap() == "synthetic-one")
+        );
+        assert!(
+            matches!(get("SETTINGS").which().unwrap(), binding::Json(Ok(value)) if value.to_str().unwrap() == r#"{"token":"synthetic-one"}"#)
+        );
+        assert!(matches!(
+            get("KEY").which().unwrap(),
+            binding::CryptoKey(Ok(_))
+        ));
     }
 
     #[test]

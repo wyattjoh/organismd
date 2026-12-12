@@ -170,6 +170,7 @@ struct Entry {
     sqlite_class_keys: std::collections::BTreeSet<String>,
     /// Ephemeral per-incarnation peer authentication; never persisted or exposed.
     workerd_peer_key: Option<String>,
+    secret_set: Option<crate::secrets::commit_sets::SetId>,
     /// The App's one Node, once started.
     node: Option<Arc<Node>>,
     /// A published workerd Instance, never used as a celld Node.
@@ -550,6 +551,7 @@ impl Supervisor {
             previous_owner: None,
             class_keys: crate::app_config::ClassKeys::default(),
             sqlite_class_keys: Default::default(),
+            secret_set: None,
             version: None,
             artifact: None,
             deployed: None,
@@ -2201,6 +2203,7 @@ impl Entry {
             class_keys: record.class_keys,
             sqlite_class_keys: record.sqlite_class_keys,
             workerd_peer_key: None,
+            secret_set: record.secret_set,
             node: None,
             workerd: None,
             workerd_pending_port: None,
@@ -2265,6 +2268,7 @@ impl Entry {
             previous_owner: self.previous_owner.clone(),
             class_keys: self.class_keys.clone(),
             sqlite_class_keys: self.sqlite_class_keys.clone(),
+            secret_set: self.secret_set.clone(),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             deployed: self.deployed.clone(),

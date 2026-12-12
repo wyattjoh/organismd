@@ -7,6 +7,8 @@
 //! tokens are stored only as SHA-256 hashes, so the bucket alone reveals
 //! neither a secret nor a usable token.
 
+pub mod commit_sets;
+
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::OsString;
@@ -240,6 +242,10 @@ impl Broker {
             origin,
             locks: Mutex::default(),
         }
+    }
+
+    pub fn commit_sealer(&self) -> Option<&Sealer> {
+        self.sealer.as_ref()
     }
 
     /// Whether the daemon was given an identity to broker secrets with.

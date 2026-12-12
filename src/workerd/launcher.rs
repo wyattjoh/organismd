@@ -111,6 +111,8 @@ pub struct SocketNames {
 pub struct InstanceSpec {
     pub program: PathBuf,
     pub config: Vec<u8>,
+    /// Don't surface runtime diagnostics that may repeat a native secret.
+    pub confidential_config: bool,
     pub data_dir: PathBuf,
     pub bucket: String,
     pub region: String,
@@ -295,10 +297,15 @@ impl Instance {
             .stderr
             .take()
             .context("workerd stderr was not piped")?;
+        let confidential = spec.confidential_config;
         let stderr_task = tokio::spawn(async move {
             let mut s = stderr;
             let mut b = Vec::new();
-            let _ = s.read_to_end(&mut b).await;
+            if confidential {
+                let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+            } else {
+                let _ = s.read_to_end(&mut b).await;
+            }
             b
         });
         let mut stdout = child
@@ -601,6 +608,7 @@ mod tests {
             InstanceSpec {
                 program,
                 config: vec![0; 4 * 1024 * 1024],
+                confidential_config: false,
                 data_dir,
                 bucket: "s3://test/shop".into(),
                 region: "us-east-1".into(),
@@ -965,6 +973,7 @@ export class MovedCounter {
                 r2_store: None,
             },
             classes,
+            &Default::default(),
         )
         .expect("encode real App Config")
     }
@@ -1111,6 +1120,7 @@ export class MovedCounter {
         let mut instance = Instance::launch(InstanceSpec {
             program: program.clone(),
             config: compiled.bytes,
+            confidential_config: false,
             data_dir,
             bucket: format!("s3://{bucket}/{app}"),
             region: region.clone(),
@@ -1212,6 +1222,7 @@ export class MovedCounter {
         let mut restarted = Instance::launch(InstanceSpec {
             program,
             config: restarted_config.bytes,
+            confidential_config: false,
             data_dir: restarted_data_dir,
             bucket: format!("s3://{bucket}/{app}"),
             region,

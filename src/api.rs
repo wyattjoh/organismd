@@ -643,10 +643,9 @@ struct CommitRequest {
     /// token, which must not ride in a content-addressed Artifact.
     #[serde(default)]
     vars: BTreeMap<String, String>,
-    /// Issue an App token for the Deployment and add the broker URL and the
-    /// token as these vars.
+    /// Native App secrets by Worker script and binding name. Never enter Deployed.
     #[serde(default)]
-    secrets: Option<supervisor::CommitSecrets>,
+    secrets: crate::secrets::commit_sets::SecretBindings,
     /// The shape from before per-Worker exposure, refused by name.
     #[serde(default)]
     artifacts: Retired,
@@ -654,7 +653,9 @@ struct CommitRequest {
 
 impl CommitRequest {
     /// The Commit it asks for.
-    fn into_commit(self) -> Result<Deployed, supervisor::Error> {
+    fn into_commit(
+        self,
+    ) -> Result<(Deployed, crate::secrets::commit_sets::SecretBindings), supervisor::Error> {
         let refused = |why: &str| Err(supervisor::Error::Invalid(why.to_string()));
         if self.artifacts.present() {
             return refused(
@@ -669,12 +670,15 @@ impl CommitRequest {
                 "defaultScript: a Commit names the script serving the Hosts naming no Worker",
             );
         }
-        Ok(Deployed {
-            workers,
-            vars: self.vars,
-            secrets: self.secrets,
-            default_script: self.default_script,
-        })
+        Ok((
+            Deployed {
+                workers,
+                vars: self.vars,
+                secrets: None,
+                default_script: self.default_script,
+            },
+            self.secrets,
+        ))
     }
 }
 
@@ -682,16 +686,23 @@ async fn commit(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
     Leased(claim): Leased,
-    JsonBody(request): JsonBody<CommitRequest>,
+    request: Result<Json<CommitRequest>, JsonRejection>,
 ) -> Response {
-    let commit = match request.into_commit() {
+    let Ok(Json(request)) = request else {
+        // Serde data errors may contain the offending value, including secrets.
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid Commit request body".into(),
+        );
+    };
+    let (commit, secrets) = match request.into_commit() {
         Ok(commit) => commit,
         Err(refused) => return refused.into_response(),
     };
     let artifact = commit.workers.last().map(|worker| worker.artifact.clone());
     // A disconnected caller must not abandon a live candidate or Registry CAS.
     let app_name = name.clone();
-    let committed = tokio::spawn(async move { supervisor.commit(&app_name, commit, claim).await })
+    let committed = tokio::spawn(async move { supervisor.commit(&app_name, commit, secrets, claim).await })
         .await
         .unwrap_or_else(|error| {
             Err(supervisor::Error::Internal(anyhow::anyhow!(

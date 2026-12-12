@@ -16,6 +16,106 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 #[test]
+fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
+    use age::secrecy::ExposeSecret as _;
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let plaintext = "synthetic-never-store-in-plaintext";
+    let route = "/apps/native/commit";
+    let prefix = "_organism/secrets/native";
+    let worker = json!({
+        "module": { "name": "worker.js", "content": r#"
+            export default { async fetch(request, env) {
+                const bytes = new Uint8Array(await crypto.subtle.sign('HMAC', env.KEY, new Uint8Array([1])));
+                return Response.json([env.TEXT.startsWith('synthetic-'), env.JSON.enabled,
+                    env.KEY.type, env.KEY.extractable, bytes.length]);
+            }};
+        "# },
+        "config": { "compatibility_date": "2026-09-01" },
+    });
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("native");
+    let artifact = daemon.stage(worker);
+    let request = json!({
+        "defaultScript": "native", "workers": [{ "script": "native", "artifact": artifact }],
+        "secrets": { "native": {
+            "TEXT": { "type": "secret_text", "text": plaintext },
+            "JSON": { "type": "json", "json": { "enabled": true } },
+            "KEY": { "type": "secret_key", "keyBase64": "c3ludGhldGljLWhtYWM=",
+                "algorithm": { "name": "HMAC", "hash": "SHA-256" }, "usages": ["sign"] }
+        } }
+    });
+    let (status, response) = daemon.request("POST", route, Some(request.clone()));
+    assert_eq!(status, 409, "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("secrets identity")
+    );
+    assert!(bucket.keys(prefix).is_empty());
+    assert!(!daemon.logs().contains(plaintext));
+    assert!(daemon.stop().success());
+
+    let identity = age::x25519::Identity::generate();
+    let boot = || {
+        harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                secrets_identity: Some(identity.to_string().expose_secret().to_owned()),
+                ..DaemonConfig::default()
+            },
+        )
+    };
+    let mut daemon = boot();
+    let mut bad = request.clone();
+    bad["secrets"]["native"]["KEY"]["keyBase64"] = json!(plaintext);
+    let (status, failure) = daemon.request("POST", route, Some(bad));
+    assert_eq!(status, 400);
+    assert!(!failure.to_string().contains(plaintext));
+    assert!(
+        bucket.keys(prefix).is_empty(),
+        "failed candidate left a set"
+    );
+    assert_eq!(
+        daemon.request("GET", "/apps/native", None).1["version"],
+        Value::Null
+    );
+
+    let (status, result) = daemon.request("POST", route, Some(request));
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    let record = bucket.get("_organism/apps/native.json").unwrap();
+    assert!(!record.contains(plaintext));
+    let record: Value = serde_json::from_str(&record).unwrap();
+    let key = format!(
+        "{prefix}/{}/sets/{}.age",
+        record["created"],
+        record["secretSet"].as_str().unwrap()
+    );
+    assert_eq!(bucket.keys(prefix), std::slice::from_ref(&key));
+    let ciphertext = bucket.get(&key).unwrap();
+    assert!(ciphertext.starts_with("age-encryption.org/v1\n"));
+    assert!(!ciphertext.contains(plaintext));
+    assert!(!daemon.logs().contains(plaintext));
+    let assert_serves = |daemon: &harness::Daemon| {
+        let (_, app) = daemon.request("GET", "/apps/native", None);
+        assert_eq!(app["version"], result["version"], "{app}");
+        assert_eq!(
+            http_get(&format!("127.0.0.1:{}", app["port"]), "/"),
+            (200, r#"[true,true,"secret",false,32]"#.into())
+        );
+    };
+    assert_serves(&daemon);
+    assert!(daemon.stop().success());
+    let daemon = boot();
+    assert_serves(&daemon);
+    assert_eq!(daemon.request("DELETE", "/apps/native", None).0, 204);
+    assert!(bucket.keys(prefix).is_empty());
+    assert!(!daemon.logs().contains(plaintext));
+}
+
+#[test]
 fn first_commit_routes_assets_without_an_env_binding() {
     let harness = Harness::start();
     let bucket = harness.bucket();

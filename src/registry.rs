@@ -55,6 +55,9 @@ pub struct Record {
     /// SQL capability belongs to the durable uniqueKey, even when its class is retired.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub sqlite_class_keys: std::collections::BTreeSet<String>,
+    /// Immutable native binding set of the accepted workerd Commit; never values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_set: Option<crate::secrets::commit_sets::SetId>,
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
