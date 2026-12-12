@@ -170,6 +170,23 @@ const writeLegacyRow = async (
   }
 };
 
+/**
+ * Lists the App's Prefix keys for comparison across a Roll. A Node registration
+ * ends with its Node, and workerd can replace an actor's log segments with a
+ * snapshot on handoff. Compare those data files by actor instead of generation;
+ * every other key (including each actor's ownership record) must stay put.
+ */
+const prefixEntries = async (name: string): Promise<string[]> => {
+  const entries = new Set<string>();
+  for (const key of await keys(name)) {
+    const relative = key.slice(name.length + 1);
+    if (/^v1\/nodes\/[0-9a-f]{32}\.(json|probe)$/.test(relative)) continue;
+    const actor = /^(v1\/do\/[^/]+\/[0-9a-f]{64}\/)(?:log|snapshot)\//.exec(relative);
+    entries.add(actor?.[1] ?? relative);
+  }
+  return [...entries];
+};
+
 describe("an App another owner deployed, as `Organism.App` did", () => {
   const stage = unique("t");
   const name = unique("adopt").replace(/[^a-z0-9]+/g, "-");
@@ -196,7 +213,7 @@ describe("an App another owner deployed, as `Organism.App` did", () => {
       expect(await fetchApp(name, "/put")).toEqual({ status: 200, body: "put" });
       expect(await fetchApp(name, "/count")).toEqual({ status: 200, body: "count 1" });
       expect(await fetchApp(name, "/greet")).toEqual({ status: 200, body: "kept 1" });
-      prefix = await keys(name);
+      prefix = await prefixEntries(name);
       expect(prefix).not.toBeEmpty();
       const like = (
         await api("GET", `/state/stacks/OrganismLegacy/stages/${stage}/resources/Cache`)
@@ -236,7 +253,7 @@ describe("an App another owner deployed, as `Organism.App` did", () => {
       expect(await fetchApp(name, "/get")).toEqual({ status: 200, body: "kept" });
       expect(await fetchApp(name, "/count")).toEqual({ status: 200, body: "count 2" });
       expect(await fetchApp(name, "/greet")).toEqual({ status: 200, body: "kept 2" });
-      expect(await keys(name)).toEqual(expect.arrayContaining(prefix));
+      expect(await prefixEntries(name)).toEqual(expect.arrayContaining(prefix));
       const primary = (await api("GET", `/state/stacks/OrganismTest/stages/${stage}/resources/Api`))
         .body;
       expect(primary.attr.workerName).toBe(name);
