@@ -572,7 +572,12 @@ impl Supervisor {
         // otherwise write back.
         self.finish_repair(&name).await?;
         let fallback = match self.registry.get(&name).await {
-            Ok(Some(stale)) => stale,
+            Ok(Some(stale)) if stale.deleted => stale,
+            Ok(Some(_)) => {
+                return Err(Error::Conflict(format!(
+                    "App {name} already has a Registry record"
+                )));
+            }
             Ok(None) => Record {
                 deleting: true,
                 ..record.clone()
@@ -887,6 +892,19 @@ impl Supervisor {
         claim: Option<&Claim>,
         fallback: Record,
     ) -> Result<UpdateVersion, Error> {
+        self.write_record_while(record, claim, fallback, std::future::pending())
+            .await
+    }
+
+    /// An unpublished Instance exiting revokes permission to publish its Config.
+    /// If its PUT has already started, repair conditionally just like lease loss.
+    async fn write_record_while(
+        &self,
+        record: &Record,
+        claim: Option<&Claim>,
+        fallback: Record,
+        abort: impl Future<Output = Error>,
+    ) -> Result<UpdateVersion, Error> {
         let name = &record.app.name;
         // Refused before anything is sent, there is nothing to repair.
         state::check(claim).await?;
@@ -895,15 +913,19 @@ impl Supervisor {
             (self.apps.lock().unwrap().get_mut(name)).and_then(|entry| entry.stored.take());
         let previous = stored.clone();
         let what = format!("the Registry record of App {name} was written");
-        let written = state::fence(claim, &what, async {
+        let put = state::fence(claim, &what, async {
             (self.registry.put(record, stored).await).map_err(|error| match crate::bucket::lost_race(&error) {
                 true => Error::Conflict(format!(
                     "the Registry record of App {name} changed while it was being written; try again"
                 )),
                 false => Error::Internal(error),
             })
-        })
-        .await;
+        });
+        let written = tokio::select! {
+            biased;
+            refused = abort => Err(refused),
+            written = put => written,
+        };
         let (stored, unrepaired, written) = match written {
             Ok(version) => (Some(version.clone()), None, Ok(version)),
             Err(error) if record.deleting && !fallback.deleting => {

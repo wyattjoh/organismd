@@ -173,11 +173,16 @@ impl Registry {
             .with_context(|| format!("write App {name} to the Registry"))
     }
 
-    /// The App's record as stored, if there is one that reads as a record.
+    /// The App's record as stored. An unreadable record is not a vacant name.
     pub async fn get(&self, name: &str) -> anyhow::Result<Option<Record>> {
         let body = (self.bucket.get_path(&record_path(name)).await)
             .with_context(|| format!("read App {name} from the Registry"))?;
-        Ok(body.and_then(|body| serde_json::from_slice(&body).ok()))
+        body.map(|body| {
+            serde_json::from_slice(&body).with_context(|| {
+                format!("decode App {name} in the Registry; migrate or repair the existing record")
+            })
+        })
+        .transpose()
     }
 
     /// Every record in the Registry. A record that no longer reads as a valid

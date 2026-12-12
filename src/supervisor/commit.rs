@@ -52,9 +52,7 @@ pub const ROUTER_SCRIPT: &str = "organism-router";
 pub struct CommitWorker {
     pub artifact: String,
     pub script: Option<String>,
-    /// Whether it is the App's router, which deploys last under
-    /// [`ROUTER_SCRIPT`], so celld's selector ends on it and it dispatches
-    /// each request to one of the App's Workers.
+    /// Whether this is the supplied router under [`ROUTER_SCRIPT`].
     pub router: bool,
     /// The Worker's own Tailscale Service, `svc:<script>`; `None` for none.
     pub service: Option<WorkerService>,
@@ -311,9 +309,8 @@ fn worker_scripts<'a>(name: &'a str, commit: &'a Deployed) -> Result<Vec<&'a str
     Ok(layout(name, commit).map(|(_, script)| script).collect())
 }
 
-/// The script `commit`, the App `name`'s, ends on, which the Fleet's
-/// selector names once it finishes: the router's, or else its default
-/// script, or the App's name.
+/// The App Config's ingress service: the router's, or else the default
+/// script, or the App's name for a legacy record.
 fn served_script<'a>(name: &'a str, commit: &'a Deployed) -> &'a str {
     match commit.workers.last() {
         Some(last) if last.router => ROUTER_SCRIPT,
@@ -468,37 +465,9 @@ impl Supervisor {
         Ok(id)
     }
 
-    /// Deploys the staged Artifacts of `workers`, with `vars` added to each
-    /// one's own, as the App's new Deployment and returns its Version once
-    /// every Node serves it. `workers` is in deploy order, callees before
-    /// callers: every other member, each under its own script name, then
-    /// the anchor, under the App's name, and last the App's router,
-    /// when it has one, under [`ROUTER_SCRIPT`]. The Fleet's selector ends on
-    /// the last, which the App's Registry record names the Artifact of.
-    /// A service binding reaching a legacy record's Primary Worker's own
-    /// script name is pointed at the App's name, and one reaching a script
-    /// outside the Commit is refused, since celld could load no Deployment for it.
-    ///
-    /// Between the first and last deploy of a Commit with more than one
-    /// Worker the selector names one the App doesn't serve, another member
-    /// or a routed App's anchor, so no Node of the App starts
-    /// then ([`Self::hold_starts`]). Should a deploy fail meanwhile, the
-    /// App's last good Commit is deployed again before they may
-    /// ([`Self::roll_back`]), and the Commit fails with the deploy's error.
-    ///
-    /// With `secrets`, the Commit issues an App token for the Deployment and
-    /// adds the broker's URL and the token as the vars it names. Once every
-    /// Node serves the new Version, the tokens earlier Commits issued are
-    /// revoked. All of it runs under the App's Commit lock, so no other
-    /// Commit or cleanup interleaves; a Commit that fails revokes nothing,
-    /// because its Deployment may be live.
-    ///
-    /// A Commit that presents a Stack lease needs it live, and held by the
-    /// stack and stage that manage the App, when it arrives, before it
-    /// issues an App token, again immediately before `celld deploy` starts,
-    /// and again before it reports success. A started deploy runs to its end
-    /// even if the lease is lost meanwhile: the Deployment is recorded as the
-    /// App's and served, and the Commit answers 409.
+    /// Builds and activates one App Config from its staged Workers. The
+    /// App's Roll lock serializes Commit, restore, settings and DELETE. A
+    /// Stack claim authorizes the Registry CAS, not a change after it fails.
     pub async fn commit(
         self: &Arc<Self>,
         name: &str,

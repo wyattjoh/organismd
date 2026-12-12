@@ -95,7 +95,10 @@ impl Supervisor {
                 if !node.running() {
                     return Err(Error::Conflict(format!("App {name}'s workerd candidate exited before Commit")));
                 }
-                self.write_record(&record, claim, fallback.clone()).await
+                self.write_record_while(&record, claim, fallback.clone(), async {
+                    node.exited().await;
+                    Error::Conflict(format!("App {name}'s workerd candidate exited during Commit"))
+                }).await
             }.await;
             if let Err(error) = settled {
                 node.stop().await;

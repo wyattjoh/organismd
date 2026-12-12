@@ -270,10 +270,14 @@ impl Public {
     /// all counts.
     pub async fn unserved(&self, app: &str, port: u16, timeout: Duration) -> bool {
         let mut served = self.served.subscribe();
-        tokio::time::timeout(
-            timeout,
-            served.wait_for(|served| served.get(app).is_none_or(|ports| !ports.contains(&port))),
-        )
+        tokio::time::timeout(timeout, async {
+            // Observe all older in-flight route writes before deciding.
+            drop(self.writes.lock().await);
+            served
+                .wait_for(|served| served.get(app).is_none_or(|ports| !ports.contains(&port)))
+                .await
+                .map(|_| ())
+        })
         .await
         .is_ok_and(|waited| waited.is_ok())
     }
@@ -482,16 +486,17 @@ impl Public {
                 // Read under the lock, so a removal that ran meanwhile isn't
                 // undone by an older set.
                 let wanted = routes.borrow_and_update().clone().unwrap_or_default();
-                pingap::write(&self.config_dir(), &self.config.pingap.listen, &wanted)
-                    .map(|()| wanted)
-            };
-            let error = match written {
-                Ok(written) => {
+                pingap::write(&self.config_dir(), &self.config.pingap.listen, &wanted).map(|()| {
                     self.served.send_modify(|served| {
-                        for (app, route) in &written {
+                        for (app, route) in &wanted {
                             served.entry(app.clone()).or_default().insert(route.port);
                         }
                     });
+                    wanted
+                })
+            };
+            let error = match written {
+                Ok(written) => {
                     // Pingap reads the files on its own schedule; a newer
                     // set is written at once and waits out a grace of its own.
                     tokio::select! {

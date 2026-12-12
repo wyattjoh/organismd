@@ -480,10 +480,15 @@ impl Tailscaled {
     /// while that Node runs, so no other App's service can hold it.
     pub async fn unserved(&self, port: u16, timeout: Duration) -> bool {
         let mut served = self.served.subscribe();
-        tokio::time::timeout(
-            timeout,
-            served.wait_for(|served| !served.values().any(|served| *served == port)),
-        )
+        tokio::time::timeout(timeout, async {
+            // A pass may already have read the old target but not yet
+            // recorded its Serve write. It holds `writes` through both.
+            drop(self.writes.lock().await);
+            served
+                .wait_for(|served| !served.values().any(|served| *served == port))
+                .await
+                .map(|_| ())
+        })
         .await
         .is_ok_and(|waited| waited.is_ok())
     }

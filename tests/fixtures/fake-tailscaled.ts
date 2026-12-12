@@ -175,10 +175,13 @@ Bun.serve({
         return new Response("etag mismatch", { status: 412 });
       }
       const delay = join(flag("statedir"), "fake-serve-config-delay-ms");
+      const config = (await request.json()) as Record<string, unknown>;
       if (existsSync(delay)) {
-        await Bun.sleep(Number(readFileSync(delay, "utf8")));
+        const ms = Number(readFileSync(delay, "utf8"));
+        log({ event: "serve-config-pending", config, at: now() });
+        await Bun.sleep(ms);
       }
-      serving.config = (await request.json()) as Record<string, unknown>;
+      serving.config = config;
       saveServing();
       log({ event: "serve-config", config: serving.config, at: now() });
       return new Response(null, { status: 200 });

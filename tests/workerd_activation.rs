@@ -1111,6 +1111,80 @@ fn bucket_fence_reaps_both_the_serving_instance_and_one_waiting_for_registry_ack
 }
 
 #[test]
+fn a_candidate_exit_during_registry_put_does_not_advance_the_roll() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("old"));
+    let (_, old) = daemon.request("GET", "/apps/shop", None);
+    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let key = "_organism/apps/shop.json";
+    let stored: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    let id = daemon.stage(greeter("new"));
+    proxy.hold_first_matching(&format!("PUT /{}/{key}", bucket.name));
+    thread::scope(|scope| {
+        let roll = scope
+            .spawn(|| daemon.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id))));
+        wait_until(
+            "the replacement's Registry PUT",
+            Duration::from_secs(15),
+            || proxy.holding().then_some(()),
+        );
+        let candidate = child_pids(daemon.pid())
+            .into_iter()
+            .find(|pid| *pid != old_pid)
+            .expect("private candidate");
+        signal(candidate, libc::SIGKILL);
+        wait_until(
+            "the replacement being reaped",
+            Duration::from_secs(5),
+            || (!process_alive(candidate)).then_some(()),
+        );
+        proxy.forward_held();
+        let (status, result) = roll.join().unwrap();
+        assert_eq!(status, 409, "{result}");
+    });
+    assert!(process_alive(old_pid));
+    let recovered: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    for field in ["version", "generation", "port", "deployed"] {
+        assert_eq!(recovered[field], stored[field], "{field}");
+    }
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{}", old["port"]), "/"),
+        (200, "old".into())
+    );
+}
+
+#[test]
+fn a_create_cannot_replace_a_legacy_record_that_requires_migration() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    assert!(daemon.stop().success());
+    let key = "_organism/apps/shop.json";
+    let mut legacy: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    legacy["runtime"] = json!("celld");
+    legacy["committing"] = json!("organism-router");
+    legacy["accessCommitPending"] = json!(true);
+    legacy["rollingBack"] = json!(true);
+    let legacy = legacy.to_string();
+    bucket.put(key, &legacy);
+    let daemon = harness.daemon(&bucket);
+    let (status, result) = daemon.request("POST", "/apps", Some(json!({"name": "shop"})));
+    assert!(status >= 400, "{status}: {result}");
+    assert_eq!(bucket.get(key).unwrap(), legacy);
+}
+
+#[test]
 fn a_registry_record_without_a_runtime_marker_is_not_activated() {
     let harness = Harness::start();
     let bucket = harness.bucket();

@@ -308,10 +308,8 @@ pub const DEFAULT_TTL: Duration = Duration::from_millis(10_000);
 
 /// How often, in seconds, a Node re-reads the Fleet's selector on its own
 /// (`CELLD_DEPLOY_POLL_S`): about a century, so it never does in practice.
-/// Between a Commit's first and last deploy the selector may name a member
-/// the App doesn't serve, so a Node adopts a Deployment only when organismd's forced
-/// `POST /reload` asks it to. celld adds it to tokio's `Instant` for its
-/// pointer watcher's interval, which a far larger value would overflow.
+/// The compatibility runtime should not pick up any out-of-band update.
+/// celld adds the delay to a tokio `Instant`, so it must not overflow.
 const DEPLOY_POLL_S: u64 = 100 * 365 * 24 * 60 * 60;
 const DEPLOY_POLL_ENV: &str = "CELLD_DEPLOY_POLL_S";
 

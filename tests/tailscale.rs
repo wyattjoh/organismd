@@ -844,6 +844,65 @@ fn a_roll_swaps_the_serve_target_while_the_service_stays_advertised() {
 }
 
 #[test]
+fn commit_roll_waits_for_an_old_serve_write_already_in_flight() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+
+    let delay = data.path().join("tailscale/fake-serve-config-delay-ms");
+    std::fs::write(&delay, "6500").unwrap();
+    deploy(&daemon, "shop");
+    let (_, old) = daemon.request("GET", "/apps/shop", None);
+    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let initial = serve_config(&daemon, &["shop"]);
+    wait_until(
+        "the first Serve write to be in flight",
+        JOIN_TIMEOUT,
+        || {
+            fake.events_named("serve-config-pending")
+                .iter()
+                .any(|event| event["config"] == initial)
+                .then_some(())
+        },
+    );
+    // Only the already-in-flight write should be delayed, not the replacement.
+    std::fs::write(&delay, "0").unwrap();
+
+    thread::scope(|scope| {
+        let roll = scope.spawn(|| commit_served(&daemon, "shop", worker("updated")));
+        wait_until(
+            "the Roll to acknowledge generation one",
+            JOIN_TIMEOUT,
+            || {
+                let (_, app) = daemon.request("GET", "/apps/shop", None);
+                (app["nodes"][0]["generation"] == 1).then_some(())
+            },
+        );
+        thread::sleep(Duration::from_secs(3));
+        assert!(
+            process_alive(old_pid),
+            "the first Serve write is still pending"
+        );
+        assert!(
+            !fake
+                .events_named("serve-config")
+                .iter()
+                .any(|event| event["config"] == initial)
+        );
+        roll.join().unwrap();
+    });
+    assert!(!process_alive(old_pid));
+    let after = serve_config(&daemon, &["shop"]);
+    assert_ne!(after, initial);
+    assert_eq!(wait_serving(data.path(), &["svc:shop"]), after);
+}
+
+#[test]
 fn serve_answers_every_request_across_a_rolls_swap() {
     let harness = Harness::start();
     let bucket = harness.bucket();

@@ -205,7 +205,10 @@ impl Supervisor {
                 );
             }
             if record.version != fallback.version || record.port != fallback.port || record.sqlite_class_keys != fallback.sqlite_class_keys {
-                self.write_record(&record, None, fallback.clone()).await?;
+                self.write_record_while(&record, None, fallback.clone(), async {
+                    node.exited().await;
+                    Error::Conflict(format!("App {name}'s workerd candidate exited during restore"))
+                }).await?;
             }
             Ok(())
         }
