@@ -225,8 +225,8 @@ impl Supervisor {
             // acknowledged fields after this lock holder reaps the child.
             let entry = apps.get_mut(name).expect("Commit lock holds the App");
             entry.port = record.port;
-            entry.version = record.version.clone();
-            entry.sqlite_class_keys = record.sqlite_class_keys.clone();
+            entry.version = record.version;
+            entry.sqlite_class_keys = record.sqlite_class_keys;
             self.install_workerd(entry, &node)
         };
         self.changed.notify_one();

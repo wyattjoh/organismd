@@ -701,13 +701,14 @@ async fn commit(
     let artifact = commit.workers.last().map(|worker| worker.artifact.clone());
     // A disconnected caller must not abandon a live candidate or Registry CAS.
     let app_name = name.clone();
-    let committed = tokio::spawn(async move { supervisor.commit(&app_name, commit, secrets, claim).await })
-        .await
-        .unwrap_or_else(|error| {
-            Err(supervisor::Error::Internal(anyhow::anyhow!(
-                "the Commit failed: {error}"
-            )))
-        });
+    let committed =
+        tokio::spawn(async move { supervisor.commit(&app_name, commit, secrets, claim).await })
+            .await
+            .unwrap_or_else(|error| {
+                Err(supervisor::Error::Internal(anyhow::anyhow!(
+                    "the Commit failed: {error}"
+                )))
+            });
     respond(committed.map(|committed| {
         json!({
             "app": name,

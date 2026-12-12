@@ -148,7 +148,7 @@ impl Supervisor {
             .lock()
             .unwrap()
             .get(name)
-            .map(|entry| entry.commit.clone());
+            .map(|entry| entry.roll_lock.clone());
         if let Some(lock) = lock {
             // A busy Commit or an unconfirmed DELETE can settle in either
             // direction. Do not delay scans for unrelated Apps behind it.
@@ -160,7 +160,7 @@ impl Supervisor {
                 .lock()
                 .unwrap()
                 .get(name)
-                .and_then(|entry| Arc::ptr_eq(&entry.commit, &lock).then(|| entry.record()));
+                .and_then(|entry| Arc::ptr_eq(&entry.roll_lock, &lock).then(|| entry.record()));
             let Some(record) = snapshot else {
                 return Ok(());
             };

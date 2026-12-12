@@ -8,6 +8,7 @@ use super::candidate::CandidateClasses;
 use super::{Committed, Error, Supervisor, check_incarnation, deployed_scripts, worker_scripts};
 use crate::artifact::Artifact;
 use crate::registry::{Deployed, Record};
+use crate::secrets::commit_sets::SecretBindings;
 use crate::state::{self, Claim};
 use crate::workerd::config::{ClassPlan, WorkerInput, preflight_class_update, restore_class_plan};
 
@@ -19,6 +20,7 @@ impl Supervisor {
         name: &str,
         created: u64,
         commit: Deployed,
+        secrets: &SecretBindings,
         claim: Option<&Claim>,
     ) -> Result<Committed, Error> {
         let (fallback, old, tracked) = self.live_entry(name, |entry| {
@@ -57,16 +59,18 @@ impl Supervisor {
         self.reserve_exposure(name, &commit)?;
         let candidate_generation = next.generation;
         let mut acknowledged = false;
+        let mut staged = None;
         let result = async {
             self.live_entry(name, |entry| {
                 entry.logs.set_scripts(deployed_scripts(entry.deployed.iter().chain([&commit])));
             })?;
+            staged = self.stage_workerd_secrets(&fallback, secrets).await?;
             let candidate = self.launch_workerd_candidate(
                 &next,
                 &commit,
                 artifacts,
-                CandidateClasses::Roll(classes),
-                same_block,
+                CandidateClasses::Roll { plan: classes, same_block },
+                secrets,
                 async {
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
@@ -87,6 +91,7 @@ impl Supervisor {
                 deployed: Some(commit),
                 class_keys: candidate.class_keys,
                 sqlite_class_keys: candidate.sqlite_class_keys,
+                secret_set: staged.clone(),
                 ..next
             };
             let settled = async {
@@ -115,11 +120,12 @@ impl Supervisor {
                 }
                 entry.port = record.port;
                 entry.generation = record.generation;
-                entry.version = record.version;
-                entry.artifact = record.artifact;
-                entry.deployed = record.deployed;
-                entry.class_keys = record.class_keys;
-                entry.sqlite_class_keys = record.sqlite_class_keys;
+                entry.version.clone_from(&record.version);
+                entry.artifact.clone_from(&record.artifact);
+                entry.deployed.clone_from(&record.deployed);
+                entry.class_keys.clone_from(&record.class_keys);
+                entry.sqlite_class_keys.clone_from(&record.sqlite_class_keys);
+                entry.secret_set.clone_from(&record.secret_set);
                 entry.exposing = None;
                 entry.start_error = None;
                 entry.logs.set_scripts(deployed_scripts(&entry.deployed));
@@ -137,6 +143,7 @@ impl Supervisor {
             if fallback.deployed.is_some() {
                 self.remove_workerd_generation(name, fallback.generation);
             }
+            self.prune_workerd_secrets(&record).await;
             if !installed {
                 node.stop().await;
                 self.supervise_workerd(name.to_owned(), created, None);
@@ -146,7 +153,7 @@ impl Supervisor {
             claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
                 "App {name} committed Version {}, but the Commit's Stack lease was lost before it finished: {why}", candidate.version
             )))?;
-            Ok(Committed { version: candidate.version, revoke_pending: false })
+            Ok(Committed { version: candidate.version })
         }.await;
         if result.is_err() {
             let restart = self
@@ -162,6 +169,8 @@ impl Supervisor {
             self.release_exposure(name);
             if !acknowledged {
                 self.remove_workerd_generation(name, candidate_generation);
+                self.discard_workerd_secrets(&fallback, staged.as_ref())
+                    .await;
             }
             if restart {
                 // A refused candidate after stop-first must restore the last

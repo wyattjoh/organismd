@@ -25,7 +25,10 @@ pub(in crate::supervisor) enum CandidateClasses {
     #[cfg(test)]
     Commit,
     Restore,
-    Roll(ClassPlan),
+    Roll {
+        plan: ClassPlan,
+        same_block: bool,
+    },
 }
 
 pub(in crate::supervisor) struct WorkerdCandidate<'a> {
@@ -116,7 +119,7 @@ impl Supervisor {
         classes: CandidateClasses,
         secrets: &SecretBindings,
     ) -> Result<WorkerdCandidate<'_>, Error> {
-        self.launch_workerd_candidate(record, deployed, artifacts, classes, false, async {
+        self.launch_workerd_candidate(record, deployed, artifacts, classes, secrets, async {
             Ok(())
         })
         .await
@@ -128,7 +131,7 @@ impl Supervisor {
         deployed: &Deployed,
         artifacts: Vec<Artifact>,
         classes: CandidateClasses,
-        same_block: bool,
+        secrets: &SecretBindings,
         before_launch: impl Future<Output = Result<(), Error>>,
     ) -> Result<WorkerdCandidate<'_>, Error> {
         if record.runtime != Some(Runtime::Workerd) {
@@ -175,13 +178,20 @@ impl Supervisor {
             .zip(&artifacts)
             .map(|(script, artifact)| WorkerInput { script, artifact })
             .collect();
+        let same_block = matches!(
+            &classes,
+            CandidateClasses::Roll {
+                same_block: true,
+                ..
+            }
+        );
         let mut class_plan = match classes {
             #[cfg(test)]
             CandidateClasses::Commit => {
                 crate::workerd::config::preflight_class_update(&workers, &record.class_keys)
             }
             CandidateClasses::Restore => restore_class_plan(&workers, &record.class_keys),
-            CandidateClasses::Roll(plan) => Ok(plan),
+            CandidateClasses::Roll { plan, .. } => Ok(plan),
         }
         .map_err(Error::Invalid)?;
         class_plan.retain_sqlite(&record.sqlite_class_keys);

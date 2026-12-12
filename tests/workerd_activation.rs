@@ -608,6 +608,243 @@ fn commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object() {
 }
 
 #[test]
+fn native_secret_rotation_keeps_both_sets_until_the_predecessor_is_reaped() {
+    use age::secrecy::ExposeSecret as _;
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = age::x25519::Identity::generate();
+    let boot = || {
+        harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                endpoint: Some(proxy.endpoint.clone()),
+                secrets_identity: Some(identity.to_string().expose_secret().to_owned()),
+                ..DaemonConfig::default()
+            },
+        )
+    };
+    let mut daemon = boot();
+    daemon.create_app("rotation");
+    let artifact = daemon.stage(json!({
+        "module": { "name": "worker.js", "content": "export default { fetch(_, env) { return new Response(env.TOKEN); } };" },
+        "config": { "compatibility_date": "2026-09-01" },
+    }));
+    let request = |text: &str| {
+        let mut commit = only_worker("rotation", &artifact);
+        commit["secrets"] = json!({"rotation": {"TOKEN": {"type": "secret_text", "text": text}}});
+        commit
+    };
+    let first = "synthetic-old-binding";
+    let second = "synthetic-new-binding";
+    let app_url = "/apps/rotation";
+    let commit_url = "/apps/rotation/commit";
+    let registry = "_organism/apps/rotation.json";
+    let registry_put = format!("PUT /{}/{registry}", bucket.name);
+    let prefix = "_organism/secrets/rotation";
+    let stored = || {
+        let bytes = bucket.get(registry).unwrap();
+        assert!(!bytes.contains(first) && !bytes.contains(second));
+        serde_json::from_str::<Value>(&bytes).unwrap()
+    };
+    let set_key = |record: &Value| {
+        format!(
+            "{prefix}/{}/sets/{}.age",
+            record["created"],
+            record["secretSet"].as_str().unwrap()
+        )
+    };
+    let assert_binding = |port, value: &str| {
+        assert_eq!(
+            http_get(&format!("127.0.0.1:{port}"), "/"),
+            (200, value.into())
+        );
+    };
+    let (status, original) = daemon.request("POST", commit_url, Some(request(first)));
+    assert_eq!(status, 200, "{original}\n{}", daemon.logs());
+    let (_, old) = daemon.request("GET", app_url, None);
+    let old_port = old["port"].as_u64().unwrap();
+    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let old_record = stored();
+    let old_key = set_key(&old_record);
+    let old_ciphertext = bucket.get(&old_key).unwrap();
+    assert_binding(old_port, first);
+
+    proxy.refuse_first_matching(&registry_put);
+    let (status, refusal) = daemon.request("POST", commit_url, Some(request(second)));
+    assert_eq!(status, 500, "{refusal}");
+    assert_eq!(stored()["secretSet"], old_record["secretSet"]);
+    assert_eq!(
+        daemon.request("GET", app_url, None).1["nodes"][0]["pid"],
+        old_pid
+    );
+    assert_binding(old_port, first);
+    assert_eq!(
+        bucket.keys(prefix),
+        [old_key.as_str()],
+        "refused set was not discarded"
+    );
+
+    // SeaweedFS has already applied the candidate record, but organismd
+    // has not received its acknowledgement and still publishes the old Slot.
+    proxy.hold_first_response_matching(&registry_put);
+    let new_key = thread::scope(|scope| {
+        let roll = scope.spawn(|| daemon.request("POST", commit_url, Some(request(second))));
+        wait_until(
+            "the replacement Registry ACK",
+            Duration::from_secs(12),
+            || proxy.holding_response().then_some(()),
+        );
+        let next = stored();
+        let new_key = set_key(&next);
+        let new_port = next["port"].as_u64().unwrap();
+        assert_ne!(new_key, old_key);
+        assert_eq!(next["version"], original["version"]);
+        assert_eq!(next["generation"], 1);
+        assert_eq!(daemon.request("GET", app_url, None).1["port"], old_port);
+        assert_binding(old_port, first);
+        assert_binding(new_port, second);
+        assert_eq!(
+            bucket.get(&old_key).as_deref(),
+            Some(old_ciphertext.as_str())
+        );
+        let new_ciphertext = bucket.get(&new_key).unwrap();
+        for ciphertext in [&old_ciphertext, &new_ciphertext] {
+            assert!(ciphertext.starts_with("age-encryption.org/v1\n"));
+            assert!(!ciphertext.contains(first) && !ciphertext.contains(second));
+        }
+
+        // Keep the real predecessor from processing shutdown long enough to
+        // observe post-ACK publication before the supervisor has reaped it.
+        signal(old_pid, libc::SIGSTOP);
+        proxy.forward_held_response();
+        wait_until("the acknowledged Slot", Duration::from_secs(4), || {
+            (daemon.request("GET", app_url, None).1["port"] == new_port).then_some(())
+        });
+        let still_alive = process_alive(old_pid);
+        let retained = bucket.get(&old_key);
+        if still_alive {
+            signal(old_pid, libc::SIGCONT);
+        }
+        let (status, rotated) = roll.join().unwrap();
+        assert!(
+            still_alive,
+            "the predecessor did not survive until the observation"
+        );
+        assert_eq!(retained.as_deref(), Some(old_ciphertext.as_str()));
+        assert_eq!(status, 200, "{rotated}\n{}", daemon.logs());
+        assert_eq!(rotated["version"], original["version"]);
+        assert_binding(new_port, second);
+        new_key
+    });
+    assert!(!process_alive(old_pid));
+    assert_eq!(bucket.keys(prefix), [new_key.as_str()]);
+    assert!(daemon.stop().success());
+    let restored = boot();
+    assert_ne!(restored.data_dir, daemon.data_dir);
+    let app = restored.request("GET", app_url, None).1;
+    assert_eq!(
+        app["version"],
+        original["version"],
+        "{app}\n{}",
+        restored.logs()
+    );
+    assert_eq!(set_key(&stored()), new_key);
+    assert_binding(app["port"].as_u64().unwrap(), second);
+}
+
+#[test]
+fn a_lost_registry_ack_with_blocked_repair_keeps_the_possible_secret_set() {
+    use age::secrecy::ExposeSecret as _;
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = age::x25519::Identity::generate();
+    let boot = || {
+        harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                endpoint: Some(proxy.endpoint.clone()),
+                secrets_identity: Some(identity.to_string().expose_secret().to_owned()),
+                ..DaemonConfig::default()
+            },
+        )
+    };
+    let mut daemon = boot();
+    daemon.create_app("rotation");
+    let artifact = daemon.stage(json!({
+        "module": { "name": "worker.js", "content": "export default { fetch(_, env) { return new Response(env.TOKEN); } };" },
+        "config": { "compatibility_date": "2026-09-01" },
+    }));
+    let request = |text: &str| {
+        let mut commit = only_worker("rotation", &artifact);
+        commit["secrets"] = json!({"rotation": {"TOKEN": {"type": "secret_text", "text": text}}});
+        commit
+    };
+    let route = "/apps/rotation/commit";
+    let registry = "_organism/apps/rotation.json";
+    let registry_put = format!("PUT /{}/{registry}", bucket.name);
+    let prefix = "_organism/secrets/rotation";
+    let (status, first) = daemon.request("POST", route, Some(request("synthetic-first")));
+    assert_eq!(status, 200, "{first}");
+    proxy.hold_first_response_matching(&registry_put);
+    let possible = thread::scope(|scope| {
+        let roll = scope.spawn(|| daemon.request("POST", route, Some(request("synthetic-second"))));
+        wait_until(
+            "the replacement Registry ACK",
+            Duration::from_secs(12),
+            || proxy.holding_response().then_some(()),
+        );
+        let possible = bucket.get(registry).unwrap();
+        proxy.refuse_matching(Some(&registry_put));
+        proxy.drop_held_response();
+        let (status, error) = roll.join().unwrap();
+        assert_eq!(status, 500, "{error}\n{}", daemon.logs());
+        possible
+    });
+    assert_eq!(bucket.get(registry).as_deref(), Some(possible.as_str()));
+    assert_eq!(
+        bucket.keys(prefix).len(),
+        2,
+        "unsettled CAS must retain both sets"
+    );
+    let old = daemon.request("GET", "/apps/rotation", None).1;
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{}", old["port"]), "/"),
+        (200, "synthetic-first".into())
+    );
+
+    assert!(daemon.stop().success());
+    proxy.refuse_matching(None);
+    let restored = boot();
+    assert_ne!(restored.data_dir, daemon.data_dir);
+    let app = restored.request("GET", "/apps/rotation", None).1;
+    assert_eq!(
+        app["version"],
+        first["version"],
+        "{app}\n{}",
+        restored.logs()
+    );
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{}", app["port"]), "/"),
+        (200, "synthetic-second".into())
+    );
+    let possible: Value = serde_json::from_str(&possible).unwrap();
+    let accepted_key = format!(
+        "{prefix}/{}/sets/{}.age",
+        possible["created"],
+        possible["secretSet"].as_str().unwrap()
+    );
+    wait_until(
+        "the now-superseded set to be reclaimed",
+        Duration::from_secs(12),
+        || (bucket.keys(prefix) == [accepted_key.as_str()]).then_some(()),
+    );
+}
+
+#[test]
 fn refused_overlap_roll_preserves_the_old_instance_and_record() {
     let harness = Harness::start();
     let bucket = harness.bucket();

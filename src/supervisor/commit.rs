@@ -31,8 +31,7 @@ pub(crate) use worker_access::VERSION as WORKER_ACCESS_VERSION;
 pub use worker_access::WorkerAccess;
 pub(super) use worker_access::gated as gated_access;
 
-/// A Commit's request for an App token: the vars the broker's URL and the
-/// token go in.
+/// Legacy broker metadata, decoded only from pre-workerd Registry records.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CommitSecrets {
@@ -323,8 +322,6 @@ fn served_script<'a>(name: &'a str, commit: &'a Deployed) -> &'a str {
 /// A Commit's outcome.
 pub struct Committed {
     pub version: String,
-    /// Revoking superseded App tokens failed; `POST
-    /// /apps/{name}/tokens/cleanup` retries it.
 }
 
 /// The config of the Artifact an App's last Commit deployed.
@@ -554,34 +551,8 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Revokes superseded managed broker tokens left over after migration.
-    /// Legacy Apps may still depend on such tokens; only workerd Apps are safe.
-    pub async fn clean_up_tokens(&self, name: &str, scope: Option<&Scope>) -> Result<usize, Error> {
-        let (lock, created) = self.live_entry(name, |entry| {
-            access::reach_app(scope, name, entry.managed_by.as_ref())
-                .map(|()| (entry.roll_lock.clone(), entry.created))
-        })??;
-        let _rolling = lock.lock().await;
-        self.live_entry(name, |entry| {
-            check_incarnation(name, created, entry.created)?;
-            if entry.runtime != Some(crate::registry::Runtime::Workerd) {
-                return Err(Error::Conflict(format!(
-                    "App {name} requires the explicit INFRA-459 migration"
-                )));
-            }
-            Ok(())
-        })??;
-        self.require_broker()?;
-        let held = self.broker_lock(name).await?;
-        self.secrets
-            .revoke_managed_but(&held, name, &[])
-            .await
-            .map_err(Error::Internal)
-    }
-
     /// The config of the Artifact the App's last Commit deployed, read from
-    /// the staged Artifact, so the vars that Commit added (an App token among
-    /// them) are never part of it.
+    /// the staged Artifact, without Commit vars or confidential bindings.
     /// Refused to a deploy token whose `scope` doesn't reach the App.
     pub async fn committed_config(
         &self,
