@@ -16,9 +16,11 @@ fn r2_operator_streams_objects_and_confines_deletes_to_bound_buckets() {
 
     let harness = Harness::start();
     let store = harness.bucket();
+    let proxy = harness.proxy();
     let daemon = harness.daemon_with(
         &store,
         DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
             operator_body_limit: Some(131_072),
             storage_credentials: Some(json!({"mode":"prefix", "backend":"seaweedfs"})),
             secrets_identity: Some(
@@ -41,6 +43,8 @@ fn r2_operator_streams_objects_and_confines_deletes_to_bound_buckets() {
                 if (new URL(request.url).pathname === '/seed') {
                     await env.OTHER.put(key, 'other');
                     await env.PHOTOS.put('also', 'worker');
+                    const gzip = Uint8Array.from(atob('H4sIAAAAAAACA8tIzcnJBwCGphA2BQAAAA=='), (c) => c.charCodeAt(0));
+                    await env.PHOTOS.put('encoded', gzip, {httpMetadata: {contentEncoding: 'gzip'}});
                     return new Response('seeded');
                 }
                 const found = await env.PHOTOS.head(key);
@@ -97,6 +101,22 @@ fn r2_operator_streams_objects_and_confines_deletes_to_bound_buckets() {
         131_072
     );
     assert_eq!(cli(&["r2", "shop", "get", "photos", key]), input);
+    let gzip_hello = [
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 203, 72, 205, 201, 201, 7, 0, 134, 166, 16, 54, 5, 0, 0, 0,
+    ];
+    assert_eq!(cli(&["r2", "shop", "get", "photos", "encoded"]), gzip_hello);
+    assert_eq!(
+        cli(&[
+            "r2",
+            "shop",
+            "get",
+            "photos",
+            "encoded",
+            "--range",
+            "bytes=2-5"
+        ]),
+        [8, 0, 0, 0]
+    );
     assert_eq!(
         cli(&["r2", "shop", "get", "photos", key, "--range", "bytes=17-20"]),
         [17, 18, 19, 20]
@@ -193,6 +213,30 @@ fn r2_operator_streams_objects_and_confines_deletes_to_bound_buckets() {
     );
     assert_eq!(cli(&["r2", "shop", "get", "other", key]), b"other");
     assert_eq!(cli(&["r2", "second", "get", "photos", key]), b"second App");
+
+    // A disconnected PUT caller does not release its App's Roll hold
+    // while workerd is still waiting for the store's acknowledgement.
+    let detached = format!("{bucket}/objects/detached");
+    proxy
+        .hold_first_response_matching(&format!("PUT /{}/shop/buckets/photos/detached", store.name));
+    let mut caller = UnixStream::connect(&daemon.socket).unwrap();
+    write!(
+        caller,
+        "PUT {detached} HTTP/1.1\r\nHost: organismd\r\nContent-Length: 4\r\n\r\nkept"
+    )
+    .unwrap();
+    wait_until(
+        "detached PUT acknowledgement",
+        Duration::from_secs(5),
+        || proxy.holding_response().then_some(()),
+    );
+    drop(caller);
+    assert_eq!(daemon.request("HEAD", &detached, None).0, 409);
+    proxy.forward_held_response();
+    wait_until("finished detached PUT", Duration::from_secs(5), || {
+        (daemon.request("HEAD", &detached, None).0 == 200).then_some(())
+    });
+    assert_eq!(cli(&["r2", "shop", "get", "photos", "detached"]), b"kept");
 }
 
 #[test]

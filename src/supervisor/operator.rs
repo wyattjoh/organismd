@@ -138,25 +138,30 @@ impl Session {
         let (mut parts, mut incoming) = response.into_parts();
         parts.headers.remove(header::CONNECTION);
         parts.headers.remove(header::TRANSFER_ENCODING);
-        // Separate the session from the downstream body: even a client that
-        // stops reading must not keep a DELETE or Roll waiting indefinitely.
+        // A mutation's reply must finish even if the management caller drops
+        // it. Reads can be cancelled immediately. Both remain deadline-bound.
         let (send, receive) = mpsc::channel(1);
         let (finish, done) = oneshot::channel();
         tokio::spawn(async move {
             let pump = async {
                 while let Some(frame) = incoming.frame().await {
                     if let Ok(data) = frame.map_err(io::Error::other)?.into_data()
-                        && send.send(data).await.is_err()
+                        && !send.is_closed()
                     {
-                        break;
+                        let _ = send.send(data).await;
                     }
                 }
                 Ok(())
             };
             let result = tokio::select! {
-                _ = send.closed() => Ok(()),
-                result = self.until(deadline, pump) => result.unwrap_or_else(|_| Err(io::Error::other("Operator response interrupted"))),
+                _ = send.closed(), if !writes => Ok(Ok(())),
+                result = self.until(deadline, pump) => result,
             };
+            let result =
+                result.unwrap_or_else(|_| Err(io::Error::other("Operator response interrupted")));
+            if writes && result.is_err() {
+                self.node.stop().await;
+            }
             let _ = finish.send(result);
         });
         use futures::StreamExt as _;

@@ -1,5 +1,5 @@
 //! One-shot HTTP/1.1 requests over an already connected stream, used for the
-//! daemon's Unix socket and for celld's internal operator listener.
+//! daemon's Unix socket and for workerd's private Operator socket.
 
 use axum::body::Body;
 use bytes::Bytes;

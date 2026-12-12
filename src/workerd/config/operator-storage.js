@@ -220,7 +220,11 @@ async function r2ReadObject(response, head) {
       return reader.cancel(reason);
     },
   });
-  return new Response(body, { headers, status: metadata.range ? 206 : 200 });
+  return new Response(body, {
+    headers,
+    status: metadata.range ? 206 : 200,
+    encodeBody: "manual",
+  });
 }
 
 /**
