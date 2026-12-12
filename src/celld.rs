@@ -29,7 +29,6 @@ use crate::storage::AppCredentials;
 
 mod container_env;
 mod hydration;
-mod process_group;
 
 use hydration::Hydration;
 
@@ -42,7 +41,6 @@ const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(5);
 const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const STATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bound waiting for celld to accept a connected operator socket so its
@@ -414,16 +412,6 @@ pub async fn check_version(
     Ok(())
 }
 
-/// Why `celld d1 migrations apply` failed: the migration file it was
-/// applying, when known, and celld's error.
-#[derive(Debug)]
-pub struct MigrationFailure {
-    pub file: Option<String>,
-    pub error: String,
-    /// The files celld applied before it failed, which stay applied.
-    pub applied: Vec<String>,
-}
-
 /// Spawns and stops Nodes for one Organism.
 pub struct Celld {
     /// celld's absolute path ([`locate`]).
@@ -435,8 +423,6 @@ pub struct Celld {
     /// The bound on a draining Node, set on every Node.
     shutdown_ms: u64,
     stop_grace: Duration,
-    /// The bound on one `celld deploy`, image pulls and uploads included.
-    deploy_timeout: Duration,
     /// The host's container engine settings.
     containers: ContainerEnv,
 }
@@ -484,7 +470,6 @@ impl Celld {
             credentials,
             shutdown_ms,
             stop_grace: Duration::from_millis(shutdown_ms) + SHUTDOWN_MARGIN,
-            deploy_timeout: Duration::from_secs(config.celld.deploy_timeout_seconds),
             containers: ContainerEnv::resolve(&config.containers, |key| std::env::var(key).ok()),
         })
     }
@@ -502,129 +487,6 @@ impl Celld {
     /// celld's absolute path, which every celld process runs.
     pub fn program(&self) -> &Path {
         &self.program
-    }
-
-    /// Runs `celld deploy --json` on the project in `project`, writing a new
-    /// Deployment into the Fleet `bucket` (`<bucket>/<app>`) with its App's
-    /// `credentials`, and returns its Version.
-    pub async fn deploy(
-        &self,
-        project: &Path,
-        bucket: &str,
-        credentials: &Credentials,
-    ) -> anyhow::Result<String> {
-        let mut command = celld_command(&self.program);
-        command.arg("deploy").arg(project).args([
-            "--bucket",
-            bucket,
-            "--region",
-            &self.region,
-            "--json",
-        ]);
-        if let Some(endpoint) = &self.endpoint {
-            command.args(["--endpoint", endpoint]);
-        }
-        command
-            .envs(credentials.env())
-            .envs(self.containers.deploy.iter().cloned())
-            .stdin(Stdio::null());
-        // Its own process group, so a timeout or a cancelled Commit also
-        // stops the engine CLI pulls and saves it runs.
-        supervise(&mut command, None);
-        let output = process_group::output(command, self.deploy_timeout)
-            .await
-            .context("run celld deploy")?
-            .with_context(|| {
-                format!(
-                    "celld deploy took longer than {}s (celld.deployTimeoutSeconds)",
-                    self.deploy_timeout.as_secs()
-                )
-            })?;
-        if !output.status.success() {
-            bail!(
-                "celld deploy failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        #[derive(serde::Deserialize)]
-        struct Deployed {
-            version: String,
-        }
-        let deployed: Deployed = serde_json::from_slice(&output.stdout).with_context(|| {
-            format!(
-                "read celld deploy's result: {}",
-                String::from_utf8_lossy(&output.stdout).trim()
-            )
-        })?;
-        Ok(deployed.version)
-    }
-
-    /// Runs `celld d1 migrations apply <database> <project>` against the
-    /// Fleet `bucket` (`<bucket>/<app>`) with its App's `credentials`,
-    /// unconfined and from the cleared environment as `celld deploy` is,
-    /// bounded by `celld.deployTimeoutSeconds`. celld reaches the database
-    /// through one of the App's running Nodes, applying and recording each
-    /// pending file in one transaction. Returns the files it applied; a
-    /// failure names the file celld was applying, from `migrations`, the
-    /// project's file names, when its output does.
-    pub async fn migrate_d1(
-        &self,
-        project: &Path,
-        database: &str,
-        migrations: &[&str],
-        bucket: &str,
-        credentials: &Credentials,
-    ) -> Result<Vec<String>, MigrationFailure> {
-        let mut command = celld_command(&self.program);
-        command
-            .args(["d1", "migrations", "apply", database])
-            .arg(project)
-            .args(["--bucket", bucket, "--region", &self.region]);
-        if let Some(endpoint) = &self.endpoint {
-            command.args(["--endpoint", endpoint]);
-        }
-        command
-            .envs(credentials.env())
-            .current_dir(project)
-            .stdin(Stdio::null());
-        supervise(&mut command, None);
-        let failed = |file: Option<String>, error: String| MigrationFailure {
-            file,
-            error,
-            applied: Vec::new(),
-        };
-        let output = process_group::output(command, self.deploy_timeout)
-            .await
-            .map_err(|error| failed(None, format!("run celld d1: {error:#}")))?
-            .ok_or_else(|| {
-                failed(
-                    None,
-                    format!(
-                        "celld d1 migrations apply took longer than {}s (celld.deployTimeoutSeconds)",
-                        self.deploy_timeout.as_secs()
-                    ),
-                )
-            })?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let applied: Vec<String> = (stderr.lines())
-            .filter_map(|line| line.trim().strip_prefix("Applied "))
-            .map(str::to_string)
-            .collect();
-        if output.status.success() {
-            return Ok(applied);
-        }
-        // celld's error names the file as `apply <file>`.
-        let file = (migrations.iter())
-            .find(|file| stderr.contains(&format!("apply {file}")))
-            .map(|file| file.to_string());
-        Err(MigrationFailure {
-            applied,
-            ..failed(
-                file,
-                format!("celld d1 failed ({}): {}", output.status, stderr.trim()),
-            )
-        })
     }
 
     /// Starts `celld <args>` against one Fleet, `<bucket>/<app>`, with its
@@ -812,14 +674,12 @@ impl Celld {
             generation: spec.generation,
             pid,
             public: spec.public,
-            operator: spec.operator,
             prefix,
             env: spec.env,
             started: Instant::now(),
             restarts: 0,
             retired: AtomicBool::new(false),
             announced,
-            announced_tx,
             exit,
             failure,
             lost_public_port,
@@ -875,13 +735,10 @@ pub struct Node {
     /// Set once organismd takes the Node out of service on purpose, so it
     /// is neither reported healthy nor restarted.
     retired: AtomicBool,
-    /// Fixed before spawn; published only after the Node serves /state or reload.
-    operator: SocketAddr,
     /// What organismd's log lines about the Node start with, `[<app>/<name>]`.
     prefix: String,
     /// `operator`, once the Node is verified to serve on it.
     announced: watch::Receiver<Option<SocketAddr>>,
-    announced_tx: watch::Sender<Option<SocketAddr>>,
     /// `Some` once the process has exited; the inner value is `None` when its
     /// status couldn't be read.
     exit: watch::Receiver<Option<Option<ExitStatus>>>,
@@ -1022,38 +879,6 @@ impl Node {
             *health = (check, healthy);
         }
         healthy
-    }
-
-    /// Asks the Node to adopt the Fleet's current Deployment and returns the
-    /// Version it serves afterwards.
-    pub async fn reload(&self) -> anyhow::Result<String> {
-        let operator = self.operator;
-        let (status, body) =
-            operator_request(self.pid, operator, Method::POST, "/reload", RELOAD_TIMEOUT).await?;
-        #[derive(serde::Deserialize)]
-        struct Reloaded {
-            version: Option<String>,
-            error: Option<String>,
-        }
-        let reloaded: Reloaded = serde_json::from_slice(&body).with_context(|| {
-            format!(
-                "POST /reload answered {status}: {}",
-                String::from_utf8_lossy(&body)
-            )
-        })?;
-        if !owns_operator(self.pid, operator) {
-            bail!("the Node lost its operator listener during reload");
-        }
-        match (status.is_success(), reloaded.version) {
-            (true, Some(version)) => {
-                announce_operator(&self.announced_tx, operator, &self.prefix);
-                Ok(version)
-            }
-            _ => bail!(
-                "POST /reload answered {status}: {}",
-                reloaded.error.unwrap_or_else(|| "no version".to_string())
-            ),
-        }
     }
 
     /// Reads the Node's snapshot from celld's `GET /state`.

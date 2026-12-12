@@ -49,7 +49,7 @@ The Organism's authoritative record of which Apps exist and how they are configu
 _Avoid_: config, catalog, inventory
 
 **Roll**:
-Replacing an App's Node with a new one because the App's configuration changed, keeping the old Node serving until the new one is healthy. A Commit changes what a Node serves without a Roll.
+Replacing an App's Instance because its Config changed. A Commit Rolls the App onto its new Config, keeping the old Instance live until the replacement is ready unless a class or Worker service rename requires stopping first.
 _Avoid_: restart, redeploy, rollout
 
 **Port block**:
@@ -99,11 +99,11 @@ celld's immutable, versioned copy of an App's Workers inside its Prefix.
 _Avoid_: release, rollout, publish
 
 **Version**:
-The content-derived identifier of one Deployment, as celld derives it from the Worker deployed last alone: the Router, else the anchor Worker. A Commit that changes only another member, such as a callee, keeps the App's Version, since each Node reports, and organismd converges on and adopts, that last Worker's.
+The content-derived identifier of a secret-free App Config. A Commit can Roll onto different assets without changing its Version.
 _Avoid_: revision, tag, build number
 
 **Commit**:
-Turning every member's Artifact into a new Deployment of an App, each under its own script with its own exposure, and making it the one the App serves. A Commit cut short between its first and last deploy is rolled back to the App's last good one before any Node of the App may start.
+Generating an App Config from every member's staged Artifact and making it the one the App serves. The first Commit starts an Instance; later Commits Roll. Only a ready, acknowledged Config replaces the previous one.
 _Avoid_: publish, promote, release, apply
 
 **Replacement**:

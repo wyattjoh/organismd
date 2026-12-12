@@ -689,22 +689,15 @@ async fn commit(
         Err(refused) => return refused.into_response(),
     };
     let artifact = commit.workers.last().map(|worker| worker.artifact.clone());
-    // Its own task, so a caller that goes away can't leave a Commit between
-    // its deploys, with its App's Node starts held.
-    let committing = (supervisor.clone(), name.clone());
-    let committed = tokio::spawn(async move {
-        let (supervisor, name) = committing;
-        supervisor.commit(&name, commit, claim).await
-    })
-    .await
-    .unwrap_or_else(|error| {
-        // A Commit that panicked between its deploys leaves its App's Node
-        // starts held; roll it back as a failed deploy would.
-        supervisor.roll_back_if_held(&name);
-        Err(supervisor::Error::Internal(anyhow::anyhow!(
-            "the Commit failed: {error}"
-        )))
-    });
+    // A disconnected caller must not abandon a live candidate or Registry CAS.
+    let app_name = name.clone();
+    let committed = tokio::spawn(async move { supervisor.commit(&app_name, commit, claim).await })
+        .await
+        .unwrap_or_else(|error| {
+            Err(supervisor::Error::Internal(anyhow::anyhow!(
+                "the Commit failed: {error}"
+            )))
+        });
     respond(committed.map(|committed| {
         json!({
             "app": name,

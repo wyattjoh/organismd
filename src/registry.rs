@@ -52,6 +52,9 @@ pub struct Record {
         skip_serializing_if = "crate::app_config::ClassKeys::is_empty"
     )]
     pub class_keys: crate::app_config::ClassKeys,
+    /// SQL capability belongs to the durable uniqueKey, even when its class is retired.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub sqlite_class_keys: std::collections::BTreeSet<String>,
     /// The Version of the App's last Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -59,42 +62,22 @@ pub struct Record {
     /// when the Version was adopted from what celld serves instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
-    /// How that Commit deployed `artifact` with its other members, so a
-    /// later Commit cut short between its first and last deploy can be
-    /// rolled back to it; `None` beside an adopted Version, and in records
-    /// written before an App could have several Workers.
+    /// Inputs to regenerate the last acknowledged App Config; `None` until first Commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployed: Option<Deployed>,
-    /// The script a Commit under way ends on, when it isn't the one
-    /// `deployed` ends on, such as an App's first router: written before
-    /// that Commit's first deploy, so a restore finding the selector short
-    /// of it rolls the Commit back rather than adopt half of it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub committing: Option<String>,
-    /// Set before changing a selector to or from a gated Commit. A restore
-    /// must roll it back, never adopt the selector without its policy. Older
-    /// readers refuse this record instead of starting an unverified Node.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub access_commit_pending: bool,
     /// Why the D1 migrations of the App's first Commit failed: it kept the
     /// new Version, having no earlier Commit to roll back to, until a later
     /// Commit succeeds (ADR 0020).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_error: Option<String>,
-    /// The App is rolling back onto `deployed`, its previous Commit, after a
-    /// later Commit's D1 migrations failed while the Fleet serves that later
-    /// Commit; a restore finding it rolls back again before the App's Node
-    /// starts (ADR 0020).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub rolling_back: bool,
     /// Identifies this incarnation of the App across restarts, so work begun
     /// for an App that was since deleted and created again never applies to
     /// the new one.
     #[serde(default)]
     pub created: u64,
     /// The generation of the App's Node, which names it
-    /// (`<app>.<generation>`) and its data directory. A crash restart and a
-    /// Commit keep it; only a Roll moves it on.
+    /// (`<app>.<generation>`) and its data directory. A Commit Roll advances
+    /// it; a crash restart keeps it.
     pub generation: u64,
     /// The loopback public port of the App's Node, so a restarted daemon
     /// starts the Node on it again unless something else took it.

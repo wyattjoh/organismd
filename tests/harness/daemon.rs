@@ -56,7 +56,7 @@ pub struct DaemonConfig {
     pub containers: Option<Value>,
     /// `celld.deployTimeoutSeconds`; unset keeps organismd's default.
     pub deploy_timeout_seconds: Option<u64>,
-    /// `celld.rollTimeoutSeconds`; unset keeps organismd's default.
+    /// `rollTimeoutSeconds`; unset keeps organismd's default.
     pub roll_timeout_seconds: Option<u64>,
     /// `celld.ltxRetentionSeconds`; unset leaves it out.
     pub ltx_retention_seconds: Option<u64>,
@@ -298,7 +298,7 @@ impl Harness {
             body["celld"]["deployTimeoutSeconds"] = json!(timeout);
         }
         if let Some(timeout) = config.roll_timeout_seconds {
-            body["celld"]["rollTimeoutSeconds"] = json!(timeout);
+            body["rollTimeoutSeconds"] = json!(timeout);
         }
         if let Some(seconds) = config.ltx_retention_seconds {
             body["celld"]["ltxRetentionSeconds"] = json!(seconds);

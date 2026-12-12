@@ -31,6 +31,9 @@ pub struct Config {
     #[serde(default)]
     pub secrets: Option<SecretsConfig>,
     pub celld: CelldConfig,
+    /// Seconds allowed for a replacement Instance to become ready.
+    #[serde(default = "default_roll_timeout_seconds")]
+    pub roll_timeout_seconds: u64,
     pub budget: Budget,
     /// The host's container engine, which every App's containers share.
     #[serde(default)]
@@ -276,10 +279,6 @@ pub struct CelldConfig {
     /// containers pulls, saves and uploads their images within it.
     #[serde(default = "default_deploy_timeout_seconds")]
     pub deploy_timeout_seconds: u64,
-    /// How long a Roll waits for the App's new Node to serve before it
-    /// stops that Node and keeps the old one.
-    #[serde(default = "default_roll_timeout_seconds")]
-    pub roll_timeout_seconds: u64,
     /// The loopback ports every Node's ports come from, a block of
     /// `BLOCK_PORTS` for each App. Keep it out
     /// of the kernel's ephemeral range (`net.ipv4.ip_local_port_range`):
@@ -740,8 +739,8 @@ impl Config {
         if self.celld.deploy_timeout_seconds == 0 {
             bail!("celld.deployTimeoutSeconds: must be greater than 0");
         }
-        if self.celld.roll_timeout_seconds == 0 {
-            bail!("celld.rollTimeoutSeconds: must be greater than 0");
+        if self.roll_timeout_seconds == 0 {
+            bail!("rollTimeoutSeconds: must be greater than 0");
         }
         if self.celld.ltx_retention_seconds == Some(0) {
             bail!(
@@ -988,7 +987,7 @@ mod tests {
         assert_eq!(config.region, "us-east-1");
         assert_eq!(config.celld.version, "0.6.3");
         assert_eq!(config.celld.deploy_timeout_seconds, 600);
-        assert_eq!(config.celld.roll_timeout_seconds, 120);
+        assert_eq!(config.roll_timeout_seconds, 120);
         assert!(config.containers.docker_host.is_none());
     }
 
@@ -1049,17 +1048,14 @@ mod tests {
     fn checks_the_roll_timeout() {
         let with = |seconds: u64| {
             VALID.replace(
-                r#""version": "0.6.3""#,
-                &format!(r#""version": "0.6.3", "rollTimeoutSeconds": {seconds}"#),
+                r#""budget""#,
+                &format!(r#""rollTimeoutSeconds": {seconds}, "budget""#),
             )
         };
-        assert_eq!(
-            Config::parse(&with(5)).unwrap().celld.roll_timeout_seconds,
-            5
-        );
+        assert_eq!(Config::parse(&with(5)).unwrap().roll_timeout_seconds, 5);
         let error = Config::parse(&with(0)).unwrap_err();
         assert!(
-            error.to_string().starts_with("celld.rollTimeoutSeconds: "),
+            error.to_string().starts_with("rollTimeoutSeconds: "),
             "{error}"
         );
     }

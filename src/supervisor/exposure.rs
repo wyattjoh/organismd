@@ -114,7 +114,10 @@ impl Entry {
     pub(super) fn exposure(&self, public: Option<&PublicConfig>) -> Exposure {
         let current = Exposure::of(&self.app, self.deployed.as_ref(), public);
         match &self.exposing {
-            Some(next) => current.common(next),
+            Some(next) if self.runtime != Some(crate::registry::Runtime::Workerd) => {
+                current.common(next)
+            }
+            Some(_) => current,
             None => current,
         }
     }

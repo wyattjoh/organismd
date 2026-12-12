@@ -131,11 +131,6 @@ impl Artifact {
         containers::validate(&self.config, &files)
     }
 
-    /// The D1 databases the Artifact gives migrations for (see [`d1`]).
-    pub fn d1_databases(&self) -> Vec<d1::Database> {
-        d1::databases(&self.config, &self.d1_migrations)
-    }
-
     /// The memory, in MB, a Node needs for the Artifact's containers: the
     /// largest instance type it declares plus celld's own headroom, or
     /// `None` when it declares no container.
@@ -198,38 +193,6 @@ impl Artifact {
             }
         }
         self
-    }
-
-    /// Writes the module, its wasm, and a `wrangler.json` that deploys them
-    /// unbundled as `script` into `dir`, or, for an asset-only Artifact, one
-    /// with no `main`, which celld deploys as an asset-only project. With
-    /// `config.assets`, it also creates the empty asset directory
-    /// `assets.directory` names; the bodies are the caller's to write there.
-    pub fn materialize(&self, script: &str, dir: &Path) -> anyhow::Result<()> {
-        let mut config = self.config.clone();
-        config.insert("name".into(), script.into());
-        if let Some(module) = &self.module {
-            config.insert("main".into(), module.name.clone().into());
-            config.insert("no_bundle".into(), true.into());
-        }
-        if let Some(Value::Object(served)) = config.get_mut("assets") {
-            served.insert("directory".into(), assets::DIRECTORY.into());
-            let directory = dir.join(assets::DIRECTORY);
-            std::fs::create_dir_all(&directory)
-                .with_context(|| format!("create {}", directory.display()))?;
-        }
-        write(
-            &dir.join("wrangler.json"),
-            serde_json::to_vec_pretty(&config)?,
-        )?;
-        if let Some(module) = &self.module {
-            write(&dir.join(&module.name), &module.content)?;
-        }
-        for wasm in &self.wasm {
-            let bytes = BASE64.decode(&wasm.content).context("decode wasm")?;
-            write(&dir.join(&wasm.name), bytes)?;
-        }
-        Ok(())
     }
 }
 
@@ -386,25 +349,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn materializes_an_unbundled_project() {
-        let dir = tempfile::TempDir::new().unwrap();
-        artifact(hello()).materialize("shop", dir.path()).unwrap();
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("wrangler.json")).unwrap())
-                .unwrap();
-        assert_eq!(config["name"], "shop");
-        assert_eq!(config["main"], "index.js");
-        assert_eq!(config["no_bundle"], true);
-        assert_eq!(config["vars"]["A"], "1");
-        assert_eq!(
-            std::fs::read(dir.path().join("lib/add.wasm")).unwrap(),
-            b"\0asm"
-        );
-        assert!(config.get("assets").is_none());
-        assert!(!dir.path().join(assets::DIRECTORY).exists());
-    }
-
     fn asset_only() -> Value {
         json!({
             "config": { "compatibility_date": "2026-09-01", "assets": { "binding": "ASSETS" } },
@@ -424,37 +368,5 @@ mod tests {
         wasm["wasm"] = json!([{ "name": "add.wasm", "content": BASE64.encode(b"\0asm") }]);
         let error = artifact(wasm).validate().unwrap_err();
         assert!(error.contains("asset-only"), "{error}");
-    }
-
-    #[test]
-    fn materializes_an_asset_only_project_without_main_or_vars() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let vars = BTreeMap::from([("TOKEN".to_string(), "t".to_string())]);
-        let artifact = artifact(asset_only()).with_vars(&vars).unwrap();
-        artifact.materialize("site", dir.path()).unwrap();
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("wrangler.json")).unwrap())
-                .unwrap();
-        assert_eq!(config["name"], "site");
-        assert!(config.get("main").is_none());
-        assert!(config.get("no_bundle").is_none());
-        assert!(config.get("vars").is_none());
-        assert!(dir.path().join(assets::DIRECTORY).is_dir());
-    }
-
-    #[test]
-    fn materializes_the_asset_directory() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let mut body = hello();
-        body["config"]["assets"] = json!({ "binding": "ASSETS" });
-        artifact(body).materialize("shop", dir.path()).unwrap();
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("wrangler.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            config["assets"],
-            json!({ "binding": "ASSETS", "directory": assets::DIRECTORY })
-        );
-        assert!(dir.path().join(assets::DIRECTORY).is_dir());
     }
 }

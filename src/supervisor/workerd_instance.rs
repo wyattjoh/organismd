@@ -19,6 +19,7 @@ pub(super) struct WorkerdInstance {
     backoff: Mutex<Option<(Instant, Duration)>>,
     sandboxed: bool,
     stop: CancellationToken,
+    pub(super) retired: CancellationToken,
     published: Arc<AtomicBool>,
     exit: watch::Receiver<Option<Result<ExitStatus, String>>>,
 }
@@ -43,6 +44,7 @@ impl Supervisor {
             backoff: Mutex::new(None),
             sandboxed: self.sandbox.is_some(),
             stop: CancellationToken::new(),
+            retired: CancellationToken::new(),
             published: Arc::default(),
             exit,
         };

@@ -14,6 +14,20 @@ pub(crate) struct ClassPlan {
     pub(super) sqlite: BTreeSet<ClassId>,
 }
 
+impl ClassPlan {
+    pub(crate) fn retain_sqlite(&mut self, keys: &BTreeSet<String>) {
+        self.sqlite.extend(
+            self.assignments
+                .iter()
+                .filter_map(|(id, key)| keys.contains(key).then_some(id.clone())),
+        );
+    }
+
+    pub(crate) fn sqlite_keys(&self) -> impl Iterator<Item = &String> {
+        self.sqlite.iter().filter_map(|id| self.assignments.get(id))
+    }
+}
+
 /// Resolve an incoming Commit without touching its Instance or Registry record.
 /// A Roll can compare the effective assignments with `restore_class_plan`
 /// for its acknowledged Commit before deciding which Instance to stop.

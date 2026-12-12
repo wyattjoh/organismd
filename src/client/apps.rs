@@ -155,7 +155,7 @@ pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::
                 // request; a Roll may take longer than the deadline.
                 match error.downcast_ref::<tokio::time::error::Elapsed>() {
                     Some(_) => error.context(format!(
-                        "organismd may still be rolling the change out; see `organismctl app show {name}` for its Roll, or raise --timeout-seconds above celld.rollTimeoutSeconds"
+                        "organismd may still be rolling the change out; see `organismctl app show {name}` for its Roll, or raise --timeout-seconds above rollTimeoutSeconds"
                     )),
                     None => error,
                 }
@@ -168,7 +168,7 @@ pub async fn run(socket: &Path, timeout: Duration, command: Command) -> anyhow::
                 .await
                 .map_err(|error| match error.downcast_ref::<tokio::time::error::Elapsed>() {
                     Some(_) => error.context(format!(
-                        "organismd may still be rotating the credentials; see `organismctl app show {name}` for its Roll, or raise --timeout-seconds above celld.rollTimeoutSeconds"
+                        "organismd may still be rotating the credentials; see `organismctl app show {name}` for its Roll, or raise --timeout-seconds above rollTimeoutSeconds"
                     )),
                     None => error,
                 })?;

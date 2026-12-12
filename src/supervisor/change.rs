@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::anyhow;
 
 use super::{
-    AppView, Error, Placement, Roll, Supervisor, check_incarnation, env_setting, held_starts,
-    live_in, live_in_mut, remove_dir, start_failed,
+    AppView, Error, Placement, Roll, Supervisor, check_incarnation, env_setting, live_in,
+    live_in_mut, remove_dir, start_failed,
 };
 use crate::app::{self, App, Patch};
 use crate::celld::{MAX_RSS_ENV, Node, PLACEMENT_WEIGHT_ENV, Shutdown};
@@ -44,7 +44,7 @@ impl Supervisor {
         claim: Option<Claim>,
     ) -> Result<AppView, Error> {
         let (lock, created) =
-            self.live_entry(name, |entry| (entry.commit.clone(), entry.created))?;
+            self.live_entry(name, |entry| (entry.roll_lock.clone(), entry.created))?;
         let supervisor = self.clone();
         let name = name.to_string();
         // Its own task, so a caller that goes away can't leave the change
@@ -87,7 +87,7 @@ impl Supervisor {
         }
         let (lock, created, managed_by) = self.live_entry(name, |entry| {
             (
-                entry.commit.clone(),
+                entry.roll_lock.clone(),
                 entry.created,
                 entry.managed_by.clone(),
             )
@@ -148,7 +148,7 @@ impl Supervisor {
         patch: Patch,
         claim: Option<Claim>,
     ) -> Result<Option<App>, Error> {
-        let _changing = self.changing.lock().await;
+        let _settings = self.app_settings.lock().await;
         self.refuse_while_closing()?;
         // Neither a create nor, while this change holds the App's lock, a
         // delete can replace the App from here on.
@@ -243,14 +243,6 @@ impl Supervisor {
             let entry = live_in(&apps, name)?;
             let generation = entry.generation + 1;
             let deployed = entry.version.is_some();
-            // The selector names a member the App doesn't serve, which the
-            // new Node would serve.
-            if held_starts(entry).is_some() {
-                let why = format!(
-                    "App {name}'s last Commit is not rolled back yet, so no Node of it may start"
-                );
-                return Err(rolled_back(name, generation, Error::Conflict(why)));
-            }
             // The new Node takes the other slot of the App's block.
             let placement = Placement::Stay(entry.public_port());
             // A Roll a daemon crash cut short leaves its Node's data behind.
@@ -306,7 +298,7 @@ impl Supervisor {
         }
     }
 
-    /// Waits, up to `celld.rollTimeoutSeconds`, until the Roll's `incoming`
+    /// Waits, up to `rollTimeoutSeconds`, until the Roll's `incoming`
     /// Node passes celld's health check and, once the App has a Deployment,
     /// serves it. Fails at once should the Node exit or the App go.
     async fn wait_serving(&self, name: &str, incoming: &Node, deployed: bool) -> Result<(), Error> {
@@ -331,7 +323,7 @@ impl Supervisor {
             }
             if Instant::now() >= deadline {
                 return Err(Error::Internal(anyhow!(
-                    "Node {} did not serve within {}s (celld.rollTimeoutSeconds)",
+                    "Node {} did not serve within {}s (rollTimeoutSeconds)",
                     incoming.name,
                     self.roll_timeout.as_secs()
                 )));
@@ -356,7 +348,7 @@ impl Supervisor {
         app: App,
         claim: Option<&Claim>,
     ) -> Result<Option<Arc<Node>>, Error> {
-        let _changing = self.changing.lock().await;
+        let _settings = self.app_settings.lock().await;
         self.refuse_while_closing()?;
         let (record, fallback) = {
             let apps = self.apps.lock().unwrap();

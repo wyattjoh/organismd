@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use super::{Backoff, Deletion, Error, Supervisor, check_incarnation};
+use super::{Deletion, Error, Supervisor, check_incarnation};
 use crate::registry::{Record, Runtime};
+use crate::supervisor::Backoff;
 use crate::supervisor::workerd_instance::WorkerdInstance;
 
 impl Supervisor {
@@ -19,7 +20,9 @@ impl Supervisor {
         // The boot caller races the Bucket fence. Never drop a start in the
         // middle of launching a child or settling its Registry write.
         tokio::spawn(async move {
-            let node = supervisor.try_restore_workerd(&name, created, 0).await;
+            let node = supervisor
+                .try_restore_workerd(&name, created, 0, None)
+                .await;
             if node.is_some() {
                 println!("organismd: restored App {name}");
             }
@@ -47,6 +50,7 @@ impl Supervisor {
                     tokio::select! {
                         _ = closing.cancelled() => return,
                         _ = fence.cancelled() => return,
+                        _ = node.retired.cancelled() => return,
                         _ = node.exited() => {},
                     }
                     (node.uptime(), node.restarts.saturating_add(1))
@@ -69,12 +73,16 @@ impl Supervisor {
                     let Some(supervisor) = weak.upgrade() else {
                         return;
                     };
-                    if supervisor.workerd_restore_lock(&name, created).is_none() {
+                    if node
+                        .as_ref()
+                        .is_some_and(|node| node.retired.is_cancelled())
+                        || supervisor.workerd_restore_lock(&name, created).is_none()
+                    {
                         return;
                     }
                     // Do not let cancellation drop an admitted candidate.
                     if let Some(replacement) = supervisor
-                        .try_restore_workerd(&name, created, restarts)
+                        .try_restore_workerd(&name, created, restarts, node.as_deref())
                         .await
                     {
                         println!("organismd: restarted App {name}");
@@ -99,7 +107,7 @@ impl Supervisor {
             // than leaving its still-live App permanently down.
             && matches!(entry.deletion, Deletion::Live | Deletion::Active)
             && !entry.workerd.as_ref().is_some_and(|node| node.running()))
-        .then(|| entry.commit.clone())
+        .then(|| entry.roll_lock.clone())
     }
 
     async fn try_restore_workerd(
@@ -107,6 +115,7 @@ impl Supervisor {
         name: &str,
         created: u64,
         restarts: u32,
+        previous: Option<&WorkerdInstance>,
     ) -> Option<Arc<WorkerdInstance>> {
         let lock = self.workerd_restore_lock(name, created)?;
         let _committing = tokio::select! {
@@ -115,6 +124,11 @@ impl Supervisor {
             _ = self.bucket.fence().cancelled() => return None,
             lock = lock.lock() => lock,
         };
+        if previous.is_some_and(|node| node.retired.is_cancelled())
+            || self.workerd_restore_lock(name, created).is_none()
+        {
+            return None;
+        }
         match self.start_committed_workerd(name, created, restarts).await {
             Ok(node) => Some(node),
             Err(error) => {
@@ -134,7 +148,7 @@ impl Supervisor {
         }
     }
 
-    async fn start_committed_workerd(
+    pub(super) async fn start_committed_workerd(
         self: &Arc<Self>,
         name: &str,
         created: u64,
@@ -175,6 +189,7 @@ impl Supervisor {
         let record = Record {
             port: candidate.port,
             version: Some(candidate.version),
+            sqlite_class_keys: candidate.sqlite_class_keys,
             ..fallback.clone()
         };
         let settled = async {
@@ -189,7 +204,7 @@ impl Supervisor {
                     record.version.as_deref().expect("regenerated Version"),
                 );
             }
-            if record.version != fallback.version || record.port != fallback.port {
+            if record.version != fallback.version || record.port != fallback.port || record.sqlite_class_keys != fallback.sqlite_class_keys {
                 self.write_record(&record, None, fallback.clone()).await?;
             }
             Ok(())
@@ -206,6 +221,7 @@ impl Supervisor {
             let entry = apps.get_mut(name).expect("Commit lock holds the App");
             entry.port = record.port;
             entry.version = record.version;
+            entry.sqlite_class_keys = record.sqlite_class_keys;
             self.install_workerd(entry, &node)
         };
         self.changed.notify_one();

@@ -252,7 +252,7 @@ async fn serve(
         .with_port_range(config.celld.port_range)
         .with_reserved_ports(reserved)
         .with_sandbox(sandbox, sandbox_view)
-        .with_roll_timeout(Duration::from_secs(config.celld.roll_timeout_seconds))
+        .with_roll_timeout(Duration::from_secs(config.roll_timeout_seconds))
         .with_ltx_retention(config.celld.ltx_retention_seconds)
         .with_node_limits(config.celld.node_limits())
         .with_tailscale(tailscaled.clone())

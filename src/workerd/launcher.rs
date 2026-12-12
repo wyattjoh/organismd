@@ -31,7 +31,6 @@ use crate::sandbox::landlock::Ruleset;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
-const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bound listeners owned by organismd and passed to workerd by descriptor.
 pub struct InstanceSockets {
@@ -337,8 +336,10 @@ impl Instance {
         }
     }
 
-    pub async fn wait_ready(&mut self) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+    pub async fn wait_ready(&mut self, timeout: Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .context("workerd readiness deadline is too large")?;
         while !self
             .expected_sockets
             .iter()
@@ -970,7 +971,12 @@ export class MovedCounter {
 
     #[cfg(target_os = "linux")]
     async fn fixture_wait_ready(instance: &mut Instance) {
-        match tokio::time::timeout(Duration::from_secs(30), instance.wait_ready()).await {
+        match tokio::time::timeout(
+            Duration::from_secs(31),
+            instance.wait_ready(Duration::from_secs(30)),
+        )
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 let cause = match instance.child.try_wait() {

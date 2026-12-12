@@ -12,8 +12,8 @@ use crate::artifact::{Artifact, assets};
 use crate::registry::{Deployed, Record, Runtime};
 use crate::supervisor::{Placement, check_incarnation, not_found, remove_dir};
 use crate::workerd::config::{
-    AppConfigInput, ClusterSettings, R2Store, SocketBindings, WorkerInput,
-    encode_preflighted_app_config, preflight_class_update, restore_class_plan,
+    AppConfigInput, ClassPlan, ClusterSettings, R2Store, SocketBindings, WorkerInput,
+    encode_preflighted_app_config, restore_class_plan,
 };
 use crate::workerd::launcher::{
     CredentialsFile, Instance, InstanceSockets, InstanceSpec, SocketNames,
@@ -21,8 +21,10 @@ use crate::workerd::launcher::{
 use crate::{token, workerd};
 
 pub(in crate::supervisor) enum CandidateClasses {
+    #[cfg(test)]
     Commit,
     Restore,
+    Roll(ClassPlan),
 }
 
 pub(in crate::supervisor) struct WorkerdCandidate<'a> {
@@ -30,6 +32,7 @@ pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) port: u16,
     pub(in crate::supervisor) version: String,
     pub(in crate::supervisor) class_keys: ClassKeys,
+    pub(in crate::supervisor) sqlite_class_keys: BTreeSet<String>,
     // Held until the caller publishes the slot or kills and reaps the child.
     _reservation: PortReservation<'a>,
 }
@@ -54,30 +57,43 @@ impl Supervisor {
     async fn reserve_workerd_slot(
         &self,
         record: &Record,
-    ) -> Result<(SocketAddr, SocketAddr, PortReservation<'_>), Error> {
-        // A CREATE holds `changing` from slot selection until its Entry is
+        same_block: bool,
+    ) -> Result<(SocketAddr, SocketAddr, String, PortReservation<'_>), Error> {
+        // A CREATE holds `app_settings` from slot selection until its Entry is
         // visible. Only the slot selection/reservation, not child I/O, needs
         // to wait on that lock; other allocations then see the pending slot.
-        let _changing = tokio::select! {
+        let _settings = tokio::select! {
             biased;
             _ = self.cleanup_stop.cancelled() => return Err(Error::Conflict("organismd is stopping".into())),
             _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
-            changing = self.changing.lock() => changing,
+            settings = self.app_settings.lock() => settings,
         };
         let mut apps = self.apps.lock().unwrap();
         self.refuse_while_closing()?;
         let app = &record.app.name;
         let entry = crate::supervisor::live_in(&apps, app)?;
         check_incarnation(app, record.created, entry.created)?;
+        let placement = if same_block {
+            Placement::Stay(record.port)
+        } else {
+            Placement::Keep(record.port)
+        };
         let (public, cluster) = self
-            .node_ports(&apps, app, record.generation, Placement::Keep(record.port))
+            .node_ports(&apps, app, record.generation, placement)
             .map_err(Error::Internal)?;
-        apps.get_mut(app)
-            .ok_or_else(|| not_found(app))?
-            .workerd_pending_port = Some(public.port());
+        let entry = apps.get_mut(app).ok_or_else(|| not_found(app))?;
+        if entry.workerd_peer_key.is_none() {
+            entry.workerd_peer_key =
+                Some(token::hex(&token::random::<32>().map_err(Error::Internal)?));
+        }
+        entry.workerd_pending_port = Some(public.port());
         Ok((
             public,
             cluster,
+            entry
+                .workerd_peer_key
+                .clone()
+                .expect("cluster key initialized"),
             PortReservation {
                 supervisor: self,
                 app: app.clone(),
@@ -97,6 +113,21 @@ impl Supervisor {
         deployed: &Deployed,
         artifacts: Vec<Artifact>,
         classes: CandidateClasses,
+    ) -> Result<WorkerdCandidate<'_>, Error> {
+        self.launch_workerd_candidate(record, deployed, artifacts, classes, false, async {
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn launch_workerd_candidate(
+        &self,
+        record: &Record,
+        deployed: &Deployed,
+        artifacts: Vec<Artifact>,
+        classes: CandidateClasses,
+        same_block: bool,
+        before_launch: impl Future<Output = Result<(), Error>>,
     ) -> Result<WorkerdCandidate<'_>, Error> {
         if record.runtime != Some(Runtime::Workerd) {
             return Err(Error::Invalid(
@@ -142,11 +173,18 @@ impl Supervisor {
             .zip(&artifacts)
             .map(|(script, artifact)| WorkerInput { script, artifact })
             .collect();
-        let class_plan = match classes {
-            CandidateClasses::Commit => preflight_class_update(&workers, &record.class_keys),
+        let mut class_plan = match classes {
+            #[cfg(test)]
+            CandidateClasses::Commit => {
+                crate::workerd::config::preflight_class_update(&workers, &record.class_keys)
+            }
             CandidateClasses::Restore => restore_class_plan(&workers, &record.class_keys),
+            CandidateClasses::Roll(plan) => Ok(plan),
         }
         .map_err(Error::Invalid)?;
+        class_plan.retain_sqlite(&record.sqlite_class_keys);
+        let mut sqlite_class_keys = record.sqlite_class_keys.clone();
+        sqlite_class_keys.extend(class_plan.sqlite_keys().cloned());
         let target = served_script(app, deployed);
         let ingress = workers
             .iter()
@@ -162,7 +200,8 @@ impl Supervisor {
         };
 
         let generation = record.generation;
-        let (public, cluster, reservation) = self.reserve_workerd_slot(record).await?;
+        let (public, cluster, key, reservation) =
+            self.reserve_workerd_slot(record, same_block).await?;
         let data_dir = self.node_dir(app, generation);
         fs::create_dir_all(&data_dir).map_err(|error| Error::Internal(error.into()))?;
         let data_dir = data_dir
@@ -218,7 +257,7 @@ impl Supervisor {
             &ClusterSettings {
                 bucket: bucket.clone(),
                 bucket_options,
-                key: token::hex(&token::random::<32>().map_err(Error::Internal)?),
+                key,
                 storage_root: data_dir.clone(),
                 r2_store: Some(r2_store),
             },
@@ -249,6 +288,8 @@ impl Supervisor {
             .map_err(Error::Internal)?;
         self.refuse_while_closing()?;
         let sockets = InstanceSockets::bind_private(public, cluster).map_err(Error::Internal)?;
+        before_launch.await?;
+        self.refuse_while_closing()?;
         let mut instance = Instance::launch_until(
             InstanceSpec {
                 program,
@@ -271,7 +312,7 @@ impl Supervisor {
             biased;
             _ = fence.cancelled() => Err(anyhow!("organismd no longer holds the Bucket lease")),
             _ = self.cleanup_stop.cancelled() => Err(anyhow!("organismd is stopping")),
-            ready = instance.wait_ready() => ready.context("wait for workerd candidate readiness"),
+            ready = instance.wait_ready(self.roll_timeout) => ready.context("wait for workerd candidate readiness"),
         };
         if let Err(error) = ready {
             return Err(Error::Internal(instance.discard(error).await));
@@ -281,6 +322,7 @@ impl Supervisor {
             port: public.port(),
             version: encoded.version,
             class_keys: encoded.class_keys,
+            sqlite_class_keys,
             _reservation: reservation,
         })
     }

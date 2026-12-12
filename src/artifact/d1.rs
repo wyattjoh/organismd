@@ -1,12 +1,9 @@
 //! D1 migrations an Artifact carries (ADR 0020): the `.sql` files of each
 //! database its `config.d1_databases` declares, named by their path in the
 //! project, inside that database's `migrations_dir` (`migrations` unless
-//! set). A Commit applies them with `celld d1 migrations apply` once its
-//! Workers serve, once per database.
+//! set). Applying them in workerd is deferred to INFRA-451.
 
-use std::path::Path;
-
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::Module;
 
@@ -16,25 +13,9 @@ const DEFAULT_TABLE: &str = "d1_migrations";
 /// `migrations_dir`.
 const DEFAULT_DIR: &str = "migrations";
 
-/// One D1 database an Artifact gives migrations for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Database {
-    /// celld's identity for the database: its `database_id`, else its
-    /// `database_name`. Two bindings with one identity reach one database.
-    pub identity: String,
-    pub name: String,
-    pub database_id: Option<String>,
-    /// The table celld records applied migrations in.
-    pub table: String,
-    /// Each migration as `(file name, sql)`, sorted by file name.
-    pub files: Vec<(String, String)>,
-}
-
 /// A `d1_databases` entry, as far as migrations go.
 struct Declared<'a> {
     identity: &'a str,
-    name: &'a str,
-    database_id: Option<&'a str>,
     dir: String,
     table: &'a str,
 }
@@ -91,8 +72,6 @@ fn declared(config: &Map<String, Value>) -> Result<Vec<Declared<'_>>, String> {
         }
         declared.push(Declared {
             identity,
-            name,
-            database_id,
             dir,
             table,
         });
@@ -168,73 +147,10 @@ pub(super) fn validate(
 
 /// Every database the Artifact gives migrations for, one per identity, in
 /// declaration order. A database whose directory holds no file gives none.
-/// The Artifact must have passed [`validate`].
-pub(super) fn databases(config: &Map<String, Value>, migrations: &[Module]) -> Vec<Database> {
-    let declared = declared(config).unwrap_or_default();
-    let mut databases: Vec<Database> = Vec::new();
-    for database in &declared {
-        if databases
-            .iter()
-            .any(|seen| seen.identity == database.identity)
-        {
-            continue;
-        }
-        let mut files: Vec<(String, String)> = (migrations.iter())
-            .filter_map(|migration| {
-                let (dir, file) = migration.name.rsplit_once('/')?;
-                (dir == database.dir).then(|| (file.to_string(), migration.content.clone()))
-            })
-            .collect();
-        if files.is_empty() {
-            continue;
-        }
-        files.sort();
-        databases.push(Database {
-            identity: database.identity.to_string(),
-            name: database.name.to_string(),
-            database_id: database.database_id.map(str::to_string),
-            table: database.table.to_string(),
-            files,
-        });
-    }
-    databases
-}
-
-impl Database {
-    /// Whether `other`, another Worker's, gives this database the same
-    /// migrations: the same files and contents, tracked in the same table.
-    pub fn same_migrations(&self, other: &Database) -> bool {
-        self.table == other.table && self.files == other.files
-    }
-
-    /// Writes the project `celld d1 migrations apply` reads into `dir`: a
-    /// `wrangler.json` declaring only this database, and its migrations in
-    /// `migrations/`.
-    pub fn materialize(&self, dir: &Path) -> anyhow::Result<()> {
-        let mut database = json!({
-            "binding": "DB",
-            "database_name": self.name,
-            "migrations_dir": DEFAULT_DIR,
-            "migrations_table": self.table,
-        });
-        if let Some(id) = &self.database_id {
-            database["database_id"] = id.clone().into();
-        }
-        let config = json!({ "name": "organism-d1-migrations", "d1_databases": [database] });
-        super::write(
-            &dir.join("wrangler.json"),
-            serde_json::to_vec_pretty(&config)?,
-        )?;
-        for (file, sql) in &self.files {
-            super::write(&dir.join(DEFAULT_DIR).join(file), sql)?;
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn module(name: &str, content: &str) -> Module {
         Module {
@@ -312,56 +228,6 @@ mod tests {
             validate(&ambiguous, &[], &[])
                 .unwrap_err()
                 .contains("declared twice")
-        );
-    }
-
-    #[test]
-    fn gives_each_database_with_files_its_sorted_migrations() {
-        let declared = config(json!({ "d1_databases": [
-            { "binding": "DB", "database_name": "shop", "database_id": "shop-id" },
-            { "binding": "AGAIN", "database_name": "shop-alias", "database_id": "shop-id" },
-            { "binding": "EMPTY", "database_name": "empty", "migrations_dir": "none" },
-        ] }));
-        let files = [
-            module("migrations/2_b.sql", "B"),
-            module("migrations/1_a.sql", "A"),
-        ];
-        assert_eq!(
-            databases(&declared, &files),
-            [Database {
-                identity: "shop-id".to_string(),
-                name: "shop".to_string(),
-                database_id: Some("shop-id".to_string()),
-                table: DEFAULT_TABLE.to_string(),
-                files: vec![
-                    ("1_a.sql".into(), "A".into()),
-                    ("2_b.sql".into(), "B".into())
-                ],
-            }]
-        );
-    }
-
-    #[test]
-    fn materializes_a_project_declaring_only_the_database() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let database = Database {
-            identity: "shop-id".to_string(),
-            name: "shop".to_string(),
-            database_id: Some("shop-id".to_string()),
-            table: "log".to_string(),
-            files: vec![("1_a.sql".into(), "A".into())],
-        };
-        database.materialize(dir.path()).unwrap();
-        let config: Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("wrangler.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            config["d1_databases"],
-            json!([{ "binding": "DB", "database_name": "shop", "database_id": "shop-id", "migrations_dir": "migrations", "migrations_table": "log" }])
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("migrations/1_a.sql")).unwrap(),
-            "A"
         );
     }
 }

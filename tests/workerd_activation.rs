@@ -246,21 +246,6 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
         "cells:v1:4:idle:Counter"
     );
 
-    commit["vars"] = json!({ "GREETING": "do not deploy this" });
-    let (status, body) = daemon.request("POST", "/apps/idle/commit", Some(commit));
-    assert_eq!(status, 409, "{body}");
-    assert!(
-        body["error"].as_str().unwrap().contains("INFRA-448"),
-        "{body}"
-    );
-    assert_eq!(bucket.get("_organism/apps/idle.json").unwrap(), stored);
-    let (_, current) = daemon.request("GET", "/apps/idle", None);
-    assert_eq!(current["nodes"][0]["pid"], pid);
-    assert_eq!(
-        http_get(&address, "/hello"),
-        (200, "hello from workerd".into())
-    );
-
     daemon.create_app("uncommitted");
     assert!(daemon.stop().success(), "{}", daemon.logs());
     assert!(
@@ -293,6 +278,246 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     assert_eq!(idle["startError"], Value::Null, "{idle}");
     assert_eq!(idle["version"], Value::Null, "{idle}");
     assert!(idle["nodes"].as_array().unwrap().is_empty(), "{idle}");
+}
+
+#[test]
+fn commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let public = FakePublic::default();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            public: Some(public.config(&["example.test"])),
+            env: vec![("PATH".into(), public.path())],
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let id = daemon.stage(counter());
+    let mut commit = only_worker("shop", &id);
+    commit["workers"][0]["public"] = json!({"hostnames": ["old.example.test"]});
+    assert_eq!(
+        daemon
+            .request("POST", "/apps/shop/commit", Some(commit.clone()))
+            .0,
+        200
+    );
+    let (_, old) = daemon.request("GET", "/apps/shop", None);
+    let port = old["port"].as_u64().unwrap() as u16;
+    let pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let old_addr = format!("127.0.0.1:{port}");
+    let new_addr = format!("127.0.0.1:{}", port + 2);
+    assert_eq!(http_get(&old_addr, "/count?name=a"), (200, "1".into()));
+    wait_until("old route", Duration::from_secs(10), || {
+        (pingap_routes(&daemon.data_dir).get("old.example.test") == Some(&old_addr)).then_some(())
+    });
+    commit["workers"][0]["public"] = json!({"hostnames": ["new.example.test"]});
+    let key = "_organism/apps/shop.json";
+    let original = bucket.get(key).unwrap();
+    proxy.hold_first_matching(&format!("PUT /{}/{key}", bucket.name));
+    thread::scope(|scope| {
+        let roll = scope.spawn(|| daemon.request("POST", "/apps/shop/commit", Some(commit)));
+        wait_until("the Roll Registry PUT", Duration::from_secs(12), || {
+            proxy.holding().then_some(())
+        });
+        assert_eq!(bucket.get(key).unwrap(), original);
+        assert!(process_alive(pid));
+        let pending = pingap_routes(&daemon.data_dir);
+        assert_eq!(pending.get("old.example.test"), Some(&old_addr));
+        assert!(!pending.contains_key("new.example.test"));
+        assert_eq!(daemon.request("GET", "/apps/shop", None).1["port"], port);
+        // Only the old Instance owns this object. This call crosses the peer socket.
+        let through_candidate = http_get(&new_addr, "/count?name=a");
+        proxy.forward_held();
+        assert_eq!(through_candidate, (200, "2".into()));
+        let (status, result) = roll.join().unwrap();
+        assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    });
+    assert!(!process_alive(pid));
+    let routes = pingap_routes(&daemon.data_dir);
+    assert_eq!(routes.get("new.example.test"), Some(&new_addr));
+    assert!(!routes.contains_key("old.example.test"));
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    assert_eq!(record["generation"], 1);
+    assert_eq!(record["port"], port + 2);
+    assert_eq!(app["port"], record["port"]);
+    assert_eq!(http_get(&new_addr, "/count?name=a"), (200, "3".into()));
+}
+
+#[test]
+fn refused_overlap_roll_preserves_the_old_instance_and_record() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("old"));
+    let (_, old) = daemon.request("GET", "/apps/shop", None);
+    let port = old["port"].as_u64().unwrap() as u16;
+    let pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let id = daemon.stage(greeter("new"));
+    let key = "_organism/apps/shop.json";
+    let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    proxy.refuse_first_matching(&format!("PUT /{}/{key}", bucket.name));
+    let (status, error) =
+        daemon.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id)));
+    assert_eq!(status, 500, "{error}");
+    assert_eq!(proxy.refused_matches(), 1);
+    let stored: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    for field in ["deployed", "version", "generation", "port", "artifact"] {
+        assert_eq!(stored[field], record[field], "{field}");
+    }
+    let (_, retained) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(retained["nodes"][0]["pid"], pid);
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{port}"), "/"),
+        (200, "old".into())
+    );
+    for port in [port + 2, port + 3] {
+        assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
+    }
+}
+
+#[test]
+fn class_rename_stops_before_launch_restores_on_failure_and_preserves_sql() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let mut sql_counter = counter();
+    sql_counter["module"]["content"] = json!(sql_counter["module"]["content"].as_str().unwrap().replace(
+        "const n = ((await this.state.storage.get(\"n\")) ?? 0) + 1;\n    await this.state.storage.put(\"n\", n);",
+        r#"const sql = this.state.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS counts (n INTEGER)');
+    const n = sql.exec('SELECT count(*) AS n FROM counts').one().n + 1;
+    sql.exec('INSERT INTO counts VALUES (?)', n);"#,
+    ));
+    let id = daemon.stage(sql_counter.clone());
+    daemon.commit("shop", &id);
+    let (_, old) = daemon.request("GET", "/apps/shop", None);
+    let port = old["port"].as_u64().unwrap() as u16;
+    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let old_addr = format!("127.0.0.1:{port}");
+    let new_addr = format!("127.0.0.1:{}", port + 2);
+    assert_eq!(http_get(&old_addr, "/count?name=a"), (200, "1".into()));
+
+    sql_counter["module"]["content"] = json!(
+        sql_counter["module"]["content"]
+            .as_str()
+            .unwrap()
+            .replace("Counter", "Renamed")
+    );
+    sql_counter["config"]["durable_objects"]["bindings"][0]["class_name"] = json!("Renamed");
+    // This operation does not re-declare storage. SQL follows the uniqueKey.
+    sql_counter["config"]["migrations"] =
+        json!([{"tag": "rename", "renamed_classes": [{"from": "Counter", "to": "Renamed"}]}]);
+    let renamed = daemon.stage(sql_counter);
+    let key = "_organism/apps/shop.json";
+    let put = format!("PUT /{}/{key}", bucket.name);
+    proxy.refuse_first_matching(&put);
+    let (status, failed) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(only_worker("shop", &renamed)),
+    );
+    assert_eq!(status, 500, "{failed}");
+    assert_eq!(proxy.refused_matches(), 1);
+    assert!(!process_alive(old_pid));
+    let (_, recovered) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(recovered["version"], old["version"]);
+    assert_eq!(recovered["nodes"][0]["generation"], 0);
+    assert_eq!(recovered["port"], port);
+    let recovered_pid = recovered["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    assert_ne!(recovered_pid, old_pid);
+    assert_eq!(http_get(&old_addr, "/count?name=a"), (200, "2".into()));
+
+    proxy.hold_first_matching(&put);
+    thread::scope(|scope| {
+        let roll = scope.spawn(|| {
+            daemon.request(
+                "POST",
+                "/apps/shop/commit",
+                Some(only_worker("shop", &renamed)),
+            )
+        });
+        wait_until(
+            "the renamed class candidate Registry write",
+            Duration::from_secs(15),
+            || proxy.holding().then_some(()),
+        );
+        let old_exited = !process_alive(recovered_pid);
+        let old_slot_free = TcpListener::bind(("127.0.0.1", port)).is_ok();
+        proxy.forward_held();
+        assert!(old_exited && old_slot_free);
+        let (status, result) = roll.join().unwrap();
+        assert_eq!(status, 200, "{result}");
+    });
+    assert_eq!(http_get(&new_addr, "/count?name=a"), (200, "3".into()));
+    let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    assert_eq!(record["generation"], 1);
+    assert_eq!(
+        record["classKeys"],
+        json!({"4:shop:Renamed": "cells:v1:4:shop:Counter"})
+    );
+    assert!(daemon.stop().success());
+    let restored = harness.daemon(&bucket);
+    assert_ne!(restored.data_dir, daemon.data_dir);
+    assert_eq!(http_get(&new_addr, "/count?name=a"), (200, "4".into()));
+}
+
+#[test]
+fn asset_body_rolls_even_when_the_config_version_is_equal() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let deploy = |body: &[u8]| {
+        let digest: String = Sha256::digest(body)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let (status, error) =
+            daemon.request_bytes("PUT", &format!("/artifacts/assets/{digest}"), body);
+        assert_eq!(status, 204, "{error}");
+        daemon.commit_artifact(
+            "shop",
+            json!({
+                "config": { "compatibility_date": "2026-09-01", "assets": {} },
+                "assets": [{ "path": "hello.txt", "sha256": digest, "size": body.len() }],
+            }),
+        );
+        daemon.request("GET", "/apps/shop", None).1
+    };
+    let old = deploy(b"old asset");
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{}", old["port"]), "/hello.txt"),
+        (200, "old asset".into())
+    );
+    let new = deploy(b"new asset");
+    assert_eq!(new["version"], old["version"]);
+    assert_ne!(new["port"], old["port"]);
+    assert_eq!(new["nodes"][0]["generation"], 1);
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{}", new["port"]), "/hello.txt"),
+        (200, "new asset".into())
+    );
 }
 
 #[test]
@@ -362,13 +587,7 @@ fn restart_relocates_the_instance_without_changing_version_and_publishes_after_a
     let (_, pending) = daemon.request("GET", "/apps/shop", None);
     let recorded: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
     let stopped_routes = pingap_routes(&daemon.data_dir);
-    let (status, refused) = daemon.request("POST", "/apps/shop/commit", Some(commit));
     proxy.forward_held_response();
-    assert_eq!(status, 409, "{refused}");
-    assert!(
-        refused["error"].as_str().unwrap().contains("INFRA-448"),
-        "{refused}"
-    );
     assert_eq!(pending["port"], port, "{pending}");
     assert_eq!(pending["nodes"][0]["running"], false, "{pending}");
     assert!(stopped_routes.is_empty(), "{stopped_routes:?}");
@@ -530,9 +749,12 @@ fn restore_refuses_to_invent_a_missing_committed_class_key() {
     assert!(down["nodes"].as_array().unwrap().is_empty(), "{down}");
     let (status, error) =
         restored.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id)));
-    assert_eq!(status, 409, "{error}");
+    assert_eq!(status, 400, "{error}");
     assert!(
-        error["error"].as_str().unwrap().contains("INFRA-448"),
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("recorded class keys"),
         "{error}"
     );
     assert!(child_pids(restored.pid()).is_empty());
@@ -627,9 +849,9 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
         "/apps/shop/commit",
         Some(only_worker("shop", &"a".repeat(64))),
     );
-    assert_eq!(status, 409, "{error}");
+    assert_eq!(status, 404, "{error}");
     assert!(
-        error["error"].as_str().unwrap().contains("INFRA-448"),
+        error["error"].as_str().unwrap().contains("not staged"),
         "{error}"
     );
     assert_eq!(bucket.get(key).unwrap(), stored);
