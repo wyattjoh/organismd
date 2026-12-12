@@ -15,7 +15,9 @@ mod secret_bindings;
 
 pub(crate) use self::r2::R2Store;
 
-pub(crate) use self::classes::{ClassPlan, preflight_class_update, restore_class_plan};
+pub(crate) use self::classes::{
+    ClassPlan, preflight_class_roll, preflight_class_update, restore_class_plan,
+};
 pub(crate) use self::router::{RouterPlan, SERVICE as ROUTER_SERVICE};
 use crate::app_config::{ClassId, ClassKeys};
 use crate::artifact::Artifact;

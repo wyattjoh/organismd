@@ -5,13 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 
 use super::{WorkerInput, durable_object_bindings};
-use crate::app_config::{ClassId, ClassKeys, RequestedClass, resolve_class_keys};
+use crate::app_config::{
+    ClassId, ClassKeys, RequestedClass, resolve_class_keys, validate_class_requests,
+};
 
 #[derive(Debug)]
 pub(crate) struct ClassPlan {
     pub(crate) class_keys: ClassKeys,
     pub(crate) assignments: BTreeMap<ClassId, String>,
     pub(super) sqlite: BTreeSet<ClassId>,
+    acknowledged_moves: BTreeMap<ClassId, ClassId>,
 }
 
 impl ClassPlan {
@@ -35,12 +38,44 @@ pub(crate) fn preflight_class_update(
     workers: &[WorkerInput<'_>],
     held: &ClassKeys,
 ) -> Result<ClassPlan, String> {
-    let (requested, sqlite) = declarations(workers)?;
+    preflight_class_roll(workers, held, None)
+}
+
+/// Resolve a Roll using only the restored current Commit of this App as
+/// evidence that a transition was already applied.
+pub(crate) fn preflight_class_roll(
+    workers: &[WorkerInput<'_>],
+    held: &ClassKeys,
+    previous: Option<&ClassPlan>,
+) -> Result<ClassPlan, String> {
+    let (mut requested, sqlite) = declarations(workers)?;
+    if let Some(previous) = previous {
+        // Validate all claims together before removing any settled edge.
+        validate_class_requests(&requested)?;
+        for class in &mut requested {
+            let Some(from) = &class.renamed_from else {
+                continue;
+            };
+            if previous.acknowledged_moves.get(&class.id) != Some(from) {
+                continue;
+            }
+            if previous.assignments.get(&class.id) != held.get(&class.id)
+                || held.get(from).is_some()
+            {
+                return Err(format!(
+                    "Durable Object move to {} in Worker {} no longer matches its recorded assignments",
+                    class.id.class_name, class.id.script
+                ));
+            }
+            class.renamed_from = None;
+        }
+    }
     let (class_keys, assignments) = resolve_class_keys(held, &requested)?;
     Ok(ClassPlan {
         class_keys,
         assignments,
         sqlite,
+        acknowledged_moves: BTreeMap::new(),
     })
 }
 
@@ -51,20 +86,25 @@ pub(crate) fn restore_class_plan(
     held: &ClassKeys,
 ) -> Result<ClassPlan, String> {
     let (mut requested, sqlite) = declarations(workers)?;
+    validate_class_requests(&requested)?;
+    let mut acknowledged_moves = BTreeMap::new();
     for class in &mut requested {
-        if !held.contains(&class.id) {
+        if held.get(&class.id).is_none() {
             return Err(format!(
                 "workerd Commit does not match its recorded class keys: missing {} in Worker {}",
                 class.id.class_name, class.id.script
             ));
         }
-        class.renamed_from = None;
+        if let Some(from) = class.renamed_from.take() {
+            acknowledged_moves.insert(class.id.clone(), from);
+        }
     }
     let (class_keys, assignments) = resolve_class_keys(held, &requested)?;
     Ok(ClassPlan {
         class_keys,
         assignments,
         sqlite,
+        acknowledged_moves,
     })
 }
 

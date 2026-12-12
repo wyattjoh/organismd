@@ -16,7 +16,9 @@ use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::state::{self, Claim};
 use crate::supervisor::workerd_instance::WorkerdInstance;
-use crate::workerd::config::{ClassPlan, WorkerInput, preflight_class_update, restore_class_plan};
+use crate::workerd::config::{
+    ClassPlan, WorkerInput, preflight_class_roll, preflight_class_update, restore_class_plan,
+};
 
 pub(in crate::supervisor) enum RollChange<'a> {
     Commit(&'a SecretBindings),
@@ -76,11 +78,6 @@ impl Supervisor {
         } else {
             d1::plan(&after)?
         };
-        let plan = if settings_roll {
-            None
-        } else {
-            Some(preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?)
-        };
         let mut next = fallback.clone();
         if let RollChange::Settings(app) = &change {
             next.app = app.clone();
@@ -90,7 +87,9 @@ impl Supervisor {
                 Error::Conflict(format!("App {name} has no remaining generations"))
             })?;
         }
-        let stop_first = if let (Some(previous), Some(classes)) = (&fallback.deployed, &plan) {
+        let (plan, stop_first) = if settings_roll {
+            (None, false)
+        } else if let Some(previous) = &fallback.deployed {
             let previous_artifacts = self.load_workerd_workers(name, previous).await?;
             let before = inputs(name, previous, &previous_artifacts)?;
             let previous_classes =
@@ -98,9 +97,15 @@ impl Supervisor {
             // Backfill capabilities from the old Config for pre-Roll Registry records.
             next.sqlite_class_keys
                 .extend(previous_classes.sqlite_keys().cloned());
-            incompatible(&before, &previous_classes, &after, classes)
+            let classes =
+                preflight_class_roll(&after, &fallback.class_keys, Some(&previous_classes))
+                    .map_err(Error::Invalid)?;
+            let stop_first = incompatible(&before, &previous_classes, &after, &classes);
+            (Some(classes), stop_first)
         } else {
-            false
+            let classes =
+                preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?;
+            (Some(classes), false)
         };
         let same_block = old.as_ref().is_some_and(|node| node.running());
         let needs_handoff = same_block && !migrations.is_empty();

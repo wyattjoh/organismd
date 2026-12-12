@@ -1494,6 +1494,225 @@ fn class_rename_stops_before_launch_restores_on_failure_and_preserves_sql() {
     let restored = harness.daemon(&bucket);
     assert_ne!(restored.data_dir, daemon.data_dir);
     assert_eq!(http_get(&new_addr, "/count?name=a"), (200, "4".into()));
+    let mut commit = only_worker("shop", &renamed);
+    let member =
+        |greeting| json!({"script": "other", "artifact": restored.stage(greeter(greeting))});
+    commit["workers"]
+        .as_array_mut()
+        .unwrap()
+        .push(member("before"));
+    let (status, response) = restored.request("POST", "/apps/shop/commit", Some(commit.clone()));
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(http_get(&old_addr, "/count?name=a"), (200, "5".into()));
+    commit["workers"][1] = member("after");
+    let (status, response) = restored.request("POST", "/apps/shop/commit", Some(commit));
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(http_get(&new_addr, "/count?name=a"), (200, "6".into()));
+    let replayed: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    assert_eq!(replayed["generation"], 3);
+    assert_eq!(replayed["classKeys"], record["classKeys"]);
+}
+
+#[test]
+fn class_transfer_keeps_data_through_lost_ack_replay_and_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let route = "/apps/shop/commit";
+    let key = "_organism/apps/shop.json";
+    let put = format!("PUT /{}/{key}", bucket.name);
+    let current = || serde_json::from_str::<Value>(&bucket.get(key).unwrap()).unwrap();
+    let counter_at = |daemon: &harness::Daemon, expected: &str| {
+        let app = daemon.request("GET", "/apps/shop", None).1;
+        assert_eq!(
+            http_get(&format!("127.0.0.1:{}", app["port"]), "/count?name=a"),
+            (200, expected.into())
+        );
+    };
+    let mut moved = counter();
+    // Resolve the counter through a remote DO binding on the same App's Anchor.
+    let mut anchor = moved.clone();
+    anchor["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("migrations");
+    anchor["config"]["durable_objects"]["bindings"][0]["script_name"] = json!("jobs");
+    anchor["config"]["services"] = json!([{"binding":"OTHER", "service":"other"}]);
+    anchor["module"]["content"] = json!(anchor["module"]["content"].as_str().unwrap().replace(
+        "const name = new URL(request.url).searchParams.get(\"name\");",
+        "const url = new URL(request.url); if (url.pathname === '/other') return env.OTHER.fetch(request); const name = url.searchParams.get('name');",
+    ));
+    let original = daemon.stage(counter());
+    let empty = daemon.stage(greeter("jobs"));
+    let other = daemon.stage(greeter("before"));
+    let mut commit = json!({
+        "defaultScript": "shop",
+        "workers": [
+            {"script":"shop", "artifact":original},
+            {"script":"jobs", "artifact":empty},
+            {"script":"other", "artifact":other},
+        ],
+    });
+    let (status, response) = daemon.request("POST", route, Some(commit.clone()));
+    assert_eq!(status, 200, "{response}");
+    counter_at(&daemon, "1");
+    let original_record = current();
+
+    moved["config"]["migrations"] = json!([{"transferred_classes": [
+        {"from_script":"shop", "from":"Counter", "to":"Counter"},
+    ]}]);
+    commit["workers"][0]["artifact"] = json!(daemon.stage(anchor));
+    commit["workers"][1]["artifact"] = json!(daemon.stage(moved.clone()));
+    proxy.hold_first_response_matching(&put);
+    thread::scope(|scope| {
+        let roll = scope.spawn(|| daemon.request("POST", route, Some(commit.clone())));
+        wait_until("the transfer Registry ACK", Duration::from_secs(12), || {
+            proxy.holding_response().then_some(())
+        });
+        let pending = current();
+        proxy.drop_held_response();
+        let (status, response) = roll.join().unwrap();
+        assert_eq!(pending["generation"], 1);
+        assert_eq!(status, 409, "{response}");
+    });
+    let repaired = current();
+    for field in [
+        "deployed",
+        "generation",
+        "version",
+        "port",
+        "classKeys",
+        "sqliteClassKeys",
+    ] {
+        assert_eq!(repaired[field], original_record[field], "{field}");
+    }
+    counter_at(&daemon, "2");
+
+    let (status, response) = daemon.request("POST", route, Some(commit.clone()));
+    assert_eq!(status, 200, "{response}");
+    let acknowledged = current();
+    assert_eq!(acknowledged["generation"], 1);
+    assert_eq!(
+        acknowledged["sqliteClassKeys"],
+        original_record["sqliteClassKeys"]
+    );
+    counter_at(&daemon, "3");
+
+    // A lost client response may result in resubmitting the published Commit.
+    let (status, response) = daemon.request("POST", route, Some(commit.clone()));
+    assert_eq!(status, 200, "{response}");
+    counter_at(&daemon, "4");
+    commit["workers"][2]["artifact"] = json!(daemon.stage(greeter("after")));
+    let old_pid = daemon.request("GET", "/apps/shop", None).1["nodes"][0]["pid"]
+        .as_u64()
+        .unwrap() as u32;
+    proxy.hold_first_matching(&put);
+    thread::scope(|scope| {
+        let roll = scope.spawn(|| daemon.request("POST", route, Some(commit.clone())));
+        wait_until(
+            "the unrelated Roll Registry write",
+            Duration::from_secs(12),
+            || proxy.holding().then_some(()),
+        );
+        let overlapped = process_alive(old_pid);
+        proxy.forward_held();
+        let (status, response) = roll.join().unwrap();
+        assert_eq!(status, 200, "{response}");
+        assert!(
+            overlapped,
+            "a settled transfer must not stop the predecessor first"
+        );
+    });
+    let rolled = current();
+    assert_eq!(rolled["generation"], 3);
+    assert_eq!(rolled["classKeys"], acknowledged["classKeys"]);
+    assert_eq!(
+        http_get(&format!("127.0.0.1:{}", rolled["port"]), "/other"),
+        (200, "after".into())
+    );
+    counter_at(&daemon, "5");
+
+    // A rebuild can change the Artifact and migration tag but not the move.
+    moved["config"]["migrations"][0]["tag"] = json!("rebuilt");
+    moved["module"]["content"] = json!(format!(
+        "{}\n// rebuilt",
+        moved["module"]["content"].as_str().unwrap()
+    ));
+    let move_artifact = daemon.stage(moved.clone());
+    commit["workers"][1]["artifact"] = json!(move_artifact);
+    let (status, response) = daemon.request("POST", route, Some(commit.clone()));
+    assert_eq!(status, 200, "{response}");
+    counter_at(&daemon, "6");
+    assert!(daemon.stop().success());
+    let restored = harness.daemon(&bucket);
+    assert_ne!(restored.data_dir, daemon.data_dir);
+    counter_at(&restored, "7");
+    let daemon = restored;
+    let (status, response) = daemon.request("POST", route, Some(commit.clone()));
+    assert_eq!(status, 200, "{response}");
+    counter_at(&daemon, "8");
+
+    // Simultaneous replay and new claims must not hide the duplicate source.
+    let mut duplicate = commit.clone();
+    moved["config"]["durable_objects"]["bindings"][0]["class_name"] = json!("Extra");
+    moved["config"]["migrations"][0]["transferred_classes"][0]["to"] = json!("Extra");
+    duplicate["workers"][2]["artifact"] = json!(daemon.stage(moved));
+    let active = current();
+    let (status, response) = daemon.request("POST", route, Some(duplicate));
+    assert_eq!(status, 400, "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("transferred more than once")
+    );
+    assert_eq!(current(), active);
+
+    // Once the declaration leaves the current Commit, its staged bytes no
+    // longer prove anything. The source's derived key is still held by jobs.
+    let mut settled = commit.clone();
+    settled["workers"][1]["artifact"] = json!(original);
+    let (status, response) = daemon.request("POST", route, Some(settled.clone()));
+    assert_eq!(status, 200, "{response}");
+    let settled_record = current();
+    let (status, response) = daemon.request("POST", route, Some(commit));
+    assert_eq!(status, 400, "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("not recorded in the Registry")
+    );
+    settled["workers"][0]["artifact"] = json!(original);
+    let (status, response) = daemon.request("POST", route, Some(settled));
+    assert_eq!(status, 400, "{response}");
+    assert!(response["error"].as_str().unwrap().contains("held by"));
+    assert_eq!(current(), settled_record);
+
+    counter_at(&daemon, "9");
+    daemon.create_app("fresh");
+    let (status, response) = daemon.request(
+        "POST",
+        "/apps/fresh/commit",
+        Some(json!({
+            "defaultScript":"jobs", "workers":[{"script":"jobs", "artifact":move_artifact}],
+        })),
+    );
+    assert_eq!(status, 400, "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("not recorded in the Registry")
+    );
 }
 
 #[test]

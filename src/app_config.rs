@@ -46,8 +46,8 @@ impl ClassKeys {
         self.0.is_empty()
     }
 
-    pub(crate) fn contains(&self, class: &ClassId) -> bool {
-        self.0.contains_key(&class.registry_key())
+    pub(crate) fn get(&self, class: &ClassId) -> Option<&String> {
+        self.0.get(&class.registry_key())
     }
 }
 
@@ -80,55 +80,24 @@ pub fn resolve_class_keys(
     held: &ClassKeys,
     requested: &[RequestedClass],
 ) -> Result<(ClassKeys, BTreeMap<ClassId, String>), String> {
+    validate_class_requests(requested)?;
     let mut next = held.clone();
     let mut current = BTreeMap::new();
-    let mut requested_ids = BTreeSet::new();
-    let mut transfers = BTreeSet::<ClassId>::new();
 
     for class in requested {
-        if !requested_ids.insert(class.id.clone()) {
+        if let Some(from) = &class.renamed_from
+            && held.get(from).is_none()
+        {
             return Err(format!(
-                "Durable Object class {} in Worker {} is declared more than once",
-                class.id.class_name, class.id.script
+                "Durable Object rename source {} in Worker {} is not recorded in the Registry",
+                from.class_name, from.script
             ));
         }
     }
 
     for class in requested {
-        if let Some(from) = &class.renamed_from {
-            if from == &class.id {
-                return Err(format!(
-                    "Durable Object class {} in Worker {} cannot be renamed from itself",
-                    class.id.class_name, class.id.script
-                ));
-            }
-            if !transfers.insert(from.clone()) {
-                return Err(format!(
-                    "Durable Object class {} in Worker {} is transferred more than once",
-                    from.class_name, from.script
-                ));
-            }
-            if !held.0.contains_key(&from.registry_key()) {
-                return Err(format!(
-                    "Durable Object rename source {} in Worker {} is not recorded in the Registry",
-                    from.class_name, from.script
-                ));
-            }
-            if requested_ids.contains(from) {
-                return Err(format!(
-                    "Durable Object rename source and renamed target are both live: {} in Worker {}",
-                    from.class_name, from.script
-                ));
-            }
-        }
-    }
-
-    for class in requested {
-        let direct = held.0.get(&class.id.registry_key());
-        let carried = class
-            .renamed_from
-            .as_ref()
-            .and_then(|from| held.0.get(&from.registry_key()));
+        let direct = held.get(&class.id);
+        let carried = class.renamed_from.as_ref().and_then(|from| held.get(from));
         if let (Some(direct), Some(carried)) = (direct, carried)
             && direct != carried
         {
@@ -164,6 +133,46 @@ pub fn resolve_class_keys(
     }
 
     Ok((next, current))
+}
+
+/// Validates the entire declaration before settled moves can be filtered out.
+pub(crate) fn validate_class_requests(requested: &[RequestedClass]) -> Result<(), String> {
+    let mut requested_ids = BTreeSet::new();
+    let mut transfers = BTreeSet::<ClassId>::new();
+
+    for class in requested {
+        if !requested_ids.insert(class.id.clone()) {
+            return Err(format!(
+                "Durable Object class {} in Worker {} is declared more than once",
+                class.id.class_name, class.id.script
+            ));
+        }
+    }
+
+    for class in requested {
+        if let Some(from) = &class.renamed_from {
+            if from == &class.id {
+                return Err(format!(
+                    "Durable Object class {} in Worker {} cannot be renamed from itself",
+                    class.id.class_name, class.id.script
+                ));
+            }
+            if !transfers.insert(from.clone()) {
+                return Err(format!(
+                    "Durable Object class {} in Worker {} is transferred more than once",
+                    from.class_name, from.script
+                ));
+            }
+            if requested_ids.contains(from) {
+                return Err(format!(
+                    "Durable Object rename source and renamed target are both live: {} in Worker {}",
+                    from.class_name, from.script
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// ADR 0025's celld-compatible class key. `str::len()` is UTF-8 byte length.
