@@ -310,6 +310,7 @@ pub async fn run(input: Input, operation: Operation) -> Result<()> {
         );
         fs::remove_file(restored)?;
         let Some((mut namespace, id, actor)) = coordinates else {
+            database::validate_cron(&db, &cell.cell).context("unexpected celld Cron metadata")?;
             // Keep the checked legacy Cron cell, but never seed its pending
             // tick. The redeployed Stack supplies workerd's schedules.
             fs::remove_file(db)?;

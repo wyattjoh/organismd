@@ -100,6 +100,7 @@ pub(crate) enum Kind {
     D1,
     Queue,
     Workflow,
+    Cron,
 }
 
 pub(crate) const MAX_ALARM_MS: i64 = i64::MAX / 1_000_000;
@@ -126,7 +127,6 @@ pub(crate) struct Converted {
 /// Rewrite only celld's internal tables; leave application SQL, rowids, and
 /// opaque structured-clone bytes unchanged.
 pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Converted> {
-    use rusqlite::OptionalExtension as _;
     (|| {
         let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=OFF; PRAGMA journal_mode=DELETE;")?;
@@ -138,80 +138,12 @@ pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Converted>
                 .collect()
         };
         let schema = app_schema(&tx)?;
-        let unknown: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-             WHERE (lower(substr(name,1,4))='_cf_' OR lower(substr(tbl_name,1,4))='_cf_')
-             AND NOT (type='table' AND name IN ('_cf_KV','_cf_ALARM','_cf_METADATA','_cf_FACETS','_cf_WAKE'))
-             AND NOT (type='index' AND sql IS NULL AND tbl_name IN ('_cf_KV','_cf_ALARM','_cf_METADATA','_cf_FACETS','_cf_WAKE'))
-             AND NOT (type='trigger' AND tbl_name='_cf_ALARM' AND name IN ('_cf_WAKE_insert','_cf_WAKE_update','_cf_WAKE_delete')))",
-            [], |row| row.get(0),
-        )?;
-        ensure!(!unknown, "unsupported celld internal schema");
-        for (table, columns) in [
-            ("_cf_KV", "scope,k,v"),
-            ("_cf_METADATA", "scope,actor_name"),
-            ("_cf_ALARM", "scope,at_ms,retry,counted_retry,generation"),
-            ("_cf_FACETS", "scope,path,image"),
-            ("_cf_WAKE", "scope,epoch,sequence,at_ms"),
-        ] {
-            let actual: Option<String> = tx.query_row(
-                "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_xinfo(?1, 'main') ORDER BY cid)",
-                [table], |row| row.get(0),
-            )?;
-            ensure!(actual.as_deref() == Some(columns) || (table == "_cf_WAKE" && actual.is_none()),
-                "unsupported celld internal columns");
-        }
-        let facets: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_FACETS)", [], |row| row.get(0))?;
-        ensure!(!facets, "facets are not supported");
-        let alarm: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_ALARM)", [], |row| row.get(0))?;
-        if matches!(kind, Kind::Kv | Kind::D1 | Kind::Queue) {
-            let kv: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM _cf_KV)", [], |row| row.get(0))?;
-            ensure!(!kv, "unexpected bundled actor internal KV state");
-        }
-        if kind == Kind::D1 {
-            ensure!(!alarm, "pending celld alarms are not supported for D1");
-        }
-        if alarm {
-            // Celld retries replace the due time. Their original alarm and
-            // retry state cannot be represented by workerd's cold index.
-            // The generation itself is a signed SQLite random() token.
-            let unexpected: bool = tx.query_row(
-                "SELECT (SELECT count(*) FROM _cf_ALARM) <> 1
-                    OR EXISTS(SELECT 1 FROM _cf_ALARM WHERE scope COLLATE BINARY IS NOT ?1 OR typeof(at_ms) <> 'integer'
-                    OR (?2 AND (typeof(retry) <> 'integer' OR retry IS NOT 0
-                       OR typeof(counted_retry) <> 'integer' OR counted_retry IS NOT 0
-                       OR typeof(generation) <> 'integer')))",
-                rusqlite::params![scope, kind != Kind::Kv], |row| row.get(0),
-            )?;
-            ensure!(!unexpected, "unexpected or retried celld alarm state");
-        }
+        let (name, alarm) = inspect_internal(&tx, scope, kind)?;
         let alarm_ms = if alarm && kind == Kind::Object {
             Some(tx.query_row("SELECT at_ms FROM _cf_ALARM", [], |row| row.get(0))?)
         } else {
             None
         };
-        let wake: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_cf_WAKE')", [], |row| row.get(0))?;
-        if wake {
-            let active: bool = tx.query_row(
-                "SELECT (SELECT count(*) FROM _cf_WAKE) > 1
-                 OR (?2 AND NOT EXISTS(SELECT 1 FROM _cf_WAKE))
-                 OR EXISTS(SELECT 1 FROM _cf_WAKE WHERE scope COLLATE BINARY IS NOT ?1
-                   OR at_ms IS NOT (SELECT at_ms FROM _cf_ALARM)
-                   OR typeof(epoch) <> 'text' OR length(epoch) <> 16
-                   OR epoch GLOB '*[^0-9a-f]*' OR epoch = '0000000000000000'
-                   OR typeof(sequence) <> 'integer' OR sequence < 0)",
-                rusqlite::params![scope, alarm], |row| row.get(0),
-            )?;
-            ensure!(!active, "active or unexpected celld wake records are not supported");
-        }
-        let foreign_scope: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM _cf_KV WHERE typeof(scope) <> 'text' OR scope <> ?1 OR typeof(k) <> 'text' OR typeof(v) <> 'blob')
-             OR (SELECT count(*) FROM _cf_METADATA) > 1
-             OR EXISTS(SELECT 1 FROM _cf_METADATA WHERE typeof(scope) <> 'text' OR scope COLLATE BINARY <> ?1 OR typeof(actor_name) <> 'text')",
-            [scope], |row| row.get(0),
-        )?;
-        ensure!(!foreign_scope, "unexpected scope or encoding in celld internal rows");
-        let name = tx.query_row("SELECT actor_name FROM _cf_METADATA WHERE scope=?1", [scope], |row| row.get::<_, String>(0)).optional()?;
         tx.execute_batch(
             "ALTER TABLE _cf_KV RENAME TO _cf_celld_KV;
              CREATE TABLE _cf_KV (key TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID;
@@ -242,6 +174,120 @@ pub(crate) fn convert(path: &Path, scope: &str, kind: Kind) -> Result<Converted>
             error
         }
     })
+}
+
+/// Validate the reserved Cron state without converting it or seeding its tick.
+pub(crate) fn validate_cron(path: &Path, scope: &str) -> Result<()> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
+    let (name, _) = inspect_internal(&db, scope, Kind::Cron)?;
+    ensure!(
+        name.is_none(),
+        "reserved celld Cron cell cannot have an actor name"
+    );
+    Ok(())
+}
+
+fn inspect_internal(db: &Connection, scope: &str, kind: Kind) -> Result<(Option<String>, bool)> {
+    use rusqlite::OptionalExtension as _;
+
+    let unknown: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+         WHERE (lower(substr(name,1,4))='_cf_' OR lower(substr(tbl_name,1,4))='_cf_')
+         AND NOT (type='table' AND name IN ('_cf_KV','_cf_ALARM','_cf_METADATA','_cf_FACETS','_cf_WAKE'))
+         AND NOT (type='index' AND sql IS NULL AND tbl_name IN ('_cf_KV','_cf_ALARM','_cf_METADATA','_cf_FACETS','_cf_WAKE'))
+         AND NOT (type='trigger' AND tbl_name='_cf_ALARM' AND name IN ('_cf_WAKE_insert','_cf_WAKE_update','_cf_WAKE_delete')))",
+        [], |row| row.get(0),
+    )?;
+    ensure!(!unknown, "unsupported celld internal schema");
+    for (table, columns) in [
+        ("_cf_KV", "scope,k,v"),
+        ("_cf_METADATA", "scope,actor_name"),
+        ("_cf_ALARM", "scope,at_ms,retry,counted_retry,generation"),
+        ("_cf_FACETS", "scope,path,image"),
+        ("_cf_WAKE", "scope,epoch,sequence,at_ms"),
+    ] {
+        let actual: Option<String> = db.query_row(
+            "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_xinfo(?1, 'main') ORDER BY cid)",
+            [table], |row| row.get(0),
+        )?;
+        ensure!(
+            actual.as_deref() == Some(columns) || (table == "_cf_WAKE" && actual.is_none()),
+            "unsupported celld internal columns"
+        );
+    }
+    let facets: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM _cf_FACETS)", [], |row| {
+        row.get(0)
+    })?;
+    ensure!(!facets, "facets are not supported");
+    let alarm: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM _cf_ALARM)", [], |row| {
+        row.get(0)
+    })?;
+    if matches!(kind, Kind::Kv | Kind::D1 | Kind::Queue | Kind::Cron) {
+        let kv: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM _cf_KV)", [], |row| row.get(0))?;
+        ensure!(!kv, "unexpected bundled actor internal KV state");
+    }
+    if kind == Kind::D1 {
+        ensure!(!alarm, "pending celld alarms are not supported for D1");
+    }
+    if alarm {
+        // Celld retries replace the due time. Their original alarm and
+        // retry state cannot be represented by workerd's cold index.
+        // The generation itself is a signed SQLite random() token.
+        let unexpected: bool = db.query_row(
+            "SELECT (SELECT count(*) FROM _cf_ALARM) <> 1
+                OR EXISTS(SELECT 1 FROM _cf_ALARM WHERE scope COLLATE BINARY IS NOT ?1 OR typeof(at_ms) <> 'integer'
+                OR (?2 AND (typeof(retry) <> 'integer' OR retry IS NOT 0
+                   OR typeof(counted_retry) <> 'integer' OR counted_retry IS NOT 0
+                   OR typeof(generation) <> 'integer'))
+                OR (?3 AND (at_ms <= 0 OR typeof(retry) <> 'integer' OR retry < 0
+                   OR typeof(counted_retry) <> 'integer' OR counted_retry < 0
+                   OR counted_retry > retry OR typeof(generation) <> 'integer')))",
+            rusqlite::params![scope, !matches!(kind, Kind::Kv | Kind::Cron), kind == Kind::Cron], |row| row.get(0),
+        )?;
+        ensure!(!unexpected, "unexpected or retried celld alarm state");
+    }
+
+    let wake: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_cf_WAKE')",
+        [],
+        |row| row.get(0),
+    )?;
+    if wake {
+        let active: bool = db.query_row(
+            "SELECT (SELECT count(*) FROM _cf_WAKE) > 1
+             OR (?2 AND NOT EXISTS(SELECT 1 FROM _cf_WAKE))
+             OR EXISTS(SELECT 1 FROM _cf_WAKE WHERE scope COLLATE BINARY IS NOT ?1
+               OR at_ms IS NOT (SELECT at_ms FROM _cf_ALARM)
+               OR typeof(epoch) <> 'text' OR length(epoch) <> 16
+               OR epoch GLOB '*[^0-9a-f]*' OR epoch = '0000000000000000'
+               OR typeof(sequence) <> 'integer' OR sequence < 0)",
+            rusqlite::params![scope, alarm],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !active,
+            "active or unexpected celld wake records are not supported"
+        );
+    }
+    let foreign_scope: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM _cf_KV WHERE typeof(scope) <> 'text' OR scope <> ?1 OR typeof(k) <> 'text' OR typeof(v) <> 'blob')
+         OR (SELECT count(*) FROM _cf_METADATA) > 1
+         OR EXISTS(SELECT 1 FROM _cf_METADATA WHERE typeof(scope) <> 'text' OR scope COLLATE BINARY <> ?1 OR typeof(actor_name) <> 'text')",
+        [scope], |row| row.get(0),
+    )?;
+    ensure!(
+        !foreign_scope,
+        "unexpected scope or encoding in celld internal rows"
+    );
+    let name = db
+        .query_row(
+            "SELECT actor_name FROM _cf_METADATA WHERE scope=?1",
+            [scope],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok((name, alarm))
 }
 
 fn dump_table(db: &Connection, name: &str, digest: &mut Sha256) -> Result<u64> {

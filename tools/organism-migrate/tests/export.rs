@@ -913,6 +913,8 @@ async fn prune_fixture(
     let cron_before = legacy_cron().await;
     assert!(cron_before.keys().any(|key| key.as_ref().ends_with(".ltx")));
 
+    malformed_cron_refused(store, bucket, export, cron["file"].as_str().unwrap()).await;
+
     // Even a repinned manifest cannot change the skipped cell's checked rows.
     cron["rows"]["_cf_ALARM"] = json!(0);
     let bad_manifest = serde_json::to_vec(&manifest).unwrap();
@@ -1122,6 +1124,90 @@ async fn prune_fixture(
             .filter(|meta| meta.location != key && meta.location != registry)
             .collect::<Vec<_>>()
     );
+}
+
+async fn malformed_cron_refused(
+    store: &dyn celld_ltx::object_store::ObjectStore,
+    bucket: &str,
+    export: &Path,
+    cron_file: &str,
+) {
+    use celld_ltx::TXID;
+    use celld_ltx::ltx::{HEADER_FLAG_NO_CHECKSUM, Header, VERSION, encode_file};
+
+    // Seed a separate disposable Bucket; never modify the genuine replica.
+    let root = export.parent().unwrap();
+    let bucket = format!("{bucket}-bad-cron");
+    let bad = fixture_bucket(root, &bucket).await;
+    for key in [
+        format!("_organism/apps/{APP}.json"),
+        format!("{APP}/nodes/migration-fixture.1.json"),
+    ] {
+        let key = Key::from(key);
+        let bytes = store.get(&key).await.unwrap().bytes().await.unwrap();
+        bad.put(&key, bytes.into()).await.unwrap();
+    }
+    let image = root.join("bad-cron.sqlite");
+    fs::copy(export.join(cron_file), &image).unwrap();
+    let db = Connection::open(&image).unwrap();
+    assert_eq!(
+        db.execute("UPDATE _cf_ALARM SET scope = '.cron:other'", [])
+            .unwrap(),
+        1
+    );
+    let page_size: usize = db
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    drop(db);
+    let bytes = fs::read(image).unwrap();
+    let pages = bytes
+        .chunks_exact(page_size)
+        .enumerate()
+        .map(|(index, bytes)| (u32::try_from(index + 1).unwrap(), bytes.to_vec()))
+        .collect::<Vec<_>>();
+    let ltx = encode_file(
+        &Header {
+            version: VERSION,
+            flags: HEADER_FLAG_NO_CHECKSUM,
+            page_size: page_size.try_into().unwrap(),
+            commit: pages.len().try_into().unwrap(),
+            min_txid: TXID(1),
+            max_txid: TXID(1),
+            ..Header::default()
+        },
+        &pages,
+        0,
+    )
+    .unwrap();
+    let prefix = format!("{APP}/cells/{CRON_CELL}");
+    bad.put(
+        &Key::from(format!("{prefix}/own.json")),
+        r#"{"epoch":1}"#.into(),
+    )
+    .await
+    .unwrap();
+    bad.put(
+        &Key::from(format!(
+            "{prefix}/ltx/e1/0000/0000000000000001-0000000000000001.ltx"
+        )),
+        ltx.into(),
+    )
+    .await
+    .unwrap();
+    let export = root.join("bad-cron-export");
+    succeeded(cli(&bucket, &export)).await;
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(fs::read(export.join("manifest.json")).unwrap())
+    );
+    denied(
+        migrate("import", &bucket, &export, &hash),
+        "unexpected celld Cron metadata",
+    )
+    .await;
+    assert!(bad.head(&"_organism/lease.json".into()).await.is_err());
+    let target = Key::from(format!("{APP}/v1"));
+    assert!(bad.list(Some(&target)).try_next().await.unwrap().is_none());
 }
 
 async fn prune_delete_probe(
