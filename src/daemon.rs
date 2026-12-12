@@ -23,7 +23,7 @@ use crate::lease::Lease;
 use crate::public::{self, Public};
 use crate::registry::Registry;
 use crate::sandbox::{self, Sandbox, SandboxView};
-use crate::secrets::{self, Broker};
+use crate::secrets;
 use crate::state::Stacks;
 use crate::storage::{self, AppCredentials};
 use crate::supervisor::Supervisor;
@@ -128,8 +128,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     .await?;
     // From the moment the lease is taken, so a slow startup can't outlive it.
     let renewal = lease.spawn_renewal();
-    // Issued credentials are kept, under the lease, beside the Brokered
-    // secrets.
+    // Issued credentials are kept under the lease in the App's secrets namespace.
     let app_credentials = Arc::new(app_credentials.stored_in(bucket.clone().fenced(lease.fence())));
     let celld = Celld::new(&config, celld_path, app_credentials.clone())?;
     let checked = Checked {
@@ -200,26 +199,13 @@ async fn serve(
         }
         None => None,
     };
-    let broker_listener = match &config.secrets {
-        Some(settings) => Some(
-            TcpListener::bind(settings.listen)
-                .await
-                .with_context(|| format!("listen for secrets on {}", settings.listen))?,
-        ),
-        None => None,
-    };
     let listener = bind_socket(&config.api.socket)?;
     let registry = Registry::new(bucket.clone());
     let bucket_for_tokens = bucket.clone();
     let stacks = Arc::new(Stacks::new(bucket.clone(), sealer.clone()));
-    let origin = match &broker_listener {
-        Some(listener) => Some(format!("http://{}", listener.local_addr()?)),
-        None => None,
-    };
-    let secrets = Arc::new(Broker::new(bucket.clone(), sealer, origin));
     // As bound, so a kernel-picked port counts too.
-    let reserved = (remote.iter())
-        .chain(&broker_listener)
+    let reserved = remote
+        .iter()
         .map(|listener| listener.local_addr().map(|address| address.port()))
         .chain(config.loopback_endpoint_port().map(Ok))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -227,10 +213,6 @@ async fn serve(
     let sandbox = match sandbox_view.mode {
         SandboxMode::Landlock => Some(Sandbox::new(sandbox::Settings {
             api_port: match &remote {
-                Some(listener) => Some(listener.local_addr()?.port()),
-                None => None,
-            },
-            broker_port: match &broker_listener {
                 Some(listener) => Some(listener.local_addr()?.port()),
                 None => None,
             },
@@ -246,7 +228,7 @@ async fn serve(
             config.data_dir.clone(),
             config.budget.clone(),
             registry.clone(),
-            secrets,
+            sealer,
         )
         .with_organism_id(config.organism_id())
         .with_port_range(config.celld.port_range)
@@ -308,15 +290,6 @@ async fn serve(
         anyhow::Ok(records)
     }
     .await;
-
-    // Served from before the first Node starts until the last one stops, so
-    // a Worker can fetch its secrets whenever it runs.
-    let broker = broker_listener.map(|listener| {
-        if let Ok(address) = listener.local_addr() {
-            println!("organismd: secret broker listening on {address}");
-        }
-        tokio::spawn(axum::serve(listener, api::broker(supervisor.clone())).into_future())
-    });
 
     // Register synchronously before restore can start a child. A stop
     // during boot uses the same close/drain path as a stop of the API.
@@ -447,9 +420,6 @@ async fn serve(
     }
     stop_watcher.abort();
     killer.abort();
-    if let Some(broker) = broker {
-        broker.abort();
-    }
     let _ = std::fs::remove_file(&config.api.socket);
     lease.check()?;
     served
@@ -466,7 +436,6 @@ fn sandbox_settings(config: &Config, celld: &Path) -> sandbox::Settings {
     sandbox::Settings {
         port_range: config.celld.port_range,
         api_port: fixed(config.api.listen),
-        broker_port: fixed(config.secrets.as_ref().map(|secrets| secrets.listen)),
         s3_port: config.loopback_endpoint_port(),
         celld: celld.to_path_buf(),
         data_dir: config.data_dir.clone(),

@@ -226,7 +226,7 @@ fn without_a_secrets_identity_redacted_state_is_refused() {
     );
     assert_eq!(status, 409, "{body}");
     assert!(
-        body["error"].as_str().unwrap().contains("secret broker"),
+        body["error"].as_str().unwrap().contains("secrets identity"),
         "{body}"
     );
     let (status, _) = put(

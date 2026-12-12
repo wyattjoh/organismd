@@ -28,8 +28,10 @@ fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
         "module": { "name": "worker.js", "content": r#"
             export default { async fetch(request, env) {
                 const bytes = new Uint8Array(await crypto.subtle.sign('HMAC', env.KEY, new Uint8Array([1])));
-                return Response.json([env.TEXT.startsWith('synthetic-'), env.JSON.enabled,
-                    env.KEY.type, env.KEY.extractable, bytes.length]);
+                const signature = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+                const jwk = new Uint8Array(await crypto.subtle.sign('HMAC', env.JWK, new Uint8Array([1])));
+                const same = jwk.every((byte, i) => byte === bytes[i]) && jwk.length === bytes.length;
+                return Response.json([env.TEXT, env.JSON, env.KEY.type, env.KEY.extractable, signature, same]);
             }};
         "# },
         "config": { "compatibility_date": "2026-09-01" },
@@ -43,6 +45,8 @@ fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
             "TEXT": { "type": "secret_text", "text": plaintext },
             "JSON": { "type": "json", "json": { "enabled": true } },
             "KEY": { "type": "secret_key", "keyBase64": "c3ludGhldGljLWhtYWM=",
+                "algorithm": { "name": "HMAC", "hash": "SHA-256" }, "usages": ["sign"] },
+            "JWK": { "type": "secret_key", "keyJwk": { "kty": "oct", "k": "c3ludGhldGljLWhtYWM", "alg": "HS256" },
                 "algorithm": { "name": "HMAC", "hash": "SHA-256" }, "usages": ["sign"] }
         } }
     });
@@ -69,6 +73,19 @@ fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
         )
     };
     let mut daemon = boot();
+    for (method, path) in [
+        ("PUT", "/apps/native/secrets"),
+        ("POST", "/apps/native/tokens"),
+        ("DELETE", "/apps/native/tokens/test"),
+        ("POST", "/apps/native/tokens/cleanup"),
+    ] {
+        assert_eq!(
+            daemon.request(method, path, None).0,
+            404,
+            "retired route {path}"
+        );
+    }
+    assert!(!daemon.logs().contains("secret broker listening"));
     let mut bad = request.clone();
     bad["secrets"]["native"]["KEY"]["keyBase64"] = json!(plaintext);
     let (status, failure) = daemon.request("POST", route, Some(bad));
@@ -103,7 +120,12 @@ fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
         assert_eq!(app["version"], result["version"], "{app}");
         assert_eq!(
             http_get(&format!("127.0.0.1:{}", app["port"]), "/"),
-            (200, r#"[true,true,"secret",false,32]"#.into())
+            (
+                200,
+                json!([plaintext, {"enabled":true}, "secret", false,
+                "06c6a3b518ee9c99aff645b1350a489f61c984cd16812154b05fa376dff90b25", true])
+                .to_string()
+            )
         );
     };
     assert_serves(&daemon);
@@ -113,6 +135,59 @@ fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
     assert_eq!(daemon.request("DELETE", "/apps/native", None).0, 204);
     assert!(bucket.keys(prefix).is_empty());
     assert!(!daemon.logs().contains(plaintext));
+}
+
+#[test]
+fn idle_app_reclaims_a_secret_set_with_a_lost_put_acknowledgement() {
+    use age::secrecy::ExposeSecret as _;
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let prefix = "_organism/secrets/idle";
+    let identity = age::x25519::Identity::generate();
+    let boot = || {
+        harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                endpoint: Some(proxy.endpoint.clone()),
+                secrets_identity: Some(identity.to_string().expose_secret().to_string()),
+                ..DaemonConfig::default()
+            },
+        )
+    };
+    let mut daemon = boot();
+    daemon.create_app("idle");
+    let artifact = daemon.stage(greeter("hello"));
+    let mut commit = only_worker("idle", &artifact);
+    commit["secrets"] =
+        json!({"idle":{"TOKEN":{"type":"secret_text","text":"synthetic orphans are cleaned"}}});
+    proxy.hold_first_response_matching(&format!("PUT /{}/{prefix}", bucket.name));
+    thread::scope(|scope| {
+        let committing = scope.spawn(|| daemon.request("POST", "/apps/idle/commit", Some(commit)));
+        wait_until(
+            "the acknowledged-by-storage secret set PUT",
+            Duration::from_secs(10),
+            || proxy.holding_response().then_some(()),
+        );
+        assert_eq!(bucket.keys(prefix).len(), 1);
+        proxy.refuse_matching(Some(&format!("DELETE /{}/{prefix}", bucket.name)));
+        proxy.drop_held_response();
+        assert_eq!(committing.join().unwrap().0, 500);
+    });
+    assert!(daemon.stop().success());
+    assert_eq!(bucket.keys(prefix).len(), 1, "cleanup was refused");
+    proxy.refuse_matching(None);
+    let daemon = boot();
+    wait_until(
+        "the idle App's abandoned secret set to be reclaimed",
+        Duration::from_secs(10),
+        || bucket.keys(prefix).is_empty().then_some(()),
+    );
+    assert_eq!(
+        daemon.request("GET", "/apps/idle", None).1["version"],
+        Value::Null
+    );
 }
 
 #[test]

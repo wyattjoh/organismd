@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { describe, expect, test } from "bun:test";
 import * as Redacted from "effect/Redacted";
 import type { BindingRow } from "../../src/bindings.ts";
-import { envConfig, envRefusal, secretsDigest, workerEnv } from "../../src/env.ts";
+import { envConfig, envRefusal, nativeBindings, secretsDigest, workerEnv } from "../../src/env.ts";
 
 const row = (sid: string, data: Record<string, unknown>): BindingRow => ({ sid, data });
 
@@ -56,20 +56,17 @@ describe("workerEnv", () => {
 });
 
 describe("envConfig", () => {
-  test("deploys plain and json vars and secret names, never secret values", () => {
-    const config = envConfig({
+  test("leaves native bindings out of the Artifact", () => {
+    const env = {
       plain: { GREETING: "hi" },
       json: { FLAGS: { beta: true } },
-      secrets: { B: "two", A: "one" },
+      secrets: { TOKEN: "synthetic" },
+    };
+    expect(envConfig(env)).toEqual({ vars: { GREETING: "hi" } });
+    expect(nativeBindings(env)).toEqual({
+      FLAGS: { type: "json", json: { beta: true } },
+      TOKEN: { type: "secret_text", text: "synthetic" },
     });
-    expect(config).toEqual({
-      vars: {
-        __ORGANISM_JSON_FLAGS: '{"beta":true}',
-        __ORGANISM_SECRET_NAMES: '["A","B"]',
-        GREETING: "hi",
-      },
-    });
-    expect(JSON.stringify(config)).not.toContain("one");
     expect(envConfig({ plain: {}, json: {}, secrets: {} })).toEqual({});
   });
 });

@@ -345,7 +345,6 @@ mod tests {
     use crate::celld::Celld;
     use crate::config::{Config, Credentials};
     use crate::registry::{Deployed, Record, Registry};
-    use crate::secrets::Broker;
     use crate::storage::AppCredentials;
     use crate::supervisor::{Entry, Supervisor, bindable};
 
@@ -389,7 +388,7 @@ mod tests {
             config.data_dir,
             config.budget,
             Registry::new(bucket.clone()),
-            Arc::new(Broker::new(bucket, None, None)),
+            None,
         );
         let port = supervisor
             .new_block(&supervisor.apps.lock().unwrap(), "shop")

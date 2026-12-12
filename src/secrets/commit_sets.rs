@@ -145,6 +145,23 @@ pub async fn discard(bucket: &Bucket, app: &str, created: u64, id: &SetId) -> an
     bucket.delete(&key(app, created, id)).await
 }
 
+pub async fn has_superseded(
+    bucket: &Bucket,
+    app: &str,
+    created: u64,
+    keep: Option<&SetId>,
+) -> anyhow::Result<bool> {
+    let keep = keep.map(|id| key(app, created, id));
+    let prefix = Path::from(prefix(app, created));
+    let mut objects = bucket.store().list(Some(&prefix));
+    while let Some(object) = objects.try_next().await? {
+        if Some(object.location.as_ref()) != keep.as_deref() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Only call with the authoritative Registry record, after retirement of the
 /// earlier Instance, or after restore has fenced an uncertain Registry write.
 pub async fn prune(

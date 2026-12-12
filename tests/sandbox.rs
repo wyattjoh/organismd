@@ -1,5 +1,5 @@
 //! Nodes confined by the Landlock sandbox (ADR 0011): a Worker reaches what
-//! it needs, the secret broker and the outside world, but not its own Node,
+//! it needs and the outside world, but not its own Node,
 //! another App's Nodes or organismd's TCP API, and a sandboxed App still
 //! Rolls and restarts. The tests need Landlock ABI 9 and skip, saying so, without it;
 //! `ORGANISM_REQUIRE_SANDBOX=1` makes a skip a failure.
@@ -112,9 +112,8 @@ fn only_node(app: &Value) -> &Value {
 }
 
 #[test]
-fn a_worker_reaches_the_broker_and_the_outside_but_no_other_app_or_the_api() {
-    if !sandbox_available("a_worker_reaches_the_broker_and_the_outside_but_no_other_app_or_the_api")
-    {
+fn a_worker_reaches_the_outside_but_no_other_app_or_the_api() {
+    if !sandbox_available("a_worker_reaches_the_outside_but_no_other_app_or_the_api") {
         return;
     }
     let harness = Harness::start();
@@ -149,18 +148,10 @@ fn a_worker_reaches_the_broker_and_the_outside_but_no_other_app_or_the_api() {
     assert_eq!(status["sandbox"]["mode"], "landlock", "{status}");
     assert!(status["sandbox"]["abi"].as_u64().unwrap() >= 9, "{status}");
 
-    // The outside world and the broker answer the Worker.
+    // The outside world answers the Worker.
     let outside = outside_listener();
     let body = probe_from(&daemon, "alpha", &format!("http://127.0.0.1:{outside}/"));
     assert_eq!(body, "reached 200");
-    let broker = daemon.broker.expect("the daemon brokers secrets");
-    let body = probe_from(
-        &daemon,
-        "alpha",
-        &format!("http://{broker}/apps/alpha/secrets"),
-    );
-    assert_eq!(body, "reached 401", "the broker answers, refusing no token");
-
     // Another App's Node answers the test, but not the Worker, on either
     // of its ports; nor does organismd's TCP API.
     let beta_port = b["port"].as_u64().unwrap() as u16;

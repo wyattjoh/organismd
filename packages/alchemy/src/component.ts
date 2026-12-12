@@ -126,15 +126,10 @@ export type OwnApp = OrganismAttributes & {
    */
   options?: OrganismWorkerOptions | undefined;
   /**
-   * For the Worker that Commits: a digest of the App's Brokered secrets last
+   * For the Worker that Commits: a digest of the App's native bindings last
    * stored with organismd, if any.
    */
   secrets: string | undefined;
-  /**
-   * For the Worker that Commits: whether revoking superseded App tokens
-   * failed; the next deploy retries it.
-   */
-  revokePending: boolean;
   /**
    * For the Worker that Commits: every Artifact the App last Committed, in
    * Commit order, its router's last.
@@ -189,7 +184,7 @@ export type Member = {
    * Its staged Artifact, unknown while it waits on a Container's settings.
    */
   artifact: string | undefined;
-  secrets: Record<string, string>;
+  secrets: Record<string, Client.NativeBinding>;
   workersDev: boolean;
   /**
    * Its public hostnames ({@link hostnamesOf}).
@@ -236,7 +231,7 @@ export const ownAppChanged = (
   previous.workersDev !== workersDevOf(props) ||
   !sameHostnames(previous.public?.hostnames ?? [], hostnamesOf(props.domain)) ||
   JSON.stringify(previous.options) !== JSON.stringify(props.organism) ||
-  (commits && (!committed(previous) || previous.revokePending));
+  (commits && !committed(previous));
 
 /**
  * What the App last Committed, as {@link commitWorkers} reads it, when the
@@ -250,7 +245,6 @@ const committedOf = (own: OwnApp | undefined): Committed | undefined =>
         artifacts: own.artifacts ?? (own.artifact === undefined ? [] : [own.artifact]),
         version: own.version,
         secrets: own.secrets,
-        revokePending: own.revokePending,
       };
 
 /**
@@ -266,33 +260,32 @@ const settingsOf = Effect.fn(function* (members: readonly Member[]) {
   return appSettingsOf(declaring);
 });
 
-/**
- * The App's Brokered secrets (ADR 0005): every member's. organismd keeps one
- * set per App, so two members may share a name only with the same value.
- */
-const secretsOf = Effect.fn(function* (members: readonly Member[]) {
-  const secrets: Record<string, string> = {};
-  const setBy: Record<string, string> = {};
-  for (const member of members) {
-    for (const [secret, value] of Object.entries(member.secrets)) {
-      const other = setBy[secret];
-      if (other !== undefined && secrets[secret] !== value) {
-        return yield* new UnsupportedWorkerError({
-          message: `Organism: Workers ${other} and ${member.id} give the secret ${secret} different values, but the Workers of one App share one set of Brokered secrets; give them one value or different names`,
-        });
-      }
-      secrets[secret] = value;
-      setBy[secret] = member.id;
-    }
-  }
-  return secrets;
-});
+/** Native bindings belong to each Worker's script, not a shared app-wide env. */
+const secretsOf = (members: readonly Member[]): Client.CommitSecrets =>
+  Object.fromEntries(
+    [...members]
+      .sort((a, b) => a.script.localeCompare(b.script))
+      .filter((member) => Object.keys(member.secrets).length > 0)
+      .map((member) => [member.script, member.secrets]),
+  );
 
 /**
- * A member's Brokered secrets from its `secrets` attribute.
+ * Reads the Worker's sealed State attribute, including the old text-only shape.
+ *
+ * @param secrets - The recorded, Redacted set for the member.
+ * @returns The native bindings or an empty set when not recorded.
  */
-export const memberSecrets = (secrets: unknown): Record<string, string> =>
-  Redacted.isRedacted(secrets) ? (Redacted.value(secrets) as Record<string, string>) : {};
+export const memberSecrets = (secrets: unknown): Record<string, Client.NativeBinding> =>
+  Redacted.isRedacted(secrets)
+    ? Object.fromEntries(
+        Object.entries(
+          Redacted.value(secrets) as Record<string, Client.NativeBinding | string>,
+        ).map(([name, value]) => [
+          name,
+          typeof value === "string" ? { type: "secret_text", text: value } : value,
+        ]),
+      )
+    : {};
 
 /**
  * The Worker's own Service in the App's view; its public endpoint for
@@ -401,7 +394,6 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
     workersDev: worker.workersDev,
     options: worker.options,
     secrets: undefined,
-    revokePending: false,
   };
   return { organism: own, url, urls, domain };
 });
@@ -555,7 +547,6 @@ const committedOfRoots = (roots: readonly (OwnApp | undefined)[]): Committed | u
     ...first,
     artifacts: same((committed) => committed.artifacts) ? first.artifacts : [],
     secrets: same((committed) => committed.secrets) ? first.secrets : "unknown",
-    revokePending: [first, ...rest].some((committed) => committed.revokePending),
   };
 };
 
@@ -689,7 +680,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
         ...workers,
         ...(router === undefined ? [] : [{ artifact: router, router: true as const }]),
       ],
-      secrets: yield* secretsOf(members),
+      secrets: secretsOf(members),
       defaultScript,
       exposureChanged:
         previousExposures.size > 1 ||
@@ -740,7 +731,6 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
             workersDev: pending ? previous?.workersDev : self.workersDev,
             options: self.options,
             secrets: result.secrets,
-            revokePending: result.revokePending,
             artifacts: result.artifacts,
             exposure: pending ? previous?.exposure : exposure,
             members: members.map((member) => member.fqn),

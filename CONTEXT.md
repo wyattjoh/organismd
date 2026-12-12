@@ -112,24 +112,19 @@ _Avoid_: redeploy, recreate, migration
 
 ### Secrets and configuration
 
-**Brokered secret**:
-A secret value that organismd holds for an App and hands to its Workers at runtime instead of writing it into a Deployment.
-_Avoid_: env secret, secret var, vault secret
+**Commit binding**:
+A named value passed in a workerd Commit, scoped to a Worker script; organismd encrypts the set and only the Registry names the accepted set. workerd hands it to the Worker as a native text, JSON or CryptoKey binding.
+_Avoid_: brokered secret, env overlay
 
 **Sealed value**:
 A Redacted value in Alchemy State, encrypted with the secrets identity and bound to the stack, stage, State key and field it belongs to, which the State API opens again before answering.
 _Avoid_: encrypted state, hidden secret
 
-**App token**:
-The revocable credential a Worker presents to organismd to fetch its App's Brokered secrets.
-_Avoid_: API key, secret token
-
-**Entry wrapper**:
-The code organism places around a Worker's entry point so Brokered secrets and structured values appear in the Worker's environment.
-_Avoid_: shim, polyfill, middleware, loader
+**Generated entry**:
+The module organism builds around a Worker's entry point for console tagging, class exports and scheduled dispatch. The Worker receives workerd's environment directly.
 
 **Storage credentials**:
-The bucket key an App's Node, `celld deploy` and operator commands hold: organismd's own in `shared` mode, or, in `prefix` mode, one issued for the App that reaches only its Prefix, stored encrypted beside its Brokered secrets.
+The bucket key an App's Node, `celld deploy` and operator commands hold: organismd's own in `shared` mode, or, in `prefix` mode, one issued for the App that reaches only its Prefix, stored encrypted in the App's secrets namespace.
 _Avoid_: S3 key, bucket token, IAM user
 
 **Stack lease**:

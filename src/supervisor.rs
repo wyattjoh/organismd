@@ -36,15 +36,11 @@ use crate::log::{AppLogs, log_line};
 use crate::public::{Public, Route};
 use crate::registry::{Deployed, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
-use crate::secrets::{self, Broker, Issued};
+use crate::secrets::{self, Sealer};
 use crate::state::{self, Claim};
 use crate::tailscale::{AppService, Tailscaled};
 use backoff::Backoff;
 use workerd_instance::WorkerdInstance;
-
-/// How long a Worker's secrets fetch may take, waiting for its App's broker
-/// lock included, so a slow bucket fails it rather than holding it open.
-const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How often organismd tries to rewrite an App's Registry record after a
 /// write to it failed or was abandoned.
@@ -107,8 +103,8 @@ pub struct Supervisor {
     /// every Node whose App's `env` sets none of its own.
     node_limits: Vec<(&'static str, String)>,
     registry: Registry,
-    /// Each App's Brokered secrets and App tokens.
-    secrets: Arc<Broker>,
+    /// The identity for native Commit bindings, also used by State and storage.
+    sealer: Option<Sealer>,
     apps: Mutex<BTreeMap<String, Entry>>,
     events: watch::Sender<Option<Arc<str>>>,
     events_started: AtomicBool,
@@ -378,7 +374,7 @@ impl Supervisor {
         data_dir: PathBuf,
         budget: Budget,
         registry: Registry,
-        secrets: Arc<Broker>,
+        sealer: Option<Sealer>,
     ) -> Self {
         Self {
             celld,
@@ -393,7 +389,7 @@ impl Supervisor {
             ltx_retention_seconds: None,
             node_limits: Vec::new(),
             registry,
-            secrets,
+            sealer,
             apps: Mutex::new(BTreeMap::new()),
             events: watch::channel(None).0,
             events_started: AtomicBool::new(false),
@@ -674,6 +670,8 @@ impl Supervisor {
             if record.runtime == Some(crate::registry::Runtime::Workerd) {
                 if record.deployed.is_some() {
                     self.restore_workerd(name, record.created).await;
+                } else {
+                    self.retry_workerd_secret_cleanup(&record);
                 }
                 continue;
             }
@@ -1414,10 +1412,7 @@ impl Supervisor {
             let removed = credentials.remove_bucket(name, &self.bucket);
             lease::guard(self.registry.fence(), removed).await?;
             lease::guard(self.registry.fence(), credentials.revoke(name)).await?;
-            // Under the broker's lock: a change that saw the App live has
-            // landed by now, and every later one sees it deleting.
-            let held = self.secrets.lock(name).await;
-            self.secrets.delete(&held, name).await?;
+            secrets::delete_app_sets(&self.bucket, name).await?;
             // The App is no longer live, so the tailnet node has stopped
             // taking its service up; only the lease holder changes it.
             if let Some(tailscale) = &self.tailscale {
@@ -1449,132 +1444,6 @@ impl Supervisor {
         self.write_record(&deleted, None, tombstone.clone())
             .await
             .map(|_| ())
-    }
-
-    /// Replaces the App's Brokered secrets.
-    pub async fn set_secrets(
-        &self,
-        name: &str,
-        secrets: BTreeMap<String, String>,
-        claim: Option<Claim>,
-    ) -> Result<(), Error> {
-        secrets::validate(&secrets).map_err(Error::Invalid)?;
-        self.require_broker()?;
-        let (created, managed_by) =
-            self.live_entry(name, |entry| (entry.created, entry.managed_by.clone()))?;
-        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        let held = self.broker_lock(name).await?;
-        check_incarnation(name, created, self.live_entry(name, |entry| entry.created)?)?;
-        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        let previous = self
-            .secrets
-            .snapshot(&held, name, created)
-            .await
-            .map_err(Error::Internal)?;
-        // Checking again after the snapshot avoids sending a mutation once
-        // authority has already been lost; any sent write is repaired below.
-        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        self.secrets
-            .begin_set(&held, name, created, &previous)
-            .await
-            .map_err(Error::Internal)?;
-        let written = state::fence(claim.as_ref(), "the secret replacement landed", async {
-            self.secrets
-                .set(&held, name, created, &secrets)
-                .await
-                .map_err(|error| match error.downcast_ref::<object_store::Error>() {
-                    Some(
-                        object_store::Error::Precondition { .. }
-                        | object_store::Error::AlreadyExists { .. },
-                    ) => Error::Conflict(format!(
-                        "App {name}'s secrets changed while being written; try again"
-                    )),
-                    _ => Error::Internal(error),
-                })
-        })
-        .await;
-        if let Err(refused) = written {
-            // The storage request may still arrive after this future was
-            // dropped. Bump its ETag with fresh encrypted ciphertext *before*
-            // answering 409, including when the original key was absent.
-            self.secrets
-                .restore(&held, name, created)
-                .await
-                .map_err(|failure| {
-                    Error::Internal(failure.context(format!(
-                        "App {name}'s refused secret replacement could not be repaired"
-                    )))
-                })?;
-            return Err(refused);
-        }
-        self.secrets
-            .accept_set(&held, name, created)
-            .await
-            .map_err(Error::Internal)?;
-        Ok(())
-    }
-
-    /// Issues an App token that fetches the App's secrets.
-    pub async fn issue_token(&self, name: &str) -> Result<Issued, Error> {
-        let held = self.broker_lock(name).await?;
-        self.live_entry(name, |_| ())?;
-        self.secrets
-            .issue(&held, name, false)
-            .await
-            .map_err(Error::Internal)
-    }
-
-    /// Revokes the App token `id`, which fetches nothing from then on.
-    pub async fn revoke_token(&self, name: &str, id: &str) -> Result<(), Error> {
-        let held = self.broker_lock(name).await?;
-        self.live_entry(name, |_| ())?;
-        match self.secrets.revoke(&held, name, id).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Error::NotFound(format!("App {name} has no App token {id}"))),
-            Err(error) => Err(Error::Internal(error)),
-        }
-    }
-
-    /// The App's secrets for a caller presenting `token`; `None` unless it
-    /// is a valid App token of that App, and the App is live. A token of the
-    /// wrong shape is refused before anything else. The token is checked and
-    /// the secrets read under the App's broker lock, so both come from one
-    /// incarnation of the App, and no revoke, set, or delete lands between
-    /// them; the whole fetch gives up after [`FETCH_TIMEOUT`].
-    pub async fn fetch_secrets(
-        &self,
-        name: &str,
-        token: &str,
-    ) -> anyhow::Result<Option<BTreeMap<String, String>>> {
-        if !secrets::well_formed(token) || self.live_entry(name, |_| ()).is_err() {
-            return Ok(None);
-        }
-        let fetch = async {
-            let held = self.secrets.lock(name).await;
-            let Ok(created) = self.live_entry(name, |entry| entry.created) else {
-                return Ok(None);
-            };
-            self.secrets.fetch(&held, name, created, token).await
-        };
-        tokio::time::timeout(FETCH_TIMEOUT, fetch)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("App {name}'s secrets took longer than {FETCH_TIMEOUT:?} to read")
-            })?
-    }
-
-    /// The App's broker lock, refused when the daemon brokers no secrets.
-    async fn broker_lock(&self, name: &str) -> Result<secrets::Held, Error> {
-        self.require_broker()?;
-        Ok(self.secrets.lock(name).await)
-    }
-
-    /// Refuses a broker route when the daemon brokers no secrets.
-    fn require_broker(&self) -> Result<(), Error> {
-        if !self.secrets.configured() {
-            return Err(Error::Conflict(secrets::not_configured()));
-        }
-        Ok(())
     }
 
     /// Runs `read` on the App's entry, failing when the App doesn't exist or
@@ -2512,7 +2381,7 @@ mod port_tests {
             config.data_dir.clone(),
             config.budget.clone(),
             Registry::new(bucket.clone()),
-            Arc::new(Broker::new(bucket, None, None)),
+            None,
         )
         .with_port_range(PortRange {
             first,
@@ -2637,7 +2506,7 @@ mod cleanup_tests {
             config.data_dir.clone(),
             config.budget.clone(),
             Registry::new(bucket.clone()),
-            Arc::new(Broker::new(bucket, None, None)),
+            None,
         ));
         let entry = |created| {
             let record: Record = serde_json::from_value(serde_json::json!({

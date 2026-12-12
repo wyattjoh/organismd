@@ -28,7 +28,6 @@ import {
   hostedBindings,
   hostedClasses,
   workflowClasses,
-  bindingAliases,
   pendingContainers,
   refusalOf,
   retiredClasses,
@@ -64,7 +63,7 @@ import {
 import * as Client from "./client.ts";
 import { makeCoordinator } from "./coordinator.ts";
 import { decodeSettings, imageRefusal, materializedFiles } from "./containers.ts";
-import { envConfig, envRefusal, needsWrapper, withSecrets, workerEnv } from "./env.ts";
+import { envConfig, envRefusal, nativeBindings, withSecrets, workerEnv } from "./env.ts";
 import {
   type Deployed,
   deployComponent,
@@ -98,7 +97,7 @@ import {
  * organismd (ADR 0005) and, for a member of its own App, that App.
  */
 type WorkerAttributes = Cloudflare.Worker["Attributes"] & {
-  secrets?: Redacted.Redacted<Record<string, string>> | undefined;
+  secrets?: Redacted.Redacted<Record<string, Client.NativeBinding>> | undefined;
   organism?: OwnApp | undefined;
 };
 
@@ -329,17 +328,9 @@ const build = Effect.fn(function* (
     source: props.source,
     env: website ? websiteEnvOf(props, env) : undefined,
     external,
-    // An ordinary Worker exports the classes it binds, its Workflows'
-    // included, so the Entry wrapper gives a Workflow its env view too; an
-    // Effect-native Worker's come from the entry Alchemy generates for its
-    // `exports`.
     durableObjects: external
       ? [...new Set([...hostedClasses(bindings, undefined), ...workflowClasses(bindings)])].sort()
       : [],
-    workflows: workflowClasses(bindings),
-    // A dotted Workflow binding is deployed under an alias the wrapper's env
-    // view resolves.
-    wrap: needsWrapper(env, bindingAliases(bindings)),
     compatibility: compatibility(props.compatibility, external),
     crons,
     // A routed App dispatches the Workers' crons (ADR 0012).
@@ -664,7 +655,7 @@ const buildWithBindings = Effect.fn(function* (
   const configured = withD1Migrations(
     withConfig(yield* build(fqn, props, rows, script, selfUrl, planned), {
       ...bindingConfig(rows, script, consumers),
-      ...envConfig(env, bindingAliases(rows)),
+      ...envConfig(env),
     }),
     yield* d1MigrationsFor(fqn, rows),
   );
@@ -672,8 +663,9 @@ const buildWithBindings = Effect.fn(function* (
   const built = site === undefined ? configured : withAssets(configured, site);
   // Keyed for the stack and stage, so the digest Alchemy records reveals
   // nothing about the secrets.
-  const key = Object.keys(env.secrets).length === 0 ? undefined : yield* client.digestKey();
-  const assetAware = yield* assetOnlyDeploy(fqn, withSecrets(built, env.secrets, key));
+  const bindings = nativeBindings(env);
+  const key = Object.keys(bindings).length === 0 ? undefined : yield* client.digestKey();
+  const assetAware = yield* assetOnlyDeploy(fqn, withSecrets(built, bindings, key));
   const access = yield* workerAccessWithin(yield* Stack, fqn);
   if (access === undefined) return { ...assetAware, site };
   // Alchemy sees stable IDs in Worker props even when a Group's rules change.
@@ -830,7 +822,7 @@ export const WorkerLive = () =>
           ),
         );
         yield* validateUrls(fqn, props, rows);
-        const secrets = workerEnv(props.env, rows, undefined).secrets;
+        const secrets = nativeBindings(workerEnv(props.env, rows, undefined));
         const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
         if (consumers === undefined) {
           return yield* refuse(
@@ -869,8 +861,7 @@ export const WorkerLive = () =>
                   input: built.digest,
                   additionalWorkspaces: undefined,
                 },
-          // The App hands these to organismd's secret broker; they never
-          // reach the Artifact.
+          // Native bindings reach organismd only in Commit, never in the Artifact.
           secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
         });
         const component = yield* ownComponentOf(fqn);

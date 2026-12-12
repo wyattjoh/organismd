@@ -106,7 +106,7 @@ pub struct Record {
 }
 
 /// What one Commit deployed: its Workers in deploy order, a router last,
-/// the vars it added to each, and the vars it put an App token in, if it
+/// the vars it added to each, and (for older celld records) whether it
 /// issued one. The token itself is never kept; a rollback issues a fresh
 /// one.
 #[derive(Clone, Deserialize, Serialize)]

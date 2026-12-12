@@ -864,7 +864,7 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
 }
 
 /// A failed cleanup must keep its durable tombstone, including after restore.
-fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, token: &str, artifact: &str) {
+fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, artifact: &str) {
     let (status, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(status, 200, "{app}");
     assert_eq!(app["deleting"], true, "{app}");
@@ -880,11 +880,6 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, token: &str, arti
     assert_eq!(record["deleting"], true, "{record}");
     assert_ne!(record["deleted"], true, "{record}");
     assert!(bucket.keys("shop").is_empty());
-    assert_eq!(
-        daemon.broker_request("/apps/shop/secrets", Some(token)).0,
-        401
-    );
-
     for (method, path, body) in [
         ("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 }))),
         (
@@ -892,14 +887,6 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, token: &str, arti
             "/apps/shop/commit",
             Some(only_worker("shop", artifact)),
         ),
-        (
-            "PUT",
-            "/apps/shop/secrets",
-            Some(json!({ "KEY": "revived" })),
-        ),
-        ("POST", "/apps/shop/tokens", None),
-        ("DELETE", "/apps/shop/tokens/unknown", None),
-        ("POST", "/apps/shop/tokens/cleanup", None),
         (
             "POST",
             "/apps/shop/celld",
@@ -933,15 +920,10 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
     };
     let mut daemon = harness.daemon_with(&bucket, config());
     daemon.create_app("shop");
-    let (status, _) = daemon.request(
-        "PUT",
-        "/apps/shop/secrets",
-        Some(json!({ "KEY": "original" })),
+    bucket.put(
+        "_organism/secrets/shop/legacy-test-ciphertext.age",
+        "opaque test fixture",
     );
-    assert_eq!(status, 200);
-    let (status, issued) = daemon.request("POST", "/apps/shop/tokens", None);
-    assert_eq!(status, 201, "{issued}");
-    let token = issued["token"].as_str().unwrap();
     let artifact = daemon.stage(json!({
         "module": { "name": "worker.js", "content": "export default { fetch() { return new Response('ok'); } };" },
         "config": { "compatibility_date": "2026-09-01" }
@@ -969,7 +951,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
         let (status, response) = deleting.join().unwrap();
         assert_eq!(status, 500, "{response}");
     });
-    assert_pending_delete(&daemon, &bucket, token, &artifact);
+    assert_pending_delete(&daemon, &bucket, &artifact);
     assert!(!bucket.keys("_organism/secrets/shop").is_empty());
 
     daemon.stop();
@@ -982,7 +964,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
             .contains("could not finish deleting App shop")
             .then_some(())
     });
-    assert_pending_delete(&daemon, &bucket, token, &artifact);
+    assert_pending_delete(&daemon, &bucket, &artifact);
     proxy.refuse_matching(None);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{response}\n{}", daemon.logs());
@@ -990,15 +972,6 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
     assert!(bucket.keys("_organism/secrets/shop").is_empty());
     assert_deleted(&bucket, "shop");
     assert_eq!(daemon.request("GET", "/apps/shop", None).0, 404);
-    assert_eq!(
-        daemon.broker_request("/apps/shop/secrets", Some(token)).0,
-        401
-    );
-    daemon.create_app("shop");
-    assert_eq!(
-        daemon.broker_request("/apps/shop/secrets", Some(token)).0,
-        401
-    );
 }
 
 #[test]
@@ -1061,12 +1034,10 @@ fn a_committed_tombstone_with_a_lost_response_cannot_be_repaired_live() {
         },
     );
     daemon.create_app("shop");
-    let (status, response) = daemon.request(
-        "PUT",
-        "/apps/shop/secrets",
-        Some(json!({ "KEY": "original" })),
+    bucket.put(
+        "_organism/secrets/shop/legacy-test-ciphertext.age",
+        "opaque test fixture",
     );
-    assert_eq!(status, 200, "{response}");
     bucket.put("shop/leftover", "data");
 
     // SeaweedFS commits the tombstone but its response is lost. The fallback
@@ -1160,7 +1131,6 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
     proxy.refuse_matching(None);
     for (method, path, body) in [
         ("PATCH", "/apps/shop", Some(json!({ "placementWeight": 1 }))),
-        ("POST", "/apps/shop/tokens", None),
         (
             "POST",
             "/apps/shop/celld",

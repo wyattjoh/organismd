@@ -325,7 +325,6 @@ pub struct Committed {
     pub version: String,
     /// Revoking superseded App tokens failed; `POST
     /// /apps/{name}/tokens/cleanup` retries it.
-    pub revoke_pending: bool,
 }
 
 /// The config of the Artifact an App's last Commit deployed.
@@ -487,7 +486,7 @@ impl Supervisor {
         let claimed = || state::check_for(claim.as_ref(), name, managed_by.as_ref());
         claimed().await?;
         secrets.retain(|_, bindings| !bindings.is_empty());
-        if !secrets.is_empty() && self.secrets.commit_sealer().is_none() {
+        if !secrets.is_empty() && self.sealer.as_ref().is_none() {
             return Err(Error::Conflict(identity_required()));
         }
         let _rolling = lock.lock().await;

@@ -8,7 +8,6 @@ export {
 export { WorkerBuildError } from "./build.ts";
 export { UnsupportedResourceError, UnsupportedWorkerError } from "./checks.ts";
 export { OrganismApiError, OrganismScopeError, StackLeaseError } from "./client.ts";
-export { SecretBrokerError } from "./commit.ts";
 export { AppConflictError, attributesOf, type OrganismAttributes } from "./component.ts";
 export { providers } from "./providers.ts";
 export type { OrganismWorkerOptions } from "./settings.ts";

@@ -15,7 +15,6 @@ const recorded: OwnApp = {
   artifact: "a1",
   workersDev: true,
   secrets: undefined,
-  revokePending: false,
 };
 
 describe("ownAppChanged", () => {

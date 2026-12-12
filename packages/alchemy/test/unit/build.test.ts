@@ -15,13 +15,8 @@ import {
   withConfig,
   withSource,
 } from "../../src/build.ts";
-import {
-  type BindingRow,
-  bindingAliases,
-  bindingConfig,
-  workflowClasses,
-} from "../../src/bindings.ts";
-import { envConfig, needsWrapper } from "../../src/env.ts";
+import { type BindingRow, bindingConfig, workflowClasses } from "../../src/bindings.ts";
+import { envConfig } from "../../src/env.ts";
 
 const fixture = (file: string) => path.join(import.meta.dirname, "fixtures", file);
 
@@ -31,7 +26,6 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
   main: fixture("plain-worker.ts"),
   external: true,
   durableObjects: [],
-  wrap: false,
   compatibility: compatibility({ date: "2026-09-01" }, true),
   crons: [],
   scheduled: false,
@@ -282,7 +276,6 @@ describe("buildWorker", () => {
             fqn: "Console",
             main: path.resolve(import.meta.dirname, "../../../console/src/worker.ts"),
             external: false,
-            wrap: true,
             compatibility: compatibility({ date: "2026-09-01" }, false),
           }),
         ),
@@ -293,31 +286,6 @@ describe("buildWorker", () => {
     },
     BUILD_TIMEOUT,
   );
-
-  for (const [kind, main, external] of [
-    ["an ordinary", "plain-worker.ts", true],
-    ["an Effect-native", "effect-worker.ts", false],
-  ] as const) {
-    test(
-      `wraps ${kind} Worker in the Entry wrapper, still as one module`,
-      async () => {
-        const built = await Effect.runPromise(
-          buildWorker(
-            input({
-              fqn: `Wrapped${external}`,
-              main: fixture(main),
-              external,
-              wrap: true,
-              compatibility: compatibility({ date: "2026-09-01" }, external),
-            }),
-          ),
-        );
-        expect(built.artifact.module!.content).toContain("before this isolate fetched its secrets");
-        expect(built.artifact.module!.content).toContain("from a lazily imported module");
-      },
-      BUILD_TIMEOUT,
-    );
-  }
 
   test(
     "fails when the output splits into chunks",
@@ -429,51 +397,46 @@ describe("buildWorker", () => {
     BUILD_TIMEOUT,
   );
 
-  for (const wrap of [false, true]) {
-    test(
-      `exports an ordinary Worker's dotted Durable Object class by its dotted name ${wrap ? "with" : "without"} the env wrapper`,
-      async () => {
-        const built = await Effect.runPromise(
-          buildWorker(
-            input({
-              fqn: `Dotted${wrap}`,
-              main: fixture("dotted-worker.ts"),
-              durableObjects: ["Model.View"],
-              wrap,
-            }),
-          ),
-        );
-        expect(
-          await exportedClass(built.artifact.module!.content, "Model.View", "version"),
-        ).toEqual({ name: wrap ? "Model.View" : "View", returned: "v1" });
-      },
-      BUILD_TIMEOUT,
-    );
-  }
+  test(
+    "exports an ordinary Worker's dotted Durable Object class by its dotted name",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "Dotted",
+            main: fixture("dotted-worker.ts"),
+            durableObjects: ["Model.View"],
+          }),
+        ),
+      );
+      expect(await exportedClass(built.artifact.module!.content, "Model.View", "version")).toEqual({
+        name: "View",
+        returned: "v1",
+      });
+    },
+    BUILD_TIMEOUT,
+  );
 
-  for (const wrap of [false, true]) {
-    test(
-      `exports an Effect-native Worker's dotted Durable Object class by its dotted name ${wrap ? "with" : "without"} the env wrapper`,
-      async () => {
-        const built = await Effect.runPromise(
-          buildWorker(
-            input({
-              fqn: `EffectDotted${wrap}`,
-              main: fixture("effect-worker.ts"),
-              external: false,
-              wrap,
-              compatibility: compatibility({ date: "2026-09-01" }, false),
-              exports: {
-                "Model.View": { kind: "durableObject", constructor: Effect.void } as any,
-              },
-            }),
-          ),
-        );
-        expect(built.artifact.module!.content).toMatch(/\bas\s*["'`]Model\.View["'`]/);
-      },
-      BUILD_TIMEOUT,
-    );
-  }
+  test(
+    "exports an Effect-native Worker's dotted Durable Object class by its dotted name",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(
+          input({
+            fqn: "EffectDotted",
+            main: fixture("effect-worker.ts"),
+            external: false,
+            compatibility: compatibility({ date: "2026-09-01" }, false),
+            exports: {
+              "Model.View": { kind: "durableObject", constructor: Effect.void } as any,
+            },
+          }),
+        ),
+      );
+      expect(built.artifact.module!.content).toMatch(/\bas\s*["'`]Model\.View["'`]/);
+    },
+    BUILD_TIMEOUT,
+  );
 
   test(
     "exports an Effect-native Worker's dotted Workflow class by its dotted name",
@@ -484,7 +447,6 @@ describe("buildWorker", () => {
             fqn: "EffectDottedWorkflow",
             main: fixture("effect-worker.ts"),
             external: false,
-            wrap: true,
             compatibility: compatibility({ date: "2026-09-01" }, false),
             exports: {
               "Model.DomainBackfill": { kind: "workflow", make: () => undefined } as any,
@@ -498,7 +460,7 @@ describe("buildWorker", () => {
   );
 
   test(
-    "answers a dotted Workflow binding deployed under an alias in every env, hiding organism's own keys",
+    "preserves the native env for handlers, classes and imported env",
     async () => {
       const rows: BindingRow[] = [
         {
@@ -515,12 +477,10 @@ describe("buildWorker", () => {
           },
         },
       ];
-      const aliases = bindingAliases(rows);
       const env = { plain: { GREETING: "hi" }, json: {}, secrets: {} };
       const [workflow] = bindingConfig(rows, "shop-api").workflows as { binding: string }[];
-      // celld's env: the plain vars, and the Workflow under its deployed name.
       const raw = {
-        ...(envConfig(env, aliases).vars as Record<string, string>),
+        ...(envConfig(env).vars as Record<string, string>),
         [workflow!.binding]: { id: "backfill" },
       };
       const built = await Effect.runPromise(
@@ -529,8 +489,6 @@ describe("buildWorker", () => {
             fqn: "Aliased",
             main: fixture("aliased-worker.js"),
             durableObjects: ["Counter", ...workflowClasses(rows)],
-            workflows: workflowClasses(rows),
-            wrap: needsWrapper(env, aliases),
           }),
         ),
       );
@@ -735,23 +693,21 @@ describe("buildWorker", () => {
     VITE_TIMEOUT,
   );
 
-  for (const wrap of [false, true]) {
-    test(
-      `tags the console output of an ordinary Worker ${wrap ? "with" : "without"} the env wrapper, from module scope on`,
-      async () => {
-        const built = await Effect.runPromise(
-          buildWorker(input({ fqn: `Console${wrap}`, main: fixture("console-worker.ts"), wrap })),
-        );
-        expect(await consoleCalls(built.artifact.module!.content)).toEqual([
-          ["log", "[organism:shop-api] module evaluated"],
-          ["error", "[organism:shop-api] request failed"],
-          ["error", "[organism:shop-api] at line two"],
-          ["warn", "[organism:shop-api] slow"],
-        ]);
-      },
-      BUILD_TIMEOUT,
-    );
-  }
+  test(
+    "tags the console output of an ordinary Worker, from module scope on",
+    async () => {
+      const built = await Effect.runPromise(
+        buildWorker(input({ fqn: "Console", main: fixture("console-worker.ts") })),
+      );
+      expect(await consoleCalls(built.artifact.module!.content)).toEqual([
+        ["log", "[organism:shop-api] module evaluated"],
+        ["error", "[organism:shop-api] request failed"],
+        ["error", "[organism:shop-api] at line two"],
+        ["warn", "[organism:shop-api] slow"],
+      ]);
+    },
+    BUILD_TIMEOUT,
+  );
 
   test(
     "tags the console output of a routed Worker serving its assets first",

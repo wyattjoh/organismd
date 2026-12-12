@@ -39,17 +39,12 @@ pub struct DaemonConfig {
     pub endpoint: Option<String>,
     /// Also serve the API on a loopback TCP port, requiring this bearer token.
     pub api_token: Option<String>,
-    /// Broker secrets on a loopback port, with this age identity, written to
-    /// a 0600 file that `secrets.identityFile` names.
+    /// This age identity seals Commit bindings and State. The harness
+    /// writes it to a 0600 file named by `secrets.identityFile`.
     pub secrets_identity: Option<String>,
     /// Pass the identity file as the systemd credential in
     /// `$CREDENTIALS_DIRECTORY` rather than as `secrets.identityFile`.
     pub secrets_identity_credential: bool,
-    /// The broker's address; unset picks a free port. Pin it across a
-    /// restart, as Deployments carry the broker's URL. Set without
-    /// `secrets_identity`, it configures a broker whose identity file is
-    /// missing.
-    pub secrets_listen: Option<String>,
     /// Further variables in organismd's own environment.
     pub env: Vec<(String, String)>,
     /// The config's `containers` section; unset leaves it out.
@@ -104,7 +99,6 @@ impl Default for DaemonConfig {
             api_token: None,
             secrets_identity: None,
             secrets_identity_credential: false,
-            secrets_listen: None,
             env: Vec::new(),
             containers: None,
             deploy_timeout_seconds: None,
@@ -127,7 +121,6 @@ impl Default for DaemonConfig {
 }
 
 const REMOTE_ANNOUNCEMENT: &str = "organismd: remote API listening on ";
-const BROKER_ANNOUNCEMENT: &str = "organismd: secret broker listening on ";
 
 pub struct Daemon {
     child: Child,
@@ -135,9 +128,6 @@ pub struct Daemon {
     pub data_dir: PathBuf,
     /// The TCP API's address, when [`DaemonConfig::api_token`] asked for one.
     pub remote: Option<SocketAddr>,
-    /// The secrets endpoint's address, when
-    /// [`DaemonConfig::secrets_identity`] asked for one.
-    pub broker: Option<SocketAddr>,
     logs: Arc<Mutex<String>>,
     request_timeout: Duration,
     exit: Option<ExitStatus>,
@@ -177,7 +167,6 @@ impl Harness {
                 .clone()
                 .unwrap_or_else(|| dir.path().join("data")),
             remote: None,
-            broker: None,
             logs,
             request_timeout: config.request_timeout.unwrap_or(REQUEST_TIMEOUT),
             exit: None,
@@ -197,13 +186,6 @@ impl Harness {
                 "organismd to serve its TCP API",
                 READY_TIMEOUT,
                 || announced(&daemon.logs(), REMOTE_ANNOUNCEMENT),
-            ));
-        }
-        if config.secrets_identity.is_some() {
-            daemon.broker = Some(wait_until(
-                "organismd to serve its secret broker",
-                READY_TIMEOUT,
-                || announced(&daemon.logs(), BROKER_ANNOUNCEMENT),
             ));
         }
         daemon
@@ -270,9 +252,8 @@ impl Harness {
             },
         });
         let credentials = dir.join("credentials");
-        if config.secrets_identity.is_some() || config.secrets_listen.is_some() {
-            let listen = config.secrets_listen.as_deref().unwrap_or("127.0.0.1:0");
-            body["secrets"] = json!({ "listen": listen });
+        if let Some(identity) = &config.secrets_identity {
+            body["secrets"] = json!({});
             let identity_file = credentials.join("organism-secrets-identity");
             if !config.secrets_identity_credential {
                 body["secrets"]["identityFile"] = json!(identity_file);
@@ -281,15 +262,13 @@ impl Harness {
                 .mode(0o700)
                 .create(&credentials)
                 .expect("create the credentials dir");
-            if let Some(identity) = &config.secrets_identity {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&identity_file)
-                    .and_then(|mut file| file.write_all(identity.as_bytes()))
-                    .expect("write the secrets identity file");
-            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&identity_file)
+                .and_then(|mut file| file.write_all(identity.as_bytes()))
+                .expect("write the secrets identity file");
         }
         if let Some(containers) = &config.containers {
             body["containers"] = containers.clone();
@@ -429,18 +408,6 @@ impl Daemon {
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
         exchange(stream, method, path, &format!("{auth}{headers}"), body)
-    }
-
-    /// Sends `GET path` to the secret broker, as a Worker would, with
-    /// `token` as the bearer token when given.
-    pub fn broker_request(&self, path: &str, token: Option<&str>) -> (u16, Value) {
-        let address = self.broker.expect("the daemon brokers no secrets");
-        let stream = TcpStream::connect(address).expect("connect to the secret broker");
-        stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
-        let auth = token
-            .map(|token| format!("Authorization: Bearer {token}\r\n"))
-            .unwrap_or_default();
-        exchange(stream, "GET", path, &auth, None)
     }
 
     /// Creates the App `name` with no further settings and returns it.

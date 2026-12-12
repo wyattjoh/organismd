@@ -321,9 +321,10 @@ fn failed_delete_cancels_an_existing_operator_and_unroutes_a_served_host() {
         },
     );
     serving_app(&harness, &bucket, &daemon, "shop");
-    let (status, response) =
-        daemon.request("PUT", "/apps/shop/secrets", Some(json!({ "KEY": "value" })));
-    assert_eq!(status, 200, "{response}");
+    bucket.put(
+        "_organism/secrets/shop/legacy-test-ciphertext.age",
+        "opaque test fixture",
+    );
     wait_until("the App to serve on its port", NODE_TIMEOUT, || {
         let (status, body) = daemon.app_get("shop", "/");
         (status == 200 && body == "hello from celld").then_some(())

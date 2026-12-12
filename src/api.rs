@@ -1,10 +1,7 @@
 //! organismd's HTTP/JSON API.
 
-mod secrets;
 mod state;
 mod tokens;
-
-pub use secrets::broker;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -77,8 +74,7 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         )
         .route("/artifacts/assets/missing", post(missing_assets))
         .layer(Extension(stacks.clone()))
-        .with_state(supervisor.clone())
-        .merge(secrets::router(supervisor, stacks.clone()))
+        .with_state(supervisor)
         .merge(state::router(stacks))
         .merge(tokens::router(tokens))
         .layer(middleware::from_fn(authorize))
@@ -714,7 +710,6 @@ async fn commit(
             "app": name,
             "artifact": artifact,
             "version": committed.version,
-            "revokePending": committed.revoke_pending,
         })
     }))
 }

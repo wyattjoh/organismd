@@ -6,7 +6,7 @@
 // reserved scheduled entrypoint. A Website's source (Vite, or a `source`
 // provider such as Astro's) builds server output of several files, so its
 // second pass is a full one: it collapses them into one module and applies
-// the env view and the reserved-export check there. A Worker with no server
+// the reserved-export check there. A Worker with no server
 // output serves only its static assets.
 
 import { createHash } from "node:crypto";
@@ -75,24 +75,11 @@ export type BuildInput = {
    */
   durableObjects: string[];
   /**
-   * The `WorkflowEntrypoint` classes the Worker's Workflow bindings name,
-   * which the Entry wrapper builds once the secrets are fetched
-   * (`wrapWorkflow`) rather than wrapping as Durable Objects.
-   */
-  workflows?: readonly string[] | undefined;
-  /**
    * An Effect-native Worker's `exports` (Durable Object classes, SQL
    * migrations), from which Alchemy generates its entry. Optional, since an
    * ordinary Worker has none.
    */
   exports?: Cloudflare.WorkerProps["exports"] | undefined;
-  /**
-   * Whether to wrap the Worker's exports and `env` in the Entry wrapper's
-   * env view, which it needs for Brokered secrets and `json` env values
-   * (ADR 0005). Every Worker gets the generated entry and its console tag
-   * either way (ADR 0018).
-   */
-  wrap: boolean;
   compatibility: { date: string; flags: string[] };
   /**
    * Whether the Worker serves its static assets ahead of its code itself:
@@ -343,9 +330,7 @@ const ASSETS_ONLY = `export default { fetch: (request, env) => env.ASSETS.fetch(
 
 /**
  * The specifier both passes import the Entry wrapper's runtime by. The
- * source build leaves it external and the second pass bundles it, so the
- * `cloudflare:workers` env view and the wrapper share one copy, and with it
- * this isolate's fetched secrets.
+ * source build leaves it external and the second pass bundles it.
  */
 const RUNTIME_ID = "organism:runtime";
 const RUNTIME_PATH = fileURLToPath(new URL("./runtime.ts", import.meta.url));
@@ -384,9 +369,7 @@ const RESPONSE_CLONE_ID = "\0organism:response-clone";
  * differs from workerd. Every Worker's entry first tags its console with its
  * script name (ADR 0018). It passes on `exported`, the source's own exports
  * (`export *` for a Website, whose names aren't read), never a helper an
- * orphan chunk left on the entry. A Worker with Brokered secrets or `json` env values
- * also gets the Entry wrapper (ADR 0005) around its default export and each
- * Durable Object class of `classes`, and a Worker whose crons its App's
+ * orphan chunk left on the entry. A Worker whose crons its App's
  * router fires exports the reserved scheduled entrypoint over its default
  * export. Each class is exported through a local class under a quoted alias
  * and read from the source by string key, as Alchemy's own entry does, so a
@@ -416,46 +399,33 @@ const entrySource = (
         ];
   };
   const effect = !input.external;
-  const runtimeImports = [
-    ...(input.wrap ? ["wrapDurableObject", "wrapWorker", "wrapWorkflow"] : []),
-    ...(input.scheduled ? ["scheduledEntrypoint"] : []),
-  ];
-  const wrapperImport =
-    runtimeImports.length > 0
-      ? [`import { ${runtimeImports.join(", ")} } from ${JSON.stringify(RUNTIME_ID)};`]
-      : [];
   const withAssets = (expression: string) =>
     input.assetsFirst === true ? `assetsFirst(${expression})` : expression;
-  const wrapped = (expression: string) =>
-    withAssets(input.wrap ? `wrapWorker(${expression})` : expression);
-  const wrappedClass = (expression: string, name: string) =>
-    !input.wrap
-      ? expression
-      : input.workflows?.includes(name)
-        ? `wrapWorkflow(${expression})`
-        : `wrapDurableObject(${expression}, ${JSON.stringify(name)})`;
-  // The default export, and the scheduled entrypoint over it.
   const defaultExport = (expression: string) =>
     input.scheduled
       ? [
-          `const handler = ${wrapped(expression)};`,
+          `const handler = ${withAssets(expression)};`,
           `export default handler;`,
           `export const ${SCHEDULED_ENTRYPOINT} = scheduledEntrypoint(WorkerEntrypoint, handler);`,
         ]
-      : [`export default ${wrapped(expression)};`];
+      : [`export default ${withAssets(expression)};`];
   const website = isWebsite(input);
   // The first import, so the Worker's console is tagged before any of its
   // modules evaluate (ADR 0018).
   const tagImport = `import ${JSON.stringify(CONSOLE_TAG_PREFIX + input.script)};`;
-  if (input.external && !input.wrap && !input.scheduled && !website && input.assetsFirst !== true) {
+  if (input.external && !input.scheduled && !website && input.assetsFirst !== true) {
     return [tagImport, ...reexport([]), `export { default } from ${main};`, ""].join("\n");
   }
   return [
     tagImport,
     ...(effect ? [`import ${JSON.stringify(STDIN_SHIM_ID)};`] : []),
     ...(website ? [`import ${JSON.stringify(RESPONSE_CLONE_ID)};`] : []),
-    ...(input.scheduled ? [`import { WorkerEntrypoint } from "cloudflare:workers";`] : []),
-    ...wrapperImport,
+    ...(input.scheduled
+      ? [
+          `import { WorkerEntrypoint } from "cloudflare:workers";`,
+          `import { scheduledEntrypoint } from ${JSON.stringify(RUNTIME_ID)};`,
+        ]
+      : []),
     `import * as user from ${main};`,
     ...reexport(classes),
     ...(effect ? [RPC_VISIBLE] : []),
@@ -467,8 +437,8 @@ const entrySource = (
       const own = `user[${JSON.stringify(name)}]`;
       return [
         effect
-          ? `const ${local} = class extends ${wrappedClass(`notThenable(${own})`, name)} {};`
-          : `const ${local} = ${wrappedClass(own, name)};`,
+          ? `const ${local} = class extends notThenable(${own}) {};`
+          : `const ${local} = ${own};`,
         `export { ${local} as ${JSON.stringify(name)} };`,
       ].join("\n");
     }),
@@ -544,30 +514,6 @@ const moduleExports = (
 const runtimeExternal: rolldown.Plugin = {
   name: "organism:runtime-external",
   resolveId: (id) => (id === RUNTIME_ID ? { id, external: true } : null),
-};
-
-const WORKERS_VIEW = "\0organism:cloudflare-workers";
-
-/**
- * With the Entry wrapper, every import of `cloudflare:workers` gets the
- * module with its importable `env` replaced by the wrapper's view, so code
- * reading it (Alchemy's Effect runtime among it) sees secrets and parsed
- * `json` values too.
- */
-const workersEnvView: rolldown.Plugin = {
-  name: "organism:cloudflare-workers-env",
-  resolveId: (id, importer) =>
-    id === "cloudflare:workers" && importer !== WORKERS_VIEW ? WORKERS_VIEW : null,
-  load: (id) =>
-    id === WORKERS_VIEW
-      ? [
-          `import { env as raw } from "cloudflare:workers";`,
-          `import { envView } from ${JSON.stringify(RUNTIME_ID)};`,
-          `export * from "cloudflare:workers";`,
-          `export const env = envView(raw);`,
-          "",
-        ].join("\n")
-      : null,
 };
 
 /**
@@ -690,7 +636,6 @@ const sourceBuildOptions = (
         stubPlanOnlyModules,
         runtimeExternal,
         entryExports(input.fqn, exports),
-        ...(input.wrap ? [workersEnvView] : []),
         own?.plugins,
       ],
       // The stubbed modules' importers are dead code, so their missing
@@ -919,11 +864,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
       // `node:module`.
       ...(website ? { platform: "neutral" as const } : {}),
       plugins: website
-        ? [
-            ...(input.wrap ? [workersEnvView] : []),
-            websiteSecondPass,
-            sourceExports(input.fqn, source),
-          ]
+        ? [websiteSecondPass, sourceExports(input.fqn, source)]
         : [secondPass(source)],
       checks: { unresolvedImport: false, ineffectiveDynamicImport: false },
     },

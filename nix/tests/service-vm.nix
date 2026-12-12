@@ -30,7 +30,7 @@ pkgs.testers.runNixOSTest {
         endpoint = "http://127.0.0.1:8333";
         region = "us-east-1";
         api.listen = "127.0.0.1:3004";
-        secrets.listen = "127.0.0.1:3005";
+        secrets = { };
         sandbox.mode = "landlock";
         tailscale = {
           tags = [ "tag:organism" ];
@@ -172,7 +172,10 @@ pkgs.testers.runNixOSTest {
 
     # Same probe Worker as tests/sandbox.rs, deployed through the public API.
     worker = {"module": {"name": "worker.js", "content": """
-    export default { async fetch(request) {
+    export default { async fetch(request, env) {
+      if (new URL(request.url).pathname === "/secret") {
+        return new Response(env.LIFECYCLE === "fixture-native-retained" ? "present" : "missing");
+      }
       if (new URL(request.url).pathname === "/slow") {
         console.log("installed slow request accepted");
         await new Promise(resolve => setTimeout(resolve, 1000));
@@ -194,7 +197,8 @@ pkgs.testers.runNixOSTest {
             artifact = api("POST", "/artifacts", worker, expected=201)["id"]
             api("POST", "/apps/" + name + "/commit", {
                 "workers": [{"script": name, "artifact": artifact, "service": None, "public": None}],
-                "defaultScript": name})
+                "defaultScript": name,
+                "secrets": {name: {"LIFECYCLE": {"type": "secret_text", "text": "fixture-native-retained"}}}})
             app = api("GET", "/apps/" + name)
             assert app["storageCredentials"]["state"] == "issued", app
             assert len(app["nodes"]) == 1, app
@@ -220,8 +224,7 @@ pkgs.testers.runNixOSTest {
         url = "http://127.0.0.1:" + str(apps["alpha"]["port"]) + "/?url=" + urllib.parse.quote(target, safe="")
         return machine.succeed("curl --fail --silent --max-time 15 " + shlex.quote(url), timeout=20)
 
-    with subtest("confinement denies other Apps and TCP API but permits broker"):
-        assert probe("http://127.0.0.1:3005/apps/alpha/secrets") == "reached 401"
+    with subtest("confinement denies other Apps and TCP API"):
         for port in [apps["beta"]["port"], apps["beta"]["port"] + 1, 3004]:
             assert probe("http://127.0.0.1:" + str(port) + "/status").startswith("failed")
 
@@ -249,10 +252,7 @@ pkgs.testers.runNixOSTest {
         machine.fail("systemctl is-active tailscaled.service")
         machine.succeed("test $(systemctl show -p RestartUSec --value organism.service) = 19s")
 
-    with subtest("write durable Brokered secrets and sealed Alchemy State through APIs"):
-        secret = {"LIFECYCLE": "fixture-brokered-retained"}
-        api("PUT", "/apps/alpha/secrets", secret)
-        app_token = api("POST", "/apps/alpha/tokens", expected=201)
+    with subtest("write sealed Alchemy State through its API"):
         stage = "/state/stacks/lifecycle/stages/test"
         lease = api("POST", stage + "/lease", {"holder": "installed-test"}, expected=201)["token"]
         resource = {"status": "created", "logicalId": "Api", "props": {"key": {"__redacted__": "fixture-state-retained"}}}
@@ -269,9 +269,8 @@ pkgs.testers.runNixOSTest {
             assert app["version"] == original[name]["version"], app
             assert app["storageCredentials"]["state"] == "issued", app
             machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=90)
+            assert machine.succeed("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/secret") == "present"
         assert api("GET", stage + "/resources/Api") == resource
-        body = machine.succeed(shlex.join(["curl", "--fail", "--silent", "--max-time", "10", "-H", "Authorization: Bearer " + app_token["token"], app_token["url"]]))
-        assert json.loads(body) == {"secrets": secret}
 
     with subtest("clean stop finishes real in-flight Node traffic before cgroup cleanup"):
         pids = [original[name]["nodes"][0]["pid"] for name in apps] + [network_pid]

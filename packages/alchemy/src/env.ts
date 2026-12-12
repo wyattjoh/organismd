@@ -1,19 +1,10 @@
-// A Worker's env values (ADR 0005), sorted the way Alchemy's stock Worker
-// provider sorts them: `Redacted` values are Brokered secrets, strings are
-// plain vars, and anything else is a `json` value. Secrets never reach the
-// Artifact; `json` values ride as plain vars under a reserved prefix, which
-// the Entry wrapper parses back.
+// Separates plain Artifact vars from native bindings sent only in Commit.
 import { createHash, createHmac } from "node:crypto";
 import * as Redacted from "effect/Redacted";
-import {
-  type BindingRow,
-  ENV_BINDING_TYPES,
-  itemsOf,
-  MAX_BINDING_NAME,
-  UNRESOLVED,
-} from "./bindings.ts";
+import { type BindingRow, ENV_BINDING_TYPES, itemsOf, UNRESOLVED } from "./bindings.ts";
 import type { Built } from "./build.ts";
-import { ALIASES_VAR, JSON_VAR_PREFIX, RESERVED_PREFIX, SECRET_NAMES_VAR } from "./runtime.ts";
+import type { NativeBinding } from "./client.ts";
+import { RESERVED_PREFIX } from "./runtime.ts";
 import { SELF_URL } from "./url.ts";
 
 /**
@@ -25,11 +16,11 @@ export type WorkerEnv = {
    */
   plain: Record<string, string>;
   /**
-   * Structured values, deployed as JSON under {@link JSON_VAR_PREFIX}.
+   * Structured values, bound as JSON.
    */
   json: Record<string, unknown>;
   /**
-   * Brokered secrets, which organismd stores and the Entry wrapper fetches.
+   * Secret text bindings.
    */
   secrets: Record<string, string>;
 };
@@ -133,14 +124,6 @@ export const envRefusal = (env: WorkerEnv): string | undefined => {
   if (reserved !== undefined) {
     return `env name ${reserved} starts with ${RESERVED_PREFIX}, which organism reserves for its own vars`;
   }
-  // A json var's name is longer than the value's own, and must still be a
-  // name celld accepts.
-  const tooLong = Object.keys(env.json).find(
-    (name) => `${JSON_VAR_PREFIX}${name}`.length > MAX_BINDING_NAME,
-  );
-  if (tooLong !== undefined) {
-    return `json env value ${tooLong} has a name too long to deploy; use at most ${MAX_BINDING_NAME - JSON_VAR_PREFIX.length} characters`;
-  }
   const unencodable = Object.entries(env.json).find(
     ([, value]) => JSON.stringify(value) === undefined,
   );
@@ -149,16 +132,6 @@ export const envRefusal = (env: WorkerEnv): string | undefined => {
   }
   return undefined;
 };
-
-/**
- * Whether the Worker needs the Entry wrapper: it has a secret or a `json`
- * value to put in `env`, or a binding deployed under an alias
- * (`bindingAliases` in `bindings.ts`).
- */
-export const needsWrapper = (env: WorkerEnv, aliases: Record<string, string> = {}) =>
-  Object.keys(env.secrets).length > 0 ||
-  Object.keys(env.json).length > 0 ||
-  Object.keys(aliases).length > 0;
 
 /**
  * `record` with its keys sorted, so its JSON doesn't depend on their order.
@@ -170,32 +143,29 @@ export const sortedByKey = <T>(record: Record<string, T>) =>
   Object.fromEntries(Object.entries(record).sort(([a], [b]) => a.localeCompare(b)));
 
 /**
- * The celld `vars` for the Worker's env values: its plain vars, each `json`
- * value as JSON under {@link JSON_VAR_PREFIX}, the names of its secrets, and
- * its binding aliases under {@link ALIASES_VAR}. The secrets' values stay
- * out.
+ * Lower only plain vars into the content-addressed Artifact.
  *
- * @param env - The Worker's env values.
- * @param aliases - The Worker's binding aliases (`bindingAliases`).
- * @returns The config keys, empty when the Worker has no env values.
+ * @param env - The Worker's classified bindings.
+ * @returns Artifact config for plain vars, or an empty object.
  */
-export const envConfig = (
-  env: WorkerEnv,
-  aliases: Record<string, string> = {},
-): Record<string, unknown> => {
-  const vars: Record<string, string> = { ...env.plain };
-  for (const [name, value] of Object.entries(env.json)) {
-    vars[`${JSON_VAR_PREFIX}${name}`] = JSON.stringify(value);
-  }
-  const secrets = Object.keys(env.secrets).sort();
-  if (secrets.length > 0) {
-    vars[SECRET_NAMES_VAR] = JSON.stringify(secrets);
-  }
-  if (Object.keys(aliases).length > 0) {
-    vars[ALIASES_VAR] = JSON.stringify(sortedByKey(aliases));
-  }
-  return Object.keys(vars).length === 0 ? {} : { vars: sortedByKey(vars) };
-};
+export const envConfig = (env: WorkerEnv): Record<string, unknown> =>
+  Object.keys(env.plain).length === 0 ? {} : { vars: sortedByKey(env.plain) };
+
+/**
+ * Extract the values the provider must carry separately on Commit.
+ *
+ * @param env - The Worker's classified bindings.
+ * @returns The native values keyed by binding name.
+ */
+export const nativeBindings = (env: WorkerEnv): Record<string, NativeBinding> =>
+  sortedByKey({
+    ...Object.fromEntries(
+      Object.entries(env.secrets).map(([name, text]) => [name, { type: "secret_text", text }]),
+    ),
+    ...Object.fromEntries(
+      Object.entries(env.json).map(([name, json]) => [name, { type: "json", json }]),
+    ),
+  });
 
 /**
  * A digest of a secret set, which changes whenever a name or value does.
@@ -209,7 +179,7 @@ export const envConfig = (
  * @returns A hex HMAC-SHA256 or SHA-256, or `undefined` for no secrets.
  */
 export const secretsDigest = (
-  secrets: Record<string, string>,
+  secrets: Record<string, unknown>,
   key: string | undefined,
 ): string | undefined => {
   if (Object.keys(secrets).length === 0) {
@@ -231,7 +201,7 @@ export const secretsDigest = (
  */
 export const withSecrets = (
   built: Built,
-  secrets: Record<string, string>,
+  secrets: Record<string, NativeBinding>,
   key: string | undefined,
 ): Built => {
   const digest = secretsDigest(secrets, key);

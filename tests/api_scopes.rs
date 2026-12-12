@@ -19,7 +19,7 @@ fn identity() -> String {
 }
 
 /// A daemon serving the TCP API with `admin` as its environment's admin
-/// token (empty for none) and a secret broker.
+/// token (empty for none).
 fn daemon(harness: &Harness, bucket: &harness::TestBucket, admin: &str) -> Daemon {
     harness.daemon_with(
         bucket,
@@ -310,26 +310,11 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
         let (status, body) = daemon.remote_request("GET", path, Some(&shop), None);
         assert_eq!(status, 200, "{path}: {body}");
     }
-    let (status, body) = shop_lease.send(
-        &daemon,
-        &shop,
-        "PUT",
-        "/apps/shop/secrets",
-        Some(json!({ "KEY": "shop's" })),
-    );
-    assert_eq!(status, 200, "{body}");
-    let (status, body) =
-        daemon.remote_request("POST", "/apps/shop/tokens/cleanup", Some(&shop), None);
-    assert_eq!(status, 200, "{body}");
-
     // The blog's token reaches nothing of the shop's, leased or not.
-    let secrets_before = bucket.keys("_organism/secrets/shop/");
     let refused: Vec<(&str, String, Option<Value>)> = vec![
         ("GET", "/apps/shop".into(), None),
         ("GET", "/apps/shop/config".into(), None),
         ("GET", "/apps/shop/workers".into(), None),
-        ("POST", "/apps/shop/tokens/cleanup".into(), None),
-        ("POST", "/apps/shop/tokens".into(), None),
         (
             "POST",
             "/apps/shop/celld".into(),
@@ -353,11 +338,6 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
             Some(json!({ "owner": "blog", "adopt": true })),
         ),
         (
-            "PUT",
-            "/apps/shop/secrets",
-            Some(json!({ "KEY": "blog's" })),
-        ),
-        (
             "POST",
             "/apps/shop/commit",
             Some(only_worker("shop", &artifact)),
@@ -374,7 +354,7 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
         let (status, answer) = daemon.remote_request(method, path, Some(&shop), body.clone());
         assert_eq!(status, 403, "{method} {path} unleased: {answer}");
     }
-    // Nothing changed: owner, managers, Version, env and secrets.
+    // Nothing changed: owner, managers, Version and env.
     let (_, view) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(view["owner"], "shop");
     assert_eq!(
@@ -383,7 +363,6 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
     );
     assert_eq!(view["version"], version);
     assert_eq!(view["env"], json!({}));
-    assert_eq!(bucket.keys("_organism/secrets/shop/"), secrets_before);
 
     // Status shows a deploy token its own Apps and the Organism-wide facts
     // a deploy needs, nothing more; an observer sees everything.

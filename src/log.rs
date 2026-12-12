@@ -136,7 +136,7 @@ fn worker_tag(message: &str) -> Option<(&str, &str)> {
 /// - A line celld writes below INFO is left to the journal, with its rest:
 ///   an App's `RUST_LOG` can raise celld's dependencies to DEBUG or TRACE,
 ///   where HTTP clients print request headers, such as the `Authorization`
-///   carrying an App token or a storage session token.
+///   carrying a storage session token.
 /// - So is a line shaped like tracing output that doesn't parse as
 ///   celld's (a time first, a level among its first three words, or a `{`
 ///   first):
@@ -558,7 +558,7 @@ mod tests {
     #[test]
     fn only_celld_s_console_target_at_info_is_a_workers_line() {
         // A Worker controls its outgoing headers, so a TRACE line dumping
-        // them can hold the console target's text, and an App token too.
+        // them can hold sensitive text.
         let mut parser = Parser::default();
         let dropped = [
             "2026-10-14T18:00:00.123456Z TRACE hyper::proto::h1::role: x-spoof: cell_console: [organism:shop] hi authorization: Bearer 0123456789abcdef.secret",
@@ -588,8 +588,7 @@ mod tests {
     #[test]
     fn debug_and_trace_lines_stay_in_the_journal() {
         // An App's `RUST_LOG` can raise celld's dependencies to DEBUG or
-        // TRACE, where an HTTP client dumps request headers: an App token's
-        // `Authorization` or a storage session token.
+        // TRACE, where an HTTP client can dump authentication headers.
         let mut parser = Parser::default();
         let dropped = [
             "2026-10-14T18:00:00.123456Z TRACE hyper::proto::h1::role: headers authorization: Bearer 0123456789abcdef.secret",

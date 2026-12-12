@@ -137,11 +137,7 @@ export type Client = {
    */
   stageAsset: (sha256: string, body: Uint8Array) => Effect.Effect<void, OrganismApiError>;
   /**
-   * Commits the App's Workers' staged Artifacts, deployed in order, callees
-   * before callers, each under its own script with the exposure it names;
-   * Hosts naming no Worker reach `defaultScript`. With `secrets`, organismd
-   * issues the Deployment an App token and adds the broker URL and token as
-   * the named vars of every Worker.
+   * Publishes an App's Workers and their native bindings together.
    */
   commit: (
     name: string,
@@ -150,23 +146,11 @@ export type Client = {
     defaultScript: string,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
-   * Replaces the App's whole set of Brokered secrets.
-   */
-  putSecrets: (
-    name: string,
-    secrets: Record<string, string>,
-  ) => Effect.Effect<void, OrganismApiError>;
-  /**
-   * Revokes the App tokens organismd issued for Deployments the App no
-   * longer serves.
-   */
-  cleanupTokens: (name: string) => Effect.Effect<void, OrganismApiError>;
-  /**
    * The key, hex, that the deploy's stack and stage key their secrets
    * digests with, which organismd derives from its secrets identity and
    * hands only to the holder of that stage's live Stack lease; `undefined`
    * without a Stack lease (a state organismd doesn't keep) or on an
-   * Organism without a secret broker. Read once per stack and stage.
+   * Organism without a secrets identity. Read once per stack and stage.
    */
   digestKey: () => Effect.Effect<string | undefined, OrganismApiError>;
   /**
@@ -197,10 +181,31 @@ export type Client = {
 };
 
 /**
- * The vars a Commit puts the secret broker's URL and the Deployment's App
- * token in.
+ * A value workerd delivers as a native binding to one Worker.
  */
-export type CommitSecrets = { urlVar: string; tokenVar: string };
+export type NativeBinding =
+  | { type: "secret_text"; text: string }
+  | { type: "json"; json: unknown }
+  | ({
+      type: "secret_key";
+      algorithm: string | Record<string, unknown>;
+      usages: (
+        | "encrypt"
+        | "decrypt"
+        | "sign"
+        | "verify"
+        | "deriveKey"
+        | "deriveBits"
+        | "wrapKey"
+        | "unwrapKey"
+      )[];
+      extractable?: boolean;
+    } & ({ keyBase64: string } | { keyJwk: Record<string, unknown> }));
+
+/**
+ * A Commit's native bindings, keyed by script and binding name.
+ */
+export type CommitSecrets = Record<string, Record<string, NativeBinding>>;
 
 /**
  * One Worker of a Commit: its staged Artifact and its script name, which it
@@ -224,11 +229,6 @@ export type CommitWorker =
  */
 export type CommitResult = {
   version: string;
-  /**
-   * Revoking superseded App tokens failed; {@link Client.cleanupTokens}
-   * retries it.
-   */
-  revokePending: boolean;
 };
 
 /**
@@ -522,16 +522,7 @@ export const make = (
           ...(secrets === undefined ? {} : { secrets }),
         },
         { leased: true },
-      ).pipe(
-        Effect.map((response) => ({
-          version: response.body.version,
-          revokePending: response.body.revokePending === true,
-        })),
-      ),
-    putSecrets: (name, secrets) =>
-      request("PUT", `${app(name)}/secrets`, secrets, { leased: true }).pipe(Effect.asVoid),
-    cleanupTokens: (name) =>
-      request("POST", `${app(name)}/tokens/cleanup`, undefined).pipe(Effect.asVoid),
+      ).pipe(Effect.map((response) => response.body)),
     digestKey: () => {
       const held = fence.held();
       if (held === undefined) {
@@ -545,7 +536,8 @@ export const make = (
       return request<{ key: string }>("GET", path, undefined, { leased: true }).pipe(
         Effect.map((response): string | undefined => response.body.key),
         Effect.catchIf(
-          (error) => error.status === 409 && error.message.includes("secret broker"),
+          (error) =>
+            error.status === 409 && error.message.includes("a secrets identity is required"),
           () => Effect.succeed(undefined),
         ),
         Effect.tap((key) => Effect.sync(() => digestKeys.set(id, key))),

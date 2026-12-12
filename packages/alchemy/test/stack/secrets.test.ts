@@ -6,7 +6,6 @@ import {
   fixture,
   appFor,
   expectSuccess,
-  keys,
   holdingProxy,
   leaseRequests,
   lossyProxy,
@@ -21,7 +20,7 @@ import {
 const secretsWorker = fixture("secrets-worker.ts");
 
 /**
- * A stack whose ordinary Worker has the Brokered secret `apiKey`, a json
+ * A stack whose ordinary Worker has the native secret `apiKey`, a json
  * value, a plain var, and two Durable Object classes.
  */
 const source = (apiKey: string, stateOptions: string | undefined = undefined) =>
@@ -38,7 +37,7 @@ const source = (apiKey: string, stateOptions: string | undefined = undefined) =>
 
 /**
  * Every object key in the Organism's whole bucket that holds one of
- * `secrets`: every App's Prefix, the Brokered secrets, every staged
+ * `secrets`: every App's Prefix, the sealed Commit sets, every staged
  * Artifact, and the Alchemy State organismd keeps under `_organism/state*`.
  */
 const holding = async (...secrets: string[]) => {
@@ -80,7 +79,7 @@ const redactedShapes = (value: unknown, path = "$"): string[] => {
   ];
 };
 
-describe("a Worker with Brokered secrets and json env values", () => {
+describe("a Worker with native secrets and json env values", () => {
   const first = `sk-live-${unique("first")}`;
   const rotated = `sk-live-${unique("rotated")}`;
   const shop = stack({
@@ -117,7 +116,12 @@ describe("a Worker with Brokered secrets and json env values", () => {
     expect(shapes).toContain("$.props.env.API_KEY: __redacted__");
     expect(shapes).toContain("$.attr.secrets: __redacted__");
     expect(row.props.env.API_KEY).toEqual({ __redacted__: first });
-    expect(row.attr.secrets).toEqual({ __redacted__: { API_KEY: first } });
+    expect(row.attr.secrets).toEqual({
+      __redacted__: {
+        API_KEY: { type: "secret_text", text: first },
+        FLAGS: { type: "json", json: { beta: true, limit: 3 } },
+      },
+    });
   });
 
   test("sees the json value parsed in its handler", async () => {
@@ -129,12 +133,8 @@ describe("a Worker with Brokered secrets and json env values", () => {
     });
   });
 
-  test("a Durable Object constructor reading the secret gets a clear error", async () => {
-    const response = await serve(shop.stage, "/eager");
-    expect(response.status).toBe(500);
-    expect(response.body).toContain(
-      "the constructor of Durable Object Eager read the secret API_KEY",
-    );
+  test("a Durable Object constructor sees the native binding", async () => {
+    expect(await serve(shop.stage, "/eager")).toEqual({ status: 200, body: `eager ${first}` });
   });
 
   test(
@@ -150,10 +150,10 @@ describe("a Worker with Brokered secrets and json env values", () => {
 
   test("writes no secret in plaintext to the bucket", async () => {
     const objects = await allKeys();
-    expect(objects.some((key) => key.startsWith(`${name}/`))).toBe(true);
     expect(
       objects.some(
-        (key) => key.startsWith(`_organism/secrets/${name}/`) && key.endsWith("/secrets.age"),
+        (key) =>
+          key.startsWith(`_organism/secrets/${name}/`) && /\/sets\/[0-9a-f]{32}\.age$/.test(key),
       ),
     ).toBe(true);
     expect(
@@ -170,13 +170,13 @@ test(
       "alchemy.run.ts": source("original", "{ ttlSeconds: 10 }"),
       "worker.ts": secretsWorker,
     });
-    const secretWrites = (method: string, pathname: string) =>
-      method === "PUT" && pathname.endsWith("/secrets");
+    const commitRequests = (method: string, pathname: string) =>
+      method === "POST" && pathname.endsWith("/commit");
     try {
       expectSuccess("initial deploy", await shop.deploy());
       const app = (await appFor(shop.stage))!;
       shop.write("alchemy.run.ts", source("abandoned", "{ ttlSeconds: 10 }"));
-      const proxy = holdingProxy({ hold: secretWrites, stall: leaseRequests("PUT") });
+      const proxy = holdingProxy({ hold: commitRequests, stall: leaseRequests("PUT") });
       try {
         const running = shop.startDeploy(proxy.env);
         await proxy.held;
@@ -205,7 +205,7 @@ test(
 
 const effectWorker = fixture("secrets-effect-worker.ts");
 
-describe("an Effect-native Worker reading a Brokered secret through Config", () => {
+describe("an Effect-native Worker reading a native secret through Config", () => {
   const secret = `sk-live-${unique("config")}`;
   const shop = stack({
     "alchemy.run.ts": `
@@ -239,41 +239,25 @@ export default Alchemy.Stack(
   );
 });
 
-/**
- * Whether each App token the App's Deployments carry still fetches its
- * secrets from the broker, keyed by token.
- */
-const deployedTokens = async (app: string) => {
-  const found = new Map<string, string>();
-  for (const key of (await keys(app)).filter((key) => key.includes("/deploy/"))) {
-    const content = await read(key);
-    const url = content.match(/http:\/\/127\.0\.0\.1:\d+\/apps\/[^"\\]+\/secrets/)?.[0];
-    for (const [token] of content.matchAll(/[0-9a-f]{16}\.[A-Za-z0-9_-]{43}/g)) {
-      if (url !== undefined) found.set(token, url);
-    }
-  }
-  const valid = new Map<string, boolean>();
-  for (const [token, url] of found) {
-    const response = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
-    valid.set(token, response.status === 200);
-  }
-  return valid;
-};
-
-describe("App tokens across a lost Commit response", () => {
+describe("native bindings across a lost Commit response", () => {
   const shop = stack({
     "alchemy.run.ts": source("one"),
     "worker.ts": secretsWorker,
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
-  let name = "";
-
   test(
-    "a Commit whose response is lost leaves its live Deployment able to fetch",
+    "the accepted binding survives a lost response and a successor Commit",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
-      name = (await appFor(shop.stage))!.name;
+      const name = (await appFor(shop.stage))!.name;
+      const sets = async () =>
+        (await allKeys()).filter(
+          (key) =>
+            key.startsWith(`_organism/secrets/${name}/`) && /\/sets\/[0-9a-f]{32}\.age$/.test(key),
+        );
+      const predecessor = await sets();
+      expect(predecessor).toHaveLength(1);
 
       shop.write("alchemy.run.ts", source("two"));
       const proxy = lossyProxy((method, path) => method === "POST" && path.endsWith("/commit"));
@@ -283,28 +267,17 @@ describe("App tokens across a lost Commit response", () => {
       } finally {
         proxy.stop();
       }
-      // organismd published the Deployment; its fresh isolates fetch with
-      // the token that Commit carried.
       expect(await serve(shop.stage, "/secret")).toEqual({ status: 200, body: "two" });
-    },
-    DEPLOY_TIMEOUT,
-  );
-
-  test(
-    "only the served Deployment's token still fetches once a Commit replaces the others",
-    async () => {
-      // The lost Commit completed inside organismd, which already revoked
-      // the first Deployment's token.
-      let tokens = await deployedTokens(name);
-      expect(tokens.size).toBe(2);
-      expect([...tokens.values()].filter(Boolean)).toEqual([true]);
+      const accepted = await sets();
+      expect(accepted).toHaveLength(1);
+      expect(accepted).not.toEqual(predecessor);
 
       shop.write("alchemy.run.ts", source("three"));
       expectSuccess("alchemy deploy", await shop.deploy());
       expect(await serve(shop.stage, "/secret")).toEqual({ status: 200, body: "three" });
-      tokens = await deployedTokens(name);
-      expect(tokens.size).toBe(3);
-      expect([...tokens.values()].filter(Boolean)).toEqual([true]);
+      const successor = await sets();
+      expect(successor).toHaveLength(1);
+      expect(successor).not.toEqual(accepted);
     },
     DEPLOY_TIMEOUT,
   );

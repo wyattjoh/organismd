@@ -37,7 +37,7 @@ describe("client", () => {
     const server = refusing(409);
     try {
       const client = make(server.url.href.replace(/\/$/, ""), "token");
-      const exit = await Effect.runPromiseExit(client.cleanupTokens("shop"));
+      const exit = await Effect.runPromiseExit(client.commit("shop", [], undefined, "shop"));
       expect(Exit.isFailure(exit)).toBe(true);
       if (!Exit.isFailure(exit)) return;
       const error = exit.cause.reasons.find(Cause.isFailReason)?.error;

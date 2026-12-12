@@ -6,9 +6,8 @@ import { inMemoryState } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Logger from "effect/Logger";
-import { type BindingRow, bindingAliases, bindingConfig, refusalOf } from "../../src/bindings.ts";
+import { type BindingRow, bindingConfig, refusalOf } from "../../src/bindings.ts";
 import { refuseUnsupported } from "../../src/checks.ts";
-import { envConfig, needsWrapper } from "../../src/env.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
 
@@ -96,7 +95,7 @@ describe("Workflow bindings", () => {
     });
   });
 
-  test("deploy a dotted binding under a reserved alias the env view resolves", () => {
+  test("deploy a dotted binding under its own name", () => {
     const rows = [workflowRow("Model.DomainBackfill", { workflowName: "api-model-1234abcd" })];
     expect(refusalOf(rows, { script: "api", previousClasses: [] })).toBeUndefined();
     const [entry] = bindingConfig(rows, "api").workflows as Record<string, string>[];
@@ -105,21 +104,7 @@ describe("Workflow bindings", () => {
       class_name: "Model.DomainBackfill",
       script_name: "api",
     });
-    expect(entry!.binding).toMatch(/^__ORGANISM_WF_[0-9a-f]{12,}$/);
-    // Deterministic, so an unchanged Worker keeps its Artifact.
-    expect(bindingConfig(rows, "api")).toEqual(bindingConfig(rows, "api"));
-    const aliases = bindingAliases(rows);
-    expect(aliases).toEqual({ "Model.DomainBackfill": entry!.binding });
-    const env = { plain: { GREETING: "hi" }, json: {}, secrets: {} };
-    expect(envConfig(env, aliases)).toEqual({
-      vars: {
-        GREETING: "hi",
-        __ORGANISM_ALIASES: JSON.stringify({ "Model.DomainBackfill": entry!.binding }),
-      },
-    });
-    expect(needsWrapper(env, aliases)).toBe(true);
-    expect(needsWrapper(env, bindingAliases([workflowRow("Orders")]))).toBe(false);
-    expect(bindingAliases([workflowRow("Orders")])).toEqual({});
+    expect(entry!.binding).toBe("Model.DomainBackfill");
   });
 
   test("refuse a binding name in organism's reserved prefix", () => {

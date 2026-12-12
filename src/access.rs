@@ -22,8 +22,7 @@ use crate::token::{hex, random, same_secret, sha256_hex};
 /// holder of the Bucket lease keeps them (ADR 0006).
 pub const DOCUMENT: &str = "_organism/api-tokens.json";
 
-/// What every API token starts with, so it never reads as an App token and
-/// a secret scanner can match it.
+/// What every API token starts with, so a secret scanner can match it.
 const PREFIX: &str = "organism-api.";
 const ID_BYTES: usize = 8;
 const SECRET_BYTES: usize = 32;
@@ -266,10 +265,6 @@ pub const ROUTES: &[(&str, &str, Reach)] = &[
         "/apps/{name}/storage-credentials/rotate",
         Reach::Admins,
     ),
-    ("PUT", "/apps/{name}/secrets", Reach::Deployers),
-    ("POST", "/apps/{name}/tokens", Reach::Admins),
-    ("POST", "/apps/{name}/tokens/cleanup", Reach::Deployers),
-    ("DELETE", "/apps/{name}/tokens/{id}", Reach::Admins),
     ("POST", "/artifacts", Reach::Deployers),
     ("PUT", "/artifacts/assets/{sha256}", Reach::Deployers),
     ("POST", "/artifacts/assets/missing", Reach::Deployers),
@@ -912,7 +907,6 @@ mod tests {
         let sources = [
             include_str!("api.rs"),
             include_str!("api/state.rs"),
-            include_str!("api/secrets.rs"),
             include_str!("api/tokens.rs"),
         ];
         let declared: BTreeSet<&str> = sources

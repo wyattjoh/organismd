@@ -5,7 +5,7 @@
 Put Worker bindings and values in `Cloudflare.Worker`'s `env` or stock Alchemy binding layers, not `organism.nodeEnv`. The latter passes environment variables to celld's Node process, which the Worker cannot read as its own environment.
 
 - Strings become plain vars; structured values are delivered through the Entry wrapper as parsed JSON.
-- `effect/Redacted` values become Brokered secrets. Acquire the value from the application's existing secret provider or a redacted Effect config value, never a source-code literal.
+- `effect/Redacted` values become native text bindings. Acquire the value from the application's existing secret provider or a redacted Effect config value, never a source-code literal.
 - Names starting with `__ORGANISM_` are reserved.
 
 For an environment-backed secret in the stack's existing `Effect.gen`:
@@ -20,9 +20,9 @@ const apiKey = yield * Config.Redacted("API_KEY");
 // env: { API_KEY: apiKey }
 ```
 
-The daemon needs `secrets.listen` on a fixed loopback address, for example `127.0.0.1:8082`, and a persistent age X25519 identity in a file: the file `secrets.identityFile` names (`age-keygen -o <file>` writes one; keep it 0600), or, when that is unset, the systemd credential `organism-secrets-identity` (`LoadCredential=`). organismd refuses to start with the identity in `ORGANISM_SECRETS_IDENTITY`. Add the broker config only after confirming the daemon change. Keep and back up the identity securely; replacement hosts need it to decrypt the bucket's secrets. Preserve the listener address because its URL is embedded in Deployments.
+Native Commit bindings need a persistent age X25519 identity: use `secrets.identityFile` (`age-keygen -o <file>` writes one; keep it 0600), or an empty `secrets` object with the systemd credential `organism-secrets-identity` (`LoadCredential=`). organismd refuses `ORGANISM_SECRETS_IDENTITY` in its environment. Keep and back up the identity securely; replacement hosts need it to open encrypted binding sets and Redacted State. Remove `secrets.listen` from older configs; no listener or App token is required.
 
-The Entry wrapper fetches Brokered secrets before handlers and Durable Object methods run. Read them there, not at module scope or in a synchronous Durable Object constructor. Rotation changes the Worker's input and requires another deployment; verify behavior without returning or logging the secret. Superseded token cleanup can be retried by the next deployment if `revokePending` is reported.
+A rotation changes the Worker's input and takes effect on its next successful Commit. Read the bindings from workerd's environment and verify rotation without returning or logging the value.
 
 ## Data bindings, crons, and assets
 
@@ -46,7 +46,7 @@ Keep WebSockets in Durable Objects for gated Workers and all members of multi-Wo
 
 ## Service bindings and Apps
 
-Workers joined by service bindings, in either direction and transitively, deploy as one App: `Cloudflare.Workers.bindWorker(Greeter)`, `Cloudflare.Workers.Fetch`, or a Worker in an async Worker's `env` (`GREETER: greeter`, or `Cloudflare.WorkerEntrypoint(greeter, "Named")` for a named `WorkerEntrypoint`). Fetch and RPC work as on Cloudflare; only plain data crosses an RPC call (no stubs, functions, `RpcTarget` or streams), and entrypoint `props` are refused. The Workers of one App share its Node, Prefix, data bindings and Brokered secrets: a KV, D1, R2 or Queue bound from two of them is one dataset, and two may share a secret name only with one value.
+Workers joined by service bindings, in either direction and transitively, deploy as one App: `Cloudflare.Workers.bindWorker(Greeter)`, `Cloudflare.Workers.Fetch`, or a Worker in an async Worker's `env` (`GREETER: greeter`, or `Cloudflare.WorkerEntrypoint(greeter, "Named")` for a named `WorkerEntrypoint`). Fetch and RPC work as on Cloudflare; only plain data crosses an RPC call (no stubs, functions, `RpcTarget` or streams), and entrypoint `props` are refused. The Workers of one App share its Node, Prefix and data bindings: a KV, D1, R2 or Queue bound from two of them is one dataset. Commit bindings belong to a specific Worker script.
 
 - The App is named after its anchor, the Worker no other binds (with several such roots, the one whose logical ID sorts first), and keeps that name as Workers join it. The roots Commit every Worker at once, so a change to a callee alone still deploys.
 - A service binding must reach a Worker of the same stack. A deployed Worker never moves to another App: a plan adding a binding that joins two deployed Apps, or removing a binding or Worker that splits one, is refused, naming the Workers and the binding.

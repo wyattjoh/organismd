@@ -74,7 +74,7 @@ Import `nixosModules.organism` (also `nixosModules.default`) or the same ordinar
       endpoint = "https://s3.example.net";
       region = "us-east-1";
       budget = { memoryMb = 8192; placementWeight = 8; };
-      secrets.listen = "127.0.0.1:3005";
+      secrets = { }; # Read the systemd credential provisioned above.
       # Deliberate storage policy, not implicitly selected by this module.
       storageCredentials = { mode = "prefix"; backend = "seaweedfs"; };
     };
@@ -84,7 +84,7 @@ Import `nixosModules.organism` (also `nixosModules.default`) or the same ordinar
 
 `source` above is the consumer's hash-pinned unpacked source, not a private fetch performed by the module. Provision the existing bucket, compatible storage/admin identity and runtime credential files **separately** before starting `organism.service`. S3 uses the current `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optional `AWS_SESSION_TOKEN` environment contract; managed Tailscale uses `ORGANISM_TAILSCALE_CLIENT_SECRET`. `EnvironmentFile` supplies these variables. Loading a systemd credential does **not** export environment variables. Pass runtime string paths, never Nix path literals or secret values that would enter the world-readable store.
 
-The optional broker reads its age identity only from the systemd credential `organism-secrets-identity`: use either `secretsIdentityFile` (`LoadCredential`) or `secretsIdentityEncryptedFile` (`LoadCredentialEncrypted`), not both. Externally provisioned systemd credentials can also be added to the unit. `settings.secrets.identityFile` is rejected to keep one authority; the obsolete `ORGANISM_SECRETS_IDENTITY` environment transport is removed by the unit, and the daemon still rejects that transport when run directly. The TCP API is optional (`settings.api.listen`); stored scoped tokens work without setting a new break-glass `ORGANISM_API_TOKEN`.
+For sealed Commit bindings and State, set `settings.secrets = { };` and configure the systemd credential `organism-secrets-identity`: use either `secretsIdentityFile` (`LoadCredential`) or `secretsIdentityEncryptedFile` (`LoadCredentialEncrypted`), not both. Externally provisioned systemd credentials can also be added to the unit. `settings.secrets.identityFile` is rejected to keep one authority; the obsolete `ORGANISM_SECRETS_IDENTITY` environment transport is removed by the unit, and the daemon still rejects that transport when run directly. The TCP API is optional (`settings.api.listen`); stored scoped tokens work without setting a new break-glass `ORGANISM_API_TOKEN`.
 
 ### Ownership and host policy
 
@@ -108,7 +108,7 @@ The Node's full drain bound is **not** an HTTP request grace guarantee: celld 0.
 
 `RestartSec` derives from `settings.lease.ttlSeconds` plus its rounded-up one-sixth takeover margin and five seconds of headroom (40s for the 30s default). This is an automatic **on-failure** delay after cgroup cleanup, not a block on manual `systemctl start`. Rust refuses duplicate or premature ownership while the Bucket lease can still be live; a clean shutdown releases it, while a crash leaves it to expire. Hosts sharing a Bucket must keep clocks within the TTL's one-sixth skew margin. `active` alone does not prove Registry restoration or Node readiness: check API status and serving Apps.
 
-Restart/disable do not delete the Registry, Prefixes, Brokered secrets, sealed Alchemy State, or local managed-Tailscale identity. The module has no destructive activation/disable hook and does not declaratively recreate Apps or mint API tokens. Preserve the external bucket, original age identity, broker address and local state directory on update or recovery; disabling a unit is not an App delete or a backup. Node allocation budget is not `MemoryMax`: Rolls temporarily overlap Nodes, and daemon/network processes require additional memory.
+Restart/disable do not delete the Registry, Prefixes, sealed Commit sets, sealed Alchemy State, or local managed-Tailscale identity. The module has no destructive activation/disable hook and does not declaratively recreate Apps or mint API tokens. Preserve the external bucket, original age identity and local state directory on update or recovery; disabling a unit is not an App delete or a backup. Node allocation budget is not `MemoryMax`: Rolls temporarily overlap Nodes, and daemon/network processes require additional memory.
 
 Module evaluation runs in `checks.x86_64-linux.module-eval`. The separate mandatory real-Node Linux/KVM command and exact coverage are documented in [service acceptance](../nix/tests/README.md); static evaluation and package checks do not establish that acceptance.
 

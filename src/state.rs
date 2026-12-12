@@ -238,7 +238,7 @@ impl Stacks {
         token: Option<&str>,
     ) -> Result<String, Error> {
         let Some(sealer) = &self.sealer else {
-            return Err(Error::Conflict(secrets::not_configured()));
+            return Err(Error::Conflict(secrets::commit_sets::identity_required()));
         };
         self.fenced(stack, stage, token, "the digest key was read", async {
             Ok(())
@@ -268,8 +268,8 @@ impl Stacks {
             }
             None if seal::unsealed(&sealed) => {
                 return Err(Error::Conflict(format!(
-                    "the State value holds a Redacted value, which organismd stores only sealed with the secret broker's identity, and {}",
-                    secrets::not_configured()
+                    "the State value holds a Redacted value, which organismd stores only sealed, and {}",
+                    secrets::commit_sets::identity_required()
                 )));
             }
             None => {}

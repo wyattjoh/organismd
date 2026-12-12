@@ -129,9 +129,6 @@ pub struct Settings {
     pub port_range: PortRange,
     /// The TCP API's port, when `api.listen` is set.
     pub api_port: Option<u16>,
-    /// The secret broker's port, when `secrets.listen` is set; it must stay
-    /// reachable.
-    pub broker_port: Option<u16>,
     /// The bucket endpoint's port when the endpoint is on loopback; allowed
     /// even inside the denied ports.
     pub s3_port: Option<u16>,
@@ -181,17 +178,11 @@ struct Plan {
 }
 
 impl Sandbox {
-    /// Plans the sandbox, refusing settings it can't keep: a broker port
-    /// Nodes couldn't connect to, or a base grant that holds `dataDir` (or
+    /// Plans the sandbox, refusing a base grant that holds `dataDir` (or
     /// lies in it), which would open every App's data to every Node. This
     /// is the preflight; it makes no Landlock syscall.
     pub fn new(settings: Settings) -> anyhow::Result<Self> {
-        let connect = connect_ports(
-            settings.port_range,
-            settings.api_port,
-            settings.broker_port,
-            settings.s3_port,
-        )?;
+        let connect = connect_ports(settings.port_range, settings.api_port, settings.s3_port)?;
         let celld = settings
             .celld
             .canonicalize()
@@ -387,21 +378,13 @@ fn open_path(path: &Path) -> io::Result<File> {
 
 /// The ports a Node may connect to whatever its block: every TCP port but
 /// `range` and `api` (the denied ports), plus `s3`, the bucket endpoint's
-/// loopback port, even when it is among them. `broker` must not be.
+/// loopback port, even when it is among them.
 pub fn connect_ports(
     range: PortRange,
     api: Option<u16>,
-    broker: Option<u16>,
     s3: Option<u16>,
 ) -> anyhow::Result<Vec<u16>> {
     let denied = |port: u16| range.contains(port) || api == Some(port);
-    if let Some(broker) = broker
-        && denied(broker)
-    {
-        bail!(
-            "sandbox: the secret broker's port {broker} is in celld.portRange ({range}) or the API's, which Nodes can't connect to"
-        );
-    }
     Ok((1..=u16::MAX)
         .filter(|&port| !denied(port) || s3 == Some(port))
         .collect())
@@ -590,7 +573,7 @@ mod tests {
 
     #[test]
     fn nodes_connect_anywhere_but_the_port_range_and_the_api() {
-        let ports = connect_ports(RANGE, Some(7000), None, None).unwrap();
+        let ports = connect_ports(RANGE, Some(7000), None).unwrap();
         assert_eq!(ports.len(), 65535 - 10 - 1);
         assert_eq!(ports.first(), Some(&1));
         assert_eq!(ports.last(), Some(&u16::MAX));
@@ -602,28 +585,19 @@ mod tests {
         }
         assert!(ports.is_sorted());
 
-        let without_api = connect_ports(RANGE, None, None, None).unwrap();
+        let without_api = connect_ports(RANGE, None, None).unwrap();
         assert!(without_api.contains(&7000));
     }
 
     #[test]
     fn a_loopback_s3_endpoint_is_reachable_even_among_the_denied_ports() {
-        let ports = connect_ports(RANGE, Some(7000), None, Some(20003)).unwrap();
+        let ports = connect_ports(RANGE, Some(7000), Some(20003)).unwrap();
         assert!(ports.contains(&20003));
         assert!(!ports.contains(&20002));
         assert!(ports.is_sorted());
 
-        let ports = connect_ports(RANGE, Some(9000), None, Some(9000)).unwrap();
+        let ports = connect_ports(RANGE, Some(9000), Some(9000)).unwrap();
         assert!(ports.contains(&9000));
-    }
-
-    #[test]
-    fn the_broker_must_stay_reachable() {
-        assert!(connect_ports(RANGE, Some(7000), Some(7443), None).is_ok());
-        for broker in [20004, 7000] {
-            let err = connect_ports(RANGE, Some(7000), Some(broker), None).unwrap_err();
-            assert!(err.to_string().contains("secret broker"), "{err}");
-        }
     }
 
     #[test]
@@ -766,7 +740,7 @@ mod tests {
         let settings = |read_paths| Settings {
             port_range: RANGE,
             api_port: None,
-            broker_port: None,
+
             s3_port: None,
             celld: celld.clone(),
             data_dir: data_dir.clone(),
@@ -788,7 +762,7 @@ mod tests {
         let sandbox = Sandbox::new(Settings {
             port_range: RANGE,
             api_port: None,
-            broker_port: None,
+
             s3_port: None,
             celld,
             data_dir: data_dir.path().to_path_buf(),
@@ -979,7 +953,7 @@ mod linux_tests {
         let sandbox = Sandbox::new(Settings {
             port_range: range,
             api_port: Some(api),
-            broker_port: None,
+
             s3_port: None,
             celld: std::env::current_exe().unwrap(),
             data_dir,
@@ -1060,7 +1034,7 @@ mod linux_tests {
         let sandbox = Sandbox::new(Settings {
             port_range: range,
             api_port: None,
-            broker_port: None,
+
             s3_port: None,
             celld: celld.clone(),
             data_dir: dir.path().to_path_buf(),

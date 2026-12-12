@@ -1,7 +1,3 @@
-// commitWorkers' side of App tokens: which token each Deployment carries and
-// when the others are revoked is organismd's, under the App's Commit lock
-// (see tests/commit_secrets.rs). Here: when a Commit asks for a token, and
-// how a pending revocation is carried to a later deploy.
 import { describe, expect, test } from "bun:test";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -16,54 +12,33 @@ import { accessMarker, type Committed, commitWorkers } from "../../src/commit.ts
 import { ACCESS_VAR, routerArtifact } from "../../src/router.ts";
 import { compileWorkerAccess } from "../../src/worker-access.ts";
 
-type Outcome = "ok" | "revoke-failed" | "failed" | "no-broker";
+type Outcome = "ok" | "failed";
 
 const fakeOrganism = (status: Status = { id: "old" }) => {
   const commits: { workers: ReadonlyArray<CommitWorker>; secrets: CommitSecrets | undefined }[] =
     [];
   const commitOutcomes: Outcome[] = [];
-  const cleanupOutcomes: ("ok" | "failed")[] = [];
-  let cleanups = 0;
   let versions = 0;
-  let writes = 0;
   const failure = (status: number | undefined, message = "failed") =>
     new OrganismApiError({ method: "X", path: "/", status, message });
 
   const client = {
     status: () => Effect.succeed(status),
-    putSecrets: () =>
-      Effect.sync(() => {
-        writes += 1;
-      }),
     digestKey: () => Effect.succeed(undefined),
     commit: (_name: string, workers: ReadonlyArray<CommitWorker>, secrets?: CommitSecrets) =>
       Effect.suspend(() => {
         commits.push({ workers, secrets });
         const outcome = commitOutcomes.shift() ?? "ok";
         if (outcome === "failed") return Effect.fail(failure(500));
-        if (outcome === "no-broker") {
-          return Effect.fail(failure(409, "the secret broker is not configured"));
-        }
         versions += 1;
-        return Effect.succeed({
-          version: `v${versions}`,
-          revokePending: outcome === "revoke-failed",
-        });
-      }),
-    cleanupTokens: () =>
-      Effect.suspend(() => {
-        cleanups += 1;
-        return (cleanupOutcomes.shift() ?? "ok") === "ok" ? Effect.void : Effect.fail(failure(500));
+        return Effect.succeed({ version: `v${versions}` });
       }),
   } as unknown as Client;
 
   return {
     client,
     commits,
-    cleanups: () => cleanups,
-    writes: () => writes,
     nextCommit: (outcome: Outcome) => commitOutcomes.push(outcome),
-    nextCleanup: (outcome: "ok" | "failed") => cleanupOutcomes.push(outcome),
   };
 };
 
@@ -91,7 +66,17 @@ const deploy = (
       "shop",
       {
         workers: [...callees, worker(artifact, "api")],
-        secrets,
+        secrets:
+          Object.keys(secrets).length === 0
+            ? {}
+            : {
+                api: Object.fromEntries(
+                  Object.entries(secrets).map(([name, text]) => [
+                    name,
+                    { type: "secret_text" as const, text },
+                  ]),
+                ),
+              },
         defaultScript: "api",
         exposureChanged: false,
       },
@@ -143,7 +128,7 @@ describe("commitWorkers", () => {
               worker("a2", "open"),
               { artifact: router.digest, router: true },
             ],
-            secrets: { KEY: "test" },
+            secrets: { api: { KEY: { type: "secret_text", text: "test" } } },
             defaultScript: "api",
             exposureChanged: false,
           },
@@ -161,7 +146,6 @@ describe("commitWorkers", () => {
         "Worker Access protocol 1 and the Landlock sandbox",
       );
       expect(daemon.commits).toEqual([]);
-      expect(daemon.writes()).toBe(0);
     }
     const supported = fakeOrganism({
       id: "new",
@@ -232,22 +216,22 @@ describe("commitWorkers", () => {
     expect(organism.commits).toHaveLength(1);
   });
 
-  test("asks organismd for an App token only when the Worker has secrets", async () => {
+  test("carries per-Worker bindings on Commit and omits the empty set", async () => {
     const organism = fakeOrganism();
     const first = succeeded(await deploy(organism, undefined, { API_KEY: "one" }));
     succeeded(await deploy(organism, first, {}, "a2"));
     expect(organism.commits.map((commit) => commit.secrets)).toEqual([
-      { urlVar: "__ORGANISM_SECRETS_URL", tokenVar: "__ORGANISM_SECRETS_TOKEN" },
+      { api: { API_KEY: { type: "secret_text", text: "one" } } },
       undefined,
     ]);
   });
 
-  test("rotating a secret Commits again with a fresh token request", async () => {
+  test("rotating a secret Commits again without a new Artifact", async () => {
     const organism = fakeOrganism();
     const first = succeeded(await deploy(organism, undefined, { API_KEY: "one" }));
     const second = succeeded(await deploy(organism, first, { API_KEY: "two" }));
     expect(organism.commits).toHaveLength(2);
-    expect(second.version).not.toBe(first.version);
+    expect(second.artifacts).toEqual(first.artifacts);
     expect(second.secrets).not.toBe(first.secrets);
   });
 
@@ -268,32 +252,5 @@ describe("commitWorkers", () => {
     expect(Exit.isFailure(failed)).toBe(true);
     // Only a new App's failed first Commit deletes it.
     expect(deleted).toBe(false);
-    expect(organism.cleanups()).toBe(0);
-  });
-
-  test("a revocation that fails stays pending until a later deploy's cleanup completes it", async () => {
-    const organism = fakeOrganism();
-    const first = succeeded(await deploy(organism, undefined, { API_KEY: "one" }));
-    organism.nextCommit("revoke-failed");
-    const second = succeeded(await deploy(organism, first, { API_KEY: "two" }));
-    expect(second.revokePending).toBe(true);
-
-    organism.nextCleanup("failed");
-    const third = succeeded(await deploy(organism, second, { API_KEY: "two" }));
-    expect(third.revokePending).toBe(true);
-    expect(third.version).toBe(second.version);
-
-    const fourth = succeeded(await deploy(organism, third, { API_KEY: "two" }));
-    expect(fourth.revokePending).toBe(false);
-    expect(organism.cleanups()).toBe(2);
-    // Retrying the cleanup never Commits again.
-    expect(organism.commits).toHaveLength(2);
-  });
-
-  test("refuses secrets when organismd brokers none", async () => {
-    const organism = fakeOrganism();
-    organism.nextCommit("no-broker");
-    const exit = await deploy(organism, undefined, { API_KEY: "one" });
-    expect(String(exit)).toContain("SecretBrokerError");
   });
 });

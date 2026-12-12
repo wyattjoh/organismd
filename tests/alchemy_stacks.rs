@@ -1,7 +1,7 @@
 //! Seam 2: the Alchemy provider package's stack tests, run against a real
 //! organismd. This starts the daemon with its TCP API and runs
 //! `packages/alchemy`'s `bun test test/stack`, which deploys, asserts and
-//! destroys real stacks on isolated stages. The daemon brokers secrets, so
+//! destroys real stacks on isolated stages. The daemon seals Commit binding sets, so
 //! Workers with `Redacted` env values deploy, and joins a fake tailnet, so
 //! Apps get Tailscale Services the tests can read from the fake Tailscale API.
 //! It also has a `public` section for `example.test`, so Apps may ask for
@@ -109,7 +109,7 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
         &bucket,
         DaemonConfig {
             api_token: Some(TOKEN.to_string()),
-            // Brokers the stacks' secrets to their Workers.
+            // Seals the stacks' native Commit binding sets.
             secrets_identity: Some(
                 age::x25519::Identity::generate()
                     .to_string()

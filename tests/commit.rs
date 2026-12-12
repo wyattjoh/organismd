@@ -5,10 +5,9 @@ mod harness;
 
 use std::time::Duration;
 
-use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, only_worker, signal,
-    try_http_get, wait_until,
+    Daemon, DaemonConfig, Harness, counter, greeter, http_get, only_worker, signal, try_http_get,
+    wait_until,
 };
 use serde_json::{Value, json};
 
@@ -557,22 +556,6 @@ fn an_apps_config_is_its_committed_artifacts() {
     assert_eq!(body["config"]["vars"]["GREETING"], "hello v2");
 }
 
-/// A daemon with a secrets broker, so a Commit can issue its Deployment an
-/// App token.
-fn brokered(harness: &Harness, bucket: &TestBucket) -> Daemon {
-    let identity = age::x25519::Identity::generate()
-        .to_string()
-        .expose_secret()
-        .to_string();
-    harness.daemon_with(
-        bucket,
-        DaemonConfig {
-            secrets_identity: Some(identity),
-            ..DaemonConfig::default()
-        },
-    )
-}
-
 /// An Artifact's config as it was staged.
 fn staged_config(artifact: &Value) -> Value {
     artifact["config"].clone()
@@ -582,7 +565,7 @@ fn staged_config(artifact: &Value) -> Value {
 fn a_routed_apps_workers_are_its_committed_artifacts() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = brokered(&harness, &bucket);
+    let daemon = harness.daemon(&bucket);
     daemon.create_app("shop");
 
     let greeter_artifact = member_greeter("hello");
@@ -602,7 +585,6 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
             ],
             "defaultScript": "api",
             "vars": { "ADDED": "by the Commit" },
-            "secrets": { "urlVar": "SECRETS_URL", "tokenVar": "SECRETS_TOKEN" },
         })),
     );
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
