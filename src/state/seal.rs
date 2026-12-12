@@ -10,7 +10,8 @@
 //!   `Redacted` value (sealed whole, so the marker comes back intact);
 //! - an object `{"_tag": "Redacted", "value": …}`, Effect's JSON shape;
 //! - the `text` of a `secret_text` binding item, or the `keyBase64` and
-//!   `keyJwk` of a `secret_key` one, which producers unwrap to plain strings.
+//!   `keyJwk` of a `secret_key` binding item or stock Alchemy SecretKey
+//!   prop, which Alchemy unwraps before persisting State.
 //!
 //! Each becomes `{"__organism_sealed__": {"v": 1, "age": "<base64>"}}`, whose
 //! ciphertext holds `{"at": {"stack", "stage", "key", "path"}, "v": <subtree>}`.
@@ -125,6 +126,9 @@ fn sensitive(object: &Map<String, Value>) -> Option<Sensitive> {
     match object.get("type").and_then(Value::as_str) {
         Some("secret_text") => Some(Sensitive::Fields(&["text"])),
         Some("secret_key") => Some(Sensitive::Fields(&["keyBase64", "keyJwk"])),
+        _ if object.get("kind").and_then(Value::as_str) == Some("Cloudflare.Workers.SecretKey") => {
+            Some(Sensitive::Fields(&["keyBase64", "keyJwk"]))
+        }
         _ => None,
     }
 }
@@ -420,6 +424,24 @@ mod tests {
             ]
         );
         open(at("resources/Api.json"), &mut value, Some(&sealer)).unwrap();
+        assert_eq!(value, original);
+    }
+
+    #[test]
+    fn seals_stock_secret_key_props_and_opens_them_unchanged() {
+        let sealer = sealer();
+        let original = json!({ "props": { "env": {
+            "RAW": { "kind": "Cloudflare.Workers.SecretKey", "format": "raw", "keyBase64": CANARY },
+            "JWK": { "kind": "Cloudflare.Workers.SecretKey", "format": "jwk", "keyJwk": { "k": CANARY } },
+        } } });
+        let mut value = original.clone();
+        let scope = at("resources/SecretKeys.json");
+        assert_eq!(
+            seal(scope, &mut value, &sealer, &mut Vec::new()).unwrap(),
+            2
+        );
+        assert!(!value.to_string().contains(CANARY));
+        open(scope, &mut value, Some(&sealer)).unwrap();
         assert_eq!(value, original);
     }
 

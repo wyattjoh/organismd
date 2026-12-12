@@ -1,7 +1,9 @@
 // Separates plain Artifact vars from native bindings sent only in Commit.
 import { createHash, createHmac } from "node:crypto";
+import { isResolved } from "alchemy/Diff";
+import { isPlainData } from "alchemy/Util/data";
 import * as Redacted from "effect/Redacted";
-import { type BindingRow, ENV_BINDING_TYPES, itemsOf, UNRESOLVED } from "./bindings.ts";
+import { type BindingRow, ENV_BINDING_TYPES, type Item, itemsOf, UNRESOLVED } from "./bindings.ts";
 import type { Built } from "./build.ts";
 import type { NativeBinding } from "./client.ts";
 import { RESERVED_PREFIX } from "./runtime.ts";
@@ -23,6 +25,57 @@ export type WorkerEnv = {
    * Secret text bindings.
    */
   secrets: Record<string, string>;
+  keys?: Record<string, SecretKey>;
+  keyRefusal?: string;
+};
+
+type SecretKey = Extract<NativeBinding, { type: "secret_key" }>;
+const usage = (value: unknown): value is SecretKey["usages"][number] =>
+  value === "encrypt" ||
+  value === "decrypt" ||
+  value === "sign" ||
+  value === "verify" ||
+  value === "deriveKey" ||
+  value === "deriveBits" ||
+  value === "wrapKey" ||
+  value === "unwrapKey";
+
+const keyObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && isPlainData(value);
+
+const addKey = (env: WorkerEnv, item: Item) => {
+  const { name, format, algorithm, usages, keyBase64, keyJwk } = item;
+  if (
+    [format, algorithm, usages, keyBase64, keyJwk].some(
+      (value) => value === UNRESOLVED || !isResolved(value),
+    )
+  ) {
+    return;
+  }
+  const refuse = (reason: string) => {
+    env.keyRefusal ??= `SecretKey binding ${name}: ${reason}`;
+  };
+  if (format !== "raw" && format !== "jwk") {
+    return refuse("Organism supports only raw or JWK key material");
+  }
+  if (
+    (!keyObject(algorithm) && typeof algorithm !== "string") ||
+    !Array.isArray(usages) ||
+    !usages.every(usage)
+  ) {
+    return refuse("invalid algorithm or key usages");
+  }
+  const base = { type: "secret_key" as const, algorithm, usages };
+  const key =
+    format === "raw" && typeof keyBase64 === "string" && keyJwk === undefined
+      ? { ...base, keyBase64 }
+      : format === "jwk" && keyObject(keyJwk) && keyBase64 === undefined
+        ? { ...base, keyJwk }
+        : undefined;
+  if (key === undefined) {
+    return refuse("key material does not match the declared format");
+  }
+  env.keys = { ...env.keys, [name]: key };
 };
 
 /**
@@ -34,7 +87,14 @@ const isRedactedMarker = (value: unknown): value is { _tag: "Redacted"; value: u
   (value as { _tag?: unknown })._tag === "Redacted" &&
   "value" in value;
 
-const secretText = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
+const secretText = (value: unknown): string =>
+  Redacted.isRedacted(value)
+    ? secretText(Redacted.value(value))
+    : isRedactedMarker(value)
+      ? secretText(value.value)
+      : typeof value === "string"
+        ? value
+        : JSON.stringify(value);
 
 /**
  * Sorts one env value as the stock provider does: `Redacted` is a secret, a
@@ -70,7 +130,11 @@ export const workerEnv = (
   rows: readonly BindingRow[],
   selfUrl: string | undefined,
 ): WorkerEnv => {
-  const result: WorkerEnv = { plain: {}, json: {}, secrets: {} };
+  const result: WorkerEnv = {
+    plain: Object.create(null),
+    json: Object.create(null),
+    secrets: Object.create(null),
+  };
   const named = new Set<string>();
   for (const item of itemsOf(rows)) {
     if (named.has(item.name)) {
@@ -86,6 +150,10 @@ export const workerEnv = (
     if (!ENV_BINDING_TYPES.has(item.type)) {
       continue;
     }
+    if (item.type === "secret_key") {
+      addKey(result, item);
+      continue;
+    }
     const value = item.type === "json" ? item.json : item.text;
     if (value === UNRESOLVED) {
       continue;
@@ -98,7 +166,7 @@ export const workerEnv = (
       result.json[item.name] = value;
     }
   }
-  const merged: Record<string, unknown> = { ...env };
+  const merged: Record<string, unknown> = Object.assign(Object.create(null), env);
   for (const row of rows) {
     Object.assign(merged, (row.data?.env as Record<string, unknown> | undefined) ?? {});
   }
@@ -130,7 +198,7 @@ export const envRefusal = (env: WorkerEnv): string | undefined => {
   if (unencodable !== undefined) {
     return `env value ${unencodable[0]} can't be encoded as JSON`;
   }
-  return undefined;
+  return env.keyRefusal;
 };
 
 /**
@@ -159,6 +227,7 @@ export const envConfig = (env: WorkerEnv): Record<string, unknown> =>
  */
 export const nativeBindings = (env: WorkerEnv): Record<string, NativeBinding> =>
   sortedByKey({
+    ...env.keys,
     ...Object.fromEntries(
       Object.entries(env.secrets).map(([name, text]) => [name, { type: "secret_text", text }]),
     ),

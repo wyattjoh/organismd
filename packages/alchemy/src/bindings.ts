@@ -48,12 +48,12 @@ const DATA_BINDING_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The env kinds the current provider lowers. The daemon accepts native
- * `secret_key` on Commit; the stock Alchemy binding adapter is INFRA-455.
+ * Env bindings lowered as Artifact vars or native Commit bindings.
  */
 export const ENV_BINDING_TYPES: ReadonlySet<string> = new Set([
   "plain_text",
   "secret_text",
+  "secret_key",
   "json",
 ]);
 

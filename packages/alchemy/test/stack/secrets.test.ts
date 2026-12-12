@@ -203,6 +203,35 @@ test(
   DEPLOY_TIMEOUT,
 );
 
+test(
+  "a stock SecretKey reaches workerd as a CryptoKey without persisting its material in plaintext",
+  async () => {
+    const material = Buffer.from(unique("synthetic-key")).toString("base64");
+    const shop = stack({
+      "alchemy.run.ts": stackSource({
+        workerProps: `env: { SIGNER: Cloudflare.Workers.SecretKey("SIGNER", {
+        format: "raw", keyBase64: Redacted.make(${JSON.stringify(material)}),
+        algorithm: { name: "HMAC", hash: "SHA-256" }, usages: ["sign"],
+      }) },`,
+      }),
+      "worker.ts": `export default { async fetch(_request, env) {
+      const signature = await crypto.subtle.sign("HMAC", env.SIGNER, new TextEncoder().encode("message"));
+      return new Response(String(signature.byteLength));
+    } };`,
+    });
+    try {
+      const deploy = await shop.deploy();
+      expect(deploy.output.includes(material)).toBe(false);
+      expectSuccess("alchemy deploy", deploy);
+      expect(await serve(shop.stage, "/")).toEqual({ status: 200, body: "32" });
+      expect(await holding(material)).toEqual([]);
+    } finally {
+      await shop.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
 const effectWorker = fixture("secrets-effect-worker.ts");
 
 describe("an Effect-native Worker reading a native secret through Config", () => {

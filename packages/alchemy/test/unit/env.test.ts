@@ -71,6 +71,63 @@ describe("envConfig", () => {
   });
 });
 
+describe("native SecretKey bindings", () => {
+  test("lowers the stock binding row to Commit, not the Artifact", () => {
+    const env = workerEnv(
+      undefined,
+      [
+        row("Signer", {
+          bindings: [
+            {
+              type: "secret_key",
+              name: "KEY",
+              format: "raw",
+              keyBase64: "c3ludGhldGljLWNhbmFyeQ==",
+              algorithm: { name: "HMAC", hash: "SHA-256" },
+              usages: ["sign"],
+            },
+          ],
+        }),
+      ],
+      undefined,
+    );
+    expect(envRefusal(env)).toBeUndefined();
+    expect(envConfig(env)).toEqual({});
+    expect(nativeBindings(env)).toEqual({
+      KEY: {
+        type: "secret_key",
+        keyBase64: "c3ludGhldGljLWNhbmFyeQ==",
+        algorithm: { name: "HMAC", hash: "SHA-256" },
+        usages: ["sign"],
+      },
+    });
+  });
+
+  test("refuses unsupported formats without repeating key material", () => {
+    const env = workerEnv(
+      undefined,
+      [
+        row("Signer", {
+          bindings: [
+            {
+              type: "secret_key",
+              name: "KEY",
+              format: "spki",
+              keyBase64: "canary",
+              algorithm: { name: "RSA-PSS", hash: "SHA-256" },
+              usages: ["verify"],
+            },
+          ],
+        }),
+      ],
+      undefined,
+    );
+    expect(envRefusal(env)).toContain("raw or JWK");
+    expect(envRefusal(env)).not.toContain("canary");
+    expect(nativeBindings(env)).toEqual({});
+  });
+});
+
 describe("envRefusal", () => {
   test("refuses reserved names", () => {
     expect(envRefusal({ plain: { __ORGANISM_X: "x" }, json: {}, secrets: {} })).toContain(
