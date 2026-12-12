@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import {
   DEPLOY_TIMEOUT,
   api,
-  appFor,
+  appsFor,
   expectSuccess,
   fixture,
   ORGANISM,
@@ -41,6 +41,93 @@ const marked = (stage: string, id: string, expected: string) =>
     { timeoutMs: 90_000, intervalMs: 1_000 },
   );
 
+// The pinned workerd keeps the dead owner's lease for up to 20 seconds
+// (ADR 0023). Allow 10 more seconds for replacement startup, takeover and
+// polling, measured once from the signal, not from the replacement's /ready.
+const RECOVERY_MS = 30_000;
+const PROBE_MS = 8_000;
+const LOST_OWNER =
+  "failed: Cause([Die(UnknownError: An error occurred in Effect.tryPromise (cause: Error: Network connection lost.))])";
+
+const observeUntil = async <T>(
+  label: string,
+  deadline: number,
+  probe: (signal: AbortSignal) => Promise<{ value: T; observation: string }>,
+  ready: (value: T) => boolean,
+): Promise<T> => {
+  let last = "not yet observed";
+  for (;;) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) break;
+    try {
+      const result = await probe(AbortSignal.timeout(Math.min(PROBE_MS, remaining)));
+      last = result.observation;
+      if (performance.now() < deadline && ready(result.value)) return result.value;
+    } catch (cause) {
+      throw new Error(`${label}: probe failed; last observation: ${last}`, { cause });
+    }
+    await Bun.sleep(Math.max(0, Math.min(500, deadline - performance.now())));
+  }
+  throw new Error(`${label}: deadline expired; last observation: ${last}`);
+};
+
+const requestWorkflow = async (
+  port: number,
+  route: string,
+  id: string,
+  signal: AbortSignal,
+  method = "GET",
+) => {
+  const response = await fetch(`http://127.0.0.1:${port}/${route}?id=${id}`, {
+    method,
+    signal,
+    redirect: "error",
+    headers: { connection: "close" },
+  });
+  if (!response.ok) throw new Error(`${route} for ${id} returned HTTP ${response.status}`);
+  return response.text();
+};
+
+const workflowStatus = async (
+  port: number,
+  id: string,
+  signal: AbortSignal,
+  allowed: readonly string[],
+  allowLostOwner = false,
+) => {
+  const body = await requestWorkflow(port, "status", id, signal);
+  if (allowLostOwner && body === LOST_OWNER) {
+    return { value: { status: "old owner unreachable" }, observation: "Network connection lost" };
+  }
+  if (body === LOST_OWNER) throw new Error(`Workflow ${id}: Network connection lost`);
+  // Do not include the response body in errors: a completed instance carries the secret.
+  let value;
+  try {
+    value = JSON.parse(body);
+  } catch {
+    throw new Error(`Workflow ${id}: expected a native status response`);
+  }
+  if (!allowed.includes(value?.status)) {
+    throw new Error(`Workflow ${id}: unexpected status ${JSON.stringify(value?.status)}`);
+  }
+  return { value, observation: value.status };
+};
+
+const assertOwnedWorkerd = async (pid: number) => {
+  const daemonPid = Number(process.env.ORGANISM_TEST_DAEMON_PID);
+  expect(Number.isSafeInteger(pid) && pid > 1).toBe(true);
+  expect(Number.isSafeInteger(daemonPid) && daemonPid > 1).toBe(true);
+  const ps = Bun.spawn(["ps", "-o", "ppid=", "-o", "comm=", "-p", String(pid)], {
+    signal: AbortSignal.timeout(PROBE_MS),
+    stdout: "pipe",
+  });
+  const [code, output] = await Promise.all([ps.exited, ps.stdout.text()]);
+  expect(code).toBe(0);
+  const [, parent, command] = /^(\d+)\s+(.+)$/.exec(output.trim()) ?? [];
+  expect(Number(parent)).toBe(daemonPid);
+  expect(command?.split("/").at(-1)).toBe("workerd");
+};
+
 /**
  * An Effect-native stack hosting `Orders` from `./worker.ts`.
  */
@@ -67,34 +154,132 @@ describe("an Effect-native Worker hosting a Workflow", () => {
   });
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
-  test(
-    "retries a step, reads a secret in one, sleeps, and waits for an event across a Node restart",
-    async () => {
-      expectSuccess("alchemy deploy", await shop.deploy({ ORGANISM_TEST_API_KEY: secret }));
-      expect((await serve(shop.stage, "/start?id=first")).body).toBe("first");
-      // Set by the step right before `waitForEvent`.
-      expect(await marked(shop.stage, "first", "marked waiting")).toBe("marked waiting");
+  for (const [signal, id] of [
+    ["SIGKILL", "first"],
+    ["SIGTERM", "graceful"],
+  ] as const) {
+    test(
+      `recovers the original waiting Workflow after ${signal}`,
+      async () => {
+        expect(new URL(process.env.ORGANISM_URL ?? "http://invalid").hostname).toBe("127.0.0.1");
+        expectSuccess("alchemy deploy", await shop.deploy({ ORGANISM_TEST_API_KEY: secret }));
+        const apps = await appsFor(shop.stage);
+        expect(apps).toHaveLength(1);
+        const app = apps[0];
+        const readApp = async (signal: AbortSignal) => {
+          const { status, body } = await api("GET", `/apps/${app.name}`, undefined, {}, signal);
+          expect(status).toBe(200);
+          expect(body).toMatchObject({ name: app.name, owner: app.owner, deleting: false });
+          expect(body.roll).toBeUndefined();
+          expect(body.nodes).toHaveLength(1);
+          return body;
+        };
+        const before = await readApp(AbortSignal.timeout(PROBE_MS));
+        const old = before.nodes[0];
+        const { version, artifact, port } = before;
+        const { generation } = old;
+        expect(typeof version === "string" && version.length > 0).toBe(true);
+        expect(typeof artifact === "string" && artifact.length > 0).toBe(true);
+        expect(Number.isSafeInteger(generation) && generation >= 0).toBe(true);
+        expect(old).toMatchObject({
+          publicPort: port,
+          healthy: true,
+          running: true,
+        });
+        const accepted = { version, artifact, port };
+        const readAccepted = async (signal: AbortSignal) => {
+          const view = await readApp(signal);
+          expect(view).toMatchObject(accepted);
+          const node = view.nodes[0];
+          expect(node).toMatchObject({ generation, publicPort: port });
+          return node;
+        };
+        const send = (route: string) =>
+          requestWorkflow(port, route, id, AbortSignal.timeout(PROBE_MS), "POST");
 
-      // The Node dies while the instance waits; organismd restarts it.
-      const app = await appFor(shop.stage);
-      const before = (await api("GET", `/apps/${app!.name}`)).body.nodes[0];
-      process.kill(before.pid, "SIGKILL");
-      const after = await pollUntil(
-        async () => (await api("GET", `/apps/${app!.name}`)).body.nodes[0],
-        (node) => node?.healthy === true && node.pid !== before.pid,
-        { timeoutMs: 120_000, intervalMs: 1_000 },
-      );
-      expect(after.pid).not.toBe(before.pid);
+        expect(await send("start")).toBe(id);
+        await observeUntil(
+          `Workflow ${id} marker`,
+          performance.now() + 90_000,
+          async (signal) => {
+            const marker = await requestWorkflow(port, "marked", id, signal);
+            return { value: marker, observation: marker };
+          },
+          (marker) => marker === "marked waiting",
+        );
+        // The marker follows the retry, secret and sleep steps, but precedes waitForEvent.
+        await observeUntil(
+          `Workflow ${id} before ${signal}`,
+          performance.now() + 10_000,
+          (probeSignal) => workflowStatus(port, id, probeSignal, ["running", "waiting"]),
+          (value) => value.status === "waiting",
+        );
+        const current = await readAccepted(AbortSignal.timeout(PROBE_MS));
+        expect(current).toMatchObject({ pid: old.pid, running: true, healthy: true });
+        await assertOwnedWorkerd(old.pid);
+        const signaledAt = performance.now();
+        process.kill(old.pid, signal);
+        const deadline = signaledAt + RECOVERY_MS;
 
-      expect((await serve(shop.stage, "/event?id=first")).body).toBe("sent");
-      const done = await statusOf(shop.stage, "first", (s) => s.status === "complete");
-      expect(done).toMatchObject({
-        status: "complete",
-        output: { id: "first", attempts: 2, secret, approved: true },
-      });
-    },
-    DEPLOY_TIMEOUT,
-  );
+        const node = await observeUntil(
+          `replacement after ${signal}`,
+          deadline,
+          async (probeSignal) => {
+            const node = await readAccepted(probeSignal);
+            return { value: node, observation: JSON.stringify(node) };
+          },
+          (node) => node.running && node.healthy && node.pid !== old.pid,
+        );
+        await assertOwnedWorkerd(node.pid);
+        const healthyMs = Math.round(performance.now() - signaledAt);
+
+        let unreachable = 0;
+        await observeUntil(
+          `Workflow ${id} recovery after ${signal}`,
+          deadline,
+          async (probeSignal) => {
+            // SIGTERM hands off ownership; its first read must see the wait.
+            const result = await workflowStatus(
+              port,
+              id,
+              probeSignal,
+              ["waiting"],
+              signal === "SIGKILL",
+            );
+            if (result.observation === "Network connection lost") unreachable++;
+            return result;
+          },
+          (value) => value.status === "waiting",
+        );
+        const waitingMs = Math.round(performance.now() - signaledAt);
+        expect(await requestWorkflow(port, "marked", id, AbortSignal.timeout(PROBE_MS))).toBe(
+          "marked waiting",
+        );
+        expect(await readAccepted(AbortSignal.timeout(PROBE_MS))).toMatchObject({
+          pid: node.pid,
+          running: true,
+          healthy: true,
+        });
+        console.info(
+          `${signal}: PID ${old.pid} -> ${node.pid}, generation ${node.generation}, Version ${version}, Artifact ${artifact}; healthy +${healthyMs}ms, Workflow ${id} waiting +${waitingMs}ms (${unreachable} unreachable reads)`,
+        );
+
+        // This is the first and only event write for this instance.
+        expect(await send("event")).toBe("sent");
+        const done = await observeUntil(
+          `Workflow ${id} completion`,
+          performance.now() + 90_000,
+          (probeSignal) =>
+            workflowStatus(port, id, probeSignal, ["waiting", "queued", "running", "complete"]),
+          (value) => value.status === "complete",
+        );
+        const { secret: recoveredSecret, ...output } = done.output;
+        expect(output).toEqual({ id, attempts: 2, approved: true });
+        expect(recoveredSecret === secret).toBe(true);
+      },
+      DEPLOY_TIMEOUT,
+    );
+  }
 
   test(
     "warns at plan time when a deploy removes the Workflow",
@@ -212,7 +397,7 @@ describe("a Workflow bound under a dotted name", () => {
   );
 });
 
-describe("Workflow settings celld can't honor", () => {
+describe("unsupported Workflow settings", () => {
   for (const [prop, value] of [
     ["limits", "{ steps: 10 }"],
     ["schedules", '["0 * * * *"]'],

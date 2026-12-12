@@ -154,6 +154,7 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
         .current_dir(package)
         .env("ORGANISM_URL", format!("http://{remote}"))
         .env("ORGANISM_API_TOKEN", TOKEN)
+        .env("ORGANISM_TEST_DAEMON_PID", daemon.pid().to_string())
         .env("ORGANISM_TEST_BUCKET", &bucket.name)
         .env("ORGANISM_TEST_DAEMON_LOG", logs.path())
         .env("ORGANISM_TEST_S3_ENDPOINT", &harness.store.endpoint)

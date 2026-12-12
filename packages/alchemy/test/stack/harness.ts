@@ -142,9 +142,11 @@ export const api = async (
   route: string,
   body?: unknown,
   headers: Record<string, string> = {},
+  signal: AbortSignal | undefined = undefined,
 ): Promise<{ status: number; body: any }> => {
   const response = await fetch(`${env.url}${route}`, {
     method,
+    signal,
     headers: {
       authorization: `Bearer ${env.token}`,
       "content-type": "application/json",

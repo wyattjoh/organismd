@@ -18,7 +18,7 @@ workerd's cluster mode (`Config.cluster`, behind `--experimental`) stores Durabl
 ## Consequences
 
 - workerd reads its config only at startup, so every Commit is a Roll: a new Node beside the old one, then SIGTERM to the old Node, which hands its objects over. This revisits [ADR 0004](0004-commit-via-celld-deploy.md).
-- A Node killed without SIGTERM leaves its objects unavailable until its 20-second lease expires.
+- A Node killed without SIGTERM leaves its objects, including existing Workflow instances, unavailable until its 20-second ownership lease expires. The replacement Node's `/ready` says it can serve; it does not say that actors owned by the old Node are reachable. The Workflow Stack test verifies recovery within a single budget from SIGKILL by reading the original instance's status before sending its pending event once. This does not promise immediate actor availability or make retrying event writes safe.
 - organismd builds what workerd lacks: an R2 service over the App's Prefix, D1 migrations ([ADR 0020](0020-d1-migrations-at-commit.md)), and Node status in place of celld's `/state`. Open-source workerd enforces no CPU or memory limits, so those come from the host.
 - workerd is not a hardened sandbox; the Landlock sandbox ([ADR 0011](0011-landlock-node-sandbox-and-public-endpoint.md)) stays.
 - Containers are dropped. workerd documents its Docker support as for local development only.
