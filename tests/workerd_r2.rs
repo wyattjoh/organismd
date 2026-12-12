@@ -2,17 +2,21 @@
 
 mod harness;
 
+use std::{thread, time::Duration};
+
 use age::secrecy::ExposeSecret as _;
-use harness::{DaemonConfig, Harness, only_worker, try_http_get};
+use harness::{DaemonConfig, Harness, only_worker, try_http_get, wait_until};
 use serde_json::json;
 
 #[test]
 fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
     let harness = Harness::start();
     let store = harness.bucket();
+    let proxy = harness.proxy();
     let daemon = harness.daemon_with(
         &store,
         DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
             storage_credentials: Some(json!({"mode": "prefix", "backend": "seaweedfs"})),
             secrets_identity: Some(
                 age::x25519::Identity::generate()
@@ -54,8 +58,11 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
                     let unsatisfiable = false;
                     try { await bucket.get(key, {range: {offset:99}}); }
                     catch (error) { unsatisfiable = error.message.endsWith('(10039)'); }
+                    const source = await bucket.get(key, {range: {offset:2, length:3}});
+                    const copy = await bucket.put('stream-copy', source.body);
                     const match = await bucket.put(key, 'updated', {onlyIf: {etagMatches: head.etag}});
                     return Response.json({
+                        copySize: copy.size, copy: await (await bucket.get('stream-copy')).text(),
                         overwritten, size: ranged.size, range: ranged.range, text: await ranged.text(),
                         suffix: await suffix.text(), fromHeader: await fromHeader.text(),
                         invalidHeader: await invalidHeader.text(), sameSecond: await sameSecond.text(), unsatisfiable,
@@ -83,6 +90,10 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
                         let tooMany = false;
                         try { await bucket.delete(Array(1001).fill('page/z')); } catch { tooMany = true; }
                         const intact = (await bucket.head('page/z')) !== null;
+                        const long = Array.from({length:1000}, (_, i) => `${i}/${'"'.repeat(200)}/${'"'.repeat(200)}/${'"'.repeat(200)}`);
+                        await bucket.put(long[0], 'delete me');
+                        await bucket.delete(long);
+                        const fullBatch = (await bucket.get(long[0])) === null;
                         await bucket.delete(['page/a & 雪', 'page/deep/b', 'absent']);
                         await bucket.delete('page/z');
                         return Response.json({
@@ -90,7 +101,7 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
                             truncated:first.truncated, rest:rest.objects.map(o => o.key), prefixes:rest.delimitedPrefixes,
                             after: after.objects.map(o => [o.key, o.httpMetadata === undefined, o.customMetadata === undefined]),
                             remaining: (await bucket.list({prefix:'page/'})).objects.length,
-                            other: (await env.OTHER.head('page/c')) !== null, tooMany, intact,
+                            other: (await env.OTHER.head('page/c')) !== null, tooMany, intact, fullBatch,
                         });
                     } catch (error) { return new Response(String(error.stack), {status: 500}); }
                 }
@@ -122,6 +133,28 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
                             range: await ranged.text(),
                         });
                     } catch (error) { return new Response(String(error.stack), {status: 500}); }
+                }
+                if (path === '/write-race') {
+                    await env.PHOTOS.put('condition-race', new URL(request.url).searchParams.get('value'));
+                    return new Response('written');
+                }
+                if (path === '/read-race') {
+                    try {
+                        const result = await env.PHOTOS.get('condition-race', {range:{offset:1,length:2}, onlyIf:{etagMatches:'*'}});
+                        return new Response('body' in result ? await result.text() : 'false precondition');
+                    } catch (error) { return new Response(String(error.stack), {status:500}); }
+                }
+                if (path === '/complete-race') {
+                    try {
+                        const upload = await env.PHOTOS.createMultipartUpload('complete-race', {customMetadata:{revision:'original'}});
+                        const part = await upload.uploadPart(1, 'hello');
+                        const object = await upload.complete([part]);
+                        return Response.json([object.size, object.customMetadata.revision]);
+                    } catch (error) { return new Response(String(error.stack), {status:500}); }
+                }
+                if (path === '/delete-race') {
+                    await env.PHOTOS.delete('complete-race');
+                    return new Response('deleted');
                 }
                 if (path === '/path-shapes') {
                     try {
@@ -173,6 +206,46 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
         ["shop/buckets/photos/raw/雪 ?#%+name"]
     );
     let address = format!("127.0.0.1:{}", app["port"]);
+    let read = |path| {
+        try_http_get(&address, &address, path, Some(Duration::from_secs(15)))
+            .unwrap_or_else(|error| panic!("{error}\n{}", daemon.logs()))
+    };
+    assert_eq!(read("/write-race?value=aaaa").status, 200);
+    proxy.hold_first_response_matching(&format!(
+        "HEAD /{}/shop/buckets/photos/condition-race",
+        store.name
+    ));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| read("/read-race"));
+        wait_until("conditional HEAD response", Duration::from_secs(5), || {
+            proxy.holding_response().then_some(())
+        });
+        let overwrite = read("/write-race?value=bbbb");
+        proxy.forward_held_response();
+        assert_eq!(overwrite.status, 200);
+        let result = pending.join().unwrap();
+        assert_eq!((result.status, result.body.as_str()), (200, "bb"));
+    });
+    proxy.hold_first_response_matching(&format!(
+        "POST /{}/shop/buckets/photos/complete-race?uploadId=",
+        store.name
+    ));
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| read("/complete-race"));
+        wait_until(
+            "successful CompleteMultipartUpload response",
+            Duration::from_secs(5),
+            || proxy.holding_response().then_some(()),
+        );
+        let deletion = read("/delete-race");
+        proxy.forward_held_response();
+        assert_eq!(deletion.status, 200);
+        let result = pending.join().unwrap();
+        assert_eq!(
+            (result.status, result.body.as_str()),
+            (200, r#"[5,"original"]"#)
+        );
+    });
     let response = try_http_get(
         &address,
         &address,
@@ -198,6 +271,7 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
         options,
         json!({
             "overwritten": null, "size": 10, "range": {"offset": 2, "length": 3}, "text": "cde",
+        "copySize": 3, "copy": "cde",
             "suffix": "ij", "fromHeader": "defghij", "invalidHeader": "abcdefghij",
             "sameSecond": "abcdefghij", "unsatisfiable": true, "condition": true,
             "metadata": {"Mixed-Case": "雪", "key with spaces": "works"},
@@ -219,7 +293,7 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
         json!({
             "first": [["page/a & 雪", "雪", "text/plain", true]], "truncated": true,
             "rest": ["page/z"], "prefixes": ["page/deep/"], "after": [["page/z", true, true]],
-            "remaining": 0, "other": true, "tooMany": true, "intact": true,
+            "remaining": 0, "other": true, "tooMany": true, "intact": true, "fullBatch": true,
         })
     );
     let response = try_http_get(
@@ -237,4 +311,7 @@ fn committed_r2_binding_reads_and_writes_raw_keys_under_its_bucket() {
             "version": true, "metadata": {"Folder":"archive"}, "contentEncoding": "gzip", "range":"aatail",
         })
     );
+    wait_until("multipart receipt cleanup", Duration::from_secs(5), || {
+        store.keys("shop/r2-multipart").is_empty().then_some(())
+    });
 }

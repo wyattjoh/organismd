@@ -44,7 +44,8 @@ async function hmac(secret, value) {
 
 // No request-controlled authority, redirects, or inherited headers. The Config
 // also routes every outbound fetch from this Worker to the one ExternalServer.
-async function s3(env, method, key, params = {}, headers = new Headers(), body = null) {
+async function s3(env, method, key, params = {}, attributes, body = null) {
+  const headers = new Headers(attributes);
   const path = `/${awsEncode(env.BUCKET)}${key === null ? "" : `/${awsPath(key)}`}`;
   const query = Object.entries(params)
     .map(([k, v]) => [awsEncode(k), awsEncode(String(v))])
@@ -125,8 +126,8 @@ function asciiJson(value) {
 }
 
 function writeMetadata(op) {
-  // Multipart is not uploaded until S3 commits it; use that version's Last-Modified.
-  const uploaded = op.method === "put" ? Date.now() : undefined;
+  // Multipart is not uploaded until S3 commits it; null selects Last-Modified on reads.
+  const uploaded = op.method === "put" ? Date.now() : null;
   const envelope = {
     version: crypto.randomUUID(),
     uploaded,
@@ -181,7 +182,8 @@ async function readOperation(request) {
   if (
     !Number.isSafeInteger(size) ||
     size < 1 ||
-    size > 1024 * 1024 ||
+    // 1,000 keys of up to 1 KiB can exceed 1 MiB when escaped as protocol JSON.
+    size > 8 * 1024 * 1024 ||
     !Number.isSafeInteger(total) ||
     size > total ||
     !request.body
@@ -224,11 +226,21 @@ function streamWithPrefix(prefix, reader) {
   });
 }
 
-function framed(metadata, body) {
+function framed(metadata, response, ctx) {
   const bytes = encoder.encode(JSON.stringify(metadata));
-  return new Response(body ? streamWithPrefix(bytes, body.getReader()) : bytes, {
-    headers: { [metadataSize]: String(bytes.length) },
-  });
+  if (bytes.length > 1024 * 1024) throw new Error();
+  const headers = { [metadataSize]: String(bytes.length) };
+  if (!response?.body) return new Response(bytes, { headers });
+  const body = streamWithPrefix(bytes, response.body.getReader());
+  const length = Number(response.headers.get("content-length") ?? NaN);
+  if (!Number.isSafeInteger(length) || length < 0 || !Number.isSafeInteger(length + bytes.length)) {
+    return new Response(body, { headers });
+  }
+  // A fixed wire length lets workerd preserve the length of R2ObjectBody.body,
+  // including when it is handed directly to another R2.put or uploadPart.
+  const stream = new FixedLengthStream(bytes.length + length);
+  ctx.waitUntil(body.pipeTo(stream.writable).catch(() => {}));
+  return new Response(stream.readable, { headers });
 }
 
 function rangeHeader(op) {
@@ -311,7 +323,7 @@ const element = (xml, tag) => {
   return value === undefined ? undefined : unescapeXml(value);
 };
 
-async function xmlResponse(response, rootTag) {
+async function readLimited(response, limit) {
   const reader = response.body?.getReader();
   if (!reader) throw new Error();
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -321,13 +333,17 @@ async function xmlResponse(response, rootTag) {
     const { done, value } = await reader.read();
     if (done) break;
     length += value.length;
-    if (length > 2 * 1024 * 1024) {
+    if (length > limit) {
       await reader.cancel();
       throw new Error();
     }
     xml += decoder.decode(value, { stream: true });
   }
-  xml += decoder.decode();
+  return xml + decoder.decode();
+}
+
+async function xmlResponse(response, rootTag) {
+  const xml = await readLimited(response, 2 * 1024 * 1024);
   if (!new RegExp(`<${rootTag}(?:[ >])`).test(xml) || /<Error(?:[ >])/.test(xml)) throw new Error();
   return xml;
 }
@@ -385,10 +401,15 @@ async function deleteObjects(env, root, op) {
     return new Response(null, { status: 204 });
   }
   if (op.objects.length > 1000) throw new InvalidRequest();
-  if (op.objects.length) {
-    const entries = op.objects.map(
-      (key) => `<Object><Key>${escapeXml(objectKey(root, key))}</Key></Object>`,
-    );
+  await deleteKeys(
+    env,
+    op.objects.map((key) => objectKey(root, key)),
+  );
+  return new Response(null, { status: 204 });
+}
+
+async function deleteKeys(env, keys) {
+  const send = async (entries) => {
     const body = encoder.encode(
       `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${entries.join("")}<Quiet>true</Quiet></Delete>`,
     );
@@ -398,23 +419,102 @@ async function deleteObjects(env, root, op) {
       "content-md5": btoa(String.fromCharCode(...new Uint8Array(md5))),
     });
     const response = await s3(env, "POST", null, { delete: "" }, headers, body);
-    if (!response.ok) return objectError(response);
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error();
+    }
     await xmlResponse(response, "DeleteResult");
+  };
+  let entries = [];
+  let bytes = 0;
+  for (const key of keys) {
+    const entry = `<Object><Key>${escapeXml(key)}</Key></Object>`;
+    const size = encoder.encode(entry).length;
+    if (entries.length >= 1000 || bytes + size > 512 * 1024) {
+      await send(entries);
+      entries = [];
+      bytes = 0;
+    }
+    entries.push(entry);
+    bytes += size;
   }
-  return new Response(null, { status: 204 });
+  if (entries.length) await send(entries);
 }
 
-async function multipart(env, key, op, length, body) {
+// CompleteMultipartUpload returns an ETag, not the object size or metadata.
+// Store receipts outside logical buckets, with the upload in the same App's
+// Prefix. Rebuilding from a HEAD on the latest key loses races with writes
+// and deletes. Receipts survive Instance restarts and storage-key rotation.
+const receiptHash = async (value) =>
+  hex(await crypto.subtle.digest("SHA-256", encoder.encode(value)));
+const receiptRoot = async (env, key, uploadId) =>
+  `${env.APP}/r2-multipart/${await receiptHash(JSON.stringify([key, uploadId]))}/`;
+const partReceipt = async (root, part, etag) => `${root}${part}-${await receiptHash(etag)}`;
+
+async function storeReceipt(env, key, value) {
+  const response = await s3(
+    env,
+    "PUT",
+    key,
+    {},
+    new Headers({ "content-type": "application/json" }),
+    encoder.encode(JSON.stringify(value)),
+  );
+  await response.body?.cancel();
+  if (!response.ok) throw new Error();
+}
+
+async function readReceipt(env, key) {
+  const response = await s3(env, "GET", key);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error();
+  }
+  return JSON.parse(await readLimited(response, 64 * 1024));
+}
+
+async function cleanupReceipts(env, prefix) {
+  // Re-list the first page instead of using a cursor into keys we just removed.
+  // Cleanup is best-effort; any remaining receipts are confined to the App Prefix.
+  for (let page = 0; page < 16; page++) {
+    const response = await s3(env, "GET", null, { "list-type": 2, "max-keys": 1000, prefix });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return;
+    }
+    const xml = await xmlResponse(response, "ListBucketResult");
+    const keys = elements(xml, "Contents").map((entry) => element(entry, "Key"));
+    if (keys.some((key) => !key?.startsWith(prefix))) return;
+    await deleteKeys(env, keys);
+    if (element(xml, "IsTruncated") !== "true") return;
+  }
+}
+
+async function multipart(env, key, op, length, body, ctx) {
   if (op.method === "createMultipartUpload") {
-    const response = await s3(env, "POST", key, { uploads: "" }, writeMetadata(op));
+    const metadata = writeMetadata(op);
+    const response = await s3(env, "POST", key, { uploads: "" }, metadata);
     if (!response.ok) return objectError(response);
     const xml = await xmlResponse(response, "InitiateMultipartUploadResult");
     const uploadId = element(xml, "UploadId");
     if (!uploadId) throw new Error();
+    try {
+      const root = await receiptRoot(env, key, uploadId);
+      await storeReceipt(env, `${root}metadata`, objectMetadata(op.object, metadata));
+    } catch (error) {
+      ctx.waitUntil(
+        s3(env, "DELETE", key, { uploadId })
+          .then((response) => response.body?.cancel())
+          .catch(() => {}),
+      );
+      throw error;
+    }
     return Response.json({ uploadId });
   }
-  if (!op.uploadId) throw new InvalidRequest();
+  if (typeof op.uploadId !== "string" || !op.uploadId || op.uploadId.length > 4096)
+    throw new InvalidRequest();
   const query = { uploadId: op.uploadId };
+  const root = await receiptRoot(env, key, op.uploadId);
   if (op.method === "uploadPart") {
     if (!Number.isInteger(op.partNumber) || op.partNumber < 1 || op.partNumber > 10_000) {
       throw new InvalidRequest();
@@ -428,12 +528,16 @@ async function multipart(env, key, op, length, body) {
       body,
     );
     if (!response.ok) return objectError(response);
-    return Response.json({ etag: bareEtag(response.headers.get("etag")) });
+    const etag = bareEtag(response.headers.get("etag"));
+    if (!etag) throw new Error();
+    await storeReceipt(env, await partReceipt(root, op.partNumber, etag), length);
+    return Response.json({ etag });
   }
   if (op.method === "abortMultipartUpload") {
     const response = await s3(env, "DELETE", key, query);
     if (!response.ok && response.status !== 404) return objectError(response);
     await response.body?.cancel();
+    ctx.waitUntil(cleanupReceipts(env, root).catch(() => {}));
     return new Response(null, { status: 204 });
   }
   if (!op.parts?.length || op.parts.length > 10_000) throw new InvalidRequest();
@@ -443,13 +547,31 @@ async function multipart(env, key, op, length, body) {
       !Number.isInteger(part) ||
       part < 1 ||
       part > 10_000 ||
+      typeof etag !== "string" ||
       !etag ||
+      etag.length > 256 ||
       parts[index - 1]?.part === part
     ) {
       throw new InvalidRequest();
     }
     return `<Part><PartNumber>${part}</PartNumber><ETag>${escapeXml(quoteEtag(bareEtag(etag)))}</ETag></Part>`;
   });
+  const metadata = await readReceipt(env, `${root}metadata`);
+  let size = 0;
+  for (let i = 0; i < parts.length; i += 16) {
+    const lengths = await Promise.all(
+      parts
+        .slice(i, i + 16)
+        .map(async ({ part, etag }) =>
+          readReceipt(env, await partReceipt(root, part, bareEtag(etag))),
+        ),
+    );
+    for (const length of lengths) {
+      if (!Number.isSafeInteger(length) || length < 0) throw new Error();
+      size += length;
+    }
+  }
+  if (!Number.isSafeInteger(size)) throw new Error();
   const request = encoder.encode(
     `<CompleteMultipartUpload>${entries.join("")}</CompleteMultipartUpload>`,
   );
@@ -465,18 +587,12 @@ async function multipart(env, key, op, length, body) {
   const xml = await xmlResponse(response, "CompleteMultipartUploadResult");
   const etag = element(xml, "ETag");
   if (!etag) throw new Error();
-  const head = await s3(
-    env,
-    "HEAD",
-    key,
-    {},
-    new Headers({ "if-match": quoteEtag(bareEtag(etag)) }),
-  );
-  if (!head.ok) return objectError(head);
-  return Response.json(objectMetadata(op.object, head.headers));
+  ctx.waitUntil(cleanupReceipts(env, root).catch(() => {}));
+  const uploaded = Date.parse(response.headers.get("date")) || Date.now();
+  return Response.json({ ...metadata, etag: bareEtag(etag), uploaded, size });
 }
 
-async function dispatch(env, root, { op, length, body }) {
+async function dispatch(env, root, { op, length, body }, ctx) {
   if (
     !op ||
     op.version !== 1 ||
@@ -498,29 +614,32 @@ async function dispatch(env, root, { op, length, body }) {
       const headers = new Headers();
       const range = rangeHeader(op);
       if (range) headers.set("range", range);
-      let previous;
-      if (op.onlyIf && range) {
-        const head = await s3(env, "HEAD", key);
-        if (!head.ok) return objectError(head);
-        previous = objectMetadata(op.object, head.headers);
-        if (!meets(op.onlyIf, previous)) return precondition(previous);
-        headers.set("if-match", quoteEtag(previous.etag));
+      const checkFirst = op.onlyIf && range;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (checkFirst) {
+          // Evaluate the caller's condition before attempting an unsatisfiable range.
+          const head = await s3(env, "HEAD", key);
+          if (!head.ok) return objectError(head);
+          const previous = objectMetadata(op.object, head.headers);
+          if (!meets(op.onlyIf, previous)) return precondition(previous);
+          headers.set("if-match", quoteEtag(previous.etag));
+        }
+        const response = await s3(env, op.method === "head" ? "HEAD" : "GET", key, {}, headers);
+        if (response.status === 412 && checkFirst) {
+          await response.body?.cancel();
+          // Our exact ETag guard changed, not necessarily the caller's predicate.
+          continue;
+        }
+        if (!response.ok) return objectError(response);
+        const object = objectMetadata(op.object, response.headers);
+        if (op.onlyIf && !meets(op.onlyIf, object)) {
+          await response.body?.cancel();
+          delete object.range;
+          return precondition(object);
+        }
+        return framed(object, response, ctx);
       }
-      const response = await s3(env, op.method === "head" ? "HEAD" : "GET", key, {}, headers);
-      if (response.status === 412 && previous) {
-        await response.body?.cancel();
-        const head = await s3(env, "HEAD", key);
-        if (!head.ok) return objectError(head);
-        return precondition(objectMetadata(op.object, head.headers));
-      }
-      if (!response.ok) return objectError(response);
-      const object = objectMetadata(op.object, response.headers);
-      if (op.onlyIf && !meets(op.onlyIf, object)) {
-        await response.body?.cancel();
-        delete object.range;
-        return precondition(object);
-      }
-      return framed(object, response.body);
+      return r2Error(503, 10001, "The object changed during the read");
     }
     case "put": {
       const headers = writeMetadata(op);
@@ -544,7 +663,13 @@ async function dispatch(env, root, { op, length, body }) {
       const response = await s3(env, "PUT", key, {}, headers, body);
       if (op.onlyIf && (response.status === 412 || response.status === 409)) {
         await response.body?.cancel();
-        return precondition();
+        const head = await s3(env, "HEAD", key);
+        if (!head.ok && head.status !== 404) return objectError(head);
+        const latest = head.ok ? objectMetadata(op.object, head.headers) : null;
+        // We cannot replay a consumed streaming PUT. Do not claim onlyIf was
+        // false if just our internal concurrency guard failed.
+        if (!meets(op.onlyIf, latest)) return precondition();
+        return r2Error(503, 10001, "The object changed during the write");
       }
       if (!response.ok) return objectError(response);
       headers.set("etag", response.headers.get("etag") ?? "");
@@ -554,7 +679,7 @@ async function dispatch(env, root, { op, length, body }) {
     case "uploadPart":
     case "completeMultipartUpload":
     case "abortMultipartUpload":
-      return multipart(env, key, op, length, body);
+      return multipart(env, key, op, length, body, ctx);
     default:
       throw new InvalidRequest();
   }
@@ -572,6 +697,7 @@ async function objectError(response) {
  */
 export default {
   async fetch(request, env, ctx) {
+    let operation;
     try {
       const bucket = ctx.props?.bucket_name;
       if (
@@ -584,9 +710,12 @@ export default {
       ) {
         throw new InvalidRequest();
       }
-      const operation = await readOperation(request);
-      return await dispatch(env, `${env.APP}/buckets/${bucket}/`, operation);
+      operation = await readOperation(request);
+      return await dispatch(env, `${env.APP}/buckets/${bucket}/`, operation, ctx);
     } catch (error) {
+      if (operation?.body && !operation.body.locked) {
+        await operation.body.pipeTo(new WritableStream()).catch(() => {});
+      }
       // Never surface a store URL, Authorization header, body, or exception.
       return error instanceof InvalidRequest || error instanceof SyntaxError
         ? r2Error(400, 10001, "Invalid or unsupported R2 request")

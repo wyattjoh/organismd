@@ -19,7 +19,8 @@ Objects live at `<app>/buckets/<bucket_name>/<key>`, with the key unencoded. `ht
 
 ## Consequences
 
-- R2 maps onto S3 almost one-to-one and streams. Multipart uploads live in the store, so they survive a Roll, which they didn't under celld.
+- R2 maps onto S3 almost one-to-one and streams. Multipart uploads live in the store, so they survive a Roll, which they didn't under celld. The proxy keeps upload metadata and part lengths under `<app>/r2-multipart/`, separate from the logical buckets. S3's CompleteMultipartUpload returns an ETag but not the object's size or metadata; reading the current key after completion could describe a concurrent overwrite or find a concurrent delete. The proxy uses the upload's receipts instead, then removes them on completion or abort on a best-effort basis. App deletion removes the whole Prefix, including any receipts left by interrupted cleanup.
+- Reject key spellings the URL parser or store would silently map to another key (dot segments, leading and repeated slashes), rather than folding them or storing percent-encoded substitutes.
 - Rotating an App's storage key Rolls the App, as ADR 0015's rotation already does.
 - The import phase converts celld's `<app>/r2/` objects into the new layout: copy, verify, then delete the old ones. The new root is separate, so the conversion can be rerun after a crash.
 - `customMetadata` shares the store's user-metadata cap (2 KiB on AWS S3) with the envelope's other fields.
