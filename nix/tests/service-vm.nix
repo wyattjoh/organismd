@@ -10,6 +10,8 @@ pkgs.testers.runNixOSTest {
     # Test infrastructure only: the module must never replace the host kernel.
     boot.kernelPackages = pkgs.linuxPackages_latest;
     boot.kernelParams = [ "lsm=landlock,lockdown,yama,integrity,apparmor,bpf" ];
+    # Override the NixOS test default (2): allow leaf OOM kills but panic on global OOM.
+    boot.kernel.sysctl."vm.panic_on_oom" = 1;
     virtualisation.memorySize = 6144;
     virtualisation.cores = 4;
     virtualisation.diskSize = 8192;
@@ -171,6 +173,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("workerd Instance hits its delegated memory Ceiling and restarts after OOM"):
         assert api("GET", "/status")["limits"]["mode"] == "cgroup"
+        assert machine.succeed("cat /proc/sys/vm/panic_on_oom").strip() == "1"
         ceiling = 256
         app_path = "/apps/oom-probe"
         # One explicit reservation leaves a 256 MiB automatic share for the probe.
@@ -211,7 +214,9 @@ pkgs.testers.runNixOSTest {
             assert membership.rsplit("/", 1)[0] == unit, membership
             assert membership != unit + "/organismd", membership
             leaf = "/sys/fs/cgroup" + membership
-            assert int(machine.succeed("cat " + shlex.quote(leaf + "/memory.max"))) == limit * 1024 * 1024
+            actual = int(machine.succeed("cat " + shlex.quote(leaf + "/memory.max")))
+            assert actual == limit * 1024 * 1024, (pid, leaf, actual, limit)
+            print(f"Ceiling: pid={pid} leaf={leaf} memory.max={actual}")
             return leaf
 
         def oom_kills():
@@ -247,6 +252,7 @@ pkgs.testers.runNixOSTest {
             assert node["generation"] == 2 and node["memoryMb"] == ceiling, node
             assert before["roll"]["overcommitMb"] == pinned, before
             assert memory_leaf(node["pid"]) != memory_leaf(old_pid, pinned) == old_leaf
+            print(f"Roll: predecessor={old_pid} candidate={node['pid']} overcommitMb={before['roll']['overcommitMb']}")
         finally:
             machine.execute("kill -CONT " + str(old_pid))
         machine.wait_until_succeeds("test ! -e /proc/" + str(old_pid) + " && jq -e '.version' /run/oom-probe-roll", timeout=20)
@@ -261,7 +267,10 @@ pkgs.testers.runNixOSTest {
         assert down["backoff"]["delayMs"] == 1000, down
         machine.succeed("grep -qx 'oom allocator touched pages' /run/oom-probe-response")
         assert down["cgroup"]["oomKills"] == 1, down
-        assert oom_kills() == kills_before + 1
+        kills_after = oom_kills()
+        assert kills_after == kills_before + 1, (kills_before, kills_after)
+        print(f"OOM: pid={down['pid']} exitReason={down['exitReason']} delayMs={down['backoff']['delayMs']} "
+              f"leaf oom_kill={down['cgroup']['oomKills']} service oom_kill={kills_before}->{kills_after}")
         machine.succeed("journalctl -u organism.service --no-pager | grep -F " +
                         shlex.quote("workerd Instance " + str(node["pid"]) + " exited (reason: oom)"))
         machine.succeed("test ! -e /proc/" + str(node["pid"]))
@@ -272,7 +281,10 @@ pkgs.testers.runNixOSTest {
         assert replacement["restarts"] == node["restarts"] + 1, replacement
         memory_leaf(replacement["pid"])
         assert machine.succeed("systemctl show -p MainPID --value organism.service").strip() == parent_pid
-        assert machine.succeed("curl --fail --silent --max-time 5 http://127.0.0.1:" + str(after["port"])) == "oom probe ready"
+        response = machine.succeed("curl --fail --silent --max-time 5 http://127.0.0.1:" + str(after["port"]))
+        assert response == "oom probe ready", response
+        print(f"Recovered: pid={replacement['pid']} daemon={parent_pid} version={after['version']} "
+              f"generation={replacement['generation']} restarts={replacement['restarts']} response={response}")
         api("DELETE", app_path, expected=204)
         api("DELETE", "/apps/reserved", expected=204)
   ''
