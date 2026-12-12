@@ -190,19 +190,6 @@ pub fn workflow_unique_key(name: &str) -> String {
     format!("miniflare-workflows-{name}")
 }
 
-/// Refuses duplicate Workflow names across all Workers in one App.
-pub fn validate_workflow_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
-    let mut seen = BTreeSet::new();
-    for name in names {
-        if !seen.insert(name) {
-            return Err(format!(
-                "Workflow name {name:?} is declared more than once in the App"
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,7 +423,5 @@ mod tests {
                 .unwrap_err()
                 .contains("reserved prefix")
         );
-        assert!(validate_workflow_names(["orders", "audit"]).is_ok());
-        assert!(validate_workflow_names(["orders", "orders"]).is_err());
     }
 }

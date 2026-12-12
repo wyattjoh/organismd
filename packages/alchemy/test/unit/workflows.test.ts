@@ -214,26 +214,22 @@ describe("the sweep over Workflows", () => {
     expect(refusal).toContain("Workflow Orders is hosted by Workers Api and Billing");
   });
 
-  test("refuses one Workflow bound twice in a Worker, naming both bindings", async () => {
-    const { refusal } = await sweep([worker("Api"), workflow("Orders")], {
-      Api: [
-        workflowRow("Orders"),
-        {
-          sid: "Again",
-          data: {
-            bindings: [
-              {
-                type: "workflow",
-                name: "Again",
-                workflowName: "api-orders-1234abcd",
-                className: "Orders",
-              },
-            ],
-          },
-        },
-      ],
-    });
-    expect(refusal).toContain("Workflow api-orders-1234abcd is bound twice, as Orders and Again");
+  test("allows aliases of one Workflow but refuses conflicting classes, naming both bindings", async () => {
+    for (const className of ["Orders", "OtherOrders"]) {
+      const { refusal } = await sweep([worker("Api"), workflow("Orders")], {
+        Api: [
+          workflowRow("Orders"),
+          workflowRow("Again", { workflowName: "api-orders-1234abcd", className }),
+        ],
+      });
+      if (className === "Orders") {
+        expect(refusal).toBeUndefined();
+      } else {
+        expect(refusal).toContain(
+          "Workflow api-orders-1234abcd has conflicting classes in bindings Orders and Again",
+        );
+      }
+    }
   });
 
   test("words the refusal of a Workflow found with Workflow.lookup", async () => {

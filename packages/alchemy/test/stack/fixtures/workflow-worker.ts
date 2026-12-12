@@ -31,6 +31,10 @@ export default {
       if (url.pathname === "/marked") {
         return new Response(`marked ${(await env.MARKS.get(id)) ?? 0}`);
       }
+      if (url.pathname === "/alias") {
+        const instance = await env.FLOW_ALIAS.get(id);
+        return Response.json({ id: instance.id, status: await instance.status() });
+      }
       const instance = await env.FLOW.get(id);
       switch (url.pathname) {
         case "/pause":

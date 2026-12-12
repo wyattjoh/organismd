@@ -464,7 +464,12 @@ fn encode_config(
             }
         }
         if !workflows.is_empty() {
-            write_workflows_engine(&mut target, workflows)?;
+            let definitions = bundle_plan
+                .workflows
+                .iter()
+                .filter(|definition| definition.script == worker.script)
+                .collect::<Vec<_>>();
+            write_workflows_engine(&mut target, &definitions);
         }
         if !owned_objects.is_empty() {
             target
@@ -613,12 +618,20 @@ const QUEUES_SERVICE: &str = "__organism-queues";
 const WORKFLOWS_SERVICE: &str = "__organism-workflows";
 const CRON_SERVICE: &str = "__organism-cron";
 
+#[derive(PartialEq)]
+struct WorkflowDefinition<'a> {
+    name: &'a str,
+    script: &'a str,
+    class_name: &'a str,
+    settings: Value,
+}
+
 struct AppBundlePlan<'a> {
     has_kv: bool,
     has_d1: bool,
     has_queues: bool,
     queue_consumers: Vec<(&'a str, &'a Value)>,
-    workflows: Vec<(&'a str, &'a Value)>,
+    workflows: Vec<WorkflowDefinition<'a>>,
     crons: BTreeMap<String, Vec<String>>,
     preserve_non_retryable_workflows: bool,
 }
@@ -634,7 +647,7 @@ impl<'a> AppBundlePlan<'a> {
             crons: BTreeMap::new(),
             preserve_non_retryable_workflows: false,
         };
-        let mut workflow_names = Vec::new();
+        let mut workflow_indexes = BTreeMap::<&str, usize>::new();
         let mut workflow_error_modes = BTreeSet::new();
         let mut consumer_queues = BTreeSet::new();
         for worker in workers {
@@ -690,12 +703,34 @@ impl<'a> AppBundlePlan<'a> {
                 if workflow.get("schedules").is_some() {
                     return Err("workflows: schedules is not supported".into());
                 }
-                let name = workflow
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "workflows[].name must be a string".to_string())?;
-                workflow_names.push(name.to_string());
-                plan.workflows.push((worker.script, workflow));
+                let name = workflow_name(workflow)?;
+                let definition = WorkflowDefinition {
+                    name,
+                    script: worker.script,
+                    class_name: workflow
+                        .get("class_name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "workflows[].class_name must be a string".to_string())?,
+                    settings: workflow_settings_entry(workflow),
+                };
+                if let Some(&index) = workflow_indexes.get(name) {
+                    let prior = &plan.workflows[index];
+                    if prior.script != definition.script {
+                        return Err(format!(
+                            "Workflow name {name:?} is declared more than once in the App, by Workers {:?} and {:?}",
+                            prior.script, definition.script
+                        ));
+                    }
+                    if *prior != definition {
+                        return Err(format!(
+                            "Workflow name {name:?} has conflicting definitions in Worker {:?}",
+                            worker.script
+                        ));
+                    }
+                } else {
+                    workflow_indexes.insert(name, plan.workflows.len());
+                    plan.workflows.push(definition);
+                }
             }
             let crons = array(
                 config.get("triggers").and_then(|value| value.get("crons")),
@@ -723,7 +758,6 @@ impl<'a> AppBundlePlan<'a> {
         }
         plan.preserve_non_retryable_workflows =
             workflow_error_modes.first().copied().unwrap_or(false);
-        crate::app_config::validate_workflow_names(workflow_names.iter().map(String::as_str))?;
         Ok(plan)
     }
 
@@ -841,28 +875,19 @@ fn workflow_binding(
 
 fn write_workflows_engine(
     worker: &mut crate::workerd_capnp::worker::Builder<'_>,
-    workflows: &[Value],
-) -> Result<(), String> {
+    workflows: &[&WorkflowDefinition<'_>],
+) {
     let mut engine = worker.reborrow().init_workflows_engine();
     let mut actor = engine.reborrow().init_actor_class();
     actor.set_name(WORKFLOWS_SERVICE);
     actor.set_entrypoint("Engine");
     let mut entries = engine.init_workflows(workflows.len() as u32);
-    for (index, item) in workflows.iter().enumerate() {
-        let class_name = item
-            .get("class_name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "workflows[].class_name must be a string".to_string())?;
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+    for (index, definition) in workflows.iter().enumerate() {
         let mut entry = entries.reborrow().get(index as u32);
-        entry.set_class_name(class_name);
-        entry.set_name(name);
-        workflow_binding(entry.init_binding_service(), name);
+        entry.set_class_name(definition.class_name);
+        entry.set_name(definition.name);
+        workflow_binding(entry.init_binding_service(), definition.name);
     }
-    Ok(())
 }
 
 fn write_kv_service(
@@ -1003,11 +1028,6 @@ fn write_app_bundled_services(
         at += 2;
     }
     if !plan.workflows.is_empty() {
-        let workflow_config = plan
-            .workflows
-            .iter()
-            .map(|(_, workflow)| (*workflow).clone())
-            .collect::<Vec<_>>();
         add_app_bundled_worker_service(
             services,
             at,
@@ -1018,20 +1038,19 @@ fn write_app_bundled_services(
             plan.workflows.len() + 1,
             plan.preserve_non_retryable_workflows,
             |bindings| {
-                for (index, (script, workflow)) in plan.workflows.iter().enumerate() {
-                    let name = workflow
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+                let mut settings = Map::new();
+                for (index, workflow) in plan.workflows.iter().enumerate() {
+                    let name = workflow.name;
                     let mut binding = bindings.reborrow().get(index as u32);
                     binding.set_name(format!("workflow:{name}"));
                     let mut namespace = binding.init_durable_object_namespace();
                     namespace.set_class_name(crate::app_config::workflow_unique_key(name));
-                    namespace.set_service_name(script);
+                    namespace.set_service_name(workflow.script);
+                    settings.insert(name.into(), workflow.settings.clone());
                 }
                 let mut definition = bindings.reborrow().get(plan.workflows.len() as u32);
                 definition.set_name("WORKFLOWS");
-                definition.set_json(workflow_settings(&workflow_config)?.to_string());
+                definition.set_json(Value::Object(settings).to_string());
                 Ok(())
             },
         )?;
@@ -1417,41 +1436,55 @@ fn queue_consumers(consumers: &[Value]) -> Result<Value, String> {
     Ok(Value::Object(result))
 }
 
-fn workflow_settings(workflows: &[Value]) -> Result<Value, String> {
-    let mut result = Map::new();
-    for item in workflows {
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "workflows[].name must be a string".to_string())?;
-        let mut chars = name.chars();
-        let valid = name.len() <= 64
-            && chars
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if !valid {
-            return Err(format!(
-                "Workflow name {name:?} must be 1-64 ASCII letters, numbers, underscores, or hyphens, starting with a letter, number, or underscore"
-            ));
-        }
-        let mut settings = Map::new();
-        if let Some(steps) = item.pointer("/limits/steps") {
-            settings.insert("steps".into(), steps.clone());
-        }
-        if let Some(retention) = item.get("default_retention") {
-            let mut converted = Map::new();
-            if let Some(value) = retention.get("success_retention") {
-                converted.insert("success".into(), value.clone());
-            }
-            if let Some(value) = retention.get("error_retention") {
-                converted.insert("error".into(), value.clone());
-            }
-            settings.insert("retention".into(), Value::Object(converted));
-        }
-        result.insert(name.into(), Value::Object(settings));
+fn workflow_name(item: &Value) -> Result<&str, String> {
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "workflows[].name must be a string".to_string())?;
+    let mut chars = name.chars();
+    if name.len() <= 64
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Ok(name)
+    } else {
+        Err(format!(
+            "Workflow name {name:?} must be 1-64 ASCII letters, numbers, underscores, or hyphens, starting with a letter, number, or underscore"
+        ))
     }
-    Ok(Value::Object(result))
+}
+
+fn workflow_settings_entry(item: &Value) -> Value {
+    let mut settings = Map::new();
+    if let Some(steps) = item.pointer("/limits/steps") {
+        settings.insert("steps".into(), steps.clone());
+    }
+    let mut retention = Map::new();
+    for (field, key) in [
+        ("success_retention", "success"),
+        ("error_retention", "error"),
+    ] {
+        if let Some(value) = item
+            .get("default_retention")
+            .and_then(|value| value.get(field))
+        {
+            retention.insert(key.into(), value.clone());
+        }
+    }
+    if !retention.is_empty() {
+        settings.insert("retention".into(), Value::Object(retention));
+    }
+    Value::Object(settings)
+}
+
+fn workflow_settings(workflows: &[Value]) -> Result<Value, String> {
+    workflows
+        .iter()
+        .map(|item| Ok((workflow_name(item)?.into(), workflow_settings_entry(item))))
+        .collect::<Result<Map<_, _>, _>>()
+        .map(Value::Object)
 }
 
 fn write_sockets(config: &mut crate::workerd_capnp::config::Builder<'_>, sockets: &SocketBindings) {
@@ -1857,6 +1890,8 @@ mod tests {
 
     #[test]
     fn bundled_services_are_app_wide_and_workflow_engines_are_initialized() {
+        use crate::workerd_capnp::worker::binding;
+
         let mut first = artifact();
         first.config.insert(
             "d1_databases".into(),
@@ -1865,7 +1900,10 @@ mod tests {
         first.config.insert("queues".into(), json!({"producers":[{"binding":"QUEUE_ONE","queue":"q1"}],"consumers":[{"queue":"q1","max_batch_size":8}]}));
         first.config.insert(
             "workflows".into(),
-            json!([{"binding":"FLOW_ONE","name":"flow-one","class_name":"FlowOne"}]),
+            json!([
+                {"binding":"FLOW_ONE","name":"flow-one","class_name":"FlowOne","limits":{"steps":10}},
+                {"binding":"FLOW_ALIAS","name":"flow-one","class_name":"FlowOne","script_name":"shop","limits":{"steps":10},"default_retention":{}}
+            ]),
         );
         first.config.insert(
             "compatibility_flags".into(),
@@ -1958,6 +1996,18 @@ mod tests {
             json!({"database":"DB_ONE"}),
             "Wrangler's local D1 fallback uses the binding when no ID is provided"
         );
+        for alias in ["FLOW_ONE", "FLOW_ALIAS"] {
+            let binding = worker
+                .get_bindings()
+                .unwrap()
+                .iter()
+                .find(|binding| binding.get_name().unwrap() == alias)
+                .unwrap();
+            assert!(matches!(
+                binding.which().unwrap(),
+                binding::Which::Wrapped(_)
+            ));
+        }
         let engine = worker.get_workflows_engine().unwrap();
         assert_eq!(engine.get_workflows().unwrap().len(), 1);
         assert_eq!(
@@ -2010,6 +2060,28 @@ mod tests {
             crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
             _ => panic!("expected bundled Workflows Worker"),
         };
+        let bindings = workflows.get_bindings().unwrap();
+        assert_eq!(bindings.len(), 3);
+        let namespace = bindings
+            .iter()
+            .find(|binding| binding.get_name().unwrap() == "workflow:flow-one")
+            .unwrap();
+        let binding::Which::DurableObjectNamespace(namespace) = namespace.which().unwrap() else {
+            panic!("expected the native Workflow namespace");
+        };
+        let namespace = namespace.unwrap();
+        assert_eq!(
+            namespace.get_class_name().unwrap(),
+            "miniflare-workflows-flow-one"
+        );
+        assert_eq!(namespace.get_service_name().unwrap(), "shop");
+        let binding::Which::Json(settings) = bindings.get(2).which().unwrap() else {
+            panic!("expected native Workflow settings");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(settings.unwrap().to_str().unwrap()).unwrap(),
+            json!({"flow-one":{"steps":10},"flow-two":{}})
+        );
         assert!(
             workflows
                 .get_compatibility_flags()
@@ -2124,7 +2196,7 @@ mod tests {
         let mut second = artifact();
         second.config.insert(
             "workflows".into(),
-            json!([{"binding":"ORDERS_V2","name":"orders","class_name":"OrderFlowV2"}]),
+            json!([{"binding":"ORDERS_V2","name":"orders","class_name":"OrderFlow"}]),
         );
         let workers = [
             WorkerInput {
@@ -2146,6 +2218,38 @@ mod tests {
             error.contains("Workflow name") && error.contains("declared more than once"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn refuses_conflicting_workflow_aliases_in_one_worker() {
+        let first = json!({"binding":"ORDERS","name":"orders","class_name":"OrderFlow"});
+        for (key, value) in [
+            ("class_name", json!("AnotherFlow")),
+            ("limits", json!({"steps":10})),
+            ("default_retention", json!({"error_retention":30})),
+        ] {
+            let mut alias = first.clone();
+            alias["binding"] = json!("ORDERS_ALIAS");
+            alias[key] = value;
+            let mut worker = artifact();
+            worker
+                .config
+                .insert("workflows".into(), json!([first, alias]));
+            let workers = [WorkerInput {
+                script: "shop",
+                artifact: &worker,
+            }];
+            let error = encode_app_config(&AppConfigInput {
+                workers: &workers,
+                assets_root: Path::new("/assets"),
+                secret_vars: &BTreeSet::new(),
+            })
+            .unwrap_err();
+            assert!(
+                error.contains("Workflow name \"orders\"") && error.contains("conflicting"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

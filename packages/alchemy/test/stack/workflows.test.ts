@@ -127,8 +127,11 @@ export default Cloudflare.Worker(
 describe("an ordinary Worker exporting a WorkflowEntrypoint", () => {
   const shop = stack({
     "alchemy.run.ts": stackSource({
-      preamble: `const marks = yield* Cloudflare.KV.Namespace("Marks");`,
-      workerProps: `env: { FLOW: Cloudflare.Workflow("Flow", { className: "Flow" }), MARKS: marks },`,
+      preamble: `
+        const marks = yield* Cloudflare.KV.Namespace("Marks");
+        const flow = Cloudflare.Workflow("Flow", { className: "Flow" });
+      `,
+      workerProps: `env: { FLOW: flow, FLOW_ALIAS: flow, MARKS: marks },`,
     }),
     "worker.ts": fixture("workflow-worker.ts"),
   });
@@ -152,6 +155,11 @@ describe("an ordinary Worker exporting a WorkflowEntrypoint", () => {
         status: "complete",
         output: { greeting: "hello kept, world", slept: true },
       });
+      expect(JSON.parse((await serve(shop.stage, "/alias?id=kept")).body)).toEqual({
+        id: "kept",
+        status: { status: "complete", output: { greeting: "hello kept, world", slept: true } },
+      });
+      expect(await marked(shop.stage, "kept", "marked 1")).toBe("marked 1");
 
       // A restart runs the instance again from its first step.
       expect((await serve(shop.stage, "/restart?id=kept")).body).toBe("restarted");

@@ -66,7 +66,7 @@ import { ignoredPropsWarning, planWarning } from "./warnings.ts";
 import { compileWorkerAccess, type LocalAccessResources } from "./worker-access.ts";
 import {
   crossWorkerWorkflowSweep,
-  duplicateWorkflowRefusal,
+  workflowAliasRefusal,
   WORKFLOW_TYPE,
   workflowHostingRefusal,
   workflowPropsRefusal,
@@ -911,7 +911,7 @@ const workerRefusal = Effect.fn(function* (
     selfUrlPropsRefusal(selfUrls, props as Cloudflare.WorkerProps) ??
     crossWorkerClassRefusal(stack, fqn) ??
     crossWorkerWorkflowSweep(stack, fqn) ??
-    duplicateWorkflowRefusal(stack, fqn) ??
+    workflowAliasRefusal(stack, fqn) ??
     serviceTargetRefusal(stack, fqn) ??
     refusalOf(rows, {
       script: typeof props.name === "string" ? props.name : undefined,

@@ -1,9 +1,7 @@
-// Workflows on an Organism. celld runs a Worker's Workflows inside
-// it, keeping each instance as a cell of a hidden per-script class in the
-// App's Prefix, so a Workflow is hosted by the Worker that declares it and is
-// nothing on its own: the Worker's Artifact carries it as a celld `workflows`
-// entry. What celld can't honor is refused at plan time, and removing a
-// Workflow warns, since its instances stay behind.
+// Workflows run in the Worker that declares them and keep their instances
+// in the App's Prefix. The Worker's Artifact carries one `workflows` entry
+// per binding; identical definitions can have multiple binding names.
+// Removing a Workflow warns, since its instances stay behind.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
@@ -24,12 +22,12 @@ import {
 export const WORKFLOW_TYPE: string = Cloudflare.WorkflowResource.Type;
 
 /**
- * Workflow props the pinned celld has no equivalent for.
+ * Workflow props the Organism provider does not support.
  */
 const UNSUPPORTED_WORKFLOW_PROPS = ["limits", "schedules", "jurisdiction"] as const;
 
 /**
- * celld's rule for a Workflow's name: 1 to 64 letters, digits, `-` and `_`,
+ * An Organism's rule for a Workflow's name: 1 to 64 letters, digits, `-` and `_`,
  * not starting with `-`.
  */
 export const isWorkflowName = (name: string) => /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/.test(name);
@@ -115,7 +113,7 @@ const listed = (items: readonly string[]) =>
 
 /**
  * Why the stack's Workflows can't be deployed, or `undefined` when they can:
- * celld runs a Workflow in the one Worker that declares it, so each needs
+ * An Organism runs a Workflow in the one Worker that declares it, so each needs
  * exactly one host, its `scriptName` or, for a pinned `workflowName`, the
  * Worker its binding data names. The hosts are named.
  */
@@ -140,13 +138,15 @@ export const workflowHostingRefusal = (stack: Declared) => {
 };
 
 /**
- * Why the Worker `fqn` can't bind its Workflows, or `undefined` when it
- * can: celld takes each Workflow name once per Worker, so one Workflow bound
- * under two names is refused, naming both. A name waiting on the plan is
- * known by the resource it waits on.
+ * Finds known class conflicts between a Worker's Workflow aliases. The daemon
+ * checks the complete, resolved definitions at Commit.
+ *
+ * @param stack - The declared Stack.
+ * @param fqn - The Worker whose bindings to check.
+ * @returns A refusal naming both bindings, or `undefined` if none conflict.
  */
-export const duplicateWorkflowRefusal = (stack: Declared, fqn: string) => {
-  const seen = new Map<string, string>();
+export const workflowAliasRefusal = (stack: Declared, fqn: string) => {
+  const seen = new Map<string, { binding: string; className: string }>();
   for (const item of declaredItemsOf(stack, fqn)) {
     if (item.type !== "workflow") {
       continue;
@@ -161,11 +161,16 @@ export const duplicateWorkflowRefusal = (stack: Declared, fqn: string) => {
               .sort()
               .join(", ")
           : "";
-    const other = key === "" ? undefined : seen.get(key);
-    if (other !== undefined && other !== item.name) {
-      return `Workflow ${key} is bound twice, as ${other} and ${item.name}; Organism currently supports one binding to each Workflow per Worker`;
+    const className = item.className ?? item.name;
+    if (key === "" || typeof className !== "string") {
+      continue;
     }
-    seen.set(key, item.name);
+    const identity = typeof name === "string" ? `name:${key}` : `resource:${key}`;
+    const other = seen.get(identity);
+    if (other !== undefined && other.binding !== item.name && other.className !== className) {
+      return `Workflow ${key} has conflicting classes in bindings ${other.binding} and ${item.name}`;
+    }
+    seen.set(identity, { binding: item.name, className });
   }
   return undefined;
 };
