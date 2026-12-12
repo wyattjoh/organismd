@@ -177,6 +177,8 @@ struct Entry {
     workerd: Option<Arc<WorkerdInstance>>,
     /// Reserved from unpublished slot selection through publication or reap.
     workerd_pending_port: Option<u16>,
+    /// Distinguishes a Commit Roll from an unpublished crash restore for Operator admission.
+    workerd_committing: bool,
     /// The App's Roll in progress, or the last one, should it have failed.
     roll: Option<Roll>,
     /// Why a restored App's Node could not start; retried with the crash
@@ -2098,6 +2100,7 @@ impl Entry {
             node: None,
             workerd: None,
             workerd_pending_port: None,
+            workerd_committing: false,
             roll: None,
             start_error: None,
             deletion: if record.deleting {

@@ -371,6 +371,79 @@ fn a_first_commit_migration_failure_keeps_the_version_and_reports_it() {
 }
 
 #[test]
+fn a_failed_handoff_refuses_migrations_and_restores_the_acknowledged_commit() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let databases = [("DB", "shop-db", None)];
+    let good = daemon.stage(d1_worker("v1", &databases, &[]));
+    let failing = daemon.stage(d1_worker("v2", &databases, &[CREATE_ITEMS]));
+    committed(&daemon, &[(&good, "shop")]);
+
+    // A stopped process cannot complete its SIGTERM handoff. The bounded
+    // drain kills it; reaping alone must not authorize the candidate's SQL.
+    let pid = app(&daemon)["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    harness::signal(pid, libc::SIGSTOP);
+    let (status, body) = commit(&daemon, &[(&failing, "shop")]);
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed to hand off"),
+        "{body}"
+    );
+    assert_eq!(app(&daemon)["workers"][0]["artifact"], good.as_str());
+    assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
+    assert_eq!(
+        daemon.request("GET", "/apps/shop/d1/shop-db/migrations", None),
+        (200, json!([]))
+    );
+}
+
+#[test]
+fn a_timed_out_ad_hoc_query_reaps_its_instance_before_returning() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            roll_timeout_seconds: Some(5),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let artifact = daemon.stage(d1_worker("v1", &[("DB", "shop-db", None)], &[]));
+    committed(&daemon, &[(&artifact, "shop")]);
+
+    let pid = app(&daemon)["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    harness::signal(pid, libc::SIGSTOP);
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/d1/shop-db/query",
+        Some(json!({"sql":"SELECT 1"})),
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("timed out"),
+        "{body}"
+    );
+    assert!(
+        !harness::process_alive(pid),
+        "the old Instance may still execute SQL"
+    );
+    wait_until(
+        "the acknowledged Instance to restart",
+        Duration::from_secs(15),
+        || {
+            let (status, _) = daemon.request("GET", "/apps/shop/d1/shop-db/migrations", None);
+            (status == 200).then_some(())
+        },
+    );
+}
+
+#[test]
 fn the_first_migration_error_survives_an_empty_disk_restore() {
     let harness = Harness::start();
     let bucket = harness.bucket();

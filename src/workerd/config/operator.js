@@ -15,10 +15,10 @@ export default {
     if (!database) return notFound();
     const [binding, table] = database;
     const fetcher = env[binding];
-    if (path[2] === 'query' && request.method === 'POST') {
-      return fetcher.fetch('http://d1/query', { method: 'POST', body: request.body });
+    if (path[2] === "query" && request.method === "POST") {
+      return fetcher.fetch("http://d1/query", { method: "POST", body: request.body });
     }
-    if (path[2] !== 'migrations' || request.method !== 'GET') return notFound();
+    if (path[2] !== "migrations" || request.method !== "GET") return notFound();
 
     const [check] = await query(fetcher, {
       sql: "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE",
@@ -34,17 +34,17 @@ export default {
 };
 
 function notFound() {
-  return Response.json({ error: 'D1 database is not bound by this Commit' }, { status: 404 });
+  return Response.json({ error: "D1 database is not bound by this Commit" }, { status: 404 });
 }
 
 async function query(fetcher, statement) {
-  const response = await fetcher.fetch('http://d1/query', {
-    method: 'POST',
+  const response = await fetcher.fetch("http://d1/query", {
+    method: "POST",
     body: JSON.stringify(statement),
   });
   const result = await response.json();
   if (!response.ok || !Array.isArray(result) || result[0]?.success !== true) {
-    throw new Error(result.error ?? 'D1 query failed');
+    throw new Error(result.error ?? "D1 query failed");
   }
   return result;
 }

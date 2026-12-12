@@ -14,7 +14,24 @@ use crate::artifact::Artifact;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::state::{self, Claim};
+use crate::supervisor::workerd_instance::WorkerdInstance;
 use crate::workerd::config::{ClassPlan, WorkerInput, preflight_class_update, restore_class_plan};
+
+struct CommitActivity<'a> {
+    supervisor: &'a Supervisor,
+    name: &'a str,
+    created: u64,
+}
+
+impl Drop for CommitActivity<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.supervisor.apps.lock().unwrap().get_mut(self.name)
+            && entry.created == self.created
+        {
+            entry.workerd_committing = false;
+        }
+    }
+}
 
 impl Supervisor {
     /// The caller owns the App's Roll lock. Keep the old generation and the
@@ -30,12 +47,18 @@ impl Supervisor {
         let (fallback, old, tracked) = self.live_entry(name, |entry| {
             self.refuse_while_closing()?;
             check_incarnation(name, created, entry.created)?;
+            entry.workerd_committing = true;
             Ok((
                 entry.record(),
                 entry.workerd.clone(),
                 self.workerd_tasks.subscribe(),
             ))
         })??;
+        let _activity = CommitActivity {
+            supervisor: self,
+            name,
+            created,
+        };
         let claimed = || state::check_for(claim, name, fallback.managed_by.as_ref());
         claimed().await?;
         self.finish_repair(name).await?;
@@ -61,6 +84,7 @@ impl Supervisor {
             false
         };
         let same_block = old.as_ref().is_some_and(|node| node.running());
+        let needs_handoff = same_block && !migrations.is_empty();
         self.reserve_exposure(name, &commit)?;
         let candidate_generation = next.generation;
         let mut acknowledged = false;
@@ -81,8 +105,7 @@ impl Supervisor {
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
                     if stop_first && let Some(old) = &old {
-                        old.retired.cancel();
-                        old.stop().await;
+                        retire_predecessor(old, needs_handoff).await?;
                         claimed().await?;
                         self.live_entry(name, |_| self.refuse_while_closing())??;
                     }
@@ -109,12 +132,10 @@ impl Supervisor {
                     Ok::<_, Error>(entry.operators.subscribe())
                 })??;
                 if !migrations.is_empty() {
-                    // Do not let the old code and the new schema coexist. The
-                    // candidate is ready but private; the old record stays
-                    // authoritative until migrations finish and the CAS lands.
-                    if let Some(old) = &old {
-                        old.retired.cancel();
-                        old.stop().await;
+                    // The candidate is ready but private. Keep the old record
+                    // authoritative and finish handoff before applying SQL.
+                    if !stop_first && let Some(old) = &old {
+                        retire_predecessor(old, needs_handoff).await?;
                     }
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
@@ -153,6 +174,9 @@ impl Supervisor {
             }
 
             acknowledged = true;
+            // A first Commit keeps its Config even on migration failure. A
+            // timeout may have left SQL running: don't publish that child.
+            let restart_first = record.migration_error.is_some();
             let installed = {
                 let mut apps = self.apps.lock().unwrap();
                 let entry = apps.get_mut(name).expect("Roll lock holds the App");
@@ -172,7 +196,7 @@ impl Supervisor {
                 entry.exposing = None;
                 entry.start_error = None;
                 entry.logs.set_scripts(deployed_scripts(&entry.deployed));
-                self.install_workerd(entry, &node)
+                !restart_first && self.install_workerd(entry, &node)
             };
             self.changed.notify_one();
             self.publish_services();
@@ -189,6 +213,11 @@ impl Supervisor {
             self.prune_workerd_secrets(&record).await;
             if !installed {
                 node.stop().await;
+                if let Some(failure) = &failed_migrations {
+                    let restored = self.start_committed_workerd(name, created, 0).await;
+                    self.supervise_workerd(name.to_owned(), created, restored.ok());
+                    return Err(Error::Internal(anyhow::anyhow!("{failure}")));
+                }
                 self.supervise_workerd(name.to_owned(), created, None);
                 return Err(Error::Conflict(format!("App {name} committed Version {}, but its Instance could not be published", candidate.version)));
             }
@@ -196,10 +225,7 @@ impl Supervisor {
             claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
                 "App {name} committed Version {}, but the Commit's Stack lease was lost before it finished: {why}", candidate.version
             )))?;
-            if let Some(failure) = &failed_migrations {
-                return Err(Error::Internal(anyhow::anyhow!("{failure}")));
-            }
-            Ok(Committed { version: candidate.version, artifact })
+            Ok(Committed { version: candidate.version, revoke_pending: false })
         }.await;
         if result.is_err() {
             let restart = self
@@ -268,6 +294,20 @@ impl Supervisor {
                 "organismd: could not remove App {name}'s retired generation {generation}: {error:#}"
             );
         }
+    }
+}
+
+async fn retire_predecessor(old: &WorkerdInstance, needs_handoff: bool) -> Result<(), Error> {
+    use anyhow::Context as _;
+    old.retired.cancel();
+    if needs_handoff {
+        old.finish_handoff()
+            .await
+            .context("old Instance failed to hand off before D1 migrations")
+            .map_err(Error::Internal)
+    } else {
+        old.stop().await;
+        Ok(())
     }
 }
 

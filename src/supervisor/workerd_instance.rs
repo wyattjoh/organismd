@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::anyhow;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -127,6 +128,17 @@ impl WorkerdInstance {
     pub(super) async fn stop(&self) {
         self.stop.cancel();
         self.exited().await;
+    }
+
+    /// Migrations need a successful handoff, not just a reaped predecessor.
+    pub(super) async fn finish_handoff(&self) -> anyhow::Result<()> {
+        self.stop().await;
+        match self.exit.borrow().as_ref() {
+            Some(Ok(status)) if status.success() => Ok(()),
+            Some(Err(error)) => Err(anyhow!("{error}")),
+            Some(Ok(status)) => Err(anyhow!("workerd exited with {status}")),
+            None => Err(anyhow!("workerd handoff was not acknowledged")),
+        }
     }
 
     pub(super) async fn exited(&self) {

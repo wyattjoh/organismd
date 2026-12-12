@@ -141,7 +141,7 @@ async fn query(
     )
     .await
     .context("migration timed out; its SQL may have run")?
-    .map_err(|error| anyhow!("{}", error.message()))?;
+    .map_err(|error| anyhow!("{}", error.into_error().message()))?;
     // workerd omits empty and comment-only statements from its results. A
     // migration consisting only of comments still records its tracking row.
     ensure!(

@@ -26,6 +26,21 @@ impl From<Error> for D1Error {
     }
 }
 
+pub(super) enum QueryError {
+    Reply(Error),
+    /// The request may have reached workerd, but no complete reply came back.
+    Unanswered(anyhow::Error),
+}
+
+impl QueryError {
+    pub(super) fn into_error(self) -> Error {
+        match self {
+            Self::Reply(error) => error,
+            Self::Unanswered(error) => Error::Internal(error),
+        }
+    }
+}
+
 pub(crate) struct Session {
     supervisor: Arc<Supervisor>,
     node: Arc<WorkerdInstance>,
@@ -45,11 +60,14 @@ impl Supervisor {
         reach_app(scope, name, entry.managed_by.as_ref())?;
         let entry = live_in(&apps, name)?;
         self.refuse_while_closing()?;
-        let roll = entry.roll_lock.clone().try_lock_owned().map_err(|_| {
+        let busy = || {
             Error::Conflict(format!(
                 "App {name} has a Roll or another exclusive operation in progress"
             ))
-        })?;
+        };
+        if entry.workerd_committing {
+            return Err(busy().into());
+        }
         let node = entry
             .workerd
             .clone()
@@ -57,6 +75,11 @@ impl Supervisor {
             .ok_or_else(|| {
                 D1Error::Unavailable(format!("App {name} has no running workerd Instance"))
             })?;
+        let roll = entry
+            .roll_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| busy())?;
         Ok(Session {
             supervisor: self.clone(),
             node,
@@ -80,6 +103,7 @@ impl Session {
     }
 
     async fn run(mut self, database: &str, body: Option<Bytes>) -> Result<Value, D1Error> {
+        let writes_sql = body.is_some();
         let request = match body {
             Some(body) => request(
                 &self.node.operator_path,
@@ -96,14 +120,33 @@ impl Session {
                 None,
             ),
         };
+        let deleting = async {
+            let _ = self.cancelled.wait_for(|cancelled| *cancelled).await;
+        };
         tokio::select! {
             biased;
             _ = self.supervisor.bucket.fence().cancelled() => Err(D1Error::Unavailable("organismd no longer holds the Bucket lease".into())),
             _ = self.supervisor.cleanup_stop.cancelled() => Err(D1Error::Unavailable("organismd is stopping".into())),
-            _ = self.cancelled.wait_for(|cancelled| *cancelled) => Err(Error::Conflict("the App is being deleted".into()).into()),
+            _ = deleting => {
+                if writes_sql { self.node.stop().await; }
+                Err(Error::Conflict("the App is being deleted".into()).into())
+            },
             _ = self.node.exited() => Err(D1Error::Unavailable("the workerd Instance exited".into())),
             result = tokio::time::timeout(self.supervisor.roll_timeout, request) => {
-                result.map_err(|_| D1Error::Unavailable("the D1 Operator request timed out; its SQL may have run".into()))?.map_err(Into::into)
+                match result {
+                    Ok(Ok(reply)) => Ok(reply),
+                    Ok(Err(QueryError::Reply(error))) => Err(error.into()),
+                    Ok(Err(QueryError::Unanswered(error))) => {
+                        if writes_sql { self.node.stop().await; }
+                        Err(Error::Internal(error).into())
+                    }
+                    Err(_) => {
+                        // Dropping the client future does not cancel SQL in
+                        // workerd. Reap before giving up our Roll exclusion.
+                        if writes_sql { self.node.stop().await; }
+                        Err(D1Error::Unavailable("the D1 Operator request timed out; its SQL may have run".into()))
+                    }
+                }
             }
         }
     }
@@ -115,17 +158,21 @@ pub(super) async fn request(
     method: Method,
     operation: &str,
     body: Option<Bytes>,
-) -> Result<Value, Error> {
+) -> Result<Value, QueryError> {
     let encoded = utf8_percent_encode(database, NON_ALPHANUMERIC);
     let uri = format!("/d1/{encoded}/{operation}");
     let socket = UnixStream::connect(path)
         .await
         .context("connect to workerd's Operator socket")
-        .map_err(Error::Internal)?;
+        .map_err(|error| QueryError::Reply(Error::Internal(error)))?;
     let (status, bytes) = crate::http::request(socket, method, "operator", &uri, body)
         .await
         .context("request workerd's Operator socket")
-        .map_err(Error::Internal)?;
+        .map_err(QueryError::Unanswered)?;
+    decode_reply(database, status, &bytes).map_err(QueryError::Reply)
+}
+
+fn decode_reply(database: &str, status: StatusCode, bytes: &[u8]) -> Result<Value, Error> {
     if status == StatusCode::NOT_FOUND {
         return Err(Error::NotFound(format!(
             "D1 database {database:?} is not bound by this Commit"
@@ -136,7 +183,7 @@ pub(super) async fn request(
             "workerd Operator answered {status}"
         )));
     }
-    let result: Value = serde_json::from_slice(&bytes)
+    let result: Value = serde_json::from_slice(bytes)
         .context("decode D1 reply")
         .map_err(Error::Internal)?;
     if let Some(error) = result.get("error").and_then(Value::as_str) {

@@ -146,6 +146,26 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
     let (status, history) = daemon.remote_request("GET", list, Some(&shop), None);
     assert_eq!(status, 200, "{history}");
     assert_eq!(history[0]["name"], "1_items.sql");
+
+    // Crash restore also owns the lifecycle lock, but is not a Roll.
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    let pid = view["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    proxy.hold_first_matching(&format!(
+        "GET /{}/_organism/artifacts/{next}.json",
+        bucket.name
+    ));
+    harness::signal(pid, libc::SIGKILL);
+    harness::wait_until(
+        "crash restore reading the Artifact",
+        Duration::from_secs(15),
+        || proxy.holding().then_some(()),
+    );
+    let during_restore = (
+        run(&shop, query).0,
+        daemon.remote_request("GET", list, Some(&shop), None).0,
+    );
+    proxy.forward_held();
+    assert_eq!(during_restore, (503, 503));
 }
 
 /// The break-glass admin token in organismd's environment.
