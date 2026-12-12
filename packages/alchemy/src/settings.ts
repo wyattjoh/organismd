@@ -21,10 +21,6 @@ export type OrganismWorkerOptions = {
    */
   memoryMb?: number | undefined;
   /**
-   * The placement weight of the App's Node. App-wide, as `memoryMb` is.
-   */
-  placementWeight?: number | undefined;
-  /**
    * Environment variables of the App's Node's celld process, not the
    * Worker's bindings. App-wide, as `memoryMb` is.
    */
@@ -57,18 +53,17 @@ declare module "@alchemy.run/cloudflare" {
 /**
  * The keys of {@link OrganismWorkerOptions}.
  */
-export const OPTION_KEYS = ["memoryMb", "placementWeight", "nodeEnv", "tailscale"] as const;
+export const OPTION_KEYS = ["memoryMb", "nodeEnv", "tailscale"] as const;
 
 /**
  * The App-wide settings of an App, as its members set them.
  */
 export type AppSettings = {
   memoryMb: number | undefined;
-  placementWeight: number | undefined;
   nodeEnv: Record<string, string>;
 };
 
-const APP_WIDE = ["memoryMb", "placementWeight", "nodeEnv"] as const;
+const APP_WIDE = ["memoryMb", "nodeEnv"] as const;
 
 /**
  * One member of an App with the settings it declares.
@@ -122,7 +117,6 @@ export const appSettingsOf = (members: readonly Declaring[]): AppSettings => {
     members.find(({ options }) => options?.[setting] !== undefined)?.options?.[setting];
   return {
     memoryMb: of("memoryMb"),
-    placementWeight: of("placementWeight"),
     nodeEnv: of("nodeEnv") ?? {},
   };
 };
@@ -133,7 +127,6 @@ export const appSettingsOf = (members: readonly Declaring[]): AppSettings => {
  */
 export const settingsChanged = (settings: AppSettings, view: Client.AppView) =>
   (view.memoryMb ?? undefined) !== settings.memoryMb ||
-  (view.placementWeight ?? undefined) !== settings.placementWeight ||
   keyOf(view.env ?? {}) !== keyOf(settings.nodeEnv);
 
 /**
@@ -142,7 +135,6 @@ export const settingsChanged = (settings: AppSettings, view: Client.AppView) =>
  */
 export const settingsBody = (settings: AppSettings) => ({
   memoryMb: settings.memoryMb ?? null,
-  placementWeight: settings.placementWeight ?? null,
   env: settings.nodeEnv,
 });
 

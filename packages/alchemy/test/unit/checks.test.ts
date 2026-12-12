@@ -478,7 +478,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
 
     test("refuses an `organism` key it doesn't know or tags it can't apply", async () => {
       expect(await sweep([worker({ organism: { memoryMB: 512 } })])).toContain(
-        "Worker Api: `organism.memoryMB` is not a setting; use memoryMb, placementWeight, nodeEnv or tailscale",
+        "Worker Api: `organism.memoryMB` is not a setting; use memoryMb, nodeEnv or tailscale",
       );
       expect(await sweep([worker({ organism: { tailscale: { tags: ["web"] } } })])).toContain(
         'Worker Api: `organism.tailscale.tags`: "web" is not a tag; use the form tag:name',
@@ -493,6 +493,14 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       expect(
         await sweep([worker({ organism: { memoryMb: 512, tailscale: { tags: ["tag:web"] } } })]),
       ).toBeUndefined();
+    });
+
+    test("refuses the removed `organism.placementWeight` setting even when undefined", async () => {
+      for (const placementWeight of [2, undefined]) {
+        expect(await sweep([worker({ organism: { placementWeight } })])).toContain(
+          "Worker Api: `organism.placementWeight` is not a setting; use memoryMb, nodeEnv or tailscale",
+        );
+      }
     });
 
     test("refuses `organism` on a Worker no root reaches, whose App isn't deployed", async () => {

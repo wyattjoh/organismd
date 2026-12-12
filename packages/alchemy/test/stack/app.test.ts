@@ -76,12 +76,14 @@ test(
       const before = await appFor(shop.stage);
       shop.write(
         "alchemy.run.ts",
-        stackSource({ workerProps: "organism: { placementWeight: 2 }," }),
+        stackSource({ workerProps: 'organism: { nodeEnv: { ORGANISM_TEST: "changed" } },' }),
       );
       expectSuccess("alchemy deploy", await shop.deploy());
       const after = await appFor(shop.stage);
       expect(after?.name).toBe(before!.name);
-      expect((await api("GET", `/apps/${after!.name}`)).body.placementWeight).toBe(2);
+      expect((await api("GET", `/apps/${after!.name}`)).body.env).toEqual({
+        ORGANISM_TEST: "changed",
+      });
       expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello" });
     } finally {
       await shop.dispose();

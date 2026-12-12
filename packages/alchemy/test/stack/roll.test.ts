@@ -28,11 +28,11 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
         const app = await appFor(shop.stage);
         expect((await api("GET", `/apps/${app!.name}`)).body.port).toBe(Number(oneBlock));
 
-        // An explicit placementWeight Rolls the App, and its next Node finds
+        // Changing the Node env Rolls the App, and its next Node finds
         // its slot taken, so organismd refuses the PATCH before the Commit.
         shop.write(
           "alchemy.run.ts",
-          stackSource({ workerProps: "organism: { placementWeight: 2 }," }),
+          stackSource({ workerProps: 'organism: { nodeEnv: { ORGANISM_TEST: "rolled" } },' }),
         );
         shop.write("worker.ts", workerSource("rolled"));
         const run = await shop.deploy();
@@ -44,7 +44,7 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
 
         const view = (await api("GET", `/apps/${app!.name}`)).body;
         expect(view.roll).toMatchObject({ state: "failed", generation: 1 });
-        expect(view.placementWeight).not.toBe(2);
+        expect(view.env ?? {}).toEqual({});
         expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello" });
       } finally {
         await shop.dispose();

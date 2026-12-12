@@ -65,7 +65,6 @@ describe("deployMember", () => {
 
 const settings = (overrides: Partial<Parameters<typeof createBody>[2]> = {}) => ({
   memoryMb: undefined,
-  placementWeight: undefined,
   nodeEnv: {},
   ...overrides,
 });
@@ -77,16 +76,11 @@ describe("an App's create", () => {
 
   test("carries the App-wide settings, the Node env as env", () => {
     expect(
-      createBody(
-        "shop",
-        "owner",
-        settings({ memoryMb: 512, placementWeight: 2, nodeEnv: { RUST_LOG: "info" } }),
-      ),
+      createBody("shop", "owner", settings({ memoryMb: 512, nodeEnv: { RUST_LOG: "info" } })),
     ).toEqual({
       name: "shop",
       owner: "owner",
       memoryMb: 512,
-      placementWeight: 2,
       env: { RUST_LOG: "info" },
     });
   });

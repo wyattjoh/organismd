@@ -44,7 +44,6 @@ export type AppView = {
   port: number;
   nodes: unknown[];
   memoryMb?: number | null | undefined;
-  placementWeight?: number | null | undefined;
   env?: Record<string, string> | undefined;
   /**
    * The Workers of the App's last Commit, in deploy order; empty before

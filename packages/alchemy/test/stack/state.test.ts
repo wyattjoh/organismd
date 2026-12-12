@@ -203,11 +203,11 @@ test(
         stateOptions: "{ ttlSeconds: 3 }",
         preamble: `const cache = yield* Cloudflare.KV.Namespace("Cache");`,
         workerProps: `organism: {
-        placementWeight: cache.namespaceId.pipe(
+        nodeEnv: cache.namespaceId.pipe(
           Output.map(() => {
             const until = performance.now() + 4000;
             while (performance.now() < until) {}
-            return 1;
+            return { ORGANISM_TEST: "stalled" };
           }),
         ),
       },`,

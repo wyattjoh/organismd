@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Effect from "effect/Effect";
-import { appSettingsOf, appSettingsRefusal, tagsRefusal } from "../../src/settings.ts";
+import {
+  appSettingsOf,
+  appSettingsRefusal,
+  settingsBody,
+  settingsChanged,
+  tagsRefusal,
+} from "../../src/settings.ts";
 import * as Organism from "../../src/index.ts";
 
 describe("the `organism` key on Worker props", () => {
@@ -11,7 +17,6 @@ describe("the `organism` key on Worker props", () => {
       main: "./api.ts",
       organism: {
         memoryMb: 512,
-        placementWeight: 2,
         nodeEnv: { RUST_LOG: "info" },
         tailscale: { tags: ["tag:web"] },
       },
@@ -19,6 +24,8 @@ describe("the `organism` key on Worker props", () => {
     Cloudflare.Website.Vite("Site", { organism: { memoryMb: 512 } });
     // @ts-expect-error a typo in a setting's name
     Cloudflare.Worker("Api", { main: "./api.ts", organism: { memoryMB: 512 } });
+    // @ts-expect-error the old placement setting is no longer supported
+    Cloudflare.Worker("Api", { main: "./api.ts", organism: { placementWeight: 2 } });
     // @ts-expect-error a typo in a nested setting's name
     Cloudflare.Worker("Api", { main: "./api.ts", organism: { tailscale: { tag: ["tag:web"] } } });
     return Effect.gen(function* () {
@@ -41,13 +48,12 @@ describe("appSettingsOf", () => {
         { id: "Api", options: { nodeEnv: { RUST_LOG: "info" } } },
         { id: "Front", options: undefined },
       ]),
-    ).toEqual({ memoryMb: 512, placementWeight: undefined, nodeEnv: { RUST_LOG: "info" } });
+    ).toEqual({ memoryMb: 512, nodeEnv: { RUST_LOG: "info" } });
   });
 
   test("leaves every setting to organismd when no member sets one", () => {
     expect(appSettingsOf([{ id: "Api", options: undefined }])).toEqual({
       memoryMb: undefined,
-      placementWeight: undefined,
       nodeEnv: {},
     });
   });
@@ -66,7 +72,7 @@ describe("appSettingsRefusal", () => {
   test("refuses two members giving a setting different values, naming both", () => {
     expect(
       appSettingsRefusal([
-        { id: "Greeter", options: { placementWeight: 1 } },
+        { id: "Greeter", options: { tailscale: { tags: ["tag:web"] } } },
         { id: "Api", options: { memoryMb: 512 } },
         { id: "Front", options: { memoryMb: 256 } },
       ]),
@@ -79,6 +85,20 @@ describe("appSettingsRefusal", () => {
         { id: "Api", options: { nodeEnv: { A: "2" } } },
       ]),
     ).toContain('Workers Greeter and Api set `organism.nodeEnv` to {"A":"1"} and {"A":"2"}');
+  });
+});
+
+describe("an App's settings update", () => {
+  test("ignores the removed setting in an older daemon's view", () => {
+    const view = { name: "api", version: null, port: 20000, nodes: [], placementWeight: 2 };
+    expect(settingsChanged({ memoryMb: undefined, nodeEnv: {} }, view)).toBe(false);
+  });
+
+  test("clears an unset memory limit and only sends supported settings", () => {
+    expect(settingsBody({ memoryMb: undefined, nodeEnv: { RUST_LOG: "info" } })).toEqual({
+      memoryMb: null,
+      env: { RUST_LOG: "info" },
+    });
   });
 });
 

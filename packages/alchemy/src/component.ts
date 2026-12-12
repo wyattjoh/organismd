@@ -51,7 +51,6 @@ export const createBody = (name: string, owner: string, settings: AppSettings) =
   name,
   owner,
   ...(settings.memoryMb === undefined ? {} : { memoryMb: settings.memoryMb }),
-  ...(settings.placementWeight === undefined ? {} : { placementWeight: settings.placementWeight }),
   ...(Object.keys(settings.nodeEnv).length === 0 ? {} : { env: settings.nodeEnv }),
 });
 
