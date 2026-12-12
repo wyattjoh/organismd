@@ -1,11 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   DEPLOY_TIMEOUT,
+  api,
   appFor,
+  attributes,
   expectSuccess,
   fixture,
   ORGANISM,
-  object,
   pollUntil,
   serve,
   stack,
@@ -112,11 +113,19 @@ describe("explicit Queue Consumers of a Worker", () => {
   afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
 
   /**
-   * The consumer attachment celld keeps for `queue` in the App's Prefix.
+   * Consumer targets from the App's last acknowledged Worker Artifact.
    */
-  const attachment = async (queue: string) => {
-    const app = await appFor(shop.stage);
-    return object(`${app!.name}/deploy/queues/${queue}/consumer.json`);
+  const consumers = async () => {
+    const worker = await attributes(shop.stage, "Api");
+    const { status, body } = await api("GET", `/apps/${worker.organism.app}/workers`);
+    expect(status).toBe(200);
+    const accepted = body.workers.find((member: any) => member.script === worker.workerName);
+    return accepted.config.queues.consumers.map(
+      (consumer: { queue: string; dead_letter_queue?: string }) => [
+        consumer.queue,
+        consumer.dead_letter_queue,
+      ],
+    );
   };
 
   test(
@@ -141,7 +150,11 @@ describe("explicit Queue Consumers of a Worker", () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       expect((await serve(shop.stage, "/send?id=fail-second")).body).toBe("sent");
       expect(await waitForDead(shop.stage, "fail-second")).toBe(`dead fail-second from ${pinned}`);
-      expect((await attachment(pinned))?.consumer).toBeTruthy();
+      const { queueId: jobs } = await attributes(shop.stage, "Jobs");
+      const attached = await consumers();
+      expect(attached).toHaveLength(2);
+      expect(attached).toContainEqual([jobs, pinned]);
+      expect(attached).toContainEqual([pinned, undefined]);
     },
     DEPLOY_TIMEOUT,
   );
@@ -151,11 +164,9 @@ describe("explicit Queue Consumers of a Worker", () => {
     async () => {
       shop.write("alchemy.run.ts", consumersSource(`{ name: ${JSON.stringify(pinned)} }`, false));
       expectSuccess("alchemy deploy", await shop.deploy());
-      // celld keeps the attachment and leaves out its consumer.
-      const detached = await attachment(pinned);
-      expect(detached?.queue).toBe(pinned);
-      expect(detached?.consumer ?? null).toBeNull();
-      // The Consumer that stays is still attached.
+      const { queueId: jobs } = await attributes(shop.stage, "Jobs");
+      expect(await consumers()).toEqual([[jobs, pinned]]);
+      // The Consumer that stays still dispatches.
       expect((await serve(shop.stage, "/send?id=third")).body).toBe("sent");
       expect(await eventually(shop.stage, "/job?id=third", "consumed third")).toBe(
         "consumed third",

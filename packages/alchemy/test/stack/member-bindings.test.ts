@@ -277,31 +277,37 @@ export default {
 });
 
 test(
-  "refuses a Worker exporting the reserved scheduled entrypoint's name at plan time",
+  "plans and serves a Worker binding the ordinary __OrganismScheduled export",
   async () => {
-    const refused = stack({
+    const shop = stack({
       "alchemy.run.ts": appSource({
-        body: `const worker = yield* Cloudflare.Worker("Api", {
+        body: `const greeter = yield* Cloudflare.Worker("Greeter", {
+      main: "./greeter.js",
+      compatibility: { date: "2026-09-01" },
+    });
+    const worker = yield* Cloudflare.Worker("Api", {
       main: "./api.js",
       compatibility: { date: "2026-09-01" },
+      env: { GREETER: Cloudflare.WorkerEntrypoint(greeter, "__OrganismScheduled") },
     });`,
         root: "worker",
       }),
-      "api.js": `
+      "greeter.js": `
 import { WorkerEntrypoint } from "cloudflare:workers";
-export class __OrganismScheduled extends WorkerEntrypoint {}
-export default { fetch() { return new Response("x"); } };
+export class __OrganismScheduled extends WorkerEntrypoint {
+  fetch() { return new Response("ordinary entrypoint"); }
+}
+export default { fetch() { return new Response("default entrypoint"); } };
 `,
+      "api.js": `export default { fetch(request, env) { return env.GREETER.fetch(request); } };`,
     });
     try {
-      const run = await refused.plan();
-      expect(run.exitCode).not.toBe(0);
-      expect(run.output).toContain(
-        "Worker Api exports __OrganismScheduled, a name organism reserves",
-      );
-      expect(await appFor(refused.stage)).toBeUndefined();
+      expectSuccess("alchemy plan", await shop.plan());
+      expect(await appFor(shop.stage)).toBeUndefined();
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect(await serve(shop.stage)).toEqual({ status: 200, body: "ordinary entrypoint" });
     } finally {
-      await refused.dispose();
+      await shop.dispose();
     }
   },
   DEPLOY_TIMEOUT,

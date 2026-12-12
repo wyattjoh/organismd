@@ -119,12 +119,7 @@ describe("two roots sharing a callee", () => {
       const app = await view();
       expect(app.defaultScript).toBe(name);
       expect(app.env).toEqual({ ORGANISM_TEST: "web" });
-      expect(app.workers.map((worker: any) => worker.script)).toEqual([
-        greeter,
-        name,
-        web,
-        "organism-router",
-      ]);
+      expect(app.workers.map((worker: any) => worker.script)).toEqual([greeter, name, web]);
       // Both roots record the App.
       expect((await attributes(shop.stage, "Web")).organism.app).toBe(name);
       expect(await served(`${web}.fake-tailnet.ts.net`)).toBe("web: hello");

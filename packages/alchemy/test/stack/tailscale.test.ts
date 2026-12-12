@@ -6,6 +6,7 @@ import {
   attributes,
   expectSuccess,
   fetchApp,
+  fetchHost,
   pollUntil,
   putTailscaleService,
   stack,
@@ -49,22 +50,40 @@ describe("a Worker's service tags", () => {
     (await api("GET", `/apps/${name}`)).body.workers.map((worker: any) => worker.service?.tags);
 
   let name = "";
-  let pids: unknown[] = [];
+  let generation = -1;
+  const expectServing = async (configured: string[] | undefined) => {
+    const effective = configured ?? DEFAULT_TAGS;
+    expect(await serviceTags(name, effective)).toEqual(effective);
+    const { status, body: app } = await api("GET", `/apps/${name}`);
+    expect(status).toBe(200);
+    expect(app.name).toBe(name);
+    expect(app.workers.map((worker: any) => worker.service?.tags)).toEqual([configured]);
+    const hostname = `${name}.${SUFFIX}`;
+    expect(app.workers[0].service).toMatchObject({
+      service: `svc:${name}`,
+      url: `https://${hostname}`,
+      state: "serving",
+    });
+    const node = app.nodes.find((node: any) => node.publicPort === app.port && node.running);
+    expect(node).toMatchObject({ healthy: true });
+    expect(node.generation).toBeGreaterThan(generation);
+    generation = node.generation;
+    // The Stack harness uses fake tailscaled; reach Serve's Node with the Service Host.
+    expect(await fetchHost(name, hostname)).toEqual({ status: 200, body: "hello" });
+  };
 
   test(
     "define the Worker's service on create",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       name = (await appFor(shop.stage))!.name;
-      pids = (await api("GET", `/apps/${name}`)).body.nodes.map((node: any) => node.pid);
-      expect(await tags()).toEqual([["tag:shop"]]);
-      expect(await serviceTags(name, ["tag:shop"])).toEqual(["tag:shop"]);
+      await expectServing(["tag:shop"]);
     },
     DEPLOY_TIMEOUT,
   );
 
   test(
-    "change in place, without replacing the App or restarting its Nodes",
+    "Roll the App to change the tags without replacing it",
     async () => {
       shop.write(
         "alchemy.run.ts",
@@ -72,11 +91,7 @@ describe("a Worker's service tags", () => {
       );
       expect(await plansUpdate()).toBe(true);
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = (await api("GET", `/apps/${name}`)).body;
-      expect(app.name).toBe(name);
-      expect(app.nodes.map((node: any) => node.pid)).toEqual(pids);
-      expect(await tags()).toEqual([["tag:shop", "tag:web"]]);
-      expect(await serviceTags(name, ["tag:shop", "tag:web"])).toEqual(["tag:shop", "tag:web"]);
+      await expectServing(["tag:shop", "tag:web"]);
     },
     DEPLOY_TIMEOUT,
   );
@@ -87,11 +102,7 @@ describe("a Worker's service tags", () => {
       shop.write("alchemy.run.ts", source(""));
       expect(await plansUpdate()).toBe(true);
       expectSuccess("alchemy deploy", await shop.deploy());
-      const app = (await api("GET", `/apps/${name}`)).body;
-      expect(app.name).toBe(name);
-      expect(app.nodes.map((node: any) => node.pid)).toEqual(pids);
-      expect(await tags()).toEqual([undefined]);
-      expect(await serviceTags(name, DEFAULT_TAGS)).toEqual(DEFAULT_TAGS);
+      await expectServing(undefined);
     },
     DEPLOY_TIMEOUT,
   );

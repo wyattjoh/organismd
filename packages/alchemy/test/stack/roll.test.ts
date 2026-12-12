@@ -1,7 +1,6 @@
-// An App whose configuration change can't Roll. The runner runs this file
-// only in its third pass, against an organismd whose `celld.portRange` holds
-// one port block, whose slot A the App's first Node takes and whose slot B
-// the runner holds; every other pass skips here.
+// An App whose configuration change can't Roll. The runner's third pass
+// gives organismd one port block, whose Slot A the App's first Node takes
+// and whose Slot B the runner holds; every other pass skips here.
 import { describe, expect, test } from "bun:test";
 import {
   DEPLOY_TIMEOUT,
@@ -26,10 +25,15 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
       try {
         expectSuccess("alchemy deploy", await shop.deploy());
         const app = await appFor(shop.stage);
-        expect((await api("GET", `/apps/${app!.name}`)).body.port).toBe(Number(oneBlock));
+        const path = `/apps/${app!.name}`;
+        const before = (await api("GET", path)).body;
+        expect(before.port).toBe(Number(oneBlock));
+        expect(before.version).toBeString();
+        const node = before.nodes.find((node: any) => node.publicPort === before.port);
+        expect(node).toMatchObject({ running: true, healthy: true });
 
-        // Changing the Node env Rolls the App, and its next Node finds
-        // its slot taken, so organismd refuses the PATCH before the Commit.
+        // The deploy requests a settings change and a new Worker, but the
+        // replacement Node cannot start with its Slot occupied.
         shop.write(
           "alchemy.run.ts",
           stackSource({ workerProps: 'organism: { nodeEnv: { ORGANISM_TEST: "rolled" } },' }),
@@ -38,14 +42,22 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
         const run = await shop.deploy();
         expect(run.exitCode).not.toBe(0);
         expect(run.output).toContain(
-          `the change to App ${app!.name} was not applied: its Roll to Node 1 failed`,
+          `public port ${Number(oneBlock) + 2} or operator port ${Number(oneBlock) + 3}, the Node's slot of the App's port block, is taken`,
         );
-        expect(run.output).toContain(`public port ${Number(oneBlock) + 2}`);
 
-        const view = (await api("GET", `/apps/${app!.name}`)).body;
-        expect(view.roll).toMatchObject({ state: "failed", generation: 1 });
-        expect(view.env ?? {}).toEqual({});
+        const view = (await api("GET", path)).body;
+        expect(view).toMatchObject({
+          port: before.port,
+          version: before.version,
+          artifact: before.artifact,
+        });
+        expect(view.nodes.find((node: any) => node.publicPort === view.port)).toMatchObject({
+          generation: node.generation,
+          running: true,
+          healthy: true,
+        });
         expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello" });
+        expect(view.env ?? {}).toEqual({});
       } finally {
         await shop.dispose();
       }
