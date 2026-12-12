@@ -142,8 +142,8 @@ test(
   DEPLOY_TIMEOUT,
 );
 
-test.skip(
-  "celld 0.6.3 drops Worker-owned WebSocket upgrades across service bindings",
+test(
+  "preserves a gated Worker-owned WebSocket upgrade through the router",
   async () => {
     const reproduction = stack({
       "alchemy.run.ts": accessSource("Sam@example.com"),
