@@ -28,9 +28,9 @@ pkgs.testers.runNixOSTest {
       environmentFiles = [ "/run/fixtures/organism.env" ];
       secretsIdentityFile = "/run/fixtures/identity";
       extraPackages = lib.optional (!oomOnly) pkgs.tailscale;
-      # Keep crash-recovery acceptance bounded while exercising a nondefault TTL.
-      settings.lease.ttlSeconds = 12;
       settings = {
+        # Keep crash-recovery acceptance bounded while exercising a nondefault TTL.
+        lease.ttlSeconds = 12;
         bucket = "organism-test";
         endpoint = "http://127.0.0.1:8333";
         region = "us-east-1";
