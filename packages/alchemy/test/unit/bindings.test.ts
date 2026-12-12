@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as Redacted from "effect/Redacted";
 import {
   type BindingRow,
   bindingConfig,
@@ -6,6 +7,7 @@ import {
   hostedClasses,
   pendingContainers,
   refusalOf,
+  UNRESOLVED,
 } from "../../src/bindings.ts";
 import { encodeSettings } from "../../src/containers.ts";
 
@@ -136,16 +138,30 @@ describe("bindingConfig", () => {
         name: "Named",
         service: "greeter",
         entrypoint: "Named",
-        props: undefined,
+        props: { tenant: "a", flags: [true, false] },
       }),
     ];
     expect(refusal(bound)).toBeUndefined();
     expect(bindingConfig(bound, "shop")).toEqual({
       services: [
         { binding: "Greeter", service: "greeter" },
-        { binding: "Named", service: "greeter", entrypoint: "Named" },
+        {
+          binding: "Named",
+          service: "greeter",
+          entrypoint: "Named",
+          props: { tenant: "a", flags: [true, false] },
+        },
       ],
     });
+  });
+
+  test("checks resolved service props without exposing secrets", () => {
+    const propsBinding = (value: unknown) =>
+      row("Api", { type: "service", name: "Api", service: "api", props: { nested: [value] } });
+    expect(refusal([propsBinding(UNRESOLVED)])).toBeUndefined();
+    const message = refusal([propsBinding(Redacted.make("test-only-secret"))]);
+    expect(message).toContain("JSON object without secrets");
+    expect(message).not.toContain("test-only-secret");
   });
 
   test("translates a Dynamic Worker loader into its binding name alone", () => {
@@ -173,14 +189,12 @@ describe("bindingConfig", () => {
 describe("refusalOf", () => {
   const cases: [string, BindingRow[], string][] = [
     [
-      "an unsupported binding type",
-      [row("Ai", { type: "ai", name: "Ai" })],
-      "binding Ai has type `ai`",
-    ],
-    [
-      "entrypoint props on a service binding",
-      [row("Api", { type: "service", name: "Api", service: "api", props: { tenant: "a" } })],
-      "service binding Api passes `props` to its entrypoint",
+      "different props on one service binding",
+      [
+        row("Api", { type: "service", name: "Api", service: "api", props: { tenant: "a" } }),
+        row("Api", { type: "service", name: "Api", service: "api", props: { tenant: "b" } }),
+      ],
+      "binding name Api is bound twice",
     ],
     [
       "an R2 jurisdiction",
@@ -381,22 +395,33 @@ describe("refusalOf", () => {
     }
   });
 
-  test("refuses a name celld rejects for every binding type celld checks", () => {
-    const bindings: Record<string, unknown>[] = [
-      { type: "kv_namespace", namespaceId: "cache" },
-      { type: "d1", databaseId: "shop-db" },
-      { type: "r2_bucket", bucketName: "files" },
-      { type: "queue", queueName: "jobs", queueId: "jobs" },
-      { type: "service", service: "api" },
-      { type: "plain_text", text: "p" },
-    ];
-    for (const binding of bindings) {
-      for (const name of ["Model.View", "", "1st", "x".repeat(129)]) {
-        expect(refusal([row("Bad", { ...binding, name })])).toContain(
-          `binding name ${JSON.stringify(name)} is not one celld accepts`,
-        );
-      }
+  test("allows binding names that aren't short JavaScript identifiers", () => {
+    for (const name of ["Model.View", "1st", "x".repeat(129)]) {
+      const bound = [row("Cache", { type: "kv_namespace", name, namespaceId: "cache" })];
+      expect(refusal(bound)).toBeUndefined();
+      expect(bindingConfig(bound, "shop")).toEqual({
+        kv_namespaces: [{ binding: name, id: "cache" }],
+      });
     }
+  });
+
+  test.each([
+    "ai",
+    "vectorize",
+    "hyperdrive",
+    "analytics_engine",
+    "browser",
+    "images",
+    "send_email",
+    "pipelines",
+    "ratelimit",
+    "secrets_store_secret",
+    "dispatch_namespace",
+    "mtls_certificate",
+  ])("refuses the unsupported binding type %s", (type) => {
+    expect(refusal([row("Unsupported", { type, name: "BINDING" })])).toContain(
+      `binding BINDING has type \`${type}\``,
+    );
   });
 
   test("allows a new Durable Object class next to the existing ones", () => {

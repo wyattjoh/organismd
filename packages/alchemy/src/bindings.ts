@@ -4,6 +4,7 @@
 // refused by name before anything is written.
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
+import * as Schema from "effect/Schema";
 import { decodeSettings } from "./containers.ts";
 import { RESERVED_PREFIX, SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 
@@ -91,35 +92,23 @@ export const isSet = (value: unknown) => value !== UNRESOLVED && !isEmpty(value)
  */
 export const isIgnoredSet = (value: unknown) => isSet(value) && value !== false;
 
-/**
- * The longest name celld accepts for a binding or var.
- */
-export const MAX_BINDING_NAME = 128;
-
-/**
- * celld's rule for a binding name: a JavaScript identifier of at most
- * {@link MAX_BINDING_NAME} characters.
- */
-const isBindingName = (name: string) =>
-  name.length <= MAX_BINDING_NAME && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
-
-/**
- * Why celld can't take `name` for a binding of `type`, or `undefined` when
- * it can. celld checks every binding name but a Durable Object's, which it
- * and Workflow names resolve by string key, so dotted names are accepted.
- */
-const bindingNameRefusal = (type: string, name: string) => {
-  if (type !== "durable_object_namespace" && type !== "workflow") {
-    return isBindingName(name)
-      ? undefined
-      : `binding name ${JSON.stringify(name)} is not one celld accepts; use a JavaScript identifier of at most ${MAX_BINDING_NAME} characters`;
-  }
-  if (name === "") {
-    return `binding name "" is empty; name the ${type === "workflow" ? "Workflow" : "Durable Object"} binding`;
+const bindingNameRefusal = (name: string) => {
+  if (name === "" || name.includes("\0")) {
+    return `binding name ${JSON.stringify(name)} must be nonempty and contain no NUL`;
   }
   return name.startsWith(RESERVED_PREFIX)
     ? `binding name ${JSON.stringify(name)} starts with ${RESERVED_PREFIX}, which organism reserves for its own bindings`
     : undefined;
+};
+
+const isServiceProps = Schema.is(Schema.JsonObject);
+
+// The sweep replaces unfinished Outputs with UNRESOLVED even inside props.
+const hasUnresolvedProps = (value: unknown, visited = new Set<object>()): boolean => {
+  if (!known(value)) return true;
+  if (typeof value !== "object" || value === null || visited.has(value)) return false;
+  visited.add(value);
+  return Object.values(value).some((child) => hasUnresolvedProps(child, visited));
 };
 
 /**
@@ -306,8 +295,12 @@ export const refusalOf = (
     // A service binding reaches another member of this Worker's App, which
     // the App Commits beside this one; the stack sweep (`checks.ts`) checks it is one.
     if (type === "service") {
-      if (isSet(item.props)) {
-        return `service binding ${name} passes \`props\` to its entrypoint, which celld does not deliver`;
+      if (
+        item.props !== undefined &&
+        !hasUnresolvedProps(item.props) &&
+        !isServiceProps(item.props)
+      ) {
+        return `service binding ${name}'s \`props\` must be a JSON object without secrets; props are stored in the Artifact`;
       }
       const entrypoint = item.entrypoint;
       if (known(entrypoint) && entrypoint !== undefined && typeof entrypoint !== "string") {
@@ -330,7 +323,7 @@ export const refusalOf = (
     ) {
       return `binding ${name} has type \`${type}\`, which an Organism does not support`;
     }
-    const nameRefusal = bindingNameRefusal(type, name);
+    const nameRefusal = bindingNameRefusal(name);
     if (nameRefusal !== undefined) {
       return nameRefusal;
     }
@@ -490,6 +483,7 @@ const celldEntry = (item: Item): Record<string, unknown> => {
         binding: item.name,
         service: item.service,
         ...(item.entrypoint === undefined ? {} : { entrypoint: item.entrypoint }),
+        ...(item.props === undefined ? {} : { props: item.props }),
       };
     // A Dynamic Worker loader runs the code it loads in-process, in an
     // isolate of its own with no bindings but the ones the loader passes.
