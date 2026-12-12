@@ -29,7 +29,7 @@ impl Bucket {
         // The migration may not be able to diagnose malformed Bucket metadata;
         // don't replace an ambiguous lease even though the daemon allows it.
         #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Record {
             holder: String,
             expires_at: u64,

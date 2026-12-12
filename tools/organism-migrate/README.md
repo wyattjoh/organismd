@@ -199,7 +199,7 @@ inputs from the settled Stack, not by replaying old Registry intents. Neither
 Artifact publication nor Stack redeploy is part of this tool. Do not use it
 to cut over an actual App yet.
 
-## Offline rollback (before workerd activation only)
+## Offline Registry rollback (never-deployed Apps only)
 
 `rollback` takes the same Export, independent manifest SHA-256, Bucket, App
 and hosting Worker arguments as `verify`. By default it only previews; it
@@ -214,7 +214,11 @@ enforces conditional PUT and unversioned Registry objects.
 
 Rollback requires the immutable legacy Registry backup to match the checked
 manifest and the live record to match the exact idle workerd stub. It also
-verifies legacy data and the imported workerd layout against the Export. A
+verifies legacy data and the imported workerd layout against the Export.
+The Export does not authenticate the celld deployment selector, payloads,
+or Artifacts. Rollback therefore refuses a legacy Version, Artifact,
+Deployment, or any object under the App's legacy `deploy/` Prefix. It does
+not roll back previously deployed Apps. A
 newer workerd Registry record or visible divergence (including workerd Node
 records or R2 multipart receipts) is grounds for refusal, not a new CAS
 predecessor. The only App mutation is one conditional PUT of the legacy

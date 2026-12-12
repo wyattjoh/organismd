@@ -144,39 +144,7 @@ async fn fixture(case: Case) {
         .expect("start disposable SeaweedFS");
     wait_for_port(31660).await;
     let bucket = format!("migration-test-{}", std::process::id());
-    let mut shell =
-        command(std::env::var_os("ORGANISM_TEST_WEED").unwrap_or_else(|| "weed".into()))
-            .current_dir(root)
-            .args(["shell", "-master=127.0.0.1:31657"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-    use tokio::io::AsyncWriteExt as _;
-    shell
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("s3.bucket.create -name {bucket}\n").as_bytes())
-        .await
-        .unwrap();
-    assert!(
-        timeout(Duration::from_secs(15), shell.wait())
-            .await
-            .unwrap()
-            .unwrap()
-            .success()
-    );
-    let store = AmazonS3Builder::new()
-        .with_bucket_name(&bucket)
-        .with_region("us-east-1")
-        .with_endpoint(ENDPOINT)
-        .with_allow_http(true)
-        .with_access_key_id(ACCESS)
-        .with_secret_access_key(SECRET)
-        .build()
-        .unwrap();
+    let store = fixture_bucket(root, &bucket).await;
     // Frozen S3 GET from the legacy daemon after a real Commit with celld
     // 0.6.3. See fixtures/README.md; do not reserialize these bytes.
     let legacy = include_bytes!("fixtures/legacy-registry.json");
@@ -849,6 +817,42 @@ export default {
     weed.kill().await.unwrap();
 }
 
+async fn fixture_bucket(root: &Path, bucket: &str) -> celld_ltx::object_store::aws::AmazonS3 {
+    let mut shell =
+        command(std::env::var_os("ORGANISM_TEST_WEED").unwrap_or_else(|| "weed".into()))
+            .current_dir(root)
+            .args(["shell", "-master=127.0.0.1:31657"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+    use tokio::io::AsyncWriteExt as _;
+    shell
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("s3.bucket.create -name {bucket}\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(15), shell.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    AmazonS3Builder::new()
+        .with_bucket_name(bucket)
+        .with_region("us-east-1")
+        .with_endpoint(ENDPOINT)
+        .with_allow_http(true)
+        .with_access_key_id(ACCESS)
+        .with_secret_access_key(SECRET)
+        .build()
+        .unwrap()
+}
+
 async fn registry_cas(
     root: &Path,
     store: &dyn celld_ltx::object_store::ObjectStore,
@@ -922,6 +926,67 @@ async fn registry_cas(
     let active_meta = store.head(&registry).await.unwrap();
     let lease = Key::from("_organism/lease.json");
     let lease_meta = store.head(&lease).await.unwrap();
+    let mut committed = migrate("rollback", bucket, export, hash);
+    committed.args(["--confirm", "--stopped-and-sealed"]);
+    denied(
+        committed,
+        "rollback does not authenticate legacy deployments",
+    )
+    .await;
+    assert_eq!(store.head(&lease).await.unwrap(), lease_meta);
+    assert_eq!(store.head(&registry).await.unwrap(), active_meta);
+    rollback_fixture(root, store, &legacy, rival).await;
+}
+
+async fn rollback_fixture(
+    root: &Path,
+    original: &dyn celld_ltx::object_store::ObjectStore,
+    legacy: &[u8],
+    rival: &'static str,
+) {
+    use owner_put::{Fault, Relay};
+    let bucket = &format!("rollback-test-{}", std::process::id());
+    let store = fixture_bucket(root, bucket).await;
+    // Seed dormant, sealed data without any legacy deploy selector/payloads.
+    // The genuine celld replicas remain intact in the original fixture Bucket.
+    for layout in ["cells", "nodes", "log"] {
+        let prefix = Key::from(format!("{APP}/{layout}"));
+        let mut objects = original.list(Some(&prefix));
+        while let Some(meta) = objects.try_next().await.unwrap() {
+            let bytes = original
+                .get(&meta.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            store.put(&meta.location, bytes.into()).await.unwrap();
+        }
+    }
+    let registry = Key::from(format!("_organism/apps/{APP}.json"));
+    let backup = Key::from(format!("_organism/celld-backup/apps/{APP}.json"));
+    let mut dormant: Value = serde_json::from_slice(legacy).unwrap();
+    for field in ["version", "artifact", "deployed"] {
+        dormant.as_object_mut().unwrap().remove(field);
+    }
+    let legacy = serde_json::to_vec_pretty(&dormant).unwrap();
+    let etag = store
+        .put(&registry, legacy.clone().into())
+        .await
+        .unwrap()
+        .e_tag
+        .unwrap();
+    let export = &root.join("rollback-export");
+    succeeded(cli(bucket, export)).await;
+    let hash = &format!(
+        "{:x}",
+        Sha256::digest(fs::read(export.join("manifest.json")).unwrap())
+    );
+    succeeded(migrate("import", bucket, export, hash)).await;
+    let active_meta = store.head(&registry).await.unwrap();
+    let backup_meta = store.head(&backup).await.unwrap();
+    let lease = Key::from("_organism/lease.json");
+    let lease_meta = store.head(&lease).await.unwrap();
     let preview = output(&mut migrate("rollback", bucket, export, hash)).await;
     assert!(preview.status.success(), "{preview:?}");
     assert!(String::from_utf8_lossy(&preview.stdout).contains("would restore"));
@@ -958,6 +1023,24 @@ async fn registry_cas(
         .unwrap();
     denied(apply(ENDPOINT), "legacy Registry backup checksum mismatch").await;
     store.put(&backup, legacy.clone().into()).await.unwrap();
+    let lease_body = store.get(&lease).await.unwrap().bytes().await.unwrap();
+    let malformed_lease = r#"{"holder":"fixture","expiresAt":"unknown"}"#;
+    store.put(&lease, malformed_lease.into()).await.unwrap();
+    denied(apply(ENDPOINT), "invalid Bucket lease record").await;
+    assert_eq!(
+        store.get(&lease).await.unwrap().bytes().await.unwrap(),
+        malformed_lease
+    );
+    store.put(&lease, lease_body.into()).await.unwrap();
+    let selector = Key::from(format!("{APP}/deploy/current.json"));
+    let selector_body = r#"{"version":"synthetic-marker","prefix":"deploy/version"}"#;
+    store.put(&selector, selector_body.into()).await.unwrap();
+    denied(apply(ENDPOINT), "legacy deploy objects are present").await;
+    assert_eq!(
+        store.get(&selector).await.unwrap().bytes().await.unwrap(),
+        selector_body
+    );
+    store.delete(&selector).await.unwrap();
     denied(
         migrate("rollback", bucket, export, &"0".repeat(64)),
         "manifest checksum mismatch",

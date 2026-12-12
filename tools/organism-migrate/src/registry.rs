@@ -35,12 +35,9 @@ struct Legacy {
     access_commit_pending: bool,
     #[serde(default)]
     rolling_back: bool,
-    #[serde(rename = "version")]
-    _version: Option<String>,
-    #[serde(rename = "artifact")]
-    _artifact: Option<String>,
-    #[serde(rename = "deployed")]
-    _deployed: Option<LegacyDeployed>,
+    version: Option<String>,
+    artifact: Option<String>,
+    deployed: Option<LegacyDeployed>,
     #[serde(rename = "migrationError")]
     _migration_error: Option<String>,
     #[serde(default, rename = "nonce")]
@@ -321,6 +318,12 @@ impl Plan {
             &active.bytes
         };
         let legacy = legacy(bytes, app)?;
+        if rollback {
+            ensure!(
+                legacy.version.is_none() && legacy.artifact.is_none() && legacy.deployed.is_none(),
+                "rollback does not authenticate legacy deployments; refusing a legacy Version, Artifact or Deployment"
+            );
+        }
         let stub = serde_json::to_vec_pretty(&Stub {
             app: legacy.app,
             runtime: "workerd",

@@ -52,7 +52,7 @@ enum Command {
     },
     /// Read back offline data and the Registry handoff without writing.
     Verify(import::Input),
-    /// Preview restoring the legacy Registry before workerd activation.
+    /// Preview restoring the legacy Registry of a never-deployed App.
     Rollback {
         #[command(flatten)]
         input: import::Input,

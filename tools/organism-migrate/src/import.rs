@@ -190,9 +190,14 @@ pub async fn run(input: Input, operation: Operation) -> Result<()> {
     .await?;
     let source = export::source(store.as_ref(), &input.app).await?;
     if matches!(operation, Operation::Rollback(_)) {
-        let receipts = format!("{}/r2-multipart/", input.app);
+        let receipts = Key::from(format!("{}/r2-multipart", input.app));
+        let deploy = Key::from(format!("{}/deploy", input.app));
         ensure!(
-            !source.keys().any(|key| key.as_ref().starts_with(&receipts)),
+            !source.keys().any(|key| key.prefix_matches(&deploy)),
+            "legacy deploy objects are present; rollback does not authenticate legacy deployments"
+        );
+        ensure!(
+            !source.keys().any(|key| key.prefix_matches(&receipts)),
             "workerd R2 multipart state is present; rollback refused"
         );
     }
