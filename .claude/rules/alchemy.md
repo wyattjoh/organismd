@@ -10,7 +10,7 @@ Use `yield* Organism.credentials()` for deploy-time connection settings rather t
 
 Preserve the provider swap and the plan-time/reconcile-time checks described below when changing the Alchemy package. Follow the relevant ADRs in `docs/adr/` for architectural changes.
 
-Keep service binding `props` as JSON in the Artifact; workerd delivers them as `ctx.props`. Refuse live and serialized Redacted values at any depth, even when other branches are unresolved. Use a native secret binding for credentials. Compare duplicate resolved service bindings structurally (object key order does not matter; array order does). Binding names are string keys, not JavaScript identifiers; continue to refuse empty names, NUL, duplicates with different targets, and organism's reserved prefix.
+Keep service binding `props` as JSON in the Artifact; workerd delivers them as `ctx.props`. Refuse live and serialized Redacted values at any depth, even when other branches are unresolved. Ordinary Effects and custom serializers are not JSON inputs; reconcile requires service props to be fully resolved before staging. Use a native secret binding for credentials. Compare duplicate resolved service bindings structurally (object key order does not matter; array order does). Binding names are string keys, not JavaScript identifiers; continue to refuse empty names, NUL, duplicates with different targets, and organism's reserved prefix.
 
 Do not use the stock beta.88 `--detailed` view with stock raw/JWK `SecretKey` values in declared Worker props. The stock constructor unwraps them even when given `Redacted.make(...)`, and the renderer sees desired props before any State protection can apply. State read masking does not fix the desired-props side of the plan.
 

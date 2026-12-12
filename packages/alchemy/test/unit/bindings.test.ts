@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import {
   type BindingRow,
@@ -108,12 +109,22 @@ describe("bindingConfig", () => {
   test("checks resolved service props without exposing secrets", () => {
     const propsBinding = (value: unknown) =>
       row("Api", { type: "service", name: "Api", service: "api", props: { nested: [value] } });
-    expect(refusal([propsBinding(UNRESOLVED)])).toBeUndefined();
+    const pending = [propsBinding(UNRESOLVED)];
+    expect(refusal(pending)).toBeUndefined();
+    expect(
+      refusalOf(pending, {
+        script: "shop",
+        previousClasses: [],
+        requireResolvedServiceProps: true,
+      }),
+    ).toContain("JSON object without secrets");
     const canary = "test-only-secret";
     for (const marker of [
       Redacted.make(canary),
       { __redacted__: canary },
       { _tag: "Redacted", value: canary },
+      Effect.succeed({ __redacted__: canary }),
+      Object.defineProperty({}, "toJSON", { value: () => ({ __redacted__: canary }) }),
     ]) {
       for (const value of [marker, { pending: UNRESOLVED, known: [marker] }]) {
         const message = refusal([propsBinding(value)]);

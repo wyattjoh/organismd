@@ -121,11 +121,12 @@ const validate = (
   rows: readonly BindingRow[],
   script: string | undefined,
   output: WorkerAttributes | undefined,
+  requireResolvedServiceProps = false,
 ) =>
   refuseIf(
     fqn,
     workerPropsRefusal(props) ??
-      refusalOf(rows, { script, ...previousOf(output) }) ??
+      refusalOf(rows, { script, ...previousOf(output), requireResolvedServiceProps }) ??
       envRefusal(workerEnv(props.env, rows, undefined)),
   ).pipe(Effect.andThen(warnRetirements(fqn, rows, script, output)));
 
@@ -769,7 +770,7 @@ export const WorkerLive = () =>
         const name = yield* knownScriptName(id, instanceId, props, output);
         // The plan checked these already; nothing unsupported is staged
         // even if a binding changed after planning.
-        yield* validate(fqn, props, rows, name, output);
+        yield* validate(fqn, props, rows, name, output, true);
         yield* refuseIf(
           fqn,
           pinnedNameRefusal(

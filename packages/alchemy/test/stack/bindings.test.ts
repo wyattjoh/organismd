@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import {
+  countingProxy,
   DEPLOY_TIMEOUT,
   fixture,
   appFor,
@@ -131,29 +132,33 @@ export default { fetch() { return new Response("wrong entrypoint"); } };`,
   DEPLOY_TIMEOUT,
 );
 
-test(
-  "refuses secret service props alongside a pending output before staging",
-  async () => {
+test.each([false, true])(
+  "refuses secret service props alongside a pending output before staging (inside a raw Effect: %s)",
+  async (rawEffect) => {
     const canary = "fake-service-props-canary";
+    const marker = `{ __redacted__: ${JSON.stringify(canary)} }`;
     const app = stack({
       "alchemy.run.ts": stackSource({
         preamble: `const target = yield* Cloudflare.Worker("Target", { main: "./worker.ts" });`,
         statements: `yield* worker.bind("Target", { bindings: [{
           type: "service", name: "Service", service: target.workerName,
-          props: { pending: target.workerName, nested: [{ __redacted__: ${JSON.stringify(canary)} }] },
+          props: { pending: target.workerName, nested: [${rawEffect ? `Effect.succeed(${marker})` : marker}] },
         }] });`,
       }),
       "worker.ts": workerSource("service"),
     });
+    const proxy = countingProxy();
     try {
       const artifacts = await keys("_organism/artifacts");
-      const run = await app.deploy();
+      const run = await app.deploy(proxy.env);
       expect(run.output.includes(canary)).toBe(false);
       expect(run.exitCode).not.toBe(0);
       expect(run.output.includes("JSON object without secrets")).toBe(true);
+      expect(proxy.count((method, path) => method === "POST" && path === "/artifacts")).toBe(0);
       expect(await appFor(app.stage)).toBeUndefined();
       expect(await keys("_organism/artifacts")).toEqual(artifacts);
     } finally {
+      proxy.stop();
       await app.dispose();
     }
   },

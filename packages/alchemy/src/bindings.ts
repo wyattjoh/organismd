@@ -7,6 +7,7 @@ import { isResolved } from "alchemy/Diff";
 import { isExpr } from "alchemy/Output";
 import { REDACTED_MARKER } from "alchemy/State";
 import { isPlainData } from "alchemy/Util/data";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -108,29 +109,33 @@ const bindingNameRefusal = (name: string) => {
 
 const isServiceProps = Schema.is(Schema.JsonObject);
 
-// Keep searching known branches for secrets even when another is unresolved.
+// Keep checking known branches even when another is unresolved. Alchemy
+// evaluates Outputs and Config but carries ordinary Effects through unchanged.
 const inspectServiceProps = (props: unknown) => {
   let unresolved = false;
   const visited = new Set<object>();
-  const containsSecret = (value: unknown): boolean => {
+  const invalid = (value: unknown): boolean => {
     if (Redacted.isRedacted(value)) return true;
-    if (value === UNRESOLVED || isExpr(value) || Effect.isEffect(value)) {
+    if (value === UNRESOLVED || isExpr(value) || Config.isConfig(value)) {
       unresolved = true;
       return false;
     }
+    if (Effect.isEffect(value)) return true;
     if (typeof value !== "object" || value === null) return false;
     if (visited.has(value)) return false;
     visited.add(value);
     if (
+      // A custom serializer could emit data that this walk did not inspect.
+      ("toJSON" in value && typeof value.toJSON === "function") ||
       Object.hasOwn(value, REDACTED_MARKER) ||
       ("_tag" in value && value._tag === "Redacted" && Object.hasOwn(value, "value"))
     ) {
       return true;
     }
-    return Object.values(value).some(containsSecret);
+    return Object.values(value).some(invalid);
   };
-  const secret = containsSecret(props);
-  return { secret, unresolved };
+  const refused = invalid(props);
+  return { refused, unresolved };
 };
 
 // Use the resolved wire shape, sorting object keys but never array items.
@@ -237,6 +242,7 @@ export const workflowClasses = (rows: readonly BindingRow[]) =>
  *   `previousClasses` are the Durable Object classes it hosted before, and
  *   `previousBindings` the class each of its Durable Object bindings held
  *   then, when it recorded them, and `retiredClasses` those it had retired.
+ *   Set `requireResolvedServiceProps` at reconcile, where no placeholders may stage.
  * @returns The first refusal, naming the binding or class.
  */
 export const refusalOf = (
@@ -246,6 +252,7 @@ export const refusalOf = (
     previousClasses: readonly string[];
     previousBindings?: Readonly<Record<string, string>> | undefined;
     retiredClasses?: readonly string[] | undefined;
+    requireResolvedServiceProps?: boolean | undefined;
   },
 ): string | undefined => {
   for (const { sid, data } of rows) {
@@ -292,8 +299,11 @@ export const refusalOf = (
     // the App Commits beside this one; the stack sweep (`checks.ts`) checks it is one.
     if (type === "service") {
       if (item.props !== undefined) {
-        const { secret, unresolved } = inspectServiceProps(item.props);
-        if (secret || (!unresolved && !isServiceProps(item.props))) {
+        const { refused, unresolved } = inspectServiceProps(item.props);
+        if (
+          refused ||
+          (unresolved ? options.requireResolvedServiceProps : !isServiceProps(item.props))
+        ) {
           return `service binding ${name}'s \`props\` must be a JSON object without secrets; props are stored in the Artifact`;
         }
         unresolvedProps = unresolved;
