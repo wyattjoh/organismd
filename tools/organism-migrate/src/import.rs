@@ -288,8 +288,7 @@ pub async fn run(input: Input, operation: Operation) -> Result<()> {
             kind == database::Kind::Object || manifest.format == 2,
             "bundled cell requires a new Export"
         );
-        let (mut namespace, id, actor) = coordinates(&cell.cell, &scripts)?;
-        let mut id = id.to_owned();
+        let coordinates = coordinates(&cell.cell, &scripts)?;
         let mut file = export_file(&dir, &cell.file)?;
         let mut db = stage.path().join("convert.sqlite");
         let copied = io::copy(&mut (&mut file).take(MAX_DB + 1), &mut File::create(&db)?)?;
@@ -310,6 +309,13 @@ pub async fn run(input: Input, operation: Operation) -> Result<()> {
             "current legacy replica differs from the Export"
         );
         fs::remove_file(restored)?;
+        let Some((mut namespace, id, actor)) = coordinates else {
+            // Keep the checked legacy Cron cell, but never seed its pending
+            // tick. The redeployed Stack supplies workerd's schedules.
+            fs::remove_file(db)?;
+            continue;
+        };
+        let mut id = id.to_owned();
         let terminal_workflow = if kind == database::Kind::Workflow {
             workflow::inspect(&db, &cell.cell)
                 .await
@@ -583,17 +589,31 @@ pub(crate) fn export_file(dir: &File, name: &str) -> Result<File> {
     Ok(file)
 }
 
-fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &'a str, [u8; 32])> {
+fn coordinates<'a>(
+    cell: &'a str,
+    scripts: &BTreeSet<&str>,
+) -> Result<Option<(String, &'a str, [u8; 32])>> {
     let (class, id) = cell
         .split_once(':')
         .context("invalid celld cell coordinates")?;
+    if class == ".cron" {
+        // In pinned celld, the reserved Cron ID is the deployment's script
+        // name, not a hashed actor ID. Match its deploy-time name grammar.
+        let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        ensure!(
+            id.len() <= 63
+                && id.bytes().next().is_some_and(alnum)
+                && id.bytes().last().is_some_and(alnum)
+                && id.bytes().all(|b| alnum(b) || b == b'-')
+                && scripts.contains(id),
+            "invalid or unknown legacy Cron Worker name"
+        );
+        return Ok(None);
+    }
     ensure!(
         matches!(class, kv::CLASS | "__D1Database" | queue::CLASS)
             || workflow::is_class(class)
-            || (!class.is_empty()
-                && class != ".cron"
-                && !class.starts_with("__")
-                && !class.contains('/')),
+            || (!class.is_empty() && !class.starts_with("__") && !class.contains('/')),
         "bundled or unsupported celld class; conversion is not implemented"
     );
     ensure!(
@@ -638,7 +658,7 @@ fn coordinates<'a>(cell: &'a str, scripts: &BTreeSet<&str>) -> Result<(String, &
         matches.next().is_none(),
         "ambiguous legacy Worker namespace"
     );
-    Ok((namespace, id, actor))
+    Ok(Some((namespace, id, actor)))
 }
 
 fn mac(key: &[u8], data: &[u8]) -> [u8; 32] {

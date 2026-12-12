@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
@@ -23,6 +24,7 @@ const ENDPOINT: &str = "http://127.0.0.1:31660";
 const ACCESS: &str = "migration-fixture";
 const SECRET: &str = "migration-fixture-not-a-real-secret";
 const APP: &str = "migration-fixture";
+const CRON_CELL: &str = ".cron:migration-fixture";
 
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
@@ -178,6 +180,7 @@ async fn fixture(case: Case) {
                 ],
             }) } else { json!({"producers": [{"binding":"QUEUE", "queue":"fixture-queue"}]}) },
             "workflows": [{"binding":"FLOW","name":"fixture-flow","class_name":"Flow"}],
+            "triggers": {"crons": if case == Case::Prune { vec!["0 0 29 2 *"] } else { vec![] }},
             "migrations": [{"tag":"v1","new_sqlite_classes":["Fixture"]}]
         })
         .to_string(),
@@ -201,6 +204,7 @@ export class Fixture {
   async alarm() {}
 }
 export default {
+  async scheduled() { console.log('legacy cron fixture tick'); },
   async queue(batch) {
     for (const m of batch.messages) {
       if (typeof m.body === 'object') {
@@ -873,13 +877,86 @@ async fn prune_fixture(
     bucket: &str,
     export: &Path,
 ) {
-    let hash = format!(
-        "{:x}",
-        Sha256::digest(fs::read(export.join("manifest.json")).unwrap())
+    let manifest_path = export.join("manifest.json");
+    let manifest_bytes = fs::read(&manifest_path).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    let cron = manifest["cells"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|cell| cell["cell"] == CRON_CELL)
+        .expect("pinned celld must export its real reserved Cron cell");
+    assert_eq!(
+        cron["rows"]["_cf_ALARM"], 1,
+        "legacy Cron has an armed tick"
     );
-    let mut import = migrate("import", bucket, export, &hash);
-    import.arg("--r2-seaweedfs-single-gateway");
-    succeeded(import).await;
+    let cron_prefix = Key::from(format!("{APP}/cells/{CRON_CELL}"));
+    let legacy_cron = || async {
+        let mut bytes = BTreeMap::new();
+        for meta in store
+            .list(Some(&cron_prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+        {
+            let body = store
+                .get(&meta.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            bytes.insert(meta.location, body);
+        }
+        bytes
+    };
+    let cron_before = legacy_cron().await;
+    assert!(cron_before.keys().any(|key| key.as_ref().ends_with(".ltx")));
+
+    // Even a repinned manifest cannot change the skipped cell's checked rows.
+    cron["rows"]["_cf_ALARM"] = json!(0);
+    let bad_manifest = serde_json::to_vec(&manifest).unwrap();
+    let bad_hash = format!("{:x}", Sha256::digest(&bad_manifest));
+    let import = |hash| {
+        let mut cmd = migrate("import", bucket, export, hash);
+        cmd.arg("--r2-seaweedfs-single-gateway");
+        cmd
+    };
+    fs::write(&manifest_path, bad_manifest).unwrap();
+    denied(
+        import(&bad_hash),
+        "SQLite image or logical checksum mismatch",
+    )
+    .await;
+    assert!(store.get(&"_organism/lease.json".into()).await.is_err());
+    fs::write(&manifest_path, &manifest_bytes).unwrap();
+
+    let hash = format!("{:x}", Sha256::digest(&manifest_bytes));
+    succeeded(import(&hash)).await;
+    succeeded(migrate("verify", bucket, export, &hash)).await;
+    let target = Key::from(format!("{APP}/v1/do"));
+    let objects = store
+        .list(Some(&target))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    // Two ordinary DOs, KV, D1, Queue, and three terminal Workflows.
+    assert_eq!(
+        objects.len(),
+        16,
+        "eight snapshots and owners, none for Cron"
+    );
+    let alarms = Key::from(format!("{APP}/v1/alarms"));
+    let alarms = store
+        .list(Some(&alarms))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        alarms.len(),
+        2,
+        "ordinary DO and Queue alarms, no Cron tick"
+    );
     for key in [
         format!("{APP}/unrecognized/keep"),
         format!("{APP}-other/cells/keep"),
@@ -989,7 +1066,12 @@ async fn prune_fixture(
     denied(outside, "not canonical celld LTX for this App").await;
     fs::write(export.join("prune.json"), &allowlist).unwrap();
 
-    let backup = export.join("prune-00000000.ltx");
+    // Never use the retained Cron cell as the probe's destructive test key.
+    let probe = candidates
+        .iter()
+        .position(|key| !key.starts_with(&format!("{cron_prefix}/")))
+        .expect("a non-Cron LTX segment for the disposable probe");
+    let backup = export.join(format!("prune-{probe:08}.ltx"));
     let original = fs::read(&backup).unwrap();
     let mut corrupt = original.clone();
     corrupt[0] ^= 1;
@@ -1009,8 +1091,8 @@ async fn prune_fixture(
     denied(confirm(plan), "live Registry record conflicts").await;
     store.put(&registry, stub.into()).await.unwrap();
 
-    let key = Key::parse(&candidates[0]).unwrap();
-    let unrelated = Key::parse(candidates[0].replace("/e1/", "/e999999999/")).unwrap();
+    let key = Key::parse(&candidates[probe]).unwrap();
+    let unrelated = Key::parse(candidates[probe].replace("/e1/", "/e999999999/")).unwrap();
     assert_ne!(key, unrelated);
     store
         .put_opts(
@@ -1027,6 +1109,8 @@ async fn prune_fixture(
 
     prune_delete_probe(store, bucket, &key, original, preview(), confirm(plan)).await;
     succeeded(migrate("verify", bucket, export, &hash)).await;
+    assert_eq!(legacy_cron().await, cron_before);
+    println!("legacy Cron bytes retained; no workerd snapshot, owner, or tick");
     let after = inventory().await;
     assert_eq!(
         before

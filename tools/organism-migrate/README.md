@@ -86,8 +86,10 @@ only the internal storage schema. It validates stored actor names against
 preserved IDs. A pending ordinary Durable Object alarm keeps its original Unix
 millisecond deadline, stored as signed Unix nanoseconds in the SQLite snapshot.
 Retried alarms, ambiguous or inconsistent alarm/wake records, and deadlines out
-of range for workerd are refused. Facets and unsupported encodings are refused;
-legacy cron is not seeded.
+of range for workerd are refused. Facets and unsupported encodings are refused.
+A reserved celld `.cron:<script>` cell for a supplied `--script` is verified
+against the Export and retained in the legacy layout. It produces no workerd
+snapshot, owner, or pending tick. Schedules come from the redeployed Stack.
 
 Alarm entries live under `<app>/v1/alarms/organism-migrate/`. No Node lease is
 created for this synthetic identity: stock workerd finds its entries through
@@ -231,9 +233,10 @@ not be verified.
 
 This restores the celld Registry and keeps the pre-cutover data in place. It
 never deletes a key, restores an Artifact, rewinds Stack state, or replays
-workerd writes into celld. **Do not use it after starting workerd for this
-App.** Verification can detect divergence, not prove that workerd never ran
-or undo events it sent outside the Bucket. Restarting a legacy daemon and
+workerd writes into celld. **Rollback eligibility ends at the first workerd
+launch attempt for the App, even if no Version becomes visible.** Verification
+can detect divergence, not prove that workerd never ran or undo events it sent
+outside the Bucket. Restarting a legacy daemon and
 recovering after activation require a separate operational decision. Retain
 the Export, backup and both layouts. The restored record is not an accepted
 predecessor for re-importing the original Export.
