@@ -545,7 +545,7 @@ const unsupportedProp = (props: Record<string, unknown>, keys: readonly string[]
 
 const jurisdiction = (value: unknown) =>
   value !== UNRESOLVED && value !== undefined && value !== "default"
-    ? `jurisdiction ${typeof value === "string" ? JSON.stringify(value) : "(not a string; an Effect prop reaches the provider unevaluated)"} is not supported; celld has none`
+    ? `jurisdiction ${typeof value === "string" ? JSON.stringify(value) : "(not a string; an Effect prop reaches the provider unevaluated)"} is not supported by an Organism`
     : undefined;
 
 /**
@@ -642,7 +642,7 @@ export const dataRefusal = <Props>(
   const nameRefusal = name === undefined ? undefined : check.checkName(name);
   return nameRefusal === undefined
     ? undefined
-    : `name ${JSON.stringify(name)} is not one celld accepts; ${nameRefusal}`;
+    : `name ${JSON.stringify(name)} is not one an Organism accepts; ${nameRefusal}`;
 };
 
 /**
@@ -685,7 +685,7 @@ const consumersRefusal = Effect.fn(function* (stack: Declared) {
         : Object.keys(Output.upstreamAny(declared.queueId)).sort().join(",");
     const other = queue === "" ? undefined : consumed.get(queue);
     if (other !== undefined) {
-      return `Queue Consumers ${other} and ${resource.FQN} consume the same queue; celld delivers a queue to one consumer`;
+      return `Queue Consumers ${other} and ${resource.FQN} consume the same queue; an Organism delivers a queue to one consumer`;
     }
     consumed.set(queue, resource.FQN);
   }
@@ -782,7 +782,7 @@ const sharedClassRefusal = (stack: Declared) => {
       for (const className of declaredClassesOf(stack, fqn)) {
         const other = hosts.get(className);
         if (other !== undefined) {
-          return `${componentLabel(component)}: Workers ${other} and ${fqn} both host Durable Object class ${className}, and celld runs one class of a name per App; host it on one Worker, expose RPC methods on it that use the class, and call them through \`bindWorker\``;
+          return `${componentLabel(component)}: Workers ${other} and ${fqn} both host Durable Object class ${className}, and the provider supports only one class of a name per App; host it on one Worker, expose RPC methods on it that use the class, and call them through \`bindWorker\``;
         }
         hosts.set(className, fqn);
       }

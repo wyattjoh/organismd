@@ -71,7 +71,7 @@ export const migrationsInput = (value: unknown): MigrationsInput => {
   if (table !== undefined && (typeof table !== "string" || !isIdentifier(table))) {
     return {
       kind: "refused",
-      refusal: `\`migrations.table\` ${JSON.stringify(table)} is not a plain identifier, which celld takes as its tracking table`,
+      refusal: `\`migrations.table\` ${JSON.stringify(table)} is not a plain identifier, which Organism requires for its tracking table`,
     };
   }
   return typeof dir === "string"
@@ -112,7 +112,7 @@ const MAX_PREFIX = 18446744073709551615n;
 const fileRefusal = (name: string) => {
   const digits = /^\d+/.exec(name)?.[0];
   if (digits === undefined) {
-    return `migration ${JSON.stringify(name)} has no numeric prefix; name it NNNN_description.sql, since celld applies migrations in the order of their prefixes`;
+    return `migration ${JSON.stringify(name)} has no numeric prefix; name it NNNN_description.sql, since Organism applies migrations in the order of their prefixes`;
   }
   if (BigInt(digits) > MAX_PREFIX) {
     return `migration ${JSON.stringify(name)} has a numeric prefix that does not fit in an unsigned 64-bit number; use a shorter prefix`;
@@ -162,7 +162,7 @@ export const readMigrations = (input: MigrationsInput): Effect.Effect<D1Migratio
         );
         if (nested.some((name) => String(name).toLowerCase().endsWith(".sql"))) {
           return yield* Effect.fail(
-            `\`migrations\`: ${path.join(input.dir, entry.name)} holds .sql files, and celld reads migrations only from the directory itself, as NNNN_description.sql files`,
+            `\`migrations\`: ${path.join(input.dir, entry.name)} holds .sql files, and Organism reads migrations only from the directory itself, as NNNN_description.sql files`,
           );
         }
         continue;

@@ -105,11 +105,11 @@ describe("a static Astro Website", () => {
         status: 200,
         body: "<!DOCTYPE html><html><body><h1>A static page</h1></body></html>",
       });
-      // A known gap: celld refuses a request path ending in `/` other than
-      // `/`, so a nested `docs/index.html` answers 404, as `/docs` and
-      // `/docs/index.html` redirect there. This fails once celld serves it.
       for (const nested of ["/docs/", "/docs", "/docs/index.html"]) {
-        expect(await fetchApp(app, nested)).toEqual({ status: 404, body: "Not found" });
+        expect(await fetchApp(app, nested)).toEqual({
+          status: 200,
+          body: "<!DOCTYPE html><html><body><h1>A nested page</h1></body></html>",
+        });
       }
       expect(await fetchApp(app, "/hello.txt")).toEqual({ status: 200, body: "a static file\n" });
       expect((await fetchApp(app, "/missing")).status).toBe(404);

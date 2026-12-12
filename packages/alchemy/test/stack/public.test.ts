@@ -53,14 +53,16 @@ describe("a Worker's public hostname", () => {
   );
 
   test(
-    "change in place, without replacing the App or restarting its Nodes",
+    "Rolls to change the hostname without replacing the App",
     async () => {
       shop.write("alchemy.run.ts", source(`domain: ${JSON.stringify(second)},`));
       expect(await plansUpdate()).toBe(true);
       expectSuccess("alchemy deploy", await shop.deploy());
       const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
-      expect(app.nodes.map((node: any) => node.pid)).toEqual(pids);
+      const current = app.nodes.map((node: any) => node.pid);
+      expect(current).not.toEqual(pids);
+      pids = current;
       expect(await hostnames()).toEqual([[second]]);
       expect((await attributes(shop.stage, "Api")).url).toBe(`https://${second}`);
     },
@@ -75,7 +77,7 @@ describe("a Worker's public hostname", () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
-      expect(app.nodes.map((node: any) => node.pid)).toEqual(pids);
+      expect(app.nodes.map((node: any) => node.pid)).not.toEqual(pids);
       expect(await hostnames()).toEqual([undefined]);
       const attrs = await attributes(shop.stage, "Api");
       expect(attrs.organism.public).toBeUndefined();

@@ -224,7 +224,7 @@ export const readSiteAssets = Effect.fn("Organism.readSiteAssets")(function* (
   if (total > MAX_TOTAL_BYTES) {
     return yield* Effect.fail(
       new Cloudflare.TooManyAssetsError({
-        message: `Assets in ${props.directory} total ${total} bytes; celld deploys at most 1 GiB`,
+        message: `Assets in ${props.directory} total ${total} bytes; an Organism deploys at most 1 GiB`,
         directory: props.directory,
         count: files.length,
       }),

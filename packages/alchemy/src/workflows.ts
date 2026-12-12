@@ -44,11 +44,11 @@ export const isWorkflowName = (name: string) => /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63
 export const workflowPropsRefusal = (props: Record<string, unknown>): string | undefined => {
   const key = UNSUPPORTED_WORKFLOW_PROPS.find((key) => isSet(props[key]));
   if (key !== undefined) {
-    return `\`${key}\` is not supported by an Organism; celld runs Workflows without step limits, schedules or jurisdictions`;
+    return `\`${key}\` is not supported by an Organism; Organism runs Workflows without step limits, schedules or jurisdictions`;
   }
   const name = props.workflowName;
   return typeof name === "string" && !isWorkflowName(name)
-    ? `\`workflowName\` ${JSON.stringify(name)} is not one celld accepts; use 1 to 64 letters, digits, \`-\` and \`_\`, not starting with \`-\``
+    ? `\`workflowName\` ${JSON.stringify(name)} is not one an Organism accepts; use 1 to 64 letters, digits, \`-\` and \`_\`, not starting with \`-\``
     : undefined;
 };
 
@@ -65,7 +65,7 @@ export const crossWorkerWorkflowSweep = (stack: Declared, fqn: string) => {
       continue;
     }
     if (isLookedUp(item.scriptName)) {
-      return `Workflow binding ${item.name} binds a Workflow found with \`Workflow.lookup\`, which another Worker hosts; celld runs a Workflow only in the Worker that declares it, so expose RPC methods on the hosting Worker that use it and call them through \`bindWorker\``;
+      return `Workflow binding ${item.name} binds a Workflow found with \`Workflow.lookup\`, which another Worker hosts; an Organism runs a Workflow only in the Worker that declares it, so expose RPC methods on the hosting Worker that use it and call them through \`bindWorker\``;
     }
     const host = workerNamedBy(stack, item.scriptName);
     if (host === fqn) {
@@ -133,7 +133,7 @@ export const workflowHostingRefusal = (stack: Declared) => {
       return `Workflow ${resource.LogicalId}: no Worker hosts it; declare it in the Worker that runs it, with \`Cloudflare.Workflow\` in an Effect-native Worker or in an ordinary Worker's \`env\``;
     }
     if (hosts.length > 1) {
-      return `Workflow ${resource.LogicalId} is hosted by Workers ${listed(hosts)}; celld runs a Workflow only in the Worker that declares it, so host it in one Worker`;
+      return `Workflow ${resource.LogicalId} is hosted by Workers ${listed(hosts)}; an Organism runs a Workflow only in the Worker that declares it, so host it in one Worker`;
     }
   }
   return undefined;
@@ -163,7 +163,7 @@ export const duplicateWorkflowRefusal = (stack: Declared, fqn: string) => {
           : "";
     const other = key === "" ? undefined : seen.get(key);
     if (other !== undefined && other !== item.name) {
-      return `Workflow ${key} is bound twice, as ${other} and ${item.name}; celld takes a Workflow once per Worker, so bind it once`;
+      return `Workflow ${key} is bound twice, as ${other} and ${item.name}; Organism currently supports one binding to each Workflow per Worker`;
     }
     seen.set(key, item.name);
   }

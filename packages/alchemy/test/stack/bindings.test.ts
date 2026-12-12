@@ -95,6 +95,38 @@ test(
 );
 
 test(
+  "delivers service props to a named entrypoint through a dotted binding",
+  async () => {
+    const app = stack({
+      "alchemy.run.ts": stackSource({
+        preamble: `const target = yield* Cloudflare.Worker("Target", {
+          main: "./target.ts", compatibility: { date: "2026-09-01" },
+        });`,
+        statements: `yield* worker.bind("Target", { bindings: [{
+          type: "service", name: "Model.Service", service: target.workerName,
+          entrypoint: "Named", props: { tenant: "synthetic", flags: [true, false] },
+        }] });`,
+      }),
+      "target.ts": `import { WorkerEntrypoint } from "cloudflare:workers";
+export class Named extends WorkerEntrypoint {
+  fetch() { return Response.json(this.ctx.props); }
+}
+export default { fetch() { return new Response("wrong entrypoint"); } };`,
+      "worker.ts": `export default { fetch(request, env) { return env["Model.Service"].fetch(request); } };`,
+    });
+    try {
+      expectSuccess("alchemy deploy", await app.deploy());
+      const result = await serve(app.stage, "/");
+      expect(result.status).toBe(200);
+      expect(JSON.parse(result.body)).toEqual({ tenant: "synthetic", flags: [true, false] });
+    } finally {
+      await app.dispose();
+    }
+  },
+  DEPLOY_TIMEOUT,
+);
+
+test(
   "loads a Dynamic Worker through a Worker Loader binding",
   async () => {
     const loader = stack({
@@ -200,9 +232,9 @@ const cases: [string, string, string, { preamble?: string; workerProps?: string 
     "Containers are not supported",
   ],
   [
-    "a binding name celld rejects",
-    `yield* worker.bind("Cache", { bindings: [{ type: "kv_namespace", name: "Model.Cache", namespaceId: "cache" }] });`,
-    'binding name "Model.Cache" is not one celld accepts',
+    "an empty binding name",
+    `yield* worker.bind("Cache", { bindings: [{ type: "kv_namespace", name: "", namespaceId: "cache" }] });`,
+    'binding name "" must be nonempty and contain no NUL',
   ],
   [
     "an env name organism reserves",

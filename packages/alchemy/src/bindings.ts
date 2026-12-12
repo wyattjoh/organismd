@@ -122,7 +122,7 @@ const hasUnresolvedProps = (value: unknown, visited = new Set<object>()): boolea
  * @returns The refusal.
  */
 export const crossWorkerWorkflowRefusal = (name: string, className: string, host: string) =>
-  `Workflow binding ${name} reaches Workflow class ${className} on another Worker (${host}), which an Organism does not support; celld runs a Workflow only in the Worker that declares it, so expose RPC methods on ${host} that use it and call them through \`bindWorker\``;
+  `Workflow binding ${name} reaches Workflow class ${className} on another Worker (${host}), which an Organism does not support; an Organism runs a Workflow only in the Worker that declares it, so expose RPC methods on ${host} that use it and call them through \`bindWorker\``;
 
 /**
  * Every binding the Worker's binding data records, in row order.
@@ -288,7 +288,7 @@ export const refusalOf = (
     if (type === "r2_bucket") {
       const jurisdiction = item.jurisdiction;
       if (known(jurisdiction) && jurisdiction !== undefined && jurisdiction !== "default") {
-        return `R2 binding ${name} sets jurisdiction ${JSON.stringify(jurisdiction)}, which celld does not have`;
+        return `R2 binding ${name} sets jurisdiction ${JSON.stringify(jurisdiction)}, which an Organism does not support`;
       }
     }
     // A Workflow runs in the Worker that declares it: Alchemy records no
