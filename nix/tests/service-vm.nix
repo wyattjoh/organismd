@@ -266,11 +266,13 @@ pkgs.testers.runNixOSTest {
         assert down["pid"] == node["pid"] and down["exitReason"] == "oom", down
         assert down["backoff"]["delayMs"] == 1000, down
         machine.succeed("grep -qx 'oom allocator touched pages' /run/oom-probe-response")
-        assert down["cgroup"]["oomKills"] == 1, down
+        # A group OOM need not increment oom_kill exactly once. The fresh
+        # leaf's positive count must account for the whole service delta.
+        leaf_kills = down["cgroup"]["oomKills"]
         kills_after = oom_kills()
-        assert kills_after == kills_before + 1, (kills_before, kills_after)
+        assert leaf_kills > 0 and kills_after - kills_before == leaf_kills, (leaf_kills, kills_before, kills_after)
         print(f"OOM: pid={down['pid']} exitReason={down['exitReason']} delayMs={down['backoff']['delayMs']} "
-              f"leaf oom_kill={down['cgroup']['oomKills']} service oom_kill={kills_before}->{kills_after}")
+              f"leaf oom_kill={leaf_kills} service oom_kill={kills_before}->{kills_after}")
         machine.succeed("journalctl -u organism.service --no-pager | grep -F " +
                         shlex.quote("workerd Instance " + str(node["pid"]) + " exited (reason: oom)"))
         machine.succeed("test ! -e /proc/" + str(node["pid"]))
