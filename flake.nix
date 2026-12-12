@@ -19,7 +19,13 @@
         default = self.nixosModules.organism;
       };
       # Separate strict KVM lane: rootless container CI cannot execute this.
-      nixosTests.${system}.organism = import ./nix/tests/service-vm.nix { inherit pkgs; };
+      nixosTests.${system} = {
+        organism = import ./nix/tests/service-vm.nix { inherit pkgs; };
+        organism-oom = import ./nix/tests/service-vm.nix {
+          inherit pkgs;
+          oomOnly = true;
+        };
+      };
       packages.${system} = {
         inherit organismctl;
         inherit (organismctl) celld workerd;

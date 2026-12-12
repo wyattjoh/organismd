@@ -1,7 +1,10 @@
 # Strict installed-service acceptance. No harness daemon or fake celld.
-{ pkgs }:
+{
+  pkgs,
+  oomOnly ? false,
+}:
 pkgs.testers.runNixOSTest {
-  name = "organism-confined-node";
+  name = if oomOnly then "organism-instance-oom" else "organism-confined-node";
   nodes.machine = { lib, config, ... }: {
     imports = [ ../module.nix ];
     # Test infrastructure only: the module must never replace the host kernel.
@@ -42,10 +45,7 @@ pkgs.testers.runNixOSTest {
           mode = "prefix";
           backend = "seaweedfs";
         };
-        budget = {
-          memoryMb = 2048;
-          placementWeight = 8;
-        };
+        budget.memoryMb = 2048;
       };
     };
     specialisation.disabled.configuration.services.organism.enable = lib.mkForce false;
@@ -147,15 +147,15 @@ pkgs.testers.runNixOSTest {
 
     machine.succeed("systemctl start organism.service")
     socket = "/run/organism/organismd.sock"
-    def api(method, path, body=None, expected=200, headers=None):
-        args = ["curl", "--silent", "--show-error", "--max-time", "120", "--unix-socket", socket,
+    def api(method, path, body=None, expected=200, headers=None, timeout=120):
+        args = ["curl", "--silent", "--show-error", "--max-time", str(timeout), "--unix-socket", socket,
                 "-X", method, "-H", "Content-Type: application/json", "-w", "\\n%{http_code}"]
         for key, value in (headers or {}).items():
             args += ["-H", key + ": " + value]
         if body is not None:
             args += ["--data-binary", json.dumps(body)]
         args += ["http://localhost" + path]
-        output = machine.succeed(shlex.join(args), timeout=130)
+        output = machine.succeed(shlex.join(args), timeout=timeout + 10)
         payload, code = output.rsplit("\n", 1)
         assert int(code) == expected, (code, payload)
         return json.loads(payload) if payload else None
@@ -170,6 +170,110 @@ pkgs.testers.runNixOSTest {
         assert machine.succeed("curl --silent --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
         assert machine.succeed("curl --silent --max-time 3 -H 'Authorization: Bearer invalid-test-token' -o /dev/null -w '%{http_code}' http://127.0.0.1:3004/status") == "401"
 
+    with subtest("workerd Instance hits its delegated memory Ceiling and restarts after OOM"):
+        assert api("GET", "/status")["limits"]["mode"] == "cgroup"
+        ceiling = 256
+        app_path = "/apps/oom-probe"
+        # One explicit reservation leaves a 256 MiB automatic share for the probe.
+        api("POST", "/apps", {"name": "reserved", "memoryMb": 1792}, expected=201)
+        api("POST", "/apps", {"name": "oom-probe"}, expected=201)
+        oom_worker = {"module": {"name": "worker.js", "content": """
+    export default { fetch(request) {
+      if (new URL(request.url).pathname !== "/exhaust") return new Response("oom probe ready");
+      const allocations = [];
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          // Retain and dirty external buffers to charge real pages, not V8 heap reservations.
+          allocations.push(new Uint8Array(8 * 1024 * 1024).fill(0xab));
+          controller.enqueue(encoder.encode(allocations.length === 1 ? "oom allocator touched pages\\n" : "."));
+          // Bound the workload even if the kernel fails to enforce the Ceiling.
+          if (allocations.length === 64) controller.close();
+          else await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      }));
+    }};
+    """}, "config": {"compatibility_date": "2026-09-01"}}
+        artifact = api("POST", "/artifacts", oom_worker, expected=201)["id"]
+        def commit_body(artifact):
+            return {"workers": [{"script": "oom-probe", "artifact": artifact, "service": None, "public": None}],
+                    "defaultScript": "oom-probe"}
+        api("POST", app_path + "/commit", commit_body(artifact))
+        before = api("GET", app_path)
+        node = before["nodes"][0]
+        assert node["running"] and node["sandboxed"] and node["pid"] > 0, node
+        assert node["memoryMb"] == ceiling and node["cgroup"]["oomKills"] == 0, node
+        parent_pid = machine.succeed("systemctl show -p MainPID --value organism.service").strip()
+        unit = machine.succeed("systemctl show -p ControlGroup --value organism.service").strip()
+        service_cgroup = "/sys/fs/cgroup" + unit
+
+        def memory_leaf(pid):
+            membership = machine.succeed("grep '^0::' /proc/" + str(pid) + "/cgroup").strip()[3:]
+            assert membership.rsplit("/", 1)[0] == unit, membership
+            assert membership != unit + "/organismd", membership
+            leaf = "/sys/fs/cgroup" + membership
+            assert int(machine.succeed("cat " + shlex.quote(leaf + "/memory.max"))) == ceiling * 1024 * 1024
+            return leaf
+
+        def oom_kills():
+            # The old leaf can be removed on exit; ancestor memory.events is hierarchical.
+            return int(machine.succeed("awk '$1 == \"oom_kill\" {print $2}' " + shlex.quote(service_cgroup + "/memory.events")))
+
+        def wait_for_probe(predicate, description, timeout):
+            deadline = time.monotonic() + timeout
+            while True:
+                app = api("GET", app_path, timeout=3)
+                if predicate(app["nodes"][0]):
+                    return app
+                assert time.monotonic() < deadline, (description, app)
+                time.sleep(0.05)
+
+        # Hold the predecessor in the isolated guest so both leaves remain
+        # observable after the candidate is published and before drain ends.
+        old_pid = node["pid"]
+        old_leaf = memory_leaf(old_pid)
+        oom_worker["module"]["content"] += "\n// Replacement Config"
+        artifact = api("POST", "/artifacts", oom_worker, expected=201)["id"]
+        roll = ["curl", "--fail", "--silent", "--show-error", "--max-time", "25",
+                "--unix-socket", socket, "-X", "POST", "-H", "Content-Type: application/json",
+                "--data-binary", json.dumps(commit_body(artifact)), "http://localhost" + app_path + "/commit"]
+        machine.succeed("kill -STOP " + str(old_pid))
+        try:
+            machine.succeed(shlex.join(roll) + " >/run/oom-probe-roll &")
+            before = wait_for_probe(lambda n: n["running"] and n["pid"] != old_pid, "Roll candidate", 15)
+            node = before["nodes"][0]
+            assert node["generation"] == 1 and node["memoryMb"] == ceiling, node
+            assert memory_leaf(node["pid"]) != memory_leaf(old_pid) == old_leaf
+        finally:
+            machine.execute("kill -CONT " + str(old_pid))
+        machine.wait_until_succeeds("test ! -e /proc/" + str(old_pid) + " && jq -e '.version' /run/oom-probe-roll", timeout=20)
+
+        kills_before = oom_kills()
+        url = "http://127.0.0.1:" + str(before["port"])
+        assert machine.succeed("curl --fail --silent --max-time 5 " + url) == "oom probe ready"
+        machine.succeed("curl --fail --silent --no-buffer --max-time 15 " + url + "/exhaust >/run/oom-probe-response &")
+        # Poll promptly: the first backoff lasts one second.
+        down = wait_for_probe(lambda n: not n["running"] and n.get("backoff") is not None, "OOM and backoff", 15)["nodes"][0]
+        assert down["pid"] == node["pid"] and down["exitReason"] == "oom", down
+        assert down["backoff"]["delayMs"] == 1000, down
+        machine.succeed("grep -qx 'oom allocator touched pages' /run/oom-probe-response")
+        assert down["cgroup"]["oomKills"] == 1, down
+        assert oom_kills() == kills_before + 1
+        machine.succeed("journalctl -u organism.service --no-pager | grep -F " +
+                        shlex.quote("workerd Instance " + str(node["pid"]) + " exited (reason: oom)"))
+        machine.succeed("test ! -e /proc/" + str(node["pid"]))
+
+        after = wait_for_probe(lambda n: n["running"] and n["pid"] != node["pid"], "restarted Instance", 90)
+        replacement = after["nodes"][0]
+        assert after["version"] == before["version"] and replacement["generation"] == node["generation"], after
+        assert replacement["restarts"] == node["restarts"] + 1, replacement
+        memory_leaf(replacement["pid"])
+        assert machine.succeed("systemctl show -p MainPID --value organism.service").strip() == parent_pid
+        assert machine.succeed("curl --fail --silent --max-time 5 http://127.0.0.1:" + str(after["port"])) == "oom probe ready"
+        api("DELETE", app_path, expected=204)
+        api("DELETE", "/apps/reserved", expected=204)
+  ''
+  + pkgs.lib.optionalString (!oomOnly) ''
     # Same probe Worker as tests/sandbox.rs, deployed through the public API.
     worker = {"module": {"name": "worker.js", "content": """
     export default { async fetch(request, env) {
