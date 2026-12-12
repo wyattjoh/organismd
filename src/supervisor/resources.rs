@@ -12,17 +12,21 @@ fn explicit_mb(apps: &[&App]) -> u128 {
 }
 
 /// The Ceiling at Instance launch. Both Instances of a Roll take their own
-/// full Ceiling; the App counts only once when dividing the budget.
+/// full Ceiling; the proposed App replaces its live settings in the budget.
 pub fn ceiling_mb(budget: &Budget, apps: &[&App], app: &App) -> Result<u64, String> {
     if let Some(limit) = app.memory_mb {
         return Ok(limit);
     }
-    let automatic = apps
-        .iter()
-        .filter(|app| app.memory_mb.is_none())
-        .count()
-        .max(1) as u64;
-    let left = u128::from(budget.memory_mb).saturating_sub(explicit_mb(apps)) as u64;
+    let peers = apps.iter().filter(|peer| peer.name != app.name);
+    let automatic = 1 + peers
+        .clone()
+        .filter(|peer| peer.memory_mb.is_none())
+        .count() as u64;
+    let explicit = peers
+        .filter_map(|peer| peer.memory_mb)
+        .map(u128::from)
+        .sum();
+    let left = u128::from(budget.memory_mb).saturating_sub(explicit) as u64;
     match left / automatic {
         0 => Err(format!(
             "the host budget leaves App {} no memory (MB); lower another App's limit, give this App its own, or raise the budget",
@@ -73,6 +77,18 @@ mod tests {
         assert_eq!(ceiling_mb(&BUDGET, &apps, &pinned).unwrap(), 1024);
         assert_eq!(ceiling_mb(&BUDGET, &apps, &first).unwrap(), 1536);
         assert_eq!(ceiling_mb(&BUDGET, &apps, &second).unwrap(), 1536);
+    }
+
+    #[test]
+    fn clearing_an_explicit_ceiling_counts_the_app_as_automatic_once() {
+        let reserved = app("reserved", Some(1792), None);
+        let old = app("probe", Some(192), None);
+        let automatic = app("probe", None, None);
+        let budget = Budget { memory_mb: 2048 };
+        assert_eq!(
+            ceiling_mb(&budget, &[&reserved, &old], &automatic).unwrap(),
+            256
+        );
     }
 
     #[test]
