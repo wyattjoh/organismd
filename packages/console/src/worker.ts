@@ -3,6 +3,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import ConsoleLive from "./live.ts";
@@ -18,8 +19,7 @@ export default class Console extends Cloudflare.Worker<Console>()(
       Promise.all([import("@wyattjoh/organism-alchemy"), import("./site.ts")]),
     );
     const connection = yield* credentials().pipe(Effect.orDie);
-    const url = yield* Config.String("ORGANISM_RUNTIME_URL").pipe(
-      Config.withDefault(connection.url),
+    const runtimeUrl = yield* Config.option(Config.String("ORGANISM_RUNTIME_URL")).pipe(
       Effect.orDie,
     );
     // The App's name, pinned so it stays put; the stack test deploys
@@ -31,7 +31,13 @@ export default class Console extends Cloudflare.Worker<Console>()(
     return {
       name,
       main: import.meta.url,
-      env: { ORGANISM_URL: url, ORGANISM_API_TOKEN: connection.token, SITE: yield* Site },
+      env: {
+        ...(Option.isSome(runtimeUrl)
+          ? { ORGANISM_RUNTIME_URL: runtimeUrl.value }
+          : { ORGANISM_URL: connection.url }),
+        ORGANISM_API_TOKEN: connection.token,
+        SITE: yield* Site,
+      },
       compatibility: { date: "2026-09-01" },
     };
   }),

@@ -97,6 +97,8 @@ pub struct Supervisor {
     port_range: PortRange,
     /// Ports no App's block may hold.
     reserved: Vec<u16>,
+    /// The concrete bound TCP API and the Apps granted access to it.
+    native_api: Option<(SocketAddr, Vec<String>)>,
     /// How long a Roll waits for the App's new Node to serve.
     roll_timeout: Duration,
     d1_migration_timeout: Duration,
@@ -385,6 +387,7 @@ impl Supervisor {
             budget,
             port_range: PortRange::default(),
             reserved: Vec::new(),
+            native_api: None,
             roll_timeout: Duration::from_secs(120),
             d1_migration_timeout: Duration::from_secs(
                 crate::config::D1Config::default().migration_timeout_seconds,
@@ -428,6 +431,21 @@ impl Supervisor {
     pub fn with_reserved_ports(mut self, ports: Vec<u16>) -> Self {
         self.reserved = ports;
         self
+    }
+
+    /// Shares the authenticated TCP listener with the named native Apps only.
+    pub(crate) fn with_native_api(mut self, bound: Option<SocketAddr>, apps: Vec<String>) -> Self {
+        // A wildcard is a listening policy, not a destination. Never infer
+        // loopback (or another local address) from it.
+        self.native_api = bound
+            .filter(|addr| addr.port() != 0 && !addr.ip().to_canonical().is_unspecified())
+            .map(|addr| (addr, apps));
+        self
+    }
+
+    fn native_api_for(&self, app: &str) -> Option<SocketAddr> {
+        let (address, apps) = self.native_api.as_ref()?;
+        apps.iter().any(|name| name == app).then_some(*address)
     }
 
     /// Gives a Roll's new Node `timeout` to serve.

@@ -1,8 +1,8 @@
 // Deploys the console to an Organism: its Worker, which serves `/api/live`,
 // and the SPA it binds, a Vite Website Alchemy builds. Select an Organism
 // Alchemy profile with --profile (or set ORGANISM_URL and
-// ORGANISM_API_TOKEN). ORGANISM_RUNTIME_URL overrides the profile URL for the
-// Organism's Nodes only; the token is a Brokered secret. The Worker is the
+// ORGANISM_API_TOKEN). Leave ORGANISM_RUNTIME_URL unset to prefer the native
+// private API binding when present; the token is a Brokered secret. The Worker is the
 // App `console` (ORGANISM_CONSOLE_NAME overrides it), served on its `url`:
 // its Tailscale Service, or its Node's loopback port on an Organism without
 // Tailscale.

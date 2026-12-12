@@ -263,7 +263,9 @@ pub struct BaseRuleset {
 impl BaseRuleset {
     /// Adds the rules of a workerd Instance with data directory `node_dir`
     /// and cluster port `cluster`: its directory, binding that cluster port
-    /// and connecting to the other slot's cluster port. The child still adds
+    /// and connecting to the other slot's cluster port. An App with a private
+    /// API binding may also connect to the authenticated API's bound port.
+    /// The child still adds
     /// `/proc/self` and restricts itself.
     #[allow(
         dead_code,
@@ -274,6 +276,7 @@ impl BaseRuleset {
         program: &Path,
         node_dir: &Path,
         cluster: u16,
+        api_app: Option<&str>,
     ) -> anyhow::Result<Ruleset> {
         let program = program
             .canonicalize()
@@ -292,6 +295,9 @@ impl BaseRuleset {
         self.ruleset
             .add_net_port(peer, ACCESS_NET_CONNECT_TCP)
             .with_context(|| format!("sandbox: allowing peer cluster connect port {peer}"))?;
+        if let Some(app) = api_app {
+            self.allow_api_port(app)?;
+        }
         Ok(self.ruleset)
     }
 
@@ -307,15 +313,24 @@ impl BaseRuleset {
         std::fs::create_dir_all(&tmp)
             .with_context(|| format!("sandbox: creating {}", tmp.display()))?;
         allow(&self.ruleset, &Grant::new(node_dir, NODE_DIR))?;
-        let api = (self.plan.api_port)
-            .filter(|_| self.plan.api_apps.iter().any(|name| name == app))
-            .map(|port| (port, ACCESS_NET_CONNECT_TCP));
-        for (port, access) in ports.into_iter().chain(api) {
+        for (port, access) in ports {
             self.ruleset
                 .add_net_port(port, access)
                 .with_context(|| format!("sandbox: allowing port {port}"))?;
         }
+        self.allow_api_port(app)?;
         Ok(self.ruleset)
+    }
+
+    fn allow_api_port(&self, app: &str) -> anyhow::Result<()> {
+        if let Some(port) = self.plan.api_port
+            && self.plan.api_apps.iter().any(|name| name == app)
+        {
+            self.ruleset
+                .add_net_port(port, ACCESS_NET_CONNECT_TCP)
+                .with_context(|| format!("sandbox: allowing API connect port {port}"))?;
+        }
+        Ok(())
     }
 }
 

@@ -39,6 +39,8 @@ pub struct DaemonConfig {
     pub endpoint: Option<String>,
     /// Also serve the API on a loopback TCP port, requiring this bearer token.
     pub api_token: Option<String>,
+    /// Override the TCP listener's address (normally loopback with port zero).
+    pub api_listen: Option<SocketAddr>,
     /// This age identity seals Commit bindings and State. The harness
     /// writes it to a 0600 file named by `secrets.identityFile`.
     pub secrets_identity: Option<String>,
@@ -101,6 +103,7 @@ impl Default for DaemonConfig {
             lease_ttl_seconds: None,
             endpoint: None,
             api_token: None,
+            api_listen: None,
             secrets_identity: None,
             secrets_identity_credential: false,
             env: Vec::new(),
@@ -243,7 +246,11 @@ impl Harness {
         let path = dir.join("config.jsonc");
         let mut api = json!({ "socket": socket_path(dir) });
         if config.api_token.is_some() {
-            api["listen"] = json!("127.0.0.1:0");
+            api["listen"] = json!(
+                config
+                    .api_listen
+                    .unwrap_or_else(|| "127.0.0.1:0".parse().unwrap())
+            );
         }
         let mut body = json!({
             "bucket": bucket.name,

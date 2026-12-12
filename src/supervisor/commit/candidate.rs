@@ -293,6 +293,11 @@ impl Supervisor {
             public: "public".into(),
             operator: "operator".into(),
         };
+        let console_api = self.native_api_for(app).filter(|_| {
+            workers
+                .iter()
+                .any(|worker| worker.artifact.module.is_some())
+        });
         let encoded = encode_preflighted_app_config(
             &AppConfigInput {
                 workers: &workers,
@@ -312,6 +317,7 @@ impl Supervisor {
                 key,
                 storage_root: data_dir.clone(),
                 r2_store: Some(r2_store),
+                console_api,
             },
             class_plan,
             secrets,
@@ -320,7 +326,14 @@ impl Supervisor {
         .map_err(Error::Invalid)?;
         let program = workerd::locate().map_err(Error::Internal)?;
         let sandbox = base
-            .map(|base| base.for_workerd(&program, &data_dir, cluster.port()))
+            .map(|base| {
+                base.for_workerd(
+                    &program,
+                    &data_dir,
+                    cluster.port(),
+                    console_api.map(|_| app.as_str()),
+                )
+            })
             .transpose()
             .map_err(Error::Internal)?;
         self.refuse_while_closing()?;

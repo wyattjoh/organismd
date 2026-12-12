@@ -223,18 +223,16 @@ async fn serve(
     let bucket_for_tokens = bucket.clone();
     let stacks = Arc::new(Stacks::new(bucket.clone(), sealer.clone()));
     // As bound, so a kernel-picked port counts too.
-    let reserved = remote
-        .iter()
-        .map(|listener| listener.local_addr().map(|address| address.port()))
-        .chain(config.loopback_endpoint_port().map(Ok))
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let api_address = remote.as_ref().map(TcpListener::local_addr).transpose()?;
+    let reserved = api_address
+        .map(|address| address.port())
+        .into_iter()
+        .chain(config.loopback_endpoint_port())
+        .collect();
     // With the ports as bound, so a kernel-picked API port is denied too.
     let sandbox = match sandbox_view.mode {
         SandboxMode::Landlock => Some(Sandbox::new(sandbox::Settings {
-            api_port: match &remote {
-                Some(listener) => Some(listener.local_addr()?.port()),
-                None => None,
-            },
+            api_port: api_address.map(|address| address.port()),
             ..sandbox_settings(config, celld.program())
         })?),
         SandboxMode::None => None,
@@ -253,6 +251,7 @@ async fn serve(
         .with_cgroup_parent(cgroup_parent)
         .with_port_range(config.celld.port_range)
         .with_reserved_ports(reserved)
+        .with_native_api(api_address, config.sandbox.api_apps.clone())
         .with_sandbox(sandbox, sandbox_view)
         .with_roll_timeout(Duration::from_secs(config.roll_timeout_seconds))
         .with_operator(

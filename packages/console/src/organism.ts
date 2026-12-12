@@ -1,10 +1,12 @@
-// organismd's API as the console Worker reaches it, over TCP: `ORGANISM_URL`
-// is a plain var, and the bearer token `ORGANISM_API_TOKEN` a Brokered
-// secret, so it never enters the Worker's Artifact.
+// organismd's authenticated TCP API. The bearer token `ORGANISM_API_TOKEN`
+// is a Brokered secret, so it never enters the Worker's Artifact.
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -15,16 +17,41 @@ import type { LogTarget } from "./feed.ts";
  * A client for organismd's `GET /events`, `GET /apps/{name}/workers` and
  * `GET /apps/{name}/logs`.
  */
-export const Organism = Effect.sync(() => {
+export const Organism = Effect.gen(function* () {
+  const env = Option.getOrUndefined(
+    yield* Effect.serviceOption(Cloudflare.Workers.WorkerEnvironment),
+  );
+  const api = env?.__ORGANISM_CONSOLE_API as
+    | { fetch: (...args: Parameters<typeof globalThis.fetch>) => Promise<Response> }
+    | undefined;
   // Resolve at request time from the Worker's explicit env bindings, not
   // from the deploy machine's environment during Alchemy's Init phase.
   const client = Effect.gen(function* () {
-    const url = yield* Config.String("ORGANISM_URL");
+    const override = yield* Config.option(Config.String("ORGANISM_RUNTIME_URL"));
+    const useBinding = api !== undefined && Option.isNone(override);
+    // The URL supplies only the HTTP path on the private transport. workerd
+    // connects to the daemon-owned address encoded in the service binding.
+    const url = useBinding
+      ? "http://organism-api.invalid"
+      : Option.isSome(override)
+        ? override.value
+        : yield* Config.String("ORGANISM_URL");
     const token = yield* Config.Redacted("ORGANISM_API_TOKEN");
     return (yield* HttpClient.HttpClient).pipe(
       HttpClient.mapRequest((request) =>
         request.pipe(HttpClientRequest.prependUrl(url), HttpClientRequest.bearerToken(token)),
       ),
+      HttpClient.transformResponse((effect) => {
+        const request = effect.pipe(
+          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+        );
+        if (!useBinding) return request;
+        const fetch = (...args: Parameters<typeof globalThis.fetch>) => api.fetch(...args);
+        // FetchHttpClient calls the Web function, not Bun's extra preconnect property.
+        return request.pipe(
+          Effect.provideService(FetchHttpClient.Fetch, fetch as typeof globalThis.fetch),
+        );
+      }),
     );
   });
   return {

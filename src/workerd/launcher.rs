@@ -1016,6 +1016,7 @@ export class MovedCounter {
                 key: "launcher-fixture-cluster-secret-at-least-32-bytes".into(),
                 storage_root: storage_root.into(),
                 r2_store: None,
+                console_api: None,
             },
             classes,
             &Default::default(),

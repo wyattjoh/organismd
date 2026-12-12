@@ -1,6 +1,7 @@
 //! Deterministic App Config production from content-addressed Artifacts.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use capnp::message::{Builder, HeapAllocator};
@@ -14,6 +15,9 @@ mod router;
 mod secret_bindings;
 
 pub(crate) use self::r2::R2Store;
+
+const CONSOLE_API_SERVICE: &str = "__organism-console-api";
+const CONSOLE_API_BINDING: &str = "__ORGANISM_CONSOLE_API";
 
 pub(crate) use self::classes::{
     ClassPlan, preflight_class_roll, preflight_class_update, restore_class_plan,
@@ -70,6 +74,8 @@ pub struct ClusterSettings {
     /// Per-Instance writable workerd storage root for generated disk services.
     pub storage_root: PathBuf,
     pub(crate) r2_store: Option<R2Store>,
+    /// The daemon-owned authenticated TCP listener, only for a granted App.
+    pub(crate) console_api: Option<SocketAddr>,
 }
 
 impl Default for ClusterSettings {
@@ -80,6 +86,7 @@ impl Default for ClusterSettings {
             key: "test-cluster-key-that-is-at-least-32-bytes".into(),
             storage_root: "/var/lib/organism/shop".into(),
             r2_store: None,
+            console_api: None,
         }
     }
 }
@@ -201,6 +208,7 @@ fn encode_config(
         .iter()
         .filter(|worker| worker.artifact.module.is_some())
         .count();
+    let console_api = cluster.console_api.filter(|_| worker_service_count != 0);
     let asset_service_count = workers
         .iter()
         .filter(|worker| worker.artifact.config.contains_key("assets"))
@@ -219,6 +227,12 @@ fn encode_config(
     {
         return Err("R2 infrastructure cannot be a socket target".into());
     }
+    if [&sockets.public_service, &sockets.operator_service]
+        .iter()
+        .any(|name| *name == CONSOLE_API_SERVICE)
+    {
+        return Err("Console API infrastructure cannot be a socket target".into());
+    }
     let durable_object_storage_count = usize::from(workers.iter().any(|worker| {
         worker.artifact.module.is_some()
             && durable_object_bindings(worker.artifact).is_ok_and(|bindings| {
@@ -232,6 +246,7 @@ fn encode_config(
         + bundled_service_count
         + durable_object_storage_count
         + r2_service_count
+        + usize::from(console_api.is_some())
         + usize::from(sockets.router.is_some())
         + usize::from(operator_bindings.is_some());
     let mut config_services = config.reborrow().init_services(total_services as u32);
@@ -329,6 +344,7 @@ fn encode_config(
             + queue_producers.len()
             + workflows.len()
             + r2_buckets.len()
+            + usize::from(console_api.is_some())
             + secrets.get(worker.script).map_or(0, BTreeMap::len);
         let mut bindings = target.reborrow().init_bindings(binding_count as u32);
         for (index, (name, value)) in vars.iter().enumerate() {
@@ -394,6 +410,11 @@ fn encode_config(
             if r2::private_service(service_name) {
                 return Err("R2 infrastructure cannot be an App service binding target".into());
             }
+            if service_name.split('\0').next() == Some(CONSOLE_API_SERVICE) {
+                return Err(
+                    "Console API infrastructure cannot be an App service binding target".into(),
+                );
+            }
             let mut binding = bindings.reborrow().get(binding_index as u32);
             binding.set_name(binding_name);
             let mut designator = binding.init_service();
@@ -451,6 +472,13 @@ fn encode_config(
         )?;
         for (index, bucket) in r2_buckets.iter().enumerate() {
             r2::write_binding(bindings.reborrow().get((r2_index + index) as u32), bucket)?;
+        }
+        if console_api.is_some() {
+            let mut binding = bindings
+                .reborrow()
+                .get((r2_index + r2_buckets.len()) as u32);
+            binding.set_name(CONSOLE_API_BINDING);
+            binding.init_service().set_name(CONSOLE_API_SERVICE);
         }
         if let Some(secrets) = secrets.get(worker.script) {
             let start = binding_count - secrets.len();
@@ -589,9 +617,16 @@ fn encode_config(
             redact_secrets,
         )?;
     }
-    let mut infrastructure_index = total_services
-        - usize::from(sockets.router.is_some())
-        - usize::from(operator_bindings.is_some());
+    let mut infrastructure_index =
+        bundled_index + bundled_service_count + durable_object_storage_count + r2_service_count;
+    if let Some(address) = console_api {
+        let mut service = config_services.reborrow().get(infrastructure_index as u32);
+        service.set_name(CONSOLE_API_SERVICE);
+        let mut external = service.init_external();
+        external.set_address(address.to_string());
+        external.init_http();
+        infrastructure_index += 1;
+    }
     if let Some(router) = sockets.router {
         router.write(
             config_services.reborrow().get(infrastructure_index as u32),
@@ -1680,19 +1715,21 @@ fn validate_binding_names(
             if name.is_empty() || name.contains('\0') {
                 return Err("a secret binding name must be nonempty and contain no NUL".into());
             }
-            names.insert(name.as_str());
+            insert_unique_binding(&mut names, name)?;
         }
     }
     for name in object(artifact.config.get("vars"), "vars")?.keys() {
-        if !names.insert(name.as_str()) {
-            return Err(format!("Worker binding name {name:?} is duplicated"));
-        }
+        insert_unique_binding(&mut names, name)?;
     }
     for binding in array(artifact.config.get("services"), "services")? {
         insert_binding_name(&mut names, binding, "services")?;
     }
     for binding in durable_object_bindings(artifact)? {
-        insert_binding_name(&mut names, binding, "durable_objects.bindings")?;
+        let name = binding
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("config.durable_objects.bindings[].name must be a string")?;
+        insert_unique_binding(&mut names, name)?;
     }
     for binding in array(artifact.config.get("worker_loaders"), "worker_loaders")? {
         insert_binding_name(&mut names, binding, "worker_loaders")?;
@@ -1716,10 +1753,8 @@ fn validate_binding_names(
     for binding in array(artifact.config.get("r2_buckets"), "r2_buckets")? {
         insert_binding_name(&mut names, binding, "r2_buckets")?;
     }
-    if let Some(name) = asset_binding(artifact)?
-        && !names.insert(name)
-    {
-        return Err(format!("Worker binding name {name:?} is duplicated"));
+    if let Some(name) = asset_binding(artifact)? {
+        insert_unique_binding(&mut names, name)?;
     }
     Ok(())
 }
@@ -1744,9 +1779,17 @@ fn insert_binding_name<'a>(
 ) -> Result<(), String> {
     let name = binding
         .get("binding")
-        .or_else(|| binding.get("name"))
         .and_then(Value::as_str)
         .ok_or_else(|| format!("config.{field}[].binding must be a string"))?;
+    insert_unique_binding(names, name)
+}
+
+fn insert_unique_binding<'a>(names: &mut BTreeSet<&'a str>, name: &'a str) -> Result<(), String> {
+    if name.split('\0').next() == Some(CONSOLE_API_BINDING) {
+        return Err(format!(
+            "Worker binding name {name:?} is reserved for the Console API"
+        ));
+    }
     if !names.insert(name) {
         return Err(format!("Worker binding name {name:?} is duplicated"));
     }
@@ -2530,6 +2573,7 @@ mod tests {
             ],
             key: "first-secret-cluster-key-long-enough".into(),
             r2_store: None,
+            console_api: None,
         };
         let two_cluster = ClusterSettings {
             storage_root: PathBuf::from("/another-instance/apps/shop"),
@@ -2540,6 +2584,7 @@ mod tests {
             ],
             key: "second-secret-cluster-key-long-enough".into(),
             r2_store: None,
+            console_api: None,
         };
         let one = encode_app_config_with_runtime(&input, &sockets, &one_cluster).unwrap();
         let two = encode_app_config_with_runtime(&input, &sockets, &two_cluster).unwrap();
@@ -2767,6 +2812,37 @@ mod tests {
                 .unwrap_err()
                 .contains("binding name")
         );
+    }
+
+    #[test]
+    fn refuses_artifact_claims_on_the_private_console_api() {
+        for (field, value) in [
+            ("vars", json!({"__ORGANISM_CONSOLE_API": "mine"})),
+            ("vars", json!({"__ORGANISM_CONSOLE_API\u{0}suffix": "mine"})),
+            (
+                "services",
+                json!([{"binding": "API", "service": "__organism-console-api"}]),
+            ),
+            (
+                "durable_objects",
+                json!({"bindings": [{
+                    "name": "__ORGANISM_CONSOLE_API", "binding": "OTHER", "class_name": "Cart",
+                }]}),
+            ),
+        ] {
+            let mut artifact = artifact();
+            artifact.config.insert(field.into(), value);
+            let input = AppConfigInput {
+                workers: &[WorkerInput {
+                    script: "shop",
+                    artifact: &artifact,
+                }],
+                assets_root: Path::new("/assets"),
+                secret_vars: &BTreeSet::new(),
+            };
+            let error = encode_app_config(&input).unwrap_err();
+            assert!(error.contains("Console API"), "{field}: {error}");
+        }
     }
 
     #[test]

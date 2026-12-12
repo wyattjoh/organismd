@@ -16,6 +16,109 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 #[test]
+fn native_private_api_binding_preserves_grants_auth_and_scope() {
+    let harness = Harness::start();
+    let http_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (listen, available) in [
+        (Some("127.0.0.1:0"), true),
+        (None, false),
+        (Some("0.0.0.0:0"), false),
+    ] {
+        let bucket = harness.bucket();
+        let daemon = harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                // Enable TCP without any break-glass bearer.
+                api_token: listen.map(|_| String::new()),
+                api_listen: listen.map(|address| address.parse().unwrap()),
+                sandbox_api_apps: vec!["granted".into()],
+                ..DaemonConfig::default()
+            },
+        );
+        let mint = |body: Value| {
+            let (status, minted) = daemon.request("POST", "/api-tokens", Some(body));
+            assert_eq!(status, 201);
+            minted["token"].as_str().unwrap().to_owned()
+        };
+        let observer = mint(json!({"name": "console", "role": "observer"}));
+        let deploy = mint(json!({
+            "name": "deploy", "role": "deploy", "scope": {"stack": "Other", "stages": ["prod"]}
+        }));
+        let artifact = daemon.stage(json!({
+            "module": {"name": "worker.js", "content": r#"
+                export default { async fetch(request, env) {
+                    const route = new URL(request.url).pathname;
+                    const auth = request.headers.get('Authorization');
+                    const headers = auth === null ? {} : { Authorization: auth };
+                    const api = env.__ORGANISM_CONSOLE_API;
+                    if (route === '/global') {
+                        try { return await fetch(env.TEST_ORIGIN + '/status', { headers }); }
+                        catch { return new Response(null, { status: 502 }); }
+                    }
+                    if (!api) return new Response(null, { status: 501 });
+                    // Even this unrelated origin is sent to the one bound daemon listener.
+                    const path = route === '/scope' ? '/apps/granted/workers' :
+                        route === '/admin' ? '/api-tokens' : '/status';
+                    return api.fetch('http://other.invalid' + path, { headers, redirect: 'manual' });
+                }};
+            "#},
+            "config": {"compatibility_date": "2026-11-17", "vars": {
+                "TEST_ORIGIN": daemon.remote.map(|remote| format!("http://{remote}"))
+            }},
+        }));
+        let mut origins = Vec::new();
+        let apps = if available {
+            &["granted", "unlisted"][..]
+        } else {
+            &["granted"][..]
+        };
+        for &app in apps {
+            daemon.create_app(app);
+            daemon.commit(app, &artifact);
+            let port = daemon.request("GET", &format!("/apps/{app}"), None).1["port"]
+                .as_u64()
+                .unwrap();
+            origins.push(format!("http://127.0.0.1:{port}"));
+        }
+        let probe = |origin: &str, path: &str, bearer: Option<&str>| {
+            let request = client.get(format!("{origin}{path}"));
+            let request = match bearer {
+                Some(bearer) => request.bearer_auth(bearer),
+                None => request,
+            };
+            http_runtime.block_on(async { request.send().await.unwrap().status() })
+        };
+        let granted = &origins[0];
+        if !available {
+            assert_eq!(
+                probe(granted, "/status", Some(&observer)),
+                501,
+                "{listen:?}"
+            );
+            continue;
+        }
+        assert_eq!(probe(granted, "/status", None), 401);
+        assert_eq!(probe(granted, "/status", Some("invalid")), 401);
+        assert_eq!(probe(granted, "/status", Some(&observer)), 200);
+        assert_eq!(probe(granted, "/admin", Some(&observer)), 403);
+        assert_eq!(probe(granted, "/scope", Some(&observer)), 200);
+        assert_eq!(probe(granted, "/scope", Some(&deploy)), 403);
+        assert_eq!(probe(&origins[1], "/status", Some(&observer)), 501);
+        for origin in &origins {
+            assert_eq!(probe(origin, "/global", Some(&observer)), 502);
+        }
+    }
+}
+
+#[test]
 fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
     use age::secrecy::ExposeSecret as _;
 
