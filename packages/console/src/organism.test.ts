@@ -14,7 +14,7 @@ test("the private API does not redirect or fall back to the configured URL", asy
       const path = new URL(request.url).pathname;
       visited.push(path);
       return path === "/apps/missing/workers"
-        ? Response.redirect(new URL("/gone", server.url))
+        ? Response.redirect(new URL("/gone", request.url))
         : new Response(null, { status: 404 });
     },
   });
