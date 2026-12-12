@@ -68,15 +68,18 @@ pub struct SetId(String);
 impl<'de> Deserialize<'de> for SetId {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
         let id = String::deserialize(input)?;
-        if id.len() != 32
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
+        if !valid_id(&id) {
             return Err(serde::de::Error::custom("invalid Commit secret set id"));
         }
         Ok(Self(id))
     }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 fn prefix(app: &str, created: u64) -> String {
@@ -145,21 +148,36 @@ pub async fn discard(bucket: &Bucket, app: &str, created: u64, id: &SetId) -> an
     bucket.delete(&key(app, created, id)).await
 }
 
-pub async fn has_superseded(
-    bucket: &Bucket,
-    app: &str,
-    created: u64,
-    keep: Option<&SetId>,
-) -> anyhow::Result<bool> {
-    let keep = keep.map(|id| key(app, created, id));
-    let prefix = Path::from(prefix(app, created));
-    let mut objects = bucket.store().list(Some(&prefix));
+pub async fn inventory(bucket: &Bucket) -> anyhow::Result<BTreeMap<(String, u64), Vec<SetId>>> {
+    let mut sets = BTreeMap::<_, Vec<_>>::new();
+    let root = Path::from(SECRETS);
+    let mut objects = bucket.store().list(Some(&root));
     while let Some(object) = objects.try_next().await? {
-        if Some(object.location.as_ref()) != keep.as_deref() {
-            return Ok(true);
+        let mut parts = object.location.prefix_match(&root).into_iter().flatten();
+        let (Some(app), Some(created), Some(directory), Some(file), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let app = app.as_ref();
+        if directory.as_ref() != "sets" || crate::app::validate_name(app).is_err() {
+            continue;
         }
+        let Ok(created) = created.as_ref().parse::<u64>() else {
+            continue;
+        };
+        let Some(id) = file.as_ref().strip_suffix(".age").filter(|id| valid_id(id)) else {
+            continue;
+        };
+        sets.entry((app.to_owned(), created))
+            .or_default()
+            .push(SetId(id.to_owned()));
     }
-    Ok(false)
+    Ok(sets)
 }
 
 /// Only call with the authoritative Registry record, after retirement of the

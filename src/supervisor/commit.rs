@@ -500,7 +500,7 @@ impl Supervisor {
         worker_scripts(name, &commit)?;
         self.require_access_sandbox(&commit)?;
         let commit = exposure::checked(commit)?;
-        self.commit_workerd(name, created, commit, claim.as_ref())
+        self.commit_workerd(name, created, commit, &secrets, claim.as_ref())
             .await
     }
 

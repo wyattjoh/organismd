@@ -343,6 +343,7 @@ async fn serve(
             config.bucket,
             config.api.socket.display()
         );
+        supervisor.spawn_workerd_secret_reconciliation();
         let health_checks = supervisor.spawn_health_checks();
         // A shutdown request or fence stops both API listeners and the
         // operator commands already running through them.

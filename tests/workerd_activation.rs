@@ -86,6 +86,13 @@ fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
         );
     }
     assert!(!daemon.logs().contains("secret broker listening"));
+    let mut malformed = request.clone();
+    malformed["secrets"]["native"]["KEY"]["extractable"] = json!(plaintext);
+    let (status, failure) = daemon.request("POST", route, Some(malformed));
+    assert_eq!(status, 400);
+    assert!(!failure.to_string().contains(plaintext));
+    assert!(bucket.keys(prefix).is_empty());
+
     let mut bad = request.clone();
     bad["secrets"]["native"]["KEY"]["keyBase64"] = json!(plaintext);
     let (status, failure) = daemon.request("POST", route, Some(bad));
@@ -186,6 +193,83 @@ fn idle_app_reclaims_a_secret_set_with_a_lost_put_acknowledgement() {
     );
     assert_eq!(
         daemon.request("GET", "/apps/idle", None).1["version"],
+        Value::Null
+    );
+}
+
+#[test]
+fn late_secret_put_after_a_bucket_lease_handoff_and_delete_is_reclaimed() {
+    use age::secrecy::ExposeSecret as _;
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let writer = harness.proxy();
+    let reader = harness.proxy();
+    let identity = age::x25519::Identity::generate();
+    let boot = |endpoint: &str| {
+        harness.daemon_with(
+            &bucket,
+            DaemonConfig {
+                endpoint: Some(endpoint.to_string()),
+                secrets_identity: Some(identity.to_string().expose_secret().to_string()),
+                lease_ttl_seconds: Some(3),
+                ..DaemonConfig::default()
+            },
+        )
+    };
+    let name = "late-set";
+    let prefix = "_organism/secrets/late-set";
+    let mut daemon = boot(&writer.endpoint);
+    daemon.create_app(name);
+    let artifact = daemon.stage(greeter("hello"));
+    let mut commit = only_worker(name, &artifact);
+    commit["secrets"] =
+        json!({name:{"TOKEN":{"type":"secret_text","text":"synthetic late secret"}}});
+    let body = commit.to_string();
+    writer.hold_first_matching(&format!("PUT /{}/{prefix}", bucket.name));
+    let mut socket = UnixStream::connect(&daemon.socket).unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(socket, "POST /apps/{name}/commit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    wait_until(
+        "the staged PUT held before storage",
+        Duration::from_secs(8),
+        || writer.holding().then_some(()),
+    );
+    assert!(bucket.keys(prefix).is_empty());
+    assert!(!daemon.kill().success());
+
+    // Wait for the killed daemon's shortest supported Bucket lease and margin.
+    thread::sleep(Duration::from_secs(7));
+    reader.hold_first_response_matching("list-type=2&prefix=_organism%2Fsecrets%2F");
+    let daemon = boot(&reader.endpoint);
+    wait_until(
+        "the successor's first empty secret-set scan",
+        Duration::from_secs(8),
+        || reader.holding_response().then_some(()),
+    );
+    reader.forward_held_response();
+    assert_eq!(
+        daemon.request("DELETE", &format!("/apps/{name}"), None).0,
+        204
+    );
+    daemon.create_app(name);
+    writer.forward_held();
+    wait_until(
+        "the abandoned PUT to reach storage",
+        Duration::from_secs(8),
+        || (!bucket.keys(prefix).is_empty()).then_some(()),
+    );
+    wait_until(
+        "the retired incarnation's secret set to be reclaimed",
+        Duration::from_secs(12),
+        || bucket.keys(prefix).is_empty().then_some(()),
+    );
+    assert_eq!(
+        daemon.request("GET", &format!("/apps/{name}"), None).1["version"],
         Value::Null
     );
 }

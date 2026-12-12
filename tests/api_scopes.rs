@@ -471,8 +471,9 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
             .0,
         403
     );
-    let (status, _) =
-        daemon.remote_request("POST", "/apps/shared/tokens/cleanup", Some(&blog), None);
+    let mut commit = only_worker("shared", &artifact);
+    commit["secrets"] = json!({"shared": {"TOKEN": {"type": "secret_text", "text": "synthetic"}}});
+    let (status, _) = blog_lease.send(&daemon, &blog, "POST", "/apps/shared/commit", Some(commit));
     assert_eq!(status, 403);
 }
 

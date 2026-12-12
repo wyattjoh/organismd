@@ -8,6 +8,7 @@ import {
   ORGANISM,
   attributes,
   expectSuccess,
+  read,
   fetchApp,
   fixtureFiles,
   nodeAddress,
@@ -58,6 +59,49 @@ const clientScript = async (app: string, route = "/") => {
   }
   return { src, ...(await fetchApp(app, src)) };
 };
+
+for (const server of [true, false]) {
+  test(
+    `Vite leaves Redacted values out of the Artifact and assets ${server ? "with a Worker" : "without a Worker"}`,
+    async () => {
+      const privateValue = "synthetic-website-secret-never-in-bundle";
+      const files = fixtureFiles(server ? "vite-self-url" : "vite-spa");
+      const site = stack({
+        ...files,
+        "src/client.ts": `document.body.textContent = import.meta.env.VITE_PUBLIC + String(import.meta.env.VITE_PRIVATE);`,
+        "alchemy.run.ts": websiteSource(`
+export const Website = Cloudflare.Website.Vite("Website", {
+  ${server ? 'main: "./src/worker.ts",' : ""}
+  env: {
+    VITE_PUBLIC: "synthetic-public-build-input",
+    VITE_PRIVATE: Redacted.make(${JSON.stringify(privateValue)}),
+    FLAGS: { example: true },
+  },
+});`),
+      });
+      try {
+        expectSuccess("alchemy deploy", await site.deploy());
+        const attr = await attributes(site.stage, "Website");
+        const serialized = await read(`_organism/artifacts/${attr.hash.bundle}.json`);
+        const artifact = JSON.parse(serialized);
+        expect(artifact.module !== undefined && artifact.module !== null).toBe(server);
+        expect(serialized).not.toContain(privateValue);
+        const scripts = await Promise.all(
+          (artifact.assets as { path: string; sha256: string }[])
+            .filter(({ path }) => path.endsWith(".js"))
+            .map(({ sha256 }) => read(`_organism/artifacts/assets/${sha256}`)),
+        );
+        expect(scripts.join("\n")).toContain("synthetic-public-build-input");
+        expect(scripts.join("\n")).not.toContain(privateValue);
+        const record = JSON.parse(await read(`_organism/apps/${attr.organism.app}.json`));
+        expect(typeof record.secretSet === "string").toBe(server);
+      } finally {
+        await site.dispose();
+      }
+    },
+    DEPLOY_TIMEOUT,
+  );
+}
 
 describe("a TanStack Start Website with a bucket and a private backend", () => {
   const site = stack({

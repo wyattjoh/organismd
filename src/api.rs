@@ -635,8 +635,7 @@ struct CommitRequest {
     /// The script of the Worker that serves the Hosts naming no Worker.
     #[serde(default)]
     default_script: Option<String>,
-    /// Worker vars this Commit adds to the Artifact's own, such as an App
-    /// token, which must not ride in a content-addressed Artifact.
+    /// Worker vars this Commit adds to the Artifact's own.
     #[serde(default)]
     vars: BTreeMap<String, String>,
     /// Native App secrets by Worker script and binding name. Never enter Deployed.
@@ -684,12 +683,16 @@ async fn commit(
     Leased(claim): Leased,
     request: Result<Json<CommitRequest>, JsonRejection>,
 ) -> Response {
-    let Ok(Json(request)) = request else {
-        // Serde data errors may contain the offending value, including secrets.
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid Commit request body".into(),
-        );
+    let request = match request {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            // Serde data errors may contain the offending value, including secrets.
+            let status = match rejection {
+                JsonRejection::JsonDataError(_) => StatusCode::BAD_REQUEST,
+                _ => rejection.status(),
+            };
+            return error(status, "invalid Commit request body".into());
+        }
     };
     let (commit, secrets) = match request.into_commit() {
         Ok(commit) => commit,

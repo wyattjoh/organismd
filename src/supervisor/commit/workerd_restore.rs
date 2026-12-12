@@ -243,9 +243,6 @@ impl Supervisor {
             );
         }
         self.publish_services();
-        // A no-change restore did not fence an abandoned Registry CAS.
-        // The sweeper refreshes the ETag if it finds sets to reclaim.
-        self.retry_workerd_secret_cleanup(&record);
         Ok(node)
     }
 }

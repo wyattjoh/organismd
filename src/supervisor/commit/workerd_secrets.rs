@@ -4,12 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{Error, Supervisor};
-use crate::registry::Record;
+use crate::registry::{Record, Runtime};
 use crate::secrets::commit_sets::{self, SecretBindings, SetId, identity_required};
+
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Supervisor {
     pub(in crate::supervisor) async fn stage_workerd_secrets(
-        self: &Arc<Self>,
+        &self,
         record: &Record,
         secrets: &SecretBindings,
     ) -> Result<Option<SetId>, Error> {
@@ -20,7 +23,7 @@ impl Supervisor {
             .sealer
             .as_ref()
             .ok_or_else(|| Error::Conflict(identity_required()))?;
-        match commit_sets::stage(
+        commit_sets::stage(
             &self.bucket,
             sealer,
             &record.app.name,
@@ -28,14 +31,8 @@ impl Supervisor {
             secrets,
         )
         .await
-        {
-            Ok(id) => Ok(Some(id)),
-            Err(error) => {
-                // A refused or lost PUT acknowledgement is not proof of absence.
-                self.retry_workerd_secret_cleanup(record);
-                Err(Error::Internal(error))
-            }
-        }
+        .map(Some)
+        .map_err(Error::Internal)
     }
 
     pub(in crate::supervisor) async fn load_workerd_secrets(
@@ -54,10 +51,10 @@ impl Supervisor {
             .map_err(Error::Internal)
     }
 
-    /// After candidate failure, discard only if no late Registry CAS could
-    /// still name it. An unresolved CAS may win across daemon restart.
+    /// An unresolved Registry CAS may still name this set. Let the sweeper
+    /// reclaim it only after a fencing write in that case.
     pub(in crate::supervisor) async fn discard_workerd_secrets(
-        self: &Arc<Self>,
+        &self,
         fallback: &Record,
         id: Option<&SetId>,
     ) {
@@ -66,20 +63,18 @@ impl Supervisor {
         };
         let name = &fallback.app.name;
         if self.unrepaired.lock().unwrap().contains_key(name) {
-            self.retry_workerd_secret_cleanup(fallback);
             return;
         }
         if let Err(error) = commit_sets::discard(&self.bucket, name, fallback.created, id).await {
             eprintln!(
                 "organismd: could not discard App {name}'s unused Commit secret set: {error:#}"
             );
-            self.retry_workerd_secret_cleanup(fallback);
         }
     }
 
     /// Reclaim superseded sets only after the new Registry record was
-    /// acknowledged and the earlier candidate/Instance has stopped.
-    pub(in crate::supervisor) async fn prune_workerd_secrets(self: &Arc<Self>, record: &Record) {
+    /// acknowledged and the earlier Instance has stopped.
+    pub(in crate::supervisor) async fn prune_workerd_secrets(&self, record: &Record) {
         let name = &record.app.name;
         if let Err(error) = commit_sets::prune(
             &self.bucket,
@@ -90,67 +85,131 @@ impl Supervisor {
         .await
         {
             eprintln!("organismd: could not prune App {name}'s Commit secret sets: {error:#}");
-            self.retry_workerd_secret_cleanup(record);
         }
     }
 
-    /// Clean up idle Apps after a crash before first publication, and retry
-    /// transient storage errors. Resolve the kept reference under the App's
-    /// lock; any intervening Roll or DELETE has settled before we get here.
-    pub(in crate::supervisor) fn retry_workerd_secret_cleanup(self: &Arc<Self>, record: &Record) {
+    /// A failed or fenced PUT can land after an empty scan, even after the
+    /// App was deleted. Keep scanning the namespace for the life of the
+    /// Bucket lease instead of remembering only keys acknowledged to us.
+    pub(crate) fn spawn_workerd_secret_reconciliation(self: &Arc<Self>) {
         let supervisor = self.clone();
-        let name = record.app.name.clone();
-        let created = record.created;
+        let tracked = self.workerd_tasks.subscribe();
         tokio::spawn(async move {
-            for delay in [1, 4, 16] {
+            let _tracked = tracked;
+            loop {
+                let inventory = tokio::select! {
+                    biased;
+                    _ = supervisor.cleanup_stop.cancelled() => return,
+                    _ = supervisor.bucket.fence().cancelled() => return,
+                    inventory = tokio::time::timeout(READ_TIMEOUT, commit_sets::inventory(&supervisor.bucket)) => inventory,
+                };
+                match inventory {
+                    Ok(Ok(sets)) => {
+                        for ((name, created), ids) in sets {
+                            if supervisor.cleanup_stop.is_cancelled()
+                                || supervisor.bucket.fence().is_cancelled()
+                            {
+                                return;
+                            }
+                            if let Err(error) = supervisor
+                                .reconcile_workerd_secret_sets(&name, created, ids)
+                                .await
+                            {
+                                eprintln!(
+                                    "organismd: could not reconcile App {name}'s Commit secret sets: {}",
+                                    error.message()
+                                );
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("organismd: could not list Commit secret sets: {error:#}")
+                    }
+                    Err(_) => eprintln!("organismd: listing Commit secret sets timed out"),
+                }
                 tokio::select! {
                     biased;
                     _ = supervisor.cleanup_stop.cancelled() => return,
                     _ = supervisor.bucket.fence().cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(delay)) => (),
-                }
-                match supervisor
-                    .reconcile_workerd_secret_sets(&name, created)
-                    .await
-                {
-                    Ok(()) => return,
-                    Err(error) => eprintln!(
-                        "organismd: could not reconcile App {name}'s Commit secret sets: {}",
-                        error.message()
-                    ),
+                    _ = tokio::time::sleep(SWEEP_INTERVAL) => (),
                 }
             }
         });
     }
 
-    async fn reconcile_workerd_secret_sets(&self, name: &str, created: u64) -> Result<(), Error> {
-        let Ok(lock) = self.live_entry(name, |entry| entry.commit.clone()) else {
-            return Ok(());
-        };
-        let _held = tokio::select! {
-            biased;
-            _ = self.cleanup_stop.cancelled() => return Ok(()),
-            _ = self.bucket.fence().cancelled() => return Ok(()),
-            lock = lock.lock() => lock,
-        };
-        let Ok(record) = self.live_entry(name, |entry| entry.record()) else {
-            return Ok(());
-        };
-        if record.created != created {
-            return Ok(());
+    async fn reconcile_workerd_secret_sets(
+        &self,
+        name: &str,
+        created: u64,
+        mut ids: Vec<SetId>,
+    ) -> Result<(), Error> {
+        let lock = self
+            .apps
+            .lock()
+            .unwrap()
+            .get(name)
+            .map(|entry| entry.commit.clone());
+        if let Some(lock) = lock {
+            // A busy Commit or an unconfirmed DELETE can settle in either
+            // direction. Do not delay scans for unrelated Apps behind it.
+            let Ok(_held) = lock.try_lock() else {
+                return Ok(());
+            };
+            let snapshot = self
+                .apps
+                .lock()
+                .unwrap()
+                .get(name)
+                .and_then(|entry| Arc::ptr_eq(&entry.commit, &lock).then(|| entry.record()));
+            let Some(record) = snapshot else {
+                return Ok(());
+            };
+            if record.created < created || record.deleting {
+                return Ok(());
+            }
+            if record.created == created {
+                if record.runtime != Some(Runtime::Workerd) {
+                    return Ok(());
+                }
+                ids.retain(|id| Some(id) != record.secret_set.as_ref());
+                if ids.is_empty() {
+                    return Ok(());
+                }
+                // Fence a late Registry CAS before deleting any set of the
+                // current incarnation, even when its first Commit never settled.
+                self.write_record(&record, None, record.clone()).await?;
+            }
+            self.discard_swept_sets(name, created, ids).await?;
+        } else {
+            // No in-memory App: only a verified Registry record can prove
+            // this incarnation is retired. New Apps never reuse its number.
+            let record = tokio::time::timeout(READ_TIMEOUT, self.registry.get(name))
+                .await
+                .map_err(|_| {
+                    Error::Internal(anyhow::anyhow!("read retired Registry entry timed out"))
+                })?
+                .map_err(Error::Internal)?;
+            if record.is_some_and(|record| {
+                record.app.name == name
+                    && (record.created > created || (record.created == created && record.deleted))
+            }) {
+                self.discard_swept_sets(name, created, ids).await?;
+            }
         }
-        if !commit_sets::has_superseded(&self.bucket, name, created, record.secret_set.as_ref())
-            .await
-            .map_err(Error::Internal)?
-        {
-            return Ok(());
+        Ok(())
+    }
+
+    async fn discard_swept_sets(
+        &self,
+        name: &str,
+        created: u64,
+        ids: Vec<SetId>,
+    ) -> Result<(), Error> {
+        for id in ids {
+            commit_sets::discard(&self.bucket, name, created, &id)
+                .await
+                .map_err(Error::Internal)?;
         }
-        // Fence an interrupted Registry CAS before deleting anything. The
-        // record might be idle precisely because the first Commit crashed.
-        self.write_record(&record, None, record.clone()).await?;
-        commit_sets::prune(&self.bucket, name, created, record.secret_set.as_ref())
-            .await
-            .map_err(Error::Internal)?;
         Ok(())
     }
 }

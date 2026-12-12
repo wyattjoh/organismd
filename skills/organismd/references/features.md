@@ -89,7 +89,7 @@ The provider always builds the Worker into exactly one JavaScript module plus op
 
 A Worker under the default sandbox can't connect to any port in the daemon's `celld.portRange` or to its TCP API's port, on any host; only Apps the daemon's `sandbox.apiApps` names reach the API. UDP and other outbound TCP are unaffected.
 
-`Cloudflare.Website.Vite` (TanStack Start, React Router, Foldkit, Vite SPAs), `Cloudflare.Website.Astro` and `Cloudflare.Website.StaticSite` build through Alchemy's own source providers, as on Cloudflare, and are collapsed into one module; `VITE_`-prefixed values are inlined into the client bundle. Astro needs `@alchemy.run/frontend-frameworks` at the same version as `alchemy`, and `astro` 7; its build sees only plain vars and `PUBLIC_`-prefixed secrets. Other Website kinds (Nuxt, SvelteKit, Next.js, …) are refused at plan time, naming the kind.
+`Cloudflare.Website.Vite` (TanStack Start, React Router, Foldkit, Vite SPAs), `Cloudflare.Website.Astro` and `Cloudflare.Website.StaticSite` build through Alchemy's own source providers, as on Cloudflare, and are collapsed into one module; `VITE_`-prefixed plain vars can be inlined into the client bundle; Redacted values never enter the build. Astro needs `@alchemy.run/frontend-frameworks` at the same version as `alchemy`, and `astro` 7; its build sees only plain vars. Other Website kinds (Nuxt, SvelteKit, Next.js, …) are refused at plan time, naming the kind.
 
 Worker routes, `domain.redirects` and zone props, versions and previews, Access rules, tail consumers, Workflows, and Python Workers are not supported. The provider is not a Cloudflare API emulator or a generic Node.js application host.
 

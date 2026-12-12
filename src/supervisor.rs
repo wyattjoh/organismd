@@ -670,8 +670,6 @@ impl Supervisor {
             if record.runtime == Some(crate::registry::Runtime::Workerd) {
                 if record.deployed.is_some() {
                     self.restore_workerd(name, record.created).await;
-                } else {
-                    self.retry_workerd_secret_cleanup(&record);
                 }
                 continue;
             }
@@ -1394,8 +1392,8 @@ impl Supervisor {
         });
     }
 
-    /// Deletes a stopped App's data directories, Prefix, secrets, App
-    /// tokens and Tailscale Service, and, last, marks its record deleted, so an interrupted delete
+    /// Deletes a stopped App's data directories, Prefix, secrets and
+    /// Tailscale Service, and, last, marks its record deleted, so an interrupted delete
     /// leaves an App to delete again rather than an orphaned Prefix or
     /// secret. The record itself stays (see [`Record::deleted`]).
     async fn finish_delete(&self, tombstone: &Record) -> Result<(), Error> {

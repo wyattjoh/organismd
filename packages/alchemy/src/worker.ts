@@ -270,20 +270,16 @@ const cronsOf = (props: Props, bindings: readonly BindingRow[]) => [
 /**
  * The env a Website's build sees, each `Worker.URL` already its URL: a Vite
  * Website's, or a Foldkit or Effect UI app's (built by Vite through its own
- * source provider), `VITE_`-prefixed plain vars and secrets, which Vite inlines
- * into the client bundle, as on Cloudflare; another `source` provider's plain
- * vars and `PUBLIC_`-prefixed secrets, which Astro's puts in its build's
- * `process.env` and may inline into either bundle, so no other secret
- * reaches the Artifact.
+ * source provider), sees `VITE_`-prefixed plain vars, which Vite can inline
+ * into the client bundle. Other source providers see the plain vars too.
+ * Redacted values must never enter a build, even with a public prefix.
  */
 const websiteEnvOf = (props: Props, env: ReturnType<typeof workerEnv>) => {
   const viteEnv =
     props.vite !== undefined || VITE_SOURCE_PROVIDERS.includes(props.source?.provider as string);
-  const prefix = viteEnv ? "VITE_" : "PUBLIC_";
-  return Object.fromEntries([
-    ...Object.entries(env.plain).filter(([name]) => !viteEnv || name.startsWith(prefix)),
-    ...Object.entries(env.secrets).filter(([name]) => name.startsWith(prefix)),
-  ]);
+  return Object.fromEntries(
+    Object.entries(env.plain).filter(([name]) => !viteEnv || name.startsWith("VITE_")),
+  );
 };
 
 /**
@@ -667,12 +663,14 @@ const buildWithBindings = Effect.fn(function* (
   const key = Object.keys(bindings).length === 0 ? undefined : yield* client.digestKey();
   const assetAware = yield* assetOnlyDeploy(fqn, withSecrets(built, bindings, key));
   const access = yield* workerAccessWithin(yield* Stack, fqn);
-  if (access === undefined) return { ...assetAware, site };
+  // A module-less Artifact has no Worker to receive runtime bindings.
+  const secrets = assetAware.artifact.module === undefined ? {} : bindings;
+  if (access === undefined) return { ...assetAware, site, secrets };
   // Alchemy sees stable IDs in Worker props even when a Group's rules change.
   const digest = createHash("sha256")
     .update(JSON.stringify([assetAware.digest, access.digest]))
     .digest("hex");
-  return { ...assetAware, site, digest, access };
+  return { ...assetAware, site, digest, access, secrets };
 });
 
 /**
@@ -822,7 +820,6 @@ export const WorkerLive = () =>
           ),
         );
         yield* validateUrls(fqn, props, rows);
-        const secrets = nativeBindings(workerEnv(props.env, rows, undefined));
         const consumers = yield* consumersWithin(fqn, name, QUEUE_WAIT);
         if (consumers === undefined) {
           return yield* refuse(
@@ -862,7 +859,8 @@ export const WorkerLive = () =>
                   additionalWorkspaces: undefined,
                 },
           // Native bindings reach organismd only in Commit, never in the Artifact.
-          secrets: Object.keys(secrets).length === 0 ? undefined : Redacted.make(secrets),
+          secrets:
+            Object.keys(built.secrets).length === 0 ? undefined : Redacted.make(built.secrets),
         });
         const component = yield* ownComponentOf(fqn);
         // No App holds this Worker's objects yet, so it records no retired
@@ -902,7 +900,7 @@ export const WorkerLive = () =>
           fqn,
           script: name,
           artifact,
-          secrets,
+          secrets: built.secrets,
           workersDev: workersDevOf(props),
           hostnames: hostnamesOf(props.domain),
           crons: attributes.crons ?? [],

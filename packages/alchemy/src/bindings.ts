@@ -47,8 +47,8 @@ const DATA_BINDING_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The binding types of env values, which `env.ts` deploys as vars and
- * Brokered secrets.
+ * The env kinds the current provider lowers. The daemon accepts native
+ * `secret_key` on Commit; the stock Alchemy binding adapter is INFRA-455.
  */
 export const ENV_BINDING_TYPES: ReadonlySet<string> = new Set([
   "plain_text",

@@ -10,7 +10,6 @@ test("the live Worker and Durable Object bundle into one celld-compatible module
       main: new URL("./worker.ts", import.meta.url).href,
       external: false,
       durableObjects: ["ConsoleLive"],
-      wrap: true,
       compatibility: compatibility({ date: "2026-09-01" }, false),
       crons: [],
       scheduled: false,
@@ -22,7 +21,7 @@ test("the live Worker and Durable Object bundle into one celld-compatible module
   expect(module.name).toBe("entry.js");
   expect(module.content).toContain("ConsoleLive");
   expect(module.content).toContain("/api/live");
-  expect(module.content).toContain("before this isolate fetched its secrets");
+  expect(module.content).not.toContain("__ORGANISM_SECRETS_URL");
   // celld rejects this Node API during module initialization. Deploy-time
   // credential/profile resolution must not pull build tooling into the Worker.
   expect(module.content).not.toContain("createRequire");
