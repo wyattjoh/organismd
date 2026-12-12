@@ -635,6 +635,17 @@ export default {
         denied(cmd("verify"), "alarm index entry is missing").await;
         succeeded(cmd("import")).await;
         assert_eq!(store.head(&owner).await.unwrap(), owner_meta);
+        // The reverse partial state is not one this importer can produce.
+        let owner_body = store.get(&owner).await.unwrap().bytes().await.unwrap();
+        store.delete(&owner).await.unwrap();
+        denied(
+            cmd("import"),
+            "destination alarm exists without its imported owner",
+        )
+        .await;
+        assert!(store.get(&owner).await.is_err());
+        store.put(&owner, owner_body.into()).await.unwrap();
+        sleep(Duration::from_secs(4)).await;
         let fault =
             owner_put::Relay::start(format!("{bucket}/{key}"), owner_put::Fault::CompetingOwner)
                 .await;
@@ -664,14 +675,20 @@ export default {
         );
         denied(cmd("verify"), "destination alarm index mismatch").await;
     } else {
+        let unique = unique.as_deref().unwrap();
+        // The interrupted ownership PUT test needs a snapshot without an alarm.
+        let unarmed_cell = cells
+            .iter()
+            .find(|cell| cell["cell"].as_str().unwrap().ends_with(unique))
+            .unwrap();
         import_round_trip(
             root,
             &store,
             &bucket,
             &export,
             &manifest_hash,
-            cell,
-            unique.as_deref().unwrap(),
+            unarmed_cell,
+            unique,
         )
         .await;
         weed.kill().await.unwrap();

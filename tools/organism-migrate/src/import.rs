@@ -800,9 +800,11 @@ impl Object {
         } else {
             false
         };
+        // An alarm is the last publication step. Unlike a missing alarm,
+        // an index with no owner cannot be a partial import we can resume.
         ensure!(
-            !alarm || snapshot,
-            "destination alarm exists without its snapshot"
+            !alarm || owner,
+            "destination alarm exists without its imported owner"
         );
         Ok((snapshot, owner, alarm))
     }
