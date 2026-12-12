@@ -641,6 +641,16 @@ fn exchange_bytes(
         .nth(1)
         .and_then(|code| code.parse().ok())
         .unwrap_or_else(|| panic!("malformed status line: {head:?}"));
+    let decoded;
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decoded = dechunk(body).expect("malformed chunked response");
+        decoded.as_str()
+    } else {
+        body
+    };
     let body = if body.is_empty() {
         Value::Null
     } else {
