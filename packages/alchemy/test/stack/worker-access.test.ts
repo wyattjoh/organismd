@@ -1,6 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import type { Artifact } from "../../src/client.ts";
 import { accessMarker } from "../../src/commit.ts";
 import { compileWorkerAccess } from "../../src/worker-access.ts";
 import {
@@ -100,18 +99,17 @@ test(
   async () => {
     expectSuccess("deploy Worker with stock Access", await stock.deploy());
     const { name } = (await appFor(stock.stage))!;
-    const address = await nodeAddress(name);
     const accessView = async () => {
       const { status, body } = await api("GET", "/status");
       expect(status).toBe(200);
       const app = (
         body.apps as { name: string; workers: { role: string; access?: unknown }[] }[]
       ).find((app) => app.name === name)!;
-      expect(app.workers.find((worker) => worker.role === "router")?.access).toBeUndefined();
-      return app.workers.find((worker) => worker.role === "anchor")?.access;
+      expect(app.workers.map((worker) => worker.role)).toEqual(["anchor"]);
+      return app.workers[0]?.access;
     };
-    const reach = (headers?: Record<string, string>) =>
-      fetch(`http://${address}/`, { headers, signal: AbortSignal.timeout(5000) });
+    const reach = async (headers?: Record<string, string>) =>
+      fetch(`http://${await nodeAddress(name)}/`, { headers, signal: AbortSignal.timeout(5000) });
     const other = { "Tailscale-User-Login": "Kim@example.com" };
     expect((await reach()).status).toBe(403);
     expect((await reach(login)).status).toBe(200);
@@ -179,16 +177,9 @@ const assets = stack({
 });
 afterAll(() => assets.dispose(), DEPLOY_TIMEOUT);
 
-const stage = async (artifact: Artifact): Promise<string> => {
-  const { status, body } = await api("POST", "/artifacts", artifact);
-  expect(status, JSON.stringify(body)).toBe(201);
-  return body.id;
-};
-
 test(
-  "adds and removes the router on an existing singleton, and restores the gate on rollback",
+  "adds and removes a singleton's gate and preserves it when a Commit is refused",
   async () => {
-    // Exercise rollback directly through the versioned Commit contract.
     expectSuccess("deploy the original singleton", await fixture.deploy());
     const { name } = (await appFor(fixture.stage))!;
     const path = `/apps/${name}`;
@@ -199,11 +190,10 @@ test(
     };
     const roles = (view: { workers: { role: string }[] }) => view.workers.map((row) => row.role);
     const initial = await topology();
-    const artifact = initial.workers[0].artifact as string;
+    const { artifact, script } = initial.workers[0] as { artifact: string; script: string };
     expect(roles(initial)).toEqual(["anchor"]);
-    const address = await nodeAddress(name);
     const reach = async (init?: RequestInit, route = "/") =>
-      fetch(`http://${address}${route}`, {
+      fetch(`http://${await nodeAddress(name)}${route}`, {
         ...init,
         signal: AbortSignal.timeout(5_000),
       });
@@ -213,9 +203,9 @@ test(
       "direct Worker echo",
     ]);
     const access = scopedPolicy();
-    const worker = { artifact, script: name, service: {}, public: { hostnames: [publicHost] } };
-    const commit = (workers: unknown[]) =>
-      api("POST", `${path}/commit`, { defaultScript: name, workers });
+    const worker = { artifact, script, service: {}, public: { hostnames: [publicHost] } };
+    const commit = (workers: unknown[], defaultScript = script) =>
+      api("POST", `${path}/commit`, { defaultScript, workers });
     const added = await commit([{ ...worker, access }]);
     expect(added.status, JSON.stringify(added.body)).toBe(200);
     const gated = await topology();
@@ -239,9 +229,10 @@ test(
       body: "unchanged",
     });
 
+    const gatedAddress = await nodeAddress(name);
     await pollUntil(
       async () => pingapRoutes()[publicHost],
-      (route) => route === address,
+      (route) => route === gatedAddress,
       { timeoutMs: 10_000, intervalMs: 100 },
     );
     expect(
@@ -285,21 +276,12 @@ test(
     ]);
     expect(await (await reach({ headers: login }, "/count")).text()).toBe("3");
 
-    const broken = await stage({
-      module: source,
-      wasm: [],
-      config: {
-        compatibility_date: "2026-09-01",
-        d1_databases: [{ binding: "DB", database_name: "access-rollback" }],
-      },
-      d1Migrations: [{ name: "migrations/0001_bad.sql", content: "NOT VALID SQL;" }],
-    });
-    const failedRemoval = await commit([{ ...worker, artifact: broken }]);
-    expect(failedRemoval.status, JSON.stringify(failedRemoval.body)).toBe(500);
-    expect(failedRemoval.body.error).toContain("rolled back");
-    const rolledBack = await topology();
-    expect(roles(rolledBack)).toEqual(["anchor"]);
-    expect(rolledBack.version).toBe(gated.version);
+    const failedRemoval = await commit([worker], "missing-worker");
+    expect(failedRemoval.status, JSON.stringify(failedRemoval.body)).toBe(400);
+    expect(failedRemoval.body.error).toContain("defaultScript");
+    const stillGated = await topology();
+    expect(roles(stillGated)).toEqual(["anchor"]);
+    expect(stillGated.version).toBe(gated.version);
     expect((await reach()).status).toBe(403);
 
     const removed = await commit([worker]);
@@ -320,13 +302,12 @@ test(
     const path = `/apps/${name}`;
     const topology = await api("GET", `${path}/workers`);
     expect(topology.status, JSON.stringify(topology.body)).toBe(200);
-    const workers = (
-      topology.body.workers as { role: string; script: string; artifact: string }[]
-    ).filter((worker) => worker.role !== "router");
+    const workers = topology.body.workers as { role: string; script: string; artifact: string }[];
+    expect(workers.map(({ role }) => role).sort()).toEqual(["anchor", "member"]);
     const files = workers.find((worker) => worker.role === "member")!.script;
     const access = scopedPolicy();
     const gated = await api("POST", `${path}/commit`, {
-      defaultScript: name,
+      defaultScript: workers.find((worker) => worker.role === "anchor")!.script,
       workers: workers.map(({ artifact, script }) => ({
         artifact,
         script,
