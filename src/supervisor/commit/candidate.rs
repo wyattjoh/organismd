@@ -299,6 +299,7 @@ impl Supervisor {
                 sockets,
                 socket_names,
                 sandbox,
+                cgroup: None,
             },
             fence,
             &self.cleanup_stop,

@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use super::{AppView, Supervisor};
 use crate::celld::{CellHydration, Node, NodeLoad};
+use crate::config::LimitsMode;
 use crate::public::PublicView;
 use crate::sandbox::SandboxView;
 use crate::state::ResealView;
@@ -27,11 +28,19 @@ pub struct Status {
     pub public: PublicView,
     /// How every Node is confined.
     pub sandbox: SandboxView,
+    /// Whether Instance memory is capped by cgroup v2.
+    pub limits: LimitsView,
     /// Which bucket credentials Apps hold: the mode and its backend.
     pub storage_credentials: StorageView,
     /// The State reseal pass, and the stacks whose secrets to rotate, by
     /// name only.
     pub state_reseal: Option<ResealView>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitsView {
+    pub mode: LimitsMode,
 }
 
 #[derive(Serialize)]
@@ -129,6 +138,9 @@ impl Supervisor {
                 None => PublicView::disabled(),
             },
             sandbox: self.sandbox_view,
+            limits: LimitsView {
+                mode: self.limits_mode,
+            },
             worker_access_version: super::commit::WORKER_ACCESS_VERSION,
             storage_credentials: self.celld.credentials().view(),
             state_reseal,

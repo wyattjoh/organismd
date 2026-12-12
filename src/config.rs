@@ -61,16 +61,18 @@ pub struct Config {
     pub storage_credentials: Option<StorageCredentialsConfig>,
 }
 
-/// Request limits enforced by the generated workerd router.
-#[derive(Clone, Debug, Deserialize)]
+/// Workerd Instance memory and router request limits.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct LimitsConfig {
+    pub mode: LimitsMode,
     pub max_request_body_bytes: u64,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
+            mode: LimitsMode::default(),
             max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
         }
     }
@@ -210,6 +212,17 @@ pub struct SandboxConfig {
     /// console; every other Node is denied its port.
     #[serde(default)]
     pub api_apps: Vec<String>,
+}
+
+/// Whether Instance memory is limited by cgroup v2.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LimitsMode {
+    /// Refuse startup unless a delegated cgroup v2 memory subtree is available.
+    #[default]
+    Cgroup,
+    /// Run Instances without an OS memory limit.
+    None,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -1039,6 +1052,26 @@ mod tests {
         assert_eq!(config.celld.deploy_timeout_seconds, 600);
         assert_eq!(config.roll_timeout_seconds, 120);
         assert!(config.containers.docker_host.is_none());
+        assert_eq!(config.limits.mode, LimitsMode::Cgroup);
+        assert_eq!(
+            Config::parse(&VALID.replace(
+                "\"budget\"",
+                "\"limits\": { \"mode\": \"none\" }, \"budget\""
+            ))
+            .unwrap()
+            .limits
+            .mode,
+            LimitsMode::None
+        );
+    }
+
+    #[test]
+    fn refuses_unknown_limits_modes() {
+        let config = VALID.replace(
+            "\"budget\"",
+            "\"limits\": { \"mode\": \"bestEffort\" }, \"budget\"",
+        );
+        assert!(Config::parse(&config).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! workerd runtime integration.
 
+pub mod cgroup;
 #[allow(
     dead_code,
     reason = "the producer seam is consumed by INFRA-446 lifecycle wiring"

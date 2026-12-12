@@ -28,6 +28,7 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::sandbox::landlock::Ruleset;
+use crate::workerd::cgroup::InstanceCgroup;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,6 +122,8 @@ pub struct InstanceSpec {
     pub socket_names: SocketNames,
     /// The per-Instance Landlock rules, or `None` only for sandbox.mode none.
     pub sandbox: Option<Ruleset>,
+    /// The Instance's delegated cgroup v2 child, when `limits.mode` is cgroup.
+    pub cgroup: Option<InstanceCgroup>,
 }
 
 /// A rename-rotated workerd AWS credentials file.
@@ -194,6 +197,7 @@ pub struct Instance {
     expected_sockets: [String; 2],
     stderr_task: tokio::task::JoinHandle<Vec<u8>>,
     stdout_task: tokio::task::JoinHandle<()>,
+    cgroup: Option<InstanceCgroup>,
 }
 
 impl Instance {
@@ -243,6 +247,7 @@ impl Instance {
         fs::create_dir_all(data_dir.join("tmp"))?;
         let (control, child_control) = control_stream_pair()?;
         let control_fd = child_control.as_raw_fd();
+        let cgroup_fd = spec.cgroup.as_ref().map(InstanceCgroup::process_fd);
         let public_fd = spec.sockets.public.as_raw_fd();
         let operator_fd = spec.sockets.operator.as_raw_fd();
         let mut command = Command::new(&spec.program);
@@ -279,6 +284,9 @@ impl Instance {
                     if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                         return Err(io::Error::last_os_error());
                     }
+                }
+                if let Some(fd) = cgroup_fd {
+                    InstanceCgroup::attach_current_process(fd)?;
                 }
                 Ok(())
             });
@@ -325,6 +333,7 @@ impl Instance {
             expected_sockets: [spec.socket_names.public, spec.socket_names.operator],
             stderr_task,
             stdout_task,
+            cgroup: spec.cgroup,
         };
         let written = tokio::select! {
             biased;
@@ -441,12 +450,32 @@ impl Instance {
         }
     }
 
+    /// Whether the kernel recorded an OOM kill in this Instance's cgroup.
+    pub fn oom_killed(&self) -> anyhow::Result<bool> {
+        self.cgroup
+            .as_ref()
+            .map(InstanceCgroup::oom_killed)
+            .unwrap_or(Ok(false))
+    }
+
+    /// The normalized last exit reason exposed to supervision and status.
+    pub fn exit_reason(&self) -> anyhow::Result<Option<&'static str>> {
+        Ok(self.oom_killed()?.then_some("oom"))
+    }
+
     async fn failure(&mut self, status: ExitStatus) -> anyhow::Error {
         let stderr = std::mem::replace(&mut self.stderr_task, tokio::spawn(async { Vec::new() }))
             .await
             .unwrap_or_default();
+        let reason = match self.exit_reason() {
+            Ok(Some(reason)) => {
+                eprintln!("organismd: workerd Instance exited (reason: {reason})");
+                format!(" (reason: {reason})")
+            }
+            _ => String::new(),
+        };
         anyhow::anyhow!(
-            "workerd exited with {status}: {}",
+            "workerd exited{reason} with {status}: {}",
             String::from_utf8_lossy(&stderr).trim()
         )
     }
@@ -627,6 +656,7 @@ mod tests {
                     operator: "operator".into(),
                 },
                 sandbox: None,
+                cgroup: None,
             },
             &fence,
             &closing,
@@ -1140,6 +1170,7 @@ export class MovedCounter {
                 operator: "operator".into(),
             },
             sandbox: None,
+            cgroup: None,
         })
         .await
         .unwrap();
@@ -1242,6 +1273,7 @@ export class MovedCounter {
                 operator: "operator".into(),
             },
             sandbox: None,
+            cgroup: None,
         })
         .await
         .unwrap();

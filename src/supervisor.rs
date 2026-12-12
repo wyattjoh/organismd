@@ -31,7 +31,7 @@ use crate::access::{self, Scope};
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
-use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
+use crate::config::{BLOCK_PORTS, Budget, LimitsMode, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::{AppLogs, log_line};
 use crate::public::{Public, Route};
@@ -140,6 +140,7 @@ pub struct Supervisor {
     /// Confines every Node; `None` with `sandbox.mode` `none`.
     sandbox: Option<Sandbox>,
     sandbox_view: SandboxView,
+    limits_mode: LimitsMode,
     /// The config's `public` section, when Apps may have public hostnames.
     public: Option<Arc<Public>>,
     /// The State reseal pass and its rotation report, for status.
@@ -409,6 +410,7 @@ impl Supervisor {
                 mode: SandboxMode::None,
                 abi: None,
             },
+            limits_mode: LimitsMode::Cgroup,
             public: None,
             reseal: None,
         }
@@ -459,6 +461,12 @@ impl Supervisor {
 
     pub fn with_max_request_body_bytes(mut self, bytes: u64) -> Self {
         self.max_request_body_bytes = bytes;
+        self
+    }
+
+    /// Reports the configured Instance memory-limit mode.
+    pub fn with_limits_mode(mut self, mode: LimitsMode) -> Self {
+        self.limits_mode = mode;
         self
     }
 

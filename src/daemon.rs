@@ -18,7 +18,7 @@ use crate::access::ApiTokens;
 use crate::api;
 use crate::bucket::Bucket;
 use crate::celld::{self, Celld};
-use crate::config::{self, Config, Credentials, SandboxMode};
+use crate::config::{self, Config, Credentials, LimitsMode, SandboxMode};
 use crate::lease::Lease;
 use crate::public::{self, Public};
 use crate::registry::Registry;
@@ -51,6 +51,10 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let config = Config::load(config_path)?;
     secrets::refuse_identity_env()?;
     let celld_path = celld::locate()?;
+    let cgroup_parent = match config.limits.mode {
+        LimitsMode::Cgroup => Some(workerd::cgroup::delegated_parent()?),
+        LimitsMode::None => None,
+    };
     let sandbox = match config.sandbox.mode {
         SandboxMode::Landlock => Some(check_sandbox(&config, &celld_path)?),
         SandboxMode::None => None,
@@ -80,6 +84,16 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         None => eprintln!(
             "organismd: sandbox.mode is \"none\": Nodes run unconfined, with organismd's uid and everything it can reach"
         ),
+    }
+    match (&cgroup_parent, config.limits.mode) {
+        (Some(parent), LimitsMode::Cgroup) => println!(
+            "organismd: Instance memory limits use delegated cgroup v2 subtree {}",
+            parent.display()
+        ),
+        (None, LimitsMode::None) => eprintln!(
+            "organismd: limits.mode is \"none\": Instances run without cgroup memory ceilings"
+        ),
+        _ => unreachable!(),
     }
     let credentials = Credentials::from_env()?;
     let sealer = config
@@ -231,6 +245,7 @@ async fn serve(
             sealer,
         )
         .with_organism_id(config.organism_id())
+        .with_limits_mode(config.limits.mode)
         .with_port_range(config.celld.port_range)
         .with_reserved_ports(reserved)
         .with_sandbox(sandbox, sandbox_view)

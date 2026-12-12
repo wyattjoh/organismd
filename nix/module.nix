@@ -50,6 +50,11 @@ let
         default = 30;
         description = "Bucket lease lifetime; also determines restart delay.";
       };
+      limits.mode = mkOption {
+        type = types.enum [ "cgroup" "none" ];
+        default = "cgroup";
+        description = "Whether workerd Instances receive a delegated cgroup v2 memory Ceiling.";
+      };
       budget = {
         memoryMb = mkOption {
           type = types.ints.positive;
@@ -261,7 +266,8 @@ in
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
         ProtectKernelLogs = true;
-        ProtectControlGroups = true;
+        Delegate = true;
+        ProtectControlGroups = false;
         ProtectClock = true;
         ProtectHostname = true;
         ProtectProc = "invisible";
