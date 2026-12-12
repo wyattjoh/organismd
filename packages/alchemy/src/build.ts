@@ -1,13 +1,6 @@
-// The Organism Worker build (ADR 0004): one JavaScript module plus wasm. The
-// Worker's source builds through Alchemy's own SourceProvider
-// (`Cloudflare.Workers.resolveSource`), with organism's rolldown plugins
-// merged into its `build` options, and a thin second pass wraps that output
-// in a generated entry for the Entry wrapper, the celld fixes and the
-// reserved scheduled entrypoint. A Website's source (Vite, or a `source`
-// provider such as Astro's) builds server output of several files, so its
-// second pass is a full one: it collapses them into one module and applies
-// the reserved-export check there. A Worker with no server
-// output serves only its static assets.
+// Build the Worker's source through Alchemy, then bundle one JavaScript
+// module plus wasm for workerd. The generated entry tags console output
+// before the source evaluates and otherwise re-exports it unchanged.
 
 import { createHash } from "node:crypto";
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -23,10 +16,9 @@ import type * as rolldown from "rolldown";
 import type { Artifact, AssetEntry } from "./client.ts";
 import { type D1Migrations, withMigrations } from "./d1.ts";
 import { isScriptName } from "./name.ts";
-import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 
 /**
- * A Worker that can't be built into a single module celld deploys.
+ * A Worker that can't be built into a single module workerd deploys.
  */
 export class WorkerBuildError extends Data.TaggedError("WorkerBuildError")<{
   readonly message: string;
@@ -70,11 +62,6 @@ export type BuildInput = {
    */
   external: boolean;
   /**
-   * The Durable Object classes an ordinary Worker exports. An Effect-native
-   * Worker's are the classes Alchemy's entry exports for its `exports`.
-   */
-  durableObjects: string[];
-  /**
    * An Effect-native Worker's `exports` (Durable Object classes, SQL
    * migrations), from which Alchemy generates its entry. Optional, since an
    * ordinary Worker has none.
@@ -82,27 +69,14 @@ export type BuildInput = {
   exports?: Cloudflare.WorkerProps["exports"] | undefined;
   compatibility: { date: string; flags: string[] };
   /**
-   * Whether the Worker serves its static assets ahead of its code itself:
-   * one with assets in a routed App, which the router reaches by service
-   * binding, where celld serves no assets.
-   */
-  assetsFirst?: boolean | undefined;
-  /**
    * Whether the Worker's `assets` config runs its code ahead of its assets
    * (`runWorkerFirst`), which a Worker serving only assets can't.
    */
   runWorkerFirst?: boolean | undefined;
   /**
-   * Cron triggers, deployed as celld's `triggers.crons`.
+   * The Worker's cron triggers. The App Config dispatches each to its owner.
    */
   crons: string[];
-  /**
-   * Whether the Worker's crons fire through its App's router rather than
-   * celld: it then exports the Entry wrapper's reserved scheduled
-   * entrypoint, which the router calls, and declares no `triggers.crons`
-   * of its own, since celld fires only the router's.
-   */
-  scheduled: boolean;
   stack: { name: string; stage: string };
   /**
    * The Worker's rolldown output overrides (`build.output`).
@@ -231,107 +205,6 @@ export type SourceOptions = NonNullable<Cloudflare.WorkerProps["source"]>;
 export const isWebsite = (worker: { vite?: unknown; source?: unknown }) =>
   worker.vite !== undefined || worker.source !== undefined;
 
-/**
- * Alchemy's Worker bridge builds Effect's Node terminal, which subscribes to
- * `process.stdin` events. workerd's stdin is an event emitter; celld's is a
- * plain `{ fd, isTTY }` with no event methods, so the bridge would fail on
- * the first request. Nothing ever reads stdin in a Worker, so no-op methods
- * stand in.
- */
-const STDIN_SHIM = `const stdin = globalThis.process?.stdin;
-if (stdin && typeof stdin.once !== "function") {
-  for (const method of ["on", "once", "off", "addListener", "removeListener"]) {
-    stdin[method] = () => stdin;
-  }
-}`;
-
-/**
- * Alchemy's Durable Object bridge returns a Proxy that answers every unknown
- * property with an RPC method, `then` included. celld awaits a new Durable
- * Object instance, so it would call that `then` and wait forever; workerd
- * never does. Each bridged class therefore hides `then`.
- */
-const NOT_THENABLE = `const notThenable = (Base) => class extends Base {
-  constructor(...args) {
-    super(...args);
-    return new Proxy(this, {
-      get: (target, prop, receiver) => (prop === "then" ? undefined : Reflect.get(target, prop, receiver)),
-    });
-  }
-};`;
-
-/**
- * Alchemy's Worker bridge answers RPC calls through a Proxy whose `get`
- * dispatches any method the Worker's shape returns. celld looks an RPC
- * method up with `in` before reading it, and the Proxy has no `has` trap, so
- * every method would read as missing; workerd only reads it. The default
- * export therefore reports every string property except `then` as present,
- * and the bridge's `get` still decides what calling it does.
- */
-const RPC_VISIBLE = `const rpcVisible = (Base) => class extends Base {
-  constructor(...args) {
-    super(...args);
-    return new Proxy(this, {
-      has: (target, prop) => (typeof prop === "string" && prop !== "then") || Reflect.has(target, prop),
-    });
-  }
-};`;
-
-/**
- * celld's `Response.clone()` throws for a streaming body that wasn't read
- * yet, where workerd tees it (as celld's own `Request.clone()` does). React
- * Router's RSC handler clones its stream response, so every page would fail.
- * A Website's clone of such a response therefore tees the body, keeping
- * one branch and handing the other to the copy.
- */
-const RESPONSE_CLONE = `const clone = Response.prototype.clone;
-Response.prototype.clone = function () {
-  if (this._bodyBytes === null && this.body !== null && !this.bodyUsed) {
-    const [kept, copied] = this.body.tee();
-    this.body = kept;
-    const copy = new Response(copied, { status: this.status, statusText: this.statusText, headers: this.headers });
-    copy.type = this.type;
-    return copy;
-  }
-  return clone.call(this);
-};`;
-
-/**
- * celld serves a Worker's static assets ahead of its code only for the
- * script it serves, and in a routed App that is the router (ADR 0012), which
- * reaches each Worker by service binding. Such a Worker therefore serves a
- * `GET` or `HEAD` its assets match itself, as Cloudflare would before
- * running it, and runs its own `fetch` for everything else.
- */
-const ASSETS_FIRST = `const assetsFirst = (handler) => {
-  const serve = async (env, request, next) => {
-    if (env?.ASSETS === undefined || (request.method !== "GET" && request.method !== "HEAD")) {
-      return next();
-    }
-    const asset = await env.ASSETS.fetch(request);
-    return asset.status === 404 ? next() : asset;
-  };
-  return typeof handler === "function"
-    ? class extends handler {
-        fetch(request) {
-          return serve(this.env, request, () => super.fetch(request));
-        }
-      }
-    : { ...handler, fetch: (request, env, ctx) => serve(env, request, () => handler.fetch(request, env, ctx)) };
-};`;
-
-/**
- * The module of an asset-only Worker in a routed App, which the router
- * reaches by service binding, where celld serves no assets: it answers every
- * request from its assets, as celld would serve it alone. It imports
- * nothing, so it needs no build.
- */
-const ASSETS_ONLY = `export default { fetch: (request, env) => env.ASSETS.fetch(request) };\n`;
-
-/**
- * The specifier both passes import the Entry wrapper's runtime by. The
- * source build leaves it external and the second pass bundles it.
- */
 const RUNTIME_ID = "organism:runtime";
 const RUNTIME_PATH = fileURLToPath(new URL("./runtime.ts", import.meta.url));
 
@@ -351,125 +224,34 @@ const consoleTagSource = (id: string) =>
   ].join("\n");
 
 /**
- * The module holding {@link STDIN_SHIM}, which the second pass's entry
- * imports first, so it runs before anything the source build evaluates.
+ * Tag before the source evaluates and pass through its exports. Quote
+ * non-default names so a dotted class such as Domain's `Model.View` survives.
  */
-const STDIN_SHIM_ID = "\0organism:stdin-shim";
-
-/**
- * The module holding {@link RESPONSE_CLONE}, which a Website's second pass
- * imports first.
- */
-const RESPONSE_CLONE_ID = "\0organism:response-clone";
-
-/**
- * The second pass's generated entry over the source build's entry module
- * `source`. It passes an ordinary Worker straight through and adjusts an
- * Effect-native one, which Alchemy's own entry bridges, for where celld
- * differs from workerd. Every Worker's entry first tags its console with its
- * script name (ADR 0018). It passes on `exported`, the source's own exports
- * (`export *` for a Website, whose names aren't read), never a helper an
- * orphan chunk left on the entry. A Worker whose crons its App's
- * router fires exports the reserved scheduled entrypoint over its default
- * export. Each class is exported through a local class under a quoted alias
- * and read from the source by string key, as Alchemy's own entry does, so a
- * dotted name such as Domain's `<Model>.<View>` exports as it is. A Worker of a routed App serves its static assets ahead of its
- * code itself, since the router reaches it by service binding.
- */
-const entrySource = (
-  input: BuildInput,
-  source: string,
-  classes: readonly string[],
-  exported: readonly string[] | undefined,
-) => {
+const entrySource = (script: string, source: string, exported: readonly string[] | undefined) => {
   const main = JSON.stringify(source);
-  // The source's own exports, passed on by name: with an orphan chunk, its
-  // entry also exports rolldown's helpers under mangled names (see
-  // `entryExports`), which celld refuses as handlers. Each class goes out
-  // under its own alias below instead.
-  const reexport = (aliased: readonly string[]) => {
-    if (exported === undefined) {
-      return [`export * from ${main};`];
-    }
-    const names = exported.filter((name) => name !== "default" && !aliased.includes(name));
-    return names.length === 0
-      ? []
-      : [
-          `export { ${names.map((name) => `${JSON.stringify(name)} as ${JSON.stringify(name)}`).join(", ")} } from ${main};`,
-        ];
-  };
-  const effect = !input.external;
-  const withAssets = (expression: string) =>
-    input.assetsFirst === true ? `assetsFirst(${expression})` : expression;
-  const defaultExport = (expression: string) =>
-    input.scheduled
-      ? [
-          `const handler = ${withAssets(expression)};`,
-          `export default handler;`,
-          `export const ${SCHEDULED_ENTRYPOINT} = scheduledEntrypoint(WorkerEntrypoint, handler);`,
-        ]
-      : [`export default ${withAssets(expression)};`];
-  const website = isWebsite(input);
-  // The first import, so the Worker's console is tagged before any of its
-  // modules evaluate (ADR 0018).
-  const tagImport = `import ${JSON.stringify(CONSOLE_TAG_PREFIX + input.script)};`;
-  if (input.external && !input.scheduled && !website && input.assetsFirst !== true) {
-    return [tagImport, ...reexport([]), `export { default } from ${main};`, ""].join("\n");
-  }
   return [
-    tagImport,
-    ...(effect ? [`import ${JSON.stringify(STDIN_SHIM_ID)};`] : []),
-    ...(website ? [`import ${JSON.stringify(RESPONSE_CLONE_ID)};`] : []),
-    ...(input.scheduled
-      ? [
-          `import { WorkerEntrypoint } from "cloudflare:workers";`,
-          `import { scheduledEntrypoint } from ${JSON.stringify(RUNTIME_ID)};`,
-        ]
-      : []),
-    `import * as user from ${main};`,
-    ...reexport(classes),
-    ...(effect ? [RPC_VISIBLE] : []),
-    ...(input.assetsFirst === true ? [ASSETS_FIRST] : []),
-    ...defaultExport(effect ? "rpcVisible(user.default)" : "user.default"),
-    ...(effect && classes.length > 0 ? [NOT_THENABLE] : []),
-    ...classes.map((name, i) => {
-      const local = `OrganismClass${i}`;
-      const own = `user[${JSON.stringify(name)}]`;
-      return [
-        effect
-          ? `const ${local} = class extends notThenable(${own}) {};`
-          : `const ${local} = ${own};`,
-        `export { ${local} as ${JSON.stringify(name)} };`,
-      ].join("\n");
-    }),
+    `import ${JSON.stringify(CONSOLE_TAG_PREFIX + script)};`,
+    `export { default } from ${main};`,
+    ...(exported === undefined
+      ? [`export * from ${main};`]
+      : exported
+          .filter((name) => name !== "default")
+          .map(
+            (name) => `export { ${JSON.stringify(name)} as ${JSON.stringify(name)} } from ${main};`,
+          )),
     "",
   ].join("\n");
 };
 
 /**
- * Reads the source build's entry exports into `exports` and refuses a Worker
- * whose entry exports the name of the reserved scheduled entrypoint, which
- * the generated entry may take, and which would then shadow the Worker's own
- * export without a word. The entry's exports include whatever it re-exports
- * with `export *`. `exports` keeps only the names its modules export
- * ({@link moduleExports}): rolldown 1.2.16 can emit a chunk no module imports
- * even with `codeSplitting: false` (one of `@distilled.cloud/s3`'s lazily
- * imported modules), and the entry chunk then also exports helpers under
- * mangled names, which would otherwise read as Durable Object classes. That
- * chunk never reaches the Artifact.
+ * Read only source exports, not the mangled helpers rolldown adds to the
+ * entry alongside otherwise unreachable chunks under `codeSplitting: false`.
  */
-const entryExports = (fqn: string, exports: string[]): rolldown.Plugin => ({
+const entryExports = (exports: string[]): rolldown.Plugin => ({
   name: "organism:entry-exports",
   generateBundle(_, bundle) {
     const entry = Object.values(bundle).find((file) => file.type === "chunk" && file.isEntry);
-    if (entry === undefined || entry.type !== "chunk") {
-      return;
-    }
-    if (entry.exports.includes(SCHEDULED_ENTRYPOINT)) {
-      this.error(
-        `Worker ${fqn} exports ${SCHEDULED_ENTRYPOINT}, a name organism reserves for the entrypoint its App's router fires crons through; rename the export`,
-      );
-    }
+    if (entry === undefined || entry.type !== "chunk") return;
     const own =
       entry.facadeModuleId === null
         ? undefined
@@ -530,30 +312,19 @@ const stubPlanOnlyModules: rolldown.Plugin = {
 };
 
 /**
- * The second pass's resolution: the generated entry, the source build's
- * entry module `source` and the Entry wrapper's runtime are bundled, and
- * everything the source build left external (`cloudflare:` and `node:`
- * modules, wasm beside it) stays external, unchanged. A `node:` module
- * imported only for its side effects is dropped, as in a Website's second
- * pass: Effect's Node platform leaves a bare `import "node:string_decoder"`,
- * which celld has no stub for.
+ * Bundle the tagged entry and leave the source's external imports unchanged.
  */
 const secondPass = (source: string): rolldown.Plugin => ({
   name: "organism:second-pass",
   resolveId: (id, importer) =>
     id === RUNTIME_ID
       ? RUNTIME_PATH
-      : id === STDIN_SHIM_ID || id.startsWith(CONSOLE_TAG_PREFIX)
+      : id.startsWith(CONSOLE_TAG_PREFIX)
         ? id
         : importer === undefined || id === source || importer === RUNTIME_PATH
           ? null
-          : { id, external: true, moduleSideEffects: !id.startsWith("node:") },
-  load: (id) =>
-    id === STDIN_SHIM_ID
-      ? STDIN_SHIM
-      : id.startsWith(CONSOLE_TAG_PREFIX)
-        ? consoleTagSource(id)
-        : null,
+          : { id, external: true },
+  load: (id) => (id.startsWith(CONSOLE_TAG_PREFIX) ? consoleTagSource(id) : null),
 });
 
 const isRelative = (id: string) => id.startsWith("./") || id.startsWith("../");
@@ -577,7 +348,7 @@ const websiteSecondPass: rolldown.Plugin = {
   resolveId: (id, importer) =>
     id === RUNTIME_ID
       ? RUNTIME_PATH
-      : id === RESPONSE_CLONE_ID || id.startsWith(CONSOLE_TAG_PREFIX)
+      : id.startsWith(CONSOLE_TAG_PREFIX)
         ? id
         : importer === undefined || importer === RUNTIME_PATH || path.isAbsolute(id)
           ? null
@@ -585,37 +356,9 @@ const websiteSecondPass: rolldown.Plugin = {
             ? /\.wasm(\?|$)/.test(id)
               ? { id: `./${path.basename(id.replace(/\?.*$/, ""))}`, external: true }
               : null
-            : // Node's built-in modules have no side effects, so one imported
-              // only for them (React's `import "node:module"`, which celld
-              // has no stub for) is dropped.
-              { id, external: true, moduleSideEffects: !id.startsWith("node:") },
-  load: (id) =>
-    id === RESPONSE_CLONE_ID
-      ? RESPONSE_CLONE
-      : id.startsWith(CONSOLE_TAG_PREFIX)
-        ? consoleTagSource(id)
-        : null,
+            : { id, external: true },
+  load: (id) => (id.startsWith(CONSOLE_TAG_PREFIX) ? consoleTagSource(id) : null),
 };
-
-/**
- * Refuses, as {@link entryExports} does in a source build, a Website's
- * source entry module `source` exporting the name of the reserved scheduled
- * entrypoint.
- */
-const sourceExports = (fqn: string, source: string): rolldown.Plugin => ({
-  name: "organism:source-exports",
-  buildEnd(error) {
-    const names = error === undefined ? this.getModuleInfo(source)?.exports : undefined;
-    if (names === undefined) {
-      return;
-    }
-    if (names.includes(SCHEDULED_ENTRYPOINT)) {
-      this.error(
-        `Worker ${fqn} exports ${SCHEDULED_ENTRYPOINT}, a name organism reserves for the entrypoint its App's router fires crons through; rename the export`,
-      );
-    }
-  },
-});
 
 /**
  * The source build's `build` options: the Worker's own, with organism's
@@ -632,12 +375,7 @@ const sourceBuildOptions = (
     ...input.build,
     input: {
       ...own,
-      plugins: [
-        stubPlanOnlyModules,
-        runtimeExternal,
-        entryExports(input.fqn, exports),
-        own?.plugins,
-      ],
+      plugins: [stubPlanOnlyModules, runtimeExternal, entryExports(exports), own?.plugins],
       // The stubbed modules' importers are dead code, so their missing
       // exports are expected.
       onLog: (level, log, handler) => {
@@ -668,7 +406,7 @@ const singleModule = (fqn: string, output: Bundle.BundleOutput) => {
     const names = files.map((file) => file.path).join(", ");
     return Effect.fail(
       new WorkerBuildError({
-        message: `Organism: Worker ${fqn} built into ${js.length} JavaScript chunks and ${other.length} other files (${names}); celld deploys exactly one JavaScript module plus wasm, so remove whatever splits the bundle`,
+        message: `Organism: Worker ${fqn} built into ${js.length} JavaScript chunks and ${other.length} other files (${names}); the Worker's Artifact takes exactly one JavaScript module plus wasm, so remove whatever splits the bundle`,
       }),
     );
   }
@@ -814,7 +552,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
   // by celld's script-name rules (ADR 0018).
   if (!isScriptName(input.script)) {
     return yield* new WorkerBuildError({
-      message: `Organism: Worker ${input.fqn} has the script name ${JSON.stringify(input.script)}, which celld doesn't accept; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`,
+      message: `Organism: Worker ${input.fqn} has the script name ${JSON.stringify(input.script)}, which organismd doesn't accept; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`,
     });
   }
   const dir = path.resolve(".alchemy", "organism", input.fqn.replace(/[^A-Za-z0-9._-]/g, "_"));
@@ -847,13 +585,8 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
     writeServerOutput(built.bundle, sourceDir);
   }
   const source = path.join(sourceDir, sourceModule.path);
-  // An Effect-native Worker's Durable Object classes are the ones Alchemy's
-  // entry exports beside its bridged default export.
-  const classes = input.external
-    ? input.durableObjects
-    : built.exports.filter((name) => name !== "default").sort();
   const entry = path.join(dir, "entry.mjs");
-  writeFileSync(entry, entrySource(input, source, classes, website ? undefined : built.exports));
+  writeFileSync(entry, entrySource(input.script, source, website ? undefined : built.exports));
 
   const output = yield* Bundle.build(
     {
@@ -863,9 +596,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
       // `require` it left stays one rather than becoming an import of
       // `node:module`.
       ...(website ? { platform: "neutral" as const } : {}),
-      plugins: website
-        ? [websiteSecondPass, sourceExports(input.fqn, source)]
-        : [secondPass(source)],
+      plugins: website ? [websiteSecondPass] : [secondPass(source)],
       checks: { unresolvedImport: false, ineffectiveDynamicImport: false },
     },
     {
@@ -900,10 +631,8 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
 });
 
 /**
- * A Worker with no server module, which serves only its static assets:
- * alone, celld serves it as an asset-only project, with no module at all,
- * and in a routed App it gets {@link ASSETS_ONLY}. It runs no code of its
- * own, so crons and `runWorkerFirst` are refused, as celld refuses them.
+ * A Worker without code serves assets directly and cannot run crons or a
+ * worker-first route.
  */
 const assetOnly = (
   input: BuildInput,
@@ -924,7 +653,6 @@ const assetOnly = (
     );
   }
   const artifact: Artifact = {
-    ...(input.assetsFirst === true ? { module: { name: "entry.js", content: ASSETS_ONLY } } : {}),
     wasm: [],
     config: celldConfig(input),
   };
@@ -976,7 +704,7 @@ export const assetOnlyDeploy = (fqn: string, built: Built) => {
 const celldConfig = (input: BuildInput) => ({
   compatibility_date: input.compatibility.date,
   compatibility_flags: input.compatibility.flags,
-  ...(input.crons.length > 0 && !input.scheduled ? { triggers: { crons: input.crons } } : {}),
+  ...(input.crons.length > 0 ? { triggers: { crons: input.crons } } : {}),
 });
 
 /**

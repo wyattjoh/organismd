@@ -27,7 +27,6 @@ import {
   containerItemsOf,
   hostedBindings,
   hostedClasses,
-  workflowClasses,
   pendingContainers,
   refusalOf,
   retiredClasses,
@@ -50,8 +49,6 @@ import {
 import {
   consumersOf,
   containersOf,
-  accessAssetOrderRefusal,
-  isRoutedWorker,
   pinnedNameRefusal,
   refuseUnsupported,
   resolveKnown,
@@ -310,11 +307,9 @@ const build = Effect.fn(function* (
   planned = false,
 ) {
   const stack = yield* Stack;
-  yield* refuseIf(fqn, accessAssetOrderRefusal(stack, fqn, props.assets));
   const website = isWebsite(props);
   const external = props.isExternal === true || website;
   const crons = cronsOf(props, bindings);
-  const routed = isRoutedWorker(stack, fqn);
   const env = workerEnv(props.env, bindings, selfUrl);
   const input: BuildInput = {
     fqn,
@@ -324,14 +319,8 @@ const build = Effect.fn(function* (
     source: props.source,
     env: website ? websiteEnvOf(props, env) : undefined,
     external,
-    durableObjects: external
-      ? [...new Set([...hostedClasses(bindings, undefined), ...workflowClasses(bindings)])].sort()
-      : [],
     compatibility: compatibility(props.compatibility, external),
     crons,
-    // A routed App dispatches the Workers' crons (ADR 0012).
-    scheduled: crons.length > 0 && routed,
-    assetsFirst: routed && (props.assets !== undefined || website),
     runWorkerFirst: runWorkerFirstOf(props),
     stack: { name: stack.name, stage: stack.stage },
     output: props.build?.output,

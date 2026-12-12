@@ -16,12 +16,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
-import {
-  isRoutedWorker,
-  pinnedNameRefusal,
-  refuseUnsupported,
-  workerAccessWithin,
-} from "../../src/checks.ts";
+import { pinnedNameRefusal, refuseUnsupported, workerAccessWithin } from "../../src/checks.ts";
 import { componentOf, localAccessId, reachedWorkersOf } from "../../src/graph.ts";
 import { accessStack } from "./fixtures/access-stack.ts";
 
@@ -158,23 +153,15 @@ const accessTestServices = Layer.mergeAll(
 );
 
 describe("local Worker Access declarations", () => {
-  test("a gate routes even a singleton and refuses a worker-first asset order", async () => {
+  test("allows worker-first asset routes with a gate", async () => {
     const access = { policies: [{ decision: "allow", include: ["everyone"] }] };
-    const isolated = (props: Record<string, unknown>) => ({
-      resources: { Api: resource(worker(props)) },
-      bindings: {},
-    });
-    expect(isRoutedWorker(isolated({}), "Api")).toBe(false);
-    expect(isRoutedWorker(isolated({ access }), "Api")).toBe(true);
-    expect(await sweep([worker({ name: "organism-router", access })])).toContain(
-      "Worker Api is named organism-router, which the router of its App deploys under",
-    );
     for (const runWorkerFirst of [true, ["/first/*"]]) {
       expect(
-        await sweep([worker({ access, assets: { directory: "public", runWorkerFirst } })]),
-      ).toContain("`assets.runWorkerFirst` is not supported in an App routed for Worker Access");
+        await sweep([worker({ access, assets: { directory: "./public", runWorkerFirst } })]),
+      ).toBeUndefined();
     }
   });
+
   test("stock Worker props resolve nested outputs to the same policy as inline rules", async () => {
     const plan = (domain: string) =>
       Effect.runPromise(
@@ -415,17 +402,6 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
   });
 
   describe("for Workers joined by service bindings", () => {
-    test("routes a component of more than one Worker", () => {
-      const admin = resource(workerOf("Admin"));
-      const stack = {
-        resources: Object.fromEntries([api, helper, admin].map((r) => [r.FQN, r])),
-        bindings: { Api: [bindsTo(helper)] },
-      };
-      expect(isRoutedWorker(stack, "Api")).toBe(true);
-      expect(isRoutedWorker(stack, "Helper")).toBe(true);
-      expect(isRoutedWorker(stack, "Admin")).toBe(false);
-    });
-
     test("refuses two Workers of one component hosting one Durable Object class", async () => {
       expect(
         await sweep([worker({}), helperOf({})], {
@@ -530,11 +506,10 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         await sweep([worker({}), helperOf({ name: "organism-router" })], {
           Api: [bindsTo(helper)],
         }),
-      ).toContain(
-        "Worker Helper is named organism-router, which the router of its App deploys under",
+      ).toContain("Worker Helper: name `organism-router` is reserved for the App's router");
+      expect(await sweep([worker({ name: "organism-router" })])).toContain(
+        "Worker Api: name `organism-router` is reserved for the App's router",
       );
-      // A Worker alone gets no router, so the name is free.
-      expect(await sweep([worker({ name: "organism-router" })])).toBeUndefined();
     });
   });
 
@@ -554,21 +529,8 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     }
   });
 
-  test("tells a routed App's Workers from a single-Worker App's", () => {
-    const admin = resource(workerOf("Admin"));
-    const stack = {
-      resources: Object.fromEntries([api, helper, admin].map((r) => [r.FQN, r])),
-      bindings: { Api: [bindsTo(helper)] },
-    };
-    expect(isRoutedWorker(stack, "Api")).toBe(true);
-    expect(isRoutedWorker(stack, "Helper")).toBe(true);
-    expect(isRoutedWorker(stack, "Admin")).toBe(false);
-  });
-
-  test("refuses an export or service binding taking the reserved scheduled entrypoint", async () => {
-    expect(await sweep([worker({ exports: { __OrganismScheduled: {} } })])).toContain(
-      "Worker Api: export __OrganismScheduled takes a name organism reserves",
-    );
+  test("allows a user's export and service binding named __OrganismScheduled", async () => {
+    expect(await sweep([worker({ exports: { __OrganismScheduled: {} } })])).toBeUndefined();
     expect(
       await sweep([worker({}), helperOf({})], {
         Api: [
@@ -587,9 +549,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
           },
         ],
       }),
-    ).toContain(
-      "Worker Api: service binding Helper reaches the entrypoint __OrganismScheduled, which organism reserves",
-    );
+    ).toBeUndefined();
   });
 
   // A Durable Object binding of class `className`, hosted by the Worker its

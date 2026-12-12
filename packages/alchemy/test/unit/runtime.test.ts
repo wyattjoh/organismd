@@ -1,54 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { scheduledEntrypoint, tagConsole } from "../../src/runtime.ts";
-
-describe("the scheduled entrypoint", () => {
-  // celld's WorkerEntrypoint, which keeps its ctx and env.
-  class WorkerEntrypoint {
-    constructor(
-      readonly ctx: unknown,
-      readonly env: unknown,
-    ) {}
-  }
-  const event = { cron: "* * * * *", scheduledTime: 60_000 };
-
-  test("runs an object handler's scheduled with its env and ctx", async () => {
-    const seen: unknown[] = [];
-    const Entry = scheduledEntrypoint(WorkerEntrypoint, {
-      scheduled(controller: any, env: unknown, ctx: unknown) {
-        seen.push(controller.cron, controller.scheduledTime, env, ctx);
-      },
-    });
-    expect(await new Entry("ctx", { A: 1 }).run(event)).toEqual({ noRetry: false });
-    expect(seen).toEqual(["* * * * *", 60_000, { A: 1 }, "ctx"]);
-  });
-
-  test("runs a class handler's scheduled on a new instance, reporting noRetry", async () => {
-    const Entry = scheduledEntrypoint(
-      WorkerEntrypoint,
-      class extends WorkerEntrypoint {
-        scheduled(controller: any) {
-          controller.noRetry();
-          expect(this.env).toEqual({ A: 1 });
-        }
-      },
-    );
-    expect(await new Entry("ctx", { A: 1 }).run(event)).toEqual({ noRetry: true });
-  });
-
-  test("reports a failing handler rather than throwing", async () => {
-    const Entry = scheduledEntrypoint(WorkerEntrypoint, {
-      scheduled() {
-        throw new Error("boom");
-      },
-    });
-    const outcome = await new Entry("ctx", {}).run(event);
-    expect(outcome.noRetry).toBe(false);
-    expect(outcome.error).toContain("boom");
-  });
-});
+import { tagConsole } from "../../src/runtime.ts";
 
 describe("the console tag", () => {
-  // celld's console: each call is one `__log(level, message)`.
+  // Record the calls passed through to the original console.
   const recording = () => {
     const calls: [string, ...unknown[]][] = [];
     const record =
@@ -95,7 +49,7 @@ describe("the console tag", () => {
     ]);
   });
 
-  test("formats arguments as celld does", () => {
+  test("keeps objects and error stacks readable", () => {
     const { calls, target } = recording();
     tagConsole(target, "a");
     const circular: Record<string, unknown> = {};

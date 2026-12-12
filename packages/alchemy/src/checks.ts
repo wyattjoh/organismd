@@ -67,8 +67,6 @@ import {
   workerNamedBy,
 } from "./graph.ts";
 import { isScriptName } from "./name.ts";
-import { needsRouter, ROUTER_SCRIPT } from "./router.ts";
-import { SCHEDULED_ENTRYPOINT } from "./runtime.ts";
 import {
   appSettingsRefusal,
   type Declaring,
@@ -433,15 +431,15 @@ export const workerPropsRefusal = (props: Cloudflare.WorkerProps): string | unde
   ) {
     return "`workersDev.previewsEnabled` is not supported by an Organism";
   }
-  if (Object.hasOwn(props.exports ?? {}, SCHEDULED_ENTRYPOINT)) {
-    return `export ${SCHEDULED_ENTRYPOINT} takes a name organism reserves for the entrypoint its App's router fires crons through; rename it`;
-  }
   if (
     props.name !== undefined &&
     (props.name as unknown) !== UNRESOLVED &&
     !isScriptName(props.name)
   ) {
     return `name ${JSON.stringify(props.name)} is not a valid script name; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`;
+  }
+  if (props.name === "organism-router") {
+    return "name `organism-router` is reserved for the App's router";
   }
   return undefined;
 };
@@ -780,41 +778,6 @@ const serviceTargetRefusal = (stack: Declared, fqn: string) => {
   for (const item of declaredItemsOf(stack, fqn)) {
     if (item.type === "service" && workerNamedBy(stack, item.service) === undefined) {
       return `service binding ${item.name} reaches ${describeTarget(item.service)}, which is no Worker in this stack; an App Commits only Workers of its own stack, so declare that Worker here`;
-    }
-  }
-  return undefined;
-};
-
-const componentHasAccess = (stack: Declared, workers: readonly string[]) =>
-  workers.some((fqn) => propsOf(stack.resources[fqn] ?? {}).access !== undefined);
-
-/** Whether the App has multiple members or any Worker declares a gate. */
-export const isRoutedWorker = (stack: Declared, fqn: string) => {
-  const { workers } = componentOf(stack, fqn);
-  return needsRouter(workers.length, componentHasAccess(stack, workers));
-};
-
-/** The routed asset wrapper cannot reproduce a worker-first asset order. */
-export const accessAssetOrderRefusal = (stack: Declared, fqn: string, assets: unknown) => {
-  if (typeof assets !== "object" || assets === null) return;
-  const mode = (assets as { runWorkerFirst?: unknown }).runWorkerFirst;
-  if (mode === undefined || mode === false || mode === UNRESOLVED) return;
-  if (componentHasAccess(stack, componentOf(stack, fqn).workers)) {
-    return "`assets.runWorkerFirst` is not supported in an App routed for Worker Access";
-  }
-};
-
-/** A routed App cannot give a member the reserved router script name. */
-const routerNameRefusal = (stack: Declared) => {
-  for (const component of componentsOf(stack)) {
-    const named = component.workers.find(
-      (fqn) => propsOf(stack.resources[fqn] ?? {}).name === ROUTER_SCRIPT,
-    );
-    if (
-      named !== undefined &&
-      needsRouter(component.workers.length, componentHasAccess(stack, component.workers))
-    ) {
-      return `Worker ${named} is named ${ROUTER_SCRIPT}, which the router of its App deploys under; rename the Worker`;
     }
   }
   return undefined;
@@ -1195,7 +1158,6 @@ export const refuseUnsupported = Effect.fn(function* () {
   const stack = yield* Stack;
   const stackRefusal =
     (yield* consumersRefusal(stack)) ??
-    routerNameRefusal(stack) ??
     workflowHostingRefusal(stack) ??
     sharedClassRefusal(stack) ??
     (yield* appSettingsSweep(stack)) ??
@@ -1206,25 +1168,10 @@ export const refuseUnsupported = Effect.fn(function* () {
     return yield* unsupportedResource(stackRefusal);
   }
   const access = yield* accessDeclarations(stack);
-  let gatedWorker: string | undefined;
   for (const resource of Object.values(stack.resources)) {
     if (resource.Type !== Cloudflare.Worker.Type) continue;
     const input = propsOf(resource).access;
-    if (input === undefined) continue;
-    yield* declaredWorkerAccess(resource.FQN, input, access);
-    gatedWorker ??= resource.FQN;
-  }
-  if (gatedWorker !== undefined) {
-    for (const resource of Object.values(stack.resources)) {
-      if (resource.Type !== Cloudflare.Worker.Type) continue;
-      const assets = yield* resolveKnown(propsOf(resource).assets);
-      const refusal = accessAssetOrderRefusal(stack, resource.FQN, assets);
-      if (refusal !== undefined) {
-        return yield* new UnsupportedWorkerError({
-          message: `Organism: Worker ${resource.FQN}: ${refusal}`,
-        });
-      }
-    }
+    if (input !== undefined) yield* declaredWorkerAccess(resource.FQN, input, access);
   }
   for (const resource of Object.values(stack.resources)) {
     if (

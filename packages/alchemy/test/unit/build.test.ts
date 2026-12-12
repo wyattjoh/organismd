@@ -15,7 +15,7 @@ import {
   withConfig,
   withSource,
 } from "../../src/build.ts";
-import { type BindingRow, bindingConfig, workflowClasses } from "../../src/bindings.ts";
+import { type BindingRow, bindingConfig } from "../../src/bindings.ts";
 import { envConfig } from "../../src/env.ts";
 
 const fixture = (file: string) => path.join(import.meta.dirname, "fixtures", file);
@@ -25,10 +25,8 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
   script: "shop-api",
   main: fixture("plain-worker.ts"),
   external: true,
-  durableObjects: [],
   compatibility: compatibility({ date: "2026-09-01" }, true),
   crons: [],
-  scheduled: false,
   stack: { name: "Test", stage: "unit" },
   output: undefined,
   ...overrides,
@@ -190,12 +188,12 @@ describe("buildWorker", () => {
   );
 
   test(
-    "drops a Node built-in imported only for its side effects, which celld may not stub",
+    "preserves Node built-ins imported for their side effects",
     async () => {
       const built = await Effect.runPromise(
         buildWorker(input({ fqn: "NodeImports", main: fixture("node-import-worker.ts") })),
       );
-      expect(built.artifact.module!.content).not.toContain("node:string_decoder");
+      expect(built.artifact.module!.content).toContain("node:string_decoder");
       expect(built.artifact.module!.content).toContain("node:crypto");
     },
     BUILD_TIMEOUT,
@@ -252,8 +250,7 @@ describe("buildWorker", () => {
           }),
         ),
       );
-      expect(built.artifact.module!.content).not.toContain("extends notThenable(");
-      // celld refuses a module export that isn't a handler or a class.
+      // Only the source exports belong to the Artifact.
       const exported = [...built.artifact.module!.content.matchAll(/export\s*\{([^}]*)\}/g)]
         .flatMap((match) => match[1]!.split(","))
         .map((item) =>
@@ -299,60 +296,23 @@ describe("buildWorker", () => {
     BUILD_TIMEOUT,
   );
 
-  test("folds crons into celld's triggers", async () => {
+  test("keeps cron triggers in the declaring Worker's Artifact", async () => {
     const built = await Effect.runPromise(
       buildWorker(input({ fqn: "Crons", crons: ["*/5 * * * *"] })),
     );
     expect(built.artifact.config.triggers).toEqual({ crons: ["*/5 * * * *"] });
   });
 
-  for (const [kind, main, external] of [
-    ["an ordinary", "plain-worker.ts", true],
-    ["an Effect-native", "effect-worker.ts", false],
-  ] as const) {
-    test(
-      `gives ${kind} Worker whose router fires its crons the scheduled entrypoint and no triggers`,
-      async () => {
-        const built = await Effect.runPromise(
-          buildWorker(
-            input({
-              fqn: `Scheduled${external}`,
-              main: fixture(main),
-              external,
-              crons: ["* * * * *"],
-              scheduled: true,
-              compatibility: compatibility({ date: "2026-09-01" }, external),
-            }),
-          ),
-        );
-        expect(built.artifact.config.triggers).toBeUndefined();
-        expect(built.artifact.module!.content).toContain("__OrganismScheduled");
-        expect(built.artifact.module!.content).toMatch(TAG_CALL);
-        expect(built.artifact.module!.content).toContain("from a lazily imported module");
-      },
-      BUILD_TIMEOUT,
-    );
-  }
-
-  test("refuses an ordinary Worker exporting the scheduled entrypoint's name", async () => {
-    const exit = await Effect.runPromiseExit(
-      buildWorker(input({ fqn: "Reserved", main: fixture("reserved-export-worker.ts") })),
-    );
-    expect(Exit.isFailure(exit)).toBe(true);
-    expect(String(exit)).toContain(
-      "Worker Reserved exports __OrganismScheduled, a name organism reserves",
-    );
-  });
-
-  test("refuses an ordinary Worker re-exporting the scheduled entrypoint's name", async () => {
-    const exit = await Effect.runPromiseExit(
-      buildWorker(input({ fqn: "Reexported", main: fixture("reserved-reexport-worker.ts") })),
-    );
-    expect(Exit.isFailure(exit)).toBe(true);
-    expect(String(exit)).toContain(
-      "Worker Reexported exports __OrganismScheduled, a name organism reserves",
-    );
-  });
+  test.each(["reserved-export-worker.ts", "reserved-reexport-worker.ts"])(
+    "preserves the Worker's own __OrganismScheduled export from %s",
+    async (main) => {
+      const built = await Effect.runPromise(
+        buildWorker(input({ fqn: main, main: fixture(main), crons: ["* * * * *"] })),
+      );
+      expect(built.artifact.config.triggers).toEqual({ crons: ["* * * * *"] });
+      expect(built.artifact.module!.content).toContain("__OrganismScheduled");
+    },
+  );
 
   test(
     "names the chunk a split output would deploy",
@@ -405,7 +365,6 @@ describe("buildWorker", () => {
           input({
             fqn: "Dotted",
             main: fixture("dotted-worker.ts"),
-            durableObjects: ["Model.View"],
           }),
         ),
       );
@@ -488,7 +447,6 @@ describe("buildWorker", () => {
           input({
             fqn: "Aliased",
             main: fixture("aliased-worker.js"),
-            durableObjects: ["Counter", ...workflowClasses(rows)],
           }),
         ),
       );
@@ -567,25 +525,6 @@ describe("buildWorker", () => {
       expect(built.artifact.module).toBeUndefined();
       expect(built.artifact.wasm).toEqual([]);
       expect(readdirSync(built.assets!)).toContain("index.html");
-    },
-    VITE_TIMEOUT,
-  );
-
-  test(
-    "gives an asset-only Worker in a routed App an entry serving its assets",
-    async () => {
-      const built = await Effect.runPromise(
-        buildWorker(
-          input({
-            fqn: "RoutedSpa",
-            main: undefined,
-            vite: { rootDir: fixture("vite-spa") },
-            assetsFirst: true,
-          }),
-        ),
-      );
-      expect(built.artifact.module?.content).toContain("env.ASSETS.fetch(request)");
-      expect(built.artifact.module?.content).not.toContain("import");
     },
     VITE_TIMEOUT,
   );
@@ -709,29 +648,7 @@ describe("buildWorker", () => {
     BUILD_TIMEOUT,
   );
 
-  test(
-    "tags the console output of a routed Worker serving its assets first",
-    async () => {
-      const built = await Effect.runPromise(
-        buildWorker(
-          input({
-            fqn: "ConsoleAssetsFirst",
-            main: fixture("console-worker.ts"),
-            assetsFirst: true,
-          }),
-        ),
-      );
-      expect(await consoleCalls(built.artifact.module!.content)).toEqual([
-        ["log", "[organism:shop-api] module evaluated"],
-        ["error", "[organism:shop-api] request failed"],
-        ["error", "[organism:shop-api] at line two"],
-        ["warn", "[organism:shop-api] slow"],
-      ]);
-    },
-    BUILD_TIMEOUT,
-  );
-
-  test("refuses a script name celld wouldn't accept, which the tag carries", async () => {
+  test("refuses an invalid script name, which the tag carries", async () => {
     for (const script of ["Shop", "shop api", "shop]", "-shop", ""]) {
       const exit = await Effect.runPromiseExit(buildWorker(input({ fqn: "BadScript", script })));
       expect(Exit.isFailure(exit)).toBe(true);
@@ -742,7 +659,7 @@ describe("buildWorker", () => {
   });
 
   test(
-    "tags an Effect-native Worker's console before the stdin shim and its own modules run",
+    "tags an Effect-native Worker's console before its own modules run",
     async () => {
       const built = await Effect.runPromise(
         buildWorker(
@@ -757,7 +674,8 @@ describe("buildWorker", () => {
       const module = built.artifact.module!.content;
       const tagged = module.search(TAG_CALL);
       expect(tagged).toBeGreaterThan(-1);
-      expect(tagged).toBeLessThan(module.indexOf("globalThis.process?.stdin"));
+      expect(module).not.toContain("rpcVisible");
+      expect(module).not.toContain("notThenable");
       expect(tagged).toBeLessThan(module.indexOf("from a lazily imported module"));
     },
     BUILD_TIMEOUT,
