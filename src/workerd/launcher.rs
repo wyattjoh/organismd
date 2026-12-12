@@ -1019,6 +1019,7 @@ export class MovedCounter {
             },
             classes,
             &Default::default(),
+            &Default::default(),
         )
         .expect("encode real App Config")
     }

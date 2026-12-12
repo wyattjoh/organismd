@@ -1,6 +1,6 @@
 //! Preparing a workerd Instance without publishing it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
 
@@ -185,6 +185,26 @@ impl Supervisor {
             .zip(&artifacts)
             .map(|(script, artifact)| WorkerInput { script, artifact })
             .collect();
+        // Validate every manifest before using its paths or sizes. A directive's
+        // digest bounds all its reads, including ordinary assets in other Workers.
+        let mut directive_sizes = BTreeMap::new();
+        for worker in &workers {
+            let artifact = worker.artifact;
+            assets::validate(&artifact.assets, artifact.config.get("assets"))
+                .map_err(Error::Invalid)?;
+            for asset in &artifact.assets {
+                if assets::Directive::from_path(&asset.path).is_some()
+                    && let Some(previous) =
+                        directive_sizes.insert(asset.sha256.as_str(), asset.size as usize)
+                    && previous != asset.size as usize
+                {
+                    return Err(Error::Invalid(format!(
+                        "directive body {} has conflicting manifest sizes",
+                        asset.sha256
+                    )));
+                }
+            }
+        }
         let same_block = matches!(
             &classes,
             CandidateClasses::Roll {
@@ -246,6 +266,29 @@ impl Supervisor {
         if let Some(endpoint) = endpoint {
             bucket_options.push(format!("aws_endpoint={endpoint}"));
         }
+        let directives = crate::lease::guard(fence, async {
+            // An unpublished attempt may have staged different files in the same slot.
+            remove_dir(&assets_root)?;
+            let mut directives = BTreeMap::new();
+            for worker in workers
+                .iter()
+                .filter(|worker| worker.artifact.config.contains_key("assets"))
+            {
+                let dir = assets_root.join(worker.script);
+                fs::create_dir_all(dir.join(assets::DIRECTORY))?;
+                let text = self
+                    .write_assets(worker.artifact, &dir, &directive_sizes)
+                    .await?;
+                if !text.is_empty() {
+                    directives.insert(worker.script, text);
+                }
+            }
+            workerd::config::prepare_storage_dirs(&data_dir)
+                .context("prepare workerd storage directories")?;
+            Ok(directives)
+        })
+        .await
+        .map_err(Error::Internal)?;
         let socket_names = SocketNames {
             public: "public".into(),
             operator: "operator".into(),
@@ -272,25 +315,9 @@ impl Supervisor {
             },
             class_plan,
             secrets,
+            &directives,
         )
         .map_err(Error::Invalid)?;
-
-        crate::lease::guard(fence, async {
-            // An unpublished attempt may have staged different files in the same slot.
-            remove_dir(&assets_root)?;
-            for worker in workers
-                .iter()
-                .filter(|worker| worker.artifact.config.contains_key("assets"))
-            {
-                let dir = assets_root.join(worker.script);
-                fs::create_dir_all(dir.join(assets::DIRECTORY))?;
-                self.write_assets(worker.artifact, &dir).await?;
-            }
-            workerd::config::prepare_storage_dirs(&data_dir)
-                .context("prepare workerd storage directories")
-        })
-        .await
-        .map_err(Error::Internal)?;
         let program = workerd::locate().map_err(Error::Internal)?;
         let sandbox = base
             .map(|base| base.for_workerd(&program, &data_dir, cluster.port()))
@@ -313,7 +340,8 @@ impl Supervisor {
             InstanceSpec {
                 program,
                 config: encoded.bytes,
-                confidential_config: !secrets.is_empty(),
+                // Native diagnostics can quote directive text from the Config.
+                confidential_config: !secrets.is_empty() || !directives.is_empty(),
                 data_dir,
                 bucket,
                 region: region.to_owned(),

@@ -125,6 +125,33 @@ impl Bucket {
         Ok(stored.map(|(bytes, _)| bytes))
     }
 
+    /// Reads an object of a caller-validated length. Check the GET metadata before
+    /// buffering, then enforce the same bound on the actual streamed body.
+    pub async fn get_exact(&self, key: &str, length: usize) -> anyhow::Result<Option<Vec<u8>>> {
+        let result = match self.store.get(&Path::from(key)).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            // S3 errors may include a response body. Do not propagate one here.
+            Err(_) => anyhow::bail!("object GET failed"),
+        };
+        if result.meta.size != length as u64 {
+            anyhow::bail!("staged object size does not match {length} bytes");
+        }
+        let mut stream = result.into_stream();
+        let mut body = Vec::with_capacity(length);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| anyhow::anyhow!("read staged object stream failed"))?;
+            if chunk.len() > length - body.len() {
+                anyhow::bail!("staged object body exceeds {length} bytes");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if body.len() != length {
+            anyhow::bail!("staged object body is shorter than {length} bytes");
+        }
+        Ok(Some(body))
+    }
+
     /// The size of the object at `key`, or `None` when there is none.
     pub async fn size(&self, key: &str) -> anyhow::Result<Option<u64>> {
         match self.store.head(&Path::from(key)).await {

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::{Error, Supervisor};
-use crate::artifact::assets::{self, Asset};
+use crate::artifact::assets::{self, Asset, Directive, Directives};
 use crate::artifact::{self, Artifact};
 use crate::state::{self, Claim};
 use crate::token::sha256_hex;
@@ -116,8 +116,16 @@ impl Supervisor {
     }
 
     /// Writes each of the Artifact's assets into the asset directory of the
-    /// project in `dir`, checking every body against its digest.
-    pub(super) async fn write_assets(&self, artifact: &Artifact, dir: &Path) -> anyhow::Result<()> {
+    /// project in `dir`, checking every body against its digest and returning
+    /// root directives from those same verified bytes. The caller validates
+    /// all manifests and supplies the declared sizes of directive digests
+    /// across the App, including those also used by ordinary files.
+    pub(super) async fn write_assets(
+        &self,
+        artifact: &Artifact,
+        dir: &Path,
+        directive_sizes: &BTreeMap<&str, usize>,
+    ) -> anyhow::Result<Directives> {
         let directory = dir.join(assets::DIRECTORY);
         let mut by_digest: BTreeMap<String, Vec<Asset>> = BTreeMap::new();
         for asset in &artifact.assets {
@@ -126,31 +134,43 @@ impl Supervisor {
                 .or_default()
                 .push(asset.clone());
         }
-        futures::stream::iter(by_digest)
+        let groups: Vec<Vec<_>> = futures::stream::iter(by_digest)
             .map(|(digest, files)| {
-                let directory = directory.clone();
+                let directory = &directory;
                 async move {
-                    let body = self
-                        .bucket
-                        .get(&assets::key(&digest))
-                        .await
-                        .with_context(|| format!("read asset {digest}"))?
-                        .ok_or_else(|| anyhow!("asset body {digest} is no longer staged"))?;
+                    let key = assets::key(&digest);
+                    let body = if let Some(&size) = directive_sizes.get(digest.as_str()) {
+                        self.bucket
+                            .get_exact(&key, size)
+                            .await
+                            .map(|body| body.map(bytes::Bytes::from))
+                    } else {
+                        self.bucket.get(&key).await
+                    }
+                    .with_context(|| format!("read asset {digest}"))?
+                    .ok_or_else(|| anyhow!("asset body {digest} is no longer staged"))?;
                     if sha256_hex(&body) != digest {
                         bail!("staged asset body {digest} does not match its digest");
                     }
+                    let mut directives = Vec::new();
                     for file in files {
                         if body.len() as u64 != file.size {
                             bail!("asset {} is not {} bytes", file.path, file.size);
                         }
+                        if let Some(directive) = Directive::from_path(&file.path) {
+                            let text = std::str::from_utf8(&body)
+                                .with_context(|| format!("asset {} must be UTF-8", file.path))?;
+                            directives.push((directive, text.to_owned()));
+                        }
                         artifact::write(&directory.join(&file.path), &body)?;
                     }
-                    Ok(())
+                    Ok::<_, anyhow::Error>(directives)
                 }
             })
             .buffer_unordered(CONCURRENCY)
             .try_collect()
-            .await
+            .await?;
+        Ok(groups.into_iter().flatten().collect())
     }
 
     /// The staged size of each distinct digest, `None` for one not staged.

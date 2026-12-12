@@ -23,8 +23,34 @@ pub const DIRECTORY: &str = "assets";
 pub const MAX_FILES: usize = 20_000;
 pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_DIRECTIVE_BYTES: u64 = 100 * 1024;
+pub(crate) const MAX_DIRECTIVE_BYTES: u64 = 100 * 1024;
 const MAX_PATH_BYTES: usize = 1023;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Directive {
+    Headers,
+    Redirects,
+}
+
+impl Directive {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        match path {
+            "_headers" => Some(Self::Headers),
+            "_redirects" => Some(Self::Redirects),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn config_key(self) -> &'static str {
+        match self {
+            Self::Headers => "headers",
+            Self::Redirects => "redirects",
+        }
+    }
+}
+
+/// Verified root directive text, keyed by directive, for one Worker.
+pub(crate) type Directives = std::collections::BTreeMap<Directive, String>;
 
 /// The `assets` keys an Artifact may set; organismd sets `directory` itself.
 const CONFIG_KEYS: &[&str] = &[
@@ -91,7 +117,7 @@ pub fn validate(assets: &[Asset], config: Option<&Value>) -> Result<(), String> 
         if !valid_digest(&asset.sha256) {
             return Err(format!("{field}.sha256: not a lowercase hex SHA-256"));
         }
-        let limit = if matches!(asset.path.as_str(), "_headers" | "_redirects") {
+        let limit = if Directive::from_path(&asset.path).is_some() {
             MAX_DIRECTIVE_BYTES
         } else {
             MAX_FILE_BYTES

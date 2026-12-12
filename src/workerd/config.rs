@@ -20,7 +20,7 @@ pub(crate) use self::classes::{
 };
 pub(crate) use self::router::{RouterPlan, SERVICE as ROUTER_SERVICE};
 use crate::app_config::{ClassId, ClassKeys};
-use crate::artifact::Artifact;
+use crate::artifact::{Artifact, assets::Directives};
 use crate::secrets::commit_sets::{SecretBinding, SecretBindings};
 
 /// One Worker in an App Config, with its stable service name and Artifact.
@@ -118,7 +118,14 @@ fn encode_app_config_with_runtime(
     cluster: &ClusterSettings,
 ) -> Result<EncodedConfig, String> {
     let classes = preflight_class_update(input.workers, &ClassKeys::default())?;
-    encode_preflighted_app_config(input, sockets, cluster, classes, &SecretBindings::new())
+    encode_preflighted_app_config(
+        input,
+        sockets,
+        cluster,
+        classes,
+        &SecretBindings::new(),
+        &BTreeMap::new(),
+    )
 }
 
 /// Encodes a Config with preflighted active namespaces and Instance settings.
@@ -128,6 +135,7 @@ pub(crate) fn encode_preflighted_app_config(
     cluster: &ClusterSettings,
     classes: ClassPlan,
     secrets: &SecretBindings,
+    directives: &BTreeMap<&str, Directives>,
 ) -> Result<EncodedConfig, String> {
     if sockets.public_name.is_empty()
         || sockets.operator_name.is_empty()
@@ -155,9 +163,11 @@ pub(crate) fn encode_preflighted_app_config(
             ));
         }
     }
-    let bytes = encode_config(input, &classes, sockets, cluster, secrets, false)?;
+    let bytes = encode_config(
+        input, &classes, sockets, cluster, secrets, directives, false,
+    )?;
     let version = hex_digest(&encode_config(
-        input, &classes, sockets, cluster, secrets, true,
+        input, &classes, sockets, cluster, secrets, directives, true,
     )?);
     Ok(EncodedConfig {
         bytes,
@@ -180,6 +190,7 @@ fn encode_config(
     sockets: &SocketBindings,
     cluster: &ClusterSettings,
     secrets: &SecretBindings,
+    directives: &BTreeMap<&str, Directives>,
     redact_secrets: bool,
 ) -> Result<Vec<u8>, String> {
     let mut message = Builder::new(HeapAllocator::new());
@@ -511,6 +522,11 @@ fn encode_config(
         ] {
             if let Some(value) = assets.get(key) {
                 config_json.insert(key.to_string(), value.clone());
+            }
+        }
+        if let Some(directives) = directives.get(worker.script) {
+            for (directive, text) in directives {
+                config_json.insert(directive.config_key().into(), Value::String(text.clone()));
             }
         }
         assets_config.set_config(Value::Object(config_json).to_string());
@@ -2161,6 +2177,7 @@ mod tests {
                 &ClusterSettings::default(),
                 preflight_class_update(&workers, &ClassKeys::default()).unwrap(),
                 &secrets,
+                &BTreeMap::new(),
             )
             .unwrap()
         };

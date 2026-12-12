@@ -654,6 +654,165 @@ fn bundled_cron_dispatches_to_each_declaring_worker() {
     );
 }
 
+fn stage_asset(daemon: &harness::Daemon, path: &str, body: &[u8]) -> Value {
+    let digest: String = Sha256::digest(body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let (status, response) =
+        daemon.request_bytes("PUT", &format!("/artifacts/assets/{digest}"), body);
+    assert_eq!(status, 204, "{response}");
+    json!({"path": path, "sha256": digest, "size": body.len()})
+}
+
+#[test]
+fn asset_directives_apply_on_first_commit_roll_and_empty_disk_restore() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let redirects = stage_asset(&daemon, "_redirects", b"/former /hello.txt 302\n");
+    let asset = stage_asset(&daemon, "hello.txt", b"hello from assets");
+    let header_one = b"/hello.txt\n  X-Organism: one\n";
+    let header_two = b"/hello.txt\n  X-Organism: two\n";
+    let headers = stage_asset(&daemon, "_headers", header_one);
+    // A directive and an ordinary asset can refer to the same staged body.
+    let mut copy = headers.clone();
+    copy["path"] = json!("ordinary.txt");
+    let nested = stage_asset(&daemon, "nested/_headers", b"ordinary nested asset");
+    let mut artifact = json!({
+        "config": {"compatibility_date": "2026-09-01", "assets": {}},
+        "assets": [asset, headers, redirects, copy, nested],
+    });
+    let check = |address: &str, expected| {
+        let get = |path| {
+            harness::try_http_get(address, address, path, Some(Duration::from_secs(5))).unwrap()
+        };
+        let hello = get("/hello.txt");
+        assert_eq!(hello.status, 200);
+        assert_eq!(hello.body, "hello from assets");
+        assert_eq!(hello.header("x-organism"), Some(expected));
+        let redirect = get("/former");
+        assert_eq!(redirect.status, 302);
+        assert_eq!(redirect.header("location"), Some("/hello.txt"));
+        for path in ["/_headers", "/_redirects"] {
+            assert_eq!(get(path).status, 404, "{path}");
+        }
+        assert!(get("/ordinary.txt").body.as_bytes() == header_one);
+        assert_eq!(get("/nested/_headers").body, "ordinary nested asset");
+    };
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", artifact.clone());
+    let first = daemon.request("GET", "/apps/shop", None).1;
+    check(&format!("127.0.0.1:{}", first["port"]), "one");
+
+    artifact["assets"][1] = stage_asset(&daemon, "_headers", header_two);
+    daemon.commit_artifact("shop", artifact);
+    let rolled = daemon.request("GET", "/apps/shop", None).1;
+    assert_eq!(rolled["nodes"][0]["generation"], 1);
+    assert_ne!(rolled["version"], first["version"]);
+    check(&format!("127.0.0.1:{}", rolled["port"]), "two");
+
+    drop(daemon);
+    let restored = harness.daemon(&bucket);
+    let view = wait_until(
+        "the restored asset Instance",
+        Duration::from_secs(12),
+        || {
+            let view = restored.request("GET", "/apps/shop", None).1;
+            view["nodes"][0]["pid"].is_u64().then_some(view)
+        },
+    );
+    assert_eq!(view["version"], rolled["version"]);
+    assert_eq!(view["nodes"][0]["generation"], 1);
+    check(&format!("127.0.0.1:{}", view["port"]), "two");
+}
+
+#[test]
+fn invalid_directive_bodies_leave_the_accepted_instance_running_before_a_stop_first_roll() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let route = "/apps/shop/commit";
+    let record = "_organism/apps/shop.json";
+    let original = daemon.stage(greeter("original"));
+    let member = daemon.stage(greeter("member"));
+    let commit = |artifact, script, other: &str| {
+        daemon.request(
+            "POST",
+            route,
+            Some(json!({"defaultScript": "shop", "workers": [
+                {"script": "shop", "artifact": artifact},
+                {"script": script, "artifact": other},
+            ]})),
+        )
+    };
+    let (status, response) = commit(original, "former", &member);
+    assert_eq!(status, 200, "{response}");
+    let accepted = bucket.get(record).unwrap();
+    let current = || daemon.request("GET", "/apps/shop", None).1;
+    let old = current();
+    let address = format!("127.0.0.1:{}", old["port"]);
+    let stage = |directive| {
+        daemon.stage(json!({
+            "config": {"compatibility_date": "2026-09-01", "assets": {}},
+            "assets": [directive],
+        }))
+    };
+    let refuses = |artifact, other: &str| {
+        // Replacing the member service makes this a stop-first Roll if it gets to launch.
+        let (status, response) = commit(artifact, "replacement", other);
+        assert_eq!(status, 500, "{response}");
+        assert!(!response.to_string().contains("directive-canary"));
+        assert!(!daemon.logs().contains("directive-canary"));
+        let now = current();
+        assert_eq!(now["nodes"][0]["pid"], old["nodes"][0]["pid"]);
+        assert_eq!(now["nodes"][0]["generation"], old["nodes"][0]["generation"]);
+        assert_eq!(now["port"], old["port"]);
+        assert_eq!(bucket.get(record).as_deref(), Some(accepted.as_str()));
+        assert_eq!(http_get(&address, "/"), (200, "original".into()));
+        response
+    };
+
+    let invalid_utf8 = stage_asset(&daemon, "_headers", b"# directive-canary \xff\n");
+    refuses(stage(invalid_utf8), &member);
+
+    let body = b"# directive-canary\n";
+    let directive = stage_asset(&daemon, "_redirects", body);
+    let key = format!(
+        "_organism/artifacts/assets/{}",
+        directive["sha256"].as_str().unwrap()
+    );
+    let mut ordinary = directive.clone();
+    ordinary["path"] = json!("ordinary.txt");
+    let ordinary = stage(ordinary);
+    let artifact = stage(directive);
+    for corrupt in [
+        "!".repeat(body.len()),
+        "short".into(),
+        "x".repeat(100 * 1024 + 1),
+    ] {
+        bucket.put(&key, &corrupt);
+        refuses(artifact.clone(), &member);
+    }
+    // The first Worker references the same digest as a normal asset. Its GET
+    // must reject the oversized metadata, not buffer the body and reject its hash.
+    let response = refuses(ordinary, &artifact);
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("staged object size"),
+        "{response}"
+    );
+
+    let access = std::env::var("ORGANISM_TEST_S3_ACCESS_KEY_ID").unwrap();
+    let secret = std::env::var("ORGANISM_TEST_S3_SECRET_ACCESS_KEY").unwrap();
+    assert!(bucket.allows(&access, &secret, harness::KeyAccess::Delete, &key));
+    assert!(bucket.get(&key).is_none());
+    refuses(artifact, &member);
+}
+
 #[test]
 fn first_commit_routes_assets_without_an_env_binding() {
     let harness = Harness::start();
