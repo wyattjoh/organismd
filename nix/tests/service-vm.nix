@@ -207,12 +207,12 @@ pkgs.testers.runNixOSTest {
         unit = machine.succeed("systemctl show -p ControlGroup --value organism.service").strip()
         service_cgroup = "/sys/fs/cgroup" + unit
 
-        def memory_leaf(pid):
+        def memory_leaf(pid, limit=ceiling):
             membership = machine.succeed("grep '^0::' /proc/" + str(pid) + "/cgroup").strip()[3:]
             assert membership.rsplit("/", 1)[0] == unit, membership
             assert membership != unit + "/organismd", membership
             leaf = "/sys/fs/cgroup" + membership
-            assert int(machine.succeed("cat " + shlex.quote(leaf + "/memory.max"))) == ceiling * 1024 * 1024
+            assert int(machine.succeed("cat " + shlex.quote(leaf + "/memory.max"))) == limit * 1024 * 1024
             return leaf
 
         def oom_kills():
@@ -228,22 +228,26 @@ pkgs.testers.runNixOSTest {
                 assert time.monotonic() < deadline, (description, app)
                 time.sleep(0.05)
 
+        memory_leaf(node["pid"])
+        pinned = 192
+        manual = api("PATCH", app_path, {"memoryMb": pinned})
+        old_pid = manual["nodes"][0]["pid"]
+        assert old_pid != node["pid"] and manual["version"] == before["version"], manual
+        old_leaf = memory_leaf(old_pid, pinned)
+
         # Hold the predecessor in the isolated guest so both leaves remain
         # observable after the candidate is published and before drain ends.
-        old_pid = node["pid"]
-        old_leaf = memory_leaf(old_pid)
-        oom_worker["module"]["content"] += "\n// Replacement Config"
-        artifact = api("POST", "/artifacts", oom_worker, expected=201)["id"]
         roll = ["curl", "--fail", "--silent", "--show-error", "--max-time", "25",
-                "--unix-socket", socket, "-X", "POST", "-H", "Content-Type: application/json",
-                "--data-binary", json.dumps(commit_body(artifact)), "http://localhost" + app_path + "/commit"]
+                "--unix-socket", socket, "-X", "PATCH", "-H", "Content-Type: application/json",
+                "--data-binary", json.dumps({"memoryMb": None}), "http://localhost" + app_path]
         machine.succeed("kill -STOP " + str(old_pid))
         try:
             machine.succeed(shlex.join(roll) + " >/run/oom-probe-roll &")
             before = wait_for_probe(lambda n: n["running"] and n["pid"] != old_pid, "Roll candidate", 15)
             node = before["nodes"][0]
-            assert node["generation"] == 1 and node["memoryMb"] == ceiling, node
-            assert memory_leaf(node["pid"]) != memory_leaf(old_pid) == old_leaf
+            assert node["generation"] == 2 and node["memoryMb"] == ceiling, node
+            assert before["roll"]["overcommitMb"] == pinned, before
+            assert memory_leaf(node["pid"]) != memory_leaf(old_pid, pinned) == old_leaf
         finally:
             machine.execute("kill -CONT " + str(old_pid))
         machine.wait_until_succeeds("test ! -e /proc/" + str(old_pid) + " && jq -e '.version' /run/oom-probe-roll", timeout=20)
@@ -387,7 +391,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed("grep -qx 'finished in flight' /run/slow-response")
         for pid in pids:
             machine.succeed("test ! -e /proc/" + str(pid))
-        machine.succeed("test -z \"$(cat /sys/fs/cgroup/system.slice/organism.service/cgroup.procs 2>/dev/null)\"")
+        machine.succeed("test ! -d " + service_cgroup + " || grep -qx 'populated 0' " + service_cgroup + "/cgroup.events")
         machine.succeed("systemctl start organism.service")
         ready()
         retained()
@@ -410,11 +414,12 @@ pkgs.testers.runNixOSTest {
         pids = [api("GET", "/apps/" + name)["nodes"][0]["pid"] for name in apps] + [network_pid]
         parent = int(machine.succeed("systemctl show -p MainPID --value organism.service"))
         # Capture the current cgroup before killing only its parent.
-        members = machine.succeed("cat /sys/fs/cgroup/system.slice/organism.service/cgroup.procs").split()
-        assert str(network_pid) in members and all(str(p) in members for p in pids), members
+        for pid in [parent] + pids:
+            membership = machine.succeed("grep '^0::' /proc/" + str(pid) + "/cgroup").strip()[3:]
+            assert membership == unit or membership.startswith(unit + "/"), (pid, membership)
         # The public installed command refuses an early duplicate owner. Use
         # separate local paths so it cannot disturb the service's API socket.
-        machine.succeed("python3 - <<'PY'\nimport json, subprocess\nenv=subprocess.check_output(['systemctl','show','-p','Environment','--value','organism.service']).decode(); path=next(v.split('=',1)[1] for v in env.split() if v.startswith('ORGANISM_CONFIG=')); c=json.load(open(path)); c['dataDir']='/var/lib/duplicate-organism'; c['api']={'socket':'/run/duplicate-organism.sock'}; c.pop('tailscale'); c.pop('secrets'); c['storageCredentials']={'mode':'shared'}; json.dump(c,open('/run/fixtures/duplicate.json','w'))\nPY")
+        machine.succeed("python3 - <<'PY'\nimport json, subprocess\nenv=subprocess.check_output(['systemctl','show','-p','Environment','--value','organism.service']).decode(); path=next(v.split('=',1)[1] for v in env.split() if v.startswith('ORGANISM_CONFIG=')); c=json.load(open(path)); c['dataDir']='/var/lib/duplicate-organism'; c['api']={'socket':'/run/duplicate-organism.sock'}; c.pop('tailscale'); c.pop('secrets'); c['storageCredentials']={'mode':'shared'}; c['limits']={'mode':'none'}; json.dump(c,open('/run/fixtures/duplicate.json','w'))\nPY")
         duplicate = "set -a; . /run/fixtures/organism.env; unset ORGANISM_SECRETS_IDENTITY; timeout 8 organismctl daemon --config /run/fixtures/duplicate.json >/run/duplicate.log 2>&1"
         machine.fail(duplicate)
         machine.succeed("grep -q 'leased by another organismd' /run/duplicate.log")
@@ -425,8 +430,8 @@ pkgs.testers.runNixOSTest {
         # tailscaled has no parent-death signal: parent exit alone is not
         # cleanup evidence. systemd must reap the remaining cgroup before
         # scheduling the restart; it need not wait for TimeoutStopSec.
-        for pid in members:
-            machine.wait_until_succeeds("test ! -e /proc/" + pid, timeout=195)
+        for pid in [parent] + pids:
+            machine.wait_until_succeeds("test ! -e /proc/" + str(pid), timeout=195)
         ready()
         assert time.monotonic() - started >= 19
         machine.succeed("test $(systemctl show -p MainPID --value organism.service) != " + str(parent))

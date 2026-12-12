@@ -178,7 +178,7 @@ struct Entry {
     workerd_pending_port: Option<u16>,
     /// Distinguishes a Commit Roll from an unpublished crash restore for Operator admission.
     workerd_committing: bool,
-    workerd_roll: Option<(u64, u64)>,
+    workerd_roll: Option<(u64, Arc<WorkerdInstance>, Arc<WorkerdInstance>)>,
     /// The App's Roll in progress, or the last one, should it have failed.
     roll: Option<Roll>,
     /// Why a restored App's Node could not start; retried with the crash
@@ -2200,15 +2200,12 @@ impl Entry {
                 .collect(),
             roll: self
                 .workerd_roll
-                .filter(|(generation, _)| *generation > self.generation)
-                .map(|(generation, ceiling)| RollView {
+                .as_ref()
+                .filter(|(_, old, candidate)| old.running() && candidate.running())
+                .map(|(generation, old, _)| RollView {
                     state: RollState::Rolling,
-                    generation,
-                    overcommit_mb: self
-                        .workerd
-                        .as_ref()
-                        .filter(|node| node.running())
-                        .map(|_| ceiling),
+                    generation: *generation,
+                    overcommit_mb: Some(old.ceiling_mb),
                     error: None,
                 })
                 .or_else(|| {

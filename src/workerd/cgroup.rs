@@ -17,14 +17,8 @@ pub fn delegated_parent() -> anyhow::Result<PathBuf> {
 
     #[cfg(target_os = "linux")]
     {
-        let membership = fs::read_to_string("/proc/self/cgroup")
-            .context("read cgroup v2 membership from /proc/self/cgroup")?;
-        let path = membership
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .context("no unified cgroup v2 membership was found")?;
         let root = Path::new("/sys/fs/cgroup");
-        let member = root.join(path.trim_start_matches('/'));
+        let member = current_cgroup(root)?;
         // systemd's DelegateSubgroup keeps organismd and its auxiliary
         // processes out of the domain distributing the memory controller.
         let parent = if member.file_name().is_some_and(|name| name == "organismd") {
@@ -74,11 +68,21 @@ pub fn delegated_parent() -> anyhow::Result<PathBuf> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn current_cgroup(root: &Path) -> anyhow::Result<PathBuf> {
+    let membership = fs::read_to_string("/proc/self/cgroup")
+        .context("read cgroup v2 membership from /proc/self/cgroup")?;
+    let path = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .context("no unified cgroup v2 membership was found")?;
+    Ok(root.join(path.trim_start_matches('/')))
+}
+
 /// A workerd Instance's private cgroup. The caller supplies a writable,
 /// delegated parent whose memory controller is already enabled.
 pub struct InstanceCgroup {
     path: PathBuf,
-    ceiling_mb: u64,
     processes: File,
     oom_kill_before: u64,
 }
@@ -132,7 +136,6 @@ impl InstanceCgroup {
             .with_context(|| format!("open Instance cgroup processes in {}", path.display()))?;
         Ok(Self {
             path,
-            ceiling_mb,
             processes,
             oom_kill_before,
         })
@@ -174,10 +177,6 @@ impl InstanceCgroup {
     /// Whether this Instance's cgroup recorded a kernel OOM kill since launch.
     pub fn oom_killed(&self) -> anyhow::Result<bool> {
         Ok(oom_kill_count(&self.path.join("memory.events"))? > self.oom_kill_before)
-    }
-
-    pub fn ceiling_mb(&self) -> u64 {
-        self.ceiling_mb
     }
 
     pub fn path(&self) -> &Path {
@@ -276,7 +275,13 @@ mod tests {
         use std::process::Command;
         use std::time::{Duration, Instant};
 
-        if std::env::var_os("ORGANISM_TEST_OOM_CHILD").is_some() {
+        if let Some(expected_leaf) = std::env::var_os("ORGANISM_TEST_OOM_CHILD") {
+            let leaf = current_cgroup(Path::new("/sys/fs/cgroup")).unwrap();
+            assert_eq!(leaf, Path::new(&expected_leaf));
+            assert_eq!(
+                fs::read_to_string(leaf.join("memory.max")).unwrap().trim(),
+                "67108864"
+            );
             let marker = std::env::var_os("ORGANISM_TEST_OOM_MARKER").expect("probe marker path");
             let mut chunks = vec![vec![1u8; 8 * 1024 * 1024]];
             std::hint::black_box(&chunks);
@@ -308,7 +313,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("ORGANISM_TEST_OOM_CHILD", "1")
+            .env("ORGANISM_TEST_OOM_CHILD", cgroup.path())
             .env("ORGANISM_TEST_OOM_MARKER", marker.path());
         unsafe {
             use std::os::unix::process::CommandExt as _;

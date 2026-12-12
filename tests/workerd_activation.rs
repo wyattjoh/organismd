@@ -692,6 +692,37 @@ fn first_commit_routes_assets_without_an_env_binding() {
 }
 
 #[test]
+fn memory_only_update_rolls_the_committed_instance_and_can_return_to_automatic() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", json!({
+        "module": { "name": "worker.js", "content": "export default { fetch() { return new Response('ok'); } };" },
+        "config": { "compatibility_date": "2026-09-01" },
+    }));
+    let (_, first) = daemon.request("GET", "/apps/shop", None);
+    let mut previous = first.clone();
+    for memory in [json!(192), Value::Null] {
+        let (status, rolled) =
+            daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": memory })));
+        assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
+        assert_eq!(rolled["memoryMb"], memory, "{rolled}");
+        assert_eq!(rolled["version"], first["version"], "{rolled}");
+        assert_ne!(
+            rolled["nodes"][0]["pid"], previous["nodes"][0]["pid"],
+            "{rolled}"
+        );
+        assert!(!process_alive(
+            previous["nodes"][0]["pid"].as_u64().unwrap() as u32
+        ));
+        let addr = format!("127.0.0.1:{}", rolled["port"]);
+        assert_eq!(http_get(&addr, "/"), (200, "ok".into()));
+        previous = rolled;
+    }
+}
+
+#[test]
 fn first_commit_uses_the_artifact_database_identity_not_the_binding_alias() {
     let harness = Harness::start();
     let bucket = harness.bucket();

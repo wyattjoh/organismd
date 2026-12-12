@@ -338,7 +338,7 @@ organismctl app delete APP_NAME        # type the exact App name to confirm
 organismctl app delete APP_NAME --yes  # explicit confirmation for automation
 ```
 
-**Each workerd Instance has a hard memory Ceiling.** From `budget.memoryMb`, subtract Apps with explicit `memoryMb` and divide the rest evenly among the other Apps. Each Instance receives its Ceiling at launch; a Roll gives the candidate its own full Ceiling beside its predecessor. The kernel can OOM-kill an Instance that exceeds its cap; organismd logs `oom` and retries the acknowledged Commit after the normal crash backoff.
+**Each workerd Instance has a hard memory Ceiling.** From `budget.memoryMb`, subtract Apps with explicit `memoryMb` and divide the rest evenly among the other Apps. Each Instance receives its Ceiling at launch. Changing or clearing a committed App’s `memoryMb` Rolls it onto the new Ceiling; other Apps take their new shares the next time they start. During a Roll, the candidate gets its full Ceiling beside its predecessor. The kernel can OOM-kill an Instance that exceeds its cap; organismd logs `oom` and retries the acknowledged Commit after the normal crash backoff.
 
 `limits.mode` defaults to `cgroup` and requires a delegated Linux cgroup v2 memory subtree. Use `limits.mode: "none"` for local development without enforcement (including on macOS); startup warns and `/status` reports the selected mode. Remove the retired `budget.placementWeight`, App/Worker `placementWeight`, and celld `idleEvictSeconds`, `maxResidentCells`, and `ltxRetentionSeconds` settings before upgrading.
 

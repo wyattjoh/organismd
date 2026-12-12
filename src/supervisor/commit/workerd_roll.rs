@@ -10,12 +10,18 @@ use super::{
     Committed, Error, Supervisor, check_incarnation, commit_default_artifact, deployed_scripts,
     workerd_worker_scripts,
 };
+use crate::app::App;
 use crate::artifact::Artifact;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::state::{self, Claim};
 use crate::supervisor::workerd_instance::WorkerdInstance;
 use crate::workerd::config::{ClassPlan, WorkerInput, preflight_class_update, restore_class_plan};
+
+pub(in crate::supervisor) enum RollChange<'a> {
+    Commit(&'a SecretBindings),
+    Settings(App),
+}
 
 struct CommitActivity<'a> {
     supervisor: &'a Supervisor,
@@ -36,12 +42,12 @@ impl Drop for CommitActivity<'_> {
 impl Supervisor {
     /// The caller owns the App's Roll lock. Keep the old generation and the
     /// old ingress in place until the candidate passes readiness and CAS.
-    pub(super) async fn commit_workerd(
+    pub(in crate::supervisor) async fn commit_workerd(
         self: &Arc<Self>,
         name: &str,
         created: u64,
         commit: Deployed,
-        secrets: &SecretBindings,
+        change: RollChange<'_>,
         claim: Option<&Claim>,
     ) -> Result<Committed, Error> {
         let (fallback, old, tracked) = self.live_entry(name, |entry| {
@@ -64,22 +70,37 @@ impl Supervisor {
         self.finish_repair(name).await?;
         let artifacts = self.load_workerd_workers(name, &commit).await?;
         let after = inputs(name, &commit, &artifacts)?;
-        let migrations = d1::plan(&after)?;
-        let classes =
-            preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?;
+        let settings_roll = matches!(&change, RollChange::Settings(_));
+        let migrations = if settings_roll {
+            Vec::new()
+        } else {
+            d1::plan(&after)?
+        };
+        let plan = if settings_roll {
+            None
+        } else {
+            Some(preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?)
+        };
         let mut next = fallback.clone();
-        let stop_first = if let Some(previous) = &fallback.deployed {
+        if let RollChange::Settings(app) = &change {
+            next.app = app.clone();
+        }
+        if fallback.deployed.is_some() {
+            next.generation = fallback.generation.checked_add(1).ok_or_else(|| {
+                Error::Conflict(format!("App {name} has no remaining generations"))
+            })?;
+        }
+        let stop_first = if let (Some(previous), Some(classes)) =
+            (&fallback.deployed, &plan)
+        {
             let previous_artifacts = self.load_workerd_workers(name, previous).await?;
             let before = inputs(name, previous, &previous_artifacts)?;
             let previous_classes =
                 restore_class_plan(&before, &fallback.class_keys).map_err(Error::Invalid)?;
-            next.generation = fallback.generation.checked_add(1).ok_or_else(|| {
-                Error::Conflict(format!("App {name} has no remaining generations"))
-            })?;
             // Backfill capabilities from the old Config for pre-Roll Registry records.
             next.sqlite_class_keys
                 .extend(previous_classes.sqlite_keys().cloned());
-            incompatible(&before, &previous_classes, &after, &classes)
+            incompatible(&before, &previous_classes, &after, classes)
         } else {
             false
         };
@@ -94,13 +115,22 @@ impl Supervisor {
             self.live_entry(name, |entry| {
                 entry.logs.set_scripts(deployed_scripts(entry.deployed.iter().chain([&commit])));
             })?;
-            staged = self.stage_workerd_secrets(&fallback, secrets).await?;
+            let secrets = match change {
+                RollChange::Commit(secrets) => {
+                    staged = self.stage_workerd_secrets(&fallback, secrets).await?;
+                    secrets.clone()
+                }
+                RollChange::Settings(_) => self.load_workerd_secrets(&fallback).await?,
+            };
             let candidate = self.launch_workerd_candidate(
                 &next,
                 &commit,
                 artifacts,
-                CandidateClasses::Roll { plan: classes, same_block },
-                secrets,
+                match plan {
+                    Some(plan) => CandidateClasses::Roll { plan, same_block },
+                    None => CandidateClasses::SettingsRoll { same_block },
+                },
+                &secrets,
                 async {
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
@@ -112,7 +142,16 @@ impl Supervisor {
                     Ok(())
                 },
             ).await?;
-            let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, 0, tracked.clone()));
+            let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, candidate.ceiling_mb, 0, tracked.clone()));
+            if let Some(old) = &old {
+                if let Err(error) = self.live_entry(name, |entry| {
+                    entry.workerd_roll = Some((candidate_generation, old.clone(), node.clone()));
+                }) {
+                    node.stop().await;
+                    return Err(error);
+                }
+                self.changed.notify_one();
+            }
             let artifact = commit_default_artifact(name, &commit);
             let mut record = Record {
                 port: candidate.port,
@@ -121,11 +160,25 @@ impl Supervisor {
                 deployed: Some(commit),
                 class_keys: candidate.class_keys,
                 sqlite_class_keys: candidate.sqlite_class_keys,
-                secret_set: staged.clone(),
-                migration_error: None,
+                secret_set: if settings_roll { fallback.secret_set.clone() } else { staged.clone() },
+                migration_error: if settings_roll { fallback.migration_error.clone() } else { None },
                 ..next
             };
+            let mut settings_guard = None;
             let settled = async {
+                if settings_roll {
+                    settings_guard = Some(self.app_settings.lock().await);
+                    let apps = self.apps.lock().unwrap();
+                    self.check_budget(&apps, &record.app)?;
+                    let ceiling = crate::supervisor::resources::ceiling_mb(
+                        &self.budget,
+                        &crate::supervisor::live(&apps).collect::<Vec<_>>(),
+                        &record.app,
+                    ).map_err(Error::Conflict)?;
+                    if ceiling != candidate.ceiling_mb {
+                        return Err(Error::Conflict(format!("App {name}'s memory Ceiling changed during the Roll; retry the update")));
+                    }
+                }
                 claimed().await?;
                 let mut deleting = self.live_entry(name, |entry| {
                     self.refuse_while_closing()?;
@@ -176,7 +229,7 @@ impl Supervisor {
             acknowledged = true;
             // A first Commit keeps its Config even on migration failure. A
             // timeout may have left SQL running: don't publish that child.
-            let restart_first = record.migration_error.is_some();
+            let restart_first = !settings_roll && record.migration_error.is_some();
             let installed = {
                 let mut apps = self.apps.lock().unwrap();
                 let entry = apps.get_mut(name).expect("Roll lock holds the App");
@@ -184,6 +237,7 @@ impl Supervisor {
                 if let Some(old) = entry.workerd.take() {
                     old.retired.cancel();
                 }
+                entry.app = record.app;
                 entry.port = record.port;
                 entry.generation = record.generation;
                 entry.version.clone_from(&record.version);
@@ -198,6 +252,7 @@ impl Supervisor {
                 entry.logs.set_scripts(deployed_scripts(&entry.deployed));
                 !restart_first && self.install_workerd(entry, &node)
             };
+            drop(settings_guard);
             self.changed.notify_one();
             self.publish_services();
             if let Some(old) = &old {

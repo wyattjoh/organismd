@@ -55,7 +55,16 @@ impl Supervisor {
                 .record_change(&name, created, patch, claim.clone())
                 .await?
             {
-                supervisor.roll(&name, app, claim.as_ref()).await?;
+                let workerd = supervisor.live_entry(&name, |entry| {
+                    (entry.runtime == Some(crate::registry::Runtime::Workerd))
+                        .then(|| entry.deployed.clone())
+                        .flatten()
+                })?;
+                if let Some(committed) = workerd {
+                    supervisor.commit_workerd(&name, created, committed, super::commit::RollChange::Settings(app), claim.as_ref()).await?;
+                } else {
+                    supervisor.roll(&name, app, claim.as_ref()).await?;
+                }
             }
             let view = supervisor.live_entry(&name, |entry| entry.view())?;
             let view = supervisor.with_service(view);
@@ -192,6 +201,12 @@ impl Supervisor {
                     let (app, warnings) = patch.applied(&entry.app).map_err(Error::Invalid)?;
                     self.check_budget(&apps, &app)?;
                     app::log_warnings(&warnings);
+                    if entry.runtime == Some(crate::registry::Runtime::Workerd)
+                        && entry.deployed.is_some()
+                        && app.memory_mb != entry.app.memory_mb
+                    {
+                        return Ok(Some(app));
+                    }
                     if let Some(node) = &entry.node {
                         let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;
                         let exact = app.memory_mb != entry.app.memory_mb || app.memory_mb.is_some();

@@ -7,6 +7,7 @@ mod d1;
 mod worker_access;
 mod workerd_restore;
 mod workerd_roll;
+pub(super) use workerd_roll::RollChange;
 mod workerd_secrets;
 
 use std::collections::BTreeMap;
@@ -481,7 +482,7 @@ impl Supervisor {
             )));
         }
         let commit = exposure::checked(commit)?;
-        self.commit_workerd(name, created, commit, &secrets, claim.as_ref())
+        self.commit_workerd(name, created, commit, workerd_roll::RollChange::Commit(&secrets), claim.as_ref())
             .await
     }
 

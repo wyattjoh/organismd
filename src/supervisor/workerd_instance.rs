@@ -27,7 +27,8 @@ pub(super) struct WorkerdInstance {
     published: Arc<AtomicBool>,
     handoff: Arc<AtomicBool>,
     exit: watch::Receiver<Option<InstanceExit>>,
-    cgroup: Option<(PathBuf, u64)>,
+    cgroup: Option<PathBuf>,
+    pub(super) ceiling_mb: u64,
 }
 
 struct InstanceExit {
@@ -44,6 +45,7 @@ impl Supervisor {
         self: &Arc<Self>,
         mut instance: Instance,
         port: u16,
+        ceiling_mb: u64,
         restarts: u32,
         tracked: watch::Receiver<()>,
     ) -> WorkerdInstance {
@@ -61,9 +63,8 @@ impl Supervisor {
             published: Arc::default(),
             handoff: Arc::default(),
             exit,
-            cgroup: instance
-                .cgroup()
-                .map(|group| (group.path().to_path_buf(), group.ceiling_mb())),
+            cgroup: instance.cgroup().map(|group| group.path().to_path_buf()),
+            ceiling_mb,
         };
         let pid = handle.pid;
         let stop = handle.stop.clone();
@@ -202,14 +203,11 @@ impl WorkerdInstance {
                 Ok(_) => None,
             }),
             restarts: self.restarts,
-            memory_mb: self.cgroup.as_ref().map(|(_, ceiling)| *ceiling),
+            memory_mb: self.cgroup.as_ref().map(|_| self.ceiling_mb),
             placement_weight: None,
             cgroup: match exit.as_ref() {
                 Some(exit) => exit.cgroup.clone(),
-                None => self
-                    .cgroup
-                    .as_ref()
-                    .map(|(path, _)| CgroupStats::read(path)),
+                None => self.cgroup.as_ref().map(|path| CgroupStats::read(path)),
             },
             uptime_seconds: running.then(|| self.uptime().as_secs()),
             backoff: self.backoff.lock().unwrap().map(|(at, delay)| BackoffView {

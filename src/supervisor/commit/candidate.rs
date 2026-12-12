@@ -25,6 +25,7 @@ pub(in crate::supervisor) enum CandidateClasses {
     #[cfg(test)]
     Commit,
     Restore,
+    SettingsRoll { same_block: bool },
     Roll {
         plan: ClassPlan,
         same_block: bool,
@@ -34,6 +35,7 @@ pub(in crate::supervisor) enum CandidateClasses {
 pub(in crate::supervisor) struct WorkerdCandidate<'a> {
     pub(in crate::supervisor) instance: Instance,
     pub(in crate::supervisor) port: u16,
+    pub(in crate::supervisor) ceiling_mb: u64,
     pub(in crate::supervisor) version: String,
     pub(in crate::supervisor) class_keys: ClassKeys,
     pub(in crate::supervisor) sqlite_class_keys: BTreeSet<String>,
@@ -186,14 +188,16 @@ impl Supervisor {
             CandidateClasses::Roll {
                 same_block: true,
                 ..
-            }
+            } | CandidateClasses::SettingsRoll { same_block: true }
         );
         let mut class_plan = match classes {
             #[cfg(test)]
             CandidateClasses::Commit => {
                 crate::workerd::config::preflight_class_update(&workers, &record.class_keys)
             }
-            CandidateClasses::Restore => restore_class_plan(&workers, &record.class_keys),
+            CandidateClasses::Restore | CandidateClasses::SettingsRoll { .. } => {
+                restore_class_plan(&workers, &record.class_keys)
+            }
             CandidateClasses::Roll { plan, .. } => Ok(plan),
         }
         .map_err(Error::Invalid)?;
@@ -332,15 +336,10 @@ impl Supervisor {
         if let Err(error) = ready {
             return Err(Error::Internal(instance.discard(error).await));
         }
-        if let Some(entry) = self.apps.lock().unwrap().get_mut(app)
-            && generation > entry.generation
-        {
-            entry.workerd_roll = Some((generation, ceiling));
-            self.changed.notify_one();
-        }
         Ok(WorkerdCandidate {
             instance,
             port: public.port(),
+            ceiling_mb: ceiling,
             version: encoded.version,
             class_keys: encoded.class_keys,
             sqlite_class_keys,

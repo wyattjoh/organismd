@@ -185,6 +185,7 @@ impl Supervisor {
         let node = Arc::new(self.own_workerd(
             candidate.instance,
             candidate.port,
+            candidate.ceiling_mb,
             restarts,
             tracked.clone(),
         ));
