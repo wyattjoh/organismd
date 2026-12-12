@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::bucket::{self, Bucket};
 use crate::export::{self, Manifest};
-use crate::{database, kv, lease, queue, r2, snapshot, workflow};
+use crate::{database, kv, lease, queue, r2, registry, snapshot, workflow};
 
 pub(crate) const ALARM_PREFIX: &str = "/v1/alarms/organism-migrate/";
 
@@ -173,18 +173,21 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         .prefix(".organism-import-")
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
-    let (registry, source) = export::source(store.as_ref(), &input.app).await?;
-    ensure!(
-        registry == manifest.registry_sha256,
-        "legacy Registry checksum mismatch"
-    );
+    let registry = registry::Plan::load(
+        store.as_ref(),
+        &input.app,
+        &manifest.registry_sha256,
+        &input.manifest_sha256,
+    )
+    .await?;
+    let source = export::source(store.as_ref(), &input.app).await?;
     let r2_prefix = r2::source_prefix(&input.app);
     let source_r2 = manifest.r2_objects.as_deref().unwrap_or_default();
     let has_r2 = !source_r2.is_empty()
         || source
             .keys()
             .any(|key| key.as_ref().starts_with(&r2_prefix));
-    let copier = if has_r2 && lease_ttl.is_some() {
+    let copier = if has_r2 && lease_ttl.is_some() && !registry.published() {
         ensure!(
             input.r2_seaweedfs_single_gateway,
             "R2 publication requires --r2-seaweedfs-single-gateway and a verified SeaweedFS 4.53 single gateway"
@@ -406,7 +409,8 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
         used_blobs.len() == manifest_blobs.len(),
         "manifest has unreferenced KV blobs"
     );
-    export::check_source(store.as_ref(), &input.app, &registry, &source, false).await?;
+    export::check_source(store.as_ref(), &input.app, &source, false).await?;
+    registry.check(store.as_ref()).await?;
 
     match lease_ttl {
         None => {
@@ -416,7 +420,13 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
                 source_r2 == r2::inventory(store.as_ref(), &input.app, &source).await?,
                 "legacy R2 inventory checksum changed"
             );
-            export::check_source(store.as_ref(), &input.app, &registry, &source, false).await?;
+            export::check_source(store.as_ref(), &input.app, &source, false).await?;
+            registry.check(store.as_ref()).await?;
+            ensure!(
+                registry.published(),
+                "verified data but workerd Registry stub is not published"
+            );
+            registry.report_existing();
         }
         Some(ttl) => {
             let lease = lease::Lease::acquire(
@@ -427,21 +437,30 @@ pub async fn run(input: Input, lease_ttl: Option<u64>) -> Result<()> {
             .await?;
             let renewal = lease.spawn_renewal();
             let result = lease::guard(&lease.fence(), async {
-                export::check_source(store.as_ref(), &input.app, &registry, &source, false).await?;
-                install(
-                    store.as_ref(),
-                    &input.app,
-                    &objects,
-                    &r2,
-                    copier.as_ref(),
-                    &lease,
-                )
-                .await?;
+                export::check_source(store.as_ref(), &input.app, &source, false).await?;
+                registry.check(store.as_ref()).await?;
+                if registry.published() {
+                    // A published stub is a completed cut. Do not repair data
+                    // that may have changed during a subsequent activation.
+                    verify_all(store.as_ref(), &input.app, &objects).await?;
+                    r2::verify(store.as_ref(), &input.app, &r2).await?;
+                } else {
+                    install(
+                        store.as_ref(),
+                        &input.app,
+                        &objects,
+                        &r2,
+                        copier.as_ref(),
+                        &lease,
+                    )
+                    .await?;
+                }
                 ensure!(
                     source_r2 == r2::inventory(store.as_ref(), &input.app, &source).await?,
                     "legacy R2 inventory checksum changed"
                 );
-                export::check_source(store.as_ref(), &input.app, &registry, &source, false).await?;
+                export::check_source(store.as_ref(), &input.app, &source, false).await?;
+                registry.publish(store.as_ref(), &lease).await?;
                 lease.check()
             })
             .await;

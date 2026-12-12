@@ -8,6 +8,7 @@ mod lease;
 
 mod queue;
 mod r2;
+mod registry;
 mod snapshot;
 mod workflow;
 mod snapshot_capnp {
@@ -41,7 +42,7 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Install snapshots and pending alarms for a stopped App under the Bucket lease.
+    /// Install and verify data for a stopped App, then publish an idle workerd Registry stub.
     Import {
         #[command(flatten)]
         input: import::Input,
@@ -49,7 +50,7 @@ enum Command {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(3..=86400))]
         lease_ttl_seconds: u64,
     },
-    /// Read back offline snapshots, ownership, and alarms without writing.
+    /// Read back offline data and the Registry handoff without writing.
     Verify(import::Input),
 }
 
@@ -91,5 +92,5 @@ async fn main() -> std::process::ExitCode {
 async fn migrate(input: import::Input, ttl: Option<u64>) -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30 * 60), import::run(input, ttl))
         .await
-        .map_err(|_| anyhow::anyhow!("snapshot operation timed out; do not start the App; retry after any Bucket lease has expired"))?
+        .map_err(|_| anyhow::anyhow!("offline migration timed out; do not start the App; retry after any Bucket lease has expired"))?
 }

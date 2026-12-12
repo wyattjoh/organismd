@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::database::{self, Fingerprint};
-use crate::{kv, r2, workflow};
+use crate::{kv, r2, registry, workflow};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,23 +77,6 @@ impl Cell {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Registry {
-    app: App,
-    runtime: Option<String>,
-    #[serde(default)]
-    deleted: bool,
-    #[serde(default)]
-    deleting: bool,
-    access_commit_pending: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct App {
-    name: String,
-}
-
-#[derive(Deserialize)]
 struct Node {
     node: String,
     expires_ms: u64,
@@ -134,7 +117,8 @@ pub(crate) async fn run(
         "Export directory must not exist and must be accessible"
     );
     let store = connect(endpoint, &bucket, region, &app)?;
-    let (registry_sha256, before) = source(store.as_ref(), &app).await?;
+    let registry_sha256 = registry::export_hash(store.as_ref(), &app).await?;
+    let before = source(store.as_ref(), &app).await?;
     let epochs = epochs(store.as_ref(), &before, &app).await?;
 
     let parent = out
@@ -208,14 +192,11 @@ pub(crate) async fn run(
             sqlite_sha256,
         });
     }
-    check_source(
-        store.as_ref(),
-        &app,
-        &manifest.registry_sha256,
-        &before,
-        true,
-    )
-    .await?;
+    check_source(store.as_ref(), &app, &before, true).await?;
+    ensure!(
+        manifest.registry_sha256 == registry::export_hash(store.as_ref(), &app).await?,
+        "Registry record changed"
+    );
     manifest.kv_blobs = Some(kv_blobs);
     publish(stage.path(), &out, manifest)?;
     Ok(())
@@ -264,30 +245,18 @@ pub(crate) fn connect(
         .map_err(|_| anyhow::anyhow!("cannot configure S3 client"))
 }
 
-pub(crate) async fn source(store: &dyn ObjectStore, app: &str) -> Result<(String, Inventory)> {
-    let registry_key = Key::from(format!("_organism/apps/{app}.json"));
-    let (record, registry_sha256) = registry(store, &registry_key).await?;
-    ensure!(
-        record.app.name == app
-            && !record.deleted
-            && !record.deleting
-            && record.access_commit_pending.is_none()
-            && matches!(record.runtime.as_deref(), None | Some("celld")),
-        "Registry record is not an active legacy App without an interrupted Commit"
-    );
+pub(crate) async fn source(store: &dyn ObjectStore, app: &str) -> Result<Inventory> {
     let before = inventory(store, app).await?;
     check_nodes(store, &before, app).await?;
-    Ok((registry_sha256, before))
+    Ok(before)
 }
 
 pub(crate) async fn check_source(
     store: &dyn ObjectStore,
     app: &str,
-    registry_hash: &str,
     before: &Inventory,
     include_destination: bool,
 ) -> Result<()> {
-    let registry_key = Key::from(format!("_organism/apps/{app}.json"));
     let current = inventory(store, app).await?;
     // Exclude the objects this import writes from the legacy view, not
     // from destination verification. All other records must stay unchanged.
@@ -298,10 +267,6 @@ pub(crate) async fn check_source(
             .filter(|(k, _)| included(k))
             .eq(current.iter().filter(|(k, _)| included(k))),
         "App Prefix changed"
-    );
-    ensure!(
-        registry_hash == registry(store, &registry_key).await?.1,
-        "Registry record changed"
     );
     Ok(())
 }
@@ -328,15 +293,6 @@ fn valid_app(app: &str) -> bool {
         && bytes.first().copied().is_some_and(alnum)
         && bytes.last().copied().is_some_and(alnum)
         && bytes.iter().copied().all(|b| alnum(b) || b == b'-')
-}
-
-async fn registry(store: &dyn ObjectStore, key: &Key) -> Result<(Registry, String)> {
-    let bytes = read(store, key, None)
-        .await
-        .context("read legacy Registry record")?;
-    let record = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("invalid legacy Registry record"))?;
-    Ok((record, format!("{:x}", Sha256::digest(bytes))))
 }
 
 async fn read(

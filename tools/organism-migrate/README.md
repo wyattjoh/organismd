@@ -2,8 +2,9 @@
 
 This standalone workspace is for the celld-to-workerd cutover, not part of the
 `organismctl` distribution. **This is not a complete cutover tool.** It exports
-legacy App data and can install and verify supported Durable Object snapshots.
-It does not change Registry records or enable an App.
+legacy App data, installs and verifies the supported workerd layout, and
+publishes a versionless workerd Registry stub. The stub reserves the App but
+starts no Instance; the Stack redeploy is a separate cutover step.
 
 ## Export
 
@@ -70,13 +71,15 @@ bundled data.
 must match its configuration, default 30) and uses its renewal and fence.
 It uploads and reads back a gzipped workerd snapshot, then creates
 `own.json` for an opened, unowned epoch under `<app>/v1/do/<namespace>/<actor>/`.
-For actors with pending alarms it then creates the matching index entry. All
-writes are create-only. An offline retry reuses matching records and repairs a
-missing index entry; conflicting snapshots, owners or index entries are never
-replaced. A failed import may leave partial results and the lease may remain
-active until expiry. Do not start an App on partial results. `verify` is read-only and requires both the original legacy source
-and the exact offline destination state; verify before starting workerd,
-which advances ownership and can change the destination.
+For actors with pending alarms it then creates the matching index entry. Data
+writes are create-only. Before the Registry stub is published, an offline
+retry reuses matching records and can repair a missing index entry; conflicting
+snapshots, owners or index entries are never replaced. A failed import may
+leave partial results and the lease may remain active until expiry. Do not
+start an App on partial results. After publication, an exact retry verifies
+but does not recreate data. `verify` is read-only and requires both the
+original legacy data and the exact offline destination and Registry handoff;
+run it before starting workerd, which can change the destination.
 
 The converter keeps user SQL and opaque Durable Object KV blobs, changing
 only the internal storage schema. It validates stored actor names against
@@ -168,8 +171,33 @@ content MD5. Multipart or versioned sources, non-Standard storage classes,
 and checksums other than MD5 are not convertible in this slice. `verify`
 needs no gateway opt-in because it does not write.
 
-Registry transformation, rollback, and prune remain later slices. Do not use
-this tool to cut over an actual App yet.
+## Registry handoff
+
+Only after verifying the data under the Bucket lease does `import` create
+`_organism/celld-backup/apps/<app>.json` with `If-None-Match: *`. That object
+is the original Registry body's exact bytes, including formatting. The copy
+must match the checked Export's `registry_sha256` and the live legacy bytes.
+It is never overwritten, even for a different incarnation of the same name.
+An existing conflicting backup, an unreadable or missing live record, an
+interrupted legacy Commit, and an unrelated workerd record are not eligible
+for replacement. Use an S3 backend which enforces both create and update
+preconditions on PUT.
+
+The final write replaces `_organism/apps/<app>.json` with `If-Match` using
+its checked legacy ETag, not a newly discovered predecessor. The stub keeps
+the App name, ownership/Stack management, resource settings, incarnation,
+generation and port, and any already assigned class keys. It drops celld
+runtime environment, exposure and deployment metadata. It has `runtime:
+workerd` but no `version`, `deployed`, or in-flight intent. The deterministic
+nonce identifies the checked manifest for exact read-back settlement; it is
+not a workerd Version. A completed retry must see both the exact stub and
+matching immutable backup. A successful `import` or `verify` prints the
+keys, SHA-256 digests and storage versions to retain with the Export.
+
+The legacy layouts and Artifacts stay untouched. Stage workerd deployment
+inputs from the settled Stack, not by replaying old Registry intents. No
+Artifact publication, Stack redeploy, rollback, or prune is performed here.
+Do not use this tool to cut over an actual App yet.
 
 ## Disposable fixture
 
@@ -180,7 +208,10 @@ cargo test --locked --manifest-path tools/organism-migrate/Cargo.toml --test exp
 ```
 
 `ORGANISM_MIGRATE_TEST_CELLD`, `ORGANISM_MIGRATE_TEST_WORKERD`, and
-`ORGANISM_TEST_WEED` can name the binaries explicitly. The test creates its own
+`ORGANISM_TEST_WEED` can name the binaries explicitly. Set
+`ORGANISM_MIGRATE_TEST_ORGANISMCTL` to the absolute path of the production
+binary to also verify that the daemon reads the migrated App as idle (this
+check needs the pinned celld and workerd on `PATH`). The test creates its own
 loopback SeaweedFS and celld and workerd Nodes, uses synthetic credentials
 and private scratch directories, and refuses to start on occupied ports. It
 does not connect to an existing S3 service.

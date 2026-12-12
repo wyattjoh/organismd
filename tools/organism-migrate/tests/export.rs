@@ -176,10 +176,21 @@ async fn fixture(case: Case) {
         .with_secret_access_key(SECRET)
         .build()
         .unwrap();
-    store.put(
-        &format!("_organism/apps/{APP}.json").into(),
-        serde_json::to_vec(&json!({"app":{"name":APP,"owner":"fixture","memoryMb":128},"version":"celld-version","created":1,"generation":1,"port":30560})).unwrap().into(),
-    ).await.expect("write the prior Registry shape");
+    let legacy = br#"{
+  "app": { "name": "migration-fixture", "owner": "fixture", "memoryMb": 128,
+           "env": {"CELLD_IDLE_EVICT_S": "70"} },
+  "managedBy": { "stack": "fixture-stack", "stage": "fixture-stage" },
+  "version": "celld-version",
+  "created": 1, "generation": 1, "port": 30560, "nonce": "legacy-write"
+}
+"#;
+    store
+        .put(
+            &format!("_organism/apps/{APP}.json").into(),
+            legacy.as_slice().into(),
+        )
+        .await
+        .expect("write the prior Registry shape");
     fs::write(
         root.join("wrangler.json"),
         json!({
@@ -605,7 +616,101 @@ export default {
     let manifest_hash = format!("{:x}", Sha256::digest(&manifest_bytes));
     if let Some(at) = alarm_at {
         let cmd = |operation| migrate(operation, &bucket, &export, &manifest_hash);
+        let registry = Key::from(format!("_organism/apps/{APP}.json"));
+        let backup = Key::from(format!("_organism/celld-backup/apps/{APP}.json"));
+        let legacy = store.get(&registry).await.unwrap().bytes().await.unwrap();
+        let wrong = b"not a legacy Registry backup";
+        store.put(&backup, wrong.as_slice().into()).await.unwrap();
+        denied(cmd("import"), "legacy Registry backup checksum mismatch").await;
+        assert_eq!(
+            store.get(&backup).await.unwrap().bytes().await.unwrap(),
+            wrong.as_slice()
+        );
+        assert_eq!(
+            store.get(&registry).await.unwrap().bytes().await.unwrap(),
+            legacy
+        );
+        store.delete(&backup).await.unwrap();
+        let relay =
+            owner_put::Relay::start(format!("{bucket}/{backup}"), owner_put::Fault::Refuse).await;
+        denied(
+            migrate_at(
+                "import",
+                &bucket,
+                &export,
+                &manifest_hash,
+                owner_put::ENDPOINT,
+            ),
+            "backup create was not confirmed",
+        )
+        .await;
+        relay.assert_intercepted();
+        drop(relay);
+        assert!(store.head(&backup).await.is_err());
+        assert_eq!(
+            store.get(&registry).await.unwrap().bytes().await.unwrap(),
+            legacy
+        );
+        sleep(Duration::from_secs(4)).await;
+        // Pause before the immutable backup reaches S3, then fence the
+        // migrator by replacing its lease. It must not dispatch the stub.
+        let lease = Key::from("_organism/lease.json");
+        let pause = owner_put::Relay::start(
+            format!("{bucket}/{backup}"),
+            owner_put::Fault::CompetingOwner,
+        )
+        .await;
+        let winner = r#"{"holder":"fixture replacement","expiresAt":4102444800000}"#;
+        tokio::join!(
+            denied(
+                migrate_at(
+                    "import",
+                    &bucket,
+                    &export,
+                    &manifest_hash,
+                    owner_put::ENDPOINT
+                ),
+                "Bucket lease"
+            ),
+            async {
+                pause.wait_until_paused().await;
+                store.put(&lease, winner.into()).await.unwrap();
+            },
+        );
+        pause.assert_intercepted();
+        drop(pause);
+        assert_eq!(
+            store.get(&lease).await.unwrap().bytes().await.unwrap(),
+            winner
+        );
+        assert!(store.head(&backup).await.is_err());
+        assert_eq!(
+            store.get(&registry).await.unwrap().bytes().await.unwrap(),
+            legacy
+        );
+        store
+            .put(
+                &lease,
+                r#"{"holder":"fixture replacement","expiresAt":0}"#.into(),
+            )
+            .await
+            .unwrap();
         succeeded(cmd("import")).await;
+        assert_eq!(
+            store.get(&backup).await.unwrap().bytes().await.unwrap(),
+            legacy
+        );
+        let stub = store.get(&registry).await.unwrap().bytes().await.unwrap();
+        let stub: Value = serde_json::from_slice(&stub).unwrap();
+        assert_eq!(stub["runtime"], "workerd");
+        assert!(stub.get("version").is_none());
+        assert!(stub.get("deployed").is_none());
+        assert_eq!(stub["created"], 1);
+        assert_eq!(
+            stub["managedBy"],
+            json!({"stack":"fixture-stack","stage":"fixture-stage"})
+        );
+        assert!(stub["app"].get("env").is_none());
         succeeded(cmd("verify")).await;
         let actor = scope.split_once(':').unwrap().1;
         // Independently pin the workerd namespace hash, 11-digit millisecond
@@ -629,11 +734,26 @@ export default {
         let owner = Key::from(format!("{prefix}/own.json"));
         let owner_meta = store.head(&owner).await.unwrap();
         let original = store.head(&key).await.unwrap();
+        let stub_meta = store.head(&registry).await.unwrap();
+        let backup_meta = store.head(&backup).await.unwrap();
         succeeded(cmd("import")).await;
         assert_eq!(store.head(&key).await.unwrap(), original);
+        assert_eq!(store.head(&registry).await.unwrap(), stub_meta);
+        assert_eq!(store.head(&backup).await.unwrap(), backup_meta);
+        let alarm_bytes = store.get(&key).await.unwrap().bytes().await.unwrap();
         store.delete(&key).await.unwrap();
         denied(cmd("verify"), "alarm index entry is missing").await;
+        denied(cmd("import"), "alarm index entry is missing").await;
+        assert!(
+            store.head(&key).await.is_err(),
+            "published imports are not repaired"
+        );
+        sleep(Duration::from_secs(4)).await;
+        // Re-enter the pre-publication state of this disposable fixture to
+        // exercise interrupted data publication, not a production rollback.
+        store.put(&registry, legacy.clone().into()).await.unwrap();
         succeeded(cmd("import")).await;
+        store.put(&registry, legacy.into()).await.unwrap();
         assert_eq!(store.head(&owner).await.unwrap(), owner_meta);
         // The reverse partial state is not one this importer can produce.
         let owner_body = store.get(&owner).await.unwrap().bytes().await.unwrap();
@@ -674,6 +794,8 @@ export default {
             "rival!!"
         );
         denied(cmd("verify"), "destination alarm index mismatch").await;
+        store.put(&key, alarm_bytes.into()).await.unwrap();
+        sleep(Duration::from_secs(4)).await;
     } else {
         let unique = unique.as_deref().unwrap();
         // The interrupted ownership PUT test needs a snapshot without an alarm.
@@ -726,8 +848,151 @@ export default {
     assert!(String::from_utf8_lossy(&result.stderr).contains("facets are not supported"));
     assert!(!refused.exists());
     store.delete(&facet).await.unwrap();
+    registry_cas(root, &store, &bucket, &export, &manifest_hash).await;
 
     weed.kill().await.unwrap();
+}
+
+async fn registry_cas(
+    root: &Path,
+    store: &dyn celld_ltx::object_store::ObjectStore,
+    bucket: &str,
+    export: &Path,
+    hash: &str,
+) {
+    use owner_put::{Fault, Relay};
+    let registry = Key::from(format!("_organism/apps/{APP}.json"));
+    let backup = Key::from(format!("_organism/celld-backup/apps/{APP}.json"));
+    let legacy = store.get(&registry).await.unwrap();
+    let etag = legacy.meta.e_tag.clone().unwrap();
+    let legacy = legacy.bytes().await.unwrap();
+    let backup_meta = store.head(&backup).await.unwrap();
+    let via_relay = || migrate_at("import", bucket, export, hash, owner_put::ENDPOINT);
+    let live_path = format!("{bucket}/{registry}");
+    let relay = Relay::start_update(live_path.clone(), Fault::Refuse, &etag).await;
+    denied(via_relay(), "stub CAS was not confirmed").await;
+    relay.assert_intercepted();
+    drop(relay);
+    assert_eq!(
+        store.get(&registry).await.unwrap().bytes().await.unwrap(),
+        legacy
+    );
+    denied(
+        migrate("verify", bucket, export, hash),
+        "stub is not published",
+    )
+    .await;
+    sleep(Duration::from_secs(4)).await;
+
+    let relay = Relay::start_update(live_path.clone(), Fault::CompetingOwner, &etag).await;
+    // A different incarnation of the same name wins between plan and PUT.
+    let rival = r#"{"app":{"name":"migration-fixture"},"created":2,"generation":1,"port":30560,"nonce":"competing-writer"}"#;
+    tokio::join!(denied(via_relay(), "stub CAS was not confirmed"), async {
+        relay.wait_until_paused().await;
+        store.put(&registry, rival.into()).await.unwrap();
+        relay.resume();
+    });
+    relay.assert_intercepted();
+    drop(relay);
+    assert_eq!(
+        store.get(&registry).await.unwrap().bytes().await.unwrap(),
+        rival
+    );
+    denied(
+        migrate("import", bucket, export, hash),
+        "live Registry record conflicts",
+    )
+    .await;
+    assert_eq!(store.head(&backup).await.unwrap(), backup_meta);
+    assert_eq!(
+        store.get(&backup).await.unwrap().bytes().await.unwrap(),
+        legacy
+    );
+    // Out-of-band fixture reset, not the rollback protocol.
+    store.put(&registry, legacy.into()).await.unwrap();
+    sleep(Duration::from_secs(4)).await;
+    let relay = Relay::start_update(live_path, Fault::LoseResponse, &etag).await;
+    succeeded(via_relay()).await;
+    relay.assert_intercepted();
+    drop(relay);
+    let verified = output(&mut migrate("verify", bucket, export, hash)).await;
+    assert!(verified.status.success(), "{verified:?}");
+    println!("{}", String::from_utf8(verified.stdout).unwrap().trim());
+    assert_eq!(store.head(&backup).await.unwrap(), backup_meta);
+    if let Some(binary) = std::env::var_os("ORGANISM_MIGRATE_TEST_ORGANISMCTL") {
+        idle_daemon(root, &binary, bucket).await;
+    }
+}
+
+async fn idle_daemon(root: &Path, binary: &std::ffi::OsStr, bucket: &str) {
+    let config = json!({
+        "bucket": bucket, "endpoint": ENDPOINT, "dataDir": "daemon-data",
+        "api": {"socket": "run/daemon.sock", "listen": "127.0.0.1:30567"},
+        "lease": {"ttlSeconds": 3}, "celld": {"version": "0.6.3"},
+        "sandbox": {"mode": "none"}, "storageCredentials": {"mode": "shared"},
+        "budget": {"memoryMb": 2048, "placementWeight": 16},
+    });
+    fs::write(root.join("daemon.json"), config.to_string()).unwrap();
+    let log = root.join("daemon.log");
+    let mut daemon = command(binary)
+        .current_dir(root)
+        .env("ORGANISM_API_TOKEN", SECRET)
+        .args(["daemon", "--config", "daemon.json"])
+        .stdout(File::create(&log).unwrap())
+        .stderr(File::options().append(true).open(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let app = timeout(Duration::from_secs(20), async {
+        loop {
+            assert!(
+                daemon.try_wait().unwrap().is_none(),
+                "{}",
+                fs::read_to_string(&log).unwrap()
+            );
+            let response = output(command("curl").args([
+                "--noproxy",
+                "*",
+                "-fsS",
+                "--max-time",
+                "1",
+                "-H",
+                &format!("Authorization: Bearer {SECRET}"),
+                &format!("http://127.0.0.1:30567/apps/{APP}"),
+            ]))
+            .await;
+            if response.status.success() {
+                break serde_json::from_slice::<Value>(&response.stdout).unwrap();
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "daemon did not load stub: {}",
+            fs::read_to_string(&log).unwrap()
+        )
+    });
+    assert_eq!(app["owner"], "fixture");
+    assert_eq!(app["managedBy"]["stack"], "fixture-stack");
+    assert_eq!(app["nodes"], json!([]));
+    assert_eq!(app["workers"], json!([]));
+    assert!(app["version"].is_null());
+    assert!(app.get("startError").is_none());
+    println!("production daemon parsed the workerd Registry stub as idle");
+    assert!(
+        output(command("kill").args(["-TERM", &daemon.id().unwrap().to_string()]))
+            .await
+            .status
+            .success()
+    );
+    assert!(
+        timeout(Duration::from_secs(10), daemon.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
 }
 
 async fn queue_peek(root: &Path, celld: &std::ffi::OsStr, prefix: &str) -> Vec<Value> {
@@ -964,7 +1229,7 @@ async fn import_round_trip(
     store.put(&registry, changed_registry.into()).await.unwrap();
     denied(cmd("import"), "legacy Registry checksum mismatch").await;
     store
-        .put(&registry, original_registry.into())
+        .put(&registry, original_registry.clone().into())
         .await
         .unwrap();
     let local_db = export.join(cell["file"].as_str().unwrap());
@@ -1231,6 +1496,12 @@ async fn import_round_trip(
     );
 
     let original_meta = store.head(&snapshot).await.unwrap();
+    // Return this disposable fixture to the pre-stub boundary to exercise
+    // interrupted data writes without permitting repairs after publication.
+    store
+        .put(&registry, original_registry.into())
+        .await
+        .unwrap();
     // Interrupt a real owner PUT while the fixture's snapshot still exists.
     store.delete(&owner).await.unwrap();
     let relay_key = format!("{bucket}/{owner}");

@@ -1,4 +1,4 @@
-//! Loopback-only fault relay for conditional ownership PUTs to the fixture.
+//! Loopback-only fault relay for conditional PUTs to the fixture.
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +33,14 @@ pub struct Relay {
 
 impl Relay {
     pub async fn start(key: String, fault: Fault) -> Self {
+        Self::start_with(key, fault, "if-none-match: *".to_owned()).await
+    }
+
+    pub async fn start_update(key: String, fault: Fault, etag: &str) -> Self {
+        Self::start_with(key, fault, format!("if-match: {etag}")).await
+    }
+
+    async fn start_with(key: String, fault: Fault, expected: String) -> Self {
         let listener = TcpListener::bind("127.0.0.1:30566").await.unwrap();
         let signals = Arc::new(Signals::default());
         let seen = signals.clone();
@@ -44,8 +52,9 @@ impl Relay {
                         let (client, _) = client.unwrap();
                         let key = key.clone();
                         let seen = seen.clone();
+                        let expected = expected.clone();
                         clients.spawn(async move {
-                            let _ = timeout(Duration::from_secs(12), forward(client, &key, &seen, fault)).await;
+                            let _ = timeout(Duration::from_secs(12), forward(client, &key, &seen, fault, &expected)).await;
                         });
                     }
                     _ = clients.join_next(), if !clients.is_empty() => {}
@@ -58,7 +67,7 @@ impl Relay {
     pub async fn wait_until_paused(&self) {
         timeout(Duration::from_secs(15), self.signals.paused.notified())
             .await
-            .expect("owner PUT did not reach the relay");
+            .expect("conditional PUT did not reach the relay");
     }
 
     pub fn resume(&self) {
@@ -68,7 +77,7 @@ impl Relay {
     pub fn assert_intercepted(&self) {
         assert!(
             self.signals.conditional.load(Ordering::SeqCst),
-            "the fixture did not interrupt a create-only owner PUT"
+            "the fixture did not interrupt the expected conditional PUT"
         );
     }
 }
@@ -79,7 +88,13 @@ impl Drop for Relay {
     }
 }
 
-async fn forward(client: TcpStream, key: &str, signals: &Signals, fault: Fault) -> io::Result<()> {
+async fn forward(
+    client: TcpStream,
+    key: &str,
+    signals: &Signals,
+    fault: Fault,
+    expected: &str,
+) -> io::Result<()> {
     let mut client = BufReader::new(client);
     let mut headers = String::new();
     client.read_line(&mut headers).await?;
@@ -97,7 +112,7 @@ async fn forward(client: TcpStream, key: &str, signals: &Signals, fault: Fault) 
             break;
         }
         let lower = line.to_ascii_lowercase();
-        conditional |= lower.trim_end() == "if-none-match: *";
+        conditional |= line.trim_end().eq_ignore_ascii_case(expected);
         if !lower.starts_with("connection:") {
             headers.push_str(&line);
         }
