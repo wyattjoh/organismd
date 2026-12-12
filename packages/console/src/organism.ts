@@ -42,14 +42,12 @@ export const Organism = Effect.gen(function* () {
         request.pipe(HttpClientRequest.prependUrl(url), HttpClientRequest.bearerToken(token)),
       ),
       HttpClient.transformResponse((effect) => {
-        const request = effect.pipe(
-          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-        );
-        if (!useBinding) return request;
+        if (!useBinding) return effect;
         const fetch = (...args: Parameters<typeof globalThis.fetch>) => api.fetch(...args);
         // FetchHttpClient calls the Web function, not Bun's extra preconnect property.
-        return request.pipe(
+        return effect.pipe(
           Effect.provideService(FetchHttpClient.Fetch, fetch as typeof globalThis.fetch),
+          Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
         );
       }),
     );
