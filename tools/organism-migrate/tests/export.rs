@@ -72,6 +72,15 @@ async fn exports_sealed_celld_cells_and_refuses_open_logs() {
         TcpListener::bind(("127.0.0.1", port))
             .unwrap_or_else(|error| panic!("migration fixture port {port} is occupied: {error}"));
     }
+    let celld = std::env::var_os("ORGANISM_MIGRATE_TEST_CELLD").unwrap_or_else(|| "celld".into());
+    let version = output(command(&celld).arg("version")).await;
+    assert!(version.status.success());
+    assert!(
+        String::from_utf8_lossy(&version.stdout)
+            .lines()
+            .any(|line| line == "celld 0.6.3"),
+        "fixture requires celld 0.6.3"
+    );
     let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.scratch");
     fs::create_dir_all(&scratch).unwrap();
     let fixture = tempfile::Builder::new()
@@ -162,8 +171,8 @@ async fn exports_sealed_celld_cells_and_refuses_open_logs() {
 export class Fixture {
   constructor(state) { this.state = state; }
   async fetch() {
-    this.state.storage.sql.exec('CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY, value TEXT)');
-    this.state.storage.sql.exec('INSERT INTO records VALUES (1, ?1)', 'fixture row');
+    this.state.storage.sql.exec('CREATE TABLE IF NOT EXISTS records (value TEXT)');
+    this.state.storage.sql.exec('INSERT INTO records (rowid, value) VALUES (42, ?1)', 'fixture row');
     await this.state.storage.put('counter', 42);
     await this.state.storage.setAlarm(Date.now() + 600000);
     return new Response('written');
@@ -174,7 +183,6 @@ export default {
   fetch(req, env) { return env.OBJECT.get(env.OBJECT.idFromName('fixture')).fetch(req); }
 };
 "#).unwrap();
-    let celld = std::env::var_os("ORGANISM_MIGRATE_TEST_CELLD").unwrap_or_else(|| "celld".into());
     let prefix = format!("{bucket}/{APP}");
     assert!(
         output(command(&celld).current_dir(root).args([
@@ -333,11 +341,23 @@ export default {
     );
     let db = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert_eq!(
-        db.query_row("SELECT value FROM records WHERE id = 1", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
+        db.query_row("SELECT value FROM records WHERE rowid = 42", [], |r| r
+            .get::<_, String>(
+            0
+        ))
+        .unwrap(),
         "fixture row"
     );
+    // The normal epoch GC marker is not a segment, and does not make a
+    // sealed replica unreadable when the kept epoch covers the cell.
+    let scope = cell["cell"].as_str().unwrap();
+    store
+        .put(
+            &format!("{APP}/cells/{scope}/ltx/retired.json").into(),
+            r#"{"retired_below":1}"#.into(),
+        )
+        .await
+        .unwrap();
     let repeated = root.join("repeated");
     assert!(output(&mut cli(&bucket, &repeated)).await.status.success());
     assert_eq!(
@@ -349,7 +369,6 @@ export default {
 
     // A historical nested facet key must refuse the whole export before a
     // manifest can be published. The positive replicas above came from celld.
-    let scope = cell["cell"].as_str().unwrap();
     let facet = format!(
         "{APP}/cells/{scope}/facets/test/ltx/e1/0000/0000000000000001-0000000000000001.ltx"
     )
@@ -362,6 +381,18 @@ export default {
     let result = output(&mut cli(&bucket, &refused)).await;
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("facets are not supported"));
+    assert!(!refused.exists());
+    store.delete(&facet).await.unwrap();
+
+    let blob = format!("{APP}/kv/blobs-v2/__KvNamespace:fixture/e1/blob").into();
+    store
+        .put(&blob, "synthetic external payload".into())
+        .await
+        .unwrap();
+    let refused = root.join("blob-refused");
+    let result = output(&mut cli(&bucket, &refused)).await;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("blob-backed KV"));
     assert!(!refused.exists());
     weed.kill().await.unwrap();
 }

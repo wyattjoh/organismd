@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+async-trait = "0.1"
 celld-ltx = { git = "https://github.com/denoland/celld", rev = "8702f6d186c77698dbfb30cf29e3b1922a88f008" }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"

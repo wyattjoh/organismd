@@ -1098,6 +1098,7 @@ name = "organism-migrate"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "celld-ltx",
  "clap",
  "futures",
