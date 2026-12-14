@@ -875,7 +875,10 @@ impl Supervisor {
                 let exposure = entry.exposure(public_config);
                 let port = entry.public_port();
                 let draining = entry.deletion == Deletion::Active;
-                if !exposure.hostnames.is_empty() {
+                // Pingap withdraws a down Instance's routes; its Services stay
+                // advertised, so a crash never redefines or deletes one.
+                let up = entry.workerd.as_ref().is_some_and(|node| node.running());
+                if up && !exposure.hostnames.is_empty() {
                     routes.insert(
                         name.clone(),
                         Route {

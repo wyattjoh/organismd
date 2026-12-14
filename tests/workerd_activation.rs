@@ -2678,7 +2678,7 @@ fn a_relocating_first_commit_cannot_take_a_block_reserved_by_a_create_in_flight(
         let neighbor = creating.join().unwrap();
         assert_ne!(neighbor["port"], app["port"]);
         let (status, body) = committing.join().unwrap();
-        assert_eq!(status, 500, "{body}");
+        assert_eq!(status, 409, "{body}");
         assert!(body["error"].as_str().unwrap().contains("port"), "{body}");
     });
     assert_eq!(bucket.get(key).unwrap(), stored);
