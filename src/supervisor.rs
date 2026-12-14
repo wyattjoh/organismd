@@ -1603,9 +1603,9 @@ impl Entry {
         matches!(self.deletion, Deletion::Live | Deletion::Active)
             && match self.runtime {
                 Some(crate::registry::Runtime::Celld) => false,
-                Some(crate::registry::Runtime::Workerd) => {
-                    self.workerd.as_ref().is_some_and(|node| node.running())
-                }
+                // A crashed Instance waiting out its backoff keeps its
+                // Service advertised (Serve answers 502 meanwhile).
+                Some(crate::registry::Runtime::Workerd) => self.workerd.is_some(),
                 None => false,
             }
     }

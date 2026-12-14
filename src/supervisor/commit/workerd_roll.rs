@@ -91,6 +91,13 @@ impl Supervisor {
         if let RollChange::Settings(app) = &change {
             next.app = app.clone();
         }
+        if !settings_roll {
+            // A Commit's Registry write drops the retired App-level exposure
+            // (REGISTRY-COMPAT, ADR 0013): the Workers now say it.
+            next.app.tailscale = None;
+            next.app.public = None;
+            next.app.worker_services.clear();
+        }
         if fallback.deployed.is_some() {
             next.generation = fallback.generation.checked_add(1).ok_or_else(|| {
                 Error::Conflict(format!("App {name} has no remaining generations"))
