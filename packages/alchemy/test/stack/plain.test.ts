@@ -68,29 +68,28 @@ export default {
       const attrs = await attributes(logger.stage, "Api");
       expect(await (await fetch(attrs.url)).text()).toBe("logged");
       const tag = `[organism:${attrs.workerName}] `;
-      // organismd forwards each Node line as `[<app>/<node>] <celld line>`.
+      // organismd forwards each Node line as `[<app>/<node>] <line>`, whatever
+      // format the runtime logs in, so match the tag anywhere in the line.
       const tagged = () =>
         Promise.resolve(
           readFileSync(process.env.ORGANISM_TEST_DAEMON_LOG!, "utf8")
             .split("\n")
-            .filter((line) => line.startsWith(`[${attrs.organism.app}/`) && line.includes(tag))
-            .map((line) => line.slice(line.indexOf("cell_console: ") + "cell_console: ".length)),
+            .filter((line) => line.startsWith(`[${attrs.organism.app}/`) && line.includes(tag)),
         );
       // Known limitation (INFRA-483): native workerd's Worker log capture is
-      // disabled, so no tagged lines reach organismd's log. The assertion stays
-      // live and fails loudly once capture lands.
+      // disabled, so no tagged lines reach organismd's log. Pin that outside the
+      // wrapper; the live assertion inside fails loudly once capture lands.
+      expect(
+        await pollUntil(tagged, (found) => found.length > 0, { timeoutMs: 5_000, intervalMs: 250 }),
+      ).toEqual([]);
       await expectKnownFailure("INFRA-483", async () => {
         const lines = await pollUntil(tagged, (found) => found.length >= 3, {
           timeoutMs: 30_000,
           intervalMs: 250,
         });
-        expect(lines).toEqual(
-          expect.arrayContaining([
-            `${tag}module evaluated`,
-            `ERROR ${tag}request failed`,
-            `ERROR ${tag}at line two`,
-          ]),
-        );
+        for (const text of ["module evaluated", "request failed", "at line two"]) {
+          expect(lines.some((line) => line.includes(`${tag}${text}`))).toBe(true);
+        }
       });
     },
     DEPLOY_TIMEOUT,

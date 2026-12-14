@@ -107,27 +107,32 @@ export const fixtureFiles = (dir: string): Record<string, string> => {
 };
 
 /**
- * Calls `probe` every `intervalMs` until `done` accepts what it returns or
- * `timeoutMs` passes, and returns the last value it returned.
- */
-/**
  * Runs an assertion known to fail on the pinned workerd (a tracked limitation).
- * It passes while `body` throws and fails loudly, naming the ticket, once
- * `body` passes, so the assertion stays live instead of being skipped. Pin the
- * limitation's current behavior with ordinary assertions outside `body`, so a
- * different regression still fails.
+ * It passes while `body` fails an `expect` and fails loudly, naming the
+ * ticket, once `body` passes, so the assertion stays live instead of being
+ * skipped. Any other error (a missing file, a bug in the body) propagates. Pin
+ * the limitation's current behavior with ordinary assertions outside `body`, so
+ * a different regression still fails.
  */
 export const expectKnownFailure = async (ticket: string, body: () => unknown): Promise<void> => {
   try {
     await body();
-  } catch {
-    return;
+  } catch (error) {
+    // Bun's assertion errors are plain `Error`s whose message starts `expect(`.
+    if (error instanceof Error && error.message.startsWith("expect(")) {
+      return;
+    }
+    throw error;
   }
   throw new Error(
     `${ticket}: this assertion now passes; remove expectKnownFailure and close the ticket`,
   );
 };
 
+/**
+ * Calls `probe` every `intervalMs` until `done` accepts what it returns or
+ * `timeoutMs` passes, and returns the last value it returned.
+ */
 export const pollUntil = async <T>(
   probe: () => Promise<T>,
   done: (value: T) => boolean,

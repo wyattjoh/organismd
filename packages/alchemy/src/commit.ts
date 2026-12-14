@@ -144,8 +144,8 @@ export const commitWorkers = Effect.fn("Organism.commitWorkers")(function* (
     worker.artifact === undefined ? [] : [{ ...worker, artifact: worker.artifact }],
   );
   const last = workers.at(-1);
-  // A Worker waiting on a Container's settings has no Artifact yet; Alchemy
-  // reconciles it, and then the App, again once it does.
+  // A Worker whose build output is still pending has no Artifact yet; Alchemy
+  // reconciles it, and then the App (settings included), again once it does.
   if (last === undefined || workers.length < want.workers.length) {
     return previous ?? { artifact: undefined, version: undefined, secrets: undefined };
   }
