@@ -224,6 +224,9 @@ impl Supervisor {
                 }).await
             }.await;
             if let Err(error) = settled {
+                // The candidate's graceful stop can take STOP_TIMEOUT; don't
+                // hold up creates, PATCHes, and restarts for it.
+                drop(settings_guard);
                 node.stop().await;
                 return Err(error);
             }

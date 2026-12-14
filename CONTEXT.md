@@ -164,7 +164,7 @@ celld's background fill of a Paged cell's remaining pages at the Node's `CELLD_L
 _Avoid_: D1 hydration, warm-up, sync
 
 **Epoch GC**:
-celld's deletion of a cell's superseded epoch prefixes, the ones no restore reads, by the cell's owner once they are older than the Node's `CELLD_LTX_RETENTION_SECS`; organismd sets it from `celld.ltxRetentionSeconds` for every App whose Node environment doesn't. Off unless set.
+celld's deletion of a cell's superseded epoch prefixes, the ones no restore reads, by the cell's owner once they are older than the Node's `CELLD_LTX_RETENTION_SECS`; Off unless an App's Node environment sets it; the retired `celld.ltxRetentionSeconds` is refused.
 _Avoid_: compaction, retention policy, pruning
 
 ### Access
