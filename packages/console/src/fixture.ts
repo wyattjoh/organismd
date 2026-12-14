@@ -133,14 +133,6 @@ const singleWorkerConfigs: Record<string, { artifact: string; config: Record<str
           { name: "SANDBOX", class_name: "CodeSandbox" },
         ],
       },
-      containers: [
-        {
-          class_name: "CodeSandbox",
-          image: "registry.trex-neon.ts.net/chat/sandbox:2026.10.1",
-          instance_type: "standard-1",
-          max_instances: 4,
-        },
-      ],
       migrations: [
         { tag: "class:Room", new_sqlite_classes: ["Room"] },
         { tag: "class:CodeSandbox", new_sqlite_classes: ["CodeSandbox"] },

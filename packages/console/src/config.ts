@@ -32,16 +32,6 @@ export const DurableObjectBinding = Schema.Struct({
 });
 
 /**
- * A container-backed Durable Object class, in organismd's `containers` shape.
- */
-export const ContainerEntry = Schema.Struct({
-  class_name: Schema.String,
-  image: Schema.String,
-  instance_type: Schema.String,
-  max_instances: Schema.Number,
-});
-
-/**
  * A service binding: the name the Worker reads, the script it reaches and,
  * when it calls a named export, that entrypoint.
  */
@@ -65,7 +55,6 @@ export const AppConfig = Schema.Struct({
   consumers: Schema.Array(QueueConsumer),
   durableObjects: Schema.Array(DurableObjectBinding),
   services: Schema.Array(ServiceBinding),
-  containers: Schema.Array(ContainerEntry),
   migrations: Schema.Array(Schema.String),
   crons: Schema.Array(Schema.String),
   assets: Schema.NullOr(Schema.Struct({ binding: Schema.String })),
@@ -176,7 +165,6 @@ export const publicConfig = (
       service: e.service,
       ...(e.entrypoint === undefined ? {} : { entrypoint: e.entrypoint }),
     })),
-    containers: config.containers ?? [],
     migrations: (config.migrations ?? []).map((m: Raw) => m.tag),
     crons: config.triggers?.crons ?? [],
     assets: config.assets ? { binding: config.assets.binding ?? "ASSETS" } : null,

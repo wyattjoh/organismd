@@ -65,15 +65,7 @@ const sectionsOf = (config: AppConfig): Section[] => {
     {
       kind: "do",
       label: "Durable Object",
-      rows: config.durableObjects.map(({ name, class_name }) => {
-        const container = config.containers.find((c) => c.class_name === class_name);
-        return {
-          name,
-          target: class_name,
-          note:
-            container && `runs ${container.image.split("/").at(-1)} · ${container.instance_type}`,
-        };
-      }),
+      rows: config.durableObjects.map(({ name, class_name }) => ({ name, target: class_name })),
     },
     {
       kind: "assets",
