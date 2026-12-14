@@ -7,7 +7,6 @@
 //! `_organism/artifacts/`.
 
 pub mod assets;
-mod containers;
 pub mod d1;
 
 use std::collections::BTreeMap;
@@ -18,8 +17,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-
-pub use containers::NODE_HEADROOM_MB;
 
 /// Where staged Artifacts live in the bucket; `_` keeps it apart from every
 /// App Prefix (ADR 0006).
@@ -118,7 +115,6 @@ impl Artifact {
             }
         }
         assets::validate(&self.assets, self.config.get("assets"))?;
-        // celld takes an image naming a file of the project for a Dockerfile.
         let served: Vec<String> = self
             .assets
             .iter()
@@ -128,14 +124,7 @@ impl Artifact {
         files.push("wrangler.json");
         files.extend(served.iter().map(String::as_str));
         d1::validate(&self.config, &self.d1_migrations, &files)?;
-        containers::validate(&self.config, &files)
-    }
-
-    /// The memory, in MB, a Node needs for the Artifact's containers: the
-    /// largest instance type it declares plus celld's own headroom, or
-    /// `None` when it declares no container.
-    pub fn container_memory_mb(&self) -> Option<u64> {
-        containers::largest_memory_mb(&self.config).map(|largest| largest + NODE_HEADROOM_MB)
+        Ok(())
     }
 
     /// The content address: a SHA-256 over the Artifact's JSON, whose object
@@ -247,21 +236,6 @@ mod tests {
             "wasm": [{ "name": "lib/add.wasm", "content": BASE64.encode(b"\0asm") }],
             "config": { "compatibility_date": "2026-09-01", "vars": { "A": "1", "B": "2" } },
         })
-    }
-
-    #[test]
-    fn refuses_a_container_image_naming_a_materialized_file() {
-        for image in ["index.js", "lib/add.wasm", "wrangler.json", "assets/app.js"] {
-            let mut body = hello();
-            body["config"]["durable_objects"] =
-                json!({ "bindings": [{ "name": "BOX", "class_name": "Box" }] });
-            body["config"]["migrations"] = json!([{ "tag": "v1", "new_sqlite_classes": ["Box"] }]);
-            body["config"]["assets"] = json!({ "binding": "ASSETS" });
-            body["assets"] = json!([{ "path": "app.js", "sha256": "a".repeat(64), "size": 1 }]);
-            body["config"]["containers"] = json!([{ "class_name": "Box", "image": image }]);
-            let error = artifact(body).validate().unwrap_err();
-            assert!(error.contains("Dockerfile"), "{image}: {error}");
-        }
     }
 
     #[test]

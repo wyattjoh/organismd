@@ -30,7 +30,13 @@ pub struct Config {
     /// Configures the age identity for sealed Commit bindings, State and storage.
     #[serde(default)]
     pub secrets: Option<SecretsConfig>,
-    pub celld: CelldConfig,
+    /// The loopback ports every Instance's ports come from, a block of
+    /// `BLOCK_PORTS` for each App. Keep it out of the kernel's ephemeral range
+    /// (`net.ipv4.ip_local_port_range`): an outgoing connection's source port
+    /// could otherwise take an Instance's port while it is down, and its
+    /// Tailscale Service would then proxy to whatever holds it.
+    #[serde(default)]
+    pub port_range: PortRange,
     /// Seconds allowed for a replacement Instance to become ready.
     #[serde(default = "default_roll_timeout_seconds")]
     pub roll_timeout_seconds: u64,
@@ -41,9 +47,6 @@ pub struct Config {
     #[serde(default)]
     pub operator: OperatorConfig,
     pub budget: Budget,
-    /// The host's container engine, which every App's containers share.
-    #[serde(default)]
-    pub containers: ContainersConfig,
     /// organismd's own tailnet node; unset means organismd runs no
     /// `tailscaled` and joins no tailnet.
     #[serde(default)]
@@ -78,7 +81,7 @@ impl Default for LimitsConfig {
     }
 }
 
-/// Which bucket credentials each App's Nodes, `celld deploy` and operator
+/// Which bucket credentials each App's Instances and operator
 /// commands hold. organismd itself always keeps its own. Its `Default`,
 /// `shared`, is what an unset section means.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -204,7 +207,7 @@ impl StorageCredentialsConfig {
 pub struct SandboxConfig {
     #[serde(default)]
     pub mode: SandboxMode,
-    /// More paths every Node may read, for a host whose celld needs one the
+    /// More paths every Node may read, for a host whose runtime needs one the
     /// sandbox doesn't grant.
     #[serde(default)]
     pub read_paths: Vec<PathBuf>,
@@ -299,33 +302,7 @@ pub struct SecretsConfig {
     pub identity_file: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CelldConfig {
-    /// The celld release organismd is pinned to; `celld version` must match.
-    pub version: String,
-    /// How long one `celld deploy` may run. A Commit whose Worker has
-    /// containers pulls, saves and uploads their images within it.
-    #[serde(default = "default_deploy_timeout_seconds")]
-    pub deploy_timeout_seconds: u64,
-    /// The loopback ports every Node's ports come from, a block of
-    /// `BLOCK_PORTS` for each App. Keep it out
-    /// of the kernel's ephemeral range (`net.ipv4.ip_local_port_range`):
-    /// an outgoing connection's source port could otherwise take a Node's
-    /// port while it is down, and its Tailscale Service would then proxy to
-    /// whatever holds it.
-    #[serde(default)]
-    pub port_range: PortRange,
-    /// celld's request body limit (`CELLD_MAX_REQUEST_BODY_BYTES`), in bytes,
-    /// for every Node whose App's `env` doesn't set its own; at most
-    /// [`MAX_REQUEST_BODY_BYTES`]. Unset keeps celld's 1 GiB.
-    #[serde(default)]
-    pub max_request_body_bytes: Option<u64>,
-}
-
-/// celld 0.6.3's default and ceiling for `CELLD_MAX_REQUEST_BODY_BYTES`
-/// (`DEFAULT_MAX_REQUEST_BODY_BYTES`, 1 GiB): a Node given more refuses to
-/// start. Recheck it on a celld bump.
+/// The ceiling for `limits.maxRequestBodyBytes`: 1 GiB.
 pub const MAX_REQUEST_BODY_BYTES: u64 = 1 << 30;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -389,36 +366,6 @@ impl std::fmt::Display for PortRange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}-{}", self.first, self.last)
     }
-}
-
-/// The container engine settings. They belong to the daemon, never to an
-/// App; each unset one falls back to the daemon's own environment variable.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContainersConfig {
-    /// `DOCKER_HOST`: the engine's Unix socket, as a `unix://` URL, for
-    /// Nodes and `celld deploy` alike. Unset, celld finds Docker's or
-    /// Podman's default socket.
-    #[serde(default)]
-    pub docker_host: Option<String>,
-    /// `DOCKER_CONFIG`: the docker CLI's config directory, with any registry
-    /// credentials `celld deploy` pulls with.
-    #[serde(default)]
-    pub docker_config: Option<PathBuf>,
-    /// `CELLD_DOCKER`: the engine CLI `celld deploy` runs, such as `podman`.
-    #[serde(default)]
-    pub cli: Option<String>,
-    /// `CELLD_CONTAINER_PLATFORM`: the platform images are pulled for;
-    /// celld defaults to `linux/amd64`.
-    #[serde(default)]
-    pub platform: Option<String>,
-    /// `CELLD_CONTAINER_RUNTIME`: the OCI runtime every container runs
-    /// under, such as `runsc` or `kata`, unless its class names one.
-    #[serde(default)]
-    pub runtime: Option<String>,
-    /// `CELLD_CONTAINER_DNS`: the resolvers every container gets.
-    #[serde(default)]
-    pub dns: Option<Vec<String>>,
 }
 
 /// The tailnet node organismd runs. Its OAuth client secret never lives
@@ -671,6 +618,7 @@ impl Config {
         let value: serde_json::Value =
             jsonc_parser::parse_to_serde_value(text, &Default::default())
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
+        refuse_retired_sections(&value)?;
         let mut config: Self = serde_path_to_error::deserialize(value).map_err(|error| {
             let path = error.path().to_string();
             if path == "." {
@@ -716,12 +664,6 @@ impl Config {
         if self.lease.ttl_seconds < 3 {
             bail!("lease.ttlSeconds: must be at least 3");
         }
-        if self.celld.version.is_empty() {
-            bail!("celld.version: must not be empty");
-        }
-        if self.celld.deploy_timeout_seconds == 0 {
-            bail!("celld.deployTimeoutSeconds: must be greater than 0");
-        }
         if self.roll_timeout_seconds == 0 {
             bail!("rollTimeoutSeconds: must be greater than 0");
         }
@@ -731,28 +673,21 @@ impl Config {
         if self.operator.max_body_bytes == 0 {
             bail!("operator.maxBodyBytes: must be greater than 0");
         }
-        if let Some(bytes) = self.celld.max_request_body_bytes
-            && !(1..=MAX_REQUEST_BODY_BYTES).contains(&bytes)
-        {
-            bail!(
-                "celld.maxRequestBodyBytes: must be between 1 and {MAX_REQUEST_BODY_BYTES} (celld's 1 GiB ceiling); got {bytes}"
-            );
-        }
         if !(1..=MAX_REQUEST_BODY_BYTES).contains(&self.limits.max_request_body_bytes) {
             bail!(
                 "limits.maxRequestBodyBytes: must be between 1 and {MAX_REQUEST_BODY_BYTES}; got {}",
                 self.limits.max_request_body_bytes
             );
         }
-        let ports = self.celld.port_range;
+        let ports = self.port_range;
         if ports.first == 0 || ports.first > ports.last {
             bail!(
-                "celld.portRange: must name ports first through last, with 0 < first <= last; got {ports}"
+                "portRange: must name ports first through last, with 0 < first <= last; got {ports}"
             );
         }
         if ports.block_count() == 0 {
             bail!(
-                "celld.portRange: must hold at least {BLOCK_PORTS} ports, one App's block; got {ports}"
+                "portRange: must hold at least {BLOCK_PORTS} ports, one App's block; got {ports}"
             );
         }
         let listeners: Vec<(&str, SocketAddr)> = [
@@ -768,7 +703,7 @@ impl Config {
         for (i, &(field, listen)) in listeners.iter().enumerate() {
             if ports.contains(listen.port()) {
                 bail!(
-                    "celld.portRange: {ports} overlaps {field} ({listen}); Node ports must not collide with organismd's own listeners"
+                    "portRange: {ports} overlaps {field} ({listen}); Instance ports must not collide with organismd's own listeners"
                 );
             }
             // Port 0 picks a free port, so it never collides.
@@ -785,7 +720,6 @@ impl Config {
                 );
             }
         }
-        self.containers.validate()?;
         if let Some(tailscale) = &self.tailscale {
             tailscale.validate()?;
             if tailscale.api_service.is_some() && self.api.listen.is_none() {
@@ -810,37 +744,6 @@ impl Config {
         }
         if self.budget.memory_mb == 0 {
             bail!("budget.memoryMb: must be greater than 0");
-        }
-        Ok(())
-    }
-}
-
-impl ContainersConfig {
-    fn validate(&self) -> anyhow::Result<()> {
-        if let Some(host) = &self.docker_host
-            && host.strip_prefix("unix://").is_none_or(str::is_empty)
-        {
-            bail!(
-                "containers.dockerHost: must be a unix:// URL; celld reaches the engine only over a Unix socket"
-            );
-        }
-        let blank =
-            |value: &Option<String>| value.as_ref().is_some_and(|value| value.trim().is_empty());
-        for (field, value) in [
-            ("cli", &self.cli),
-            ("platform", &self.platform),
-            ("runtime", &self.runtime),
-        ] {
-            if blank(value) {
-                bail!("containers.{field}: must not be empty");
-            }
-        }
-        if let Some(dns) = &self.dns
-            && dns
-                .iter()
-                .any(|resolver| resolver.parse::<std::net::IpAddr>().is_err())
-        {
-            bail!("containers.dns: must list IP addresses");
         }
         Ok(())
     }
@@ -871,22 +774,6 @@ impl Credentials {
             session_token: read("AWS_SESSION_TOKEN"),
         })
     }
-
-    /// The environment celld reads them from.
-    pub fn env(&self) -> Vec<(&'static str, &str)> {
-        let mut env = vec![
-            ("AWS_ACCESS_KEY_ID", self.access_key_id.as_str()),
-            ("AWS_SECRET_ACCESS_KEY", self.secret_access_key.as_str()),
-        ];
-        if let Some(token) = &self.session_token {
-            env.push(("AWS_SESSION_TOKEN", token));
-        }
-        env
-    }
-}
-
-fn default_deploy_timeout_seconds() -> u64 {
-    600
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -915,6 +802,22 @@ impl Default for OperatorConfig {
             max_body_bytes: 100 * 1024 * 1024,
         }
     }
+}
+
+/// Sections of the retired celld runtime, refused whatever they hold.
+fn refuse_retired_sections(value: &serde_json::Value) -> anyhow::Result<()> {
+    let Some(object) = value.as_object() else {
+        return Ok(());
+    };
+    if object.contains_key("celld") {
+        bail!(
+            "celld: celld is no longer supported; move celld.portRange to portRange and celld.rollTimeoutSeconds to rollTimeoutSeconds, and remove the rest of the section"
+        );
+    }
+    if object.contains_key("containers") {
+        bail!("containers: workerd does not support containers; remove the section");
+    }
+    Ok(())
 }
 
 fn default_roll_timeout_seconds() -> u64 {
@@ -980,7 +883,6 @@ mod tests {
         // comments are allowed
         "bucket": "organism",
         "endpoint": "http://127.0.0.1:9000",
-        "celld": { "version": "0.6.3" },
         "budget": { "memoryMb": 4096 },
     }"#;
 
@@ -989,10 +891,8 @@ mod tests {
         let config = Config::parse(VALID).unwrap();
         assert_eq!(config.bucket, "organism");
         assert_eq!(config.region, "us-east-1");
-        assert_eq!(config.celld.version, "0.6.3");
-        assert_eq!(config.celld.deploy_timeout_seconds, 600);
         assert_eq!(config.roll_timeout_seconds, 120);
-        assert!(config.containers.docker_host.is_none());
+        assert_eq!(config.port_range, PortRange::default());
         assert_eq!(config.limits.mode, LimitsMode::Cgroup);
         assert_eq!(config.limits.max_request_body_bytes, 1 << 30);
     }
@@ -1036,30 +936,15 @@ mod tests {
     }
 
     #[test]
-    fn checks_the_container_engine_settings() {
-        let with = |containers: &str| {
-            VALID.replace(
-                "\"budget\"",
-                &format!("\"containers\": {containers}, \"budget\""),
-            )
-        };
-        let config = Config::parse(&with(
-            r#"{ "dockerHost": "unix:///run/docker.sock", "runtime": "runsc", "dns": ["1.1.1.1"] }"#,
-        ))
-        .unwrap();
-        assert_eq!(config.containers.runtime.as_deref(), Some("runsc"));
-        for (containers, field) in [
-            (r#"{ "dockerHost": "tcp://127.0.0.1:2375" }"#, "dockerHost"),
-            (r#"{ "runtime": "" }"#, "runtime"),
-            (r#"{ "dns": ["resolver.example"] }"#, "dns"),
+    fn refuses_the_retired_celld_and_containers_sections() {
+        for (section, message) in [
+            (r#""celld": { "version": "0.6.3" }"#, "celld: "),
+            (r#""celld": null"#, "celld: "),
+            (r#""containers": {}"#, "containers: "),
         ] {
-            let error = Config::parse(&with(containers)).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .starts_with(&format!("containers.{field}: ")),
-                "{error}"
-            );
+            let input = VALID.replace("\"budget\"", &format!("{section}, \"budget\""));
+            let error = Config::parse(&input).unwrap_err();
+            assert!(error.to_string().starts_with(message), "{error}");
         }
     }
 
@@ -1128,57 +1013,16 @@ mod tests {
     }
 
     #[test]
-    fn refuses_retired_budget_and_celld_settings_even_when_null() {
-        for field in [
-            "idleEvictSeconds",
-            "maxResidentCells",
-            "ltxRetentionSeconds",
-            "placementWeight",
-        ] {
-            for value in ["1", "null"] {
-                let input = if field == "placementWeight" {
-                    VALID.replace(
-                        r#""memoryMb": 4096"#,
-                        &format!(r#""memoryMb": 4096, "{field}": {value}"#),
-                    )
-                } else {
-                    VALID.replace(
-                        r#""version": "0.6.3""#,
-                        &format!(r#""version": "0.6.3", "{field}": {value}"#),
-                    )
-                };
-                let error = Config::parse(&input).unwrap_err();
-                assert!(format!("{error:#}").contains(field), "{error:#}");
-            }
-        }
-    }
-
-    #[test]
-    fn checks_the_legacy_celld_request_body_limit() {
-        let with = |value: u64| {
-            VALID.replace(
-                r#""version": "0.6.3""#,
-                &format!(r#""version": "0.6.3", "maxRequestBodyBytes": {value}"#),
-            )
-        };
-        assert_eq!(
-            Config::parse(VALID).unwrap().celld.max_request_body_bytes,
-            None
-        );
-        for bytes in [1, MAX_REQUEST_BODY_BYTES] {
-            assert_eq!(
-                Config::parse(&with(bytes))
-                    .unwrap()
-                    .celld
-                    .max_request_body_bytes,
-                Some(bytes)
+    fn refuses_the_retired_placement_weight_even_when_null() {
+        for value in ["1", "null"] {
+            let input = VALID.replace(
+                r#""memoryMb": 4096"#,
+                &format!(r#""memoryMb": 4096, "placementWeight": {value}"#),
             );
-        }
-        for bytes in [0, MAX_REQUEST_BODY_BYTES + 1] {
-            let error = Config::parse(&with(bytes)).unwrap_err();
+            let error = Config::parse(&input).unwrap_err();
             assert!(
-                error.to_string().starts_with("celld.maxRequestBodyBytes: "),
-                "{error}"
+                format!("{error:#}").contains("placementWeight"),
+                "{error:#}"
             );
         }
     }
@@ -1291,7 +1135,7 @@ mod tests {
             (
                 public(r#"["example.com"]"#, "127.0.0.1:20000"),
                 "",
-                "celld.portRange: 20000-29999 overlaps public.pingap.listen",
+                "portRange: 20000-29999 overlaps public.pingap.listen",
             ),
             (
                 public(r#"["example.com"]"#, "127.0.0.1:7000"),
@@ -1569,20 +1413,18 @@ mod tests {
     }
 
     #[test]
-    fn checks_the_node_port_range() {
+    fn checks_the_instance_port_range() {
         let config = Config::parse(VALID).unwrap();
-        assert_eq!(config.celld.port_range, PortRange::default());
+        assert_eq!(config.port_range, PortRange::default());
         let with = |range: &str, extra: &str| {
-            VALID
-                .replace(
-                    r#""version": "0.6.3""#,
-                    &format!(r#""version": "0.6.3", "portRange": {range}"#),
-                )
-                .replace("\"budget\"", &format!("{extra}\"budget\""))
+            VALID.replace(
+                "\"budget\"",
+                &format!("{extra}\"portRange\": {range}, \"budget\""),
+            )
         };
         let config = Config::parse(&with(r#"{ "first": 40000, "last": 40003 }"#, "")).unwrap();
         assert_eq!(
-            config.celld.port_range,
+            config.port_range,
             PortRange {
                 first: 40000,
                 last: 40003
@@ -1604,7 +1446,7 @@ mod tests {
         ] {
             let error = Config::parse(&with(range, extra)).unwrap_err().to_string();
             assert!(
-                error.starts_with("celld.portRange: ") && error.contains(message),
+                error.starts_with("portRange: ") && error.contains(message),
                 "{error}"
             );
         }

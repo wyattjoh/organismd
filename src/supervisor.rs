@@ -4,7 +4,6 @@ mod assets;
 pub(crate) mod backoff;
 mod change;
 mod commit;
-mod containers;
 mod events;
 mod exposure;
 pub use commit::{CommitSecrets, CommitWorker, WorkerView};
@@ -21,7 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
+
+use crate::storage::StorageAccess;
 use object_store::UpdateVersion;
 use serde::Serialize;
 use tokio::sync::watch;
@@ -30,7 +31,6 @@ use tokio_util::sync::CancellationToken;
 use crate::access::{self, Scope};
 use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
-use crate::celld::{self, Celld, Node, NodeSpec, Shutdown};
 use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
 use crate::log::{AppLogs, log_line};
@@ -47,9 +47,6 @@ use workerd_instance::WorkerdInstance;
 /// How often organismd tries to rewrite an App's Registry record after a
 /// write to it failed or was abandoned.
 const REPAIR_ATTEMPTS: usize = 3;
-
-/// How often every running Node's health is checked for status.
-const HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The outer storage error carries request timings; compare its root cause
 /// so equivalent failures do not become a new log event on every retry.
@@ -71,10 +68,6 @@ fn cleanup_retry_times(deadline: Instant, now: Instant, wall: SystemTime) -> (Op
     (at, u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// How often a Node whose public port was taken is moved to a new one before
-/// organismd gives up on it.
-const PORT_COLLISION_RESTARTS: u32 = 3;
-
 pub enum Error {
     Invalid(String),
     /// An authenticated API token whose role or Scope doesn't reach what it
@@ -86,7 +79,7 @@ pub enum Error {
 }
 
 pub struct Supervisor {
-    celld: Celld,
+    storage: StorageAccess,
     bucket: Bucket,
     bucket_name: String,
     /// The Organism's id, derived from its bucket.
@@ -104,8 +97,6 @@ pub struct Supervisor {
     d1_migration_timeout: Duration,
     operator_max_body_bytes: usize,
     max_request_body_bytes: u64,
-    /// The request limit for legacy celld Nodes, not workerd's router.
-    max_celld_request_body_bytes: Option<u64>,
     registry: Registry,
     /// The identity for native Commit bindings, also used by State and storage.
     sealer: Option<Sealer>,
@@ -172,17 +163,13 @@ struct Entry {
     /// Ephemeral per-incarnation peer authentication; never persisted or exposed.
     workerd_peer_key: Option<String>,
     secret_set: Option<crate::secrets::commit_sets::SetId>,
-    /// The App's one Node, once started.
-    node: Option<Arc<Node>>,
-    /// A published workerd Instance, never used as a celld Node.
+    /// A published workerd Instance.
     workerd: Option<Arc<WorkerdInstance>>,
     /// Reserved from unpublished slot selection through publication or reap.
     workerd_pending_port: Option<u16>,
     /// Distinguishes a Commit Roll from an unpublished crash restore for Operator admission.
     workerd_committing: bool,
     workerd_roll: Option<(u64, Arc<WorkerdInstance>, Arc<WorkerdInstance>)>,
-    /// The App's Roll in progress, or the last one, should it have failed.
-    roll: Option<Roll>,
     /// Why a restored App's Node could not start; retried with the crash
     /// backoff until it does.
     start_error: Option<String>,
@@ -228,15 +215,6 @@ struct Entry {
     /// Invalidates a sleeping retry when a manual DELETE or later failure
     /// takes ownership of this App's cleanup.
     cleanup_generation: u64,
-}
-
-/// A Roll of an App: the Node of the next generation, starting beside the
-/// App's Node until it serves, or why the Roll failed.
-struct Roll {
-    generation: u64,
-    /// The new Node while the Roll runs; gone once it failed.
-    node: Option<Arc<Node>>,
-    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -321,6 +299,10 @@ pub struct RollView {
 #[serde(rename_all = "camelCase")]
 pub enum RollState {
     Rolling,
+    #[allow(
+        dead_code,
+        reason = "reported by clients; no failed Roll is recorded in memory now"
+    )]
     Failed,
 }
 
@@ -394,7 +376,7 @@ pub struct BackoffView {
 
 impl Supervisor {
     pub fn new(
-        celld: Celld,
+        storage: StorageAccess,
         bucket: Bucket,
         bucket_name: String,
         data_dir: PathBuf,
@@ -403,7 +385,7 @@ impl Supervisor {
         sealer: Option<Sealer>,
     ) -> Self {
         Self {
-            celld,
+            storage,
             bucket,
             bucket_name,
             organism_id: String::new(),
@@ -418,7 +400,6 @@ impl Supervisor {
             ),
             operator_max_body_bytes: crate::config::OperatorConfig::default().max_body_bytes,
             max_request_body_bytes: crate::config::MAX_REQUEST_BODY_BYTES,
-            max_celld_request_body_bytes: None,
             registry,
             sealer,
             apps: Mutex::new(BTreeMap::new()),
@@ -488,11 +469,6 @@ impl Supervisor {
         self
     }
 
-    pub fn with_max_celld_request_body_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.max_celld_request_body_bytes = bytes;
-        self
-    }
-
     pub fn with_max_request_body_bytes(mut self, bytes: u64) -> Self {
         self.max_request_body_bytes = bytes;
         self
@@ -524,7 +500,7 @@ impl Supervisor {
     /// base ruleset, which takes tens of thousands of syscalls (`None` when
     /// Nodes run unconfined).
     async fn node_base(&self, app: &str, created: u64) -> anyhow::Result<Option<BaseRuleset>> {
-        self.celld.credentials().ensure(app, created).await?;
+        self.storage.credentials().ensure(app, created).await?;
         match &self.sandbox {
             Some(sandbox) => sandbox.prepare().await.map(Some),
             None => Ok(None),
@@ -569,7 +545,7 @@ impl Supervisor {
                 }
             }
         }
-        view.storage_credentials = Some(self.celld.credentials().app_view(&view.name));
+        view.storage_credentials = Some(self.storage.credentials().app_view(&view.name));
         view
     }
 
@@ -646,7 +622,7 @@ impl Supervisor {
     /// should that fail too, the App's next create or delete replaces or
     /// revokes them.
     async fn revoke_unused(&self, name: &str) {
-        if let Err(error) = self.celld.credentials().revoke(name).await {
+        if let Err(error) = self.storage.credentials().revoke(name).await {
             eprintln!("organismd: App {name} failed to start, and {error:#}");
         }
     }
@@ -698,9 +674,9 @@ impl Supervisor {
                 }
                 continue;
             }
-            // Never guess that a legacy celld record was migrated, and never
-            // start a workerd record through celld.
-            if record.runtime.is_none() {
+            // Never guess that a legacy record was migrated, and never start
+            // a legacy runtime's record through workerd.
+            if record.runtime != Some(crate::registry::Runtime::Workerd) {
                 let error = format!(
                     "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
                 );
@@ -710,209 +686,11 @@ impl Supervisor {
                 }
                 continue;
             }
-            if record.runtime == Some(crate::registry::Runtime::Workerd) {
-                if record.deployed.is_some() {
-                    self.restore_workerd(name, record.created).await;
-                }
-                continue;
-            }
-            // An App created before `shared` was switched off moves onto
-            // credentials of its own as its Node starts, one App at a time.
-            if let Some(error) = (self.celld.credentials())
-                .migrate(&name, record.created)
-                .await
-            {
-                eprintln!(
-                    "organismd: App {name} stays on organismd's own storage credentials: {error:#}"
-                );
-            }
-            let base = self.node_base(&name, record.created).await;
-            let mut apps = self.apps.lock().unwrap();
-            if self.closing.load(Ordering::SeqCst) {
-                return;
-            }
-            // Retried like a Node that failed to restart.
-            if !self.restore_node(&mut apps, &name, base) {
-                self.retry_start(name.clone(), apps[&name].created);
+            if record.deployed.is_some() {
+                self.restore_workerd(name, record.created).await;
             }
         }
         self.publish_services();
-    }
-
-    /// Starts the Nodes of the App its record names and tracks them. A
-    /// `fresh` App starts from nothing; a restored one keeps its Nodes' data
-    /// directories.
-    #[allow(
-        dead_code,
-        reason = "legacy celld start path stays fenced until explicit migration"
-    )]
-    fn start(
-        self: &Arc<Self>,
-        record: Record,
-        fresh: bool,
-        base: Option<BaseRuleset>,
-    ) -> Result<AppView, Error> {
-        let name = record.app.name.clone();
-        let mut apps = self.apps.lock().unwrap();
-        self.refuse_while_closing()?;
-        conflict(&apps, &name)?;
-
-        // A new App starts from nothing, even if an earlier App of the same
-        // name left data behind.
-        if fresh {
-            remove_dir(&self.app_dir(&name)).map_err(Error::Internal)?;
-        } else {
-            self.prune_generations(&name, record.generation);
-        }
-        apps.insert(name.clone(), Entry::new(record));
-        self.changed.notify_one();
-        match self.start_node(&mut apps, &name, Ok(base)) {
-            Ok(()) => Ok(apps[&name].view()),
-            Err(error) => {
-                apps.remove(&name);
-                Err(error)
-            }
-        }
-    }
-
-    /// Starts the Node of an App tracked without one, confined by `base`
-    /// ([`Self::node_base`]).
-    fn start_node(
-        self: &Arc<Self>,
-        apps: &mut BTreeMap<String, Entry>,
-        name: &str,
-        base: anyhow::Result<Option<BaseRuleset>>,
-    ) -> Result<(), Error> {
-        let entry = &apps[name];
-        let port = entry.port;
-        let node = Arc::new(
-            base.and_then(|base| {
-                self.spawn_node(
-                    apps,
-                    &entry.app,
-                    entry.generation,
-                    0,
-                    Placement::Keep(port),
-                    base,
-                )
-            })
-            .map_err(|error| start_failed(name, error))?,
-        );
-        let entry = apps.get_mut(name).expect("tracked");
-        entry.node = Some(node.clone());
-        entry.start_error = None;
-        if node.public.port() != port {
-            log_line(
-                false,
-                &format!("[{name}/{}]", node.name),
-                &format!(
-                    "organism: started on public port {}, since {port} was taken",
-                    node.public
-                ),
-            );
-            self.record_port(name);
-        }
-        self.supervise(name.to_string(), node);
-        Ok(())
-    }
-
-    /// Starts the Node of the restored App `name`, reporting either way. One
-    /// that fails stays tracked without a Node, with the error in status;
-    /// returns whether it started.
-    fn restore_node(
-        self: &Arc<Self>,
-        apps: &mut BTreeMap<String, Entry>,
-        name: &str,
-        base: anyhow::Result<Option<BaseRuleset>>,
-    ) -> bool {
-        let Err(error) = self.start_node(apps, name, base) else {
-            println!("organismd: restored App {name}");
-            return true;
-        };
-        let message = error.message();
-        eprintln!("organismd: could not restore App {name}: {message}");
-        apps.get_mut(name).expect("tracked").start_error = Some(message);
-        self.changed.notify_one();
-        false
-    }
-
-    /// Starts the Node of the restored App `name` (of incarnation `created`)
-    /// that failed to start, after the crash backoff, until it starts or the
-    /// App is gone, deleted, or has a Node by other means.
-    fn retry_start(self: &Arc<Self>, name: String, created: u64) {
-        let supervisor = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut backoff = Backoff::default();
-            loop {
-                tokio::time::sleep(backoff.delay(None, Duration::ZERO)).await;
-                let Some(supervisor) = supervisor.upgrade() else {
-                    return;
-                };
-                if supervisor.registry.fence().is_cancelled() {
-                    return;
-                }
-                let base = supervisor.node_base(&name, created).await;
-                let mut apps = supervisor.apps.lock().unwrap();
-                if supervisor.closing.load(Ordering::SeqCst) {
-                    return;
-                }
-                // A held start is left to the release of the hold.
-                let waiting = apps.get(&name).is_some_and(|entry| {
-                    entry.created == created
-                        && entry.deletion == Deletion::Live
-                        && entry.node.is_none()
-                });
-                if !waiting {
-                    return;
-                }
-                if supervisor.restore_node(&mut apps, &name, base) {
-                    drop(apps);
-                    supervisor.changed.notify_one();
-                    supervisor.publish_services();
-                    return;
-                }
-            }
-        });
-    }
-
-    /// Points the App's service at its Node's new public port, then writes
-    /// the port into its Registry record once it differs from the one
-    /// recorded, so a restarted daemon starts the Node on it again. Waits
-    /// out any Commit, change or create before the write. Callable with the
-    /// `apps` lock held.
-    pub(crate) fn record_port(self: &Arc<Self>, name: &str) {
-        let supervisor = self.clone();
-        let name = name.to_string();
-        tokio::spawn(async move {
-            supervisor.publish_services();
-            let Ok((lock, created)) =
-                supervisor.live_entry(&name, |entry| (entry.roll_lock.clone(), entry.created))
-            else {
-                return;
-            };
-            let _committing = lock.lock().await;
-            let _changing = supervisor.app_settings.lock().await;
-            if supervisor.refuse_while_closing().is_err() {
-                return;
-            }
-            let Ok(Some(record)) = supervisor.live_entry(&name, |entry| {
-                let record = entry.record();
-                (entry.created == created && record.port != entry.port).then_some(record)
-            }) else {
-                return;
-            };
-            if let Err(error) = supervisor.write_record(&record, None, record.clone()).await {
-                log_line(
-                    true,
-                    &format!("[{name}]"),
-                    &format!(
-                        "organism: could not record public port {} in the Registry: {}",
-                        record.port,
-                        error.message()
-                    ),
-                );
-            }
-        });
     }
 
     /// Writes the App's Registry record, under the request's Stack lease
@@ -1154,31 +932,6 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Every running Node of every App.
-    pub fn nodes(&self) -> Vec<Arc<Node>> {
-        self.apps
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|entry| entry.node.clone().filter(|node| node.running()))
-            .collect()
-    }
-
-    /// Checks every running Node's health once per interval, so status
-    /// reports it fresh, for as long as the returned task runs.
-    pub fn spawn_health_checks(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let supervisor = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(HEALTH_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                let nodes = supervisor.nodes();
-                futures::future::join_all(nodes.iter().map(|node| node.check_health())).await;
-            }
-        })
-    }
-
     /// Cancels and waits for the App's Operator requests, marks the App deleted in
     /// the Registry, drains its Nodes, then deletes its data directories,
     /// Prefix, and record. A Commit in progress finishes first, so nothing is
@@ -1266,17 +1019,14 @@ impl Supervisor {
         self.publish_services();
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
         // Read after the Commit ends: no Node is replaced once deleting is set.
-        let Some((record, node, workerd)) = self.apps.lock().unwrap().get(name).map(|entry| {
+        let Some((record, workerd)) = self.apps.lock().unwrap().get(name).map(|entry| {
             let mut record = entry.record();
             record.deleting = pending;
-            (record, entry.node.clone(), entry.workerd.clone())
+            (record, entry.workerd.clone())
         }) else {
             return Err(not_found(name));
         };
         let drain = || async {
-            if let Some(node) = &node {
-                node.stop(Shutdown::Preserve).await;
-            }
             if let Some(instance) = &workerd {
                 instance.stop().await;
             }
@@ -1385,7 +1135,7 @@ impl Supervisor {
             let reason = cleanup_log_reason(error);
             let changed = entry.cleanup_log_reason.as_deref() != Some(reason.as_str());
             entry.cleanup_log_reason = Some(reason);
-            let delay = entry.retry.delay(None, Duration::ZERO);
+            let delay = entry.retry.delay(Duration::ZERO);
             let deadline = Instant::now() + delay;
             entry.next_cleanup_retry = Some(deadline);
             (
@@ -1443,7 +1193,7 @@ impl Supervisor {
         let name = &tombstone.app.name;
         let cleared = async {
             remove_dir(&self.app_dir(name))?;
-            let credentials = self.celld.credentials();
+            let credentials = self.storage.credentials();
             (credentials.prefix_bucket(name, &self.bucket)?)
                 .delete_prefix(name)
                 .await
@@ -1494,24 +1244,19 @@ impl Supervisor {
         Ok(read(live_in_mut(&mut apps, name)?))
     }
 
-    /// Drains every Node. Apps and their Prefixes are kept.
+    /// Waits for every Instance task to drain. Apps and their Prefixes are kept.
     pub async fn shutdown(&self) {
-        let nodes = self.close();
-        // Each Node starts again as itself when organismd does.
-        tokio::join!(
-            futures::future::join_all(nodes.iter().map(|node| node.stop(Shutdown::Preserve))),
-            self.workerd_tasks.closed(),
-        );
+        self.close();
+        self.workerd_tasks.closed().await;
     }
 
     /// Kills every Node of every App at once, with no drain, for when
     /// organismd no longer owns the bucket and must stop writing to it.
     pub async fn kill(&self) {
-        let nodes = self.close();
-        // Operator sessions release their Roll holds when the Nodes are fenced.
+        self.close();
+        // Operator sessions release their Roll holds when the Instances are fenced.
         let operators = self.cancel_operators();
         tokio::join!(
-            futures::future::join_all(nodes.iter().map(|node| node.kill())),
             futures::future::join_all(operators.iter().map(|operators| operators.closed())),
             self.workerd_tasks.closed(),
         );
@@ -1529,14 +1274,11 @@ impl Supervisor {
             .collect()
     }
 
-    /// Stops organismd from starting any Node, and returns every Node.
-    fn close(&self) -> Vec<Arc<Node>> {
-        let apps = self.apps.lock().unwrap();
+    /// Stops organismd from starting any Instance.
+    fn close(&self) {
+        let _apps = self.apps.lock().unwrap();
         self.closing.store(true, Ordering::SeqCst);
         self.cleanup_stop.cancel();
-        apps.values()
-            .flat_map(|entry| entry.nodes().cloned())
-            .collect()
     }
 
     fn refuse_while_closing(&self) -> Result<(), Error> {
@@ -1559,160 +1301,10 @@ impl Supervisor {
             .map_err(|error| Error::Conflict(format!("App {}: {error}", app.name)))
     }
 
-    /// Restarts each Node that exits without organismd stopping it, after a
-    /// backoff that follows its exit status. celld binds its public port as
-    /// it starts, so a process outside organismd can take the port while the
-    /// Node is down; a Node that lost its port moves the App to a new block
-    /// at once, up to a small cap. While the App Rolls, its two Nodes share
-    /// its block, so a Node restarts only in its own slot, with the backoff.
-    fn supervise(self: &Arc<Self>, app: String, node: Arc<Node>) {
-        let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut node = node;
-            let mut backoff = Backoff::default();
-            let mut port_restarts = 0;
-            // Whether the last attempt to start a Node failed, leaving the
-            // exited one in place.
-            let mut spawn_failed = false;
-            loop {
-                node.exited().await;
-                // A Node stopped by a delete or a stop exits like any other;
-                // neither restarts it, so it gets no restart to announce.
-                let Some(supervisor) = weak.upgrade() else {
-                    return;
-                };
-                let rolling = {
-                    let apps = supervisor.apps.lock().unwrap();
-                    if !supervisor.holds(&apps, &app, &node) {
-                        return;
-                    }
-                    rolls(&apps[&app])
-                };
-                let prefix = format!("[{app}/{}]", node.name);
-                // A Node that lost its public port moves to a new block at
-                // once, unless a Roll holds the App to its block.
-                let moving = !spawn_failed && !rolling && node.lost_public_port();
-                port_restarts = if moving { port_restarts + 1 } else { 0 };
-                if port_restarts > PORT_COLLISION_RESTARTS {
-                    let failure = node.failure().unwrap_or_default();
-                    node.set_failure(format!(
-                        "{failure}; gave up after {PORT_COLLISION_RESTARTS} restarts on new ports"
-                    ));
-                    supervisor.changed.notify_one();
-                    return;
-                }
-                let delay = if moving {
-                    Duration::ZERO
-                } else if spawn_failed {
-                    backoff.delay(None, Duration::ZERO)
-                } else {
-                    backoff.node_delay(node.exit_code(), node.started.elapsed(), &node.env)
-                };
-                if !moving {
-                    log_line(
-                        true,
-                        &prefix,
-                        &format!("organism: restarting in {}s", delay.as_secs_f32()),
-                    );
-                    node.set_restart(Some(delay));
-                    supervisor.changed.notify_one();
-                }
-                // Not kept through the wait, so the Supervisor can go.
-                drop(supervisor);
-                tokio::time::sleep(delay).await;
-
-                let Some(supervisor) = weak.upgrade() else {
-                    return;
-                };
-                let created = {
-                    let apps = supervisor.apps.lock().unwrap();
-                    if !supervisor.holds(&apps, &app, &node) {
-                        return;
-                    }
-                    apps[&app].created
-                };
-                let base = supervisor.node_base(&app, created).await;
-                let mut apps = supervisor.apps.lock().unwrap();
-                if !supervisor.holds(&apps, &app, &node) {
-                    return;
-                }
-                // The Node starts again as itself, in its own slot unless
-                // celld lost its port or something else holds it now, and
-                // never outside its block while a Roll runs.
-                let port = node.public.port();
-                let placement = match (rolls(&apps[&app]), node.lost_public_port()) {
-                    (true, _) => Placement::Stay(port),
-                    (false, true) => Placement::Move(port),
-                    (false, false) => Placement::Keep(port),
-                };
-                let config = &apps[&app].app;
-                let spawned = base.and_then(|base| {
-                    supervisor.spawn_node(
-                        &apps,
-                        config,
-                        node.generation,
-                        node.restarts + 1,
-                        placement,
-                        base,
-                    )
-                });
-                match spawned {
-                    Ok(replacement) => {
-                        let message = match port_restarts {
-                            0 if replacement.public == node.public => {
-                                format!("organism: restarted ({})", replacement.restarts)
-                            }
-                            0 => format!(
-                                "organism: restarted ({}) on public port {}, since {} was taken",
-                                replacement.restarts, replacement.public, node.public
-                            ),
-                            restart => format!(
-                                "organism: restarted on public port {} ({restart}/{PORT_COLLISION_RESTARTS})",
-                                replacement.public
-                            ),
-                        };
-                        log_line(false, &prefix, &message);
-                        let replacement = Arc::new(replacement);
-                        let moved = replacement.public != node.public;
-                        apps.get_mut(&app).expect("checked above").node = Some(replacement.clone());
-                        if moved {
-                            supervisor.record_port(&app);
-                        }
-                        node = replacement;
-                        spawn_failed = false;
-                        supervisor.changed.notify_one();
-                    }
-                    Err(error) => {
-                        // Retried with the backoff, like a crash.
-                        let failure = format!("restart failed: {error:#}");
-                        log_line(true, &prefix, &format!("organism: {failure}"));
-                        node.set_restart(None);
-                        node.set_failure(failure);
-                        spawn_failed = true;
-                        supervisor.changed.notify_one();
-                    }
-                }
-            }
-        });
-    }
-
-    /// Whether supervision still owns `node`: the live App's Node, with
-    /// organismd not stopping. Deleting, stopping, or changing the App owns
-    /// it otherwise; a Node started then would escape them.
-    fn holds(&self, apps: &BTreeMap<String, Entry>, app: &str, node: &Arc<Node>) -> bool {
-        !self.closing.load(Ordering::SeqCst)
-            && !node.retired()
-            && apps
-                .get(app)
-                .filter(|entry| entry.deletion == Deletion::Live)
-                .and_then(|entry| entry.node.as_ref())
-                .is_some_and(|held| Arc::ptr_eq(held, node))
-    }
-
     /// The bucket credentials App `app` was issued, which every celld
     /// process of its Fleet holds.
     fn app_credentials(&self, app: &str) -> anyhow::Result<crate::config::Credentials> {
-        self.celld
+        self.storage
             .credentials()
             .get(app)
             .with_context(|| format!("App {app} has no storage credentials issued yet"))
@@ -1721,7 +1313,7 @@ impl Supervisor {
     /// The App's Fleet as celld names it: `<bucket>/<prefix>`, in the App's
     /// own bucket when it has one.
     fn fleet_bucket(&self, app: &str) -> String {
-        let bucket = self.celld.credentials().bucket(app);
+        let bucket = self.storage.credentials().bucket(app);
         format!("{}/{app}", bucket.as_deref().unwrap_or(&self.bucket_name))
     }
 
@@ -1758,56 +1350,6 @@ impl Supervisor {
         self.app_dir(app).join("nodes").join(generation.to_string())
     }
 
-    /// Starts a Node of the tracked App `app` at `generation`, with that
-    /// config, the App's or a Roll's, and its share of the host, on its
-    /// generation's slot of the App's block as `placement` allows, confined
-    /// by `base` with the Node's own rules added. A Node never starts
-    /// unconfined while the sandbox is on.
-    fn spawn_node(
-        &self,
-        apps: &BTreeMap<String, Entry>,
-        app: &App,
-        generation: u64,
-        restarts: u32,
-        placement: Placement,
-        base: Option<BaseRuleset>,
-    ) -> anyhow::Result<Node> {
-        let node = generation.to_string();
-        let (public, operator) = self.node_ports(apps, &app.name, generation, placement)?;
-        if apps
-            .get(&app.name)
-            .is_some_and(|entry| entry.deployed.as_ref().is_some_and(commit::gated_access))
-        {
-            bail!("legacy Worker Access requires the explicit INFRA-459 migration");
-        }
-        let data_dir = self.node_dir(&app.name, generation);
-        let sandbox = match (&self.sandbox, base) {
-            (None, _) => None,
-            (Some(_), Some(base)) => Some(base.for_node(&app.name, &data_dir, public.port())?),
-            (Some(_), None) => bail!("the sandbox has no ruleset for the Node"),
-        };
-        let logs = (apps.get(&app.name).map(|entry| entry.logs.clone()))
-            .context("the App is not tracked")?;
-        let mut node = self.celld.spawn(NodeSpec {
-            app: app.name.clone(),
-            // Stable across restarts, so celld can reload cleanly, and unique
-            // across Apps sharing the host.
-            id: format!("{}.{node}", app.name),
-            generation,
-            bucket: self.fleet_bucket(&app.name),
-            public,
-            operator,
-            data_dir,
-            env: self.node_env(apps, app)?,
-            credentials: self.app_credentials(&app.name)?,
-            sandbox,
-            logs,
-            name: node,
-        })?;
-        node.restarts = restarts;
-        Ok(node)
-    }
-
     /// The public and operator ports of App `app`'s Node of `generation`:
     /// its slot of the block `placement` names, while the range still holds
     /// that block, no other App's Node or record holds it, no reserved port
@@ -1821,10 +1363,9 @@ impl Supervisor {
         placement: Placement,
     ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
         let taken = self.allocated_blocks(apps, app);
-        let (Placement::Keep(port) | Placement::Stay(port) | Placement::Move(port)) = placement;
+        let (Placement::Keep(port) | Placement::Stay(port)) = placement;
         let block = self.port_range.block_of(port);
         let kept = block
-            .filter(|_| !matches!(placement, Placement::Move(_)))
             .filter(|block| self.usable(*block, &taken))
             .and_then(|block| free_slot(slot(block, generation)));
         if let Some(ports) = kept {
@@ -1890,51 +1431,16 @@ impl Supervisor {
                         && entry.runtime == Some(crate::registry::Runtime::Workerd)))
                 .then_some(entry.port);
                 entry
-                    .nodes()
-                    .map(|node| node.public.port())
-                    .chain(
-                        entry
-                            .workerd
-                            .iter()
-                            .filter(|node| node.running())
-                            .map(|node| node.port),
-                    )
+                    .workerd
+                    .iter()
+                    .filter(|node| node.running())
+                    .map(|node| node.port)
                     .chain(entry.workerd_pending_port)
                     .chain(recorded)
                     .collect::<Vec<_>>()
             })
             .filter_map(|port| self.port_range.block_of(port))
             .collect()
-    }
-
-    /// The environment a Node of `app` starts with: the App's own, less any
-    /// key organism controls (which only a record restored from before its
-    /// refusal holds; see `App::restored`), its share
-    /// of the host, its OTEL service name, and the legacy request body limit
-    /// unless the App sets it.
-    fn node_env(
-        &self,
-        apps: &BTreeMap<String, Entry>,
-        app: &App,
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        // `app` stands in for the App's recorded config, as a Roll's does.
-        let live: Vec<&App> = live(apps)
-            .map(|other| if other.name == app.name { app } else { other })
-            .collect();
-        let ceiling =
-            resources::ceiling_mb(&self.budget, &live, app).map_err(anyhow::Error::msg)?;
-        let mut env: BTreeMap<String, String> = (app.env.iter())
-            .filter(|(key, _)| !celld::controlled_env(key))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        env.entry("OTEL_SERVICE_NAME".to_string())
-            .or_insert_with(|| app.name.clone());
-        if let Some(bytes) = self.max_celld_request_body_bytes {
-            env.entry(celld::MAX_REQUEST_BODY_ENV.to_string())
-                .or_insert_with(|| bytes.to_string());
-        }
-        env.insert(celld::MAX_RSS_ENV.to_string(), ceiling.to_string());
-        Ok(env.into_iter().collect())
     }
 }
 
@@ -2090,12 +1596,10 @@ impl Entry {
             sqlite_class_keys: record.sqlite_class_keys,
             workerd_peer_key: None,
             secret_set: record.secret_set,
-            node: None,
             workerd: None,
             workerd_pending_port: None,
             workerd_committing: false,
             workerd_roll: None,
-            roll: None,
             start_error: None,
             deletion: if record.deleting {
                 Deletion::Pending
@@ -2127,7 +1631,7 @@ impl Entry {
     fn can_publish(&self) -> bool {
         matches!(self.deletion, Deletion::Live | Deletion::Active)
             && match self.runtime {
-                Some(crate::registry::Runtime::Celld) => true,
+                Some(crate::registry::Runtime::Celld) => false,
                 Some(crate::registry::Runtime::Workerd) => {
                     self.workerd.as_ref().is_some_and(|node| node.running())
                 }
@@ -2135,16 +1639,9 @@ impl Entry {
             }
     }
 
-    /// The public port of the App's Node: the running Node's, or else the
-    /// one its Registry record names.
+    /// The public port of the App: the one its Registry record names.
     fn public_port(&self) -> u16 {
-        (self.node.as_ref()).map_or(self.port, |node| node.public.port())
-    }
-
-    /// The App's Node, then the new one while a Roll runs.
-    fn nodes(&self) -> impl Iterator<Item = &Arc<Node>> {
-        let rolling = (self.roll.as_ref()).and_then(|roll| roll.node.as_ref());
-        self.node.iter().chain(rolling)
+        self.port
     }
 
     /// The App's Registry record.
@@ -2228,32 +1725,11 @@ impl Entry {
                     generation: *generation,
                     overcommit_mb: Some(old.ceiling_mb),
                     error: None,
-                })
-                .or_else(|| {
-                    self.roll.as_ref().map(|roll| RollView {
-                        state: match roll.node {
-                            Some(_) => RollState::Rolling,
-                            None => RollState::Failed,
-                        },
-                        generation: roll.generation,
-                        overcommit_mb: (roll.node.as_ref())
-                            .and(self.node.as_ref())
-                            .filter(|node| node.running())
-                            .and_then(|node| env_setting(&node.env, celld::MAX_RSS_ENV)),
-                        error: roll.error.clone(),
-                    })
                 }),
             // Filled in by `Supervisor::with_service`, which holds them.
             storage_credentials: None,
         }
     }
-}
-
-/// The number `env`, a Node's environment, sets `key` to.
-fn env_setting(env: &[(String, String)], key: &str) -> Option<u64> {
-    env.iter()
-        .find(|(name, _)| name == key)
-        .and_then(|(_, value)| value.parse().ok())
 }
 
 /// Where in its App's block a Node starts, named by a port in that block.
@@ -2265,9 +1741,6 @@ enum Placement {
     /// Its generation's slot of the block, or the start fails: a Roll's
     /// Node, and a restart while a Roll runs, as both Nodes share the block.
     Stay(u16),
-    /// Its generation's slot of the next free block after it: a Node whose
-    /// celld lost its public port.
-    Move(u16),
 }
 
 /// The public port of the Node of `generation` in an App's `block`: slot A,
@@ -2276,11 +1749,6 @@ enum Placement {
 /// is the next.
 fn slot(block: u16, generation: u64) -> u16 {
     block + if generation.is_multiple_of(2) { 0 } else { 2 }
-}
-
-/// Whether an App runs a Roll, whose Node shares its block.
-fn rolls(entry: &Entry) -> bool {
-    (entry.roll.as_ref()).is_some_and(|roll| roll.node.is_some())
 }
 
 /// `celld.portRange` has no block left for an App.
@@ -2371,7 +1839,7 @@ mod port_tests {
             .find(|first| (0..3 * BLOCK_PORTS).all(|offset| bindable(first + offset)))
             .expect("twelve free consecutive ports");
         let config = crate::config::Config::parse(
-            r#"{"bucket":"test-ports","endpoint":"http://127.0.0.1:1","celld":{"version":"test"},"budget":{"memoryMb":2048}}"#,
+            r#"{"bucket":"test-ports","endpoint":"http://127.0.0.1:1","budget":{"memoryMb":2048}}"#,
         )
         .unwrap();
         let credentials = crate::config::Credentials {
@@ -2381,12 +1849,10 @@ mod port_tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Supervisor::new(
-            Celld::new(
+            StorageAccess::new(
                 &config,
-                PathBuf::from("celld"),
                 Arc::new(crate::storage::AppCredentials::new(&config, &credentials, None).unwrap()),
-            )
-            .unwrap(),
+            ),
             bucket.clone(),
             config.bucket.clone(),
             config.data_dir.clone(),
@@ -2461,9 +1927,6 @@ mod port_tests {
                 first + 3
             )
         );
-        // Slot A is free, but a Node that lost its port leaves the block.
-        let port = public(supervisor.node_ports(&apps, "shop", 0, Placement::Move(first)));
-        assert_eq!(port, first + 2 * BLOCK_PORTS);
     }
 
     #[test]
@@ -2534,7 +1997,7 @@ mod cleanup_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let config = crate::config::Config::parse(&format!(
-            r#"{{"bucket":"test-delete","endpoint":"http://{}","celld":{{"version":"test"}},"budget":{{"memoryMb":2048}}}}"#,
+            r#"{{"bucket":"test-delete","endpoint":"http://{}","budget":{{"memoryMb":2048}}}}"#,
             listener.local_addr().unwrap()
         ))
         .unwrap();
@@ -2545,12 +2008,10 @@ mod cleanup_tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Arc::new(Supervisor::new(
-            Celld::new(
+            StorageAccess::new(
                 &config,
-                PathBuf::from("celld"),
                 Arc::new(crate::storage::AppCredentials::new(&config, &credentials, None).unwrap()),
-            )
-            .unwrap(),
+            ),
             bucket.clone(),
             config.bucket.clone(),
             config.data_dir.clone(),

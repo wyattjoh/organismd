@@ -59,10 +59,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::celld::inherited_env;
 use crate::config::TailscaleConfig;
 use crate::daemon::check_owned_by_us;
 use crate::log::pass_through;
+use crate::process::inherited_env;
 use crate::supervisor::backoff::Backoff;
 
 /// The daemon's environment variable holding the OAuth client secret, with
@@ -757,7 +757,7 @@ impl Tailscaled {
         what: &str,
         cause: &str,
     ) -> Duration {
-        let delay = backoff.delay(None, Duration::ZERO);
+        let delay = backoff.delay(Duration::ZERO);
         let message = format!("{what}: {cause}");
         if repeats.report(cause) {
             eprintln!(
@@ -781,7 +781,7 @@ impl Tailscaled {
                 },
                 Err(error) => format!("{error:#}"),
             };
-            let delay = backoff.delay(None, started.elapsed());
+            let delay = backoff.delay(started.elapsed());
             eprintln!(
                 "organismd: {exit}; starting it again in {}s",
                 delay.as_secs_f64()

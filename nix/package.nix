@@ -13,7 +13,6 @@
 }:
 let
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
-  celld = callPackage ./celld.nix { };
   workerd = callPackage ./workerd.nix { };
   src = lib.cleanSourceWith {
     src = ../.;
@@ -30,14 +29,12 @@ let
       || relative == "src"
       || lib.hasPrefix "src/" relative
       || relative == "tests"
-      || relative == "tests/fixtures"
-      || relative == "tests/fixtures/container-rules.json";
+      || relative == "tests/fixtures";
   };
   sourceInfo = {
     revision = sourceRevision;
     source = toString src;
     inherit (manifest.package) version;
-    celldVersion = celld.version;
     workerdVersion = workerd.version;
   };
 in
@@ -77,10 +74,10 @@ rustPlatform.buildRustPackage {
   '';
 
   passthru = {
-    inherit celld workerd sourceRevision sourceInfo;
+    inherit workerd sourceRevision sourceInfo;
   };
   meta = {
-    description = "Run several celld applications side by side on one host";
+    description = "Run several workerd applications side by side on one host";
     license = lib.licenses.mit;
     mainProgram = "organismctl";
     platforms = [ "x86_64-linux" ];

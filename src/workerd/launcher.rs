@@ -291,7 +291,7 @@ impl Instance {
                 Ok(())
             });
         }
-        crate::celld::supervise(&mut command, spec.sandbox);
+        crate::process::supervise(&mut command, spec.sandbox);
         if fence.is_cancelled() {
             bail!("organismd no longer holds the Bucket lease");
         }

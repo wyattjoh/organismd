@@ -492,7 +492,6 @@ pub(super) mod tests {
                 "bucket": "organism",
                 "endpoint": "https://acct.r2.cloudflarestorage.com",
                 "region": "auto",
-                "celld": { "version": "0.6.3" },
                 "budget": { "memoryMb": 4096 },
             }"#,
         )

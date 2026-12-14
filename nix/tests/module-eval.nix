@@ -55,13 +55,11 @@ let
 in
 assert !(evaluate { }).systemd.services ? organism;
 assert failures base == [ ];
-assert rejects "ltxRetentionSeconds" retention;
+assert rejects "celld is retired" retention;
 assert !(base.services.organism.settings.budget ? placementWeight);
 assert failures unenforced == [ ];
 assert !unenforced.systemd.services.organism.serviceConfig.Delegate;
 assert unenforced.systemd.services.organism.serviceConfig.ProtectControlGroups;
-assert
-  base.services.organism.settings.celld.version == base.services.organism.package.celld.version;
 assert base.services.organism.settings.limits.mode == "cgroup";
 assert base.systemd.services.organism.serviceConfig.User == "organism";
 assert lib.elem base.services.organism.package.workerd base.systemd.services.organism.path;
@@ -126,12 +124,6 @@ assert rejects "one credential source" (enabled {
   secretsIdentityFile = "/run/identity";
   secretsIdentityEncryptedFile = "/run/identity.enc";
 });
-assert rejects "celld.version" (enabled {
-  settings = {
-    bucket = "fixture";
-    celld.version = "wrong";
-  };
-});
 assert rejects "dataDir" (enabled {
   settings = {
     bucket = "fixture";
@@ -146,12 +138,6 @@ assert rejects "api.socket" (enabled {
 });
 assert rejects "runtime directory" (enabled {
   socketPath = "/tmp/wrong.sock";
-});
-assert rejects "runtime dependency" (enabled {
-  celldPackage = base.services.organism.celldPackage.overrideAttrs (_: {
-    version = "wrong";
-    __intentionallyOverridingVersion = true;
-  });
 });
 assert rejects "age identity" (enabled {
   settings = {

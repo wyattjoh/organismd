@@ -40,11 +40,6 @@ let
           description = "Optional TCP API listener; no firewall port is opened.";
         };
       };
-      celld.version = mkOption {
-        type = types.str;
-        default = cfg.celldPackage.version;
-        description = "Must match the selected celld dependency.";
-      };
       lease.ttlSeconds = mkOption {
         type = types.ints.positive;
         default = 30;
@@ -73,16 +68,11 @@ let
 in
 {
   options.services.organism = {
-    enable = mkEnableOption "organismd and its confined celld Nodes";
+    enable = mkEnableOption "organismd and its workerd Instances";
     package = mkOption {
       type = types.package;
       default = pkgs.callPackage ./package.nix { };
-      description = "organismctl with matching celld and workerd passthru dependencies.";
-    };
-    celldPackage = mkOption {
-      type = types.package;
-      default = cfg.package.celld;
-      description = "Explicit compatible runtime override; version must match package.celld.";
+      description = "organismctl with its matching workerd passthru dependency.";
     };
     user = mkOption {
       type = types.str;
@@ -147,7 +137,7 @@ in
     nodeDrainTimeoutMs = mkOption {
       type = types.ints.positive;
       default = 40000;
-      description = "celld shutdown bound in milliseconds; owns CELLD_SHUTDOWN_TOTAL_MS even over environment files.";
+      description = "Instance drain bound in milliseconds, used to size the systemd stop deadline.";
     };
     shutdownTimeoutSeconds = mkOption {
       type = types.ints.positive;
@@ -179,14 +169,6 @@ in
         message = "services.organism.socketPath must be directly inside its private runtime directory.";
       }
       {
-        assertion = cfg.settings.celld.version == cfg.celldPackage.version;
-        message = "services.organism.settings.celld.version must match celldPackage.version.";
-      }
-      {
-        assertion = cfg.celldPackage.version == (cfg.package.celld.version or null);
-        message = "services.organism runtime dependency must match package.celld.version.";
-      }
-      {
         assertion = cfg.secretsIdentityFile == null || cfg.secretsIdentityEncryptedFile == null;
         message = "services.organism age identity accepts only one credential source.";
       }
@@ -195,12 +177,8 @@ in
         message = "services.organism.settings.budget.placementWeight is retired.";
       }
       {
-        assertion = lib.all (key: !(builtins.hasAttr key cfg.settings.celld)) [
-          "idleEvictSeconds"
-          "maxResidentCells"
-          "ltxRetentionSeconds"
-        ];
-        message = "services.organism.settings.celld idleEvictSeconds, maxResidentCells and ltxRetentionSeconds are retired.";
+        assertion = !(cfg.settings ? celld);
+        message = "services.organism.settings.celld is retired.";
       }
       {
         assertion = !(cfg.settings.secrets or { }) ? identityFile;
@@ -222,12 +200,11 @@ in
     );
     environment.systemPackages = [ cfg.package ];
     systemd.services.organism = {
-      description = "Organism daemon and confined celld Nodes";
+      description = "Organism daemon and its workerd Instances";
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       path = [
-        cfg.celldPackage
         cfg.package.workerd
       ]
       ++ cfg.extraPackages;
@@ -255,9 +232,7 @@ in
         ) "${identityName}:${cfg.secretsIdentityEncryptedFile}";
         # Do not let a legacy environment file restore the obsolete transport.
         UnsetEnvironment = [ "ORGANISM_SECRETS_IDENTITY" ];
-        # env execs the daemon in place: foreground PID and signal semantics
-        # are unchanged, but EnvironmentFile cannot extend its drain silently.
-        ExecStart = "${pkgs.coreutils}/bin/env CELLD_SHUTDOWN_TOTAL_MS=${toString cfg.nodeDrainTimeoutMs} ${cfg.package}/bin/organismctl daemon --config ${rendered}";
+        ExecStart = "${cfg.package}/bin/organismctl daemon --config ${rendered}";
         KillMode = "mixed";
         # Includes managed-network drains even when they are enabled later.
         TimeoutStopSec = "${toString cfg.shutdownTimeoutSeconds}s";

@@ -15,7 +15,7 @@ The test exercises absent credentials, private Unix socket access, unauthenticat
 
 Lifecycle acceptance extends that same installed-service boundary:
 
-- A real one-second Worker request is accepted before stopping, finishes while the Node drains, and every observed Node/network child exits. This respects celld Preserve's roughly two-second HTTP grace; the full Node shutdown bound is not a long-request guarantee.
+- A real one-second Worker request is accepted before stopping, finishes while the Node drains, and every observed Node/network child exits. The full Node shutdown bound is not a long-request guarantee.
 - An unfinished API request body cannot keep shutdown open past the separate 60s API drain plus bounded child cleanup. A hostile environment-file Node timeout cannot override the module's explicit bound.
 - SIGKILL targets **only** the parent; the test checks actual Node and packaged tailscaled PIDs disappear, not merely that the parent exits. A live duplicate and a premature post-crash command both receive the specific Bucket-lease refusal. A nondefault 12s TTL yields a 19s automatic restart delay, after which the Registry restores and both confined Workers serve their recorded Deployments.
 - Workers receive their accepted native bindings, and Redacted Alchemy State reads back unchanged after clean stops, crashes and disable/re-enable. Disabling through a guest-only NixOS specialisation preserves every bucket object's key/content digest and the local state archive digest; the test never recreates its Apps for recovery.

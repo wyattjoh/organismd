@@ -491,10 +491,9 @@ mod tests {
         }
 
         fn backend(&self) -> Prefix {
-            let config = Config::parse(
-                r#"{ "bucket": "organism", "celld": { "version": "0.6.3" }, "budget": { "memoryMb": 4096 } }"#,
-            )
-            .unwrap();
+            let config =
+                Config::parse(r#"{ "bucket": "organism", "budget": { "memoryMb": 4096 } }"#)
+                    .unwrap();
             let admin = crate::config::Credentials {
                 access_key_id: "AKIAADMIN".into(),
                 secret_access_key: "admin-secret".into(),

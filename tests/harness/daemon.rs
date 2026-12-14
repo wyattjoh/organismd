@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::{CELLD_VERSION, Harness, TestBucket, signal, wait_until};
+use super::{Harness, TestBucket, signal, wait_until};
 
 const ORGANISMCTL: &str = env!("CARGO_BIN_EXE_organismctl");
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -24,7 +24,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The parts of the daemon config a test can vary.
 pub struct DaemonConfig {
-    pub celld_version: String,
     /// Override the host budget for tests of a specific budget boundary.
     pub budget_memory_mb: Option<u64>,
     /// Enable only in a test-owned delegated Linux cgroup.
@@ -49,25 +48,13 @@ pub struct DaemonConfig {
     pub secrets_identity_credential: bool,
     /// Further variables in organismd's own environment.
     pub env: Vec<(String, String)>,
-    /// The config's `containers` section; unset leaves it out.
-    pub containers: Option<Value>,
-    /// `celld.deployTimeoutSeconds`; unset keeps organismd's default.
-    pub deploy_timeout_seconds: Option<u64>,
     /// `rollTimeoutSeconds`; unset keeps organismd's default.
     pub roll_timeout_seconds: Option<u64>,
-    /// `celld.ltxRetentionSeconds`; unset leaves it out.
-    pub ltx_retention_seconds: Option<u64>,
-    /// `celld.idleEvictSeconds`; unset leaves it out.
-    pub idle_evict_seconds: Option<u64>,
-    /// `celld.maxResidentCells`; unset leaves it out.
-    pub max_resident_cells: Option<u64>,
-    /// `celld.maxRequestBodyBytes`; unset leaves it out.
-    pub max_request_body_bytes: Option<u64>,
     /// `limits.maxRequestBodyBytes`; unset leaves the workerd router's default.
     pub router_body_limit: Option<u64>,
     /// `operator.maxBodyBytes`; unset keeps the Operator default.
     pub operator_body_limit: Option<u64>,
-    /// `celld.portRange` as its first and last port; unset takes
+    /// `portRange` as its first and last port; unset takes
     /// [`super::daemon_port_range`], else organismd's default.
     pub port_range: Option<(u16, u16)>,
     /// Also append organismd's log lines to this file, for a process other
@@ -95,7 +82,6 @@ pub struct DaemonConfig {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            celld_version: CELLD_VERSION.to_string(),
             budget_memory_mb: None,
             limits_mode: None,
             request_timeout: None,
@@ -107,13 +93,7 @@ impl Default for DaemonConfig {
             secrets_identity: None,
             secrets_identity_credential: false,
             env: Vec::new(),
-            containers: None,
-            deploy_timeout_seconds: None,
             roll_timeout_seconds: None,
-            ltx_retention_seconds: None,
-            idle_evict_seconds: None,
-            max_resident_cells: None,
-            max_request_body_bytes: None,
             router_body_limit: None,
             operator_body_limit: None,
             port_range: None,
@@ -258,7 +238,6 @@ impl Harness {
             "region": self.store.region,
             "dataDir": config.data_dir.clone().unwrap_or_else(|| dir.join("data")),
             "api": api,
-            "celld": { "version": config.celld_version },
             "limits": { "mode": config.limits_mode.as_deref().unwrap_or("none") },
             "budget": { "memoryMb": config.budget_memory_mb.unwrap_or_else(Harness::memory_budget_mb) },
         });
@@ -281,26 +260,8 @@ impl Harness {
                 .and_then(|mut file| file.write_all(identity.as_bytes()))
                 .expect("write the secrets identity file");
         }
-        if let Some(containers) = &config.containers {
-            body["containers"] = containers.clone();
-        }
-        if let Some(timeout) = config.deploy_timeout_seconds {
-            body["celld"]["deployTimeoutSeconds"] = json!(timeout);
-        }
         if let Some(timeout) = config.roll_timeout_seconds {
             body["rollTimeoutSeconds"] = json!(timeout);
-        }
-        if let Some(seconds) = config.ltx_retention_seconds {
-            body["celld"]["ltxRetentionSeconds"] = json!(seconds);
-        }
-        if let Some(seconds) = config.idle_evict_seconds {
-            body["celld"]["idleEvictSeconds"] = json!(seconds);
-        }
-        if let Some(cells) = config.max_resident_cells {
-            body["celld"]["maxResidentCells"] = json!(cells);
-        }
-        if let Some(bytes) = config.max_request_body_bytes {
-            body["celld"]["maxRequestBodyBytes"] = json!(bytes);
         }
         if let Some(bytes) = config.router_body_limit {
             body["limits"]["maxRequestBodyBytes"] = json!(bytes);
@@ -309,7 +270,7 @@ impl Harness {
             body["operator"]["maxBodyBytes"] = json!(bytes);
         }
         if let Some((first, last)) = config.port_range.or_else(super::daemon_port_range) {
-            body["celld"]["portRange"] = json!({ "first": first, "last": last });
+            body["portRange"] = json!({ "first": first, "last": last });
         }
         if let Some(ttl) = config.lease_ttl_seconds {
             body["lease"] = json!({ "ttlSeconds": ttl });
@@ -476,7 +437,7 @@ impl Daemon {
         wait_until("organismd to restore its Apps", READY_TIMEOUT, || {
             self.logs()
                 .lines()
-                .any(|line| line.starts_with("organismd: celld ") && line.contains(" on bucket "))
+                .any(|line| line.starts_with("organismd: workerd ") && line.contains(" on bucket "))
                 .then_some(())
         })
     }

@@ -248,7 +248,7 @@ impl Supervisor {
             app_credentials.session_token.as_deref(),
         )
         .map_err(Error::Internal)?;
-        let (endpoint, region) = self.celld.storage_location();
+        let (endpoint, region) = self.storage.storage_location();
         let fleet = self.fleet_bucket(app);
         let bucket = format!("s3://{fleet}");
         let (store_bucket, _) = fleet.split_once('/').expect("Fleet has an App Prefix");
@@ -394,17 +394,16 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::CandidateClasses;
-    use std::path::PathBuf;
     use std::sync::Arc;
 
     use serde_json::json;
 
     use crate::artifact::{Artifact, assets};
     use crate::bucket::Bucket;
-    use crate::celld::Celld;
     use crate::config::{Config, Credentials};
     use crate::registry::{Deployed, Record, Registry};
     use crate::storage::AppCredentials;
+    use crate::storage::StorageAccess;
     use crate::supervisor::{Entry, Supervisor, bindable};
 
     fn fixture(
@@ -418,7 +417,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::parse(
-            r#"{"bucket":"test-candidate","endpoint":"http://127.0.0.1:1","celld":{"version":"test"},"budget":{"memoryMb":2048}}"#,
+            r#"{"bucket":"test-candidate","endpoint":"http://127.0.0.1:1","budget":{"memoryMb":2048}}"#,
         )
         .unwrap();
         config.data_dir = dir.path().join("data");
@@ -436,12 +435,10 @@ mod tests {
         };
         let bucket = Bucket::new(&config, &credentials).unwrap();
         let supervisor = Supervisor::new(
-            Celld::new(
+            StorageAccess::new(
                 &config,
-                PathBuf::from("celld"),
                 Arc::new(AppCredentials::new(&config, &credentials, None).unwrap()),
-            )
-            .unwrap(),
+            ),
             bucket.clone(),
             config.bucket,
             config.data_dir,

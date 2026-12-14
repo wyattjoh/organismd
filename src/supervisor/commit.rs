@@ -519,7 +519,6 @@ impl Supervisor {
         let mut artifacts = Vec::with_capacity(commit.workers.len());
         for worker in &commit.workers {
             let artifact = self.load_artifact(&worker.artifact).await?;
-            self.check_container_memory(name, &artifact)?;
             artifacts.push(match alias {
                 Some(script) => artifact.retarget_services(script, name),
                 None => artifact,

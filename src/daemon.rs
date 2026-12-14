@@ -17,7 +17,6 @@ use tokio::sync::watch;
 use crate::access::ApiTokens;
 use crate::api;
 use crate::bucket::Bucket;
-use crate::celld::{self, Celld};
 use crate::config::{self, Config, Credentials, LimitsMode, SandboxMode};
 use crate::lease::Lease;
 use crate::public::{self, Public};
@@ -25,7 +24,7 @@ use crate::registry::Registry;
 use crate::sandbox::{self, Sandbox, SandboxView};
 use crate::secrets;
 use crate::state::Stacks;
-use crate::storage::{self, AppCredentials};
+use crate::storage::{self, AppCredentials, StorageAccess};
 use crate::supervisor::Supervisor;
 use crate::tailscale::{self, Tailscaled};
 use crate::workerd;
@@ -39,8 +38,8 @@ const API_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     // Before any credential is read: a non-dumpable organismd writes no core
     // dump, and another process of its user can neither ptrace it nor read
-    // its memory or environment through /proc. celld processes exec, which
-    // restores their own dumpability. macOS has no equivalent.
+    // its memory or environment through /proc. children exec, which
+    // restore their own dumpability. macOS has no equivalent.
     // SAFETY: PR_SET_DUMPABLE only changes a flag of this process.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -50,7 +49,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     }
     let config = Config::load(config_path)?;
     secrets::refuse_identity_env()?;
-    let celld_path = celld::locate()?;
+    let workerd_path = workerd::locate()?;
     let cgroup_parent = match config.limits.mode {
         LimitsMode::Cgroup => Some(workerd::cgroup::delegated_parent().context(
             "limits.mode is cgroup; delegate a cgroup v2 memory subtree or set limits.mode to none",
@@ -58,24 +57,9 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         LimitsMode::None => None,
     };
     let sandbox = match config.sandbox.mode {
-        SandboxMode::Landlock => Some(check_sandbox(&config, &celld_path)?),
+        SandboxMode::Landlock => Some(check_sandbox(&config, &workerd_path)?),
         SandboxMode::None => None,
     };
-    // Under the sandbox, `celld version` runs confined as a Node is, so a
-    // host where celld can't run there refuses to start. workerd's runtime
-    // version is checked separately against the package pin below.
-    let check_dir = config.data_dir.join("sandbox-check");
-    let ruleset = match &sandbox {
-        Some((sandbox, _)) => Some(sandbox.prepare().await?.for_node(
-            "",
-            &check_dir,
-            config.celld.port_range.first,
-        )?),
-        None => None,
-    };
-    let checked = celld::check_version(&celld_path, &config.celld.version, ruleset).await;
-    let _ = std::fs::remove_dir_all(&check_dir);
-    checked?;
     workerd::check_version()?;
     let sandbox_view = SandboxView {
         mode: config.sandbox.mode,
@@ -146,10 +130,11 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let renewal = lease.spawn_renewal();
     // Issued credentials are kept under the lease in the App's secrets namespace.
     let app_credentials = Arc::new(app_credentials.stored_in(bucket.clone().fenced(lease.fence())));
-    let celld = Celld::new(&config, celld_path, app_credentials.clone())?;
+    let storage = StorageAccess::new(&config, app_credentials.clone());
     let checked = Checked {
         cgroup_parent,
-        celld,
+        storage,
+        workerd_path,
         credentials: app_credentials,
         sandbox: sandbox_view,
         tailscaled,
@@ -173,8 +158,10 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
 /// What [`run`] checked and built before it took the Bucket lease.
 struct Checked {
     cgroup_parent: Option<PathBuf>,
-    celld: Celld,
-    /// The same as `celld`'s, for the startup check.
+    storage: StorageAccess,
+    /// The resolved workerd executable the sandbox grants.
+    workerd_path: PathBuf,
+    /// The same as `storage`'s, for the startup check.
     credentials: Arc<AppCredentials>,
     sandbox: SandboxView,
     tailscaled: Option<Arc<Tailscaled>>,
@@ -195,7 +182,8 @@ async fn serve(
 ) -> anyhow::Result<()> {
     let Checked {
         cgroup_parent,
-        celld,
+        storage,
+        workerd_path,
         credentials,
         sandbox: sandbox_view,
         tailscaled,
@@ -233,13 +221,13 @@ async fn serve(
     let sandbox = match sandbox_view.mode {
         SandboxMode::Landlock => Some(Sandbox::new(sandbox::Settings {
             api_port: api_address.map(|address| address.port()),
-            ..sandbox_settings(config, celld.program())
+            ..sandbox_settings(config, &workerd_path)
         })?),
         SandboxMode::None => None,
     };
     let supervisor = Arc::new(
         Supervisor::new(
-            celld,
+            storage,
             bucket,
             config.bucket.clone(),
             config.data_dir.clone(),
@@ -249,7 +237,7 @@ async fn serve(
         )
         .with_organism_id(config.organism_id())
         .with_cgroup_parent(cgroup_parent)
-        .with_port_range(config.celld.port_range)
+        .with_port_range(config.port_range)
         .with_reserved_ports(reserved)
         .with_native_api(api_address, config.sandbox.api_apps.clone())
         .with_sandbox(sandbox, sandbox_view)
@@ -259,7 +247,6 @@ async fn serve(
             config.operator.max_body_bytes,
         )
         .with_max_request_body_bytes(config.limits.max_request_body_bytes)
-        .with_max_celld_request_body_bytes(config.celld.max_request_body_bytes)
         .with_tailscale(tailscaled.clone())
         .with_public(public.clone())
         .with_state_reseal(stacks.resealing()),
@@ -361,13 +348,12 @@ async fn serve(
             }
         });
         println!(
-            "organismd: celld {} on bucket {}, API on {}",
-            config.celld.version,
+            "organismd: workerd {} on bucket {}, API on {}",
+            workerd::VERSION,
             config.bucket,
             config.api.socket.display()
         );
         supervisor.spawn_workerd_secret_reconciliation();
-        let health_checks = supervisor.spawn_health_checks();
         // A shutdown request or fence stops both API listeners and the
         // operator commands already running through them.
         let stopping_api = stopping.clone();
@@ -408,7 +394,6 @@ async fn serve(
             }
             () = abandon => Ok(()),
         };
-        health_checks.abort();
         resealing.abort();
         served
     }
@@ -417,7 +402,7 @@ async fn serve(
     if !fence.is_cancelled() {
         // Every service stays advertised and served until the Nodes have
         // stopped, so their clients receive the responses to the requests
-        // they finish, while celld turns new ones away with a 503.
+        // they finish, while workerd turns new ones away with a 503.
         println!("organismd: stopping every Node");
         // A drain that outlasts the lease becomes a kill.
         tokio::select! {
@@ -451,17 +436,17 @@ async fn serve(
 
 /// What every Node's sandbox is built from, with the configured listener
 /// ports; [`serve`] replaces them with the bound ones.
-fn sandbox_settings(config: &Config, celld: &Path) -> sandbox::Settings {
+fn sandbox_settings(config: &Config, workerd: &Path) -> sandbox::Settings {
     let fixed = |address: Option<std::net::SocketAddr>| {
         address
             .map(|address| address.port())
             .filter(|port| *port != 0)
     };
     sandbox::Settings {
-        port_range: config.celld.port_range,
+        port_range: config.port_range,
         api_port: fixed(config.api.listen),
         s3_port: config.loopback_endpoint_port(),
-        celld: celld.to_path_buf(),
+        workerd: workerd.to_path_buf(),
         data_dir: config.data_dir.clone(),
         read_paths: config.sandbox.read_paths.clone(),
         api_apps: config.sandbox.api_apps.clone(),
@@ -469,18 +454,18 @@ fn sandbox_settings(config: &Config, celld: &Path) -> sandbox::Settings {
 }
 
 /// Refuses to start a sandbox this host can't keep: no Landlock ABI 9, a
-/// `celld.portRange` the kernel hands out as source ports, a grant that
+/// `portRange` the kernel hands out as source ports, a grant that
 /// holds `dataDir` or one of organismd's credentials. Returns the sandbox
 /// as configured and the kernel's ABI.
-fn check_sandbox(config: &Config, celld: &Path) -> anyhow::Result<(Sandbox, u32)> {
+fn check_sandbox(config: &Config, workerd: &Path) -> anyhow::Result<(Sandbox, u32)> {
     let abi = sandbox::check_abi()?;
-    sandbox::check_ephemeral(config.celld.port_range)?;
+    sandbox::check_ephemeral(config.port_range)?;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&config.data_dir)
         .with_context(|| format!("create dataDir {}", config.data_dir.display()))?;
-    let sandbox = Sandbox::new(sandbox_settings(config, celld))?;
+    let sandbox = Sandbox::new(sandbox_settings(config, workerd))?;
     let identity = config.secrets.as_ref().and_then(secrets::identity_file);
     let token = config
         .public

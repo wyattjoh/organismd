@@ -747,36 +747,3 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
         assert_eq!(process_env(pid, key), None, "{key} reached the Node");
     }
 }
-
-#[test]
-fn the_daemon_refuses_retired_celld_defaults() {
-    let harness = Harness::start();
-    let bucket = harness.bucket();
-    for (name, config) in [
-        (
-            "ltxRetentionSeconds",
-            DaemonConfig {
-                ltx_retention_seconds: Some(86400),
-                ..DaemonConfig::default()
-            },
-        ),
-        (
-            "idleEvictSeconds",
-            DaemonConfig {
-                idle_evict_seconds: Some(600),
-                ..DaemonConfig::default()
-            },
-        ),
-        (
-            "maxResidentCells",
-            DaemonConfig {
-                max_resident_cells: Some(1000),
-                ..DaemonConfig::default()
-            },
-        ),
-    ] {
-        let output = harness.daemon_refusal(&bucket, config);
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success() && error.contains(name), "{error}");
-    }
-}

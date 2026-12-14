@@ -391,7 +391,7 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(axum::serve(listener, router).into_future());
         let config = crate::config::Config::parse(&format!(
-            r#"{{ "bucket": "organism", "endpoint": "{endpoint}", "celld": {{ "version": "0.6.3" }}, "budget": {{ "memoryMb": 4096 }} }}"#
+            r#"{{ "bucket": "organism", "endpoint": "{endpoint}", "budget": {{ "memoryMb": 4096 }} }}"#
         ))
         .unwrap();
         (Prefix::new(&config, Weed::admin()).unwrap(), requests)
@@ -613,7 +613,7 @@ mod tests {
         };
         let weed = Weed::start(&binary).await;
         let config = crate::config::Config::parse(&format!(
-            r#"{{ "bucket": "organism", "endpoint": "{}", "celld": {{ "version": "0.6.3" }}, "budget": {{ "memoryMb": 4096 }} }}"#,
+            r#"{{ "bucket": "organism", "endpoint": "{}", "budget": {{ "memoryMb": 4096 }} }}"#,
             weed.endpoint
         ))
         .unwrap();

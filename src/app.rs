@@ -5,8 +5,6 @@ use std::collections::BTreeMap;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::celld;
-
 /// celld's script-name limit; the App name doubles as its Prefix and its
 /// anchor Worker's script name.
 const MAX_NAME_BYTES: usize = 63;
@@ -356,10 +354,8 @@ fn validate_env(key: &str, value: &str) -> Result<(), String> {
 
 /// Why an App may not set an `env` key.
 enum Refused {
-    /// organism sets or withholds it ([`celld::controlled_env`]).
+    /// organism sets or withholds it ([`controlled_env`]).
     Controlled,
-    /// A celld setting removed in that release ([`celld::removed_env`]).
-    Removed(&'static str),
 }
 
 impl Refused {
@@ -369,9 +365,6 @@ impl Refused {
             Self::Controlled => {
                 format!("env: {key} is controlled by organism and can't be set per App")
             }
-            Self::Removed(release) => format!(
-                "env: {key} was removed in celld {release}, and celld refuses to start a Node that sets it; remove it from the App's env"
-            ),
         }
     }
 
@@ -379,13 +372,17 @@ impl Refused {
     fn warning(&self, app: &str, key: &str) -> String {
         match self {
             Self::Controlled => format!(
-                "App {app} env sets {key} (controlled by organism; its Node never gets the App's value)"
-            ),
-            Self::Removed(release) => format!(
-                "App {app} env sets {key} (removed in celld {release}); its Node won't start until a PATCH removes it"
+                "App {app} env sets {key} (controlled by organism; its Instance never gets the App's value)"
             ),
         }
     }
+}
+
+/// Whether organism controls the environment variable `key`, so an App may
+/// not set it: its storage, every `AWS_` setting, which carries the bucket
+/// credentials.
+pub fn controlled_env(key: &str) -> bool {
+    key.starts_with("AWS_")
 }
 
 /// Logs the warnings [`App::restored`] or [`Patch::applied`] returns.
@@ -397,10 +394,7 @@ pub fn log_warnings(warnings: &[String]) {
 
 /// Why an App may not set `key`, if it may not.
 fn refused_env(key: &str) -> Option<Refused> {
-    if celld::controlled_env(key) {
-        return Some(Refused::Controlled);
-    }
-    celld::removed_env(key).map(Refused::Removed)
+    controlled_env(key).then_some(Refused::Controlled)
 }
 
 #[cfg(test)]
@@ -441,20 +435,7 @@ mod tests {
 
     #[test]
     fn refuses_env_keys_organism_controls() {
-        for key in [
-            "CELLD_BUCKET",
-            "CELLD_MAX_RSS_MB",
-            "CELLD_PLACEMENT_WEIGHT",
-            "CELLD_WATCH",
-            "CELLD_NODE",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_PROFILE",
-            "DOCKER_HOST",
-            "CELLD_CONTAINER_RUNTIME",
-            "CELLD_CONTAINER_DNS",
-            "",
-            "A=B",
-        ] {
+        for key in ["AWS_SECRET_ACCESS_KEY", "AWS_PROFILE", "", "A=B"] {
             let app = App {
                 env: BTreeMap::from([(key.to_string(), "1".to_string())]),
                 ..app("shop")
@@ -473,41 +454,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_env_keys_celld_removed_naming_the_release() {
-        for (key, value) in [
-            ("CELLD_OUTPUT_GATE", "1"),
-            ("CELLD_SHUTDOWN_DRAIN_MS", "25000"),
-            ("CELLD_WORKER_LOADER", ""),
-            ("CELLD_VAR_GREETING", "hello"),
-            ("CELLD_VAR_", "x"),
-        ] {
-            let app = App {
-                env: BTreeMap::from([(key.to_string(), value.to_string())]),
-                ..app("shop")
-            };
-            let error = app.validated().unwrap_err();
-            assert!(error.starts_with(&format!("env: {key} ")), "{key}: {error}");
-            assert!(error.contains("celld 0.5.0"), "{key}: {error}");
-            assert!(!error.contains('\n'), "{key}: {error}");
-        }
-        // Names that merely share a stem with a removed one are celld's own.
-        let app = App {
-            env: BTreeMap::from([
-                ("CELLD_VARS".to_string(), "1".to_string()),
-                ("CELLD_OUTPUT_GATES".to_string(), "1".to_string()),
-                ("CELLD_OTEL".to_string(), "1".to_string()),
-            ]),
-            ..app("shop")
-        };
-        assert!(app.validated().is_ok());
-    }
-
-    #[test]
     fn a_restored_app_keeps_refused_env_keys_with_a_warning_each() {
         let stored = App {
             env: BTreeMap::from([
-                ("CELLD_DURABILITY".to_string(), "fleet".to_string()),
-                ("CELLD_VAR_GREETING".to_string(), "hi".to_string()),
+                ("AWS_PROFILE".to_string(), "fleet".to_string()),
+                ("AWS_REGION".to_string(), "hi".to_string()),
                 ("STAGE".to_string(), "one".to_string()),
             ]),
             ..app("shop")
@@ -517,8 +468,8 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "App shop env sets CELLD_DURABILITY (controlled by organism; its Node never gets the App's value)",
-                "App shop env sets CELLD_VAR_GREETING (removed in celld 0.5.0); its Node won't start until a PATCH removes it",
+                "App shop env sets AWS_PROFILE (controlled by organism; its Instance never gets the App's value)",
+                "App shop env sets AWS_REGION (controlled by organism; its Instance never gets the App's value)",
             ]
         );
         assert!(stored.validated().is_err());
@@ -534,8 +485,8 @@ mod tests {
     fn a_change_refuses_a_refused_env_key_only_when_its_own_env_names_it() {
         let stored = App {
             env: BTreeMap::from([
-                ("CELLD_DURABILITY".to_string(), "fleet".to_string()),
-                ("CELLD_VAR_GREETING".to_string(), "hi".to_string()),
+                ("AWS_PROFILE".to_string(), "fleet".to_string()),
+                ("AWS_REGION".to_string(), "hi".to_string()),
             ]),
             ..app("shop")
         };
@@ -548,8 +499,8 @@ mod tests {
         assert_eq!(warnings, stored.clone().restored().unwrap().1);
         // One whose `env` names a refused key is refused.
         for env in [
-            r#"{ "env": { "CELLD_DURABILITY": "fleet" } }"#,
-            r#"{ "env": { "CELLD_VAR_GREETING": "hi", "STAGE": "two" } }"#,
+            r#"{ "env": { "AWS_PROFILE": "fleet" } }"#,
+            r#"{ "env": { "AWS_REGION": "hi", "STAGE": "two" } }"#,
         ] {
             let patch: Patch = serde_json::from_str(env).unwrap();
             assert!(patch.applied(&stored).is_err(), "{env}");

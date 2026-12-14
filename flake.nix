@@ -22,7 +22,7 @@
       nixosTests.${system}.organism = import ./nix/tests/service-vm.nix { inherit pkgs; };
       packages.${system} = {
         inherit organismctl;
-        inherit (organismctl) celld workerd;
+        inherit (organismctl) workerd;
         default = organismctl;
       };
       apps.${system} = {

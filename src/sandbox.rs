@@ -1,13 +1,13 @@
-//! Confining each celld Node child to what it needs, with Linux Landlock.
+//! Confining each workerd Instance child to what it needs, with Linux Landlock.
 //!
 //! A Node keeps organismd's uid, so its Landlock domain is all that keeps a
 //! compromised Worker from organismd's state (other Apps' data directories,
 //! tailscaled's state, the API socket) and from other Apps' Node ports and
 //! the TCP API port. The ruleset handles every filesystem right, TCP bind
 //! and connect, and the signal and abstract UNIX socket scopes, and allows
-//! only what [`Sandbox`] grants: connecting to any port but `celld.portRange`
+//! only what [`Sandbox`] grants: connecting to any port but `portRange`
 //! and the API's, binding its own slot's ports and connecting to the other
-//! slot's operator port, its data directory, celld and the libraries and
+//! slot's operator port, its data directory, workerd and the libraries and
 //! host files it reads.
 //!
 //! What to allow is planned by pure functions ([`connect_ports`],
@@ -87,10 +87,10 @@ const ETC_READ: &[&str] = &[
     "/etc/ca-certificates",
 ];
 
-/// The TLS certificate locations among [`crate::celld::INHERITED_ENV`].
+/// The TLS certificate locations among [`crate::workerd::INHERITED_ENV`].
 const TLS_ENV: &[&str] = &["SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE"];
 
-/// What celld, its allocator and V8 read about the machine. celld finds its
+/// What workerd, its allocator and V8 read about the machine. workerd finds its
 /// cgroup's limits through `/proc/self`, which the child allows itself.
 const HOST_READ: &[&str] = &[
     "/proc/meminfo",
@@ -125,15 +125,15 @@ pub struct SandboxView {
 /// What the sandbox is built from, all fixed for the daemon's life.
 #[derive(Debug, Clone)]
 pub struct Settings {
-    /// `celld.portRange`: every Node's ports, denied to all but their own.
+    /// `portRange`: every Instance's ports, denied to all but their own.
     pub port_range: PortRange,
     /// The TCP API's port, when `api.listen` is set.
     pub api_port: Option<u16>,
     /// The bucket endpoint's port when the endpoint is on loopback; allowed
     /// even inside the denied ports.
     pub s3_port: Option<u16>,
-    /// celld's absolute path; symlinks are resolved.
-    pub celld: PathBuf,
+    /// workerd's absolute path; symlinks are resolved.
+    pub workerd: PathBuf,
     /// organismd's `dataDir`, which no base grant may hold.
     pub data_dir: PathBuf,
     /// `sandbox.readPaths`: more paths every Node may read.
@@ -183,14 +183,16 @@ impl Sandbox {
     /// is the preflight; it makes no Landlock syscall.
     pub fn new(settings: Settings) -> anyhow::Result<Self> {
         let connect = connect_ports(settings.port_range, settings.api_port, settings.s3_port)?;
-        let celld = settings
-            .celld
-            .canonicalize()
-            .with_context(|| format!("sandbox: resolving celld at {}", settings.celld.display()))?;
+        let workerd = settings.workerd.canonicalize().with_context(|| {
+            format!(
+                "sandbox: resolving workerd at {}",
+                settings.workerd.display()
+            )
+        })?;
         let data_dir = settings.data_dir.canonicalize().with_context(|| {
             format!("sandbox: resolving dataDir {}", settings.data_dir.display())
         })?;
-        let paths = path_plan(&celld, &settings.read_paths, |key| std::env::var_os(key));
+        let paths = path_plan(&workerd, &settings.read_paths, |key| std::env::var_os(key));
         check_data_dir(&data_dir, &resolve(&paths)?)?;
         Ok(Self(Arc::new(Plan {
             port_range: settings.port_range,
@@ -301,27 +303,6 @@ impl BaseRuleset {
         Ok(self.ruleset)
     }
 
-    /// Adds the rules of App `app`'s celld Node with data directory `node_dir` and
-    /// public port `public`: its directory (creating it and its `tmp/` if
-    /// absent), binding its own slot's ports and connecting to the other
-    /// slot's operator port ([`node_ports`]), and connecting to the TCP API
-    /// when `sandbox.apiApps` names
-    /// the App. The child still adds `/proc/self` and restricts itself.
-    pub fn for_node(self, app: &str, node_dir: &Path, public: u16) -> anyhow::Result<Ruleset> {
-        let ports = node_ports(self.plan.port_range, public)?;
-        let tmp = node_dir.join("tmp");
-        std::fs::create_dir_all(&tmp)
-            .with_context(|| format!("sandbox: creating {}", tmp.display()))?;
-        allow(&self.ruleset, &Grant::new(node_dir, NODE_DIR))?;
-        for (port, access) in ports {
-            self.ruleset
-                .add_net_port(port, access)
-                .with_context(|| format!("sandbox: allowing port {port}"))?;
-        }
-        self.allow_api_port(app)?;
-        Ok(self.ruleset)
-    }
-
     fn allow_api_port(&self, app: &str) -> anyhow::Result<()> {
         if let Some(port) = self.plan.api_port
             && self.plan.api_apps.iter().any(|name| name == app)
@@ -343,14 +324,14 @@ impl BaseRuleset {
 )]
 pub fn workerd_cluster_ports(range: PortRange, cluster: u16) -> anyhow::Result<(u16, u16)> {
     let block = range.block_of(cluster).ok_or_else(|| {
-        anyhow::anyhow!("sandbox: {cluster} is not a cluster port in celld.portRange ({range})")
+        anyhow::anyhow!("sandbox: {cluster} is not a cluster port in portRange ({range})")
     })?;
     if cluster == block + 1 {
         Ok((cluster, block + 3))
     } else if cluster == block + 3 {
         Ok((cluster, block + 1))
     } else {
-        bail!("sandbox: {cluster} is not a slot's second port in celld.portRange ({range})")
+        bail!("sandbox: {cluster} is not a slot's second port in portRange ({range})")
     }
 }
 
@@ -405,49 +386,18 @@ pub fn connect_ports(
         .collect())
 }
 
-/// The rules for the Node on public port `public`, in port order: binding
-/// its own slot's public and operator ports, and connecting only to the
-/// other slot's operator port, where celld 0.6.3 peers with a Roll's other
-/// Node (organismd passes no `--advertise`). It may connect to neither of
-/// its own ports, whose operator routes check no credentials, nor to the
-/// other slot's public port. `public` must be a slot's public port (`b` or
-/// `b + 2`) in a whole block of `range`.
-pub fn node_ports(range: PortRange, public: u16) -> anyhow::Result<[(u16, u64); 3]> {
-    let invalid = || {
-        anyhow::anyhow!(
-            "sandbox: {public} is not a Node's public port in celld.portRange ({range}): each App's block is 4 aligned ports from {}, with public ports at its first and third",
-            range.first
-        )
-    };
-    let block = range.block_of(public).ok_or_else(invalid)?;
-    let offset = public - block;
-    if !offset.is_multiple_of(2) {
-        return Err(invalid());
-    }
-    let own = [
-        (public, ACCESS_NET_BIND_TCP),
-        (public + 1, ACCESS_NET_BIND_TCP),
-    ];
-    let other_operator = (block + (offset ^ 2) + 1, ACCESS_NET_CONNECT_TCP);
-    Ok(if offset == 0 {
-        [own[0], own[1], other_operator]
-    } else {
-        [other_operator, own[0], own[1]]
-    })
-}
-
-/// The paths every Node may reach, before symlinks are resolved: celld
+/// The paths every Node may reach, before symlinks are resolved: workerd
 /// (whose path must be resolved) and its libraries, host files for name
-/// resolution and TLS (with the certificates `env` names), what celld reads
+/// resolution and TLS (with the certificates `env` names), what workerd reads
 /// about the machine, the resolver sockets, and `read_paths`.
 pub fn path_plan(
-    celld: &Path,
+    program: &Path,
     read_paths: &[PathBuf],
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<Grant> {
-    let mut plan = vec![Grant::new(celld, READ_EXEC)];
+    let mut plan = vec![Grant::new(program, READ_EXEC)];
     // The system's programs and libraries, which every user reads anyway:
-    // a Nix-built celld links against the store, another celld (or a
+    // a Nix-built workerd links against the store, another workerd (or a
     // wrapper script that execs one) against the rest. Missing ones are
     // skipped.
     plan.extend(LIBRARIES.iter().map(|path| Grant::new(path, READ_EXEC)));
@@ -543,7 +493,7 @@ pub fn check_ephemeral(range: PortRange) -> anyhow::Result<()> {
     };
     if range.first <= last && first <= range.last {
         bail!(
-            "celld.portRange {range} overlaps the kernel's ephemeral ports {first}-{last} (net.ipv4.ip_local_port_range); move the range below {first}"
+            "portRange {range} overlaps the kernel's ephemeral ports {first}-{last} (net.ipv4.ip_local_port_range); move the range below {first}"
         );
     }
     Ok(())
@@ -616,26 +566,6 @@ mod tests {
     }
 
     #[test]
-    fn a_node_binds_its_slot_and_connects_only_to_the_other_operator_port() {
-        const BIND: u64 = ACCESS_NET_BIND_TCP;
-        const CONNECT: u64 = ACCESS_NET_CONNECT_TCP;
-        // Slot A: neither its own ports nor slot B's public port.
-        assert_eq!(
-            node_ports(RANGE, 20004).unwrap(),
-            [(20004, BIND), (20005, BIND), (20007, CONNECT)]
-        );
-        // Slot B: likewise, mirrored.
-        assert_eq!(
-            node_ports(RANGE, 20006).unwrap(),
-            [(20005, CONNECT), (20006, BIND), (20007, BIND)]
-        );
-        assert_eq!(
-            node_ports(RANGE, 20000).unwrap(),
-            [(20000, BIND), (20001, BIND), (20003, CONNECT)]
-        );
-    }
-
-    #[test]
     fn workerd_binds_its_slot_cluster_port_and_connects_to_peer_cluster_port() {
         assert_eq!(workerd_cluster_ports(RANGE, 20001).unwrap(), (20001, 20003));
         assert_eq!(workerd_cluster_ports(RANGE, 20003).unwrap(), (20003, 20001));
@@ -644,31 +574,14 @@ mod tests {
         assert!(workerd_cluster_ports(RANGE, 20008).is_err());
     }
 
-    #[test]
-    fn a_node_port_must_be_a_slot_in_a_whole_block() {
-        // Operator ports, ports out of the range, and the partial block
-        // past the last whole one (20008-20009).
-        for public in [20001, 20003, 20005, 19998, 20010, 20008] {
-            assert!(node_ports(RANGE, public).is_err(), "{public}");
-        }
-        let top = PortRange {
-            first: 65532,
-            last: u16::MAX,
-        };
-        assert_eq!(
-            node_ports(top, 65534).unwrap()[2],
-            (u16::MAX, ACCESS_NET_BIND_TCP)
-        );
-    }
-
     fn paths(plan: &[Grant]) -> Vec<&Path> {
         plan.iter().map(|grant| grant.path.as_path()).collect()
     }
 
     #[test]
-    fn celld_runs_with_the_systems_programs_and_libraries() {
-        let plan = path_plan(Path::new("/opt/celld/bin/celld"), &[], |_| None);
-        assert_eq!(plan[0], Grant::new("/opt/celld/bin/celld", READ_EXEC));
+    fn workerd_runs_with_the_systems_programs_and_libraries() {
+        let plan = path_plan(Path::new("/opt/workerd/bin/workerd"), &[], |_| None);
+        assert_eq!(plan[0], Grant::new("/opt/workerd/bin/workerd", READ_EXEC));
         for path in ["/nix/store", "/usr", "/lib", "/lib64", "/bin"] {
             assert!(plan.contains(&Grant::new(path, READ_EXEC)), "{path}");
         }
@@ -678,7 +591,7 @@ mod tests {
     #[test]
     fn the_plan_reads_host_files_tls_paths_and_read_paths() {
         let plan = path_plan(
-            Path::new("/usr/bin/celld"),
+            Path::new("/usr/bin/workerd"),
             &[PathBuf::from("/srv/shared")],
             |key| (key == "SSL_CERT_FILE").then(|| "/opt/certs.pem".into()),
         );
@@ -696,7 +609,7 @@ mod tests {
             "/dev/null",
             ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE
         )));
-        // Nothing but celld and its libraries executes.
+        // Nothing but workerd and its libraries executes.
         let executable: Vec<_> = plan
             .iter()
             .filter(|grant| grant.access & ACCESS_FS_EXECUTE != 0)
@@ -750,14 +663,14 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
         std::fs::create_dir(&data_dir).unwrap();
-        let celld = dir.path().join("celld");
-        std::fs::write(&celld, "").unwrap();
+        let workerd = dir.path().join("workerd");
+        std::fs::write(&workerd, "").unwrap();
         let settings = |read_paths| Settings {
             port_range: RANGE,
             api_port: None,
 
             s3_port: None,
-            celld: celld.clone(),
+            workerd: workerd.clone(),
             data_dir: data_dir.clone(),
             read_paths,
             api_apps: vec![],
@@ -771,15 +684,15 @@ mod tests {
     #[tokio::test]
     async fn preparing_is_unsupported_off_linux() {
         let dir = tempfile::TempDir::new().unwrap();
-        let celld = dir.path().join("celld");
-        std::fs::write(&celld, "").unwrap();
+        let workerd = dir.path().join("workerd");
+        std::fs::write(&workerd, "").unwrap();
         let data_dir = tempfile::TempDir::new().unwrap();
         let sandbox = Sandbox::new(Settings {
             port_range: RANGE,
             api_port: None,
 
             s3_port: None,
-            celld,
+            workerd,
             data_dir: data_dir.path().to_path_buf(),
             read_paths: vec![],
             api_apps: vec![],
@@ -930,192 +843,5 @@ mod linux_tests {
                 last: first + 7,
             })
             .expect("8 free ports")
-    }
-
-    #[tokio::test]
-    async fn a_node_reaches_only_the_other_operator_port_and_its_directory() {
-        if !has_landlock("a_node_reaches_only_the_other_operator_port_and_its_directory") {
-            return;
-        }
-        let range = free_range();
-        let listen = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
-        let port = |listener: &TcpListener| listener.local_addr().unwrap().port();
-        let listeners = [
-            listen(range.first + 1),
-            listen(range.first + 2),
-            listen(range.first + 3),
-            listen(range.first + 4),
-            listen(0),
-            listen(0),
-        ];
-        let [
-            own_operator,
-            other_public,
-            other_operator,
-            other_block,
-            api,
-            external,
-        ] = listeners.each_ref().map(port);
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let data_dir = dir.path().join("data");
-        let node_dir = data_dir.join("apps/a/nodes/0");
-        let other_dir = data_dir.join("apps/b/nodes/0");
-        std::fs::create_dir_all(&node_dir).unwrap();
-        std::fs::create_dir_all(&other_dir).unwrap();
-        std::fs::write(other_dir.join("secret"), "another App's").unwrap();
-
-        let sandbox = Sandbox::new(Settings {
-            port_range: range,
-            api_port: Some(api),
-
-            s3_port: None,
-            celld: std::env::current_exe().unwrap(),
-            data_dir,
-            read_paths: vec![],
-            api_apps: vec![],
-        })
-        .unwrap();
-        let ruleset = sandbox
-            .prepare()
-            .await
-            .unwrap()
-            .for_node("app", &node_dir, range.first)
-            .unwrap();
-        assert!(node_dir.join("tmp").is_dir());
-        let in_child = |run: &dyn Fn() -> i32| in_restricted_child(&ruleset, run);
-        let refused = libc::EACCES;
-
-        assert_eq!(in_child(&|| connect_errno(other_block)), refused);
-        assert_eq!(in_child(&|| connect_errno(api)), refused);
-        assert_eq!(in_child(&|| connect_errno(external)), 0);
-        // Only the other slot's operator port, where a Roll's Nodes peer:
-        // neither the Node's own operator port nor the other public port.
-        assert_eq!(in_child(&|| connect_errno(other_operator)), 0);
-        assert_eq!(in_child(&|| connect_errno(other_public)), refused);
-        assert_eq!(in_child(&|| connect_errno(own_operator)), refused);
-        drop(listeners);
-        assert_eq!(in_child(&|| bind_errno(range.first)), 0);
-        assert_eq!(in_child(&|| bind_errno(range.first + 1)), 0);
-        assert_eq!(in_child(&|| bind_errno(range.first + 3)), refused);
-        assert_eq!(in_child(&|| bind_errno(range.first + 6)), refused);
-
-        let secret = c_path(&other_dir.join("secret"));
-        assert_eq!(in_child(&|| open_errno(&secret, libc::O_RDONLY)), refused);
-        let written = c_path(&node_dir.join("tmp/written"));
-        let create = libc::O_WRONLY | libc::O_CREAT;
-        assert_eq!(in_child(&|| open_errno(&written, create)), 0);
-        assert_eq!(in_child(&|| open_errno(&written, libc::O_RDONLY)), 0);
-        assert_eq!(std::fs::read(node_dir.join("tmp/written")).unwrap(), b"x");
-        let outside = c_path(&dir.path().join("outside"));
-        assert_eq!(in_child(&|| open_errno(&outside, create)), refused);
-        let null = c_path(Path::new("/dev/null"));
-        assert_eq!(in_child(&|| open_errno(&null, libc::O_WRONLY)), 0);
-        let ungranted = dir.path().join("ungranted");
-        std::fs::write(&ungranted, "outside the sandbox grants").unwrap();
-        let ungranted = c_path(&ungranted);
-        assert_eq!(
-            in_child(&|| open_errno(&ungranted, libc::O_RDONLY)),
-            refused
-        );
-    }
-
-    /// The celld on `PATH`, resolved.
-    fn celld_on_path() -> Option<PathBuf> {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|dir| dir.join("celld"))
-            .find(|path| path.is_file())?
-            .canonicalize()
-            .ok()
-    }
-
-    /// Runs the real celld (`version`, or the arguments in
-    /// `SANDBOX_CELLD_ARGS`, where `{public}` and `{operator}` stand for the
-    /// Node's ports) as a Node runs: with the inherited environment, a
-    /// Node's `CELLD_` paths and any `AWS_` or `CELLD_` variables the test
-    /// has, under a full Node ruleset with `/proc/self` added in the child,
-    /// logging denials after exec to the audit log. A long-running Node is
-    /// stopped with SIGTERM from outside.
-    #[tokio::test]
-    #[ignore = "host check; run on the Landlock host inside devenv shell"]
-    async fn celld_runs_under_a_node_ruleset() {
-        if !has_landlock("celld_runs_under_a_node_ruleset") {
-            return;
-        }
-        let celld = celld_on_path().expect("celld on PATH");
-        let dir = tempfile::TempDir::new().unwrap();
-        let node_dir = dir.path().join("apps/a/nodes/0");
-        let range = free_range();
-        let sandbox = Sandbox::new(Settings {
-            port_range: range,
-            api_port: None,
-
-            s3_port: None,
-            celld: celld.clone(),
-            data_dir: dir.path().to_path_buf(),
-            read_paths: vec![],
-            api_apps: vec![],
-        })
-        .unwrap();
-        let ruleset = sandbox
-            .prepare()
-            .await
-            .unwrap()
-            .for_node("app", &node_dir, range.first)
-            .unwrap();
-
-        for dir in ["watch", "assets"] {
-            std::fs::create_dir_all(node_dir.join(dir)).unwrap();
-        }
-        let (public, operator) = (range.first, range.first + 1);
-        println!("celld Node ports: public {public}, operator {operator}");
-        let args: Vec<String> = std::env::var("SANDBOX_CELLD_ARGS")
-            .unwrap_or_else(|_| "version".to_string())
-            .split_whitespace()
-            .map(|arg| {
-                arg.replace("{public}", &public.to_string())
-                    .replace("{operator}", &operator.to_string())
-            })
-            .collect();
-        let passed = std::env::vars()
-            .filter(|(key, _)| key.starts_with("AWS_") || key.starts_with("CELLD_"));
-        let proc_self = c_path(Path::new("/proc/self"));
-        let mut command = std::process::Command::new(&celld);
-        command
-            .args(&args)
-            .env_clear()
-            .envs(crate::celld::inherited_env())
-            .envs(passed)
-            .env("TMPDIR", node_dir.join("tmp"))
-            .env("CELLD_WATCH", node_dir.join("watch"))
-            .env("CELLD_ASSET_CACHE_DIR", node_dir.join("assets"))
-            .current_dir(&node_dir);
-        // SAFETY: the hook makes only syscalls and allocates nothing.
-        unsafe {
-            command.pre_exec(move || {
-                let fd = libc::open(proc_self.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let added = ruleset.add_path_beneath(BorrowedFd::borrow_raw(fd), READ);
-                libc::close(fd);
-                added?;
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                landlock::restrict_self(
-                    ruleset.as_raw_fd(),
-                    landlock::RESTRICT_SELF_LOG_NEW_EXEC_ON,
-                )
-            });
-        }
-        let output = command.output().unwrap();
-        println!(
-            "celld {args:?} under the sandbox: {}\nstdout: {}\nstderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(output.status.success() || output.status.signal() == Some(libc::SIGTERM));
     }
 }

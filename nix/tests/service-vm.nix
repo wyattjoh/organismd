@@ -1,4 +1,4 @@
-# Strict installed-service acceptance. No harness daemon or fake celld.
+# Strict installed-service acceptance. No harness daemon or fake runtime.
 { pkgs }:
 pkgs.testers.runNixOSTest {
   name = "organism-confined-node";
@@ -12,7 +12,6 @@ pkgs.testers.runNixOSTest {
     virtualisation.diskSize = 8192;
     environment.systemPackages = [
       pkgs.curl
-      (pkgs.callPackage ../celld.nix { })
       (pkgs.python3.withPackages (p: [ p.boto3 ]))
       pkgs.jq
       pkgs.age
@@ -73,7 +72,7 @@ pkgs.testers.runNixOSTest {
         secret=$(openssl rand -hex 32)
         printf 'AWS_ACCESS_KEY_ID=organism-test\nAWS_SECRET_ACCESS_KEY=%s\n' "$secret" >/run/fixtures/organism.env
         # Legacy transport must be removed by the unit, not reach the daemon.
-        printf 'ORGANISM_SECRETS_IDENTITY=obsolete-transport\nCELLD_SHUTDOWN_TOTAL_MS=999999\n' >>/run/fixtures/organism.env
+        printf 'ORGANISM_SECRETS_IDENTITY=obsolete-transport\n' >>/run/fixtures/organism.env
         printf 'ORGANISM_VM_PRIVATE_SENTINEL=%s\nORGANISM_TAILSCALE_CLIENT_SECRET=%s\n' "$secret" "$secret" >>/run/fixtures/organism.env
         jq -n --arg secret "$secret" '{identities:[{name:"organism-test",credentials:[{accessKey:"organism-test",secretKey:$secret}],actions:["Read","Write","List","Admin"]}]}' >/run/fixtures/s3.json
         age-keygen -o /run/fixtures/identity 2>/dev/null
@@ -191,7 +190,7 @@ pkgs.testers.runNixOSTest {
     """}, "config": {"compatibility_date": "2026-09-01"}}
 
     apps = {}
-    with subtest("real celld Nodes deploy and serve under the installed hardening"):
+    with subtest("real workerd Instances deploy and serve under the installed hardening"):
         for name in ["alpha", "beta"]:
             api("POST", "/apps", {"name": name}, expected=201)
             artifact = api("POST", "/artifacts", worker, expected=201)["id"]
@@ -215,7 +214,7 @@ pkgs.testers.runNixOSTest {
             assert "CREDENTIALS_DIRECTORY" not in env_names
             assert "AWS_SESSION_TOKEN" not in env_names
             # Compare in the guest without returning any credential values.
-            credential_check = "from pathlib import Path; import json; node = dict(x.split(b'=', 1) for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x); admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]; assert node[b'CELLD_SHUTDOWN_TOTAL_MS'] == b'40000'; assert node.get(b'AWS_ACCESS_KEY_ID') and node[b'AWS_ACCESS_KEY_ID'] != admin['accessKey'].encode(); assert node.get(b'AWS_SECRET_ACCESS_KEY') and node[b'AWS_SECRET_ACCESS_KEY'] != admin['secretKey'].encode()"
+            credential_check = "from pathlib import Path; import json; node = dict(x.split(b'=', 1) for x in Path('/proc/" + pid + "/environ').read_bytes().split(b'\\0') if x); admin = json.loads(Path('/run/fixtures/s3.json').read_text())['identities'][0]['credentials'][0]; assert node.get(b'AWS_ACCESS_KEY_ID') and node[b'AWS_ACCESS_KEY_ID'] != admin['accessKey'].encode(); assert node.get(b'AWS_SECRET_ACCESS_KEY') and node[b'AWS_SECRET_ACCESS_KEY'] != admin['secretKey'].encode()"
             machine.succeed("python3 -c " + shlex.quote(credential_check))
             machine.wait_until_succeeds("curl --fail --silent --max-time 10 http://127.0.0.1:" + str(app["port"]) + "/ | grep -qx 'confined Worker'", timeout=60)
             apps[name] = app

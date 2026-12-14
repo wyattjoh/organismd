@@ -13,6 +13,7 @@ mod r2;
 mod seaweedfs;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -40,12 +41,20 @@ pub trait CredentialBackend: Send + Sync {
     async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()>;
     /// Revokes whatever App `app` was issued; Ok when it holds nothing.
     async fn revoke(&self, app: &str) -> anyhow::Result<()>;
+    #[allow(
+        dead_code,
+        reason = "storage credential rotation returns with the workerd Roll"
+    )]
     /// Issues App `app` credentials beside `current`, which keep working
     /// until [`CredentialBackend::revoke_key`] revokes them, so its Nodes
     /// can Roll from one to the other.
     async fn rotate(&self, _app: &str, _current: &Credentials) -> anyhow::Result<Credentials> {
         anyhow::bail!("this store can't rotate an App's storage credentials")
     }
+    #[allow(
+        dead_code,
+        reason = "storage credential rotation returns with the workerd Roll"
+    )]
     /// Revokes only `credentials`, one of those App `app` was issued,
     /// leaving the others working; Ok when they are already gone.
     async fn revoke_key(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
@@ -360,6 +369,10 @@ impl AppCredentials {
         ensured
     }
 
+    #[allow(
+        dead_code,
+        reason = "storage credential rotation returns with the workerd Roll"
+    )]
     /// [`Self::ensure`] for App `app`, incarnation `created`, restored from
     /// the Registry. One without stored credentials ran on organismd's own
     /// before `shared` was switched off; should its new ones fail, it keeps
@@ -432,6 +445,10 @@ impl AppCredentials {
         self.errors.lock().unwrap().insert(app.to_string(), error);
     }
 
+    #[allow(
+        dead_code,
+        reason = "storage credential rotation returns with the workerd Roll"
+    )]
     /// Whether `credentials` are organismd's own, as an App left on them by
     /// [`Self::migrate`] holds.
     fn is_own(&self, credentials: &Credentials) -> bool {
@@ -523,6 +540,10 @@ impl AppCredentials {
         self.vault.is_some() && self.backend.rotates()
     }
 
+    #[allow(
+        dead_code,
+        reason = "storage credential rotation returns with the workerd Roll"
+    )]
     /// Issues and proves new credentials for App `app`, incarnation
     /// `created`, beside those it holds, and holds and stores them in their
     /// place, so its next Node runs on them. Returns the old ones, which
@@ -563,6 +584,10 @@ impl AppCredentials {
         Ok(old)
     }
 
+    #[allow(
+        dead_code,
+        reason = "storage credential rotation returns with the workerd Roll"
+    )]
     /// Revokes `old`, the credentials App `app` held before a rotation,
     /// once no Node holds them; organismd's own, which an App left on them
     /// by [`Self::migrate`] held, are only no longer used.
@@ -576,6 +601,10 @@ impl AppCredentials {
             .with_context(|| format!("revoke App {app}'s old storage credentials"))
     }
 
+    #[allow(
+        dead_code,
+        reason = "storage credential rotation returns with the workerd Roll"
+    )]
     /// Puts App `app`, incarnation `created`, back on `old` after a
     /// rotation whose Roll failed, and revokes the credentials it rotated
     /// to. An App rotated off organismd's own goes back to them, with
@@ -652,6 +681,10 @@ impl Vault {
         }))
     }
 
+    #[allow(
+        dead_code,
+        reason = "storage credential rotation returns with the workerd Roll"
+    )]
     async fn remove(&self, app: &str, created: u64) -> anyhow::Result<()> {
         self.bucket()?
             .delete(&Self::key(app, created))
@@ -839,6 +872,34 @@ fn refused<T>(result: object_store::Result<T>, app: &str, what: &str) -> anyhow:
         Err(error) => anyhow::bail!(
             "could not prove App {app}'s credentials are confined to its Prefix: {what} failed without being refused: {error}"
         ),
+    }
+}
+
+/// The S3 endpoint, signing region and per-App bucket credentials the
+/// Supervisor hands each App's Instances.
+pub struct StorageAccess {
+    endpoint: Option<String>,
+    region: String,
+    credentials: Arc<AppCredentials>,
+}
+
+impl StorageAccess {
+    pub fn new(config: &crate::config::Config, credentials: Arc<AppCredentials>) -> Self {
+        Self {
+            endpoint: config.endpoint.clone(),
+            region: config.region.clone(),
+            credentials,
+        }
+    }
+
+    /// The bucket credentials each App's Instances hold.
+    pub fn credentials(&self) -> &AppCredentials {
+        &self.credentials
+    }
+
+    /// The configured S3 endpoint and signing region.
+    pub(crate) fn storage_location(&self) -> (Option<&str>, &str) {
+        (self.endpoint.as_deref(), &self.region)
     }
 }
 

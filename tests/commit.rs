@@ -741,15 +741,6 @@ fn an_apps_workers_follow_its_last_commit() {
         )
     );
     first.stop();
-
-    // A Version adopted from celld has no recorded Workers.
-    harness.celld_deploy(&bucket, "shop", json!({}));
-    let second = harness.daemon(&bucket);
-    let (body, listed) = workers(&second);
-    assert_ne!(body["version"], version.as_str(), "{body}");
-    assert!(body["version"].is_string(), "{body}");
-    assert_eq!(body["workers"], json!([]), "{body}");
-    assert_eq!(listed, json!([]));
 }
 
 #[test]

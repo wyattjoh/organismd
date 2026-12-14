@@ -1,7 +1,7 @@
 //! Integration harness shared by organismd API tests.
 //!
 //! Tests run inside `devenv test` (or `devenv shell` with `devenv up`), which
-//! provides pinned legacy celld fixtures and disposable SeaweedFS. The Linux
+//! provides disposable SeaweedFS. The Linux
 //! workerd launcher smoke fixture is in `src/workerd/launcher.rs` and is run
 //! explicitly by the rust-1 CI shard.
 
@@ -9,7 +9,6 @@
 // part of it.
 #![allow(dead_code)]
 
-mod celld;
 mod daemon;
 mod ndjson;
 mod process;
@@ -19,8 +18,6 @@ mod store;
 mod tailscale;
 mod workers;
 
-#[allow(unused_imports)]
-pub use celld::GatedCelld;
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
 pub use daemon::{Daemon, DaemonConfig, HttpResponse, http_get, only_worker, try_http_get};
@@ -43,13 +40,9 @@ pub use workers::{counter, greeter};
 use std::env;
 use std::io::Write as _;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-/// The celld version organismd is pinned to.
-pub const CELLD_VERSION: &str = "0.6.3";
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -105,11 +98,6 @@ impl Harness {
         let name = unique_bucket_name();
         store::create_bucket(&name);
         TestBucket { name }
-    }
-
-    /// A `celld` command resolved from PATH, which devenv pins.
-    pub fn celld(&self) -> Command {
-        Command::new("celld")
     }
 }
 
@@ -257,12 +245,12 @@ pub fn sandbox_mode() -> String {
 
 /// Where [`free_port`] and, without `ORGANISM_TEST_PORT_RANGE`,
 /// [`free_blocks`] look: outside SeaweedFS's and the kernel's ranges and
-/// organismd's default `celld.portRange`.
+/// organismd's default `portRange`.
 const FREE_PORTS: (u16, u16) = (30000, 32699);
 
 /// `ORGANISM_TEST_PORT_RANGE` (`<first>-<last>`), the loopback ports the
 /// harness gives test Nodes, for a host whose firewall refuses organismd's
-/// default `celld.portRange`; unset keeps today's choices.
+/// default `portRange`; unset keeps today's choices.
 fn test_port_range() -> Option<(u16, u16)> {
     static RANGE: std::sync::OnceLock<Option<(u16, u16)>> = std::sync::OnceLock::new();
     *RANGE.get_or_init(|| {
@@ -280,7 +268,7 @@ fn test_port_range() -> Option<(u16, u16)> {
 }
 
 /// The two halves of `ORGANISM_TEST_PORT_RANGE`, each whole blocks: test
-/// daemons' default `celld.portRange` and [`free_blocks`]'s, kept apart so
+/// daemons' default `portRange` and [`free_blocks`]'s, kept apart so
 /// a default daemon never takes a block a narrow-range test just found free.
 fn test_port_halves() -> Option<((u16, u16), (u16, u16))> {
     let (first, last) = test_port_range()?;
@@ -288,7 +276,7 @@ fn test_port_halves() -> Option<((u16, u16), (u16, u16))> {
     Some(((first, first + half - 1), (first + half, last)))
 }
 
-/// The `celld.portRange` a test daemon gets unless its config sets one:
+/// The `portRange` a test daemon gets unless its config sets one:
 /// the first half of `ORGANISM_TEST_PORT_RANGE`, else organismd's default.
 pub fn daemon_port_range() -> Option<(u16, u16)> {
     test_port_halves().map(|(daemons, _)| daemons)
@@ -305,7 +293,7 @@ fn seed() -> u64 {
 }
 
 /// One free port in 30000-32699, outside SeaweedFS's and the kernel's ranges and
-/// every test Node's `celld.portRange`.
+/// every test Node's `portRange`.
 pub fn free_port() -> u16 {
     let (first, last) = FREE_PORTS;
     let count = u64::from(last - first + 1);
@@ -319,7 +307,7 @@ pub fn free_port() -> u16 {
 }
 
 /// The first of `blocks` whole blocks of free ports, an App's four each, for
-/// a `celld.portRange` of exactly that many: in the second half of
+/// a `portRange` of exactly that many: in the second half of
 /// `ORGANISM_TEST_PORT_RANGE` when it is set, else in 30000-32699.
 pub fn free_blocks(blocks: u16) -> u16 {
     let (first, last) = test_port_halves().map_or(FREE_PORTS, |(_, blocks)| blocks);
@@ -333,16 +321,6 @@ pub fn free_blocks(blocks: u16) -> u16 {
                 .all(|offset| std::net::TcpListener::bind(("127.0.0.1", first + offset)).is_ok())
         })
         .unwrap_or_else(|| panic!("{blocks} free port blocks in {first}-{last}"))
-}
-
-/// celld's output without the timestamped warnings its allocator logs on
-/// macOS, where jemalloc can't run a background thread.
-pub fn without_allocator_warning(output: &[u8]) -> String {
-    String::from_utf8_lossy(output)
-        .lines()
-        .filter(|line| !line.starts_with("<jemalloc>:") && !line.contains(" celld::memory: "))
-        .map(|line| format!("{line}\n"))
-        .collect()
 }
 
 fn require_env(key: &str) -> String {

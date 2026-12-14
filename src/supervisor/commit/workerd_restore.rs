@@ -57,7 +57,7 @@ impl Supervisor {
                 } else {
                     (Duration::ZERO, 0)
                 };
-                let mut delay = backoff.delay(None, uptime);
+                let mut delay = backoff.delay(uptime);
                 loop {
                     if let Some(node) = &node {
                         node.backing_off(delay);
@@ -89,7 +89,7 @@ impl Supervisor {
                         node = Some(replacement);
                         break;
                     }
-                    delay = backoff.delay(None, Duration::ZERO);
+                    delay = backoff.delay(Duration::ZERO);
                 }
             }
         });

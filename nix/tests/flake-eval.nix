@@ -5,7 +5,6 @@ let
 in
 assert builtins.attrNames flake.packages == [ system ];
 assert flake.packages.${system}.default.drvPath == package.drvPath;
-assert flake.packages.${system}.celld.drvPath == package.celld.drvPath;
 assert flake.packages.${system}.workerd.drvPath == package.workerd.drvPath;
 assert flake.apps.${system}.default == flake.apps.${system}.organismctl;
 assert flake.apps.${system}.organismctl.program == "${package}/bin/organismctl";

@@ -14,8 +14,6 @@ assert package.sourceInfo.revision == null;
 assert
   (package.override { sourceRevision = "0123456789abcdef"; }).sourceInfo.revision
   == "0123456789abcdef";
-assert package.celld.version == "0.6.3";
-assert package.celld.meta.sourceProvenance == [ pkgs.lib.sourceTypes.binaryNativeCode ];
 assert package.workerd.version == "1.20261117.1";
 assert package.workerd.meta.sourceProvenance == [ pkgs.lib.sourceTypes.binaryNativeCode ];
 assert
@@ -23,7 +21,6 @@ assert
     "aarch64-darwin"
     "x86_64-linux"
   ];
-assert builtins.pathExists "${package.src}/tests/fixtures/container-rules.json";
 assert !(builtins.pathExists "${package.src}/.git");
 assert !(builtins.pathExists "${package.src}/.claude");
 assert !(builtins.pathExists "${package.src}/packages");

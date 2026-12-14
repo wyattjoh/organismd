@@ -29,10 +29,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::celld::{inherited_env, supervise};
 use crate::config::PublicConfig;
 use crate::daemon::check_owned_by_us;
 use crate::log::pass_through;
+use crate::process::{inherited_env, supervise};
 use crate::supervisor::backoff::Backoff;
 
 mod pingap;
@@ -361,7 +361,7 @@ impl Public {
                 },
                 Err(error) => format!("{error:#}"),
             };
-            let delay = backoff.delay(None, started.elapsed());
+            let delay = backoff.delay(started.elapsed());
             eprintln!(
                 "organismd: {exit}; starting it again in {}s",
                 delay.as_secs_f64()

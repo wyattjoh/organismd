@@ -120,7 +120,7 @@ impl Supervisor {
             workerd_workflow_aliases: true,
             workerd_durable_object_moves: true,
             workerd_commit_settings: true,
-            storage_credentials: self.celld.credentials().view(),
+            storage_credentials: self.storage.credentials().view(),
             state_reseal,
         }
     }

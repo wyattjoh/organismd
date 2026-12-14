@@ -1,29 +1,14 @@
 //! Changing a running App: recording the change in the Registry, then
-//! bringing its Node in line. A Node whose environment or share of the host
-//! changed is Rolled: a Node of the next generation starts beside it and
-//! takes over once it serves, and the change waits for that; a share that
-//! grew waits for the Node's next start. A change never touches another
-//! App's Node: its share changes when it next starts.
+//! rolling its workerd Instance onto it when the change needs one.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 
-use super::{
-    AppView, Error, Placement, Roll, Supervisor, check_incarnation, env_setting, live_in,
-    live_in_mut, remove_dir, start_failed,
-};
+use super::{AppView, Error, Supervisor, check_incarnation, live_in};
 use crate::app::{self, App, Patch};
-use crate::celld::{MAX_RSS_ENV, Node, Shutdown};
-use crate::log::log_line;
 use crate::registry::Record;
 use crate::state::{self, Claim};
-
-/// How long a Roll waits for the App's service and public route to proxy to
-/// the new Node before it stops the old one anyway.
-const SWAP_TIMEOUT: Duration = Duration::from_secs(10);
-const HEALTH_POLL: Duration = Duration::from_millis(250);
 
 impl Supervisor {
     /// Applies `patch` to the App: refused when it no longer fits the host
@@ -60,11 +45,12 @@ impl Supervisor {
                         .then(|| entry.deployed.clone())
                         .flatten()
                 })?;
-                if let Some(committed) = workerd {
-                    supervisor.commit_workerd(&name, created, committed, super::commit::RollChange::Settings(app), None, claim.as_ref()).await?;
-                } else {
-                    supervisor.roll(&name, app, claim.as_ref()).await?;
-                }
+                let Some(committed) = workerd else {
+                    return Err(Error::Internal(anyhow!(
+                        "App {name} has no committed workerd App Config to Roll"
+                    )));
+                };
+                supervisor.commit_workerd(&name, created, committed, super::commit::RollChange::Settings(app), None, claim.as_ref()).await?;
             }
             let view = supervisor.live_entry(&name, |entry| entry.view())?;
             let view = supervisor.with_service(view);
@@ -89,12 +75,12 @@ impl Supervisor {
         name: &str,
         claim: Option<Claim>,
     ) -> Result<AppView, Error> {
-        if !self.celld.credentials().rotates() {
+        if !self.storage.credentials().rotates() {
             return Err(Error::Conflict(format!(
                 "App {name} has no storage credentials of its own to rotate: storageCredentials.mode is shared"
             )));
         }
-        let (lock, created, managed_by) = self.live_entry(name, |entry| {
+        let (_lock, created, managed_by) = self.live_entry(name, |entry| {
             (
                 entry.roll_lock.clone(),
                 entry.created,
@@ -102,46 +88,11 @@ impl Supervisor {
             )
         })?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        let supervisor = self.clone();
-        let app_name = name.to_string();
-        let name = name.to_string();
-        // Its own task, so a caller that goes away can't leave the App
-        // between two credentials.
-        tokio::spawn(async move {
-            let _changing = lock.lock().await;
-            let app = supervisor.live_entry(&name, |entry| {
-                check_incarnation(&name, created, entry.created)?;
-                if entry.runtime != Some(crate::registry::Runtime::Celld) {
-                    return Err(Error::Conflict(format!(
-                        "App {name} cannot rotate storage credentials without a supported Roll"
-                    )));
-                }
-                Ok(entry.app.clone())
-            })??;
-            let credentials = supervisor.celld.credentials();
-            let old = (credentials.rotate(&name, created).await).map_err(Error::Internal)?;
-            if let Err(error) = supervisor.roll(&name, app, claim.as_ref()).await {
-                if let Err(restore) = credentials.restore(&name, created, &old).await {
-                    eprintln!(
-                        "organismd: App {name} stays on its old storage credentials, but the rotation could not be undone: {restore:#}"
-                    );
-                }
-                return Err(error);
-            }
-            credentials.retire(&name, &old).await.map_err(|error| {
-                Error::Internal(error.context(format!(
-                    "App {name} runs on its new storage credentials, but its old ones are still live; rotate again to replace them"
-                )))
-            })?;
-            let view = supervisor.live_entry(&name, |entry| entry.view())?;
-            Ok(supervisor.with_service(view))
-        })
-        .await
-        .map_err(|error| {
-            Error::Internal(anyhow!(
-                "the rotation of App {app_name}'s storage credentials failed: {error}"
-            ))
-        })?
+        check_incarnation(name, created, self.live_entry(name, |entry| entry.created)?)?;
+        // The workerd Roll doesn't reissue an App's storage credentials yet.
+        Err(Error::Conflict(format!(
+            "App {name} cannot rotate storage credentials without a supported Roll"
+        )))
     }
 
     /// Records the change to incarnation `created` of the App, unless its
@@ -207,13 +158,6 @@ impl Supervisor {
                     {
                         return Ok(Some(app));
                     }
-                    if let Some(node) = &entry.node {
-                        let wanted = self.node_env(&apps, &app).map_err(Error::Internal)?;
-                        let exact = app.memory_mb != entry.app.memory_mb || app.memory_mb.is_some();
-                        if outdated(node, &wanted, exact) {
-                            return Ok(Some(app));
-                        }
-                    }
                     Record {
                         app,
                         ..entry.record()
@@ -226,264 +170,10 @@ impl Supervisor {
             entry.app = record.app;
             entry.managed_by = record.managed_by;
             entry.previous_owner = record.previous_owner;
-            // The Node runs the App's config, whatever a failed Roll said
-            // about an earlier one.
-            entry.roll = None;
         })?;
         self.changed.notify_one();
         self.publish_services();
         Ok(None)
-    }
-
-    /// Rolls the App onto `app`, its changed config: a Node of the next
-    /// generation starts with it beside the App's Node, on its own port and
-    /// data directory, and takes over once it serves, when the change is
-    /// recorded. Until then the App's Node, a crash restart of it included,
-    /// keeps its config. Runs with the App's lock held.
-    async fn roll(
-        self: &Arc<Self>,
-        name: &str,
-        app: App,
-        claim: Option<&Claim>,
-    ) -> Result<(), Error> {
-        let created = self.live_entry(name, |entry| entry.created)?;
-        let base = self.node_base(name, created).await;
-        let (incoming, deployed) = {
-            let mut apps = self.apps.lock().unwrap();
-            self.refuse_while_closing()?;
-            let entry = live_in(&apps, name)?;
-            let generation = entry.generation + 1;
-            let deployed = entry.version.is_some();
-            // The new Node takes the other slot of the App's block.
-            let placement = Placement::Stay(entry.public_port());
-            // A Roll a daemon crash cut short leaves its Node's data behind.
-            let spawned = base.and_then(|base| {
-                remove_dir(&self.node_dir(name, generation))?;
-                self.spawn_node(&apps, &app, generation, 0, placement, base)
-            });
-            let entry = apps.get_mut(name).expect("live");
-            let incoming = match spawned {
-                Ok(incoming) => Arc::new(incoming),
-                Err(error) => {
-                    let error = error.context(format!("start Node {generation}"));
-                    entry.roll = Some(Roll {
-                        generation,
-                        node: None,
-                        error: Some(format!("{error:#}")),
-                    });
-                    self.changed.notify_one();
-                    return Err(rolled_back(name, generation, start_failed(name, error)));
-                }
-            };
-            entry.roll = Some(Roll {
-                generation,
-                node: Some(incoming.clone()),
-                error: None,
-            });
-            self.changed.notify_one();
-            (incoming, deployed)
-        };
-        log_line(
-            false,
-            &format!("[{name}]"),
-            &format!(
-                "organism: rolling to Node {} on public port {} with a changed config",
-                incoming.name, incoming.public
-            ),
-        );
-        let swapped = async {
-            self.wait_serving(name, &incoming, deployed).await?;
-            self.swap(name, &incoming, app, claim).await
-        }
-        .await;
-        match swapped {
-            Ok(Some(old)) => {
-                self.retire(name, &old).await;
-                Ok(())
-            }
-            Ok(None) => Ok(()),
-            Err(error) => {
-                self.abandon(name, &incoming, &error).await;
-                Err(rolled_back(name, incoming.generation, error))
-            }
-        }
-    }
-
-    /// Waits, up to `rollTimeoutSeconds`, until the Roll's `incoming`
-    /// Node passes celld's health check and, once the App has a Deployment,
-    /// serves it. Fails at once should the Node exit or the App go.
-    async fn wait_serving(&self, name: &str, incoming: &Node, deployed: bool) -> Result<(), Error> {
-        let deadline = Instant::now() + self.roll_timeout;
-        loop {
-            self.refuse_while_closing()?;
-            self.live_entry(name, |_| ())?;
-            if !incoming.running() {
-                let failure = incoming.failure().map(|failure| format!(": {failure}"));
-                return Err(Error::Internal(anyhow!(
-                    "Node {} exited before it served{}",
-                    incoming.name,
-                    failure.unwrap_or_default()
-                )));
-            }
-            // Before a Deployment there is nothing to serve.
-            if !deployed
-                || (incoming.check_health().await && incoming.announced_operator().is_some())
-            {
-                self.changed.notify_one();
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::Internal(anyhow!(
-                    "Node {} did not serve within {}s (rollTimeoutSeconds)",
-                    incoming.name,
-                    self.roll_timeout.as_secs()
-                )));
-            }
-            tokio::select! {
-                () = tokio::time::sleep(HEALTH_POLL) => {}
-                () = incoming.exited() => {}
-            }
-        }
-    }
-
-    /// Records the change to `app` with the Roll's `incoming` Node, its
-    /// generation and port, in the App's Registry record, under the
-    /// change's Stack lease, then makes it the App's Node and points the
-    /// App's service at it. Returns the Node it took over from, if any, to
-    /// retire. The record lands first, so a daemon that dies after it
-    /// starts the new generation again, whose data directory is still there.
-    async fn swap(
-        self: &Arc<Self>,
-        name: &str,
-        incoming: &Arc<Node>,
-        app: App,
-        claim: Option<&Claim>,
-    ) -> Result<Option<Arc<Node>>, Error> {
-        let _settings = self.app_settings.lock().await;
-        self.refuse_while_closing()?;
-        let (record, fallback) = {
-            let apps = self.apps.lock().unwrap();
-            let entry = live_in(&apps, name)?;
-            // Another App may have taken budget while the Node started.
-            self.check_budget(&apps, &app)?;
-            let fallback = entry.record();
-            let record = Record {
-                app,
-                generation: incoming.generation,
-                port: incoming.public.port(),
-                ..fallback.clone()
-            };
-            (record, fallback)
-        };
-        self.write_record(&record, claim, fallback).await?;
-        let old = {
-            let mut apps = self.apps.lock().unwrap();
-            // The record names the new Node now, so it is the App's even if
-            // organismd started stopping meanwhile.
-            let entry = live_in_mut(&mut apps, name)?;
-            let held = (entry.roll.as_ref())
-                .and_then(|roll| roll.node.as_ref())
-                .is_some_and(|node| Arc::ptr_eq(node, incoming));
-            if !held {
-                return Err(Error::Conflict(format!("App {name} changed meanwhile")));
-            }
-            entry.app = record.app;
-            entry.roll = None;
-            entry.generation = incoming.generation;
-            entry.port = incoming.public.port();
-            let old = entry.node.replace(incoming.clone());
-            if let Some(old) = &old {
-                old.retire();
-            }
-            if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-                self.supervise(name.to_string(), incoming.clone());
-            }
-            self.changed.notify_one();
-            old
-        };
-        self.publish_services();
-        log_line(
-            false,
-            &format!("[{name}/{}]", incoming.name),
-            &format!(
-                "organism: serving on public port {} after the Roll",
-                incoming.public
-            ),
-        );
-        Ok(old)
-    }
-
-    /// Stops the Node a Roll took over from once its service proxies to the
-    /// new one, handing its cells to the new Node, then deletes its data
-    /// directory: its generation never starts again.
-    async fn retire(&self, name: &str, old: &Node) {
-        let port = old.public.port();
-        let (served, routed) = tokio::join!(
-            async {
-                match &self.tailscale {
-                    Some(tailscale) => tailscale.unserved(port, SWAP_TIMEOUT).await,
-                    None => true,
-                }
-            },
-            async {
-                match &self.public {
-                    Some(public) => public.unserved(name, port, SWAP_TIMEOUT).await,
-                    None => true,
-                }
-            },
-        );
-        for (left, by) in [(served, "Serve"), (routed, "Pingap")] {
-            if left {
-                continue;
-            }
-            log_line(
-                true,
-                &format!("[{name}/{}]", old.name),
-                &format!(
-                    "organism: {by} still proxied to public port {} after {}s; stopping the Node anyway",
-                    old.public,
-                    SWAP_TIMEOUT.as_secs()
-                ),
-            );
-        }
-        old.stop(Shutdown::Handoff).await;
-        self.remove_node_dir(name, old.generation);
-    }
-
-    /// Stops a Roll's `incoming` Node, which didn't serve, handing off any
-    /// cells it took meanwhile, deletes its data directory, and reports the
-    /// failed Roll; the App's Node keeps serving as it was.
-    async fn abandon(&self, name: &str, incoming: &Arc<Node>, error: &Error) {
-        let message = error.message();
-        log_line(
-            true,
-            &format!("[{name}/{}]", incoming.name),
-            &format!("organism: the Roll failed, so the Node stops: {message}"),
-        );
-        incoming.retire();
-        incoming.stop(Shutdown::Handoff).await;
-        self.remove_node_dir(name, incoming.generation);
-        let mut apps = self.apps.lock().unwrap();
-        if let Some(roll) = (apps.get_mut(name)).and_then(|entry| entry.roll.as_mut())
-            && roll
-                .node
-                .as_ref()
-                .is_some_and(|node| Arc::ptr_eq(node, incoming))
-        {
-            roll.node = None;
-            roll.error = Some(message);
-        }
-        self.changed.notify_one();
-    }
-
-    fn remove_node_dir(&self, name: &str, generation: u64) {
-        if let Err(error) = remove_dir(&self.node_dir(name, generation)) {
-            log_line(
-                true,
-                &format!("[{name}/{generation}]"),
-                &format!("organism: could not delete the Node's data: {error:#}"),
-            );
-        }
     }
 }
 
@@ -522,38 +212,4 @@ fn takeover_of(
         )));
     }
     Ok(Some(wanted.to_string()))
-}
-
-/// A failed Roll's error: the change isn't recorded, and the App's Node
-/// keeps serving as it was.
-fn rolled_back(name: &str, generation: u64, error: Error) -> Error {
-    let why = format!(
-        "the change to App {name} was not applied: its Roll to Node {generation} failed, so its Node keeps serving its config: {}",
-        error.message()
-    );
-    match error {
-        Error::Conflict(_) => Error::Conflict(why),
-        Error::Forbidden(_) => Error::Forbidden(why),
-        Error::NotFound(_) => Error::NotFound(why),
-        Error::Invalid(_) | Error::Internal(_) => Error::Internal(anyhow!(why)),
-    }
-}
-
-/// Whether a legacy Node must be replaced: the App's own settings changed,
-/// its explicit Ceiling changed, or its automatic share shrank.
-fn outdated(node: &Node, wanted: &[(String, String)], exact: bool) -> bool {
-    let own = |env: &[(String, String)]| {
-        env.iter()
-            .filter(|(key, _)| key != MAX_RSS_ENV)
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let moved = match (
-        env_setting(&node.env, MAX_RSS_ENV),
-        env_setting(wanted, MAX_RSS_ENV),
-    ) {
-        (Some(held), Some(share)) if !exact => held > share,
-        (held, share) => held != share,
-    };
-    own(&node.env) != own(wanted) || moved
 }
