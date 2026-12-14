@@ -186,14 +186,7 @@ impl Supervisor {
                     settings_guard = Some(self.app_settings.lock().await);
                     let apps = self.apps.lock().unwrap();
                     self.check_budget(&apps, &record.app)?;
-                    let ceiling = crate::supervisor::resources::ceiling_mb(
-                        &self.budget,
-                        &crate::supervisor::live(&apps).collect::<Vec<_>>(),
-                        &record.app,
-                    ).map_err(Error::Conflict)?;
-                    if ceiling != candidate.ceiling_mb {
-                        return Err(Error::Conflict(format!("App {name}'s memory Ceiling changed during the Roll; retry the update")));
-                    }
+                    ceiling_unchanged(self, &apps, name, &record.app, candidate.ceiling_mb)?;
                 }
                 claimed().await?;
                 let mut deleting = self.live_entry(name, |entry| {
@@ -232,6 +225,8 @@ impl Supervisor {
                     // handoff. Hold it stable only from settlement through install.
                     settings_guard = Some(self.app_settings.lock().await);
                     self.check_commit_budget(&record.app)?;
+                    let apps = self.apps.lock().unwrap();
+                    ceiling_unchanged(self, &apps, name, &record.app, candidate.ceiling_mb)?;
                 }
                 claimed().await?;
                 self.live_entry(name, |_| self.refuse_while_closing())??;
@@ -390,6 +385,29 @@ impl Supervisor {
             );
         }
     }
+}
+
+/// Refuses a Roll whose automatic memory share moved since its candidate was
+/// reserved: the Instance would run with a stale cgroup Ceiling.
+fn ceiling_unchanged(
+    supervisor: &Supervisor,
+    apps: &std::collections::BTreeMap<String, crate::supervisor::Entry>,
+    name: &str,
+    app: &App,
+    reserved_mb: u64,
+) -> Result<(), Error> {
+    let ceiling = resources::ceiling_mb(
+        &supervisor.budget,
+        &crate::supervisor::live(apps).collect::<Vec<_>>(),
+        app,
+    )
+    .map_err(Error::Conflict)?;
+    if ceiling != reserved_mb {
+        return Err(Error::Conflict(format!(
+            "App {name}'s memory Ceiling changed during the Roll; retry the update"
+        )));
+    }
+    Ok(())
 }
 
 async fn retire_predecessor(old: &WorkerdInstance, needs_handoff: bool) -> Result<(), Error> {

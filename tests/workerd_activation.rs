@@ -1761,6 +1761,63 @@ fn mixed_roll_rechecks_budget_after_another_apps_patch() {
 }
 
 #[test]
+fn mixed_roll_refuses_an_automatic_ceiling_that_moved_during_the_candidate() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            budget_memory_mb: Some(2048),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("old"));
+    let (status, patched) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 512 })));
+    assert_eq!(status, 200, "{patched}");
+    daemon.create_app("neighbor");
+    let asset = stage_asset(&daemon, "hello.txt", b"hold the candidate");
+    let digest = asset["sha256"].as_str().unwrap().to_owned();
+    let mut artifact = greeter("new");
+    artifact["config"]["assets"] = json!({});
+    artifact["assets"] = json!([asset]);
+    let id = daemon.stage(artifact);
+    let mut commit = only_worker("shop", &id);
+    // Automatic memory gives shop half the budget beside neighbor.
+    commit["settings"] = json!({ "memoryMb": null });
+    let key = "_organism/apps/shop.json";
+    let before = bucket.get(key).unwrap();
+    // Hold the candidate after its Ceiling is reserved. A third automatic App
+    // shrinks shop's share before settlement.
+    proxy.hold_first_response_matching(&format!(
+        "GET /{}/_organism/artifacts/assets/{digest}",
+        bucket.name
+    ));
+    let (status, error) = thread::scope(|scope| {
+        let roll = scope.spawn(|| daemon.request("POST", "/apps/shop/commit", Some(commit)));
+        wait_until(
+            "the candidate's asset read",
+            Duration::from_secs(10),
+            || proxy.holding_response().then_some(()),
+        );
+        daemon.create_app("third");
+        proxy.forward_held_response();
+        roll.join().unwrap()
+    });
+    assert_eq!(status, 409, "{error}");
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("memory Ceiling changed"),
+        "{error}"
+    );
+    assert_eq!(bucket.get(key).unwrap(), before);
+}
+
+#[test]
 fn mixed_roll_cannot_spend_memory_from_a_delete_that_can_still_be_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
