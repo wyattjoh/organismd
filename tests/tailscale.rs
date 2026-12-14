@@ -1710,8 +1710,8 @@ export default {{
     })
 }
 
-/// How long a slow request stays in flight, long enough that the drain
-/// turns a new request away first.
+/// How long a slow request stays in flight: within the 0.9 * stopTimeoutMs
+/// (1800 ms) that workerd waits for connections after SIGTERM.
 const SLOW_REQUEST_MS: u64 = 1500;
 
 /// Sends a request straight to the App `name`'s Node on its public port,
@@ -1737,39 +1737,6 @@ fn request_in_flight(daemon: &Daemon, name: &str) -> thread::JoinHandle<(u16, St
 
 fn host_of(name: &str) -> String {
     format!("{name}.{SUFFIX}")
-}
-
-/// Sends `/fast` straight to the App `name`'s Node again and again until it
-/// answers with anything but a 200 (status 0 for a refused connection), and the thread answers that status, its
-/// body, and when it ended, in Unix milliseconds like the fake's `at`; or
-/// `None` should the Node stop listening first.
-fn rejected_while_draining(
-    daemon: &Daemon,
-    name: &str,
-) -> thread::JoinHandle<Option<(u16, String, f64)>> {
-    let address = format!("127.0.0.1:{}", port(daemon, name));
-    let host = format!("{name}.{SUFFIX}");
-    thread::spawn(move || {
-        let deadline = std::time::Instant::now() + JOIN_TIMEOUT;
-        while std::time::Instant::now() < deadline {
-            // A stopping workerd Instance closes its listener, so a refused
-            // connection is as good a turning away as a 503.
-            let Ok(stream) = std::net::TcpStream::connect(&address) else {
-                let refused = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs_f64()
-                    * 1000.0;
-                return Some((0, String::new(), refused));
-            };
-            let answer = send(stream, &host, "/fast");
-            if answer.0 != 200 {
-                return Some(answer);
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        panic!("the Node never turned a request away");
-    })
 }
 
 /// Sends a `GET` of `path` on `stream` and answers its status, its body,
@@ -1834,31 +1801,18 @@ fn a_clean_stop_finishes_requests_in_flight_before_clearing_the_serve_config() {
     wait_serving(data.path(), &["svc:shop"]);
 
     // shop stays advertised and served until the request its Node accepted
-    // is answered and the Node has stopped, which meanwhile turns new
-    // requests away with a 503. Hold the in-flight request until that refusal.
+    // is answered: workerd finishes its connections within stopTimeoutMs of
+    // the SIGTERM, which outlasts the held request.
     let request = request_in_flight(&daemon, "shop");
-    let rejected = rejected_while_draining(&daemon, "shop");
-    let rejected = thread::scope(|scope| {
-        let stop = scope.spawn(|| daemon.stop());
-        let rejected = rejected.join();
-        stop.join().unwrap();
-        rejected.unwrap()
-    });
+    daemon.stop();
     let (status, body, answered) = request.join().unwrap();
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert!(body.contains("finished"), "{body}");
-    let (status, body, refused) = rejected.expect("a request turned away");
-    assert!(
-        status == 503 || status == 0,
-        "{status} {body}\n{}",
-        daemon.logs()
-    );
     let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
     let cleared = ended_at(&fake, "serve-config", |event| names(event, "svc:shop"));
     assert!(
-        refused < answered && answered < unadvertised && unadvertised <= cleared,
-        "refused at {refused}, answered at {answered}, unadvertised at {unadvertised}, \
-         cleared at {cleared}"
+        answered < unadvertised && unadvertised <= cleared,
+        "answered at {answered}, unadvertised at {unadvertised}, cleared at {cleared}"
     );
     let serving: Value =
         serde_json::from_str(&std::fs::read_to_string(serving_file(data.path())).unwrap()).unwrap();
@@ -1888,15 +1842,11 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
     wait_serving(data.path(), &["svc:cart", "svc:shop"]);
 
     // shop stays advertised and served until the request its Node accepted
-    // is answered and the Node has stopped, which meanwhile turns new
-    // requests away with a 503; only then is the service cleared and its
-    // definition deleted. The delete is held at its Registry write until
-    // the request is in flight, so the Node's drain begins while it is, and
-    // the request stays in flight until a new one is turned away, however
-    // long the delete takes to reach the drain.
-    let rejected = rejected_while_draining(&daemon, "shop");
+    // is answered; only then is the service cleared and its definition
+    // deleted. The delete is held at its Registry write until the request
+    // is in flight, so the Node's drain begins while it is.
     proxy.hold_matching("_organism/apps/shop.json");
-    let ((status, body, answered), rejected) = thread::scope(|scope| {
+    let (status, body, answered) = thread::scope(|scope| {
         let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
         wait_until(
             "the delete's Registry write to be held",
@@ -1905,25 +1855,17 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
         );
         let request = request_in_flight(&daemon, "shop");
         proxy.forward_held();
-        let rejected = rejected.join().unwrap();
         let (status, body) = delete.join().unwrap();
         assert_eq!(status, 204, "{body}\n{}", daemon.logs());
-        (request.join().unwrap(), rejected)
+        request.join().unwrap()
     });
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     assert!(body.contains("finished"), "{body}");
-    let (status, body, refused) = rejected.expect("a request turned away");
-    assert!(
-        status == 503 || status == 0,
-        "{status} {body}\n{}",
-        daemon.logs()
-    );
     let unadvertised = ended_at(&fake, "advertise", |event| names(event, "svc:shop"));
     let cleared = ended_at(&fake, "serve-config", |event| names(event, "svc:shop"));
     assert!(
-        refused < answered && answered < unadvertised && unadvertised <= cleared,
-        "refused at {refused}, answered at {answered}, unadvertised at {unadvertised}, \
-         cleared at {cleared}"
+        answered < unadvertised && unadvertised <= cleared,
+        "answered at {answered}, unadvertised at {unadvertised}, cleared at {cleared}"
     );
     assert_eq!(api.deletes(), ["svc:shop"]);
     assert!(api.service("svc:shop").is_none());

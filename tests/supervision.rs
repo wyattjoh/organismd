@@ -199,7 +199,7 @@ fn a_roll_whose_slot_is_taken_keeps_the_old_instance_and_config() {
     // Instance keeps running its config, and the failure shows in the answer.
     let (status, body) =
         daemon.request("PATCH", "/apps/stubborn", Some(json!({ "memoryMb": 192 })));
-    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
+    assert_eq!(status, 409, "{body}\n{}", daemon.logs());
     let error = body["error"].as_str().unwrap();
     assert!(
         error.contains(&format!("public port {}", port + 2)) && error.contains("is taken"),

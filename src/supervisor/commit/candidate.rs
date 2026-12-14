@@ -90,7 +90,7 @@ impl Supervisor {
         };
         let (public, cluster) = self
             .node_ports(&apps, app, record.generation, placement)
-            .map_err(Error::Internal)?;
+            .map_err(|error| crate::supervisor::start_failed(app, error))?;
         let budgeted: Vec<_> = crate::supervisor::live(&apps).collect();
         let ceiling =
             crate::supervisor::resources::ceiling_mb(&self.budget, &budgeted, &record.app)
