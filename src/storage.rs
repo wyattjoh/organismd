@@ -229,7 +229,7 @@ pub struct AppCredentials {
     issued: std::sync::Mutex<HashMap<String, (u64, Credentials)>>,
     /// Why issuing or revoking each App's credentials last failed, until
     /// it next succeeds.
-    errors: std::sync::Mutex<HashMap<String, String>>,
+    errors: std::sync::Mutex<HashMap<String, StatusError>>,
     /// The Apps whose credentials are being revoked.
     revoking: std::sync::Mutex<HashSet<String>>,
     /// Held across an issue, a rotation or a revoke, so two starts of one
@@ -436,16 +436,43 @@ impl AppCredentials {
     /// one, such as a `migrate` fallback.
     fn unused_key_revoked(&self, app: &str) {
         let mut errors = self.errors.lock().unwrap();
-        if errors
-            .get(app)
-            .is_some_and(|error| error.starts_with(UNUSED_KEY))
-        {
+        if errors.get(app).is_some_and(|error| error.unused_key) {
             errors.remove(app);
         }
     }
 
     fn failed(&self, app: &str, error: String) {
+        let error = StatusError {
+            unused_key: false,
+            message: error,
+        };
         self.errors.lock().unwrap().insert(app.to_string(), error);
+    }
+
+    /// Records that App `app`'s unused new key could not be revoked and is
+    /// still live, until [`Self::unused_key_revoked`].
+    fn failed_unused_key(&self, app: &str, revoke: &anyhow::Error) {
+        let message = format!("{UNUSED_KEY}: {revoke:#}");
+        let error = StatusError {
+            unused_key: true,
+            message,
+        };
+        self.errors.lock().unwrap().insert(app.to_string(), error);
+    }
+
+    /// Revokes the new key of a rotation of App `app` that left `old` as its
+    /// credentials: organismd's own, which the App never lost, take the whole
+    /// scoped key away.
+    async fn revoke_new(
+        &self,
+        app: &str,
+        old: &Credentials,
+        new: &Credentials,
+    ) -> anyhow::Result<()> {
+        match self.is_own(old) {
+            true => self.backend.revoke(app).await,
+            false => self.backend.revoke_key(app, new).await,
+        }
     }
 
     /// Whether `credentials` are organismd's own, as an App left on them by
@@ -461,7 +488,12 @@ impl AppCredentials {
 
     /// Where App `app`'s credentials stand, and why they last failed.
     pub fn app_view(&self, app: &str) -> CredentialView {
-        let error = self.errors.lock().unwrap().get(app).cloned();
+        let error = self
+            .errors
+            .lock()
+            .unwrap()
+            .get(app)
+            .map(|error| error.message.clone());
         let state = if self.vault.is_none() {
             CredentialState::Shared
         } else if self.revoking.lock().unwrap().contains(app) {
@@ -558,8 +590,7 @@ impl AppCredentials {
         self.settled(app, created).await.with_context(|| {
             format!("settle App {app}'s earlier storage rotation before rotating again")
         })?;
-        let first = self.is_own(&old);
-        let new = match first {
+        let new = match self.is_own(&old) {
             true => self.backend.issue(app).await,
             false => self.backend.rotate(app, &old).await,
         }
@@ -573,11 +604,7 @@ impl AppCredentials {
         }
         .await;
         if let Err(error) = kept {
-            let revoked = match first {
-                true => self.backend.revoke(app).await,
-                false => self.backend.revoke_key(app, &new).await,
-            };
-            match revoked {
+            match self.revoke_new(app, &old, &new).await {
                 Ok(()) => {
                     let _ = vault.remove_pending(app, created).await;
                 }
@@ -587,7 +614,7 @@ impl AppCredentials {
                     eprintln!(
                         "organismd: could not revoke App {app}'s new storage credentials after the rotation failed: {revoke:#}"
                     );
-                    self.failed(app, format!("{UNUSED_KEY}: {revoke:#}"));
+                    self.failed_unused_key(app, &revoke);
                 }
             }
             return Err(error);
@@ -609,21 +636,16 @@ impl AppCredentials {
         if !self.is_own(old) {
             // A store that is briefly unreachable shouldn't leave the old key
             // live until the next restart or rotation.
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                match self.backend.revoke_key(app, old).await {
-                    Ok(()) => break,
-                    Err(_) if attempt < 3 => tokio::time::sleep(Duration::from_millis(500)).await,
-                    Err(error) => {
-                        let error =
-                            error.context(format!("revoke App {app}'s old storage credentials"));
-                        // The old key, possibly leaked, survives: say so in
-                        // status until a later retire revokes it.
-                        self.failed(app, format!("{error:#}"));
-                        return Err(error);
-                    }
-                }
+            let retry = Retry {
+                attempts: 3,
+                interval: Duration::from_millis(500),
+            };
+            if let Err(error) = retry.probe(|| self.backend.revoke_key(app, old)).await {
+                let error = error.context(format!("revoke App {app}'s old storage credentials"));
+                // The old key, possibly leaked, survives: say so in
+                // status until a later retire revokes it.
+                self.failed(app, format!("{error:#}"));
+                return Err(error);
             }
             self.errors.lock().unwrap().remove(app);
         }
@@ -651,27 +673,21 @@ impl AppCredentials {
         let Some((old, new)) = vault.load_pending(app, created).await? else {
             return Ok(());
         };
-        let Some(held) = vault.load(app, created).await? else {
-            // Nothing stored: the App runs on organismd's own, and nothing
-            // holds `new`, which a crash left live.
-            let revoked = match self.is_own(&old) {
-                true => self.backend.revoke(app).await,
-                false => self.backend.revoke_key(app, &new).await,
-            };
-            revoked
-                .with_context(|| format!("revoke App {app}'s unused new storage credentials"))?;
-            self.unused_key_revoked(app);
-            return vault.remove_pending(app, created).await;
-        };
-        if held.access_key_id == new.access_key_id {
+        let held = vault.load(app, created).await?;
+        if held
+            .as_ref()
+            .is_some_and(|held| held.access_key_id == new.access_key_id)
+        {
             return self.retired(app, created, &old).await;
         }
-        if held.access_key_id == old.access_key_id {
-            let revoked = match self.is_own(&old) {
-                true => self.backend.revoke(app).await,
-                false => self.backend.revoke_key(app, &new).await,
-            };
-            revoked
+        // Nothing stored (the App runs on organismd's own) or still on the
+        // old key: nothing holds `new`, which a crash left live.
+        if held
+            .as_ref()
+            .is_none_or(|held| held.access_key_id == old.access_key_id)
+        {
+            self.revoke_new(app, &old, &new)
+                .await
                 .with_context(|| format!("revoke App {app}'s unused new storage credentials"))?;
             self.unused_key_revoked(app);
         }
@@ -701,16 +717,20 @@ impl AppCredentials {
         }
         let new = (self.issued.lock().unwrap()).insert(app.to_string(), (created, old.clone()));
         if let Some((_, new)) = new.filter(|(_, new)| new.access_key_id != old.access_key_id) {
-            let revoked = match self.is_own(old) {
-                true => self.backend.revoke(app).await,
-                false => self.backend.revoke_key(app, &new).await,
-            };
             // The record stays while the new key does, for settle.
-            revoked
+            self.revoke_new(app, old, &new)
+                .await
                 .with_context(|| format!("revoke App {app}'s unused new storage credentials"))?;
         }
         vault.remove_pending(app, created).await
     }
+}
+
+/// Why issuing or revoking an App's credentials last failed.
+struct StatusError {
+    /// An unused new key could not be revoked and is still live.
+    unused_key: bool,
+    message: String,
 }
 
 /// Issued credentials, encrypted to the secrets identity, at
@@ -775,11 +795,7 @@ impl Vault {
             .with_context(|| format!("decrypt App {app}'s storage credentials"))?;
         let stored: Stored = serde_json::from_slice(&plaintext)
             .with_context(|| format!("read App {app}'s decrypted storage credentials"))?;
-        Ok(Some(Credentials {
-            access_key_id: stored.access_key_id,
-            secret_access_key: stored.secret_access_key,
-            session_token: None,
-        }))
+        Ok(Some(stored.credentials()))
     }
 
     async fn remove(&self, app: &str, created: u64) -> anyhow::Result<()> {
@@ -835,12 +851,10 @@ impl Vault {
     }
 
     async fn save(&self, app: &str, created: u64, credentials: &Credentials) -> anyhow::Result<()> {
-        let stored = Stored {
-            access_key_id: credentials.access_key_id.clone(),
-            secret_access_key: credentials.secret_access_key.clone(),
-        };
-        let ciphertext = (self.sealer.seal(&serde_json::to_vec(&stored)?))
-            .with_context(|| format!("encrypt App {app}'s storage credentials"))?;
+        let ciphertext = (self
+            .sealer
+            .seal(&serde_json::to_vec(&Stored::of(credentials))?))
+        .with_context(|| format!("encrypt App {app}'s storage credentials"))?;
         self.bucket()?
             .put(&Self::key(app, created), ciphertext)
             .await
