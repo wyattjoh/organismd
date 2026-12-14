@@ -146,6 +146,11 @@ impl TestBucket {
         store::get(self, key)
     }
 
+    /// The bytes of the object at `key`, if there is one.
+    pub fn get_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        store::get_bytes(self, key)
+    }
+
     /// Copies a directory of test objects into a Prefix in one S3 API operations.
     pub fn mirror(&self, directory: &Path, prefix: &str) {
         fn copy(bucket: &TestBucket, directory: &Path, root: &Path, prefix: &str) {

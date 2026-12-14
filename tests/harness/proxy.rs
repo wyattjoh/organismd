@@ -34,6 +34,8 @@ struct Metrics {
 #[derive(Clone, Default)]
 struct Held {
     needle: Arc<Mutex<Option<Vec<u8>>>>,
+    /// A second needle, matched as an alternative to `needle`.
+    also: Arc<Mutex<Option<Vec<u8>>>>,
     /// Holds only the first request that matches, letting later ones by.
     first_only: Arc<AtomicBool>,
     /// Matching requests to let through before applying the rule.
@@ -207,6 +209,13 @@ impl Proxy {
         self.refused.matched.store(0, Ordering::SeqCst);
         *self.refused.reply.lock().unwrap() = None;
         *self.refused.needle.lock().unwrap() = needle.map(|needle| needle.as_bytes().to_vec());
+        *self.refused.also.lock().unwrap() = None;
+    }
+
+    /// [`Self::refuse_matching`] for requests containing either needle.
+    pub fn refuse_matching_either(&self, first: &str, second: &str) {
+        self.refuse_matching(Some(first));
+        *self.refused.also.lock().unwrap() = Some(second.as_bytes().to_vec());
     }
 
     /// Lets `skip` matching requests through, then refuses the next one.
@@ -413,11 +422,14 @@ fn pump(
 }
 
 fn matches(held: &Held, chunk: &[u8]) -> bool {
-    let matched = held.needle.lock().unwrap().as_ref().is_some_and(|needle| {
-        chunk
-            .windows(needle.len())
-            .any(|window| window == needle.as_slice())
-    });
+    let contains = |needle: &Option<Vec<u8>>| {
+        needle.as_ref().is_some_and(|needle| {
+            chunk
+                .windows(needle.len())
+                .any(|window| window == needle.as_slice())
+        })
+    };
+    let matched = contains(&held.needle.lock().unwrap()) || contains(&held.also.lock().unwrap());
     if matched {
         held.matched.fetch_add(1, Ordering::SeqCst);
     }

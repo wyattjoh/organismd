@@ -118,6 +118,18 @@ pub fn get(bucket: &TestBucket, key: &str) -> Option<String> {
     )
 }
 
+pub fn get_bytes(bucket: &TestBucket, key: &str) -> Option<Vec<u8>> {
+    let client = store(
+        &bucket.name,
+        &require_env("ORGANISM_TEST_S3_ACCESS_KEY_ID"),
+        &require_env("ORGANISM_TEST_S3_SECRET_ACCESS_KEY"),
+    );
+    runtime().block_on(async {
+        let result = client.get(&ObjectPath::from(key)).await.ok()?;
+        Some(result.bytes().await.ok()?.to_vec())
+    })
+}
+
 pub fn get_as(
     bucket: &TestBucket,
     access_key: &str,

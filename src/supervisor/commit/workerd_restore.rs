@@ -133,13 +133,15 @@ impl Supervisor {
         // on organismd's own; a rotation a stopped organismd left half done
         // is finished or undone before the Instance reads the credentials.
         let credentials = self.storage.credentials();
+        // Settle first: migrate would issue yet another key beside a pending
+        // rotation's.
+        if let Err(error) = credentials.settle(name, created).await {
+            eprintln!("organismd: could not settle App {name}'s storage rotation: {error:#}");
+        }
         if let Some(error) = credentials.migrate(name, created).await {
             eprintln!(
                 "organismd: App {name} stays on organismd's own storage credentials: {error:#}"
             );
-        }
-        if let Err(error) = credentials.settle(name, created).await {
-            eprintln!("organismd: could not settle App {name}'s storage rotation: {error:#}");
         }
         match self.start_committed_workerd(name, created, restarts).await {
             Ok(node) => Some(node),

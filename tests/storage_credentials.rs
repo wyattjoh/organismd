@@ -315,6 +315,16 @@ fn a_rotation_whose_old_key_cannot_be_revoked_finishes_when_the_daemon_restarts(
     let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
     assert_eq!(status, 500, "{body}\n{}", daemon.logs());
     assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/old-still-works"));
+    // The surviving old key shows in status, so an operator rotating over a
+    // suspected leak sees it.
+    let view = view_of(&daemon, "shop");
+    assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
+    assert!(
+        view["storageCredentials"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("old storage credentials")),
+        "{view}"
+    );
     let (new_access, new_secret, _) = node_key(&daemon, "shop");
     assert_ne!(new_access, access);
     assert!(
@@ -331,6 +341,10 @@ fn a_rotation_whose_old_key_cannot_be_revoked_finishes_when_the_daemon_restarts(
     let daemon = harness.daemon_with(&bucket, config());
     assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=restarted"), "ok");
     assert_eq!(node_key(&daemon, "shop").0, new_access);
+    assert_eq!(
+        view_of(&daemon, "shop")["storageCredentials"],
+        json!({ "state": "issued" })
+    );
     assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/old-key"));
     assert!(bucket.allows(&new_access, &new_secret, KeyAccess::Write, "shop/new-key"));
     assert!(
@@ -557,6 +571,70 @@ fn a_second_rotation_never_leaks_the_key_a_failed_first_one_left_live() {
         "shop/second-dead"
     ));
     assert_eq!(daemon.app_get("shop", "/r2?k=after"), (200, "ok".into()));
+}
+
+#[test]
+fn a_rotation_off_organismds_own_that_cannot_clean_up_still_revokes_its_key_on_restart() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let data = tempfile::TempDir::new().unwrap();
+    let identity = identity();
+    let config = |storage| DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        data_dir: Some(data.path().to_path_buf()),
+        storage_credentials: storage,
+        secrets_identity: Some(identity.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config(Some(json!({ "mode": "shared" }))));
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    daemon.stop();
+
+    // The switch's key fails the probe, so the App stays on organismd's own.
+    proxy.refuse_matching(Some("/shop/organism-credentials-probe"));
+    let mut daemon = harness.daemon_with(&bucket, config(prefix_mode()));
+    assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
+    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
+
+    // A rotation whose new key can be neither stored nor revoked leaves it
+    // live, recorded.
+    proxy.refuse_matching_either("storage-credentials.age", "Action=DeleteAccessKey");
+    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
+    let pending = bucket
+        .keys("_organism/secrets/shop")
+        .into_iter()
+        .find(|key| key.ends_with("storage-rotation.age"))
+        .expect("the unused key stays recorded");
+    let opened = age::decrypt(
+        &identity.parse::<age::x25519::Identity>().unwrap(),
+        &bucket.get_bytes(&pending).unwrap(),
+    )
+    .unwrap();
+    let pending: Value = serde_json::from_slice(&opened).unwrap();
+    let (leaked, leaked_secret) = (
+        pending["new"]["accessKeyId"].as_str().unwrap().to_string(),
+        pending["new"]["secretAccessKey"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    assert!(bucket.allows(&leaked, &leaked_secret, KeyAccess::Write, "shop/leaked"));
+    daemon.stop();
+
+    proxy.refuse_matching(None);
+    let daemon = harness.daemon_with(&bucket, config(prefix_mode()));
+    assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
+    assert!(!bucket.allows(&leaked, &leaked_secret, KeyAccess::Write, "shop/leaked"));
+    assert!(
+        !bucket
+            .keys("_organism/secrets/shop")
+            .iter()
+            .any(|key| key.ends_with("storage-rotation.age")),
+        "the settled rotation is forgotten"
+    );
 }
 
 #[test]

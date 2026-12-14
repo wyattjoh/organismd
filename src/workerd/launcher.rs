@@ -172,18 +172,31 @@ impl CredentialsFile {
         let temp = self
             .path
             .with_extension(format!("next-{}", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        writeln!(file, "AWS_ACCESS_KEY_ID={access_key_id}")?;
-        writeln!(file, "AWS_SECRET_ACCESS_KEY={secret_access_key}")?;
-        if let Some(token) = session_token {
-            writeln!(file, "AWS_SESSION_TOKEN={token}")?;
+        // A temp an earlier failed rotation left would refuse create_new.
+        match fs::remove_file(&temp) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
         }
-        file.sync_all()?;
-        fs::rename(temp, &self.path).context("rotate workerd credentials by rename")
+        let written = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            writeln!(file, "AWS_ACCESS_KEY_ID={access_key_id}")?;
+            writeln!(file, "AWS_SECRET_ACCESS_KEY={secret_access_key}")?;
+            if let Some(token) = session_token {
+                writeln!(file, "AWS_SESSION_TOKEN={token}")?;
+            }
+            file.sync_all()
+        })();
+        let renamed = written.map_err(anyhow::Error::from).and_then(|()| {
+            fs::rename(&temp, &self.path).context("rotate workerd credentials by rename")
+        });
+        if renamed.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        renamed
     }
 }
 
@@ -585,6 +598,19 @@ pub(crate) async fn ready(addr: SocketAddr) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rotation_replaces_a_stale_temp_file_instead_of_failing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("aws-credentials");
+        let file = CredentialsFile::at(path.clone());
+        let stale = path.with_extension(format!("next-{}", std::process::id()));
+        fs::write(&stale, "left by a failed rotation").unwrap();
+        file.rotate("id", "secret", None).unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("AWS_ACCESS_KEY_ID=id"), "{content}");
+        assert!(!stale.exists());
+    }
 
     #[tokio::test]
     async fn control_stream_pair_is_nonblocking_and_ready_for_tokio() {

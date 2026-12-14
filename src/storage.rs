@@ -549,9 +549,11 @@ impl AppCredentials {
             false => self.backend.rotate(app, &old).await,
         }
         .with_context(|| format!("issue App {app} new storage credentials"))?;
+        // The record comes first, before anything can fail or crash with the
+        // new key live and unrecorded.
         let kept = async {
-            self.backend.probe(app, &new).await?;
             vault.save_pending(app, created, &old, &new).await?;
+            self.backend.probe(app, &new).await?;
             vault.save(app, created, &new).await
         }
         .await;
@@ -560,12 +562,22 @@ impl AppCredentials {
                 true => self.backend.revoke(app).await,
                 false => self.backend.revoke_key(app, &new).await,
             };
-            if let Err(revoke) = revoked {
-                eprintln!(
-                    "organismd: could not revoke App {app}'s new storage credentials after the rotation failed: {revoke:#}"
-                );
+            match revoked {
+                Ok(()) => {
+                    let _ = vault.remove_pending(app, created).await;
+                }
+                // The record stays, so the next rotation or restart revokes
+                // the new key, which the App doesn't hold.
+                Err(revoke) => {
+                    eprintln!(
+                        "organismd: could not revoke App {app}'s new storage credentials after the rotation failed: {revoke:#}"
+                    );
+                    self.failed(
+                        app,
+                        format!("an unused new storage key is still live until it is revoked: {revoke:#}"),
+                    );
+                }
             }
-            let _ = vault.remove_pending(app, created).await;
             return Err(error);
         }
         self.held(app, created, new);
@@ -592,12 +604,16 @@ impl AppCredentials {
                     Ok(()) => break,
                     Err(_) if attempt < 3 => tokio::time::sleep(Duration::from_millis(500)).await,
                     Err(error) => {
-                        return Err(
-                            error.context(format!("revoke App {app}'s old storage credentials"))
-                        );
+                        let error =
+                            error.context(format!("revoke App {app}'s old storage credentials"));
+                        // The old key, possibly leaked, survives: say so in
+                        // status until a later retire revokes it.
+                        self.failed(app, format!("{error:#}"));
+                        return Err(error);
                     }
                 }
             }
+            self.errors.lock().unwrap().remove(app);
         }
         match &self.vault {
             Some(vault) => vault.remove_pending(app, created).await,
@@ -624,6 +640,14 @@ impl AppCredentials {
             return Ok(());
         };
         let Some(held) = vault.load(app, created).await? else {
+            // Nothing stored: the App runs on organismd's own, and nothing
+            // holds `new`, which a crash left live.
+            let revoked = match self.is_own(&old) {
+                true => self.backend.revoke(app).await,
+                false => self.backend.revoke_key(app, &new).await,
+            };
+            revoked
+                .with_context(|| format!("revoke App {app}'s unused new storage credentials"))?;
             return vault.remove_pending(app, created).await;
         };
         if held.access_key_id == new.access_key_id {
