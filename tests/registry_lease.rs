@@ -10,7 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, TestBucket, only_worker, process_alive, wait_until};
+use harness::{
+    Daemon, DaemonConfig, Harness, TestBucket, greeter, only_worker, process_alive, wait_until,
+};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,13 +38,20 @@ fn running_node(daemon: &harness::Daemon, name: &str) -> u32 {
     })
 }
 
+/// Creates the App and commits a Worker, since an App has an Instance only
+/// after its first Commit.
+fn deployed(daemon: &Daemon, name: &str) {
+    daemon.create_app(name);
+    daemon.commit_artifact(name, greeter("ok"));
+}
+
 #[test]
 fn a_restarted_daemon_restores_every_app_from_the_registry() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    first.create_app("shop");
-    first.create_app("blog");
+    deployed(&first, "shop");
+    deployed(&first, "blog");
     let mut records = bucket.keys("_organism/apps");
     records.sort();
     assert_eq!(
@@ -128,7 +137,7 @@ fn a_second_daemon_on_the_same_bucket_is_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let first = harness.daemon(&bucket);
-    first.create_app("shop");
+    deployed(&first, "shop");
 
     let output = harness.daemon_refusal(&bucket, DaemonConfig::default());
 
@@ -152,10 +161,13 @@ fn a_crashed_daemons_lease_expires_and_another_daemon_takes_over() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut crashed = harness.daemon_with(&bucket, short_lease());
-    crashed.create_app("shop");
+    deployed(&crashed, "shop");
     let old_pid = running_node(&crashed, "shop");
     crashed.kill();
-    // Its Nodes die with it.
+    // Its Nodes die with it where the kernel has a parent-death signal; macOS
+    // has none, so there the test ends the Node as that signal would.
+    #[cfg(not(target_os = "linux"))]
+    harness::signal(old_pid, libc::SIGKILL);
     wait_until("the crashed daemon's Node to exit", NODE_TIMEOUT, || {
         (!process_alive(old_pid)).then_some(())
     });
@@ -182,7 +194,7 @@ fn a_daemon_that_loses_its_lease_kills_every_node_and_stops() {
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
     for name in ["shop", "blog"] {
-        first.create_app(name);
+        deployed(&first, name);
     }
     first.stop();
 
@@ -700,7 +712,8 @@ fn a_manual_failure_supersedes_an_older_retry_timer() {
     );
     daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
-    proxy.refuse_matching(Some("list-type=2"));
+    // Fault only the App Prefix listing; other listings are not the retry.
+    proxy.refuse_matching(Some("?list-type=2&prefix=shop%2F HTTP/1.1"));
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     wait_until("first automatic failure", NODE_TIMEOUT, || {
         (daemon
@@ -716,7 +729,7 @@ fn a_manual_failure_supersedes_an_older_retry_timer() {
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     assert!(automatic_failure.elapsed() < Duration::from_secs(2));
     proxy.refuse_matching(None);
-    proxy.hold_matching("list-type=2");
+    proxy.hold_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
     thread::sleep(Duration::from_millis(2500).saturating_sub(automatic_failure.elapsed()));
     assert!(
         !proxy.holding(),
@@ -843,8 +856,8 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    first.create_app("shop");
-    first.create_app("blog");
+    deployed(&first, "shop");
+    deployed(&first, "blog");
     first.stop();
 
     // A daemon died after marking shop deleted and deleting part of its
@@ -1153,7 +1166,7 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
             ..short_lease()
         },
     );
-    daemon.create_app("shop");
+    deployed(&daemon, "shop");
     running_node(&daemon, "shop");
     bucket.put("shop/data", "kept");
     let record = bucket

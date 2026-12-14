@@ -68,7 +68,7 @@ fn app() -> Value {
     json!({ "name": "shop", "owner": "alchemy:shop" })
 }
 
-/// A daemon whose bucket requests, celld's included, go through `proxy`.
+/// A daemon whose bucket requests go through `proxy`.
 fn proxied(harness: &Harness, bucket: &TestBucket, proxy: &Proxy) -> Daemon {
     harness.daemon_with(
         bucket,
@@ -98,7 +98,7 @@ fn forward_held_and_wait(proxy: &Proxy) {
 }
 
 #[test]
-fn a_commit_whose_lease_expires_before_celld_deploy_is_refused() {
+fn a_commit_whose_lease_expires_before_its_artifact_is_read_is_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -442,20 +442,19 @@ fn a_commit_whose_lease_is_lost_mid_deploy_finishes_and_answers_409() {
     assert_eq!(status, 200, "v1: {body}\n{}", daemon.logs());
     let first_version = body["version"].as_str().unwrap().to_string();
 
-    // celld deploy has published the new Consumer's attachment and is about
-    // to move the named Deployment pointer when the lease passes to the
-    // next deploy. It runs on to the end regardless.
+    // v2's Registry record is written and its Instance published when the
+    // lease passes to the next deploy, during the cleanup that follows. The
+    // Commit runs on to the end regardless.
     let consuming = stage_with(&lease, &daemon, queued("v2", true));
-    proxy.hold_first_matching(&format!(
-        "PUT /{}/shop/deploy/shop/current.json",
-        bucket.name
-    ));
+    proxy.hold_first_response_matching("list-type=2&prefix=_organism%2Fsecrets%2F");
     let (next, (status, body)) = thread::scope(|scope| {
         let commit = scope.spawn(|| commit_with(&lease, &daemon, &consuming));
-        wait_held(&proxy);
+        wait_until("the held Registry answer", HOLD_TIMEOUT, || {
+            proxy.holding_response().then_some(())
+        });
         lease.release(&daemon);
         let next = Lease::take(&daemon, "dev", 60);
-        proxy.forward_held();
+        proxy.forward_held_response();
         (next, commit.join().unwrap())
     });
     assert_eq!(status, 409, "{body}\n{}", daemon.logs());
@@ -463,7 +462,7 @@ fn a_commit_whose_lease_is_lost_mid_deploy_finishes_and_answers_409() {
         body["error"]
             .as_str()
             .unwrap()
-            .contains("now serves Version"),
+            .contains("Stack lease was lost"),
         "{body}"
     );
     let (_, app) = daemon.request("GET", "/apps/shop", None);
