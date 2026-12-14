@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Show an App's settings, Node, and deletion state.
+    /// Show an App's settings, Instance, and deletion state.
     Show {
         name: String,
         /// Print the API response as JSON.
@@ -56,13 +56,13 @@ pub enum Command {
 #[derive(Args)]
 #[group(id = "changes", required = true, multiple = true)]
 pub struct Update {
-    /// The Node's memory limit in MB, or auto to restore automatic sharing.
+    /// The Instance's memory limit in MB, or auto to restore automatic sharing.
     #[arg(long, value_name = "MB|auto", value_parser = parse_limit)]
     memory_mb: Option<Limit>,
-    /// Replace the whole Node environment; repeat for each variable to keep.
+    /// Replace the whole App environment; repeat for each variable to keep.
     #[arg(long, value_name = "KEY=VALUE", value_parser = parse_env, conflicts_with = "clear_env")]
     env: Vec<(String, String)>,
-    /// Remove every App-specific Node environment variable.
+    /// Remove every App-specific environment variable.
     #[arg(long)]
     clear_env: bool,
 }
@@ -265,8 +265,8 @@ fn print_app(body: &[u8], json: bool) -> anyhow::Result<()> {
         ]);
     }
     let apps = std::slice::from_ref(&app);
-    print!("{}\n{}", super::table(&fields), super::node_table(apps));
-    print!("{}", super::node_errors(apps));
+    print!("{}\n{}", super::table(&fields), super::instance_table(apps));
+    print!("{}", super::instance_errors(apps));
     Ok(())
 }
 

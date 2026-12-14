@@ -972,11 +972,11 @@ fn memory_only_update_rolls_the_committed_instance_and_can_return_to_automatic()
         assert_eq!(rolled["memoryMb"], memory, "{rolled}");
         assert_eq!(rolled["version"], first["version"], "{rolled}");
         assert_ne!(
-            rolled["nodes"][0]["pid"], previous["nodes"][0]["pid"],
+            rolled["instances"][0]["pid"], previous["instances"][0]["pid"],
             "{rolled}"
         );
         assert!(!process_alive(
-            previous["nodes"][0]["pid"].as_u64().unwrap() as u32
+            previous["instances"][0]["pid"].as_u64().unwrap() as u32
         ));
         let addr = format!("127.0.0.1:{}", rolled["port"]);
         assert_eq!(http_get(&addr, "/"), (200, "ok".into()));
@@ -1099,7 +1099,7 @@ fn first_commit_refuses_unsettled_or_invalid_class_migrations_before_launch() {
         );
         assert_eq!(bucket.get("_organism/apps/shop.json").unwrap(), original);
         let (_, app) = daemon.request("GET", "/apps/shop", None);
-        assert!(app["nodes"].as_array().unwrap().is_empty(), "{app}");
+        assert!(app["instances"].as_array().unwrap().is_empty(), "{app}");
     }
 }
 
@@ -1110,7 +1110,7 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     let mut daemon = harness.daemon(&bucket);
 
     let app = daemon.create_app("idle");
-    assert!(app["nodes"].as_array().unwrap().is_empty(), "{app}");
+    assert!(app["instances"].as_array().unwrap().is_empty(), "{app}");
     assert!(app["version"].is_null(), "{app}");
     assert!(app["workers"].as_array().unwrap().is_empty(), "{app}");
 
@@ -1148,13 +1148,16 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     assert_eq!(status, 200, "{running}");
     assert!(!committed["version"].as_str().unwrap().is_empty());
     assert_eq!(running["version"], committed["version"]);
-    assert_eq!(running["nodes"].as_array().unwrap().len(), 1, "{running}");
-    let node = &running["nodes"][0];
+    assert_eq!(
+        running["instances"].as_array().unwrap().len(),
+        1,
+        "{running}"
+    );
+    let node = &running["instances"][0];
     let pid = node["pid"].as_u64().unwrap() as u32;
     assert!(process_alive(pid));
     assert_eq!(node["running"], true, "{node}");
-    assert_eq!(node["healthy"], true, "{node}");
-    assert!(node["internalPort"].is_null(), "{node}");
+    assert_eq!(node["ready"], true, "{node}");
     if harness::sandbox_mode() == "landlock" {
         assert_eq!(node["sandboxed"], true, "{node}");
         assert_eq!(process_no_new_privs(pid), Some(true), "{node}");
@@ -1190,9 +1193,9 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     assert_eq!(status, 200, "{app}");
     assert_eq!(app["startError"], Value::Null, "{app}\n{}", restored.logs());
     assert_eq!(app["version"], committed["version"], "{app}");
-    assert_eq!(app["nodes"][0]["healthy"], true, "{app}");
+    assert_eq!(app["instances"][0]["ready"], true, "{app}");
     if harness::sandbox_mode() == "landlock" {
-        let node = &app["nodes"][0];
+        let node = &app["instances"][0];
         assert_eq!(node["sandboxed"], true, "{node}");
         assert_eq!(
             process_no_new_privs(node["pid"].as_u64().unwrap() as u32),
@@ -1209,7 +1212,7 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     let (_, idle) = restored.request("GET", "/apps/uncommitted", None);
     assert_eq!(idle["startError"], Value::Null, "{idle}");
     assert_eq!(idle["version"], Value::Null, "{idle}");
-    assert!(idle["nodes"].as_array().unwrap().is_empty(), "{idle}");
+    assert!(idle["instances"].as_array().unwrap().is_empty(), "{idle}");
 }
 
 #[test]
@@ -1251,7 +1254,7 @@ fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object(
     assert_eq!(result["artifact"], default);
     let (_, old) = daemon.request("GET", "/apps/shop", None);
     let port = old["port"].as_u64().unwrap() as u16;
-    let pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let pid = old["instances"][0]["pid"].as_u64().unwrap() as u32;
     let old_addr = format!("127.0.0.1:{port}");
     let new_addr = format!("127.0.0.1:{}", port + 2);
     assert_eq!(http_get(&old_addr, "/count?name=a"), (200, "1".into()));
@@ -1328,7 +1331,7 @@ fn routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object(
             Harness::memory_budget_mb(),
             "{app}"
         );
-        assert!(app["nodes"][0]["cgroup"].is_null(), "{app}");
+        assert!(app["instances"][0]["cgroup"].is_null(), "{app}");
         let still_old = fetch(&pending["old.example.test"], "old.example.test");
         let candidate_catalog = fetch(&new_addr, "new.example.test");
         // Only the old Instance owns this object. This call crosses the peer socket.
@@ -1445,7 +1448,7 @@ fn native_secret_rotation_keeps_both_sets_until_the_predecessor_is_reaped() {
     assert_eq!(bucket.keys(prefix), [initial_key.as_str()]);
     let (_, old) = daemon.request("GET", app_url, None);
     let old_port = old["port"].as_u64().unwrap();
-    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let old_pid = old["instances"][0]["pid"].as_u64().unwrap() as u32;
     let old_record = stored();
     let old_key = set_key(&old_record);
     let old_ciphertext = bucket.get(&old_key).unwrap();
@@ -1456,7 +1459,7 @@ fn native_secret_rotation_keeps_both_sets_until_the_predecessor_is_reaped() {
     assert_eq!(status, 500, "{refusal}");
     assert_eq!(stored()["secretSet"], old_record["secretSet"]);
     assert_eq!(
-        daemon.request("GET", app_url, None).1["nodes"][0]["pid"],
+        daemon.request("GET", app_url, None).1["instances"][0]["pid"],
         old_pid
     );
     assert_binding(old_port, first);
@@ -1649,7 +1652,7 @@ fn mixed_overlap_roll_acknowledges_settings_and_workers_together() {
     assert_eq!(status, 200, "{patched}");
     let (_, old) = daemon.request("GET", "/apps/shop", None);
     let port = old["port"].as_u64().unwrap() as u16;
-    let pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let pid = old["instances"][0]["pid"].as_u64().unwrap() as u32;
     let id = daemon.stage(greeter("new"));
     let key = "_organism/apps/shop.json";
     let record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
@@ -1676,7 +1679,7 @@ fn mixed_overlap_roll_acknowledges_settings_and_workers_together() {
         assert_eq!(stored[field], record[field], "{field}");
     }
     let (_, retained) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(retained["nodes"][0]["pid"], pid);
+    assert_eq!(retained["instances"][0]["pid"], pid);
     assert_eq!(
         http_get(&format!("127.0.0.1:{port}"), "/"),
         (200, "old".into())
@@ -1909,7 +1912,7 @@ fn class_rename_stops_before_launch_restores_on_failure_and_preserves_sql() {
     daemon.commit("shop", &id);
     let (_, old) = daemon.request("GET", "/apps/shop", None);
     let port = old["port"].as_u64().unwrap() as u16;
-    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let old_pid = old["instances"][0]["pid"].as_u64().unwrap() as u32;
     let old_addr = format!("127.0.0.1:{port}");
     let new_addr = format!("127.0.0.1:{}", port + 2);
     assert_eq!(http_get(&old_addr, "/count?name=a"), (200, "1".into()));
@@ -1938,9 +1941,9 @@ fn class_rename_stops_before_launch_restores_on_failure_and_preserves_sql() {
     assert!(!process_alive(old_pid));
     let (_, recovered) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(recovered["version"], old["version"]);
-    assert_eq!(recovered["nodes"][0]["generation"], 0);
+    assert_eq!(recovered["instances"][0]["generation"], 0);
     assert_eq!(recovered["port"], port);
-    let recovered_pid = recovered["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let recovered_pid = recovered["instances"][0]["pid"].as_u64().unwrap() as u32;
     assert_ne!(recovered_pid, old_pid);
     assert_eq!(http_get(&old_addr, "/count?name=a"), (200, "2".into()));
 
@@ -2213,7 +2216,7 @@ fn worker_service_rename_stops_the_old_instance_even_without_classes() {
     let id = daemon.stage(greeter("before"));
     daemon.commit("shop", &id);
     let (_, old) = daemon.request("GET", "/apps/shop", None);
-    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let old_pid = old["instances"][0]["pid"].as_u64().unwrap() as u32;
     let before = bucket.get("_organism/apps/shop.json").unwrap();
     let id = daemon.stage(greeter("after"));
     proxy.hold_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
@@ -2240,7 +2243,7 @@ fn worker_service_rename_stops_the_old_instance_even_without_classes() {
     });
     let (_, current) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(current["defaultScript"], "new-name");
-    assert_eq!(current["nodes"][0]["generation"], 1);
+    assert_eq!(current["instances"][0]["generation"], 1);
     assert_eq!(
         http_get(&format!("127.0.0.1:{}", current["port"]), "/"),
         (200, "after".into())
@@ -2278,7 +2281,7 @@ fn asset_body_rolls_even_when_the_config_version_is_equal() {
     let new = deploy(b"new asset");
     assert_eq!(new["version"], old["version"]);
     assert_ne!(new["port"], old["port"]);
-    assert_eq!(new["nodes"][0]["generation"], 1);
+    assert_eq!(new["instances"][0]["generation"], 1);
     assert_eq!(
         http_get(&format!("127.0.0.1:{}", new["port"]), "/hello.txt"),
         (200, "new asset".into())
@@ -2311,7 +2314,7 @@ fn restart_relocates_the_instance_without_changing_version_and_publishes_after_a
         200
     );
     let (_, before) = daemon.request("GET", "/apps/shop", None);
-    let pid = before["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let pid = before["instances"][0]["pid"].as_u64().unwrap() as u32;
     let port = before["port"].as_u64().unwrap() as u16;
     let key = "_organism/apps/shop.json";
     let address = format!("127.0.0.1:{port}");
@@ -2327,7 +2330,7 @@ fn restart_relocates_the_instance_without_changing_version_and_publishes_after_a
         || TcpListener::bind(("127.0.0.1", port)).ok(),
     );
     wait_until("crash backoff", Duration::from_secs(5), || {
-        let node = daemon.request("GET", "/apps/shop", None).1["nodes"][0].clone();
+        let node = daemon.request("GET", "/apps/shop", None).1["instances"][0].clone();
         (node["running"] == false && node["backoff"]["delayMs"] == 1000).then_some(())
     });
     assert!(!process_alive(pid));
@@ -2354,20 +2357,20 @@ fn restart_relocates_the_instance_without_changing_version_and_publishes_after_a
     let stopped_routes = pingap_routes(&daemon.data_dir);
     proxy.forward_held_response();
     assert_eq!(pending["port"], port, "{pending}");
-    assert_eq!(pending["nodes"][0]["running"], false, "{pending}");
+    assert_eq!(pending["instances"][0]["running"], false, "{pending}");
     assert!(stopped_routes.is_empty(), "{stopped_routes:?}");
     assert_ne!(recorded["port"], port, "{recorded}");
     assert_eq!(recorded["version"], before["version"], "{recorded}");
     assert_eq!(
-        recorded["generation"], before["nodes"][0]["generation"],
+        recorded["generation"], before["instances"][0]["generation"],
         "{recorded}"
     );
     let running = wait_until("the replacement Instance", Duration::from_secs(10), || {
         let (_, app) = daemon.request("GET", "/apps/shop", None);
-        (app["nodes"][0]["healthy"] == true).then_some(app)
+        (app["instances"][0]["ready"] == true).then_some(app)
     });
-    assert_ne!(running["nodes"][0]["pid"], pid, "{running}");
-    assert_eq!(running["nodes"][0]["restarts"], 1, "{running}");
+    assert_ne!(running["instances"][0]["pid"], pid, "{running}");
+    assert_eq!(running["instances"][0]["restarts"], 1, "{running}");
     assert_eq!(running["port"], recorded["port"], "{running}");
     let address = format!("127.0.0.1:{}", running["port"]);
     assert_eq!(http_get(&address, "/"), (200, "hello again".into()));
@@ -2410,7 +2413,7 @@ fn a_refused_version_repair_keeps_the_commit_down_until_a_retry_is_acknowledged(
         "{down}\n{}",
         restored.logs()
     );
-    assert!(down["nodes"].as_array().unwrap().is_empty(), "{down}");
+    assert!(down["instances"].as_array().unwrap().is_empty(), "{down}");
     assert_eq!(down["version"], drift["version"], "{down}");
     assert_eq!(proxy.refused_matches(), 1);
     let logs = restored.logs();
@@ -2421,7 +2424,7 @@ fn a_refused_version_repair_keeps_the_commit_down_until_a_retry_is_acknowledged(
     );
     let running = wait_until("Version repair retry", Duration::from_secs(15), || {
         let (_, app) = restored.request("GET", "/apps/shop", None);
-        (app["nodes"][0]["healthy"] == true).then_some(app)
+        (app["instances"][0]["ready"] == true).then_some(app)
     });
     assert_eq!(running["version"], original["version"], "{running}");
     assert_eq!(running["startError"], Value::Null, "{running}");
@@ -2511,7 +2514,7 @@ fn restore_refuses_to_invent_a_missing_committed_class_key() {
             .contains("recorded class keys"),
         "{down}"
     );
-    assert!(down["nodes"].as_array().unwrap().is_empty(), "{down}");
+    assert!(down["instances"].as_array().unwrap().is_empty(), "{down}");
     let (status, error) =
         restored.request("POST", "/apps/shop/commit", Some(only_worker("shop", &id)));
     assert_eq!(status, 400, "{error}");
@@ -2558,7 +2561,7 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
     assert!(record["deployed"].is_null(), "{record}");
     assert!(record["version"].is_null(), "{record}");
     assert!(
-        daemon.request("GET", "/apps/shop", None).1["nodes"]
+        daemon.request("GET", "/apps/shop", None).1["instances"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -2581,7 +2584,10 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
         let routes = pingap_routes(&daemon.data_dir);
         proxy.forward_held();
         assert!(pending["version"].is_null(), "{pending}");
-        assert!(pending["nodes"].as_array().unwrap().is_empty(), "{pending}");
+        assert!(
+            pending["instances"].as_array().unwrap().is_empty(),
+            "{pending}"
+        );
         assert_eq!(durable, stored);
         assert!(routes.is_empty(), "{routes:?}");
         let (status, body) = committing.join().unwrap();
@@ -2590,7 +2596,7 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
     });
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], committed["version"]);
-    let pid = app["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let pid = app["instances"][0]["pid"].as_u64().unwrap() as u32;
     assert_eq!(
         http_get(&format!("127.0.0.1:{}", app["port"]), "/"),
         (200, "ready".into())
@@ -2603,7 +2609,8 @@ fn registry_refusal_reaps_the_candidate_and_a_retry_only_publishes_after_ack() {
     // A committed App is still committed after its Instance goes down.
     signal(pid, libc::SIGKILL);
     wait_until("workerd to exit", Duration::from_secs(5), || {
-        (daemon.request("GET", "/apps/shop", None).1["nodes"][0]["running"] == false).then_some(())
+        (daemon.request("GET", "/apps/shop", None).1["instances"][0]["running"] == false)
+            .then_some(())
     });
     wait_until("public route withdrawal", Duration::from_secs(10), || {
         pingap_routes(&daemon.data_dir).is_empty().then_some(())
@@ -2734,7 +2741,7 @@ fn deleting_during_first_commit_keeps_its_acknowledged_block_if_delete_is_refuse
             "{error}"
         );
         assert!(
-            app["deleting"] == true && app["nodes"].as_array().unwrap().is_empty(),
+            app["deleting"] == true && app["instances"].as_array().unwrap().is_empty(),
             "{app}"
         );
         assert!(slot_released, "an unpublished child still held the slot");
@@ -2769,7 +2776,7 @@ fn bucket_fence_reaps_both_the_serving_instance_and_one_waiting_for_registry_ack
     let id = daemon.stage(greeter("hello"));
     daemon.commit("serving", &id);
     let (_, serving) = daemon.request("GET", "/apps/serving", None);
-    let serving_pid = serving["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let serving_pid = serving["instances"][0]["pid"].as_u64().unwrap() as u32;
     let pending = daemon.create_app("pending");
     let port = pending["port"].as_u64().unwrap() as u16;
     let key = "_organism/apps/pending.json";
@@ -2794,7 +2801,7 @@ fn bucket_fence_reaps_both_the_serving_instance_and_one_waiting_for_registry_ack
     assert!(pids.contains(&serving_pid));
     assert!(pids.iter().copied().all(process_alive));
     assert!(
-        daemon.request("GET", "/apps/pending", None).1["nodes"]
+        daemon.request("GET", "/apps/pending", None).1["instances"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -2840,7 +2847,7 @@ fn a_candidate_exit_during_registry_put_does_not_advance_the_roll() {
     daemon.create_app("shop");
     daemon.commit_artifact("shop", greeter("old"));
     let (_, old) = daemon.request("GET", "/apps/shop", None);
-    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let old_pid = old["instances"][0]["pid"].as_u64().unwrap() as u32;
     let key = "_organism/apps/shop.json";
     let stored: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
     let id = daemon.stage(greeter("new"));
@@ -2918,7 +2925,7 @@ fn a_registry_record_without_a_runtime_marker_is_not_activated() {
     let daemon = harness.daemon(&bucket);
     let (_, app) = daemon.request("GET", "/apps/legacy", None);
     assert_eq!(app["version"], "legacy-version", "{app}");
-    assert!(app["nodes"].as_array().unwrap().is_empty(), "{app}");
+    assert!(app["instances"].as_array().unwrap().is_empty(), "{app}");
     assert!(
         app["startError"].as_str().unwrap().contains("INFRA-459"),
         "{app}"

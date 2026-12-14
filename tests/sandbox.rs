@@ -106,7 +106,7 @@ fn outside_listener() -> u16 {
 }
 
 fn only_node(app: &Value) -> &Value {
-    let nodes = app["nodes"].as_array().unwrap();
+    let nodes = app["instances"].as_array().unwrap();
     assert_eq!(nodes.len(), 1, "{app}");
     &nodes[0]
 }

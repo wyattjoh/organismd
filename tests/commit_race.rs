@@ -112,8 +112,8 @@ fn app(daemon: &Daemon) -> Value {
 fn node_pid(daemon: &Daemon) -> u32 {
     wait_until("the App's Node", NODE_TIMEOUT, || {
         let app = app(daemon);
-        (app["nodes"][0]["running"] == true)
-            .then(|| app["nodes"][0]["pid"].as_u64().unwrap() as u32)
+        (app["instances"][0]["running"] == true)
+            .then(|| app["instances"][0]["pid"].as_u64().unwrap() as u32)
     })
 }
 
@@ -276,8 +276,8 @@ fn no_request_reaches_a_member_the_app_does_not_serve_across_commits_and_a_crash
     // Well past the crash backoff.
     thread::sleep(Duration::from_secs(4));
     let held = app(&daemon);
-    assert_eq!(held["nodes"][0]["pid"], crashed, "{held}");
-    assert_eq!(held["nodes"][0]["running"], false, "{held}");
+    assert_eq!(held["instances"][0]["pid"], crashed, "{held}");
+    assert_eq!(held["instances"][0]["running"], false, "{held}");
     assert!(
         daemon
             .logs()
@@ -437,8 +437,8 @@ fn a_failed_rollback_holds_node_starts_until_it_succeeds() {
     signal(pid, libc::SIGKILL);
     thread::sleep(Duration::from_secs(4));
     let held = app(&daemon);
-    assert_eq!(held["nodes"][0]["pid"], pid, "{held}");
-    assert_eq!(held["nodes"][0]["running"], false, "{held}");
+    assert_eq!(held["instances"][0]["pid"], pid, "{held}");
+    assert_eq!(held["instances"][0]["running"], false, "{held}");
     // Nor may a Roll start one.
     let (status, body) = daemon.request(
         "PATCH",
@@ -643,7 +643,7 @@ fn restore_cut_short_before_the_router(
     });
     // Node starts are held until the rollback's last deploy.
     let held = app(&restored);
-    let nodes = held["nodes"].as_array();
+    let nodes = held["instances"].as_array();
     assert!(
         nodes.is_none_or(|nodes| nodes.iter().all(|node| node["running"] != true)),
         "{held}"

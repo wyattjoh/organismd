@@ -746,7 +746,7 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     let (_, status) = daemon.request("GET", "/status", None);
     let shop = &status["apps"][0];
     assert_eq!(own_service(shop)["state"], "serving", "{shop}");
-    assert_eq!(shop["port"], shop["nodes"][0]["publicPort"], "{shop}");
+    assert_eq!(shop["port"], shop["instances"][0]["publicPort"], "{shop}");
     assert_eq!(
         wait_serving(data.path(), &["svc:shop"]),
         serve_config(&daemon, &["shop"])
@@ -757,7 +757,7 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     let defines = api.defines().len();
     let advertises = fake.events_named("advertise").len();
     let configs = fake.events_named("serve-config").len();
-    let first = shop["nodes"][0].clone();
+    let first = shop["instances"][0].clone();
     let taken = first["publicPort"].as_u64().unwrap();
     // Another process takes the port while the Node is down, before the
     // crash backoff restarts it. celld binds `--listen` as it starts, so the
@@ -768,7 +768,7 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     });
     let moved = wait_until("the Node to restart on a new port", RESTART_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/shop", None);
-        let node = &app["nodes"][0];
+        let node = &app["instances"][0];
         (node["pid"] != first["pid"] && node["running"] == true).then(|| port(&daemon, "shop"))
     });
     assert_ne!(moved, taken);
@@ -819,7 +819,7 @@ fn a_roll_swaps_the_serve_target_while_the_service_stays_advertised() {
         Some(json!({ "env": { "ROLLED": "yes" } })),
     );
     assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
-    let nodes = rolled["nodes"].as_array().unwrap();
+    let nodes = rolled["instances"].as_array().unwrap();
     assert_eq!(nodes.len(), 1, "{rolled}");
     assert_eq!(nodes[0]["generation"], 1, "{rolled}");
     assert_ne!(rolled["port"], old, "{rolled}");
@@ -858,7 +858,7 @@ fn commit_roll_waits_for_an_old_serve_write_already_in_flight() {
     std::fs::write(&delay, "6500").unwrap();
     deploy(&daemon, "shop");
     let (_, old) = daemon.request("GET", "/apps/shop", None);
-    let old_pid = old["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let old_pid = old["instances"][0]["pid"].as_u64().unwrap() as u32;
     let initial = serve_config(&daemon, &["shop"]);
     wait_until(
         "the first Serve write to be in flight",
@@ -880,7 +880,7 @@ fn commit_roll_waits_for_an_old_serve_write_already_in_flight() {
             JOIN_TIMEOUT,
             || {
                 let (_, app) = daemon.request("GET", "/apps/shop", None);
-                (app["nodes"][0]["generation"] == 1).then_some(())
+                (app["instances"][0]["generation"] == 1).then_some(())
             },
         );
         thread::sleep(Duration::from_secs(3));
@@ -1388,7 +1388,7 @@ fn a_workers_own_tags_define_its_service() {
 
     // Changing the tags redefines the service in place: its Nodes keep
     // running, and it stays served and advertised.
-    let nodes = |daemon: &Daemon| daemon.request("GET", "/apps/shop", None).1["nodes"].clone();
+    let nodes = |daemon: &Daemon| daemon.request("GET", "/apps/shop", None).1["instances"].clone();
     let before = nodes(&daemon);
     let (status, body) = tagged(json!(["tag:shop-v2"]));
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());

@@ -403,6 +403,14 @@ impl Instance {
         }
     }
 
+    /// The cluster listener the Instance answers `GET /ready` on.
+    pub(crate) fn cluster_addr(&self) -> SocketAddr {
+        self.sockets
+            .as_ref()
+            .expect("live Instance sockets")
+            .cluster
+    }
+
     pub fn listen_events(&self) -> &[ListenEvent] {
         &self.events
     }
@@ -550,7 +558,7 @@ async fn read_line(stream: &mut TokioUnixStream) -> anyhow::Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-async fn ready(addr: SocketAddr) -> anyhow::Result<bool> {
+pub(crate) async fn ready(addr: SocketAddr) -> anyhow::Result<bool> {
     let mut stream = TcpStream::connect(addr).await?;
     stream
         .write_all(b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")

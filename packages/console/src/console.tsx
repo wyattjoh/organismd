@@ -28,10 +28,10 @@ import {
 } from "./format.ts";
 import {
   appHealth,
-  healthyNodes,
-  nodeHealth,
+  oomKilled,
+  readyInstances,
   type AppStatus,
-  type NodeView,
+  type InstanceView,
   type Status,
 } from "./status.ts";
 import {
@@ -40,7 +40,7 @@ import {
   ConvergedTag,
   Divider,
   HEALTH,
-  NODE_HEALTH,
+  INSTANCE_HEALTH,
   SegmentedTabs,
   StatCard,
   StatusDot,
@@ -48,7 +48,6 @@ import {
 } from "./ui/ui.tsx";
 import { WorkerOverview } from "./worker-overview.tsx";
 import { AppLogs, logTarget } from "./logs-panel.tsx";
-import { HydrationPanel } from "./hydration-panel.tsx";
 import { configNotice, useAppWorkers, useStatus } from "./data.ts";
 
 type Section = "overview" | "apps";
@@ -203,8 +202,8 @@ const Overview = ({
   section: Section;
   onSelect: (app: string) => void;
 }) => {
-  const nodes = status.apps.reduce((n, app) => n + app.nodes.length, 0);
-  const healthy = status.apps.reduce((n, app) => n + healthyNodes(app), 0);
+  const instances = status.apps.reduce((n, app) => n + app.instances.length, 0);
+  const healthy = status.apps.reduce((n, app) => n + readyInstances(app), 0);
   const converged = status.apps.filter((app) => app.converged).length;
   const [sort, setSort] = useState<AppSort | null>(null);
 
@@ -215,9 +214,9 @@ const Overview = ({
           <StatCard icon={<Boxes className="size-5" />} label="Apps" value={status.apps.length} />
           <StatCard
             icon={<Server className="size-5" />}
-            label="Healthy Nodes"
+            label="Ready Instances"
             value={healthy}
-            unit={`/${nodes}`}
+            unit={`/${instances}`}
           />
           <StatCard
             icon={<Cpu className="size-5" />}
@@ -304,12 +303,12 @@ const TableFrame = ({
 );
 
 /**
- * An App's memory use: its fullest Node's in-use bytes as a fraction of that
- * Node's ceiling, or `null` when no Node reports both.
+ * An App's memory use: its fullest Instance's cgroup memory as a fraction of
+ * that Instance's Ceiling, or `null` when no Instance reports both.
  */
 export const memoryUse = (app: AppStatus): number | null =>
-  app.nodes.reduce<number | null>((highest, node) => {
-    const share = shareOfCeiling(node.celld?.inUseBytes, node.memoryMb);
+  app.instances.reduce<number | null>((highest, instance) => {
+    const share = shareOfCeiling(instance.cgroup?.memoryCurrentBytes, instance.memoryMb);
     if (share === null) return highest;
     return highest === null || share > highest ? share : highest;
   }, null);
@@ -330,24 +329,13 @@ const sortApps = (apps: readonly AppStatus[], sort: AppSort | null): readonly Ap
 };
 
 /**
- * celld's memory pressure and shedding as tags, or nothing for a calm Node.
+ * An `OOM` Tag for an Instance the kernel killed over its Ceiling.
  */
-const PressureTags = ({
-  pressured,
-  shedding,
-}: {
-  pressured: boolean | null | undefined;
-  shedding: string | null | undefined;
-}) => (
-  <>
-    {pressured && <Tag tone="amber">Pressured</Tag>}
-    {shedding && <Tag tone="red">Shedding: {shedding}</Tag>}
-  </>
-);
+const OomTag = ({ killed }: { killed: boolean }) => (killed ? <Tag tone="red">OOM</Tag> : null);
 
 /**
- * The Apps table: each App's health, Version, Nodes and memory use, flagged
- * when any of its Nodes is pressured or shedding.
+ * The Apps table: each App's health, Version, Instances and memory use against
+ * the Ceiling, flagged when any of its Instances was OOM killed.
  */
 export const AppsTable = ({
   apps,
@@ -367,15 +355,14 @@ export const AppsTable = ({
       "App",
       "Status",
       "Version",
-      "Nodes",
+      "Instances",
       { label: "Memory use", sort, onSort: () => onSort(nextSort(sort)) },
       "Limit",
     ]}
   >
     {sortApps(apps, sort).map((app) => {
       const health = HEALTH[appHealth(app)];
-      const pressured = app.nodes.some((node) => node.celld?.pressured);
-      const shedding = app.nodes.find((node) => node.celld?.shedding)?.celld?.shedding;
+      const oom = app.instances.some(oomKilled);
       return (
         <button
           type="button"
@@ -398,12 +385,12 @@ export const AppsTable = ({
             {version(app.version)}
           </span>
           <span role="cell" className="flex items-center gap-1 px-5">
-            <span className="font-[550] tabular-nums">{healthyNodes(app)}</span>
-            <span className="text-white/50">/ {app.nodes.length} healthy</span>
+            <span className="font-[550] tabular-nums">{readyInstances(app)}</span>
+            <span className="text-white/50">/ {app.instances.length} ready</span>
           </span>
           <span role="cell" className="flex items-center gap-2 px-5 tabular-nums">
             {percent(memoryUse(app))}
-            <PressureTags pressured={pressured} shedding={shedding} />
+            <OomTag killed={oom} />
           </span>
           <span role="cell" className="flex items-center px-5 text-white/60 tabular-nums">
             {app.memoryMb ? `${app.memoryMb} MiB` : "auto"}
@@ -414,7 +401,7 @@ export const AppsTable = ({
   </TableFrame>
 );
 
-type DetailTab = "overview" | "nodes" | "json";
+type DetailTab = "overview" | "instances" | "json";
 
 const JsonPanel = ({ label, value }: { label: string; value: unknown }) => (
   <div className="flex min-w-0 flex-col gap-2">
@@ -485,12 +472,12 @@ const AppOverview = ({ app }: { app: AppStatus }) => {
 };
 
 /**
- * An App's memory per Node: its explicit limit, else the automatic share its
- * Node started with.
+ * An App's memory per Instance: its explicit limit, else the automatic
+ * Ceiling its Instance started with.
  */
-const memoryPerNode = (app: AppStatus): string => {
+const memoryPerInstance = (app: AppStatus): string => {
   if (app.memoryMb) return `${app.memoryMb} MiB`;
-  const share = app.nodes[0]?.memoryMb;
+  const share = app.instances[0]?.memoryMb;
   return share ? `${share} MiB (automatic share)` : "Automatic share";
 };
 
@@ -505,29 +492,27 @@ export const AppFacts = ({ app }: { app: AppStatus }) => (
     <Row label="Converged">
       <ConvergedTag converged={app.converged} />
     </Row>
-    <Row label="Memory per Node">{memoryPerNode(app)}</Row>
-    <Row label="Placement weight">{app.placementWeight ?? "Default"}</Row>
+    <Row label="Memory per Instance">{memoryPerInstance(app)}</Row>
   </div>
 );
 
 /**
- * A memory bar's fill: red while celld sheds, amber while it's pressured.
+ * A memory bar's fill: red once the Instance was OOM killed.
  */
-const memoryFill = (celld: NodeView["celld"]): string =>
-  celld?.shedding ? "bg-err" : celld?.pressured ? "bg-warn" : "bg-ok";
+const memoryFill = (instance: InstanceView): string => (oomKilled(instance) ? "bg-err" : "bg-ok");
 
 /**
- * A Node's in-use memory drawn over its RSS, each a meter against the Node's
- * ceiling, or nothing without a ceiling or either figure. A meter stops at
- * the ceiling; its text still says how far past it the Node is.
+ * An Instance's cgroup memory drawn over its peak, each a meter against the
+ * Ceiling, or nothing without a Ceiling or either figure. A meter stops at
+ * the Ceiling; its text still says how far past it the Instance is.
  */
-const MemoryBar = ({ node }: { node: NodeView }) => {
-  const ceilingMb = node.memoryMb;
+const MemoryBar = ({ instance }: { instance: InstanceView }) => {
+  const ceilingMb = instance.memoryMb;
   const ceiling = ceilingBytes(ceilingMb);
-  const fill = memoryFill(node.celld);
+  const fill = memoryFill(instance);
   const figures = [
-    { label: "In use", value: node.celld?.inUseBytes, fill: cn("z-10", fill) },
-    { label: "RSS", value: node.celld?.rssBytes, fill: cn("opacity-30", fill) },
+    { label: "In use", value: instance.cgroup?.memoryCurrentBytes, fill: cn("z-10", fill) },
+    { label: "Peak", value: instance.cgroup?.memoryPeakBytes, fill: cn("opacity-30", fill) },
   ].flatMap(({ value, ...figure }) =>
     value === null || value === undefined ? [] : [{ ...figure, value }],
   );
@@ -552,37 +537,34 @@ const MemoryBar = ({ node }: { node: NodeView }) => {
 };
 
 /**
- * One Node: its health, memory against its ceiling as a bar and figures, CPU,
- * celld's pressure and shedding, and the cells and requests still warming up.
+ * One Instance: its health, memory against its Ceiling as a bar and figures,
+ * CPU and OOM kills, all measured by organismd.
  */
-export const NodeCard = ({ node }: { node: NodeView }) => {
-  const health = NODE_HEALTH[nodeHealth(node)];
-  const celld = node.celld;
+export const InstanceCard = ({ instance }: { instance: InstanceView }) => {
+  const health = INSTANCE_HEALTH[instance.health];
+  const cgroup = instance.cgroup;
   return (
     <div className="flex flex-col gap-3 rounded-[12px] bg-card p-4 shadow-card">
       <div className="flex items-center gap-2.5">
         <StatusDot tone={health.tone} />
-        <span className="font-[550]">{node.name}</span>
+        <span className="font-[550]">{instance.name}</span>
         <span className="ml-auto flex items-center gap-2">
-          <PressureTags pressured={celld?.pressured} shedding={celld?.shedding} />
+          <OomTag killed={oomKilled(instance)} />
           <Tag tone={health.tone}>{health.label}</Tag>
         </span>
       </div>
-      <MemoryBar node={node} />
+      <MemoryBar instance={instance} />
       <div className="grid grid-cols-3 gap-px overflow-hidden rounded-[8px] bg-black/40 text-[12px]">
         {[
-          ["Uptime", duration(node.uptimeSeconds)],
-          ["Ceiling", bytes(ceilingBytes(node.memoryMb))],
-          ["CPU", cpu(celld?.cpuPercent)],
-          ["In use", ofCeiling(celld?.inUseBytes, node.memoryMb)],
-          ["RSS", ofCeiling(celld?.rssBytes, node.memoryMb)],
-          ["Cells", celld?.ownedCells ?? "—"],
-          ["Restoring", celld?.restoring ?? "—"],
-          ["Activating", celld?.activating ?? "—"],
-          ["Capacity waits", celld?.capacityWaiting ?? "—"],
-          ["Restarts", node.restarts],
-          ["PID", node.pid],
-          ["Serves", version(celld?.version)],
+          ["Uptime", duration(instance.uptimeSeconds)],
+          ["Ceiling", bytes(ceilingBytes(instance.memoryMb))],
+          ["CPU", cpu(cgroup?.cpuPercent)],
+          ["In use", ofCeiling(cgroup?.memoryCurrentBytes, instance.memoryMb)],
+          ["Peak", ofCeiling(cgroup?.memoryPeakBytes, instance.memoryMb)],
+          ["OOM kills", cgroup?.oomKills ?? "—"],
+          ["Restarts", instance.restarts],
+          ["PID", instance.pid],
+          ["Serves", version(instance.version)],
         ].map(([label, value]) => (
           <div key={label} className="flex flex-col gap-0.5 bg-raise px-3 py-2">
             <span className="text-white/40">{label}</span>
@@ -590,25 +572,22 @@ export const NodeCard = ({ node }: { node: NodeView }) => {
           </div>
         ))}
       </div>
-      <HydrationPanel cells={celld?.hydration ?? []} />
-      {(node.error || node.celld?.error) && (
-        <p className="font-mono text-[12px] text-err">{node.error ?? node.celld?.error}</p>
-      )}
-      {node.backoff && (
+      {instance.error && <p className="font-mono text-[12px] text-err">{instance.error}</p>}
+      {instance.backoff && (
         <p className="text-[12px] text-warn">
-          Restarting in {duration(node.backoff.remainingMs / 1000)} of a{" "}
-          {duration(node.backoff.delayMs / 1000)} backoff
+          Restarting in {duration(instance.backoff.remainingMs / 1000)} of a{" "}
+          {duration(instance.backoff.delayMs / 1000)} backoff
         </p>
       )}
     </div>
   );
 };
 
-const AppNodes = ({ app }: { app: AppStatus }) => (
+const AppInstances = ({ app }: { app: AppStatus }) => (
   <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-    {app.nodes.length === 0 && <p className="text-[14px] text-white/40">No Nodes.</p>}
-    {app.nodes.map((node) => (
-      <NodeCard key={node.id} node={node} />
+    {app.instances.length === 0 && <p className="text-[14px] text-white/40">No Instances.</p>}
+    {app.instances.map((instance) => (
+      <InstanceCard key={instance.id} instance={instance} />
     ))}
   </div>
 );
@@ -623,12 +602,12 @@ const AppDetail = ({ app }: { app: AppStatus }) => {
         onChange={setTab}
         items={[
           { value: "overview", label: "Overview" },
-          { value: "nodes", label: `Nodes (${app.nodes.length})` },
+          { value: "instances", label: `Instances (${app.instances.length})` },
           { value: "json", label: "JSON" },
         ]}
       />
       {tab === "overview" && <AppOverview app={app} />}
-      {tab === "nodes" && <AppNodes app={app} />}
+      {tab === "instances" && <AppInstances app={app} />}
       {tab === "json" && <AppJson app={app} />}
     </div>
   );

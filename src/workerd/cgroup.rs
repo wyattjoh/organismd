@@ -191,9 +191,26 @@ pub struct CgroupStats {
     memory_peak_bytes: Option<u64>,
     oom_kills: Option<u64>,
     cpu_usage_usec: Option<u64>,
+    /// Percent of one CPU over the sampler's last window; set by the
+    /// supervisor's sampler, never read from the cgroup.
+    cpu_percent: Option<f64>,
 }
 
 impl CgroupStats {
+    pub fn set_cpu_percent(&mut self, percent: f64) {
+        self.cpu_percent = Some(percent);
+    }
+
+    /// The cgroup's cumulative CPU time, in microseconds.
+    pub fn cpu_usage_usec(path: &Path) -> Option<u64> {
+        fs::read_to_string(path.join("cpu.stat"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("usage_usec "))?
+            .parse()
+            .ok()
+    }
+
     pub fn read(path: &Path) -> Self {
         let read_number = |name| {
             fs::read_to_string(path.join(name))
@@ -213,6 +230,7 @@ impl CgroupStats {
                     .parse()
                     .ok()
             }),
+            cpu_percent: None,
         }
     }
 }

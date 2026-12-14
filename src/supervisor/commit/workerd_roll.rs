@@ -158,7 +158,7 @@ impl Supervisor {
                     Ok(())
                 },
             ).await?;
-            let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, candidate.ceiling_mb, 0, tracked.clone()));
+            let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, candidate.ceiling_mb, candidate.version.clone(), 0, tracked.clone()));
             if let Some(old) = &old {
                 if let Err(error) = self.live_entry(name, |entry| {
                     entry.workerd_roll = Some((candidate_generation, old.clone(), node.clone()));

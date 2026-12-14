@@ -31,7 +31,7 @@ fn identity() -> String {
 fn node_key(daemon: &Daemon, app: &str) -> (String, String, Vec<String>) {
     let (status, view) = daemon.request("GET", &format!("/apps/{app}"), None);
     assert_eq!(status, 200, "{view}");
-    let pid = view["nodes"][0]["pid"]
+    let pid = view["instances"][0]["pid"]
         .as_u64()
         .expect("the App has a Node") as u32;
     let environ = process_environ(pid).expect("read the Node's environment");
@@ -189,7 +189,7 @@ fn a_rotation_rolls_the_app_onto_a_new_key_and_revokes_the_old() {
         daemon.logs()
     );
     let view: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(view["nodes"][0]["generation"], 1, "{view}");
+    assert_eq!(view["instances"][0]["generation"], 1, "{view}");
     let (rotated, rotated_secret, _) = node_key(&daemon, "shop");
     assert_ne!(rotated_secret, secret);
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
@@ -333,7 +333,7 @@ fn a_commit_and_a_roll_run_on_the_apps_key() {
         Some(json!({ "env": { "ROLLED": "yes" } })),
     );
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
-    assert_eq!(body["nodes"][0]["generation"], 1, "{body}");
+    assert_eq!(body["instances"][0]["generation"], 1, "{body}");
     let (rolled_access, rolled_secret, environ) = node_key(&daemon, "shop");
     assert!(environ.iter().any(|entry| entry == "ROLLED=yes"));
     assert_eq!((rolled_access, rolled_secret), (access, secret));
@@ -632,7 +632,7 @@ fn an_existing_install_with_storage_credentials_unset_keeps_shared_with_the_warn
 
     let daemon = daemon(&harness, &bucket, None);
     wait_until("App shop to restore", Duration::from_secs(60), || {
-        Some(()).filter(|()| view_of(&daemon, "shop")["nodes"][0]["pid"].is_u64())
+        Some(()).filter(|()| view_of(&daemon, "shop")["instances"][0]["pid"].is_u64())
     });
     assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     let (_, status) = daemon.request("GET", "/status", None);

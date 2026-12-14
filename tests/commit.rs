@@ -42,7 +42,7 @@ fn a_committed_artifact_serves_on_its_node_port() {
 
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], version.as_str());
-    assert_eq!(app["nodes"][0]["healthy"], true, "{app}");
+    assert_eq!(app["instances"][0]["ready"], true, "{app}");
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello v1".to_string()));
 
     let second = daemon.stage(greeter("hello v2"));
@@ -492,7 +492,7 @@ fn worker_access_requires_matching_artifact_and_survives_only_confined_restore()
     let unconfined = with_sandbox("none");
     let (_, app) = unconfined.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], version);
-    assert_eq!(app["nodes"], json!([]), "{app}");
+    assert_eq!(app["instances"], json!([]), "{app}");
     let (code, body) = unconfined.request("POST", "/apps/shop/commit", Some(request));
     assert_eq!(code, 409, "{body}");
     assert!(
@@ -865,7 +865,7 @@ fn status_reports_a_frozen_node_unhealthy() {
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
     let app = daemon.create_app("lone");
-    let nodes = app["nodes"].as_array().unwrap();
+    let nodes = app["instances"].as_array().unwrap();
     assert_eq!(nodes.len(), 1, "{app}");
     assert_eq!(nodes[0]["id"], "lone.0");
     assert!(daemon.data_dir.join("apps/lone/nodes/0").is_dir());
@@ -877,19 +877,19 @@ fn status_reports_a_frozen_node_unhealthy() {
 
     // A Node that stops answering celld's health endpoint is reported
     // unhealthy.
-    let frozen = app["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let frozen = app["instances"][0]["pid"].as_u64().unwrap() as u32;
     signal(frozen, libc::SIGSTOP);
     let resume = Resume(frozen);
     wait_until("the Node to turn unhealthy", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/lone", None);
-        (app["nodes"][0]["healthy"] == false).then_some(())
+        (app["instances"][0]["ready"] == false).then_some(())
     });
 
     // Once it answers again, it is healthy and serves again.
     drop(resume);
     wait_until("the Node to turn healthy", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/lone", None);
-        (app["nodes"][0]["healthy"] == true).then_some(())
+        (app["instances"][0]["ready"] == true).then_some(())
     });
     assert_eq!(daemon.app_get("lone", "/"), (200, served));
 }

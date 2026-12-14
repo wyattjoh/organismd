@@ -4,84 +4,25 @@
 import * as Schema from "effect/Schema";
 
 /**
- * A figure an older organismd leaves out and an unreadable celld state nulls.
+ * A figure the sampler hasn't produced yet.
  */
 const optionalFigure = <S extends Schema.Top>(schema: S) =>
   Schema.optionalKey(Schema.NullOr(schema));
 
 /**
- * Where a paged cell's background hydration stands: still filling, holding
- * its whole cut, off for the Node (`CELLD_LTX_HYDRATE_MBPS` `0`), given up
- * by celld, or closed with the cell before its fill finished.
+ * What organismd's own cgroup sampler reports about one Instance: memory in
+ * use and its peak, OOM kills, and CPU in percent of one core. `null` on the
+ * Instance under `limits.mode none`.
  */
-export const HydrationStatus = Schema.Literals([
-  "hydrating",
-  "complete",
-  "disabled",
-  "stopped",
-  "closed",
-]);
-
-/**
- * Decoded type of {@link HydrationStatus}.
- */
-export type HydrationStatus = typeof HydrationStatus.Type;
-
-/**
- * One cell a Node restored paged, as organismd reads it from celld's lines:
- * when the restore started (Unix ms), the storage objects and bytes its plan
- * maps, the Node's hydration rate in MiB/s, celld's summary once the cell
- * holds its whole cut, and the allocated share of the cell's sparse file
- * (`null` when organismd can't stat it; an older organismd leaves it out).
- */
-export const CellHydration = Schema.Struct({
-  cell: Schema.String,
-  status: HydrationStatus,
-  startedAt: Schema.Number,
-  restoreObjects: Schema.Number,
-  restoreBytes: Schema.Number,
-  rateMbps: Schema.Number,
-  completed: Schema.NullOr(
-    Schema.Struct({
-      pages: Schema.Number,
-      faults: Schema.Number,
-      steps: Schema.Number,
-      elapsedMs: Schema.Number,
-    }),
-  ),
-  loadedRatio: optionalFigure(Schema.Number),
-});
-
-/**
- * Decoded type of {@link CellHydration}.
- */
-export type CellHydration = typeof CellHydration.Type;
-
-/**
- * What celld's own `GET /state` reports about one Node: memory in use (RSS
- * less allocator slack, what celld sheds on against the Node's `memoryMb`),
- * CPU in percent of one core, pressure, the shed reason while shedding, and
- * the cells and requests still warming up; and its paged cells' hydration,
- * which an older organismd leaves out.
- */
-export const CelldView = Schema.Struct({
-  ownedCells: Schema.NullOr(Schema.Number),
-  rssBytes: Schema.NullOr(Schema.Number),
-  inUseBytes: optionalFigure(Schema.Number),
+export const CgroupView = Schema.Struct({
+  memoryCurrentBytes: optionalFigure(Schema.Number),
+  memoryPeakBytes: optionalFigure(Schema.Number),
+  oomKills: optionalFigure(Schema.Number),
   cpuPercent: optionalFigure(Schema.Number),
-  pressured: optionalFigure(Schema.Boolean),
-  memoryHeadroom: optionalFigure(Schema.Boolean),
-  shedding: optionalFigure(Schema.String),
-  restoring: optionalFigure(Schema.Number),
-  activating: optionalFigure(Schema.Number),
-  capacityWaiting: optionalFigure(Schema.Number),
-  version: Schema.NullOr(Schema.String),
-  error: Schema.NullOr(Schema.String),
-  hydration: Schema.optionalKey(Schema.Array(CellHydration)),
 });
 
 /**
- * A restart backoff organismd is waiting out for a crashed Node.
+ * A restart backoff organismd is waiting out for a crashed Instance.
  */
 export const BackoffView = Schema.Struct({
   delayMs: Schema.Number,
@@ -89,24 +30,43 @@ export const BackoffView = Schema.Struct({
 });
 
 /**
- * One celld process in an App's Fleet.
+ * What organismd's own `GET /ready` probe and process supervision say about
+ * an Instance.
  */
-export const NodeView = Schema.Struct({
+export const InstanceHealth = Schema.Literals([
+  "ready",
+  "starting",
+  "not ready",
+  "backoff",
+  "exited",
+]);
+
+/**
+ * Decoded type of {@link InstanceHealth}.
+ */
+export type InstanceHealth = typeof InstanceHealth.Type;
+
+/**
+ * One workerd process (Instance) of an App.
+ */
+export const InstanceView = Schema.Struct({
   name: Schema.String,
   id: Schema.String,
   pid: Schema.Number,
   publicPort: Schema.Number,
-  internalPort: Schema.NullOr(Schema.Number),
   running: Schema.Boolean,
-  healthy: Schema.Boolean,
+  ready: Schema.Boolean,
+  health: InstanceHealth,
+  version: Schema.String,
   exitCode: Schema.NullOr(Schema.Number),
+  exitReason: Schema.optionalKey(Schema.String),
   error: Schema.NullOr(Schema.String),
   restarts: Schema.Number,
+  /** The Instance's Ceiling; `null` under `limits.mode none`. */
   memoryMb: Schema.NullOr(Schema.Number),
-  placementWeight: Schema.NullOr(Schema.Number),
+  cgroup: Schema.NullOr(CgroupView),
   uptimeSeconds: Schema.NullOr(Schema.Number),
   backoff: Schema.NullOr(BackoffView),
-  celld: Schema.optionalKey(CelldView),
 });
 
 /**
@@ -174,14 +134,14 @@ export const sameArtifacts = (
 export const AppStatus = Schema.Struct({
   name: Schema.String,
   memoryMb: Schema.optionalKey(Schema.Number),
-  placementWeight: Schema.optionalKey(Schema.Number),
   deleting: Schema.Boolean,
   cleanupError: Schema.NullOr(Schema.String),
   nextCleanupRetry: Schema.NullOr(Schema.Number),
   cleanupRetryRemainingMs: Schema.NullOr(Schema.Number),
   version: Schema.NullOr(Schema.String),
   workers: Schema.Array(WorkerView),
-  nodes: Schema.Array(NodeView),
+  instances: Schema.Array(InstanceView),
+  instanceHealth: Schema.Struct({ ready: Schema.Number, total: Schema.Number }),
   converged: Schema.Boolean,
 });
 
@@ -204,9 +164,9 @@ export type Status = typeof Status.Type;
 export type AppStatus = typeof AppStatus.Type;
 
 /**
- * Decoded type of {@link NodeView}.
+ * Decoded type of {@link InstanceView}.
  */
-export type NodeView = typeof NodeView.Type;
+export type InstanceView = typeof InstanceView.Type;
 
 /**
  * How healthy an App looks at a glance.
@@ -214,36 +174,26 @@ export type NodeView = typeof NodeView.Type;
 export type Health = "healthy" | "rolling" | "degraded" | "down" | "deleting" | "empty";
 
 /**
- * Counts an App's healthy Nodes.
+ * Counts an App's ready Instances.
  */
-export const healthyNodes = (app: AppStatus): number =>
-  app.nodes.filter((node) => node.healthy).length;
+export const readyInstances = (app: AppStatus): number => app.instanceHealth.ready;
 
 /**
- * Collapses an App's Nodes and convergence into one {@link Health}.
+ * Collapses an App's Instances and convergence into one {@link Health}.
  */
 export const appHealth = (app: AppStatus): Health => {
   if (app.deleting) return "deleting";
   if (app.version === null) return "empty";
-  const healthy = healthyNodes(app);
-  if (healthy === 0) return "down";
-  if (healthy < app.nodes.length) return "degraded";
+  const ready = readyInstances(app);
+  if (ready === 0) return "down";
+  if (ready < app.instances.length) return "degraded";
   if (!app.converged) return "rolling";
   return "healthy";
 };
 
 /**
- * How healthy a Node looks at a glance.
+ * Whether an Instance was killed for exceeding its Ceiling: an OOM exit, or
+ * any OOM kill its cgroup counted.
  */
-export type NodeHealth = "healthy" | "starting" | "backoff" | "exited" | "unreachable";
-
-/**
- * Collapses a Node's process and celld state into one {@link NodeHealth}.
- */
-export const nodeHealth = (node: NodeView): NodeHealth => {
-  if (node.backoff !== null) return "backoff";
-  if (!node.running) return "exited";
-  if (node.celld?.error) return "unreachable";
-  if (!node.healthy) return "starting";
-  return "healthy";
-};
+export const oomKilled = (instance: InstanceView): boolean =>
+  instance.exitReason === "oom" || (instance.cgroup?.oomKills ?? 0) > 0;

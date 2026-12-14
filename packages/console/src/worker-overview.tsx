@@ -31,7 +31,7 @@ import {
 import type { WorkerConfig } from "./config.ts";
 import { configNotice } from "./data.ts";
 import { version } from "./format.ts";
-import { appHealth, healthyNodes, type AppStatus } from "./status.ts";
+import { appHealth, readyInstances, type AppStatus } from "./status.ts";
 import { cn, ConvergedTag, HEALTH, StatusDot, Tag } from "./ui/ui.tsx";
 import type { AppWorkers } from "./config.ts";
 import type { DataState } from "./data.ts";
@@ -286,13 +286,13 @@ const WorkerPill = ({
 const FleetPill = ({ app }: { app: AppStatus }) => (
   <div
     data-map={FLEET}
-    title={`${healthyNodes(app)}/${app.nodes.length} Nodes healthy`}
+    title={`${readyInstances(app)}/${app.instances.length} Instances ready`}
     className="flex h-9 shrink-0 items-center gap-2 rounded-full border border-white/8 bg-card pr-3.5 pl-3 shadow-card"
   >
     <Network className="size-3.5 text-white/50" />
     <span className="text-[12.5px] font-[550] text-white/85">Fleet</span>
     <span className="text-[11px] text-white/35">
-      {app.nodes.length} {app.nodes.length === 1 ? "Node" : "Nodes"}
+      {app.instances.length} {app.instances.length === 1 ? "Instance" : "Instances"}
     </span>
     <StatusDot tone={HEALTH[appHealth(app)].tone} />
   </div>
@@ -564,9 +564,9 @@ const FocusCard = ({
                 <Fact label="Converged">
                   <ConvergedTag converged={app.converged} />
                 </Fact>
-                <Fact label="Nodes">
+                <Fact label="Instances">
                   <span className="font-mono text-[12px] text-white/90">
-                    {healthyNodes(app)}/{app.nodes.length} healthy
+                    {readyInstances(app)}/{app.instances.length} ready
                   </span>
                 </Fact>
               </>

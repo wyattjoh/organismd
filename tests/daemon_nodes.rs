@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 const NODE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn only_node(app: &Value) -> &Value {
-    let nodes = app["nodes"].as_array().expect("nodes is an array");
+    let nodes = app["instances"].as_array().expect("nodes is an array");
     assert_eq!(nodes.len(), 1, "{app}");
     &nodes[0]
 }
@@ -291,8 +291,8 @@ fn a_restarted_daemon_starts_each_node_on_its_recorded_port() {
     let node = wait_until("the restored Nodes", NODE_TIMEOUT, || {
         let (_, kept_app) = second.request("GET", "/apps/kept", None);
         let (_, taken_app) = second.request("GET", "/apps/taken", None);
-        let kept_node = kept_app["nodes"].get(0)?.clone();
-        let taken_node = taken_app["nodes"].get(0)?.clone();
+        let kept_node = kept_app["instances"].get(0)?.clone();
+        let taken_node = taken_app["instances"].get(0)?.clone();
         (kept_node["running"] == true && taken_node["running"] == true)
             .then_some((kept_node, taken_node))
     });
@@ -459,7 +459,7 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
         (status == 200 && (app["startError"].as_str()).is_some_and(|error| error.contains(&range)))
             .then_some(app)
     });
-    assert_eq!(app["nodes"], json!([]), "{app}");
+    assert_eq!(app["instances"], json!([]), "{app}");
     assert_eq!(app["port"], stuck, "{app}");
     let (_, status) = daemon.request("GET", "/status", None);
     let listed = (status["apps"].as_array().unwrap().iter())
@@ -499,7 +499,7 @@ fn an_app_restored_into_an_exhausted_port_range_waits_for_a_port_in_status() {
     drop(squatter);
     let app = wait_until("alpha to start on its port", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/alpha", None);
-        (app["nodes"].get(0)?["running"] == true).then_some(app)
+        (app["instances"].get(0)?["running"] == true).then_some(app)
     });
     assert_eq!(only_node(&app)["publicPort"], stuck, "{app}");
     assert_eq!(app.get("startError"), None, "{app}");
@@ -553,7 +553,7 @@ fn a_taken_operator_port_is_not_mistaken_for_another_process() {
     assert!(restarted["running"].as_bool().unwrap(), "{restarted}");
     let (code, status) = daemon.request("GET", "/status", None);
     assert_eq!(code, 200, "{status}");
-    let node = &status["apps"][0]["nodes"][0];
+    let node = &status["apps"][0]["instances"][0];
     assert!(node["celld"]["version"].is_string(), "{status}");
     assert_eq!(node["celld"]["error"], Value::Null, "{status}");
 }
@@ -658,7 +658,7 @@ fn real_node(daemon: &harness::Daemon, version: &str, forged: u16) -> Value {
             let (status, body) = daemon.request("GET", "/status", None);
             assert_eq!(status, 200, "{body}");
             (body["apps"][0]["converged"] == true
-                && body["apps"][0]["nodes"][0]["celld"]["version"] == version)
+                && body["apps"][0]["instances"][0]["celld"]["version"] == version)
                 .then_some(body)
         },
     );

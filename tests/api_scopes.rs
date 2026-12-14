@@ -376,7 +376,7 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
 
     // Crash restore also owns the lifecycle lock, but is not a Roll.
     let (_, view) = daemon.request("GET", "/apps/shop", None);
-    let pid = view["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let pid = view["instances"][0]["pid"].as_u64().unwrap() as u32;
     proxy.hold_first_matching(&format!(
         "GET /{}/_organism/artifacts/{next}.json",
         bucket.name

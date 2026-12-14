@@ -45,7 +45,7 @@ enum Command {
         #[arg(long, env = "ORGANISM_CONFIG", default_value_os_t = config::default_config_path())]
         config: PathBuf,
     },
-    /// Show every App and its Node.
+    /// Show every App and its Instances.
     Status {
         /// Print the status as JSON.
         #[arg(long)]

@@ -163,10 +163,10 @@ fn shop() -> Value {
         "version": "version-123456789",
         "artifact": "artifact-123456789",
         "port": 4000,
-        "nodes": [{
-            "name": "0", "id": "shop-node", "pid": 123,
-            "publicPort": 4000, "internalPort": 4001,
-            "running": true, "healthy": true,
+        "instances": [{
+            "name": "0", "id": "shop.0", "pid": 123,
+            "publicPort": 4000, "version": "version-123456789",
+            "running": true, "ready": true, "health": "ready",
             "exitCode": null, "error": null, "restarts": 0,
             "memoryMb": 256
         }]
@@ -332,7 +332,7 @@ async fn updates_only_supplied_settings_and_can_clear_automatic_limits_and_env()
 }
 
 #[tokio::test]
-async fn shows_readable_settings_nodes_and_pending_cleanup_without_env_values() {
+async fn shows_readable_settings_instances_and_pending_cleanup_without_env_values() {
     let mut app = shop();
     app["env"] = json!({ "RUST_LOG": "do-not-print-this-value" });
     app["deleting"] = json!(true);
@@ -357,7 +357,7 @@ async fn shows_readable_settings_nodes_and_pending_cleanup_without_env_values() 
         "bucket unavailable",
         "retry in 3s",
         "shop/0",
-        "healthy",
+        "ready",
     ] {
         assert!(text.contains(value), "missing {value}: {text}");
     }
@@ -490,7 +490,7 @@ async fn invalid_updates_and_timeouts_are_rejected_before_any_request() {
     for flags in [
         vec![],
         vec!["--json"],
-        vec!["--nodes", "1"],
+        vec!["--instances", "1"],
         vec!["--memory-mb", "0"],
         vec!["--placement-weight", "2"],
         vec!["--placement-weight", "auto"],
@@ -647,7 +647,7 @@ async fn status_keeps_its_existing_node_and_cleanup_output() {
         "CONVERGED",
         "shop (deleting)",
         "shop/0",
-        "healthy",
+        "ready",
         "shop: cleanup failed: bucket unavailable; retry in 3s",
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");

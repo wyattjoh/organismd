@@ -275,7 +275,7 @@ fn pingap_routes_each_public_app_to_its_node() {
     publish(&daemon, "shop", &["store.example.com"]);
     let (_, shop) = daemon.request("GET", "/apps/shop", None);
     routed(&daemon, &[("store.example.com", port(&shop))]);
-    let old = shop["nodes"][0]["generation"].as_u64().unwrap();
+    let old = shop["instances"][0]["generation"].as_u64().unwrap();
     let (status, rolled) = daemon.request(
         "PATCH",
         "/apps/shop",

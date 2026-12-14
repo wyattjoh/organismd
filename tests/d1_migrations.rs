@@ -390,7 +390,7 @@ fn a_failed_handoff_refuses_migrations_and_restores_the_acknowledged_commit() {
 
     // A stopped process cannot complete its SIGTERM handoff. The bounded
     // drain kills it; reaping alone must not authorize the candidate's SQL.
-    let pid = app(&daemon)["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let pid = app(&daemon)["instances"][0]["pid"].as_u64().unwrap() as u32;
     harness::signal(pid, libc::SIGSTOP);
     let (status, body) = commit(&daemon, &[(&failing, "shop")]);
     assert_eq!(status, 500, "{body}");
@@ -424,7 +424,7 @@ fn a_timed_out_ad_hoc_query_reaps_its_instance_before_returning() {
     let artifact = daemon.stage(d1_worker("v1", &[("DB", "shop-db", None)], &[]));
     committed(&daemon, &[(&artifact, "shop")]);
 
-    let pid = app(&daemon)["nodes"][0]["pid"].as_u64().unwrap() as u32;
+    let pid = app(&daemon)["instances"][0]["pid"].as_u64().unwrap() as u32;
     harness::signal(pid, libc::SIGSTOP);
     let (status, body) = daemon.request(
         "POST",

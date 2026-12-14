@@ -21,8 +21,8 @@ import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { RESERVED_PREFIX, type AppConfig, type AppWorkers, type WorkerConfig } from "./config.ts";
 import { configNotice, type DataState } from "./data.ts";
 import { bytes, duration, version } from "./format.ts";
-import { appHealth, healthyNodes, nodeHealth, type AppStatus, type WorkerRole } from "./status.ts";
-import { cn, ConvergedTag, HEALTH, NODE_HEALTH, StatusDot, Tag } from "./ui/ui.tsx";
+import { appHealth, readyInstances, type AppStatus, type WorkerRole } from "./status.ts";
+import { cn, ConvergedTag, HEALTH, INSTANCE_HEALTH, StatusDot, Tag } from "./ui/ui.tsx";
 
 /**
  * Binding-kind accents and icons shared by the console graphs.
@@ -572,7 +572,7 @@ const WorkerTitle = ({ app, label }: { app: AppStatus; label: string }) => {
       <worker.Icon className="size-4" style={{ color: worker.accent }} />
       <span className="text-[14px] font-[550] text-white/90">{label}</span>
       <Tag tone="neutral">
-        {app.nodes.length} {app.nodes.length === 1 ? "Node" : "Nodes"}
+        {app.instances.length} {app.instances.length === 1 ? "Instance" : "Instances"}
       </Tag>
       <span className="ml-auto">
         <StatusDot tone={health.tone} />
@@ -600,7 +600,7 @@ const Deployment = ({ app }: { app: AppStatus }) => (
  * @returns The Fleet card used by both graph layouts.
  */
 const FleetCard = ({ app, label }: { app: AppStatus; label: string }) => {
-  const healthy = healthyNodes(app);
+  const ready = readyInstances(app);
   return (
     <div className={cn(CARD, "flex w-[300px] shrink-0 flex-col overflow-hidden")}>
       <div data-wire="worker" className="flex h-12 shrink-0 items-center gap-2 px-4">
@@ -610,18 +610,18 @@ const FleetCard = ({ app, label }: { app: AppStatus; label: string }) => {
         <Deployment app={app} />
         <div className="flex flex-col gap-2 px-4 py-3">
           <span className="text-[13px] text-white/40">
-            Nodes · {healthy}/{app.nodes.length} healthy
+            Instances · {ready}/{app.instances.length} ready
           </span>
-          {app.nodes.length === 0 && <span className="text-[13px] text-white/40">None</span>}
-          {app.nodes.map((node) => {
-            const health = NODE_HEALTH[nodeHealth(node)];
+          {app.instances.length === 0 && <span className="text-[13px] text-white/40">None</span>}
+          {app.instances.map((instance) => {
+            const health = INSTANCE_HEALTH[instance.health];
             return (
-              <div key={node.id} className="flex items-center gap-2.5 font-mono text-[12px]">
+              <div key={instance.id} className="flex items-center gap-2.5 font-mono text-[12px]">
                 <StatusDot tone={health.tone} />
-                <span className="truncate text-white/90">{node.name}</span>
+                <span className="truncate text-white/90">{instance.name}</span>
                 <span className="ml-auto shrink-0 text-white/40">
-                  {node.healthy
-                    ? `${duration(node.uptimeSeconds)} · ${bytes(node.celld?.rssBytes)}`
+                  {instance.ready
+                    ? `${duration(instance.uptimeSeconds)} · ${bytes(instance.cgroup?.memoryCurrentBytes)}`
                     : health.label}
                 </span>
               </div>

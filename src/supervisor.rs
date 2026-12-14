@@ -288,8 +288,10 @@ pub struct AppView {
     /// The public port of the App's Node, which its Tailscale Service
     /// proxies to on loopback and an external ingress follows.
     pub port: u16,
-    /// The App's Node, and during a Roll the new one starting beside it.
-    pub nodes: Vec<NodeView>,
+    /// The App's Instance.
+    pub instances: Vec<InstanceView>,
+    /// How many of those Instances are ready.
+    pub instance_health: InstanceHealthView,
     /// A Roll in progress, or the last one, should it have failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roll: Option<RollView>,
@@ -322,41 +324,63 @@ pub enum RollState {
     Failed,
 }
 
+/// What organismd itself sees of an Instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum InstanceHealth {
+    /// Running, and the last `GET /ready` probe succeeded.
+    #[serde(rename = "ready")]
+    Ready,
+    /// Running, `GET /ready` not yet probed.
+    #[serde(rename = "starting")]
+    Starting,
+    #[serde(rename = "not ready")]
+    NotReady,
+    /// Exited; a restart waits out its backoff.
+    #[serde(rename = "backoff")]
+    Backoff,
+    #[serde(rename = "exited")]
+    Exited,
+}
+
+/// How many of an App's Instances are ready.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NodeView {
+pub struct InstanceHealthView {
+    pub ready: usize,
+    pub total: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceView {
     pub name: String,
     pub id: String,
-    /// The Node's generation, which names it and its data directory.
+    /// The Instance's generation, which names it and its Slot.
     pub generation: u64,
     pub pid: u32,
     pub public_port: u16,
-    /// Unknown until celld announces it, which it does once the App has a
-    /// Deployment.
-    pub internal_port: Option<u16>,
     pub running: bool,
-    pub healthy: bool,
+    /// Whether organismd's last `GET /ready` probe (every second) succeeded.
+    pub ready: bool,
+    pub health: InstanceHealth,
+    /// The Version of the App Config the Instance serves.
+    pub version: String,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
-    /// How often organismd restarted the Node after it exited on its own.
+    /// How often organismd restarted the Instance after it exited on its own.
     pub restarts: u32,
-    /// The Node's share of the host, as it started with it.
+    /// The Instance's Ceiling; `null` under `limits.mode none`.
     pub memory_mb: Option<u64>,
-    /// Compatibility field for older Status consumers, always null.
-    pub placement_weight: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_reason: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Cgroup memory, OOM kills and CPU; `null` under `limits.mode none`.
     pub cgroup: Option<CgroupStats>,
-    /// How long the Node has been running; `None` once it exited.
+    /// How long the Instance has been running; `None` once it exited.
     pub uptime_seconds: Option<u64>,
-    /// Set while organismd waits out a backoff before restarting the Node.
+    /// Set while organismd waits out a backoff before restarting the Instance.
     pub backoff: Option<BackoffView>,
-    /// Whether the Node runs in its own Landlock domain.
+    /// Whether the Instance runs in its own Landlock domain.
     pub sandboxed: bool,
-    /// What celld itself reports about the Node. Only status reads it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub celld: Option<status::CelldView>,
 }
 
 #[derive(Serialize)]
@@ -2163,6 +2187,11 @@ impl Entry {
                 (deadline, Some(remaining))
             })
             .unwrap_or((None, None));
+        let instances: Vec<InstanceView> = self
+            .workerd
+            .iter()
+            .map(|instance| instance.view(&self.app.name, self.generation))
+            .collect();
         AppView {
             name: self.app.name.clone(),
             owner: self.app.owner.clone(),
@@ -2183,39 +2212,11 @@ impl Entry {
             default_script: (self.deployed.as_ref())
                 .and_then(|deployed| deployed.default_script.clone()),
             port: self.public_port(),
-            nodes: self
-                .nodes()
-                .map(|node| NodeView {
-                    name: node.name.clone(),
-                    id: node.id.clone(),
-                    generation: node.generation,
-                    pid: node.pid,
-                    public_port: node.public.port(),
-                    internal_port: node.announced_operator().map(|address| address.port()),
-                    running: node.running(),
-                    healthy: node.healthy(),
-                    exit_code: node.exit_code(),
-                    error: node.failure(),
-                    restarts: node.restarts,
-                    memory_mb: env_setting(&node.env, celld::MAX_RSS_ENV),
-                    placement_weight: None,
-                    exit_reason: None,
-                    cgroup: None,
-                    uptime_seconds: node.running().then(|| node.started.elapsed().as_secs()),
-                    backoff: node.restart().map(|(at, delay)| BackoffView {
-                        delay_ms: delay.as_millis() as u64,
-                        remaining_ms: at.saturating_duration_since(Instant::now()).as_millis()
-                            as u64,
-                    }),
-                    sandboxed: node.sandboxed,
-                    celld: None,
-                })
-                .chain(
-                    self.workerd
-                        .iter()
-                        .map(|node| node.view(&self.app.name, self.generation)),
-                )
-                .collect(),
+            instance_health: InstanceHealthView {
+                ready: instances.iter().filter(|instance| instance.ready).count(),
+                total: instances.len(),
+            },
+            instances,
             roll: self
                 .workerd_roll
                 .as_ref()

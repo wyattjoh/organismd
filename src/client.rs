@@ -100,7 +100,7 @@ struct App {
     port: u16,
     #[serde(default)]
     converged: bool,
-    nodes: Vec<Node>,
+    instances: Vec<Instance>,
     roll: Option<Roll>,
     #[serde(default)]
     storage_credentials: Option<AppStorage>,
@@ -202,19 +202,18 @@ struct ManagedBy {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Node {
+struct Instance {
     name: String,
     pid: u32,
     public_port: u16,
-    internal_port: Option<u16>,
-    running: bool,
-    healthy: bool,
+    health: String,
     exit_code: Option<i32>,
     error: Option<String>,
     restarts: u32,
+    memory_mb: Option<u64>,
     uptime_seconds: Option<u64>,
     backoff: Option<Backoff>,
-    celld: Option<Celld>,
+    cgroup: Option<Cgroup>,
 }
 
 #[derive(Deserialize)]
@@ -226,9 +225,10 @@ struct Backoff {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Celld {
-    owned_cells: Option<u64>,
-    rss_bytes: Option<u64>,
+struct Cgroup {
+    memory_current_bytes: Option<u64>,
+    oom_kills: Option<u64>,
+    cpu_percent: Option<f64>,
 }
 
 pub async fn status(socket: &Path, json: bool) -> anyhow::Result<()> {
@@ -334,8 +334,8 @@ fn render(status: &Status) -> String {
             if app.converged { "yes" } else { "no" }.to_string(),
         ]);
     }
-    let nodes = node_table(&status.apps);
-    let errors = node_errors(&status.apps);
+    let instances = instance_table(&status.apps);
+    let errors = instance_errors(&status.apps);
     let cleanup: String = status
         .apps
         .iter()
@@ -348,7 +348,7 @@ fn render(status: &Status) -> String {
         .collect();
     [
         table(&apps),
-        nodes,
+        instances,
         services(&status.apps),
         errors,
         cleanup,
@@ -438,12 +438,12 @@ fn render_storage(storage: &Storage) -> String {
     }
 }
 
-/// How every Node is confined, with a warning when it isn't.
+/// How every Instance is confined, with a warning when it isn't.
 fn render_sandbox(sandbox: &Sandbox) -> String {
     match (sandbox.mode.as_str(), sandbox.abi) {
         ("landlock", Some(abi)) => format!("Sandbox: landlock (ABI {abi})\n"),
         ("none", _) => {
-            "Sandbox: none (warning: Nodes run unconfined, with organismd's uid)\n".to_string()
+            "Sandbox: none (warning: Instances run unconfined, with organismd's uid)\n".to_string()
         }
         (mode, _) => format!("Sandbox: {mode}\n"),
     }
@@ -514,33 +514,43 @@ fn services(apps: &[App]) -> String {
     format!("{}{errors}", table(&rows))
 }
 
-fn node_table(apps: &[App]) -> String {
-    let mut nodes = vec![
+fn instance_table(apps: &[App]) -> String {
+    let mut instances = vec![
         [
-            "NODE", "PID", "PUBLIC", "INTERNAL", "STATE", "UPTIME", "RESTARTS", "CELLS", "RSS",
+            "INSTANCE", "PID", "PUBLIC", "STATE", "UPTIME", "RESTARTS", "MEMORY", "CEILING", "CPU",
+            "OOM",
         ]
         .map(String::from),
     ];
     for app in apps {
-        for node in &app.nodes {
-            let celld = node.celld.as_ref();
-            nodes.push([
-                format!("{}/{}", app.name, node.name),
-                node.pid.to_string(),
-                node.public_port.to_string(),
-                optional(node.internal_port),
-                state(node, app.version.is_some()),
-                optional(node.uptime_seconds.map(duration)),
-                node.restarts.to_string(),
-                optional(celld.and_then(|celld| celld.owned_cells)),
-                optional(celld.and_then(|celld| celld.rss_bytes).map(mebibytes)),
+        for instance in &app.instances {
+            let cgroup = instance.cgroup.as_ref();
+            instances.push([
+                format!("{}/{}", app.name, instance.name),
+                instance.pid.to_string(),
+                instance.public_port.to_string(),
+                state(instance),
+                optional(instance.uptime_seconds.map(duration)),
+                instance.restarts.to_string(),
+                optional(
+                    cgroup
+                        .and_then(|cgroup| cgroup.memory_current_bytes)
+                        .map(mebibytes),
+                ),
+                optional(instance.memory_mb.map(|mb| format!("{mb} MB"))),
+                optional(
+                    cgroup
+                        .and_then(|cgroup| cgroup.cpu_percent)
+                        .map(|cpu| format!("{cpu:.1}%")),
+                ),
+                optional(cgroup.and_then(|cgroup| cgroup.oom_kills)),
             ]);
         }
     }
-    table(&nodes)
+    table(&instances)
 }
 
-fn node_errors(apps: &[App]) -> String {
+fn instance_errors(apps: &[App]) -> String {
     apps.iter()
         .flat_map(|app| {
             let start = (app.start_error.as_ref())
@@ -561,10 +571,13 @@ fn node_errors(apps: &[App]) -> String {
                     let over = (roll.overcommit_mb)
                         .map(|mb| format!(", {mb} MB over the memory budget meanwhile"))
                         .unwrap_or_default();
-                    format!("{}: rolling to Node {}{over}\n", app.name, roll.generation)
+                    format!(
+                        "{}: rolling to Instance {}{over}\n",
+                        app.name, roll.generation
+                    )
                 }
                 _ => format!(
-                    "{}: Roll to Node {} failed: {}\n",
+                    "{}: Roll to Instance {} failed: {}\n",
                     app.name,
                     roll.generation,
                     roll.error.as_deref().unwrap_or("unknown")
@@ -576,35 +589,30 @@ fn node_errors(apps: &[App]) -> String {
                 .chain(migration)
                 .chain(storage)
                 .chain(roll)
-                .chain(app.nodes.iter().filter_map(move |node| {
-                    let error = node.error.as_ref()?;
-                    Some(format!("{}/{}: {error}\n", app.name, node.name))
+                .chain(app.instances.iter().filter_map(move |instance| {
+                    let error = instance.error.as_ref()?;
+                    Some(format!("{}/{}: {error}\n", app.name, instance.name))
                 }))
         })
         .collect()
 }
 
-/// What the Node is doing, as a word or a short phrase.
-fn state(node: &Node, deployed: bool) -> String {
-    if node.running {
-        return match (node.healthy, deployed) {
-            (true, _) => "healthy",
-            (false, true) => "unhealthy",
-            // celld serves nothing, health included, before a Deployment.
-            (false, false) => "no Deployment",
-        }
-        .to_string();
-    }
-    if let Some(backoff) = &node.backoff {
-        return format!(
-            "restarting in {} (backoff {})",
-            duration_ms(backoff.remaining_ms),
-            duration_ms(backoff.delay_ms)
-        );
-    }
-    match node.exit_code {
-        Some(code) => format!("exited ({code})"),
-        None => "exited".to_string(),
+/// What the Instance is doing: its health, as a word or a short phrase.
+fn state(instance: &Instance) -> String {
+    match instance.health.as_str() {
+        "backoff" => match &instance.backoff {
+            Some(backoff) => format!(
+                "restarting in {} (backoff {})",
+                duration_ms(backoff.remaining_ms),
+                duration_ms(backoff.delay_ms)
+            ),
+            None => "backoff".to_string(),
+        },
+        "exited" => match instance.exit_code {
+            Some(code) => format!("exited ({code})"),
+            None => "exited".to_string(),
+        },
+        health => health.to_string(),
     }
 }
 

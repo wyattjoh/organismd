@@ -89,7 +89,7 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
             "--json",
         ],
     );
-    assert_eq!(updated["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(updated["instances"].as_array().unwrap().len(), 1);
     assert_eq!(updated["env"], json!({ "RUST_LOG": "warn" }));
     assert_eq!(updated["version"], committed["version"]);
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));

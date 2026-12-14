@@ -31,7 +31,7 @@ fn get(daemon: &Daemon, name: &str) -> Value {
 }
 
 fn pids(app: &Value) -> Vec<u64> {
-    app["nodes"]
+    app["instances"]
         .as_array()
         .unwrap()
         .iter()
@@ -53,7 +53,7 @@ fn crash(daemon: &Daemon, name: &str, restarts: u64) -> (u64, Duration) {
     let killed = Instant::now();
     signal(pid as u32, libc::SIGKILL);
     let replacement = wait_until("the Node to restart", NODE_TIMEOUT, || {
-        let node = get(daemon, name)["nodes"][0].clone();
+        let node = get(daemon, name)["instances"][0].clone();
         (node["pid"].as_u64() != Some(pid) && node["running"] == true).then_some(node)
     });
     assert_eq!(replacement["restarts"], restarts, "{replacement}");
@@ -177,7 +177,7 @@ fn a_roll_hands_the_apps_durable_objects_to_a_node_of_the_next_generation() {
         process_env(rolled_pids[0], "CELLD_NODE").as_deref(),
         Some("steady.1")
     );
-    let node = &rolled["nodes"][0];
+    let node = &rolled["instances"][0];
     assert_eq!(node["generation"], 1, "{rolled}");
     let port = rolled["port"].as_u64().unwrap();
     assert_ne!(port, old_port, "{rolled}");
@@ -234,7 +234,7 @@ fn a_roll_whose_slot_is_taken_keeps_the_old_node_and_config() {
     let (_, status) = daemon.request("GET", "/status", None);
     let app = &status["apps"][0];
     assert_eq!(pids(app), [first], "{app}");
-    assert_eq!(app["nodes"][0]["generation"], 0, "{app}");
+    assert_eq!(app["instances"][0]["generation"], 0, "{app}");
     assert_eq!(app["port"], port, "{app}");
     assert_eq!(app["roll"]["state"], "failed", "{app}");
     assert_eq!(app["roll"]["generation"], 1, "{app}");
@@ -263,12 +263,12 @@ fn a_roll_whose_slot_is_taken_keeps_the_old_node_and_config() {
     // config it served, never the one whose Roll failed.
     let (restarted, _) = crash(&daemon, "stubborn", 1);
     assert_eq!(process_env(restarted, "ROLLED"), None);
-    assert_eq!(get(&daemon, "stubborn")["nodes"][0]["generation"], 0);
+    assert_eq!(get(&daemon, "stubborn")["instances"][0]["generation"], 0);
     daemon.stop();
     let daemon = harness.daemon_with(&bucket, config());
     let restored = get(&daemon, "stubborn");
     assert_eq!(restored["env"], json!({}), "{restored}");
-    assert_eq!(restored["nodes"][0]["generation"], 0, "{restored}");
+    assert_eq!(restored["instances"][0]["generation"], 0, "{restored}");
     assert_eq!(process_env(pids(&restored)[0], "ROLLED"), None);
 
     // An update its Node runs without a Roll clears a failed one.
@@ -330,7 +330,7 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
         rolling["roll"]["overcommitMb"].as_u64().unwrap() > 0,
         "{rolling}"
     );
-    let nodes = rolling["nodes"].as_array().unwrap();
+    let nodes = rolling["instances"].as_array().unwrap();
     assert_eq!(nodes.len(), 2, "{rolling}");
     assert_eq!(nodes[1]["generation"], 1, "{rolling}");
     assert_ne!(nodes[1]["publicPort"], port, "{rolling}");
@@ -355,7 +355,7 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
     // Once the pointer reads again, the same change Rolls the App.
     proxy.forward_held();
     let rolled = update(&daemon, "slow", json!({ "env": { "ROLLED": "yes" } }));
-    assert_eq!(rolled["nodes"][0]["generation"], 1, "{rolled}");
+    assert_eq!(rolled["instances"][0]["generation"], 1, "{rolled}");
     assert!(rolled.get("roll").is_none(), "{rolled}");
     let moved = rolled["port"].as_u64().unwrap();
     assert_ne!(moved, port, "{rolled}");
@@ -378,24 +378,24 @@ fn apps_split_the_host_budget() {
         },
     );
     let pinned = daemon.create_app_with(json!({ "name": "pinned", "memoryMb": 512 }));
-    let node = &pinned["nodes"][0];
+    let node = &pinned["instances"][0];
     assert_eq!(node["memoryMb"], 512, "{pinned}");
     let pid = node["pid"].as_u64().unwrap();
     assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("512"));
 
     // Alone, an App without limits takes the rest.
     let shared = daemon.create_app("shared");
-    assert_eq!(shared["nodes"][0]["memoryMb"], 1536, "{shared}");
+    assert_eq!(shared["instances"][0]["memoryMb"], 1536, "{shared}");
 
     // A second one halves it. Creating it never interrupts the first, whose
     // Node takes its new share when it next starts.
     let other = daemon.create_app("other");
-    assert_eq!(other["nodes"][0]["memoryMb"], 768, "{other}");
-    let node = get(&daemon, "shared")["nodes"][0].clone();
-    assert_eq!(node["pid"], shared["nodes"][0]["pid"]);
+    assert_eq!(other["instances"][0]["memoryMb"], 768, "{other}");
+    let node = get(&daemon, "shared")["instances"][0].clone();
+    assert_eq!(node["pid"], shared["instances"][0]["pid"]);
     assert_eq!(node["memoryMb"], 1536, "{node}");
     let changed = update(&daemon, "shared", json!({ "env": { "TUNED": "1" } }));
-    let pid = changed["nodes"][0]["pid"].as_u64().unwrap();
+    let pid = changed["instances"][0]["pid"].as_u64().unwrap();
     assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("768"));
 
     // Explicit limits past the budget are refused, on create and on update.
@@ -526,7 +526,7 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_th
     // organism's own values.
     let forced = wait_until("App forced's Node to run", NODE_TIMEOUT, || {
         let app = get(&second, "forced");
-        (app["nodes"][0]["running"] == true).then_some(app)
+        (app["instances"][0]["running"] == true).then_some(app)
     });
     assert_eq!(forced["env"]["CELLD_DURABILITY"], "fleet", "{forced}");
     let pid = pids(&forced)[0];
@@ -601,7 +601,7 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_th
     update(&second, "stale", json!({ "env": { "STAGE": "two" } }));
     let stale = wait_until("App stale's Node to run", NODE_TIMEOUT, || {
         let app = get(&second, "stale");
-        (app["nodes"][0]["running"] == true).then_some(app)
+        (app["instances"][0]["running"] == true).then_some(app)
     });
     assert_eq!(stale["env"], json!({ "STAGE": "two" }), "{stale}");
     let pid = pids(&stale)[0];

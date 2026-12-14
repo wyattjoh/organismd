@@ -2,101 +2,44 @@
 // console must render. It keeps the private fields (`env`, `owner`,
 // `managedBy`) the real daemon returns, so the Worker's redaction is exercised.
 import type { CommittedWorkers } from "./config.ts";
-import type { CellHydration, WorkerRole } from "./status.ts";
+import type { WorkerRole } from "./status.ts";
 import type { LogLine } from "./messages.ts";
 
 const MiB = 1024 * 1024;
 
-const node = (
+const instance = (
   app: string,
   index: number,
   overrides: Record<string, unknown> = {},
-  celld: Record<string, unknown> | undefined = {},
+  cgroup: Record<string, unknown> | null = {},
+  version = "v7f3a91c2",
 ) => ({
-  name: `${app}-${index}`,
-  id: `${app}-${index}-${(index * 7919).toString(16).padStart(4, "0")}`,
+  name: String(index),
+  id: `${app}.${index}`,
   pid: 41000 + index * 13 + app.length * 101,
-  publicPort: 18000 + index + app.length * 10,
-  internalPort: 19000 + index + app.length * 10,
+  publicPort: 18000 + index * 2 + app.length * 10,
   running: true,
-  healthy: true,
+  ready: true,
+  health: "ready",
+  version,
   exitCode: null,
   error: null,
   restarts: 0,
   memoryMb: 512,
-  placementWeight: null,
   uptimeSeconds: 86_400 * 3 + index * 3_600,
   backoff: null,
-  ...(celld === undefined
-    ? {}
-    : {
-        celld: {
-          ownedCells: 120 + index * 37,
-          rssBytes: (180 + index * 41) * MiB,
-          inUseBytes: (150 + index * 35) * MiB,
+  cgroup:
+    cgroup === null
+      ? null
+      : {
+          memoryCurrentBytes: (150 + index * 35) * MiB,
+          memoryPeakBytes: (180 + index * 41) * MiB,
+          oomKills: 0,
           cpuPercent: 2.4 + index * 1.3,
-          pressured: false,
-          memoryHeadroom: true,
-          shedding: null,
-          restoring: 0,
-          activating: 0,
-          capacityWaiting: 0,
-          version: "v7f3a91c2",
-          error: null,
-          hydration: [],
-          ...celld,
+          ...cgroup,
         },
-      }),
   ...overrides,
 });
-
-/**
- * A paged cell of `blog-91be`'s, restored `agoMs` before the fixture
- * loads.
- */
-const pagedCell = (
-  cell: string,
-  agoMs: number,
-  overrides: Partial<CellHydration>,
-): CellHydration => ({
-  cell,
-  status: "hydrating",
-  startedAt: Date.now() - agoMs,
-  restoreObjects: 1785,
-  restoreBytes: 7.9 * 1024 * MiB,
-  rateMbps: 4,
-  completed: null,
-  loadedRatio: 0.21,
-  ...overrides,
-});
-
-/**
- * Each `blog-91be` Node's paged cells, one of every hydration status, the
- * disabled and stopped ones warning and the closed one not.
- */
-const blogHydration = [
-  [
-    pagedCell("do:blog-91be/Posts/4e1a", 6 * 60_000, {}),
-    pagedCell("do:blog-91be/Comments/9c07", 40 * 60_000, {
-      status: "complete",
-      restoreObjects: 212,
-      restoreBytes: 640 * MiB,
-      completed: { pages: 344_471, faults: 1_204, steps: 1_346, elapsedMs: 1_110_000 },
-      loadedRatio: 1,
-    }),
-  ],
-  [
-    pagedCell("do:blog-91be/Posts/4e1a", 3 * 3_600_000, {
-      status: "disabled",
-      rateMbps: 0,
-      loadedRatio: 0.08,
-    }),
-  ],
-  [
-    pagedCell("do:blog-91be/Posts/4e1a", 12 * 60_000, { status: "stopped", loadedRatio: null }),
-    pagedCell("do:blog-91be/Media/22b8", 111 * 60_000, { status: "closed", loadedRatio: null }),
-  ],
-];
 
 const SECRETS = "__ORGANISM_SECRET_NAMES";
 
@@ -425,7 +368,20 @@ const fixtureWorkers: Record<string, RawWorker[]> = {
   ],
 };
 
-const app = (name: string, overrides: Record<string, unknown>) => ({
+const app = (name: string, overrides: Record<string, unknown>) => {
+  const instances = (overrides["instances"] ?? []) as { ready: boolean }[];
+  return {
+    ...appBase(name),
+    instances,
+    instanceHealth: {
+      ready: instances.filter((instance) => instance.ready).length,
+      total: instances.length,
+    },
+    ...overrides,
+  };
+};
+
+const appBase = (name: string) => ({
   name,
   owner: `{"stack":"${name}","stage":"prod"}`,
   managedBy: { stack: name, stage: "prod" },
@@ -442,8 +398,6 @@ const app = (name: string, overrides: Record<string, unknown>) => ({
     artifact,
   })),
   converged: true,
-  nodes: [],
-  ...overrides,
 });
 
 /**
@@ -454,110 +408,85 @@ export const fixtureStatus = {
   apps: [
     app("console-a41f", {
       version: "v0d1e2f3a",
-      nodes: [node("console-a41f", 0, {}, { version: "v0d1e2f3a", ownedCells: 0 })],
+      instances: [instance("console-a41f", 0, {}, {}, "v0d1e2f3a")],
     }),
     app("blog-91be", {
       memoryMb: 1024,
       version: "v5c88b014",
-      nodes: [0, 1, 2].map((i) =>
-        node("blog-91be", i, {}, { version: "v5c88b014", hydration: blogHydration[i] }),
-      ),
+      instances: [0, 1, 2].map((i) => instance("blog-91be", i, {}, {}, "v5c88b014")),
     }),
     app("shop-1c2d", {
       version: "v3e0b7d55",
-      nodes: [0, 1].map((i) => node("shop-1c2d", i, {}, { version: "v3e0b7d55" })),
+      instances: [0, 1].map((i) => instance("shop-1c2d", i, {}, {}, "v3e0b7d55")),
     }),
     app("shop-8f3a", {
       version: "v9a4c6e10",
       converged: false,
-      nodes: [
-        node("shop-8f3a", 0, { uptimeSeconds: 42 }, { version: "v9a4c6e10", ownedCells: 3 }),
-        node(
+      instances: [
+        instance("shop-8f3a", 0, { uptimeSeconds: 42 }, {}, "v9a4c6e10"),
+        instance(
           "shop-8f3a",
           1,
-          { healthy: false, uptimeSeconds: 6 },
-          { version: "v3e0b7d55", ownedCells: 0 },
+          { ready: false, health: "not ready", uptimeSeconds: 6 },
+          {},
+          "v3e0b7d55",
         ),
       ],
     }),
     app("chat-07aa", {
-      placementWeight: 2,
       converged: false,
-      nodes: [
-        node(
+      instances: [
+        instance(
           "chat-07aa",
           0,
           { restarts: 1, memoryMb: 1_365 },
           {
-            ownedCells: 902,
-            rssBytes: 1_410 * MiB,
-            inUseBytes: 1_380 * MiB,
+            memoryCurrentBytes: 1_380 * MiB,
+            memoryPeakBytes: 1_410 * MiB,
             cpuPercent: 186.4,
-            pressured: true,
-            memoryHeadroom: false,
-            shedding: "memory",
-            restoring: 14,
-            activating: 4,
-            capacityWaiting: 23,
+            oomKills: 1,
           },
         ),
-        node(
+        instance(
           "chat-07aa",
           1,
           {
             running: false,
-            healthy: false,
-            exitCode: 134,
-            error: "celld exited with status 134 (SIGABRT)",
+            ready: false,
+            health: "backoff",
+            exitCode: 137,
+            exitReason: "oom",
+            error: "workerd exited with signal: 9 (SIGKILL)",
             restarts: 4,
             uptimeSeconds: null,
-            internalPort: null,
             backoff: { delayMs: 16_000, remainingMs: 9_400 },
           },
-          undefined,
+          { memoryCurrentBytes: 0, memoryPeakBytes: 1_365 * MiB, oomKills: 1, cpuPercent: null },
         ),
       ],
     }),
     app("metrics-55d0", {
-      nodes: [
-        node(
-          "metrics-55d0",
-          0,
-          { healthy: false },
-          {
-            ownedCells: null,
-            rssBytes: null,
-            inUseBytes: null,
-            cpuPercent: null,
-            pressured: null,
-            memoryHeadroom: null,
-            shedding: null,
-            restoring: null,
-            activating: null,
-            capacityWaiting: null,
-            version: null,
-            error: "GET /state: timed out after 2s",
-          },
-        ),
+      instances: [
+        instance("metrics-55d0", 0, { ready: false, health: "not ready" }, { cpuPercent: null }),
       ],
       converged: false,
     }),
     app("store-4b7e", {
       version: "v2d4f6a8c",
-      nodes: [0, 1].map((i) => node("store-4b7e", i, {}, { version: "v2d4f6a8c" })),
+      instances: [0, 1].map((i) => instance("store-4b7e", i, {}, {}, "v2d4f6a8c")),
     }),
     app("jobs-2d9c", {
       version: "v8e6c4a20",
-      nodes: [node("jobs-2d9c", 0, {}, { version: "v8e6c4a20" })],
+      instances: [instance("jobs-2d9c", 0, {}, {}, "v8e6c4a20")],
     }),
     app("sample", {
       version: "v2d289ca3",
-      nodes: [node("sample", 0, {}, { version: "v2d289ca3" })],
+      instances: [instance("sample", 0, {}, {}, "v2d289ca3")],
     }),
     app("scratch-e2b9", {
       version: null,
       converged: false,
-      nodes: [node("scratch-e2b9", 0, { internalPort: null, healthy: false }, undefined)],
+      instances: [instance("scratch-e2b9", 0, { ready: false, health: "starting" }, null)],
     }),
     app("legacy-3310", {
       deleting: true,

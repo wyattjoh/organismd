@@ -4,7 +4,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { clsx, type ClassValue } from "clsx";
 import { useRef, type ComponentProps, type KeyboardEvent, type ReactNode } from "react";
 import { twMerge } from "tailwind-merge";
-import type { Health, NodeHealth } from "../status.ts";
+import type { Health, InstanceHealth } from "../status.ts";
 
 /**
  * Joins class names, letting later Tailwind classes win.
@@ -105,7 +105,7 @@ export const Tag = ({
 );
 
 /**
- * Whether an App's Node serves its Version, as a Yes/No {@link Tag}.
+ * Whether an App's Instance serves its Version, as a Yes/No {@link Tag}.
  */
 export const ConvergedTag = ({ converged }: { converged: boolean }) => (
   <Tag tone={converged ? "green" : "violet"}>{converged ? "Yes" : "No"}</Tag>
@@ -185,14 +185,14 @@ export const HEALTH: Record<Health, { tone: Tone; label: string }> = {
 };
 
 /**
- * The tone and label each {@link NodeHealth} renders with.
+ * The tone and label each {@link InstanceHealth} renders with.
  */
-export const NODE_HEALTH: Record<NodeHealth, { tone: Tone; label: string }> = {
-  healthy: { tone: "green", label: "Healthy" },
+export const INSTANCE_HEALTH: Record<InstanceHealth, { tone: Tone; label: string }> = {
+  ready: { tone: "green", label: "Ready" },
   starting: { tone: "violet", label: "Starting" },
+  "not ready": { tone: "amber", label: "Not ready" },
   backoff: { tone: "amber", label: "Backoff" },
   exited: { tone: "red", label: "Exited" },
-  unreachable: { tone: "red", label: "Unreachable" },
 };
 
 const dot: Record<Tone, string> = {

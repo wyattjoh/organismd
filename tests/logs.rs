@@ -369,7 +369,7 @@ fn a_workers_logs_hold_its_own_lines_and_the_nodes() {
     let mut api_stream = follow(&daemon, &observer, "/apps/shop/logs?worker=shop-api");
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     harness::signal(
-        app["nodes"][0]["pid"].as_u64().unwrap() as u32,
+        app["instances"][0]["pid"].as_u64().unwrap() as u32,
         libc::SIGKILL,
     );
     let exited = |line: &Value| {

@@ -1,12 +1,9 @@
-//! The Organism at a glance: every App with the Version its Nodes serve,
-//! what celld reports about each Node, and organismd's own tailnet node.
-
-use std::sync::Arc;
+//! The Organism at a glance: every App with the Version its Instances serve,
+//! each Instance's readiness and cgroup figures, and organismd's own tailnet node.
 
 use serde::Serialize;
 
 use super::{AppView, Supervisor};
-use crate::celld::{CellHydration, Node, NodeLoad};
 use crate::config::LimitsMode;
 use crate::public::PublicView;
 use crate::sandbox::SandboxView;
@@ -34,7 +31,7 @@ pub struct Status {
     pub tailscale: TailscaleView,
     /// The public endpoint, Pingap and `cloudflared`.
     pub public: PublicView,
-    /// How every Node is confined.
+    /// How every Instance is confined.
     pub sandbox: SandboxView,
     /// Whether Instance memory is capped by cgroup v2.
     pub limits: LimitsView,
@@ -56,68 +53,33 @@ pub struct LimitsView {
 pub struct AppStatus {
     #[serde(flatten)]
     pub app: AppView,
-    /// Whether the App has a Version, every one of its Nodes serves it, and
+    /// Whether the App has a Version, every one of its Instances is ready and serves it, and
     /// no Commit cut short is left to roll back.
     pub converged: bool,
 }
 
-/// A Node as celld's `GET /state` reports it.
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct CelldView {
-    pub owned_cells: Option<u64>,
-    pub rss_bytes: Option<u64>,
-    #[serde(flatten)]
-    pub load: NodeLoad,
-    /// The Version of the Deployment the Node serves.
-    pub version: Option<String>,
-    /// Why celld's state couldn't be read.
-    pub error: Option<String>,
-    /// The Node's paged cells and their hydration, read from its lines, so
-    /// listed even when its state can't be read.
-    pub hydration: Vec<CellHydration>,
-}
-
 impl Supervisor {
-    /// Every App and its Nodes, with each running Node's own report read
-    /// from celld at once.
+    /// Every App and its Instances, from organismd's own probes and cgroup
+    /// samples.
     pub async fn status(&self) -> Status {
-        let (views, nodes): (Vec<AppView>, Vec<Vec<Arc<Node>>>) = (self.apps.lock().unwrap())
+        let views: Vec<AppView> = (self.apps.lock().unwrap())
             .values()
-            .map(|entry| (entry.view(), entry.nodes().cloned().collect()))
-            .unzip();
-        let (reports, tailscale) = tokio::join!(
-            futures::future::join_all(
-                nodes
-                    .iter()
-                    .map(|nodes| futures::future::join_all(nodes.iter().map(|node| report(node)))),
-            ),
-            async {
-                match &self.tailscale {
-                    Some(tailscale) => tailscale.view().await,
-                    None => TailscaleView::disabled(),
-                }
-            },
-        );
+            .map(|entry| entry.view())
+            .collect();
+        let tailscale = match &self.tailscale {
+            Some(tailscale) => tailscale.view().await,
+            None => TailscaleView::disabled(),
+        };
         let apps = views
             .into_iter()
             .map(|view| self.with_service(view))
-            .zip(reports)
-            .map(|(mut app, reports)| {
-                for (node, report) in app.nodes.iter_mut().zip(reports) {
-                    node.celld = Some(report);
-                }
+            .map(|app| {
                 let converged = app.version.is_some()
                     && app.rollback_error.is_none()
                     && app.migration_error.is_none()
-                    && !app.nodes.is_empty()
-                    && app.nodes.iter().all(|node| {
-                        node.running
-                            && match &node.celld {
-                                Some(celld) => celld.version.as_ref() == app.version.as_ref(),
-                                // The workerd handle is installed only with its Config's Version.
-                                None => node.healthy,
-                            }
+                    && !app.instances.is_empty()
+                    && app.instances.iter().all(|instance| {
+                        instance.ready && Some(&instance.version) == app.version.as_ref()
                     });
                 AppStatus { app, converged }
             })
@@ -161,27 +123,5 @@ impl Supervisor {
             storage_credentials: self.celld.credentials().view(),
             state_reseal,
         }
-    }
-}
-
-async fn report(node: &Node) -> CelldView {
-    let state = match node.running() {
-        true => node.state().await,
-        false => Err(anyhow::anyhow!("the Node isn't running")),
-    };
-    match state {
-        Ok(state) => CelldView {
-            owned_cells: Some(state.owned_cells),
-            rss_bytes: Some(state.rss_bytes),
-            load: state.load,
-            version: state.version,
-            error: None,
-            hydration: node.hydration(state.residents.as_ref()),
-        },
-        Err(error) => CelldView {
-            error: Some(format!("{error:#}")),
-            hydration: node.hydration(None),
-            ..CelldView::default()
-        },
     }
 }

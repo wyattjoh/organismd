@@ -31,7 +31,7 @@ fn running_node(daemon: &harness::Daemon, name: &str) -> u32 {
     wait_until(&format!("App {name}'s Node to run"), NODE_TIMEOUT, || {
         let (status, app) = daemon.request("GET", &format!("/apps/{name}"), None);
         assert_eq!(status, 200, "get {name}: {app}\n{}", daemon.logs());
-        let node = &app["nodes"][0];
+        let node = &app["instances"][0];
         (node["running"] == true).then(|| node["pid"].as_u64().unwrap() as u32)
     })
 }
@@ -869,7 +869,7 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, artifact: &str) {
     assert_eq!(status, 200, "{app}");
     assert_eq!(app["deleting"], true, "{app}");
     assert!(
-        app["nodes"]
+        app["instances"]
             .as_array()
             .unwrap()
             .iter()
@@ -1111,7 +1111,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
     assert_eq!(status, 200, "{app}");
     assert_eq!(app["deleting"], true, "{app}");
     assert!(
-        app["nodes"]
+        app["instances"]
             .as_array()
             .unwrap()
             .iter()

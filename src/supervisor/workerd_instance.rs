@@ -1,8 +1,9 @@
 //! Owns a ready workerd child across the Registry write and after publication.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,9 +11,25 @@ use anyhow::anyhow;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::{BackoffView, Deletion, Entry, NodeView, Supervisor};
+use super::{BackoffView, Deletion, Entry, InstanceHealth, InstanceView, Supervisor};
 use crate::workerd::cgroup::CgroupStats;
-use crate::workerd::launcher::Instance;
+use crate::workerd::launcher::{Instance, ready};
+
+/// How often an Instance's `GET /ready` is probed.
+const READY_INTERVAL: Duration = Duration::from_secs(1);
+/// How often an Instance's cgroup CPU time is sampled.
+const CPU_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What organismd's own samplers last saw of an Instance.
+#[derive(Default)]
+struct Sampled {
+    /// Whether `GET /ready` has been probed at least once.
+    probed: AtomicBool,
+    ready: AtomicBool,
+    /// Percent of one CPU over the last sample window, in thousandths.
+    cpu_milli_percent: AtomicU64,
+    cpu_sampled: AtomicBool,
+}
 
 pub(super) struct WorkerdInstance {
     pid: u32,
@@ -29,6 +46,9 @@ pub(super) struct WorkerdInstance {
     exit: watch::Receiver<Option<InstanceExit>>,
     cgroup: Option<PathBuf>,
     pub(super) ceiling_mb: u64,
+    /// The Version of the App Config this Instance serves.
+    version: String,
+    sampled: Arc<Sampled>,
 }
 
 struct InstanceExit {
@@ -46,6 +66,7 @@ impl Supervisor {
         mut instance: Instance,
         port: u16,
         ceiling_mb: u64,
+        version: String,
         restarts: u32,
         tracked: watch::Receiver<()>,
     ) -> WorkerdInstance {
@@ -65,7 +86,17 @@ impl Supervisor {
             exit,
             cgroup: instance.cgroup().map(|group| group.path().to_path_buf()),
             ceiling_mb,
+            version,
+            sampled: Arc::default(),
         };
+        tokio::spawn(sample(
+            Arc::downgrade(self),
+            handle.sampled.clone(),
+            handle.published.clone(),
+            instance.cluster_addr(),
+            handle.cgroup.clone(),
+            handle.exit.clone(),
+        ));
         let pid = handle.pid;
         let stop = handle.stop.clone();
         let published = handle.published.clone();
@@ -177,18 +208,50 @@ impl WorkerdInstance {
         *self.backoff.lock().unwrap() = Some((Instant::now() + delay, delay));
     }
 
-    pub(super) fn view(&self, app: &str, generation: u64) -> NodeView {
+    /// What organismd reports of the Instance: its own `GET /ready` probe,
+    /// cgroup figures and exit, never anything workerd says about itself.
+    pub(super) fn health(&self) -> InstanceHealth {
+        if self.running() {
+            return match (
+                self.sampled.probed.load(Ordering::Acquire),
+                self.sampled.ready.load(Ordering::Acquire),
+            ) {
+                (false, _) => InstanceHealth::Starting,
+                (true, true) => InstanceHealth::Ready,
+                (true, false) => InstanceHealth::NotReady,
+            };
+        }
+        match self.backoff.lock().unwrap().is_some() {
+            true => InstanceHealth::Backoff,
+            false => InstanceHealth::Exited,
+        }
+    }
+
+    pub(super) fn view(&self, app: &str, generation: u64) -> InstanceView {
         let exit = self.exit.borrow();
         let running = exit.is_none();
-        NodeView {
+        let health = self.health();
+        let mut cgroup = match exit.as_ref() {
+            Some(exit) => exit.cgroup.clone(),
+            None => self.cgroup.as_ref().map(|path| CgroupStats::read(path)),
+        };
+        if let Some(cgroup) = &mut cgroup
+            && running
+            && self.sampled.cpu_sampled.load(Ordering::Acquire)
+        {
+            let milli = self.sampled.cpu_milli_percent.load(Ordering::Acquire);
+            cgroup.set_cpu_percent(milli as f64 / 1000.0);
+        }
+        InstanceView {
             name: generation.to_string(),
             id: format!("{app}.{generation}"),
             generation,
             pid: self.pid,
             public_port: self.port,
-            internal_port: None,
             running,
-            healthy: running,
+            ready: health == InstanceHealth::Ready,
+            health,
+            version: self.version.clone(),
             exit_code: exit
                 .as_ref()
                 .and_then(|exit| exit.status.as_ref().ok()?.code()),
@@ -200,18 +263,67 @@ impl WorkerdInstance {
             }),
             restarts: self.restarts,
             memory_mb: self.cgroup.as_ref().map(|_| self.ceiling_mb),
-            placement_weight: None,
-            cgroup: match exit.as_ref() {
-                Some(exit) => exit.cgroup.clone(),
-                None => self.cgroup.as_ref().map(|path| CgroupStats::read(path)),
-            },
+            cgroup,
             uptime_seconds: running.then(|| self.uptime().as_secs()),
             backoff: self.backoff.lock().unwrap().map(|(at, delay)| BackoffView {
                 delay_ms: delay.as_millis() as u64,
                 remaining_ms: at.saturating_duration_since(Instant::now()).as_millis() as u64,
             }),
             sandboxed: self.sandboxed,
-            celld: None,
+        }
+    }
+}
+
+/// Probes the Instance's `GET /ready` every second and its cgroup CPU time
+/// every five, until it exits. A change in readiness wakes the status feed.
+async fn sample(
+    supervisor: std::sync::Weak<Supervisor>,
+    sampled: Arc<Sampled>,
+    published: Arc<AtomicBool>,
+    cluster: SocketAddr,
+    cgroup: Option<PathBuf>,
+    mut exit: watch::Receiver<Option<InstanceExit>>,
+) {
+    let mut ready_tick = tokio::time::interval(READY_INTERVAL);
+    ready_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cpu_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + CPU_INTERVAL, CPU_INTERVAL);
+    cpu_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last = cgroup
+        .as_deref()
+        .and_then(CgroupStats::cpu_usage_usec)
+        .map(|usec| (Instant::now(), usec));
+    loop {
+        tokio::select! {
+            _ = async { let _ = exit.wait_for(Option::is_some).await; } => return,
+            _ = ready_tick.tick() => {
+                let now = matches!(
+                    tokio::time::timeout(READY_INTERVAL, ready(cluster)).await,
+                    Ok(Ok(true))
+                );
+                let before = sampled.ready.swap(now, Ordering::AcqRel);
+                let first = !sampled.probed.swap(true, Ordering::AcqRel);
+                if (first || before != now) && published.load(Ordering::Acquire)
+                    && let Some(supervisor) = supervisor.upgrade()
+                {
+                    supervisor.changed.notify_one();
+                }
+            }
+            _ = cpu_tick.tick() => {
+                let Some(usec) = cgroup.as_deref().and_then(CgroupStats::cpu_usage_usec) else {
+                    continue;
+                };
+                let at = Instant::now();
+                if let Some((then, before)) = last
+                    && let elapsed = at.duration_since(then).as_micros() as f64
+                    && elapsed > 0.0
+                {
+                    let percent = usec.saturating_sub(before) as f64 / elapsed * 100.0;
+                    sampled.cpu_milli_percent.store((percent * 1000.0) as u64, Ordering::Release);
+                    sampled.cpu_sampled.store(true, Ordering::Release);
+                }
+                last = Some((at, usec));
+            }
         }
     }
 }

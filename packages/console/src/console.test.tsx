@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as Schema from "effect/Schema";
-import { AppFacts, AppsTable, NodeCard, nextSort, type AppSort } from "./console.tsx";
+import { AppFacts, AppsTable, InstanceCard, nextSort, type AppSort } from "./console.tsx";
 import { fixtureStatus } from "./fixture.ts";
-import { Status, type AppStatus, type NodeView } from "./status.ts";
+import { Status, type AppStatus, type InstanceView } from "./status.ts";
 
 const MiB = 1024 * 1024;
 
@@ -13,34 +13,30 @@ const text = (markup: string) =>
     .replace(/\s+/g, " ")
     .trim();
 
-const node = (celld: Partial<NonNullable<NodeView["celld"]>> | undefined, memoryMb = 1024) =>
-  ({
-    name: "shop-0",
-    id: "shop.0",
-    pid: 4100,
-    publicPort: 20000,
-    internalPort: 20001,
-    running: true,
-    healthy: true,
-    exitCode: null,
-    error: null,
-    restarts: 0,
-    memoryMb,
-    placementWeight: null,
-    uptimeSeconds: 42,
-    backoff: null,
-    ...(celld && {
-      celld: {
-        ownedCells: 7,
-        rssBytes: 900 * MiB,
-        version: "v1",
-        error: null,
-        ...celld,
-      },
-    }),
-  }) satisfies NodeView;
+const instance = (
+  cgroup: NonNullable<InstanceView["cgroup"]> | null,
+  memoryMb: number | null = 1024,
+  overrides: Partial<InstanceView> = {},
+): InstanceView => ({
+  name: "0",
+  id: "shop.0",
+  pid: 4100,
+  publicPort: 20000,
+  running: true,
+  ready: true,
+  health: "ready",
+  version: "v1",
+  exitCode: null,
+  error: null,
+  restarts: 0,
+  memoryMb,
+  cgroup,
+  uptimeSeconds: 42,
+  backoff: null,
+  ...overrides,
+});
 
-const app = (memoryMb: number | undefined, nodes: NodeView[]): AppStatus => ({
+const app = (memoryMb: number | undefined, instances: InstanceView[]): AppStatus => ({
   name: "shop",
   ...(memoryMb === undefined ? {} : { memoryMb }),
   deleting: false,
@@ -49,46 +45,60 @@ const app = (memoryMb: number | undefined, nodes: NodeView[]): AppStatus => ({
   cleanupRetryRemainingMs: null,
   version: "v1",
   workers: [],
-  nodes,
+  instances,
+  instanceHealth: {
+    ready: instances.filter((candidate) => candidate.ready).length,
+    total: instances.length,
+  },
   converged: true,
 });
 
-test("a Node card shows its memory against its ceiling, CPU and warm-up counts", () => {
+test("an Instance card shows its memory against its Ceiling, CPU and OOM kills", () => {
   const shown = text(
     renderToStaticMarkup(
-      <NodeCard
-        node={node({
-          inUseBytes: 768 * MiB,
+      <InstanceCard
+        instance={instance({
+          memoryCurrentBytes: 768 * MiB,
+          memoryPeakBytes: 900 * MiB,
+          oomKills: 0,
           cpuPercent: 97.5,
-          pressured: false,
-          shedding: null,
-          restoring: 3,
-          activating: 2,
-          capacityWaiting: 5,
         })}
       />,
     ),
   );
   expect(shown).toBe(
-    "shop-0 Healthy Uptime 42s Ceiling 1.00 GiB CPU 97.5% In use 768 MiB · 75% RSS 900 MiB · 88% Cells 7 Restoring 3 Activating 2 Capacity waits 5 Restarts 0 PID 4100 Serves v1",
+    "0 Ready Uptime 42s Ceiling 1.00 GiB CPU 97.5% In use 768 MiB · 75% Peak 900 MiB · 88% OOM kills 0 Restarts 0 PID 4100 Serves v1",
   );
 });
 
-test("a Node card badges pressure and shedding with its reason", () => {
+test("an Instance card badges an OOM kill", () => {
   const shown = text(
     renderToStaticMarkup(
-      <NodeCard
-        node={node({
-          inUseBytes: 1100 * MiB,
-          rssBytes: 1300 * MiB,
-          pressured: true,
-          shedding: "memory",
-        })}
+      <InstanceCard
+        instance={instance(
+          { memoryCurrentBytes: 0, memoryPeakBytes: 1024 * MiB, oomKills: 1, cpuPercent: null },
+          1024,
+          { running: false, ready: false, health: "exited", exitReason: "oom" },
+        )}
       />,
     ),
   );
-  expect(shown).toStartWith("shop-0 Pressured Shedding: memory Healthy Uptime 42s");
-  expect(shown).toContain("In use 1.07 GiB · 107%");
+  expect(shown).toStartWith("0 OOM Exited Uptime 42s");
+  expect(shown).toContain("OOM kills 1");
+});
+
+test("an Instance card shows no OOM Tag, Pressured or Shedding Tag when calm", () => {
+  const shown = text(
+    renderToStaticMarkup(
+      <InstanceCard
+        instance={instance({ memoryCurrentBytes: MiB, memoryPeakBytes: MiB, oomKills: 0 })}
+      />,
+    ),
+  );
+  expect(shown).not.toContain("OOM Ready");
+  expect(shown).not.toContain("Pressured");
+  expect(shown).not.toContain("Shedding");
+  expect(shown).not.toContain("Cell hydration");
 });
 
 /** Each `role="meter"` element's accessible label, values and text, in order. */
@@ -103,106 +113,84 @@ const meters = (markup: string) =>
     };
   });
 
-test("a Node card draws in use and RSS as meters against its ceiling", () => {
+test("an Instance card draws memory in use and peak as meters against its Ceiling", () => {
   const markup = renderToStaticMarkup(
-    <NodeCard node={node({ inUseBytes: 768 * MiB, rssBytes: 900 * MiB })} />,
+    <InstanceCard
+      instance={instance({ memoryCurrentBytes: 768 * MiB, memoryPeakBytes: 900 * MiB })}
+    />,
   );
   expect(meters(markup)).toEqual([
     { label: "In use", now: 768, max: 1024, text: "768 MiB · 75%" },
-    { label: "RSS", now: 900, max: 1024, text: "900 MiB · 88%" },
+    { label: "Peak", now: 900, max: 1024, text: "900 MiB · 88%" },
   ]);
 });
 
-test("a Node card's meters stop at the ceiling but say how far past it the Node is", () => {
+test("an Instance card's meters stop at the Ceiling but say how far past it the Instance is", () => {
   const markup = renderToStaticMarkup(
-    <NodeCard
-      node={node({ inUseBytes: 1100 * MiB, rssBytes: 2600 * MiB, shedding: "memory" }, 1365)}
+    <InstanceCard
+      instance={instance({ memoryCurrentBytes: 1100 * MiB, memoryPeakBytes: 2600 * MiB }, 1365)}
     />,
   );
   expect(meters(markup)).toEqual([
     { label: "In use", now: 1100, max: 1365, text: "1.07 GiB · 81%" },
-    { label: "RSS", now: 1365, max: 1365, text: "2.54 GiB · 190%" },
+    { label: "Peak", now: 1365, max: 1365, text: "2.54 GiB · 190%" },
   ]);
 });
 
-test("a Node card draws no meter without a ceiling or a figure", () => {
-  expect(
-    meters(renderToStaticMarkup(<NodeCard node={node({ inUseBytes: 768 * MiB }, 0)} />)),
-  ).toEqual([]);
-  expect(meters(renderToStaticMarkup(<NodeCard node={node(undefined)} />))).toEqual([]);
-  expect(
-    meters(renderToStaticMarkup(<NodeCard node={node({ rssBytes: null, inUseBytes: null })} />)),
-  ).toEqual([]);
+test("an Instance card draws no meter without a Ceiling, a cgroup or a figure", () => {
+  const draw = (view: InstanceView) =>
+    meters(renderToStaticMarkup(<InstanceCard instance={view} />));
+  expect(draw(instance({ memoryCurrentBytes: 768 * MiB }, null))).toEqual([]);
+  expect(draw(instance(null, null))).toEqual([]);
+  expect(draw(instance({ memoryCurrentBytes: null, memoryPeakBytes: null }))).toEqual([]);
 });
 
-test("a Node card's meter draws only the figures celld reported", () => {
-  expect(
-    meters(renderToStaticMarkup(<NodeCard node={node({ inUseBytes: null })} />)).map(
-      (meter) => meter.label,
-    ),
-  ).toEqual(["RSS"]);
-});
-
-test("a Node card whose celld state is unreadable shows its error and no figures", () => {
-  const shown = text(
-    renderToStaticMarkup(
-      <NodeCard
-        node={node({ ownedCells: null, rssBytes: null, version: null, error: "timed out" })}
-      />,
-    ),
-  );
+test("an Instance under limits.mode none shows its figures as unavailable", () => {
+  const shown = text(renderToStaticMarkup(<InstanceCard instance={instance(null, null)} />));
   expect(shown).toBe(
-    "shop-0 Unreachable Uptime 42s Ceiling 1.00 GiB CPU — In use — RSS — Cells — Restoring — Activating — Capacity waits — Restarts 0 PID 4100 Serves none timed out",
+    "0 Ready Uptime 42s Ceiling — CPU — In use — Peak — OOM kills — Restarts 0 PID 4100 Serves v1",
   );
 });
 
-test("a Node card lists its paged cells' hydration, even while celld's state is unreadable", () => {
+test("an Instance card shows a failed probe, its error and its restart backoff", () => {
   const shown = text(
     renderToStaticMarkup(
-      <NodeCard
-        node={node({
-          ownedCells: null,
-          rssBytes: null,
-          version: null,
+      <InstanceCard
+        instance={instance(null, null, {
+          ready: false,
+          health: "not ready",
           error: "timed out",
-          hydration: [
-            {
-              cell: "Filler:ab",
-              status: "disabled",
-              startedAt: Date.now() - 60_000,
-              restoreObjects: 1,
-              restoreBytes: 4 * MiB,
-              rateMbps: 0,
-              completed: null,
-            },
-          ],
+          backoff: { delayMs: 16_000, remainingMs: 9_400 },
         })}
       />,
     ),
   );
-  expect(shown).toContain(
-    "Serves none Cell hydration Cell Size Objects Status Loaded Elapsed Rate Filler:ab 4 MiB 1 Disabled",
-  );
-  expect(shown).toEndWith("off timed out");
+  expect(shown).toStartWith("0 Not ready Uptime 42s");
+  expect(shown).toEndWith("timed out Restarting in 9s of a 16s backoff");
 });
 
-test("the App overview shows the computed memory share, not only that it is automatic", () => {
+test("the App overview shows the computed Ceiling, not only that it is automatic", () => {
   const memory = (status: AppStatus) =>
-    text(renderToStaticMarkup(<AppFacts app={status} />)).match(
-      /Memory per Node (.*) Placement/,
-    )?.[1];
-  expect(memory(app(undefined, [node(undefined, 1365)]))).toBe("1365 MiB (automatic share)");
-  expect(memory(app(512, [node(undefined, 512)]))).toBe("512 MiB");
+    text(renderToStaticMarkup(<AppFacts app={status} />)).match(/Memory per Instance (.*)$/)?.[1];
+  expect(memory(app(undefined, [instance(null, 1365)]))).toBe("1365 MiB (automatic share)");
+  expect(memory(app(512, [instance(null, 512)]))).toBe("512 MiB");
   expect(memory(app(undefined, []))).toBe("Automatic share");
+  expect(text(renderToStaticMarkup(<AppFacts app={app(undefined, [])} />))).not.toContain(
+    "Placement weight",
+  );
 });
 
-const named = (name: string, memoryMb: number | undefined, nodes: NodeView[]): AppStatus => ({
-  ...app(memoryMb, nodes),
+const named = (
+  name: string,
+  memoryMb: number | undefined,
+  instances: InstanceView[],
+): AppStatus => ({
+  ...app(memoryMb, instances),
   name,
 });
 
-const usage = (inUseMb: number, ceilingMb = 1000) =>
-  node({ inUseBytes: inUseMb * MiB, pressured: false, shedding: null }, ceilingMb);
+const usage = (inUseMb: number, ceilingMb = 1000, overrides: Partial<InstanceView> = {}) =>
+  instance({ memoryCurrentBytes: inUseMb * MiB }, ceilingMb, overrides);
 
 const rows = (markup: string) =>
   [...markup.matchAll(/<button[^>]*role="row"[^>]*>(.*?)<\/button>/g)].map(([, row]) =>
@@ -212,21 +200,21 @@ const rows = (markup: string) =>
 const apps = [
   named("blog", 512, [usage(100), usage(400)]),
   named("shop", undefined, [usage(900)]),
-  named("idle", undefined, [node({ inUseBytes: null })]),
+  named("idle", undefined, [instance({ memoryCurrentBytes: null })]),
   named("jobs", undefined, [usage(250)]),
 ];
 
-test("the Apps table shows each App's memory as its highest Node's percent of ceiling", () => {
+test("the Apps table shows each App's memory as its highest Instance's percent of Ceiling", () => {
   const shown = rows(
     renderToStaticMarkup(
       <AppsTable apps={apps} sort={null} onSort={() => {}} onSelect={() => {}} />,
     ),
   );
   expect(shown).toEqual([
-    "blog Healthy v1 2 / 2 healthy 40% 512 MiB",
-    "shop Healthy v1 1 / 1 healthy 90% auto",
-    "idle Healthy v1 1 / 1 healthy — auto",
-    "jobs Healthy v1 1 / 1 healthy 25% auto",
+    "blog Healthy v1 2 / 2 ready 40% 512 MiB",
+    "shop Healthy v1 1 / 1 ready 90% auto",
+    "idle Healthy v1 1 / 1 ready — auto",
+    "jobs Healthy v1 1 / 1 ready 25% auto",
   ]);
 });
 
@@ -254,18 +242,15 @@ test("the memory use header says how the table is sorted and which way it sorts 
   expect(nextSort("ascending")).toBe("descending");
 });
 
-test("the Apps table flags an App with a pressured or shedding Node", () => {
+test("the Apps table flags an App with an OOM killed Instance", () => {
+  const killed = { memoryCurrentBytes: 1000 * MiB, oomKills: 2 };
   const shown = rows(
     renderToStaticMarkup(
       <AppsTable
         apps={[
-          named("chat", undefined, [
-            usage(300),
-            node({ inUseBytes: 1100 * MiB, pressured: true, shedding: "memory" }, 1000),
-          ]),
-          named("blog", undefined, [
-            usage(200),
-            node({ inUseBytes: 950 * MiB, pressured: true }, 1000),
+          named("chat", undefined, [usage(300), instance(killed, 1000)]),
+          named("gone", undefined, [
+            usage(200, 1000, { running: false, ready: false, health: "exited", exitReason: "oom" }),
           ]),
           named("shop", undefined, [usage(400)]),
         ]}
@@ -276,23 +261,23 @@ test("the Apps table flags an App with a pressured or shedding Node", () => {
     ),
   );
   expect(shown).toEqual([
-    "chat Healthy v1 2 / 2 healthy 110% Pressured Shedding: memory auto",
-    "blog Healthy v1 2 / 2 healthy 95% Pressured auto",
-    "shop Healthy v1 1 / 1 healthy 40% auto",
+    "chat Healthy v1 2 / 2 ready 100% OOM auto",
+    "gone Down v1 0 / 1 ready 20% OOM auto",
+    "shop Healthy v1 1 / 1 ready 40% auto",
   ]);
 });
 
-test("the status Schema keeps each Node's pressure figures", () => {
+test("the status Schema keeps each Instance's cgroup figures and no celld state", () => {
   const status = Schema.decodeUnknownSync(Status)(fixtureStatus);
-  const celld = status.apps.find((candidate) => candidate.name === "chat-07aa")?.nodes[0]?.celld;
-  expect(celld).toMatchObject({
-    inUseBytes: expect.any(Number),
+  const chat = status.apps.find((candidate) => candidate.name === "chat-07aa");
+  expect(chat?.instances[0]?.cgroup).toMatchObject({
+    memoryCurrentBytes: expect.any(Number),
+    memoryPeakBytes: expect.any(Number),
+    oomKills: 1,
     cpuPercent: expect.any(Number),
-    pressured: true,
-    memoryHeadroom: false,
-    shedding: "memory",
-    restoring: expect.any(Number),
-    activating: expect.any(Number),
-    capacityWaiting: expect.any(Number),
   });
+  expect(chat?.instances[1]).toMatchObject({ health: "backoff", exitReason: "oom" });
+  expect(chat?.instanceHealth).toEqual({ ready: 1, total: 2 });
+  expect(chat?.instances[0]).not.toHaveProperty("celld");
+  expect(chat).not.toHaveProperty("placementWeight");
 });
