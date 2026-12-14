@@ -28,6 +28,9 @@ use crate::config::{Config, Credentials, StorageBackend, StorageCredentialsConfi
 use crate::secrets::Sealer;
 use crate::token;
 
+/// What status says of a rotation's new key that is still live and unused.
+const UNUSED_KEY: &str = "an unused new storage key is still live until it is revoked";
+
 /// Issues, proves and revokes the credentials an App's workerd processes hold.
 /// Each storage mode and backend is one; the lifecycle around it lives in
 /// [`AppCredentials`].
@@ -429,6 +432,18 @@ impl AppCredentials {
         self.errors.lock().unwrap().remove(app);
     }
 
+    /// Clears only the status error [`UNUSED_KEY`] begins, never another
+    /// one, such as a `migrate` fallback.
+    fn unused_key_revoked(&self, app: &str) {
+        let mut errors = self.errors.lock().unwrap();
+        if errors
+            .get(app)
+            .is_some_and(|error| error.starts_with(UNUSED_KEY))
+        {
+            errors.remove(app);
+        }
+    }
+
     fn failed(&self, app: &str, error: String) {
         self.errors.lock().unwrap().insert(app.to_string(), error);
     }
@@ -572,10 +587,7 @@ impl AppCredentials {
                     eprintln!(
                         "organismd: could not revoke App {app}'s new storage credentials after the rotation failed: {revoke:#}"
                     );
-                    self.failed(
-                        app,
-                        format!("an unused new storage key is still live until it is revoked: {revoke:#}"),
-                    );
+                    self.failed(app, format!("{UNUSED_KEY}: {revoke:#}"));
                 }
             }
             return Err(error);
@@ -648,6 +660,7 @@ impl AppCredentials {
             };
             revoked
                 .with_context(|| format!("revoke App {app}'s unused new storage credentials"))?;
+            self.unused_key_revoked(app);
             return vault.remove_pending(app, created).await;
         };
         if held.access_key_id == new.access_key_id {
@@ -660,6 +673,7 @@ impl AppCredentials {
             };
             revoked
                 .with_context(|| format!("revoke App {app}'s unused new storage credentials"))?;
+            self.unused_key_revoked(app);
         }
         vault.remove_pending(app, created).await
     }
@@ -685,16 +699,17 @@ impl AppCredentials {
             }
             false => vault.save(app, created, old).await?,
         }
-        vault.remove_pending(app, created).await?;
         let new = (self.issued.lock().unwrap()).insert(app.to_string(), (created, old.clone()));
-        let Some((_, new)) = new.filter(|(_, new)| new.access_key_id != old.access_key_id) else {
-            return Ok(());
-        };
-        let revoked = match self.is_own(old) {
-            true => self.backend.revoke(app).await,
-            false => self.backend.revoke_key(app, &new).await,
-        };
-        revoked.with_context(|| format!("revoke App {app}'s unused new storage credentials"))
+        if let Some((_, new)) = new.filter(|(_, new)| new.access_key_id != old.access_key_id) {
+            let revoked = match self.is_own(old) {
+                true => self.backend.revoke(app).await,
+                false => self.backend.revoke_key(app, &new).await,
+            };
+            // The record stays while the new key does, for settle.
+            revoked
+                .with_context(|| format!("revoke App {app}'s unused new storage credentials"))?;
+        }
+        vault.remove_pending(app, created).await
     }
 }
 

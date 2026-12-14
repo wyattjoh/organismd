@@ -573,6 +573,66 @@ fn a_second_rotation_never_leaks_the_key_a_failed_first_one_left_live() {
     assert_eq!(daemon.app_get("shop", "/r2?k=after"), (200, "ok".into()));
 }
 
+/// The new key the App's pending rotation record holds, read through the
+/// test's own copy of the secrets identity.
+fn recorded_new_key(bucket: &TestBucket, identity: &str) -> (String, String) {
+    let record = bucket
+        .keys("_organism/secrets/shop")
+        .into_iter()
+        .find(|key| key.ends_with("storage-rotation.age"))
+        .expect("the unused key stays recorded");
+    let opened = age::decrypt(
+        &identity.parse::<age::x25519::Identity>().unwrap(),
+        &bucket.get_bytes(&record).unwrap(),
+    )
+    .unwrap();
+    let pending: Value = serde_json::from_slice(&opened).unwrap();
+    let field = |name: &str| pending["new"][name].as_str().unwrap().to_string();
+    (field("accessKeyId"), field("secretAccessKey"))
+}
+
+#[test]
+fn a_key_minted_for_a_rotation_is_recorded_before_its_probe_and_revoked_by_the_next() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = identity();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", writer());
+    let (held, held_secret, _) = node_key(&daemon, "shop");
+
+    // The new key fails its probe and cannot be revoked: the record written
+    // before the probe is all that remembers it.
+    proxy.refuse_matching_either("/shop/organism-credentials-probe", "Action=DeleteAccessKey");
+    let rotate = || daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(rotate().0, 500, "{}", daemon.logs());
+    let (unused, unused_secret) = recorded_new_key(&bucket, &identity);
+    assert!(bucket.allows(&unused, &unused_secret, KeyAccess::Write, "shop/unused"));
+    assert_eq!(node_key(&daemon, "shop").0, held);
+    let view = view_of(&daemon, "shop");
+    assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
+
+    // The next rotation settles it first.
+    proxy.refuse_matching(None);
+    let (status, body) = rotate();
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert!(!bucket.allows(&unused, &unused_secret, KeyAccess::Write, "shop/unused"));
+    assert!(!bucket.allows(&held, &held_secret, KeyAccess::Write, "shop/held"));
+    assert_eq!(
+        view_of(&daemon, "shop")["storageCredentials"],
+        json!({ "state": "issued" })
+    );
+}
+
 #[test]
 fn a_rotation_off_organismds_own_that_cannot_clean_up_still_revokes_its_key_on_restart() {
     let harness = Harness::start();
@@ -603,27 +663,13 @@ fn a_rotation_off_organismds_own_that_cannot_clean_up_still_revokes_its_key_on_r
     proxy.refuse_matching_either("storage-credentials.age", "Action=DeleteAccessKey");
     let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
     assert_eq!(status, 500, "{body}\n{}", daemon.logs());
-    let pending = bucket
-        .keys("_organism/secrets/shop")
-        .into_iter()
-        .find(|key| key.ends_with("storage-rotation.age"))
-        .expect("the unused key stays recorded");
-    let opened = age::decrypt(
-        &identity.parse::<age::x25519::Identity>().unwrap(),
-        &bucket.get_bytes(&pending).unwrap(),
-    )
-    .unwrap();
-    let pending: Value = serde_json::from_slice(&opened).unwrap();
-    let (leaked, leaked_secret) = (
-        pending["new"]["accessKeyId"].as_str().unwrap().to_string(),
-        pending["new"]["secretAccessKey"]
-            .as_str()
-            .unwrap()
-            .to_string(),
-    );
+    let (leaked, leaked_secret) = recorded_new_key(&bucket, &identity);
     assert!(bucket.allows(&leaked, &leaked_secret, KeyAccess::Write, "shop/leaked"));
     daemon.stop();
 
+    // SeaweedFS's `issue` also wipes the App's old keys, so the restart's
+    // migrate would revoke the key even without settle's own revoke; this
+    // checks the end state and the record's removal.
     proxy.refuse_matching(None);
     let daemon = harness.daemon_with(&bucket, config(prefix_mode()));
     assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
