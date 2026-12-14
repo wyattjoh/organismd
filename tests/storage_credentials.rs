@@ -324,7 +324,8 @@ fn a_rotation_whose_old_key_cannot_be_revoked_finishes_when_the_daemon_restarts(
             .any(|key| key.ends_with("storage-rotation.age")),
         "the rotation is recorded until it settles"
     );
-    daemon.kill();
+    // A clean stop leaves the same state a crash would: the record stays.
+    daemon.stop();
 
     proxy.refuse_matching(None);
     let daemon = harness.daemon_with(&bucket, config());
