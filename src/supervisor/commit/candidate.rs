@@ -9,7 +9,7 @@ use anyhow::{Context, anyhow};
 use super::{Error, Supervisor, with_vars, worker_access, workerd_worker_scripts};
 use crate::app_config::ClassKeys;
 use crate::artifact::{Artifact, assets};
-use crate::registry::{Deployed, Record, Runtime};
+use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
 use crate::supervisor::{Placement, check_incarnation, not_found, remove_dir};
 use crate::workerd::config::{
@@ -145,7 +145,7 @@ impl Supervisor {
         secrets: &SecretBindings,
         before_launch: impl Future<Output = Result<(), Error>>,
     ) -> Result<WorkerdCandidate<'_>, Error> {
-        if record.runtime != Some(Runtime::Workerd) {
+        if !record.is_workerd() {
             return Err(Error::Invalid(
                 "candidate requires a workerd App record".into(),
             ));

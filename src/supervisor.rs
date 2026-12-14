@@ -672,7 +672,7 @@ impl Supervisor {
             }
             // Never guess that a legacy record was migrated, and never start
             // a legacy runtime's record through workerd.
-            if record.runtime != Some(crate::registry::Runtime::Workerd) {
+            if !record.is_workerd() {
                 let error = format!(
                     "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
                 );
@@ -792,10 +792,7 @@ impl Supervisor {
             entry.stored = stored;
             // A workerd publication installs the port with the rest of its
             // committed fields, never in isolation while the child is private.
-            if written.is_ok()
-                && entry.created == record.created
-                && record.runtime != Some(crate::registry::Runtime::Workerd)
-            {
+            if written.is_ok() && entry.created == record.created && !record.is_workerd() {
                 entry.port = record.port;
             }
         }
@@ -1405,8 +1402,7 @@ impl Supervisor {
                 // tombstone. Keep its recorded port even if the racing Commit
                 // reaped an unpublished child or the Instance was already down.
                 let recorded = (entry.deletion == Deletion::Live
-                    || (entry.deletion == Deletion::Active
-                        && entry.runtime == Some(crate::registry::Runtime::Workerd)))
+                    || (entry.deletion == Deletion::Active && entry.is_workerd()))
                 .then_some(entry.port);
                 entry
                     .workerd
@@ -1563,6 +1559,11 @@ pub(crate) fn deployed_scripts<'a>(
 }
 
 impl Entry {
+    /// Whether workerd owns the App; see [`Record::is_workerd`].
+    pub(crate) fn is_workerd(&self) -> bool {
+        self.runtime == Some(crate::registry::Runtime::Workerd)
+    }
+
     fn new(record: Record) -> Self {
         let logs = Arc::new(AppLogs::default());
         logs.set_scripts(deployed_scripts(&record.deployed));

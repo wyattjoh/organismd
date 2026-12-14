@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use super::{Deletion, Error, Supervisor, check_incarnation};
-use crate::registry::{Record, Runtime};
+use crate::registry::Record;
 use crate::supervisor::Backoff;
 use crate::supervisor::workerd_instance::WorkerdInstance;
 
@@ -101,7 +101,7 @@ impl Supervisor {
         (self.refuse_while_closing().is_ok()
             && !self.bucket.fence().is_cancelled()
             && entry.created == created
-            && entry.runtime == Some(Runtime::Workerd)
+            && entry.is_workerd()
             && entry.deployed.is_some()
             // An Active DELETE can be refused; serialize with it rather
             // than leaving its still-live App permanently down.

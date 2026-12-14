@@ -481,9 +481,10 @@ impl Supervisor {
             return Err(Error::Conflict(identity_required()));
         }
         let _rolling = lock.lock().await;
-        let (current, runtime) = self.live_entry(name, |entry| (entry.created, entry.runtime))?;
+        let (current, workerd) =
+            self.live_entry(name, |entry| (entry.created, entry.is_workerd()))?;
         check_incarnation(name, created, current)?;
-        if runtime != Some(crate::registry::Runtime::Workerd) {
+        if !workerd {
             return Err(Error::Conflict(format!(
                 "App {name} is a legacy Registry record and requires the explicit INFRA-459 migration"
             )));

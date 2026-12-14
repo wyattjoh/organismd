@@ -41,7 +41,7 @@ impl Supervisor {
                 .await?
             {
                 let workerd = supervisor.live_entry(&name, |entry| {
-                    (entry.runtime == Some(crate::registry::Runtime::Workerd))
+                    (entry.is_workerd())
                         .then(|| entry.deployed.clone())
                         .flatten()
                 })?;
@@ -228,7 +228,7 @@ impl Supervisor {
                     let (app, warnings) = patch.applied(&entry.app).map_err(Error::Invalid)?;
                     self.check_budget(&apps, &app)?;
                     app::log_warnings(&warnings);
-                    if entry.runtime == Some(crate::registry::Runtime::Workerd)
+                    if entry.is_workerd()
                         && entry.deployed.is_some()
                         && app.memory_mb != entry.app.memory_mb
                     {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::{Error, Supervisor};
-use crate::registry::{Record, Runtime};
+use crate::registry::Record;
 use crate::secrets::commit_sets::{self, SecretBindings, SetId, identity_required};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
@@ -168,7 +168,7 @@ impl Supervisor {
                 return Ok(());
             }
             if record.created == created {
-                if record.runtime != Some(Runtime::Workerd) {
+                if !record.is_workerd() {
                     return Ok(());
                 }
                 ids.retain(|id| Some(id) != record.secret_set.as_ref());

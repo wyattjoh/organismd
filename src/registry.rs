@@ -24,6 +24,10 @@ const APPS: &str = "_organism/apps";
 #[serde(rename_all = "camelCase")]
 pub enum Runtime {
     /// An explicitly classified legacy runtime during migration.
+    ///
+    /// Migration scaffolding. Exit: strix has cut over to workerd (ORG-191)
+    /// and no Registry holds this record. Then delete the variant and its
+    /// decode and refusal paths, with `tools/organism-migrate`.
     Celld,
     Workerd,
 }
@@ -126,6 +130,11 @@ pub struct Deployed {
 }
 
 impl Record {
+    /// Whether workerd owns the App; a legacy or unclassified record is not.
+    pub fn is_workerd(&self) -> bool {
+        self.runtime == Some(Runtime::Workerd)
+    }
+
     fn encode(&self) -> Vec<u8> {
         serde_json::to_vec_pretty(self).expect("a Registry record serializes")
     }
