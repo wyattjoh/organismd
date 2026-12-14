@@ -4,8 +4,7 @@ import * as Effect from "effect/Effect";
 import {
   appSettingsOf,
   appSettingsRefusal,
-  settingsBody,
-  settingsChanged,
+  settingsChange,
   tagsRefusal,
 } from "../../src/settings.ts";
 import * as Organism from "../../src/index.ts";
@@ -91,14 +90,16 @@ describe("appSettingsRefusal", () => {
 describe("an App's settings update", () => {
   test("ignores the removed setting in an older daemon's view", () => {
     const view = { name: "api", version: null, port: 20000, nodes: [], placementWeight: 2 };
-    expect(settingsChanged({ memoryMb: undefined, nodeEnv: {} }, view)).toBe(false);
+    expect(settingsChange({ memoryMb: undefined, nodeEnv: {} }, view)).toBeUndefined();
   });
 
   test("clears an unset memory limit and only sends supported settings", () => {
-    expect(settingsBody({ memoryMb: undefined, nodeEnv: { RUST_LOG: "info" } })).toEqual({
-      memoryMb: null,
-      env: { RUST_LOG: "info" },
-    });
+    expect(
+      settingsChange(
+        { memoryMb: undefined, nodeEnv: { RUST_LOG: "info" } },
+        { name: "api", version: null, port: 20000, nodes: [], memoryMb: 256 },
+      ),
+    ).toEqual({ memoryMb: null, env: { RUST_LOG: "info" } });
   });
 });
 
