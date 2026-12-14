@@ -2417,6 +2417,14 @@ export default { queue(batch) {
         include_str!("../../../src/workerd/config/r2.js"),
     )
     .unwrap();
+    // The proxy reads credentials from this file on each request, as the
+    // daemon's generated Config does.
+    fs::create_dir(root.join("workerd-r2-credentials")).unwrap();
+    fs::write(
+        root.join("workerd-r2-credentials/aws-credentials"),
+        format!("AWS_ACCESS_KEY_ID={ACCESS}\nAWS_SECRET_ACCESS_KEY={SECRET}\n"),
+    )
+    .unwrap();
     let flow_binding = r#"(name = "workflows", entrypoint = "WorkflowBinding", props = (json = "{\"workflow\":\"fixture-flow\"}"))"#;
     fs::write(root.join("workerd.capnp"), format!(r#"
 using Workerd = import "/workerd/workerd.capnp";
@@ -2477,9 +2485,9 @@ const config :Workerd.Config = (
       globalOutbound = "s3",
       bindings = [(name = "ORIGIN", text = "{ENDPOINT}"), (name = "APP", text = "{APP}"),
         (name = "REGION", text = "us-east-1"), (name = "BUCKET", text = "{bucket}"),
-        (name = "ACCESS_KEY", text = "{ACCESS}"), (name = "SECRET_KEY", text = "{SECRET}"),
-        (name = "SESSION_TOKEN", text = "")]
+        (name = "CREDENTIALS", service = "r2-credentials")]
     )),
+    (name = "r2-credentials", disk = (path = "workerd-r2-credentials", writable = false)),
     (name = "s3", external = (address = "127.0.0.1:31660", http = ()))
   ],
   sockets = [(name = "http", address = "127.0.0.1:30564", http = (), service = "main")],

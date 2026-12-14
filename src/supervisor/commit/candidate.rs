@@ -515,7 +515,11 @@ mod tests {
             "{}",
             error.message()
         );
-        assert!(bindable(record.port) && bindable(record.port + 1));
+        // The failed start holds no reservation. Probing the OS for the
+        // ports would race any other process in the range (parallel tests,
+        // outgoing connections), so check organismd's own record.
+        let apps = supervisor.apps.lock().unwrap();
+        assert_eq!(apps["shop"].workerd_pending_port, None);
     }
 
     #[tokio::test]
