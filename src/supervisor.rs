@@ -614,9 +614,12 @@ impl Supervisor {
         Ok(view)
     }
 
-    /// Revokes the storage credentials issued for a create that failed;
-    /// should that fail too, the App's next create or delete replaces or
-    /// revokes them.
+    /// Revokes the storage credentials under the name of a create that
+    /// failed. The create itself issues none (they are issued at an
+    /// Instance's first launch), so this clears only a key an earlier
+    /// incarnation of the name left unrevoked, which a failed delete may
+    /// have; kept for that, since no other path revokes it before the name's
+    /// next create or delete. Should it fail too, they revoke it then.
     async fn revoke_unused(&self, name: &str) {
         if let Err(error) = self.storage.credentials().revoke(name).await {
             eprintln!("organismd: App {name} failed to start, and {error:#}");
