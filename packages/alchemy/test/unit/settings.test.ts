@@ -89,7 +89,7 @@ describe("appSettingsRefusal", () => {
 
 describe("an App's settings update", () => {
   test("ignores the removed setting in an older daemon's view", () => {
-    const view = { name: "api", version: null, port: 20000, nodes: [], placementWeight: 2 };
+    const view = { name: "api", version: null, port: 20000, instances: [], placementWeight: 2 };
     expect(settingsChange({ memoryMb: undefined, nodeEnv: {} }, view)).toBeUndefined();
   });
 
@@ -97,7 +97,7 @@ describe("an App's settings update", () => {
     expect(
       settingsChange(
         { memoryMb: undefined, nodeEnv: { RUST_LOG: "info" } },
-        { name: "api", version: null, port: 20000, nodes: [], memoryMb: 256 },
+        { name: "api", version: null, port: 20000, instances: [], memoryMb: 256 },
       ),
     ).toEqual({ memoryMb: null, env: { RUST_LOG: "info" } });
   });

@@ -32,7 +32,7 @@ describe.skipIf(oneBlock !== undefined)("an App with two free Slots", () => {
         const path = `/apps/${app!.name}`;
         const view = async () => (await api("GET", path)).body;
         const generation = (app: any) =>
-          app.nodes.find((node: any) => node.publicPort === app.port).generation;
+          app.instances.find((node: any) => node.publicPort === app.port).generation;
         const patches = () => proxy.count((method, route) => method === "PATCH" && route === path);
         const before = await view();
         const memoryMb = Math.floor(memoryBudgetMb / 2);
@@ -101,8 +101,8 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
         const before = (await api("GET", path)).body;
         expect(before.port).toBe(Number(oneBlock));
         expect(before.version).toBeString();
-        const node = before.nodes.find((node: any) => node.publicPort === before.port);
-        expect(node).toMatchObject({ running: true, healthy: true });
+        const node = before.instances.find((node: any) => node.publicPort === before.port);
+        expect(node).toMatchObject({ running: true, ready: true });
 
         // The deploy requests a settings change and a new Worker, but the
         // replacement Node cannot start with its Slot occupied.
@@ -127,10 +127,10 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
           version: before.version,
           artifact: before.artifact,
         });
-        expect(view.nodes.find((node: any) => node.publicPort === view.port)).toMatchObject({
+        expect(view.instances.find((node: any) => node.publicPort === view.port)).toMatchObject({
           generation: node.generation,
           running: true,
-          healthy: true,
+          ready: true,
         });
         expect(await serve(shop.stage)).toEqual({ status: 200, body: "hello" });
         expect(view.memoryMb).toBe(before.memoryMb);

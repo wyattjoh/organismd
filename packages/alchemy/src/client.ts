@@ -42,7 +42,7 @@ export type AppView = {
    * The public port of the App's Node, on loopback.
    */
   port: number;
-  nodes: unknown[];
+  instances: unknown[];
   memoryMb?: number | null | undefined;
   env?: Record<string, string> | undefined;
   /**

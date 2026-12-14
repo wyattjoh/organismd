@@ -63,8 +63,8 @@ describe("a Worker's service tags", () => {
       url: `https://${hostname}`,
       state: "serving",
     });
-    const node = app.nodes.find((node: any) => node.publicPort === app.port && node.running);
-    expect(node).toMatchObject({ healthy: true });
+    const node = app.instances.find((node: any) => node.publicPort === app.port && node.running);
+    expect(node).toMatchObject({ ready: true });
     expect(node.generation).toBeGreaterThan(generation);
     generation = node.generation;
     const proxy = process.env.ORGANISM_TEST_TAILSCALE_PROXY;

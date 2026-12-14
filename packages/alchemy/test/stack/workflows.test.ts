@@ -171,11 +171,11 @@ describe("an Effect-native Worker hosting a Workflow", () => {
           expect(status).toBe(200);
           expect(body).toMatchObject({ name: app.name, owner: app.owner, deleting: false });
           expect(body.roll).toBeUndefined();
-          expect(body.nodes).toHaveLength(1);
+          expect(body.instances).toHaveLength(1);
           return body;
         };
         const before = await readApp(AbortSignal.timeout(PROBE_MS));
-        const old = before.nodes[0];
+        const old = before.instances[0];
         const { version, artifact, port } = before;
         const { generation } = old;
         expect(typeof version === "string" && version.length > 0).toBe(true);
@@ -183,14 +183,14 @@ describe("an Effect-native Worker hosting a Workflow", () => {
         expect(Number.isSafeInteger(generation) && generation >= 0).toBe(true);
         expect(old).toMatchObject({
           publicPort: port,
-          healthy: true,
+          ready: true,
           running: true,
         });
         const accepted = { version, artifact, port };
         const readAccepted = async (signal: AbortSignal) => {
           const view = await readApp(signal);
           expect(view).toMatchObject(accepted);
-          const node = view.nodes[0];
+          const node = view.instances[0];
           expect(node).toMatchObject({ generation, publicPort: port });
           return node;
         };
@@ -215,7 +215,7 @@ describe("an Effect-native Worker hosting a Workflow", () => {
           (value) => value.status === "waiting",
         );
         const current = await readAccepted(AbortSignal.timeout(PROBE_MS));
-        expect(current).toMatchObject({ pid: old.pid, running: true, healthy: true });
+        expect(current).toMatchObject({ pid: old.pid, running: true, ready: true });
         await assertOwnedWorkerd(old.pid);
         const signaledAt = performance.now();
         process.kill(old.pid, signal);
@@ -228,7 +228,7 @@ describe("an Effect-native Worker hosting a Workflow", () => {
             const node = await readAccepted(probeSignal);
             return { value: node, observation: JSON.stringify(node) };
           },
-          (node) => node.running && node.healthy && node.pid !== old.pid,
+          (node) => node.running && node.ready && node.pid !== old.pid,
         );
         await assertOwnedWorkerd(node.pid);
         const healthyMs = Math.round(performance.now() - signaledAt);
@@ -258,7 +258,7 @@ describe("an Effect-native Worker hosting a Workflow", () => {
         expect(await readAccepted(AbortSignal.timeout(PROBE_MS))).toMatchObject({
           pid: node.pid,
           running: true,
-          healthy: true,
+          ready: true,
         });
         console.info(
           `${signal}: PID ${old.pid} -> ${node.pid}, generation ${node.generation}, Version ${version}, Artifact ${artifact}; healthy +${healthyMs}ms, Workflow ${id} waiting +${waitingMs}ms (${unreachable} unreachable reads)`,

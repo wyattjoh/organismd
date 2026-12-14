@@ -162,12 +162,12 @@ for (const [what, env] of [
         const committed = (await api("GET", `/apps/${name}`)).body;
         expectSuccess("exact redeploy", await shop.deploy());
         const unchanged = (await api("GET", `/apps/${name}`)).body;
-        expect(unchanged.nodes[0].generation).toBe(committed.nodes[0].generation);
+        expect(unchanged.instances[0].generation).toBe(committed.instances[0].generation);
         expect(unchanged.artifact).toBe(committed.artifact);
         shop.write("worker.ts", counterWorker("Tally").replace("count ", "updated count "));
         expectSuccess("rebuild renamed Worker", await shop.deploy());
-        expect((await api("GET", `/apps/${name}`)).body.nodes[0].generation).toBeGreaterThan(
-          committed.nodes[0].generation,
+        expect((await api("GET", `/apps/${name}`)).body.instances[0].generation).toBeGreaterThan(
+          committed.instances[0].generation,
         );
         expect(await count()).toBe("updated count 3");
         if (what === "`renamedFrom`") {
@@ -309,7 +309,7 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
           }
         }
         expect(await keys("_organism/artifacts")).toEqual(artifacts);
-        expect((await view()).nodes[0].generation).toBe(before.nodes[0].generation);
+        expect((await view()).instances[0].generation).toBe(before.instances[0].generation);
 
         shop.write("alchemy.run.ts", component(from));
         shop.write("former.js", plainWorker);
@@ -323,7 +323,7 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
           (worker: { script: string }) => worker.script === destination,
         ).artifact;
         expectSuccess("exact redeploy", await shop.deploy());
-        expect((await view()).nodes[0].generation).toBe(committed.nodes[0].generation);
+        expect((await view()).instances[0].generation).toBe(committed.instances[0].generation);
         if (includeAnchor) {
           // A replacement App could hold the original class under the same
           // script and Stack claim, but its owner and accepted Config differ.
@@ -346,7 +346,7 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
             const refused = await shop.plan({ ORGANISM_URL: proxy.url.href });
             expect(refused.exitCode, refused.output).not.toBe(0);
             expect(refused.output).toContain("cannot verify a source in its existing App");
-            expect((await view()).nodes[0].generation).toBe(committed.nodes[0].generation);
+            expect((await view()).instances[0].generation).toBe(committed.instances[0].generation);
           } finally {
             proxy.stop(true);
           }
@@ -355,7 +355,7 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
         shop.write("former.js", plainWorker.replace("no counter", "new former host code"));
         expectSuccess("Roll unrelated member", await shop.deploy());
         const rolled = await view();
-        expect(rolled.nodes[0].generation).toBeGreaterThan(committed.nodes[0].generation);
+        expect(rolled.instances[0].generation).toBeGreaterThan(committed.instances[0].generation);
         expect(
           rolled.workers.find((worker: { script: string }) => worker.script === destination)
             .artifact,
@@ -368,7 +368,7 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
           const ambiguous = await shop.plan();
           expect(ambiguous.exitCode).not.toBe(0);
           expect(ambiguous.output).toContain("cannot resolve a same-App source uniquely");
-          expect((await view()).nodes[0].generation).toBe(rolled.nodes[0].generation);
+          expect((await view()).instances[0].generation).toBe(rolled.instances[0].generation);
 
           shop.write("alchemy.run.ts", transferStack(from, false, false));
           expectSuccess("remove the former host and original anchor", await shop.deploy());
@@ -380,10 +380,12 @@ for (const from of ["FormerHost", SOURCE_SCRIPT]) {
           ]);
           expectSuccess("plan after former host and anchor State were removed", await shop.plan());
           expectSuccess("repeat unchanged after anchor removal", await shop.deploy());
-          expect((await view()).nodes[0].generation).toBe(removed.nodes[0].generation);
+          expect((await view()).instances[0].generation).toBe(removed.instances[0].generation);
           shop.write("api.js", transferring.replace("count ", "updated count "));
           expectSuccess("Roll surviving destination", await shop.deploy());
-          expect((await view()).nodes[0].generation).toBeGreaterThan(removed.nodes[0].generation);
+          expect((await view()).instances[0].generation).toBeGreaterThan(
+            removed.instances[0].generation,
+          );
           expect((await request("/id")).body).toBe(id);
           expect((await request()).body).toBe("updated count 4");
         }

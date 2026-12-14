@@ -43,8 +43,8 @@ describe("a Worker's public hostname", () => {
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       name = (await appFor(shop.stage))!.name;
-      const node = (await api("GET", `/apps/${name}`)).body.nodes[0];
-      expect(node).toMatchObject({ running: true, healthy: true });
+      const node = (await api("GET", `/apps/${name}`)).body.instances[0];
+      expect(node).toMatchObject({ running: true, ready: true });
       generation = node.generation;
       expect(await hostnames()).toEqual([[first]]);
       const attrs = await attributes(shop.stage, "Api");
@@ -62,7 +62,7 @@ describe("a Worker's public hostname", () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
-      const node = app.nodes.find((node: any) => node.running && node.healthy);
+      const node = app.instances.find((node: any) => node.running && node.ready);
       expect(node).toBeDefined();
       expect(node.generation).toBeGreaterThan(generation);
       generation = node.generation;
@@ -80,7 +80,7 @@ describe("a Worker's public hostname", () => {
       expectSuccess("alchemy deploy", await shop.deploy());
       const app = (await api("GET", `/apps/${name}`)).body;
       expect(app.name).toBe(name);
-      const node = app.nodes.find((node: any) => node.running && node.healthy);
+      const node = app.instances.find((node: any) => node.running && node.ready);
       expect(node).toBeDefined();
       expect(node.generation).toBeGreaterThan(generation);
       generation = node.generation;

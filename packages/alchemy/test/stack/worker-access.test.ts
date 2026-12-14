@@ -17,6 +17,17 @@ import {
   websocketExchange,
 } from "./harness.ts";
 
+// Worker Access needs the Landlock sandbox (ADR 0011). Without it the daemon
+// refuses a gated Commit, so these cases skip, printing SKIPPED, unless
+// `ORGANISM_REQUIRE_SANDBOX` is exactly `1`, which makes them run and fail.
+const sandboxMode = (await api("GET", "/status")).body.sandbox?.mode;
+const skipAccess = sandboxMode !== "landlock" && process.env.ORGANISM_REQUIRE_SANDBOX !== "1";
+if (skipAccess) {
+  console.log(
+    `SKIPPED worker-access.test.ts: the Organism's sandbox mode is ${sandboxMode ?? "unknown"}, not landlock`,
+  );
+}
+
 const source = {
   name: "worker.js",
   content: `import { DurableObject } from "cloudflare:workers";
@@ -95,7 +106,7 @@ const stock = stack({
 });
 afterAll(() => stock.dispose(), DEPLOY_TIMEOUT);
 
-test(
+test.skipIf(skipAccess)(
   "deploys stock Access and reconciles group-only edits and gate removal",
   async () => {
     expectSuccess("deploy Worker with stock Access", await stock.deploy());
@@ -143,7 +154,7 @@ test(
   DEPLOY_TIMEOUT,
 );
 
-test(
+test.skipIf(skipAccess)(
   "preserves a gated Worker-owned WebSocket upgrade through the router",
   async () => {
     const reproduction = stack({
@@ -178,7 +189,7 @@ const assets = stack({
 });
 afterAll(() => assets.dispose(), DEPLOY_TIMEOUT);
 
-test(
+test.skipIf(skipAccess)(
   "adds and removes a singleton's gate and preserves it when a Commit is refused",
   async () => {
     expectSuccess("deploy the original singleton", await fixture.deploy());
@@ -295,7 +306,7 @@ test(
   DEPLOY_TIMEOUT,
 );
 
-test(
+test.skipIf(skipAccess)(
   "authenticates before routed Worker assets and asset-only members",
   async () => {
     expectSuccess("deploy the routed asset stack", await assets.deploy());
