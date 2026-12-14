@@ -225,12 +225,34 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     let restarted = wait_until("the Node to restart", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/steady", None);
         let node = only_node(&app).clone();
-        (node["pid"] != pid && node["running"] == true).then_some(node)
+        (node["pid"] != pid && node["running"] == true && node["ready"] == true).then_some(node)
     });
     assert_eq!(restarted["sandboxed"], true, "{restarted}");
     let restarted_pid = restarted["pid"].as_u64().unwrap() as u32;
     assert_eq!(process_no_new_privs(restarted_pid), Some(true));
-    assert_eq!(count(&daemon), 4);
+    // The killed Instance's Durable Object ownership has to lapse before
+    // the cluster hands it to the restarted one (about 20 s), and requests
+    // for it get no response until then.
+    let deadline = std::time::Instant::now() + NODE_TIMEOUT;
+    let body = loop {
+        let address = daemon.app_address("steady");
+        match try_http_get(
+            &address,
+            &address,
+            "/?name=counter-0",
+            Some(Duration::from_secs(5)),
+        ) {
+            Ok(response) if response.status == 200 => break response.body,
+            other => assert!(
+                std::time::Instant::now() < deadline,
+                "the restarted Node never served its Durable Object: {other:?}\n{}",
+                daemon.logs()
+            ),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    // A request that timed out may still have counted.
+    assert!(body.trim().parse::<u64>().unwrap() >= 4, "{body}");
 }
 
 #[test]

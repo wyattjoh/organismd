@@ -537,6 +537,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if thread::panicking() && std::env::var_os("ORGANISM_TEST_DUMP_LOGS").is_some() {
+            eprintln!("organismd logs:\n{}", self.logs());
+        }
         if self.exit.is_none() && !thread::panicking() {
             self.stop();
         } else if self.exit.is_none() {
