@@ -218,21 +218,6 @@ const hostedItems = (rows: readonly BindingRow[], script: string | undefined) =>
     .map((item) => ({ item, className: String(item.className ?? item.name) }));
 
 /**
- * The `WorkflowEntrypoint` classes a Worker's Workflow bindings name, sorted.
- *
- * @param rows - The Worker's binding data.
- * @returns The class names.
- */
-export const workflowClasses = (rows: readonly BindingRow[]) =>
-  [
-    ...new Set(
-      itemsOf(rows)
-        .filter((item) => item.type === "workflow")
-        .map((item) => String(item.className ?? item.name)),
-    ),
-  ].sort();
-
-/**
  * Why an Organism can't deploy the Worker's binding data, or `undefined` when
  * it can. Values that aren't resolved yet, such as the ids of resources a
  * plan creates, are skipped; everything else is checked.

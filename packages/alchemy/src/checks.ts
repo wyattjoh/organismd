@@ -509,7 +509,7 @@ export type DataCheck<Props> = {
  * organismd's rule for a name that becomes a scope (KV, D1, and Queue): 1
  * to 255 ASCII letters, digits, and `_ - . : $`.
  */
-const cellScopeName = (name: string) =>
+const scopeName = (name: string) =>
   name.length > 0 &&
   name.length <= 255 &&
   name !== "." &&
@@ -555,7 +555,7 @@ export const KV_CHECK: DataCheck<Cloudflare.KV.NamespaceProps> = {
   kind: "KV namespace",
   binding: "kv_namespace",
   pinned: (props) => props.title,
-  checkName: cellScopeName,
+  checkName: scopeName,
   checkProps: () => undefined,
 };
 
@@ -568,7 +568,7 @@ export const D1_CHECK: DataCheck<Cloudflare.D1.DatabaseProps> = {
   kind: "D1 database",
   binding: "d1",
   pinned: (props) => props.name,
-  checkName: cellScopeName,
+  checkName: scopeName,
   checkProps: (props) =>
     jurisdiction(props.jurisdiction) ??
     unsupportedProp(props as Record<string, unknown>, ["importFiles", "clone"]) ??
@@ -583,7 +583,7 @@ export const QUEUE_CHECK: DataCheck<Cloudflare.Queues.QueueProps> = {
   kind: "Queue",
   binding: "queue",
   pinned: (props) => props.name,
-  checkName: cellScopeName,
+  checkName: scopeName,
   checkProps: (props) =>
     jurisdiction(props.jurisdiction) ??
     unsupportedProp(props as Record<string, unknown>, [

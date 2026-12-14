@@ -178,7 +178,7 @@ export type Member = {
   fqn: string;
   script: string;
   /**
-   * Its staged Artifact, unknown while it waits on a Container's settings.
+   * Its staged Artifact, unknown while it waits on an Artifact not yet staged.
    */
   artifact: string | undefined;
   secrets: Record<string, Client.NativeBinding>;
@@ -531,7 +531,7 @@ const exposureOf = (own: OwnApp | undefined, script: string) =>
  * What the App last Committed, from what its roots recorded. A root its
  * last Commits left out records an older Commit, so when the roots disagree
  * the App is Committed and its secrets stored again rather than trusting
- * any one of them; a pending token cleanup any of them records is retried.
+ * any one of them.
  */
 const committedOfRoots = (roots: readonly (OwnApp | undefined)[]): Committed | undefined => {
   const [first, ...rest] = roots.flatMap((own) => committedOf(own) ?? []);
@@ -665,7 +665,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       yield* Effect.logWarning(notice);
     }
   }
-  // A member still waiting on a Container's settings Committed nothing.
+  // A member still waiting on an Artifact not yet staged Committed nothing.
   const pending = members.some((member) => member.artifact === undefined);
   return new Map(
     committing.map(({ fqn, previous }): [string, Deployed] => {
