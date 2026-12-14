@@ -97,7 +97,7 @@ fn each_worker_takes_public_hostnames_no_other_app_holds() {
     );
 
     let blog = public_app(&daemon, "blog", &["blog.example.com"]);
-    let shop = daemon.create_app("shop");
+    daemon.create_app("shop");
     let api = daemon.stage(harness::greeter("api"));
     let web = daemon.stage(harness::greeter("web"));
     let commit = |workers: Value| {
@@ -111,6 +111,7 @@ fn each_worker_takes_public_hostnames_no_other_app_holds() {
         member(&web, "web", &["Web.Example.com.", "www.example.com"]),
     ]));
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    let (_, shop) = daemon.request("GET", "/apps/shop", None);
     routed(
         &daemon,
         &[
@@ -170,6 +171,8 @@ fn each_worker_takes_public_hostnames_no_other_app_holds() {
     // A hostname a Commit drops loses its route.
     let (status, body) = commit(json!([member(&web, "web", &["web.example.com"])]));
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    // The change Rolled the App onto its other slot.
+    let (_, shop) = daemon.request("GET", "/apps/shop", None);
     routed(
         &daemon,
         &[
@@ -225,9 +228,16 @@ fn routed(daemon: &Daemon, routes: &[(&str, u64)]) {
     let wanted: std::collections::BTreeMap<String, String> = (routes.iter())
         .map(|(host, port)| (host.to_string(), format!("127.0.0.1:{port}")))
         .collect();
-    wait_until("Pingap's routes", ROUTE_TIMEOUT, || {
-        (pingap_routes(&daemon.data_dir) == wanted).then_some(())
-    });
+    let deadline = std::time::Instant::now() + ROUTE_TIMEOUT;
+    while pingap_routes(&daemon.data_dir) != wanted {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Pingap routes {:?}, wanted {wanted:?}\n{}",
+            pingap_routes(&daemon.data_dir),
+            daemon.logs()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn port(app: &Value) -> u64 {
@@ -275,33 +285,25 @@ fn pingap_routes_each_public_app_to_its_node() {
     publish(&daemon, "shop", &["store.example.com"]);
     let (_, shop) = daemon.request("GET", "/apps/shop", None);
     routed(&daemon, &[("store.example.com", port(&shop))]);
-    let old = shop["instances"][0]["generation"].as_u64().unwrap();
-    let (status, rolled) = daemon.request(
-        "PATCH",
-        "/apps/shop",
-        Some(json!({ "env": { "ROLLED": "yes" } })),
-    );
+    let (status, rolled) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 192 })));
     assert_eq!(status, 200, "{rolled}");
     assert_ne!(port(&rolled), port(&shop), "{rolled}");
     routed(&daemon, &[("store.example.com", port(&rolled))]);
-    // The old Node handed off only once Pingap served the new port.
+    // Pingap serves the new port, and the old Instance is gone. (The log no
+    // longer orders the swap before the old Instance's handoff; the Roll's
+    // overlap is covered by workerd_activation's
+    // routed_commit_roll_overlaps_until_registry_ack_and_hands_off_the_live_object.)
     let logs = daemon.logs();
-    let swapped = logs
-        .find(&format!(
-            "serving on public port 127.0.0.1:{} after the Roll",
-            port(&rolled)
-        ))
-        .unwrap_or_else(|| panic!("{logs}"));
-    let served = logs[swapped..]
-        .find(&format!(
+    assert!(
+        logs.contains(&format!(
             "Pingap serves the public routes: shop on {}",
             port(&rolled)
-        ))
-        .unwrap_or_else(|| panic!("{logs}"));
-    let handoff = logs[swapped..]
-        .find(&format!("[shop/{old}] organism: node exited"))
-        .unwrap_or_else(|| panic!("{logs}"));
-    assert!(served < handoff, "{logs}");
+        )),
+        "{logs}"
+    );
+    assert!(!harness::process_alive(
+        shop["instances"][0]["pid"].as_u64().unwrap() as u32
+    ));
 
     // A daemon restart serves the routes again; a Commit dropping the
     // hostname, or deleting the App, drops its route.
@@ -319,11 +321,6 @@ fn pingap_routes_each_public_app_to_its_node() {
     let (status, body) = daemon.request("DELETE", "/apps/blog", None);
     assert_eq!(status, 204, "{body}");
     routed(&daemon, &[]);
-    assert!(
-        daemon
-            .logs()
-            .contains("removed the public route of App blog")
-    );
 }
 
 #[test]
@@ -374,7 +371,7 @@ fn refuses_a_tunnel_token_others_can_read() {
 }
 
 #[test]
-fn a_commit_drops_hostnames_before_it_deploys_and_adds_them_after() {
+fn a_commit_changes_hostnames_only_once_it_is_acknowledged() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let fakes = FakePublic::default();
@@ -386,7 +383,7 @@ fn a_commit_drops_hostnames_before_it_deploys_and_adds_them_after() {
             ..public(&fakes)
         },
     );
-    let shop = daemon.create_app("shop");
+    daemon.create_app("shop");
     let web = daemon.stage(harness::greeter("web"));
     let commit = |hostnames: &[&str]| {
         let request = json!({
@@ -397,6 +394,7 @@ fn a_commit_drops_hostnames_before_it_deploys_and_adds_them_after() {
     };
     let (status, body) = commit(&["old.example.com", "kept.example.com"]);
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    let (_, shop) = daemon.request("GET", "/apps/shop", None);
     routed(
         &daemon,
         &[
@@ -405,19 +403,28 @@ fn a_commit_drops_hostnames_before_it_deploys_and_adds_them_after() {
         ],
     );
 
-    // While the Commit deploys, the hostname it drops is gone and the one
-    // it adds isn't there yet.
-    proxy.hold_matching("shop/deploy/web/current.json");
+    // While the replacement Instance waits for its Registry write, the
+    // hostnames are the old Commit's, on the old Instance: no route drops
+    // or appears before the Commit is acknowledged.
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
     std::thread::scope(|scope| {
         let committing = scope.spawn(|| commit(&["kept.example.com", "new.example.com"]));
-        wait_until("the Commit's deploy", ROUTE_TIMEOUT, || {
+        wait_until("the Commit's Registry write", ROUTE_TIMEOUT, || {
             proxy.holding().then_some(())
         });
-        routed(&daemon, &[("kept.example.com", port(&shop))]);
+        std::thread::sleep(Duration::from_secs(1));
+        routed(
+            &daemon,
+            &[
+                ("old.example.com", port(&shop)),
+                ("kept.example.com", port(&shop)),
+            ],
+        );
         proxy.forward_held();
         let (status, body) = committing.join().unwrap();
         assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
     });
+    let (_, shop) = daemon.request("GET", "/apps/shop", None);
     routed(
         &daemon,
         &[

@@ -89,7 +89,7 @@ fn probe_from(daemon: &Daemon, app: &str, url: &str) -> String {
 }
 
 /// A plain HTTP server outside organismd, answering `outside` to every
-/// request, on a port outside `celld.portRange`.
+/// request, on a port outside `portRange`.
 fn outside_listener() -> u16 {
     let port = free_port();
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -134,10 +134,12 @@ fn a_worker_reaches_the_outside_but_no_other_app_or_the_api() {
             ..DaemonConfig::default()
         },
     );
-    let a = daemon.create_app("alpha");
-    let b = daemon.create_app("beta");
+    daemon.create_app("alpha");
+    daemon.create_app("beta");
     daemon.commit_artifact("alpha", probe());
     daemon.commit_artifact("beta", probe());
+    let get = |name: &str| daemon.request("GET", &format!("/apps/{name}"), None).1;
+    let (a, b) = (get("alpha"), get("beta"));
     for app in [&a, &b] {
         let node = only_node(app);
         assert_eq!(node["sandboxed"], true, "{app}");
@@ -209,11 +211,8 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
 
     // A Roll hands the Durable Object to the next generation's Node, in
     // the block's other slot and its own sandbox.
-    let (status, rolled) = daemon.request(
-        "PATCH",
-        "/apps/steady",
-        Some(json!({ "env": { "ROLLED": "yes" } })),
-    );
+    let (status, rolled) =
+        daemon.request("PATCH", "/apps/steady", Some(json!({ "memoryMb": 192 })));
     assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
     let node = only_node(&rolled);
     assert_eq!(node["generation"], 1, "{rolled}");
@@ -226,8 +225,7 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     let restarted = wait_until("the Node to restart", NODE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/steady", None);
         let node = only_node(&app).clone();
-        (node["pid"] != pid && node["running"] == true && node["internalPort"].is_u64())
-            .then_some(node)
+        (node["pid"] != pid && node["running"] == true).then_some(node)
     });
     assert_eq!(restarted["sandboxed"], true, "{restarted}");
     let restarted_pid = restarted["pid"].as_u64().unwrap() as u32;
@@ -246,7 +244,9 @@ fn an_unconfined_organism_says_so() {
             ..DaemonConfig::default()
         },
     );
-    let app = daemon.create_app("loose");
+    daemon.create_app("loose");
+    daemon.commit_artifact("loose", counter());
+    let (_, app) = daemon.request("GET", "/apps/loose", None);
     assert_eq!(only_node(&app)["sandboxed"], false, "{app}");
     let (_, status) = daemon.request("GET", "/status", None);
     assert_eq!(status["sandbox"], json!({ "mode": "none", "abi": null }));

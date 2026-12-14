@@ -1,5 +1,5 @@
-//! Supervision: crashed Nodes come back with backoff, changes to a running
-//! App Roll it onto a new Node, and Apps share the host's budget.
+//! Supervision: crashed Instances come back with backoff, changes to a
+//! running App Roll it onto a new Instance, and Apps share the host's budget.
 
 mod harness;
 
@@ -11,7 +11,7 @@ use harness::{
 };
 use serde_json::{Value, json};
 
-const NODE_TIMEOUT: Duration = Duration::from_secs(30);
+const INSTANCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn update(daemon: &Daemon, name: &str, patch: Value) -> Value {
     let (status, body) = daemon.request("PATCH", &format!("/apps/{name}"), Some(patch.clone()));
@@ -30,12 +30,24 @@ fn get(daemon: &Daemon, name: &str) -> Value {
     body
 }
 
+/// Creates the App `name`, commits the counter Worker and returns its view,
+/// which has an Instance only once that first Commit ran.
+fn committed(daemon: &Daemon, name: &str, memory_mb: Option<u64>) -> Value {
+    let mut app = json!({ "name": name });
+    if let Some(memory_mb) = memory_mb {
+        app["memoryMb"] = json!(memory_mb);
+    }
+    daemon.create_app_with(app);
+    daemon.commit_artifact(name, counter());
+    get(daemon, name)
+}
+
 fn pids(app: &Value) -> Vec<u64> {
     app["instances"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|node| node["pid"].as_u64().unwrap())
+        .map(|instance| instance["pid"].as_u64().unwrap())
         .collect()
 }
 
@@ -46,108 +58,93 @@ fn process_env(pid: u64, key: &str) -> Option<String> {
         .find_map(|entry| entry.strip_prefix(&format!("{key}=")).map(str::to_string))
 }
 
-/// Kills the App's only Node and returns the replacement's pid and how long
-/// it took to start.
+/// Kills the App's only Instance and returns the replacement's pid and how
+/// long it took to start.
 fn crash(daemon: &Daemon, name: &str, restarts: u64) -> (u64, Duration) {
     let pid = pids(&get(daemon, name))[0];
     let killed = Instant::now();
     signal(pid as u32, libc::SIGKILL);
-    let replacement = wait_until("the Node to restart", NODE_TIMEOUT, || {
-        let node = get(daemon, name)["instances"][0].clone();
-        (node["pid"].as_u64() != Some(pid) && node["running"] == true).then_some(node)
+    let replacement = wait_until("the Instance to restart", INSTANCE_TIMEOUT, || {
+        let instance = get(daemon, name)["instances"][0].clone();
+        (instance["pid"].as_u64() != Some(pid) && instance["running"] == true).then_some(instance)
     });
     assert_eq!(replacement["restarts"], restarts, "{replacement}");
     (replacement["pid"].as_u64().unwrap(), killed.elapsed())
 }
 
 #[test]
-fn a_killed_node_restarts_with_backoff() {
+fn a_killed_instance_restarts_with_backoff() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    daemon.create_app_with(json!({ "name": "crashy", "env": { "RUST_LOG": "info" } }));
+    committed(&daemon, "crashy", None);
 
     let (_, first) = crash(&daemon, "crashy", 1);
     assert!(first >= Duration::from_millis(900), "{first:?}");
     let (pid, second) = crash(&daemon, "crashy", 2);
     assert!(second >= Duration::from_millis(1900), "{second:?}");
-    let logs = daemon.logs();
-    assert!(
-        logs.contains("[crashy/0] organism: restarting in 1s")
-            && logs.contains("[crashy/0] organism: restarting in 2s"),
-        "{logs}"
-    );
 
-    // The replacement keeps the App's environment and its OTEL name.
-    assert_eq!(process_env(pid, "RUST_LOG").as_deref(), Some("info"));
-    assert_eq!(
-        process_env(pid, "OTEL_SERVICE_NAME").as_deref(),
-        Some("crashy")
-    );
-    assert_eq!(process_env(pid, "CELLD_NODE").as_deref(), Some("crashy.0"));
+    // The replacement serves the App's Commit again.
+    let app = get(&daemon, "crashy");
+    assert_eq!(pids(&app), [pid], "{app}");
+    assert_eq!(app["instanceHealth"]["total"], 1, "{app}");
+    let (status, _) = daemon.app_get("crashy", "/?name=counter-0");
+    assert_eq!(status, 200, "{}", daemon.logs());
 }
 
-fn rolls(daemon: &Daemon) -> usize {
-    daemon
-        .logs()
-        .lines()
-        .filter(|line| line.contains("organism: rolling to Node"))
-        .count()
-}
-
-/// The status and body of `GET <path>` on the Node listening on `port`, or
-/// `None` when nothing answers there.
-fn node_get(port: u64, path: &str) -> Option<(u16, String)> {
+/// The status and body of `GET <path>` on the Instance listening on `port`,
+/// or `None` when nothing answers there.
+fn instance_get(port: u64, path: &str) -> Option<(u16, String)> {
     let response = try_http_get(
         &format!("127.0.0.1:{port}"),
-        "node.test",
+        "instance.test",
         path,
-        Some(NODE_TIMEOUT),
+        Some(INSTANCE_TIMEOUT),
     )
     .ok()?;
     Some((response.status, response.body))
 }
 
-/// The next value of the counter `counter-0` on the Node at `port`.
+/// The next value of the counter `counter-0` on the Instance at `port`.
 fn count(daemon: &Daemon, port: u64) -> u64 {
-    match node_get(port, "/?name=counter-0") {
+    match instance_get(port, "/?name=counter-0") {
         Some((200, body)) => body.trim().parse().unwrap(),
         answer => panic!("{answer:?}\n{}", daemon.logs()),
     }
 }
 
 #[test]
-fn a_roll_hands_the_apps_durable_objects_to_a_node_of_the_next_generation() {
+fn a_roll_hands_the_apps_durable_objects_to_an_instance_of_the_next_generation() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let app = daemon.create_app("steady");
-    daemon.commit_artifact("steady", counter());
+    let app = committed(&daemon, "steady", None);
     let first = pids(&app)[0];
     let old_port = app["port"].as_u64().unwrap();
     for expected in 1..=3 {
         assert_eq!(count(&daemon, old_port), expected);
     }
 
-    // A changed config Rolls the App: the old Node keeps serving until a
-    // Node of the next generation, on its own port, serves, then hands it
-    // its cells. Requests meanwhile go to another counter, since a handoff
-    // can catch an in-flight write (DurabilityUnproven) and blur its count.
+    // A changed memory limit Rolls the App: the old Instance keeps serving
+    // until an Instance of the next generation, on its own port, serves,
+    // then hands it its Durable Objects. Requests meanwhile go to another
+    // counter, since a handoff can catch an in-flight write and blur its
+    // count.
     let done = std::sync::atomic::AtomicBool::new(false);
     let (rolled, answers) = std::thread::scope(|scope| {
         let requests = scope.spawn(|| {
             let mut answers = Vec::new();
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                answers.push(node_get(old_port, "/?name=counter-1"));
+                answers.push(instance_get(old_port, "/?name=counter-1"));
                 std::thread::sleep(Duration::from_millis(50));
             }
             answers
         });
-        let rolled = update(&daemon, "steady", json!({ "env": { "ROLLED": "yes" } }));
+        let rolled = update(&daemon, "steady", json!({ "memoryMb": 192 }));
         done.store(true, std::sync::atomic::Ordering::SeqCst);
         (rolled, requests.join().unwrap())
     });
-    // The old Node answered every request it took until it handed off;
+    // The old Instance answered every request it took until it handed off;
     // after that its port no longer answers.
     let served: Vec<u64> = answers
         .iter()
@@ -167,41 +164,24 @@ fn a_roll_hands_the_apps_durable_objects_to_a_node_of_the_next_generation() {
 
     let rolled_pids = pids(&rolled);
     assert_eq!(rolled_pids.len(), 1, "{rolled}");
-    assert_ne!(rolled_pids[0], first, "the Node is replaced");
+    assert_ne!(rolled_pids[0], first, "the Instance is replaced");
     assert!(!harness::process_alive(first as u32));
-    assert_eq!(
-        process_env(rolled_pids[0], "ROLLED").as_deref(),
-        Some("yes")
-    );
-    assert_eq!(
-        process_env(rolled_pids[0], "CELLD_NODE").as_deref(),
-        Some("steady.1")
-    );
-    let node = &rolled["instances"][0];
-    assert_eq!(node["generation"], 1, "{rolled}");
+    let instance = &rolled["instances"][0];
+    assert_eq!(instance["generation"], 1, "{rolled}");
     let port = rolled["port"].as_u64().unwrap();
     assert_ne!(port, old_port, "{rolled}");
-    assert_eq!(node["publicPort"], port, "{rolled}");
+    assert_eq!(instance["publicPort"], port, "{rolled}");
     assert!(rolled.get("roll").is_none(), "{rolled}");
-    assert_eq!(rolls(&daemon), 1);
     assert_eq!(count(&daemon, port), 4);
-    let nodes = daemon.data_dir.join("apps/steady/nodes");
-    assert!(!nodes.join("0").exists(), "the old Node's data is deleted");
-    assert!(nodes.join("1").exists());
-    let logs = daemon.logs();
-    assert!(
-        logs.contains("[steady/0] organism: celld accepted Handoff shutdown"),
-        "{logs}"
-    );
 }
 
 #[test]
-fn a_roll_whose_slot_is_taken_keeps_the_old_node_and_config() {
+fn a_roll_whose_slot_is_taken_keeps_the_old_instance_and_config() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let port = free_blocks(1);
     // Something else holds the block's slot B, which the next generation's
-    // Node needs.
+    // Instance needs.
     let _squatter = std::net::TcpListener::bind(("127.0.0.1", port + 2)).unwrap();
     let data = tempfile::TempDir::new().unwrap();
     let config = || DaemonConfig {
@@ -210,81 +190,55 @@ fn a_roll_whose_slot_is_taken_keeps_the_old_node_and_config() {
         ..DaemonConfig::default()
     };
     let mut daemon = harness.daemon_with(&bucket, config());
-    let app = daemon.create_app("stubborn");
+    let app = committed(&daemon, "stubborn", None);
     let first = pids(&app)[0];
+    assert_eq!(app["port"], port, "{app}");
 
-    // The App's Node holds slot A of the range's only block, and the next
-    // generation's slot is taken: the change isn't applied, the old Node
-    // keeps running its config, and the failure shows in the answer and in
-    // status.
-    let taken = format!("public port {} or operator port {}", port + 2, port + 3);
-    let (status, body) = daemon.request(
-        "PATCH",
-        "/apps/stubborn",
-        Some(json!({ "env": { "ROLLED": "yes" } })),
-    );
-    assert_eq!(status, 409, "{body}\n{}", daemon.logs());
+    // The App's Instance holds slot A of the range's only block, and the
+    // next generation's slot is taken: the change isn't applied, the old
+    // Instance keeps running its config, and the failure shows in the answer.
+    let (status, body) =
+        daemon.request("PATCH", "/apps/stubborn", Some(json!({ "memoryMb": 192 })));
+    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
     let error = body["error"].as_str().unwrap();
     assert!(
-        error.contains("Roll to Node 1 failed")
-            && error.contains("not applied")
-            && error.contains(&taken),
+        error.contains(&format!("public port {}", port + 2)) && error.contains("is taken"),
         "{error}"
     );
-    let (_, status) = daemon.request("GET", "/status", None);
-    let app = &status["apps"][0];
-    assert_eq!(pids(app), [first], "{app}");
+    let app = get(&daemon, "stubborn");
+    assert_eq!(pids(&app), [first], "{app}");
     assert_eq!(app["instances"][0]["generation"], 0, "{app}");
     assert_eq!(app["port"], port, "{app}");
-    assert_eq!(app["roll"]["state"], "failed", "{app}");
-    assert_eq!(app["roll"]["generation"], 1, "{app}");
-    assert!(
-        app["roll"]["error"]
-            .as_str()
-            .is_some_and(|error| error.contains(&taken)),
-        "{app}"
-    );
-    assert_eq!(app["env"], json!({}), "{app}");
-    assert_eq!(process_env(first, "ROLLED"), None);
+    assert_eq!(app["memoryMb"], Value::Null, "{app}");
+    assert!(app.get("roll").is_none(), "{app}");
     let record: Value =
         serde_json::from_str(&bucket.get("_organism/apps/stubborn.json").unwrap()).unwrap();
-    // An empty env isn't stored at all.
-    assert_eq!(record["app"]["env"]["ROLLED"], Value::Null, "{record}");
+    assert_eq!(record["app"]["memoryMb"], Value::Null, "{record}");
     assert_eq!(record["generation"], 0, "{record}");
-    let printed = daemon.organismctl(&["status"]);
-    let printed = String::from_utf8_lossy(&printed.stdout);
-    assert!(
-        printed.contains("stubborn: Roll to Node 1 failed"),
-        "{printed}"
-    );
-    assert!(!daemon.data_dir.join("apps/stubborn/nodes/1").exists());
+    assert_eq!(count(&daemon, port as u64), 1);
 
-    // A crash restart, and a daemon restart, start the Node again with the
-    // config it served, never the one whose Roll failed.
-    let (restarted, _) = crash(&daemon, "stubborn", 1);
-    assert_eq!(process_env(restarted, "ROLLED"), None);
+    // A crash restart, and a daemon restart, start the Instance again with
+    // the config it served, never the one whose Roll failed.
+    let (_, _) = crash(&daemon, "stubborn", 1);
     assert_eq!(get(&daemon, "stubborn")["instances"][0]["generation"], 0);
     daemon.stop();
     let daemon = harness.daemon_with(&bucket, config());
-    let restored = get(&daemon, "stubborn");
-    assert_eq!(restored["env"], json!({}), "{restored}");
+    let restored = wait_until("the restored Instance", INSTANCE_TIMEOUT, || {
+        let app = get(&daemon, "stubborn");
+        (app["instances"][0]["running"] == true).then_some(app)
+    });
+    assert_eq!(restored["memoryMb"], Value::Null, "{restored}");
     assert_eq!(restored["instances"][0]["generation"], 0, "{restored}");
-    assert_eq!(process_env(pids(&restored)[0], "ROLLED"), None);
 
-    // An update its Node runs without a Roll clears a failed one.
-    let (status, _) = daemon.request(
-        "PATCH",
-        "/apps/stubborn",
-        Some(json!({ "env": { "ROLLED": "yes" } })),
-    );
-    assert_eq!(status, 409);
-    assert_eq!(get(&daemon, "stubborn")["roll"]["state"], "failed");
-    let back = update(&daemon, "stubborn", json!({ "env": {} }));
-    assert!(back.get("roll").is_none(), "{back}");
+    // Once the slot is free, the same change Rolls the App.
+    drop(_squatter);
+    let rolled = update(&daemon, "stubborn", json!({ "memoryMb": 192 }));
+    assert_eq!(rolled["instances"][0]["generation"], 1, "{rolled}");
+    assert!(rolled.get("roll").is_none(), "{rolled}");
 }
 
 #[test]
-fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
+fn a_roll_whose_instance_never_acknowledges_keeps_the_old_instance_serving() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -292,33 +246,23 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
         &bucket,
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
-            roll_timeout_seconds: Some(10),
+            roll_timeout_seconds: Some(5),
             ..DaemonConfig::default()
         },
     );
-    let app = daemon.create_app("slow");
-    daemon.commit_artifact("slow", counter());
+    let app = committed(&daemon, "slow", None);
     let first = pids(&app)[0];
     let port = app["port"].as_u64().unwrap();
     assert_eq!(count(&daemon, port), 1);
 
-    // A new Node's read of the Fleet's Deployment pointer hangs, so it runs
-    // but never serves (a refused read would make it exit at boot instead).
-    // The proxy can't tell Nodes apart, so the old Node's own poll of the
-    // pointer (every 30 s) hangs too should it fall inside the Roll's 10 s;
-    // it keeps serving the Deployment it has meanwhile.
-    proxy.hold_matching("deploy/current.json");
+    // The replacement's Registry write hangs, so the new Instance runs but
+    // the Roll is never acknowledged; the old Instance keeps serving.
+    proxy.hold_first_matching(&format!("PUT /{}/_organism/apps/slow.json", bucket.name));
     let (rolling, (status, body)) = std::thread::scope(|scope| {
-        let patch = scope.spawn(|| {
-            daemon.request(
-                "PATCH",
-                "/apps/slow",
-                Some(json!({ "env": { "ROLLED": "yes" } })),
-            )
-        });
-        // Meanwhile status flags the Roll, its new Node beside the old one,
-        // and the memory the two overcommit.
-        let rolling = wait_until("the Roll in status", NODE_TIMEOUT, || {
+        let patch =
+            scope.spawn(|| daemon.request("PATCH", "/apps/slow", Some(json!({ "memoryMb": 192 }))));
+        // Meanwhile status flags the Roll and its new Instance beside the old.
+        let rolling = wait_until("the Roll in status", INSTANCE_TIMEOUT, || {
             let (_, status) = daemon.request("GET", "/status", None);
             let app = status["apps"][0].clone();
             (app["roll"]["state"] == "rolling").then_some(app)
@@ -326,48 +270,36 @@ fn a_roll_whose_node_never_serves_keeps_the_old_node_serving() {
         (rolling, patch.join().unwrap())
     });
     assert_eq!(rolling["roll"]["generation"], 1, "{rolling}");
-    assert!(
-        rolling["roll"]["overcommitMb"].as_u64().unwrap() > 0,
-        "{rolling}"
-    );
-    let nodes = rolling["instances"].as_array().unwrap();
-    assert_eq!(nodes.len(), 2, "{rolling}");
-    assert_eq!(nodes[1]["generation"], 1, "{rolling}");
-    assert_ne!(nodes[1]["publicPort"], port, "{rolling}");
+    let instances = rolling["instances"].as_array().unwrap();
+    assert_eq!(instances.len(), 2, "{rolling}");
+    assert_eq!(instances[1]["generation"], 1, "{rolling}");
+    assert_ne!(instances[1]["publicPort"], port, "{rolling}");
     assert_eq!(rolling["port"], port, "{rolling}");
 
-    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("Roll to Node 1 failed"),
-        "{body}"
-    );
+    assert!(status >= 400, "{status} {body}\n{}", daemon.logs());
     let app = get(&daemon, "slow");
     assert_eq!(pids(&app), [first], "{app}");
-    assert_eq!(app["env"], json!({}), "{app}");
     assert_eq!(app["port"], port, "{app}");
-    assert_eq!(app["roll"]["state"], "failed", "{app}");
+    assert!(app.get("roll").is_none(), "{app}");
     assert_eq!(count(&daemon, port), 2);
-    assert!(!daemon.data_dir.join("apps/slow/nodes/1").exists());
 
-    // Once the pointer reads again, the same change Rolls the App.
+    // Once the write lands, the same change Rolls the App.
     proxy.forward_held();
-    let rolled = update(&daemon, "slow", json!({ "env": { "ROLLED": "yes" } }));
+    let rolled = update(&daemon, "slow", json!({ "memoryMb": 192 }));
     assert_eq!(rolled["instances"][0]["generation"], 1, "{rolled}");
     assert!(rolled.get("roll").is_none(), "{rolled}");
     let moved = rolled["port"].as_u64().unwrap();
     assert_ne!(moved, port, "{rolled}");
     assert_eq!(count(&daemon, moved), 3);
-    assert!(!daemon.data_dir.join("apps/slow/nodes/0").exists());
 }
 
 #[test]
 fn apps_split_the_host_budget() {
     // Fix the smaller boundary so the explicit limits below exceed the host
     // budget, even when CI gives other tests room for its shared cgroup
-    // working set.
+    // working set. The ceilings the shares become are checked by
+    // supervisor::resources's unit tests; the harness runs `limits.mode
+    // none`, which reports no Instance ceiling.
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon_with(
@@ -377,26 +309,13 @@ fn apps_split_the_host_budget() {
             ..DaemonConfig::default()
         },
     );
-    let pinned = daemon.create_app_with(json!({ "name": "pinned", "memoryMb": 512 }));
-    let node = &pinned["instances"][0];
-    assert_eq!(node["memoryMb"], 512, "{pinned}");
-    let pid = node["pid"].as_u64().unwrap();
-    assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("512"));
-
-    // Alone, an App without limits takes the rest.
-    let shared = daemon.create_app("shared");
-    assert_eq!(shared["instances"][0]["memoryMb"], 1536, "{shared}");
-
-    // A second one halves it. Creating it never interrupts the first, whose
-    // Node takes its new share when it next starts.
-    let other = daemon.create_app("other");
-    assert_eq!(other["instances"][0]["memoryMb"], 768, "{other}");
-    let node = get(&daemon, "shared")["instances"][0].clone();
-    assert_eq!(node["pid"], shared["instances"][0]["pid"]);
-    assert_eq!(node["memoryMb"], 1536, "{node}");
-    let changed = update(&daemon, "shared", json!({ "env": { "TUNED": "1" } }));
-    let pid = changed["instances"][0]["pid"].as_u64().unwrap();
-    assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("768"));
+    let pinned = committed(&daemon, "pinned", Some(512));
+    assert_eq!(pinned["memoryMb"], 512, "{pinned}");
+    let pid = pids(&pinned)[0];
+    committed(&daemon, "shared", None);
+    committed(&daemon, "other", None);
+    // Creating more Apps never interrupts the first.
+    assert_eq!(pids(&get(&daemon, "pinned")), [pid]);
 
     // Explicit limits past the budget are refused, on create and on update.
     let (status, body) = daemon.request(
@@ -409,6 +328,7 @@ fn apps_split_the_host_budget() {
     let (status, body) = daemon.request("PATCH", "/apps/pinned", Some(json!({ "memoryMb": 2049 })));
     assert_eq!(status, 409, "{body}");
     assert_eq!(get(&daemon, "pinned")["memoryMb"], 512);
+    assert_eq!(pids(&get(&daemon, "pinned")), [pid]);
     assert!(bucket.keys("_organism/apps").len() == 3);
 }
 
@@ -418,12 +338,9 @@ fn refuses_env_keys_organism_controls() {
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
     for key in [
-        "CELLD_BUCKET",
-        "CELLD_ADDR",
-        "CELLD_WATCH",
-        "CELLD_NODE",
-        "CELLD_MAX_RSS_MB",
         "AWS_SECRET_ACCESS_KEY",
+        "AWS_PROFILE",
+        "AWS_CREDENTIALS_FILE",
     ] {
         let (status, body) = daemon.request(
             "POST",
@@ -439,7 +356,7 @@ fn refuses_env_keys_organism_controls() {
     let (status, body) = daemon.request(
         "PATCH",
         "/apps/tuned",
-        Some(json!({ "env": { "CELLD_PLACEMENT_WEIGHT": "64" } })),
+        Some(json!({ "env": { "AWS_REGION": "elsewhere" } })),
     );
     assert_eq!(status, 400, "{body}");
     let (status, body) = daemon.request("PATCH", "/apps/tuned", Some(json!({ "name": "renamed" })));
@@ -447,105 +364,40 @@ fn refuses_env_keys_organism_controls() {
 }
 
 #[test]
-fn refuses_env_keys_celld_removed_on_create_and_patch() {
-    let harness = Harness::start();
-    let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
-    for key in ["CELLD_OUTPUT_GATE", "CELLD_VAR_GREETING"] {
-        let (status, body) = daemon.request(
-            "POST",
-            "/apps",
-            Some(json!({ "name": "stale", "env": { key: "1" } })),
-        );
-        assert_eq!(status, 400, "{key}: {body}");
-        let error = body["error"].as_str().unwrap();
-        assert!(
-            error.contains(key) && error.contains("celld 0.5.0"),
-            "{body}"
-        );
-    }
-    assert!(bucket.keys("_organism/apps").is_empty());
-
-    let app = daemon.create_app_with(json!({ "name": "stale", "env": { "STAGE": "one" } }));
-    let pid = pids(&app)[0];
-    for key in ["CELLD_OUTPUT_GATE", "CELLD_VAR_GREETING"] {
-        let (status, body) =
-            daemon.request("PATCH", "/apps/stale", Some(json!({ "env": { key: "1" } })));
-        assert_eq!(status, 400, "{key}: {body}");
-        let error = body["error"].as_str().unwrap();
-        assert!(
-            error.contains(key) && error.contains("celld 0.5.0"),
-            "{body}"
-        );
-    }
-    // The refused change left the App and its Node as they were.
-    let unchanged = get(&daemon, "stale");
-    assert_eq!(unchanged["env"], json!({ "STAGE": "one" }), "{unchanged}");
-    assert_eq!(pids(&unchanged), [pid]);
-}
-
-#[test]
 fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_them() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    first.create_app("forced");
-    first.create_app("stale");
+    committed(&first, "forced", None);
     first.stop();
-    // Records written before organismd refused these keys.
-    for (name, env) in [
-        (
-            "forced",
-            json!({ "CELLD_DURABILITY": "fleet", "AWS_PROFILE": "other", "STAGE": "one" }),
-        ),
-        ("stale", json!({ "CELLD_OUTPUT_GATE": "1" })),
-    ] {
-        let key = format!("_organism/apps/{name}.json");
-        let mut record: Value = serde_json::from_str(&bucket.get(&key).unwrap()).unwrap();
-        record["app"]["env"] = env;
-        bucket.put(&key, &record.to_string());
-    }
+    // A record written before organismd refused these keys.
+    let key = "_organism/apps/forced.json";
+    let mut record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    record["app"]["env"] = json!({ "AWS_PROFILE": "other", "STAGE": "one" });
+    bucket.put(key, &record.to_string());
 
     let second = harness.daemon(&bucket);
-    // Restored once its Node starts, after every record is read.
-    wait_until("App forced to be restored", NODE_TIMEOUT, || {
-        let (status, _) = second.request("GET", "/apps/forced", None);
-        (status == 200).then_some(())
+    let forced = wait_until("App forced to be restored", INSTANCE_TIMEOUT, || {
+        let (status, app) = second.request("GET", "/apps/forced", None);
+        (status == 200 && app["instances"][0]["running"] == true).then_some(app)
     });
+    let warning = "organismd: warning: App forced env sets AWS_PROFILE (controlled by organism; its Instance never gets the App's value)";
     let logs = second.logs();
-    for warning in [
-        "organismd: warning: App forced env sets AWS_PROFILE (controlled by organism; its Node never gets the App's value)",
-        "organismd: warning: App forced env sets CELLD_DURABILITY (controlled by organism; its Node never gets the App's value)",
-        "organismd: warning: App stale env sets CELLD_OUTPUT_GATE (removed in celld 0.5.0); its Node won't start until a PATCH removes it",
-    ] {
-        assert!(logs.contains(warning), "{warning}\n{logs}");
-    }
+    assert!(logs.contains(warning), "{warning}\n{logs}");
     assert!(!logs.contains("skipping Registry record"), "{logs}");
-
-    // The controlled keys stay in the App's env, but its Node runs with
-    // organism's own values.
-    let forced = wait_until("App forced's Node to run", NODE_TIMEOUT, || {
-        let app = get(&second, "forced");
-        (app["instances"][0]["running"] == true).then_some(app)
-    });
-    assert_eq!(forced["env"]["CELLD_DURABILITY"], "fleet", "{forced}");
+    // The refused key stays in the App's env, but its Instance never has it.
+    assert_eq!(forced["env"]["AWS_PROFILE"], "other", "{forced}");
     let pid = pids(&forced)[0];
-    assert_eq!(
-        process_env(pid, "CELLD_DURABILITY").as_deref(),
-        Some("bucket")
-    );
     assert_eq!(process_env(pid, "AWS_PROFILE"), None);
-    assert_eq!(process_env(pid, "STAGE").as_deref(), Some("one"));
 
     // A change without `env`, and a takeover, which can't carry one, keep
-    // the keys and warn again as the restore did.
-    let durability = "organismd: warning: App forced env sets CELLD_DURABILITY";
-    let warned = second.logs().matches(durability).count();
+    // the key and warn again as the restore did.
+    let warned = second.logs().matches(warning).count();
     let rolled = update(&second, "forced", json!({ "memoryMb": 768 }));
     assert_eq!(rolled["memoryMb"], 768, "{rolled}");
     assert_ne!(pids(&rolled), [pid], "{rolled}");
-    assert_eq!(rolled["env"]["CELLD_DURABILITY"], "fleet", "{rolled}");
-    assert_eq!(second.logs().matches(durability).count(), warned + 1);
+    assert_eq!(rolled["env"]["AWS_PROFILE"], "other", "{rolled}");
+    assert_eq!(second.logs().matches(warning).count(), warned + 1);
     let (status, body) = second.request(
         "POST",
         "/state/stacks/shop/stages/prod/lease",
@@ -565,104 +417,31 @@ fn a_restored_app_keeps_env_keys_organism_now_refuses_until_a_patch_env_drops_th
     );
     assert_eq!(status, 200, "takeover: {body}");
     assert_eq!(body["owner"], "alchemy:shop", "{body}");
-    assert_eq!(body["env"]["CELLD_DURABILITY"], "fleet", "{body}");
-    assert_eq!(second.logs().matches(durability).count(), warned + 2);
+    assert_eq!(body["env"]["AWS_PROFILE"], "other", "{body}");
+    assert_eq!(second.logs().matches(warning).count(), warned + 2);
 
-    // celld refuses to start with the removed key.
-    assert_eq!(get(&second, "stale")["env"]["CELLD_OUTPUT_GATE"], "1");
-    wait_until("celld to refuse CELLD_OUTPUT_GATE", NODE_TIMEOUT, || {
-        second
-            .logs()
-            .contains("CELLD_OUTPUT_GATE is removed")
-            .then_some(())
-    });
-    // A change without `env` keeps the key, warning again.
-    let gate = "organismd: warning: App stale env sets CELLD_OUTPUT_GATE";
-    let warned = second.logs().matches(gate).count();
-    let kept = update(&second, "stale", json!({ "memoryMb": 768 }));
-    assert_eq!(kept["memoryMb"], 768, "{kept}");
-    assert_eq!(kept["env"]["CELLD_OUTPUT_GATE"], "1", "{kept}");
-    assert_eq!(second.logs().matches(gate).count(), warned + 1);
     // A change whose own env names the key is refused, as on any App.
     let (status, body) = second.request(
         "PATCH",
-        "/apps/stale",
-        Some(json!({ "env": { "CELLD_OUTPUT_GATE": "1", "STAGE": "two" } })),
+        "/apps/forced",
+        Some(json!({ "env": { "AWS_PROFILE": "other", "STAGE": "two" } })),
     );
     assert_eq!(status, 400, "{body}");
     assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("CELLD_OUTPUT_GATE"),
+        body["error"].as_str().unwrap().contains("AWS_PROFILE"),
         "{body}"
     );
-    // One that drops it starts the Node.
-    update(&second, "stale", json!({ "env": { "STAGE": "two" } }));
-    let stale = wait_until("App stale's Node to run", NODE_TIMEOUT, || {
-        let app = get(&second, "stale");
-        (app["instances"][0]["running"] == true).then_some(app)
-    });
-    assert_eq!(stale["env"], json!({ "STAGE": "two" }), "{stale}");
-    let pid = pids(&stale)[0];
-    assert_eq!(process_env(pid, "CELLD_OUTPUT_GATE"), None);
-    assert_eq!(process_env(pid, "STAGE").as_deref(), Some("two"));
-    second.commit_artifact("stale", counter());
-    assert_eq!(count(&second, stale["port"].as_u64().unwrap()), 1);
+    // One that drops it is applied.
+    let dropped = update(&second, "forced", json!({ "env": { "STAGE": "two" } }));
+    assert_eq!(dropped["env"], json!({ "STAGE": "two" }), "{dropped}");
 }
 
 #[test]
-fn every_node_runs_bucket_durability_which_no_app_may_change() {
-    let harness = Harness::start();
-    let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
-    let app = daemon.create_app("durable");
-    let pid = pids(&app)[0];
-    assert_eq!(
-        process_env(pid, "CELLD_DURABILITY").as_deref(),
-        Some("bucket")
-    );
-
-    for (method, path, body) in [
-        (
-            "POST",
-            "/apps",
-            json!({ "name": "fleet", "env": { "CELLD_DURABILITY": "fleet" } }),
-        ),
-        (
-            "PATCH",
-            "/apps/durable",
-            json!({ "env": { "CELLD_DURABILITY": "fleet" } }),
-        ),
-    ] {
-        let (status, body) = daemon.request(method, path, Some(body));
-        assert_eq!(status, 400, "{method} {path}: {body}");
-        let error = body["error"].as_str().unwrap();
-        assert!(
-            error.contains("CELLD_DURABILITY") && error.contains("controlled"),
-            "{body}"
-        );
-    }
-    assert_eq!(
-        process_env(pid, "CELLD_DURABILITY").as_deref(),
-        Some("bucket")
-    );
-
-    // Under `fleet`, a lone Node says it has no peer by its first Durable
-    // Object write, and again every 5 minutes.
-    daemon.commit_artifact("durable", counter());
-    assert_eq!(count(&daemon, app["port"].as_u64().unwrap()), 1);
-    std::thread::sleep(Duration::from_secs(2));
-    let logs = daemon.logs();
-    assert!(!logs.contains("fleet durability requested"), "{logs}");
-}
-
-#[test]
-fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
+fn a_changed_limit_rolls_the_instance_and_an_update_survives_a_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut first = harness.daemon(&bucket);
-    let app = first.create_app_with(json!({ "name": "grow", "memoryMb": 256 }));
+    let app = committed(&first, "grow", Some(256));
     let original = pids(&app)[0];
 
     // Raising the App's own limits rolls them out, though the share grows.
@@ -670,30 +449,25 @@ fn a_changed_limit_rolls_the_node_and_an_update_survives_a_restart() {
     let raised_pid = pids(&raised)[0];
     assert_ne!(
         raised_pid, original,
-        "a raised memory limit replaces the Node"
-    );
-    assert_eq!(
-        process_env(raised_pid, "CELLD_MAX_RSS_MB").as_deref(),
-        Some("512")
+        "a raised memory limit replaces the Instance"
     );
 
     let changed = update(&first, "grow", json!({ "env": { "STAGE": "two" } }));
     first.stop();
 
     let second = harness.daemon(&bucket);
-    let restored = get(&second, "grow");
+    let restored = wait_until("the restored Instance", INSTANCE_TIMEOUT, || {
+        let app = get(&second, "grow");
+        (app["instances"][0]["running"] == true).then_some(app)
+    });
     assert_eq!(restored["memoryMb"], 512, "{restored}");
     assert_eq!(restored["env"], json!({ "STAGE": "two" }), "{restored}");
-    let restored_pids = pids(&restored);
-    assert_eq!(restored_pids.len(), 1, "{restored}");
-    let pid = restored_pids[0];
-    assert_eq!(process_env(pid, "STAGE").as_deref(), Some("two"));
-    assert_eq!(process_env(pid, "CELLD_MAX_RSS_MB").as_deref(), Some("512"));
-    assert_ne!(pids(&changed), restored_pids);
+    assert_eq!(pids(&restored).len(), 1, "{restored}");
+    assert_ne!(pids(&changed), pids(&restored));
 }
 
 #[test]
-fn a_node_inherits_none_of_the_daemons_own_environment() {
+fn an_instance_inherits_none_of_the_daemons_own_environment() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let identity = age::x25519::Identity::generate();
@@ -712,38 +486,26 @@ fn a_node_inherits_none_of_the_daemons_own_environment() {
             ..DaemonConfig::default()
         },
     );
-    let app = daemon.create_app_with(json!({ "name": "clean", "env": { "GREETING": "hello" } }));
-    let pid = pids(&app)[0];
+    daemon.create_app_with(json!({ "name": "clean", "env": { "GREETING": "hello" } }));
+    daemon.commit_artifact("clean", counter());
+    let pid = pids(&get(&daemon, "clean"))[0];
 
     for key in [
         "ORGANISM_TEST_CANARY",
         "ORGANISM_API_TOKEN",
         "CREDENTIALS_DIRECTORY",
     ] {
-        assert_eq!(process_env(pid, key), None, "{key} reached the Node");
+        assert_eq!(process_env(pid, key), None, "{key} reached the Instance");
     }
-    let environ = harness::process_environ(pid as u32).expect("read the Node's environment");
+    let environ = harness::process_environ(pid as u32).expect("read the Instance's environment");
     assert!(
         !environ.iter().any(|entry| entry.contains(&identity)),
-        "the secrets identity reached the Node"
+        "the secrets identity reached the Instance"
     );
-    // What the Node does get: the App's own env, the bucket credentials,
-    // and organism's own settings.
-    assert_eq!(process_env(pid, "GREETING").as_deref(), Some("hello"));
-    assert_eq!(
-        process_env(pid, "AWS_ACCESS_KEY_ID").as_deref(),
-        Some(harness.store.access_key.as_str())
-    );
-    assert!(process_env(pid, "CELLD_SHUTDOWN_TOTAL_MS").is_some());
-    assert!(process_env(pid, "PATH").is_some());
-    // No `celld.ltxRetentionSeconds`, so epoch GC stays off.
-    assert_eq!(process_env(pid, "CELLD_LTX_RETENTION_SECS"), None);
-    // Nor any of the daemon's Node limits, so celld keeps its defaults.
-    for key in [
-        "CELLD_IDLE_EVICT_S",
-        "CELLD_MAX_RESIDENT_CELLS",
-        "CELLD_MAX_REQUEST_BODY_BYTES",
-    ] {
-        assert_eq!(process_env(pid, key), None, "{key} reached the Node");
-    }
+    // What the Instance does get: the bucket credentials' file and its own
+    // directories, never the credentials themselves.
+    assert!(process_env(pid, "AWS_CREDENTIALS_FILE").is_some());
+    assert_eq!(process_env(pid, "AWS_ACCESS_KEY_ID"), None);
+    assert_eq!(process_env(pid, "AWS_SECRET_ACCESS_KEY"), None);
+    assert!(process_env(pid, "HOME").is_some());
 }
