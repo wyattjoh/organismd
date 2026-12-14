@@ -13,7 +13,7 @@ Keep every API route behind an explicit decision about who reaches it, and keep 
 
 `src/access.rs` owns API tokens and authorization. A request's `Principal` is `Admin`, `Observer` or `Deploy(Arc<Scope>)`: `api::local` inserts `Admin` for the Unix socket, and `api::remote` resolves the TCP bearer with `ApiTokens::authenticate` (the optional `ORGANISM_API_TOKEN` break-glass admin token from organismd's environment, else a stored token shaped `organism-api.<16 hex>.<43 base64url>`, looked up by id and compared with `token::same_secret` on its hex SHA-256; malformed, unknown, revoked or expired is 401 with `WWW-Authenticate: Bearer`). `api::router` wraps every route in `authorize`, which calls `access::authorize(principal, method, MatchedPath)`; it fails closed: a non-admin gets 404 for an unmatched path, an observer only `GET`, and anything else what `access::ROUTES` says (`Reach::Everyone`, `Observers`, `Deployers`, `Capable(Capability)`, `Admins`), a route missing from it being an admin's alone. A refused principal gets 403 (`supervisor::Error::Forbidden`) naming the token's Scope, never another App's owner.
 
-- **Adding a route.** List it in `ROUTES` with the narrowest `Reach`; `every_route_is_in_the_table` reads the `.route("…")` paths of `src/api.rs`, `src/api/state.rs`, `src/api/secrets.rs` and `src/api/tokens.rs` and fails until the table and the routers name the same paths.
+- **Adding a route.** List it in `ROUTES` with the narrowest `Reach`; `every_route_is_in_the_table` reads the `.route("…")` paths of `src/api.rs`, `src/api/state.rs` and `src/api/tokens.rs` and fails until the table and the routers name the same paths.
 
   ```rust
   ("POST", "/apps/{name}/commit", Reach::Deployers),
