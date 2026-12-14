@@ -513,6 +513,53 @@ fn switching_from_shared_to_prefix_moves_every_app_onto_its_own_key() {
 }
 
 #[test]
+fn a_second_rotation_never_leaks_the_key_a_failed_first_one_left_live() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", writer());
+    let (first, first_secret, _) = node_key(&daemon, "shop");
+
+    // The first rotation swaps in a second key but cannot revoke the first.
+    proxy.refuse_matching(Some("Action=DeleteAccessKey"));
+    let rotate = || daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(rotate().0, 500, "{}", daemon.logs());
+    let (second, second_secret, _) = node_key(&daemon, "shop");
+    assert_ne!(second, first);
+    assert!(bucket.allows(&first, &first_secret, KeyAccess::Write, "shop/first-live"));
+
+    // A second one is refused while the first's old key can't be revoked,
+    // and the App stays on the key it holds.
+    assert_eq!(rotate().0, 500, "{}", daemon.logs());
+    assert_eq!(node_key(&daemon, "shop").0, second);
+
+    // Once revoking works, rotating again retires every earlier key.
+    proxy.refuse_matching(None);
+    let (status, body) = rotate();
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let (third, third_secret, _) = node_key(&daemon, "shop");
+    assert!(bucket.allows(&third, &third_secret, KeyAccess::Write, "shop/third"));
+    assert!(!bucket.allows(&first, &first_secret, KeyAccess::Write, "shop/first-dead"));
+    assert!(!bucket.allows(
+        &second,
+        &second_secret,
+        KeyAccess::Write,
+        "shop/second-dead"
+    ));
+    assert_eq!(daemon.app_get("shop", "/r2?k=after"), (200, "ok".into()));
+}
+
+#[test]
 fn an_app_whose_key_fails_the_probe_on_the_switch_keeps_serving_on_organismds_own_until_rotated() {
     let harness = Harness::start();
     let bucket = harness.bucket();

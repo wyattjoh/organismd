@@ -537,6 +537,12 @@ impl AppCredentials {
             .as_ref()
             .context("shared credentials aren't rotated")?;
         let old = self.ensured(app, created).await?;
+        // An earlier rotation left half done keeps its old key live and its
+        // record would be overwritten by this one, leaking that key: settle
+        // it first, and refuse this rotation while it cannot be.
+        self.settled(app, created).await.with_context(|| {
+            format!("settle App {app}'s earlier storage rotation before rotating again")
+        })?;
         let first = self.is_own(&old);
         let new = match first {
             true => self.backend.issue(app).await,
@@ -577,10 +583,21 @@ impl AppCredentials {
     /// [`Self::retire`], under the `changing` lock.
     async fn retired(&self, app: &str, created: u64, old: &Credentials) -> anyhow::Result<()> {
         if !self.is_own(old) {
-            self.backend
-                .revoke_key(app, old)
-                .await
-                .with_context(|| format!("revoke App {app}'s old storage credentials"))?;
+            // A store that is briefly unreachable shouldn't leave the old key
+            // live until the next restart or rotation.
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                match self.backend.revoke_key(app, old).await {
+                    Ok(()) => break,
+                    Err(_) if attempt < 3 => tokio::time::sleep(Duration::from_millis(500)).await,
+                    Err(error) => {
+                        return Err(
+                            error.context(format!("revoke App {app}'s old storage credentials"))
+                        );
+                    }
+                }
+            }
         }
         match &self.vault {
             Some(vault) => vault.remove_pending(app, created).await,
@@ -595,6 +612,11 @@ impl AppCredentials {
     /// the App's Roll lock).
     pub async fn settle(&self, app: &str, created: u64) -> anyhow::Result<()> {
         let _changing = self.changing.lock().await;
+        self.settled(app, created).await
+    }
+
+    /// [`Self::settle`], under the `changing` lock.
+    async fn settled(&self, app: &str, created: u64) -> anyhow::Result<()> {
         let Some(vault) = &self.vault else {
             return Ok(());
         };
