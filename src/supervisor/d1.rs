@@ -44,14 +44,14 @@ impl Session {
         let writes_sql = body.is_some();
         let request = match body {
             Some(body) => request(
-                &self.node.operator_path,
+                &self.instance.operator_path,
                 database,
                 Method::POST,
                 "query",
                 Some(body),
             ),
             None => request(
-                &self.node.operator_path,
+                &self.instance.operator_path,
                 database,
                 Method::GET,
                 "migrations",
@@ -66,22 +66,22 @@ impl Session {
             _ = self.supervisor.bucket.fence().cancelled() => Err(OperatorError::Unavailable("organismd no longer holds the Bucket lease".into())),
             _ = self.supervisor.cleanup_stop.cancelled() => Err(OperatorError::Unavailable("organismd is stopping".into())),
             _ = deleting => {
-                if writes_sql { self.node.stop().await; }
+                if writes_sql { self.instance.stop().await; }
                 Err(Error::Conflict("the App is being deleted".into()).into())
             },
-            _ = self.node.exited() => Err(OperatorError::Unavailable("the workerd Instance exited".into())),
+            _ = self.instance.exited() => Err(OperatorError::Unavailable("the workerd Instance exited".into())),
             result = tokio::time::timeout(self.supervisor.roll_timeout, request) => {
                 match result {
                     Ok(Ok(reply)) => Ok(reply),
                     Ok(Err(QueryError::Reply(error))) => Err(error.into()),
                     Ok(Err(QueryError::Unanswered(error))) => {
-                        if writes_sql { self.node.stop().await; }
+                        if writes_sql { self.instance.stop().await; }
                         Err(Error::Internal(error).into())
                     }
                     Err(_) => {
                         // Dropping the client future does not cancel SQL in
                         // workerd. Reap before giving up our Roll exclusion.
-                        if writes_sql { self.node.stop().await; }
+                        if writes_sql { self.instance.stop().await; }
                         Err(OperatorError::Unavailable("the D1 Operator request timed out; its SQL may have run".into()))
                     }
                 }

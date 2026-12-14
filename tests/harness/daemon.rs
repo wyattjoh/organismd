@@ -71,7 +71,7 @@ pub struct DaemonConfig {
     /// `sandbox.apiApps`.
     pub sandbox_api_apps: Vec<String>,
     /// The data directory; unset gives each daemon a fresh one. Pin it
-    /// across a restart to keep Node and tailnet state.
+    /// across a restart to keep Instance and tailnet state.
     pub data_dir: Option<PathBuf>,
     /// The config's `storageCredentials` section, `shared` by default,
     /// since organismd refuses a fresh install that leaves it unset;
@@ -442,7 +442,7 @@ impl Daemon {
         })
     }
 
-    /// The loopback address of the App's Node, from the public port
+    /// The loopback address of the App's Instance, from the public port
     /// `GET /apps/{name}` reports: what an external ingress, or the App's
     /// Tailscale Service, proxies to.
     pub fn app_address(&self, app: &str) -> String {
@@ -453,7 +453,7 @@ impl Daemon {
         format!("127.0.0.1:{port}")
     }
 
-    /// Sends `GET path` to the App's Node on its reported port and returns
+    /// Sends `GET path` to the App's Instance on its reported port and returns
     /// the status and body.
     pub fn app_get(&self, app: &str, path: &str) -> (u16, String) {
         http_get(&self.app_address(app), path)

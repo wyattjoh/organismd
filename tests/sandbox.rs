@@ -1,6 +1,6 @@
-//! Nodes confined by the Landlock sandbox (ADR 0011): a Worker reaches what
-//! it needs and the outside world, but not its own Node,
-//! another App's Nodes or organismd's TCP API, and a sandboxed App still
+//! Instances confined by the Landlock sandbox (ADR 0011): a Worker reaches what
+//! it needs and the outside world, but not its own Instance,
+//! another App's Instances or organismd's TCP API, and a sandboxed App still
 //! Rolls and restarts. The tests need Landlock ABI 9 and skip, saying so, without it;
 //! `ORGANISM_REQUIRE_SANDBOX=1` makes a skip a failure.
 
@@ -17,7 +17,7 @@ use harness::{
 };
 use serde_json::{Value, json};
 
-const NODE_TIMEOUT: Duration = Duration::from_secs(60);
+const INSTANCE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether this host can run the sandbox; says why a test skips when it
 /// can't, and fails it when `ORGANISM_REQUIRE_SANDBOX` is `1`.
@@ -123,7 +123,7 @@ fn a_worker_reaches_the_outside_but_no_other_app_or_the_api() {
         &bucket,
         DaemonConfig {
             api_token: Some("token".to_string()),
-            // Only beta's Nodes may reach the API.
+            // Only beta's Instances may reach the API.
             sandbox_api_apps: vec!["beta".to_string()],
             secrets_identity: Some(
                 age::x25519::Identity::generate()
@@ -154,17 +154,17 @@ fn a_worker_reaches_the_outside_but_no_other_app_or_the_api() {
     let outside = outside_listener();
     let body = probe_from(&daemon, "alpha", &format!("http://127.0.0.1:{outside}/"));
     assert_eq!(body, "reached 200");
-    // Another App's Node answers the test, but not the Worker, on either
+    // Another App's Instance answers the test, but not the Worker, on either
     // of its ports; nor does organismd's TCP API.
     let beta_port = b["port"].as_u64().unwrap() as u16;
     let response = try_http_get(
         &format!("127.0.0.1:{beta_port}"),
         "beta.test",
         "/?url=http://127.0.0.1:1/",
-        Some(NODE_TIMEOUT),
+        Some(INSTANCE_TIMEOUT),
     )
     .unwrap();
-    assert_eq!(response.status, 200, "beta's Node serves the test");
+    assert_eq!(response.status, 200, "beta's Instance serves the test");
     let remote = daemon.remote.expect("the daemon serves its TCP API");
     for target in [
         format!("http://127.0.0.1:{beta_port}/"),
@@ -179,9 +179,9 @@ fn a_worker_reaches_the_outside_but_no_other_app_or_the_api() {
     let body = probe_from(&daemon, "beta", &format!("http://{remote}/status"));
     assert_eq!(body, "reached 401");
 
-    // Nor does the Worker's own Node, whose operator routes check no
+    // Nor does the Worker's own Instance, whose operator routes check no
     // credentials: it may only bind its slot's ports, and reach the other
-    // slot's operator port, where a Roll's other Node peers.
+    // slot's operator port, where a Roll's other Instance peers.
     let alpha_port = a["port"].as_u64().unwrap() as u16;
     for port in [alpha_port, alpha_port + 1] {
         let target = format!("http://127.0.0.1:{port}/");
@@ -209,7 +209,7 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
         assert_eq!(count(&daemon), expected);
     }
 
-    // A Roll hands the Durable Object to the next generation's Node, in
+    // A Roll hands the Durable Object to the next generation's Instance, in
     // the block's other slot and its own sandbox.
     let (status, rolled) =
         daemon.request("PATCH", "/apps/steady", Some(json!({ "memoryMb": 192 })));
@@ -219,10 +219,10 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     assert_eq!(node["sandboxed"], true, "{rolled}");
     assert_eq!(count(&daemon), 3);
 
-    // A crash restart starts the Node again, confined, with its state.
+    // A crash restart starts the Instance again, confined, with its state.
     let pid = node["pid"].as_u64().unwrap();
     signal(pid as u32, libc::SIGKILL);
-    let restarted = wait_until("the Node to restart", NODE_TIMEOUT, || {
+    let restarted = wait_until("the Instance to restart", INSTANCE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/steady", None);
         let node = only_node(&app).clone();
         (node["pid"] != pid && node["running"] == true && node["ready"] == true).then_some(node)
@@ -233,7 +233,7 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     // The killed Instance's Durable Object ownership has to lapse before
     // the cluster hands it to the restarted one (about 20 s), and requests
     // for it get no response until then.
-    let deadline = std::time::Instant::now() + NODE_TIMEOUT;
+    let deadline = std::time::Instant::now() + INSTANCE_TIMEOUT;
     let mut attempts = 0u64;
     let body = loop {
         attempts += 1;
@@ -247,7 +247,7 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
             Ok(response) if response.status == 200 => break response.body,
             other => assert!(
                 std::time::Instant::now() < deadline,
-                "the restarted Node never served its Durable Object: {other:?}\n{}",
+                "the restarted Instance never served its Durable Object: {other:?}\n{}",
                 daemon.logs()
             ),
         }

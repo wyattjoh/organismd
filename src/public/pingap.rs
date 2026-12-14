@@ -101,7 +101,7 @@ pub(super) fn prepare(
     Ok(())
 }
 
-/// `basic.toml`: a short poll, a quick stop (the Nodes have drained before
+/// `basic.toml`: a short poll, a quick stop (the Instances have drained before
 /// Pingap stops), and Pingap's own files kept out of `/run` and `/tmp`.
 fn basic(run: &Path) -> String {
     format!(
@@ -172,7 +172,7 @@ fn location_file(app: &str, name: &str, hostname: &str) -> String {
     )
 }
 
-/// The upstream: the App's Node on its loopback public port.
+/// The upstream: the App's Instance on its loopback public port.
 fn upstream_file(app: &str, name: &str, port: u16) -> String {
     format!(
         "# Written by organismd: App {app}.\n[upstreams.{name}]\naddrs = [\"127.0.0.1:{port}\"]\nconnection_timeout = \"3s\"\n"
@@ -188,7 +188,7 @@ fn quote(text: &str) -> String {
 
 /// Writes the routes into `config_dir`, leaving every other route's files
 /// gone. A draining route is kept only while its files exist, never added:
-/// its App's delete removes it once the Node has stopped.
+/// its App's delete removes it once the Instance has stopped.
 pub(super) fn write(config_dir: &Path, listen: &SocketAddr, routes: &Routes) -> anyhow::Result<()> {
     let locations = config_dir.join("locations");
     let upstreams = config_dir.join("upstreams");

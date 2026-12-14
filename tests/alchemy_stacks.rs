@@ -33,7 +33,7 @@ const PLAIN_STACK_TESTS: &[&str] = &[
 
 /// The files the third pass runs against an Organism without Tailscale whose
 /// `portRange` holds one port block whose slot B something else holds,
-/// so an App's first Node takes slot A and every Roll fails.
+/// so an App's first Instance takes slot A and every Roll fails.
 const ONE_BLOCK_STACK_TESTS: &[&str] = &["test/stack/roll.test.ts"];
 
 /// The kind of Organism a pass runs its files against.
@@ -92,7 +92,7 @@ fn alchemy_stacks_deploy_through_organismd() {
 fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism: Organism) {
     let tailscale = organism == Organism::Tailnet;
     let one_block = (organism == Organism::OneBlock).then(|| free_blocks(1));
-    // Held for the whole pass, so every Roll finds its Node's slot taken.
+    // Held for the whole pass, so every Roll finds its Instance's slot taken.
     let _slot_b = one_block.map(|block| {
         std::net::TcpListener::bind(("127.0.0.1", block + 2)).expect("hold the block's slot B")
     });
@@ -121,7 +121,7 @@ fn run_stack_tests(harness: &Harness, package: &Path, tests: &[String], organism
             // Public hostnames under `example.test`, for `public.test.ts`.
             public: tailscale.then(|| public.config(&["example.test"])),
             port_range: one_block.map(|block| (block, block + 3)),
-            // The console stack test's App reads the API from its Node.
+            // The console stack test's App reads the API from its Instance.
             sandbox_api_apps: vec!["console-live".to_string()],
             env: if tailscale {
                 vec![

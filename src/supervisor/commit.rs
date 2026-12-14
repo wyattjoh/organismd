@@ -1,6 +1,6 @@
 //! Staging Artifacts and Committing them to an App (ADR 0004): materialize
 //! the Artifact, generate its `wrangler.json`, roll the App's workerd config
-//! onto the App's Prefix, then reload every Node until each serves the new Version.
+//! onto the App's Prefix, then reload every Instance until each serves the new Version.
 
 mod candidate;
 mod d1;

@@ -18,7 +18,7 @@ pub fn greeter(greeting: &str) -> Value {
 }
 
 /// A Worker that counts requests in one Durable Object per `name` query
-/// parameter, so a request gives its Node a cell to own, and a count that
+/// parameter, so a request gives its Instance a cell to own, and a count that
 /// skips or restarts shows a Durable Object lost or reset.
 pub fn counter() -> Value {
     json!({

@@ -91,7 +91,7 @@ fn committed(daemon: &Daemon, workers: &[(&str, &str)]) -> Value {
     body
 }
 
-/// The JSON `path` on the App's Node answers.
+/// The JSON `path` on the App's Instance answers.
 fn json_at(daemon: &Daemon, path: &str) -> Value {
     let (status, body) = http_get(&daemon.app_address("shop"), path);
     assert_eq!(status, 200, "GET {path}: {body}\n{}", daemon.logs());
@@ -237,10 +237,10 @@ fn a_failing_migration_rolls_back_to_the_last_good_commit() {
     }
 
     // The last good Commit serves again; the migration before the failing
-    // one stays applied. A failed Commit restarts the Node asynchronously.
+    // one stays applied. A failed Commit restarts the Instance asynchronously.
     let address = daemon.app_address("shop");
     let greeting = wait_until(
-        "the rolled-back Node to serve again",
+        "the rolled-back Instance to serve again",
         Duration::from_secs(10),
         || {
             try_http_get(&address, &address, "/", Some(Duration::from_secs(1)))
@@ -267,7 +267,7 @@ fn a_failing_migration_rolls_back_to_the_last_good_commit() {
     daemon.wait_restored();
     let address = daemon.app_address("shop");
     let greeting = wait_until(
-        "the restored Node to serve again",
+        "the restored Instance to serve again",
         Duration::from_secs(10),
         || {
             try_http_get(&address, &address, "/", Some(Duration::from_secs(1)))
@@ -280,7 +280,7 @@ fn a_failing_migration_rolls_back_to_the_last_good_commit() {
     assert!(
         !daemon
             .logs()
-            .contains("rolling it back before its Node starts"),
+            .contains("rolling it back before its Instance starts"),
         "{}",
         daemon.logs()
     );

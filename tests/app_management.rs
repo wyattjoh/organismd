@@ -1,5 +1,5 @@
 //! Manage a deployed App through organismctl and observe the real daemon's
-//! API, its Node's port, and bucket-visible cleanup. Requires Linux and devenv's SeaweedFS.
+//! API, its Instance's port, and bucket-visible cleanup. Requires Linux and devenv's SeaweedFS.
 
 mod harness;
 
@@ -53,7 +53,7 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    // Apps declare no Hosts: their Node's port, or their Tailscale Service,
+    // Apps declare no Hosts: their Instance's port, or their Tailscale Service,
     // reaches them.
     let (code, body) = daemon.request(
         "POST",
@@ -113,7 +113,7 @@ fn a_deployed_app_can_be_inspected_updated_and_permanently_deleted() {
         bucket.get("other/operator-data.txt").as_deref(),
         Some("unrelated data")
     );
-    // The deleted App's Node exits for good, so nothing announces a restart.
+    // The deleted App's Instance exits for good, so nothing announces a restart.
     let logs = daemon.logs();
     assert!(
         !logs

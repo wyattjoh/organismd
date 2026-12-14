@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use harness::{Daemon, DaemonConfig, Harness, signal, try_http_get, wait_until};
 use serde_json::{Value, json};
 
-const NODE_TIMEOUT: Duration = Duration::from_secs(60);
+const INSTANCE_TIMEOUT: Duration = Duration::from_secs(60);
 const LEASE_TTL: Duration = Duration::from_secs(6);
 /// organismd's clock-skew margin, a sixth of the TTL, which a daemon taking
 /// over waits past the expiry it reads.
@@ -99,8 +99,8 @@ fn app(daemon: &Daemon) -> Value {
     daemon.request("GET", "/apps/shop", None).1
 }
 
-fn node_pid(daemon: &Daemon) -> u32 {
-    wait_until("the App's Node", NODE_TIMEOUT, || {
+fn instance_pid(daemon: &Daemon) -> u32 {
+    wait_until("the App's Instance", INSTANCE_TIMEOUT, || {
         let app = app(daemon);
         (app["instances"][0]["running"] == true)
             .then(|| app["instances"][0]["pid"].as_u64().unwrap() as u32)
@@ -116,7 +116,7 @@ fn serves(daemon: &Daemon, path: &str, body: &str) {
 /// a Tailscale Service named `host`, which keeps the client's Host, would
 /// reach it.
 fn serves_as(daemon: &Daemon, host: &str, path: &str, body: &str) {
-    let deadline = Instant::now() + NODE_TIMEOUT;
+    let deadline = Instant::now() + INSTANCE_TIMEOUT;
     let mut last = None;
     while Instant::now() < deadline {
         let address = format!("127.0.0.1:{}", app(daemon)["port"]);
@@ -160,10 +160,10 @@ fn a_commit_whose_registry_write_is_refused_leaves_the_last_good_one_serving() {
     assert_eq!(kept["version"], version, "{kept}");
 
     // A restarted Instance serves the last good Commit's Workers again.
-    let pid = node_pid(&daemon);
+    let pid = instance_pid(&daemon);
     signal(pid, libc::SIGKILL);
-    wait_until("the Node to restart", NODE_TIMEOUT, || {
-        (node_pid(&daemon) != pid).then_some(())
+    wait_until("the Instance to restart", INSTANCE_TIMEOUT, || {
+        (instance_pid(&daemon) != pid).then_some(())
     });
     serves(&daemon, "/", "anchor v1");
     serves(&daemon, "/greeter", "member v1");
@@ -186,7 +186,7 @@ fn a_restored_app_serves_the_commit_before_the_one_its_daemon_died_in() {
     let (status, body) = commit(&daemon, "v1");
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     let version = body["version"].clone();
-    let old_pid = node_pid(&daemon);
+    let old_pid = instance_pid(&daemon);
 
     // The daemon dies with v2's Registry write held, so it never lands.
     let artifacts = workers(&daemon, "v2");
@@ -194,11 +194,11 @@ fn a_restored_app_serves_the_commit_before_the_one_its_daemon_died_in() {
     let socket = daemon.socket.clone();
     thread::scope(|scope| {
         let committing = scope.spawn(|| commit_workers(&socket, &artifacts));
-        wait_until("v2's Registry write", NODE_TIMEOUT, || {
+        wait_until("v2's Registry write", INSTANCE_TIMEOUT, || {
             proxy.holding().then_some(())
         });
         daemon.kill();
-        // Without a parent-death signal, as on macOS, end the Node as it
+        // Without a parent-death signal, as on macOS, end the Instance as it
         // would.
         #[cfg(not(target_os = "linux"))]
         signal(old_pid, libc::SIGKILL);
@@ -215,5 +215,5 @@ fn a_restored_app_serves_the_commit_before_the_one_its_daemon_died_in() {
     let restored = harness.daemon(&bucket);
     serves(&restored, "/", "anchor v1");
     serves(&restored, "/greeter", "member v1");
-    assert_ne!(node_pid(&restored), old_pid);
+    assert_ne!(instance_pid(&restored), old_pid);
 }

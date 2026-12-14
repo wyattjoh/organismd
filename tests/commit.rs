@@ -1,5 +1,5 @@
 //! Staging an Artifact, Committing it to an App, and reaching the App's
-//! Worker on its Node's reported port.
+//! Worker on its Instance's reported port.
 
 mod harness;
 
@@ -11,7 +11,7 @@ use harness::{
 };
 use serde_json::{Value, json};
 
-const NODE_TIMEOUT: Duration = Duration::from_secs(30);
+const INSTANCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Commits `artifact` to `app`, checks that the answer names both, and
 /// returns the Version it deployed.
@@ -212,7 +212,7 @@ fn the_default_worker_keeps_its_durable_objects_across_multi_worker_commits() {
         &address,
         "greeter.example.test",
         "/?name=kept",
-        Some(NODE_TIMEOUT),
+        Some(INSTANCE_TIMEOUT),
     )
     .unwrap();
     assert_eq!((response.status, response.body.as_str()), (200, "3"));
@@ -253,7 +253,7 @@ fn each_worker_deploys_under_its_own_script_and_unnamed_hosts_reach_the_default_
     };
     let count = |host: &str| {
         let address = daemon.app_address("shop");
-        let response = try_http_get(&address, host, "/?name=kept", Some(NODE_TIMEOUT)).unwrap();
+        let response = try_http_get(&address, host, "/?name=kept", Some(INSTANCE_TIMEOUT)).unwrap();
         (response.status, response.body)
     };
 
@@ -341,8 +341,8 @@ fn a_restored_app_serves_on_the_same_port() {
     let (_, app) = second.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], version.as_str());
     assert_eq!(second.app_address("shop"), address);
-    let served = wait_until("the restored App to serve", NODE_TIMEOUT, || {
-        try_http_get(&address, &address, "/", Some(NODE_TIMEOUT))
+    let served = wait_until("the restored App to serve", INSTANCE_TIMEOUT, || {
+        try_http_get(&address, &address, "/", Some(INSTANCE_TIMEOUT))
             .ok()
             .filter(|response| response.status == 200)
             .map(|response| response.body)
@@ -437,16 +437,20 @@ fn worker_access_requires_matching_artifact_and_survives_only_confined_restore()
     let mut restored = with_sandbox("landlock");
     let (_, app) = restored.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], version);
-    wait_until("the restored router to refuse HTTP", NODE_TIMEOUT, || {
-        try_http_get(
-            &restored.app_address("shop"),
-            "shop.test",
-            "/",
-            Some(Duration::from_secs(1)),
-        )
-        .ok()
-        .filter(|response| response.status == 403)
-    });
+    wait_until(
+        "the restored router to refuse HTTP",
+        INSTANCE_TIMEOUT,
+        || {
+            try_http_get(
+                &restored.app_address("shop"),
+                "shop.test",
+                "/",
+                Some(Duration::from_secs(1)),
+            )
+            .ok()
+            .filter(|response| response.status == 403)
+        },
+    );
     restored.stop();
 
     let unconfined = with_sandbox("none");
@@ -789,7 +793,7 @@ fn refuses_invalid_artifacts_and_commits() {
 }
 
 /// A Worker that answers with an id it picks on its first request, so
-/// responses tell apart the Nodes that served them.
+/// responses tell apart the Instances that served them.
 fn identifier() -> Value {
     json!({
         "module": {
@@ -824,18 +828,18 @@ fn status_reports_a_frozen_node_unhealthy() {
     let nodes = app["instances"].as_array().unwrap();
     assert_eq!(nodes.len(), 1, "{app}");
 
-    // A Node that stops answering its health probe is reported unhealthy.
+    // An Instance that stops answering its health probe is reported unhealthy.
     let frozen = app["instances"][0]["pid"].as_u64().unwrap() as u32;
     signal(frozen, libc::SIGSTOP);
     let resume = Resume(frozen);
-    wait_until("the Node to turn unhealthy", NODE_TIMEOUT, || {
+    wait_until("the Instance to turn unhealthy", INSTANCE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/lone", None);
         (app["instances"][0]["ready"] == false).then_some(())
     });
 
     // Once it answers again, it is healthy and serves again.
     drop(resume);
-    wait_until("the Node to turn healthy", NODE_TIMEOUT, || {
+    wait_until("the Instance to turn healthy", INSTANCE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/lone", None);
         (app["instances"][0]["ready"] == true).then_some(())
     });
@@ -870,7 +874,7 @@ fn deleting_an_app_waits_for_its_commit() {
                 Some(only_worker("race", &artifact)),
             )
         });
-        wait_until("the Commit to start", NODE_TIMEOUT, || {
+        wait_until("the Commit to start", INSTANCE_TIMEOUT, || {
             proxy.holding_response().then_some(())
         });
         let deleting = scope.spawn(|| daemon.request("DELETE", "/apps/race", None));

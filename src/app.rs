@@ -19,7 +19,7 @@ pub struct App {
     /// the App as its own. Set on create, and changed only by a takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// The App's Node's memory limit, which sets workerd's memory limit.
+    /// The App's Instance's memory limit, which sets workerd's memory limit.
     /// Unset gives the App an even share of the host budget left over after
     /// explicit limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,7 +27,7 @@ pub struct App {
     /// Legacy Registry field only; it no longer participates in allocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_weight: Option<u64>,
-    /// Extra environment for the App's Nodes, such as workerd tuning, OTEL, or
+    /// Extra environment for the App's Instances, such as workerd tuning, OTEL, or
     /// `RUST_LOG`. Keys organism controls are refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -285,8 +285,8 @@ impl App {
     /// Validates an App its Registry record holds, as [`Self::validated`]
     /// does, except that it keeps an `env` key organism refuses, which a
     /// record written before the refusal can hold, and returns a warning for
-    /// each. Its Node never gets a controlled key's value
-    /// (`Supervisor::node_env`), and one naming a removed legacy setting
+    /// each. Its Instance never gets a controlled key's value
+    /// (its value is never passed), and one naming a removed legacy setting
     /// fails to start until a change drops it.
     pub fn restored(self) -> Result<(Self, Vec<String>), String> {
         self.check_settings()?;
@@ -344,7 +344,7 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// A variable a Node's process can carry.
+/// A variable an Instance's process can carry.
 fn validate_env(key: &str, value: &str) -> Result<(), String> {
     if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
         return Err(format!("env: {key:?} is not a valid environment variable"));
@@ -446,7 +446,7 @@ mod tests {
             env: BTreeMap::from([
                 ("RUST_LOG".to_string(), "debug".to_string()),
                 ("OTEL_SERVICE_NAME".to_string(), "shop-api".to_string()),
-                ("CELLD_IDLE_EVICT_S".to_string(), "30".to_string()),
+                ("FEATURE_FLAG".to_string(), "30".to_string()),
             ]),
             ..app("shop")
         };
@@ -473,7 +473,7 @@ mod tests {
             ]
         );
         assert!(stored.validated().is_err());
-        // What no Node's environment can carry is still refused.
+        // What no Instance's environment can carry is still refused.
         let broken = App {
             env: BTreeMap::from([("A=B".to_string(), "1".to_string())]),
             ..app("shop")

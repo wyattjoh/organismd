@@ -276,18 +276,18 @@ async fn events(
 }
 
 /// `GET /apps/{name}/logs`'s query: `worker` narrows the lines to that
-/// script's and the Node's, and `tail` the backlog to its last lines.
+/// script's and the Instance's, and `tail` the backlog to its last lines.
 #[derive(Deserialize)]
 struct LogsQuery {
     worker: Option<String>,
     tail: Option<usize>,
 }
 
-/// An App's recent Node output as NDJSON, one [`crate::log::Line`] per
-/// line: the buffered backlog, then each new line as its Node prints it,
+/// An App's recent Instance output as NDJSON, one [`crate::log::Line`] per
+/// line: the buffered backlog, then each new line as its Instance prints it,
 /// until the App is deleted, organismd stops or the client goes away. A
 /// reader too slow for the live lines skips the ones it missed. With
-/// `?worker=<script>`, only that Worker's lines and the Node's, which no
+/// `?worker=<script>`, only that Worker's lines and the Instance's, which no
 /// Worker printed (404 when the App has no such Worker); with `?tail=<n>`,
 /// only the last `n` lines of the backlog.
 async fn app_logs(

@@ -123,7 +123,7 @@ impl Supervisor {
                 preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?;
             (Some(classes), false)
         };
-        let same_block = old.as_ref().is_some_and(|node| node.running());
+        let same_block = old.as_ref().is_some_and(|instance| instance.running());
         let needs_handoff = same_block && !migrations.is_empty();
         self.reserve_exposure(name, &commit)?;
         let candidate_generation = next.generation;
@@ -165,12 +165,12 @@ impl Supervisor {
                     Ok(())
                 },
             ).await?;
-            let node = Arc::new(self.own_workerd(candidate.instance, candidate.port, candidate.ceiling_mb, candidate.version.clone(), 0, tracked.clone()));
+            let instance = Arc::new(self.own_workerd(candidate.instance, candidate.port, candidate.ceiling_mb, candidate.version.clone(), 0, tracked.clone()));
             if let Some(old) = &old {
                 if let Err(error) = self.live_entry(name, |entry| {
-                    entry.workerd_roll = Some((candidate_generation, old.clone(), node.clone()));
+                    entry.workerd_roll = Some((candidate_generation, old.clone(), instance.clone()));
                 }) {
-                    node.stop().await;
+                    instance.stop().await;
                     return Err(error);
                 }
                 self.changed.notify_one();
@@ -208,15 +208,15 @@ impl Supervisor {
                     }
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
-                    node.require_handoff();
+                    instance.require_handoff();
                     let failure = state::fence(claim, "D1 migrations ran", async {
                         tokio::select! {
                             biased;
                             _ = self.bucket.fence().cancelled() => Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
                             _ = self.cleanup_stop.cancelled() => Err(Error::Conflict("organismd is stopping".into())),
                             _ = deleting.wait_for(|deleting| *deleting) => Err(Error::Conflict(format!("App {name} is being deleted"))),
-                            _ = node.exited() => Err(Error::Conflict(format!("App {name}'s workerd candidate exited during D1 migrations"))),
-                            migrated = d1::apply(&node.operator_path, &migrations, self.d1_migration_timeout) => Ok(migrated.err().map(|error| format!("{error:#}"))),
+                            _ = instance.exited() => Err(Error::Conflict(format!("App {name}'s workerd candidate exited during D1 migrations"))),
+                            migrated = d1::apply(&instance.operator_path, &migrations, self.d1_migration_timeout) => Ok(migrated.err().map(|error| format!("{error:#}"))),
                         }
                     }).await?;
                     if let Some(failure) = failure {
@@ -237,11 +237,11 @@ impl Supervisor {
                 }
                 claimed().await?;
                 self.live_entry(name, |_| self.refuse_while_closing())??;
-                if !node.running() {
+                if !instance.running() {
                     return Err(Error::Conflict(format!("App {name}'s workerd candidate exited before Commit")));
                 }
                 self.write_record_while(&record, claim, fallback.clone(), async {
-                    node.exited().await;
+                    instance.exited().await;
                     Error::Conflict(format!("App {name}'s workerd candidate exited during Commit"))
                 }).await
             }.await;
@@ -249,7 +249,7 @@ impl Supervisor {
                 // The candidate's graceful stop can take STOP_TIMEOUT; don't
                 // hold up creates, PATCHes, and restarts for it.
                 drop(settings_guard);
-                node.stop().await;
+                instance.stop().await;
                 return Err(error);
             }
 
@@ -277,7 +277,7 @@ impl Supervisor {
                 entry.exposing = None;
                 entry.start_error = None;
                 entry.logs.set_scripts(deployed_scripts(&entry.deployed));
-                !restart_first && self.install_workerd(entry, &node)
+                !restart_first && self.install_workerd(entry, &instance)
             };
             drop(settings_guard);
             self.changed.notify_one();
@@ -294,7 +294,7 @@ impl Supervisor {
             }
             self.prune_workerd_secrets(&record).await;
             if !installed {
-                node.stop().await;
+                instance.stop().await;
                 if let Some(failure) = &failed_migrations {
                     let restored = self.start_committed_workerd(name, created, 0).await;
                     self.supervise_workerd(name.to_owned(), created, restored.ok());
@@ -303,7 +303,7 @@ impl Supervisor {
                 self.supervise_workerd(name.to_owned(), created, None);
                 return Err(Error::Conflict(format!("App {name} committed Version {}, but its Instance could not be published", candidate.version)));
             }
-            self.supervise_workerd(name.to_owned(), created, Some(node));
+            self.supervise_workerd(name.to_owned(), created, Some(instance));
             claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
                 "App {name} committed Version {}, but the Commit's Stack lease was lost before it finished: {why}", candidate.version
             )))?;
@@ -386,7 +386,7 @@ impl Supervisor {
     }
 
     fn remove_workerd_generation(&self, name: &str, generation: u64) {
-        if let Err(error) = crate::supervisor::remove_dir(&self.node_dir(name, generation)) {
+        if let Err(error) = crate::supervisor::remove_dir(&self.instance_dir(name, generation)) {
             eprintln!(
                 "organismd: could not remove App {name}'s retired generation {generation}: {error:#}"
             );

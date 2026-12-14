@@ -89,7 +89,7 @@ impl Supervisor {
             Placement::Keep(record.port)
         };
         let (public, cluster) = self
-            .node_ports(&apps, app, record.generation, placement)
+            .instance_ports(&apps, app, record.generation, placement)
             .map_err(|error| crate::supervisor::start_failed(app, error))?;
         let budgeted: Vec<_> = crate::supervisor::live(&apps).collect();
         let ceiling =
@@ -230,14 +230,14 @@ impl Supervisor {
         let generation = record.generation;
         let (public, cluster, key, ceiling, reservation) =
             self.reserve_workerd_slot(record, same_block).await?;
-        let data_dir = self.node_dir(app, generation);
+        let data_dir = self.instance_dir(app, generation);
         fs::create_dir_all(&data_dir).map_err(|error| Error::Internal(error.into()))?;
         let data_dir = data_dir
             .canonicalize()
             .map_err(|error| Error::Internal(error.into()))?;
         let assets_root = data_dir.join("assets");
         let fence = self.bucket.fence();
-        let base = crate::lease::guard(fence, self.node_base(app, record.created))
+        let base = crate::lease::guard(fence, self.instance_base(app, record.created))
             .await
             .map_err(Error::Internal)?;
         let app_credentials = self.app_credentials(app).map_err(Error::Internal)?;

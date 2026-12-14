@@ -63,7 +63,7 @@ pub struct Harness {
 }
 
 impl Harness {
-    /// Host budget for test Nodes. CI needs room for the shared job cgroup's
+    /// Host budget for test Instances. CI needs room for the shared job cgroup's
     /// Nix and Cargo working set; local tests keep the smaller default.
     pub fn memory_budget_mb() -> u64 {
         env::var("ORGANISM_TEST_MEMORY_MB")
@@ -254,7 +254,7 @@ pub fn sandbox_mode() -> String {
 const FREE_PORTS: (u16, u16) = (30000, 32699);
 
 /// `ORGANISM_TEST_PORT_RANGE` (`<first>-<last>`), the loopback ports the
-/// harness gives test Nodes, for a host whose firewall refuses organismd's
+/// harness gives test Instances, for a host whose firewall refuses organismd's
 /// default `portRange`; unset keeps today's choices.
 fn test_port_range() -> Option<(u16, u16)> {
     static RANGE: std::sync::OnceLock<Option<(u16, u16)>> = std::sync::OnceLock::new();

@@ -2490,7 +2490,7 @@ fn shutdown_reaps_a_boot_restore_waiting_for_its_registry_ack() {
         restored.logs()
     );
     assert!(
-        restored.logs().contains("stopping every Node"),
+        restored.logs().contains("stopping every Instance"),
         "{}",
         restored.logs()
     );

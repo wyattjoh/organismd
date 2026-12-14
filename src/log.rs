@@ -1,5 +1,5 @@
 //! organismd's log lines, the forwarding of a child process's output into
-//! them, and each App's recent Node output, kept for `GET /apps/{name}/logs`.
+//! them, and each App's recent Instance output, kept for `GET /apps/{name}/logs`.
 
 #![allow(
     dead_code,
@@ -58,7 +58,7 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 /// ring's [`MAX_BYTES`].
 pub const LIVE_CAPACITY: usize = 128;
 
-/// Which of a Node's outputs a line came from.
+/// Which of an Instance's outputs a line came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stream {
@@ -79,12 +79,12 @@ pub enum Level {
     Error,
 }
 
-/// One line of an App's Node output as `GET /apps/{name}/logs` answers it.
+/// One line of an App's Instance output as `GET /apps/{name}/logs` answers it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Line {
     /// When organismd read it, in milliseconds since the Unix epoch.
     pub ts: u64,
-    /// The Node's id, `<app>.<generation>`.
+    /// The Instance's id, `<app>.<generation>`.
     pub node: String,
     pub stream: Stream,
     pub level: Level,
@@ -99,7 +99,7 @@ impl Line {
     }
 
     /// Whether the view of `worker` shows the line: every line without a
-    /// Worker, all of them, else the Worker's own and the Node's.
+    /// Worker, all of them, else the Worker's own and the Instance's.
     pub fn shown_for(&self, worker: Option<&str>) -> bool {
         match (worker, &self.worker) {
             (None, _) | (_, None) => true,
@@ -108,7 +108,7 @@ impl Line {
     }
 }
 
-/// A line of a Node's output as it was read, before its App checks
+/// A line of an Instance's output as it was read, before its App checks
 /// the Worker it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parsed {
@@ -134,7 +134,7 @@ fn worker_tag(message: &str) -> Option<(&str, &str)> {
     app::validate_name(script).is_ok().then_some((script, text))
 }
 
-/// An App's recent Node output, across its Nodes and Rolls: the last
+/// An App's recent Instance output, across its Instances and Rolls: the last
 /// [`MAX_LINES`] lines holding at most [`MAX_BYTES`] of text, oldest
 /// dropped first, and every new line for anyone following. In memory only;
 /// dropped with the App.
@@ -166,7 +166,7 @@ impl Default for AppLogs {
 
 impl AppLogs {
     /// Sets the scripts of the App's Workers; a line tagged with any other
-    /// is a Node line (ADR 0018).
+    /// is an Instance line (ADR 0018).
     pub fn set_scripts(&self, scripts: impl IntoIterator<Item = String>) {
         *self.scripts.lock().unwrap() = scripts.into_iter().collect();
     }
@@ -246,7 +246,7 @@ impl AppLogs {
 mod tests {
     use super::*;
 
-    fn node_line(level: Level, message: impl Into<String>) -> Parsed {
+    fn instance_line(level: Level, message: impl Into<String>) -> Parsed {
         Parsed {
             level,
             message: message.into(),
@@ -293,7 +293,7 @@ mod tests {
             logs.push(
                 "app.0",
                 Stream::Stdout,
-                node_line(Level::Log, n.to_string()),
+                instance_line(Level::Log, n.to_string()),
             );
         }
         let kept = messages(&logs);
@@ -308,12 +308,12 @@ mod tests {
     #[test]
     fn the_oldest_lines_go_past_the_byte_cap() {
         let logs = AppLogs::default();
-        // Each line is its Node's id and a full-sized message.
+        // Each line is its Instance's id and a full-sized message.
         let line = MAX_MESSAGE_BYTES + "app.0".len();
         let fits = MAX_BYTES / line;
         for n in 0..fits + 3 {
             let message = format!("{n:0>width$}", width = MAX_MESSAGE_BYTES);
-            logs.push("app.0", Stream::Stdout, node_line(Level::Log, message));
+            logs.push("app.0", Stream::Stdout, instance_line(Level::Log, message));
         }
         let kept = messages(&logs);
         assert_eq!(kept.len(), fits);
@@ -326,7 +326,7 @@ mod tests {
         logs.push(
             "app.0",
             Stream::Stderr,
-            node_line(Level::Log, "é".repeat(MAX_MESSAGE_BYTES)),
+            instance_line(Level::Log, "é".repeat(MAX_MESSAGE_BYTES)),
         );
         let kept = messages(&logs);
         assert_eq!(kept[0].len(), MAX_MESSAGE_BYTES);
@@ -336,9 +336,9 @@ mod tests {
     #[test]
     fn followers_get_the_backlog_then_each_new_line_once() {
         let logs = AppLogs::default();
-        logs.push("app.0", Stream::Stdout, node_line(Level::Log, "before"));
+        logs.push("app.0", Stream::Stdout, instance_line(Level::Log, "before"));
         let (backlog, mut live) = logs.follow();
-        logs.push("app.1", Stream::Stderr, node_line(Level::Warn, "after"));
+        logs.push("app.1", Stream::Stderr, instance_line(Level::Warn, "after"));
         assert_eq!(backlog.len(), 1);
         assert_eq!(backlog[0].message, "before");
         let next = live.try_recv().expect("a live line");

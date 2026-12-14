@@ -1,4 +1,4 @@
-//! The bucket credentials each App's Nodes and operator
+//! The bucket credentials each App's Instances and operator
 //! commands hold (`storageCredentials` in the config). A
 //! [`CredentialBackend`] issues an App's credentials, proves they reach
 //! only its Prefix, and revokes them; [`AppCredentials`] keeps them,
@@ -45,7 +45,7 @@ pub trait CredentialBackend: Send + Sync {
     /// Revokes whatever App `app` was issued; Ok when it holds nothing.
     async fn revoke(&self, app: &str) -> anyhow::Result<()>;
     /// Issues App `app` credentials beside `current`, which keep working
-    /// until [`CredentialBackend::revoke_key`] revokes them, so its Nodes
+    /// until [`CredentialBackend::revoke_key`] revokes them, so its Instances
     /// can Roll from one to the other.
     async fn rotate(&self, _app: &str, _current: &Credentials) -> anyhow::Result<Credentials> {
         anyhow::bail!("this store can't rotate an App's storage credentials")
@@ -175,7 +175,7 @@ pub fn prefix_policy(bucket: &str, app: &str) -> serde_json::Value {
 pub enum CredentialState {
     /// `shared` mode: the App holds organismd's own.
     Shared,
-    /// Not issued yet: the App's Node hasn't needed them.
+    /// Not issued yet: the App's Instance hasn't needed them.
     Pending,
     /// Issued, proved and held.
     Issued,
@@ -233,7 +233,7 @@ pub struct AppCredentials {
     /// The Apps whose credentials are being revoked.
     revoking: std::sync::Mutex<HashSet<String>>,
     /// Held across an issue, a rotation or a revoke, so two starts of one
-    /// App never issue twice and leave a Node holding a replaced secret.
+    /// App never issue twice and leave an Instance holding a replaced secret.
     changing: tokio::sync::Mutex<()>,
 }
 
@@ -541,7 +541,7 @@ impl AppCredentials {
 
     /// Issues and proves new credentials for App `app`, incarnation
     /// `created`, beside those it holds, and holds and stores them in their
-    /// place, so its next Node runs on them. Returns the old ones, which
+    /// place, so its next Instance runs on them. Returns the old ones, which
     /// keep working until [`AppCredentials::retire`] or
     /// [`AppCredentials::restore`]. An App left on organismd's own by
     /// [`Self::migrate`] is issued credentials of its own instead.
@@ -597,7 +597,7 @@ impl AppCredentials {
     }
 
     /// Revokes `old`, the credentials App `app` held before a rotation,
-    /// once no Node holds them; organismd's own, which an App left on them
+    /// once no Instance holds them; organismd's own, which an App left on them
     /// by [`Self::migrate`] held, are only no longer used.
     pub async fn retire(&self, app: &str, created: u64, old: &Credentials) -> anyhow::Result<()> {
         let _changing = self.changing.lock().await;
@@ -872,7 +872,7 @@ pub fn check_unset(
         return Ok(());
     }
     anyhow::bail!(
-        "storageCredentials: unset on an Organism with no Apps yet; choose how each App's Nodes reach the bucket: set storageCredentials.mode to \"prefix\" with backend \"minio\", \"aws\" or \"seaweedfs\" (each App gets credentials reaching only its Prefix; needs the secrets section), \"bucketPerApp\" with backend \"r2\" (a bucket of its own per App), or \"shared\" (every App holds organismd's own credentials, which reach every other App's Prefix and organismd's state)"
+        "storageCredentials: unset on an Organism with no Apps yet; choose how each App's Instances reach the bucket: set storageCredentials.mode to \"prefix\" with backend \"minio\", \"aws\" or \"seaweedfs\" (each App gets credentials reaching only its Prefix; needs the secrets section), \"bucketPerApp\" with backend \"r2\" (a bucket of its own per App), or \"shared\" (every App holds organismd's own credentials, which reach every other App's Prefix and organismd's state)"
     )
 }
 

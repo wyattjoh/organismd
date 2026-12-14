@@ -1,8 +1,8 @@
 //! Confining each workerd Instance child to what it needs, with Linux Landlock.
 //!
-//! A Node keeps organismd's uid, so its Landlock domain is all that keeps a
+//! An Instance keeps organismd's uid, so its Landlock domain is all that keeps a
 //! compromised Worker from organismd's state (other Apps' data directories,
-//! tailscaled's state, the API socket) and from other Apps' Node ports and
+//! tailscaled's state, the API socket) and from other Apps' Instance ports and
 //! the TCP API port. The ruleset handles every filesystem right, TCP bind
 //! and connect, and the signal and abstract UNIX socket scopes, and allows
 //! only what [`Sandbox`] grants: connecting to any port but `portRange`
@@ -11,8 +11,8 @@
 //! host files it reads.
 //!
 //! What to allow is planned by pure functions ([`connect_ports`],
-//! [`node_ports`], [`path_plan`]); only [`Sandbox::prepare`] and
-//! [`BaseRuleset::for_node`] make syscalls, which fail with
+//! `Supervisor`'s instance ports, [`path_plan`]); only [`Sandbox::prepare`] and
+//! [`BaseRuleset::for_workerd`] make syscalls, which fail with
 //! [`std::io::ErrorKind::Unsupported`] off Linux.
 
 pub mod landlock;
@@ -43,7 +43,7 @@ pub const MIN_ABI: u32 = 9;
 /// Every `ACCESS_FS_*` right, bits 0 to 16.
 const ACCESS_FS_ALL: u64 = (1 << 17) - 1;
 
-/// What a Node's ruleset handles: everything in it is denied unless a rule
+/// What an Instance's ruleset handles: everything in it is denied unless a rule
 /// allows it.
 pub const HANDLED: RulesetAttr = RulesetAttr {
     handled_access_fs: ACCESS_FS_ALL,
@@ -55,9 +55,9 @@ pub const HANDLED: RulesetAttr = RulesetAttr {
 pub const READ: u64 = ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR;
 /// Reading and executing, for programs and their libraries.
 pub const READ_EXEC: u64 = READ | ACCESS_FS_EXECUTE;
-/// A Node's own data directory: everything but executing what it writes
+/// An Instance's own data directory: everything but executing what it writes
 /// there, making devices, and device `ioctl`s.
-pub const NODE_DIR: u64 = ACCESS_FS_ALL
+pub const INSTANCE_DIR: u64 = ACCESS_FS_ALL
     & !(ACCESS_FS_EXECUTE | ACCESS_FS_MAKE_CHAR | ACCESS_FS_MAKE_BLOCK | ACCESS_FS_IOCTL_DEV);
 
 /// The rights the kernel accepts in a rule on a file rather than a
@@ -113,7 +113,7 @@ const RESOLVER_SOCKETS: &[&str] = &[
     "/run/systemd/resolve/io.systemd.Resolve",
 ];
 
-/// How every Node is confined, as status reports it.
+/// How every Instance is confined, as status reports it.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxView {
@@ -136,9 +136,9 @@ pub struct Settings {
     pub workerd: PathBuf,
     /// organismd's `dataDir`, which no base grant may hold.
     pub data_dir: PathBuf,
-    /// `sandbox.readPaths`: more paths every Node may read.
+    /// `sandbox.readPaths`: more paths every Instance may read.
     pub read_paths: Vec<PathBuf>,
-    /// `sandbox.apiApps`: the Apps whose Nodes may connect to the TCP API.
+    /// `sandbox.apiApps`: the Apps whose Instances may connect to the TCP API.
     pub api_apps: Vec<String>,
 }
 
@@ -158,7 +158,7 @@ impl Grant {
     }
 }
 
-/// The Nodes' sandbox: what every Node's ruleset allows, planned once at
+/// The Instances' sandbox: what every Instance's ruleset allows, planned once at
 /// startup. Cloning it is cheap.
 #[derive(Debug, Clone)]
 pub struct Sandbox(Arc<Plan>);
@@ -166,20 +166,20 @@ pub struct Sandbox(Arc<Plan>);
 #[derive(Debug)]
 struct Plan {
     port_range: PortRange,
-    /// The ports every Node may connect to, about 55,000 of them.
+    /// The ports every Instance may connect to, about 55,000 of them.
     connect: Vec<u16>,
-    /// The paths every Node may reach, symlinks not yet resolved.
+    /// The paths every Instance may reach, symlinks not yet resolved.
     paths: Vec<Grant>,
     /// `dataDir`, resolved.
     data_dir: PathBuf,
-    /// The TCP API's port, which only `api_apps`' Nodes may connect to.
+    /// The TCP API's port, which only `api_apps`' Instances may connect to.
     api_port: Option<u16>,
     api_apps: Vec<String>,
 }
 
 impl Sandbox {
     /// Plans the sandbox, refusing a base grant that holds `dataDir` (or
-    /// lies in it), which would open every App's data to every Node. This
+    /// lies in it), which would open every App's data to every Instance. This
     /// is the preflight; it makes no Landlock syscall.
     pub fn new(settings: Settings) -> anyhow::Result<Self> {
         let connect = connect_ports(settings.port_range, settings.api_port, settings.s3_port)?;
@@ -204,7 +204,7 @@ impl Sandbox {
         })))
     }
 
-    /// Refuses a grant that would let every Node read `path`, a credential
+    /// Refuses a grant that would let every Instance read `path`, a credential
     /// of organismd's such as the secrets identity, which `what` names.
     pub fn check_private(&self, what: &str, path: &Path) -> anyhow::Result<()> {
         let Ok(path) = path.canonicalize() else {
@@ -215,13 +215,13 @@ impl Sandbox {
             return Ok(());
         };
         bail!(
-            "sandbox: every Node may read {}, which holds {what} ({}); move it or drop the path from sandbox.readPaths",
+            "sandbox: every Instance may read {}, which holds {what} ({}); move it or drop the path from sandbox.readPaths",
             grant.path.display(),
             path.display()
         )
     }
 
-    /// A fresh ruleset with every Node's rules, built off the runtime's
+    /// A fresh ruleset with every Instance's rules, built off the runtime's
     /// threads since it takes tens of thousands of syscalls (about 25 ms).
     /// Symlinks are resolved anew each time, so a resolver configuration
     /// that moved is followed.
@@ -253,9 +253,9 @@ impl Plan {
     }
 }
 
-/// A ruleset with every Node's rules but none of one Node's own, from
-/// [`Sandbox::prepare`]. [`BaseRuleset::for_node`] consumes it, since rules
-/// only accumulate: one Node's ruleset must never reach another.
+/// A ruleset with every Instance's rules but none of one Instance's own, from
+/// [`Sandbox::prepare`]. [`BaseRuleset::for_workerd`] consumes it, since rules
+/// only accumulate: one Instance's ruleset must never reach another.
 #[derive(Debug)]
 pub struct BaseRuleset {
     ruleset: Ruleset,
@@ -263,7 +263,7 @@ pub struct BaseRuleset {
 }
 
 impl BaseRuleset {
-    /// Adds the rules of a workerd Instance with data directory `node_dir`
+    /// Adds the rules of a workerd Instance with data directory `instance_dir`
     /// and cluster port `cluster`: its directory, binding that cluster port
     /// and connecting to the other slot's cluster port. An App with a private
     /// API binding may also connect to the authenticated API's bound port.
@@ -276,7 +276,7 @@ impl BaseRuleset {
     pub fn for_workerd(
         self,
         program: &Path,
-        node_dir: &Path,
+        instance_dir: &Path,
         cluster: u16,
         api_app: Option<&str>,
     ) -> anyhow::Result<Ruleset> {
@@ -287,10 +287,10 @@ impl BaseRuleset {
         check_data_dir(&self.plan.data_dir, std::slice::from_ref(&executable))?;
         allow(&self.ruleset, &executable)?;
         let (bind, peer) = workerd_cluster_ports(self.plan.port_range, cluster)?;
-        let tmp = node_dir.join("tmp");
+        let tmp = instance_dir.join("tmp");
         std::fs::create_dir_all(&tmp)
             .with_context(|| format!("sandbox: creating {}", tmp.display()))?;
-        allow(&self.ruleset, &Grant::new(node_dir, NODE_DIR))?;
+        allow(&self.ruleset, &Grant::new(instance_dir, INSTANCE_DIR))?;
         self.ruleset
             .add_net_port(bind, ACCESS_NET_BIND_TCP)
             .with_context(|| format!("sandbox: allowing cluster bind port {bind}"))?;
@@ -372,7 +372,7 @@ fn open_path(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// The ports a Node may connect to whatever its block: every TCP port but
+/// The ports an Instance may connect to whatever its block: every TCP port but
 /// `range` and `api` (the denied ports), plus `s3`, the bucket endpoint's
 /// loopback port, even when it is among them.
 pub fn connect_ports(
@@ -386,7 +386,7 @@ pub fn connect_ports(
         .collect())
 }
 
-/// The paths every Node may reach, before symlinks are resolved: workerd
+/// The paths every Instance may reach, before symlinks are resolved: workerd
 /// (whose path must be resolved) and its libraries, host files for name
 /// resolution and TLS (with the certificates `env` names), what workerd reads
 /// about the machine, the resolver sockets, and `read_paths`.
@@ -440,7 +440,7 @@ pub fn resolve(plan: &[Grant]) -> anyhow::Result<Vec<Grant>> {
 }
 
 /// Refuses `grants` (resolved) when one holds `data_dir` (resolved) or
-/// lies in it: Nodes reach only their own data directory there.
+/// lies in it: Instances reach only their own data directory there.
 pub fn check_data_dir(data_dir: &Path, grants: &[Grant]) -> anyhow::Result<()> {
     let Some(grant) = grants
         .iter()
@@ -449,16 +449,16 @@ pub fn check_data_dir(data_dir: &Path, grants: &[Grant]) -> anyhow::Result<()> {
         return Ok(());
     };
     bail!(
-        "sandbox: every Node may reach {}, which overlaps dataDir ({}) and would expose every App's data; move dataDir or drop the path from sandbox.readPaths",
+        "sandbox: every Instance may reach {}, which overlaps dataDir ({}) and would expose every App's data; move dataDir or drop the path from sandbox.readPaths",
         grant.path.display(),
         data_dir.display()
     )
 }
 
 /// The running kernel's Landlock ABI, refused unless it handles everything
-/// a Node's ruleset does ([`MIN_ABI`]).
+/// an Instance's ruleset does ([`MIN_ABI`]).
 pub fn check_abi() -> anyhow::Result<u32> {
-    let advice = "set sandbox.mode to \"none\" to run Nodes unconfined";
+    let advice = "set sandbox.mode to \"none\" to run Instances unconfined";
     let abi = landlock::abi().map_err(|error| match landlock::unavailable(&error) {
         Some(landlock::Unavailable::NotLinux) => {
             anyhow::anyhow!("sandbox: Landlock needs Linux, and this host isn't; {advice}")
@@ -473,14 +473,14 @@ pub fn check_abi() -> anyhow::Result<u32> {
     })?;
     if abi < MIN_ABI {
         bail!(
-            "sandbox: this kernel has Landlock ABI {abi}, but Nodes need ABI {MIN_ABI} (Linux 7.1) or newer; upgrade the kernel, or {advice}"
+            "sandbox: this kernel has Landlock ABI {abi}, but Instances need ABI {MIN_ABI} (Linux 7.1) or newer; upgrade the kernel, or {advice}"
         );
     }
     Ok(abi)
 }
 
 /// Refuses a `range` that overlaps the kernel's ephemeral ports, which an
-/// outgoing connection's source port could take from a Node; a host without
+/// outgoing connection's source port could take from an Instance; a host without
 /// the setting (not Linux) passes.
 pub fn check_ephemeral(range: PortRange) -> anyhow::Result<()> {
     const SETTING: &str = "/proc/sys/net/ipv4/ip_local_port_range";
@@ -499,7 +499,7 @@ pub fn check_ephemeral(range: PortRange) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What a forked Node child runs before it execs: allows itself its own
+/// What a forked Instance child runs before it execs: allows itself its own
 /// `/proc/self`, sets `PR_SET_NO_NEW_PRIVS` and enforces `ruleset`, logging
 /// denials after the exec. It makes only syscalls and allocates nothing, so
 /// it is fit for `pre_exec`; the ruleset's descriptor closes on exec.
@@ -618,12 +618,15 @@ mod tests {
     }
 
     #[test]
-    fn a_node_dir_is_writable_but_not_executable() {
-        assert_eq!(NODE_DIR & ACCESS_FS_EXECUTE, 0);
-        assert_eq!(NODE_DIR & (ACCESS_FS_MAKE_CHAR | ACCESS_FS_MAKE_BLOCK), 0);
-        assert_eq!(NODE_DIR & ACCESS_FS_IOCTL_DEV, 0);
-        assert_ne!(NODE_DIR & ACCESS_FS_WRITE_FILE, 0);
-        assert_ne!(NODE_DIR & ACCESS_FS_RESOLVE_UNIX, 0);
+    fn an_instance_dir_is_writable_but_not_executable() {
+        assert_eq!(INSTANCE_DIR & ACCESS_FS_EXECUTE, 0);
+        assert_eq!(
+            INSTANCE_DIR & (ACCESS_FS_MAKE_CHAR | ACCESS_FS_MAKE_BLOCK),
+            0
+        );
+        assert_eq!(INSTANCE_DIR & ACCESS_FS_IOCTL_DEV, 0);
+        assert_ne!(INSTANCE_DIR & ACCESS_FS_WRITE_FILE, 0);
+        assert_ne!(INSTANCE_DIR & ACCESS_FS_RESOLVE_UNIX, 0);
     }
 
     #[test]

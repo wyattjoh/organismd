@@ -20,7 +20,7 @@ pub struct Config {
     pub endpoint: Option<String>,
     #[serde(default = "default_region")]
     pub region: String,
-    /// Where Nodes keep their data directories and asset caches.
+    /// Where Instances keep their data directories and asset caches.
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
     #[serde(default)]
@@ -55,11 +55,11 @@ pub struct Config {
     /// unset means no App may ask for one.
     #[serde(default)]
     pub public: Option<PublicConfig>,
-    /// How every Node is confined.
+    /// How every Instance is confined.
     #[serde(default)]
     pub sandbox: SandboxConfig,
-    /// Which bucket credentials each App's Nodes hold; unset means every
-    /// Node holds organismd's own, as `shared` does, with a warning.
+    /// Which bucket credentials each App's Instances hold; unset means every
+    /// Instance holds organismd's own, as `shared` does, with a warning.
     #[serde(default)]
     pub storage_credentials: Option<StorageCredentialsConfig>,
 }
@@ -201,18 +201,18 @@ impl StorageCredentialsConfig {
     }
 }
 
-/// How every Node is confined (ADR 0011).
+/// How every Instance is confined (ADR 0011).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SandboxConfig {
     #[serde(default)]
     pub mode: SandboxMode,
-    /// More paths every Node may read, for a host whose runtime needs one the
+    /// More paths every Instance may read, for a host whose runtime needs one the
     /// sandbox doesn't grant.
     #[serde(default)]
     pub read_paths: Vec<PathBuf>,
-    /// The Apps whose Nodes may connect to the TCP API, such as the
-    /// console; every other Node is denied its port.
+    /// The Apps whose Instances may connect to the TCP API, such as the
+    /// console; every other Instance is denied its port.
     #[serde(default)]
     pub api_apps: Vec<String>,
 }
@@ -231,11 +231,11 @@ pub enum LimitsMode {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SandboxMode {
-    /// Every Node runs in its own Landlock domain; organismd refuses to
+    /// Every Instance runs in its own Landlock domain; organismd refuses to
     /// start without Landlock ABI 9.
     #[default]
     Landlock,
-    /// Nodes run unconfined, with organismd's uid and all it can reach.
+    /// Instances run unconfined, with organismd's uid and all it can reach.
     None,
 }
 
@@ -323,7 +323,7 @@ impl Default for PortRange {
 }
 
 /// How many ports an App's block holds: a public and an operator port for
-/// each of the two Nodes a Roll runs side by side.
+/// each of the two Instances a Roll runs side by side.
 pub const BLOCK_PORTS: u16 = 4;
 
 impl PortRange {
@@ -475,7 +475,7 @@ pub fn valid_tag(tag: &str) -> bool {
 }
 
 /// Public hostnames for Apps: Cloudflare Tunnel carries each request to
-/// Pingap on `pingap.listen`, which routes it by `Host` to its App's Node.
+/// Pingap on `pingap.listen`, which routes it by `Host` to its App's Instance.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicConfig {
@@ -585,7 +585,7 @@ pub fn dns_name(name: &str) -> Option<String> {
     (name.len() <= MAX_DNS_NAME && name.split('.').all(label)).then_some(name)
 }
 
-/// The share of the host every Node together may use.
+/// The share of the host every Instance together may use.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Budget {
@@ -594,7 +594,7 @@ pub struct Budget {
 
 impl Config {
     /// The port of `endpoint` when it is on this host's loopback, such as a
-    /// local MinIO, which no Node's port may take.
+    /// local MinIO, which no Instance's port may take.
     pub fn loopback_endpoint_port(&self) -> Option<u16> {
         let url = reqwest::Url::parse(self.endpoint.as_deref()?).ok()?;
         let host = url
@@ -750,7 +750,7 @@ impl Config {
 }
 
 /// Bucket credentials read from the daemon's environment and handed to every
-/// Node, so no secret sits in the config file.
+/// Instance, so no secret sits in the config file.
 #[derive(Clone)]
 pub struct Credentials {
     pub access_key_id: String,

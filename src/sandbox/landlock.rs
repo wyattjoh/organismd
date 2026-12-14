@@ -7,7 +7,7 @@
 //! every call fails with [`io::ErrorKind::Unsupported`].
 #![allow(
     dead_code,
-    reason = "mirrors the whole UAPI header; the Node policy uses part of it"
+    reason = "mirrors the whole UAPI header; the Instance policy uses part of it"
 )]
 
 use std::fmt;
@@ -439,7 +439,7 @@ mod tests {
         TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     }
 
-    /// Times a ruleset like a Node's: every TCP port but a 10,000-port
+    /// Times a ruleset like an Instance's: every TCP port but a 10,000-port
     /// range, and a few paths.
     #[test]
     #[ignore = "benchmark; run explicitly on the Landlock host"]

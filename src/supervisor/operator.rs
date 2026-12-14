@@ -29,7 +29,7 @@ impl From<Error> for OperatorError {
 
 pub(crate) struct Session {
     pub(super) supervisor: Arc<Supervisor>,
-    pub(super) node: Arc<WorkerdInstance>,
+    pub(super) instance: Arc<WorkerdInstance>,
     pub(super) cancelled: watch::Receiver<bool>,
     _roll: OwnedMutexGuard<()>,
 }
@@ -54,10 +54,10 @@ impl Supervisor {
         if entry.workerd_committing {
             return Err(busy().into());
         }
-        let node = entry
+        let instance = entry
             .workerd
             .clone()
-            .filter(|node| node.running())
+            .filter(|instance| instance.running())
             .ok_or_else(|| {
                 OperatorError::Unavailable(format!("App {name} has no running workerd Instance"))
             })?;
@@ -68,7 +68,7 @@ impl Supervisor {
             .map_err(|_| busy())?;
         Ok(Session {
             supervisor: self.clone(),
-            node,
+            instance,
             cancelled: entry.operators.subscribe(),
             _roll: roll,
         })
@@ -93,7 +93,7 @@ impl Session {
             _ = self.supervisor.bucket.fence().cancelled() => Err(OperatorError::Unavailable("organismd no longer holds the Bucket lease".into())),
             _ = self.supervisor.cleanup_stop.cancelled() => Err(OperatorError::Unavailable("organismd is stopping".into())),
             _ = deleting => Err(Error::Conflict("the App is being deleted".into()).into()),
-            _ = self.node.exited() => Err(OperatorError::Unavailable("the workerd Instance exited".into())),
+            _ = self.instance.exited() => Err(OperatorError::Unavailable("the workerd Instance exited".into())),
             result = tokio::time::timeout_at(deadline, operation) => result
                 .map_err(|_| OperatorError::Unavailable("the Operator request timed out".into())),
         }
@@ -107,7 +107,7 @@ impl Session {
     ) -> Result<Response, OperatorError> {
         // Connecting has no side effects; a failure before dispatch doesn't
         // need to reap a potentially healthy Instance.
-        let path = self.node.operator_path.clone();
+        let path = self.instance.operator_path.clone();
         let socket = self
             .until(deadline, UnixStream::connect(path))
             .await?
@@ -123,7 +123,7 @@ impl Session {
                 // The Worker may still be applying a write after a dropped
                 // socket. Reap it while the Roll hold is still in force.
                 if writes {
-                    self.node.stop().await;
+                    self.instance.stop().await;
                 }
                 return match result {
                     Ok(Err(error)) => Err(Error::Internal(
@@ -160,7 +160,7 @@ impl Session {
             let result =
                 result.unwrap_or_else(|_| Err(io::Error::other("Operator response interrupted")));
             if writes && result.is_err() {
-                self.node.stop().await;
+                self.instance.stop().await;
             }
             let _ = finish.send(result);
         });

@@ -1,6 +1,6 @@
 //! organismd: loads the config, checks its packaged runtimes (and `tailscaled`,
 //! when it joins a tailnet), takes the Bucket lease, restores the Registry, serves
-//! the API, and drains every Node when it stops, or kills them all when it
+//! the API, and drains every Instance when it stops, or kills them all when it
 //! loses the lease.
 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
@@ -30,7 +30,7 @@ use crate::tailscale::{self, Tailscaled};
 use crate::workerd;
 
 /// How long in-flight API requests may take to finish once organismd is
-/// asked to stop; longer than a Node's drain, so a delete usually finishes.
+/// asked to stop; longer than an Instance's drain, so a delete usually finishes.
 /// A client that stops reading can't hold organismd open past it, and an
 /// interrupted delete finishes from its tombstone at the next start.
 const API_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -66,9 +66,11 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
         abi: sandbox.as_ref().map(|(_, abi)| *abi),
     };
     match sandbox_view.abi {
-        Some(abi) => println!("organismd: every Node runs in its own Landlock domain (ABI {abi})"),
+        Some(abi) => {
+            println!("organismd: every Instance runs in its own Landlock domain (ABI {abi})")
+        }
         None => eprintln!(
-            "organismd: sandbox.mode is \"none\": Nodes run unconfined, with organismd's uid and everything it can reach"
+            "organismd: sandbox.mode is \"none\": Instances run unconfined, with organismd's uid and everything it can reach"
         ),
     }
     match (&cgroup_parent, config.limits.mode) {
@@ -90,7 +92,7 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
     let app_credentials = AppCredentials::new(&config, &credentials, sealer.as_ref())?;
     match &config.storage_credentials {
         None => eprintln!(
-            "organismd: storageCredentials is unset, so every App's Nodes hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state; set storageCredentials.mode to \"prefix\", or to \"shared\" to keep this"
+            "organismd: storageCredentials is unset, so every App's Instances hold organismd's own bucket credentials, which reach every other App's Prefix and organismd's state; set storageCredentials.mode to \"prefix\", or to \"shared\" to keep this"
         ),
         Some(settings) => println!(
             "organismd: storage credentials: {}",
@@ -171,9 +173,9 @@ struct Checked {
 }
 
 /// Runs the Organism while organismd holds the Bucket lease. The moment the
-/// lease's fence fires, in any phase, every Node of every App, `tailscaled`,
+/// lease's fence fires, in any phase, every Instance of every App, `tailscaled`,
 /// Pingap and `cloudflared` are killed at once, with no handoff, and no
-/// Node starts again.
+/// Instance starts again.
 async fn serve(
     config: &Config,
     checked: Checked,
@@ -252,7 +254,7 @@ async fn serve(
         .with_state_reseal(stacks.resealing()),
     );
     // Only the lease holder is ever on the tailnet as the Organism's node.
-    // Its Apps' services proxy straight to their Nodes.
+    // Its Apps' services proxy straight to their Instances.
     if let Some(tailscaled) = &tailscaled {
         tailscaled.start();
     }
@@ -269,7 +271,7 @@ async fn serve(
         async move {
             fence.cancelled().await;
             if let Err(error) = lease.check() {
-                eprintln!("organismd: {error:#}; killing every Node");
+                eprintln!("organismd: {error:#}; killing every Instance");
             }
             tokio::join!(
                 supervisor.kill(),
@@ -400,10 +402,10 @@ async fn serve(
     .await;
 
     if !fence.is_cancelled() {
-        // Every service stays advertised and served until the Nodes have
+        // Every service stays advertised and served until the Instances have
         // stopped, so their clients receive the responses to the requests
         // they finish, while workerd turns new ones away with a 503.
-        println!("organismd: stopping every Node");
+        println!("organismd: stopping every Instance");
         // A drain that outlasts the lease becomes a kill.
         tokio::select! {
             _ = supervisor.shutdown() => {}
@@ -434,7 +436,7 @@ async fn serve(
     served
 }
 
-/// What every Node's sandbox is built from, with the configured listener
+/// What every Instance's sandbox is built from, with the configured listener
 /// ports; [`serve`] replaces them with the bound ones.
 fn sandbox_settings(config: &Config, workerd: &Path) -> sandbox::Settings {
     let fixed = |address: Option<std::net::SocketAddr>| {
@@ -472,7 +474,7 @@ fn check_sandbox(config: &Config, workerd: &Path) -> anyhow::Result<(Sandbox, u3
         .as_ref()
         .map(|public| public.tunnel_token_file.clone());
     // Not the config: it holds no credential, and a NixOS host keeps it in
-    // the store, which every Node reads anyway.
+    // the store, which every Instance reads anyway.
     let private = [
         ("the secrets identity", identity),
         ("the Cloudflare Tunnel token", token),

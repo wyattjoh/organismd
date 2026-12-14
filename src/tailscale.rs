@@ -6,18 +6,18 @@
 //! reaches `tailscaled`, the config, the bucket, logs, or status.
 //!
 //! `tailscaled` runs only while organismd holds the Bucket lease: the daemon
-//! starts it after taking the lease, kills it with every Node when the fence
-//! fires, and stops it after the Nodes drain on a clean stop.
+//! starts it after taking the lease, kills it with every Instance when the fence
+//! fires, and stops it after the Instances drain on a clean stop.
 //!
 //! Once the node is on the tailnet, each Worker of a live App that its
 //! Commit gives a Service gets a Tailscale Service, `svc:<script>`, all of
-//! an App's proxying to the same Node: organismd defines it through the
+//! an App's proxying to the same Instance: organismd defines it through the
 //! Tailscale API, serves it by
-//! proxying straight to the App's Node on its loopback public port (ADR
+//! proxying straight to the App's Instance on its loopback public port (ADR
 //! 0010), and only then advertises it, since advertising an undefined
-//! service never creates it. When the Node's port changes, only the serve
+//! service never creates it. When the Instance's port changes, only the serve
 //! config follows it; the definition and advertisement stay as they are. A
-//! Node's health never unadvertises its service: Serve answers 502 for it.
+//! Instance's health never unadvertises its service: Serve answers 502 for it.
 //! The same reconcile runs whenever the live Apps change, after every join,
 //! and periodically, and leaves nothing else in `tailscaled`'s serve config
 //! or advertised services. Each App's
@@ -324,7 +324,7 @@ pub struct AppService {
     /// Its services: the App's own, labelled with its name, and its Worker
     /// Services'.
     pub services: Vec<ServiceExposure>,
-    /// The public port of the App's Node, which Serve proxies to on
+    /// The public port of the App's Instance, which Serve proxies to on
     /// loopback.
     pub port: u16,
     /// Whether any Worker in the committed App needs Access grant evidence.
@@ -333,7 +333,7 @@ pub struct AppService {
     pub accept_access_cap: bool,
     /// The App is being deleted: its service is no longer defined, but the
     /// node keeps whatever it already advertises and serves for it, so the
-    /// Node finishes the requests it accepted and its clients receive them,
+    /// Instance finishes the requests it accepted and its clients receive them,
     /// until [`Tailscaled::remove_services`] clears it.
     pub draining: bool,
 }
@@ -465,7 +465,7 @@ impl Tailscaled {
 
     /// Sets the live Apps, each of which gets a service carrying the App's
     /// own tags, or else the configured `serviceTags`, and proxying to its
-    /// Node's port; the reconcile takes them up at once.
+    /// Instance's port; the reconcile takes them up at once.
     pub fn set_services(&self, apps: Apps) {
         self.services.send_if_modified(|current| {
             let changed = current.as_ref() != Some(&apps);
@@ -474,10 +474,10 @@ impl Tailscaled {
         });
     }
 
-    /// Waits, up to `timeout`, until Serve proxies no service to the Node
-    /// port `port`, as once a pass takes up an App's new Node port for every
-    /// one of its services; returns whether it did. A port is one Node's
-    /// while that Node runs, so no other App's service can hold it.
+    /// Waits, up to `timeout`, until Serve proxies no service to the Instance
+    /// port `port`, as once a pass takes up an App's new Instance port for every
+    /// one of its services; returns whether it did. A port is one Instance's
+    /// while that Instance runs, so no other App's service can hold it.
     pub async fn unserved(&self, port: u16, timeout: Duration) -> bool {
         let mut served = self.served.subscribe();
         tokio::time::timeout(timeout, async {
@@ -585,7 +585,7 @@ impl Tailscaled {
     }
 
     /// Stops serving and advertising every service of `app`, which is no
-    /// longer live and whose Node has stopped, and deletes their
+    /// longer live and whose Instance has stopped, and deletes their
     /// definitions: what a deleted App's cleanup does. A service organismd
     /// didn't define is left alone, and one that is already gone counts as
     /// deleted.
@@ -642,9 +642,9 @@ impl Tailscaled {
 
     /// Drains every service, keeping their definitions, then stops
     /// `tailscaled` gracefully and waits for it to exit. Call it once the
-    /// Nodes have stopped: until then every service stays advertised and
+    /// Instances have stopped: until then every service stays advertised and
     /// served, so the tailnet's clients receive the responses to the
-    /// requests the Nodes finish while workerd turns new ones away with a 503.
+    /// requests the Instances finish while workerd turns new ones away with a 503.
     /// A fence during the drain kills `tailscaled` at once instead.
     pub async fn stop(&self) {
         println!("organismd: stopping tailscaled");
@@ -949,7 +949,7 @@ impl Tailscaled {
     /// each pass until it is approved, should its definition have gone),
     /// stops advertising what is going away, serves exactly the defined
     /// services (and keeps advertising and serving a draining App's while
-    /// its Node stops), and then advertises them, again whenever one is not yet
+    /// its Instance stops), and then advertises them, again whenever one is not yet
     /// approved, since the node never re-checks a definition on its own. An
     /// App whose definition fails is neither served nor advertised (one
     /// already defined with other tags stays as it was), and is retried;
@@ -1157,7 +1157,7 @@ impl Tailscaled {
         suffix: &str,
     ) -> anyhow::Result<bool> {
         let advertised = self.local.advertised().await?;
-        // A draining App's Node is finishing the requests the tailnet sent
+        // A draining App's Instance is finishing the requests the tailnet sent
         // it and turning new ones away with workerd's 503: keep advertising
         // it, since unadvertising drops its established connections, but
         // never advertise it anew, so once its removal unadvertises it no

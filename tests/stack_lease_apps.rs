@@ -476,7 +476,7 @@ fn a_commit_whose_lease_is_lost_mid_deploy_finishes_and_answers_409() {
     assert_eq!(status, 200, "v3: {body}\n{}", daemon.logs());
     assert_eq!(daemon.app_get("shop", "/"), (200, "v3".to_string()));
 
-    // And the App's Nodes start again cleanly on it.
+    // And the App's Instances start again cleanly on it.
     daemon.stop();
     let daemon = proxied(&harness, &bucket, &proxy);
     wait_until(

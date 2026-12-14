@@ -1,5 +1,5 @@
 //! Staging static asset bodies, Committing an Artifact that serves them
-//! beside its Worker, and reaching both on the App's Node port.
+//! beside its Worker, and reaching both on the App's Instance port.
 
 mod harness;
 

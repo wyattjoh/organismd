@@ -147,16 +147,20 @@ impl Supervisor {
 
     /// Install just the running handle, under the Apps lock, after the
     /// caller has settled its Registry fields.
-    pub(super) fn install_workerd(&self, entry: &mut Entry, node: &Arc<WorkerdInstance>) -> bool {
+    pub(super) fn install_workerd(
+        &self,
+        entry: &mut Entry,
+        instance: &Arc<WorkerdInstance>,
+    ) -> bool {
         if entry.deletion != Deletion::Live
             || self.refuse_while_closing().is_err()
             || self.bucket.fence().is_cancelled()
-            || !node.running()
+            || !instance.running()
         {
             return false;
         }
-        node.published.store(true, Ordering::Release);
-        entry.workerd = Some(node.clone());
+        instance.published.store(true, Ordering::Release);
+        entry.workerd = Some(instance.clone());
         entry.start_error = None;
         true
     }

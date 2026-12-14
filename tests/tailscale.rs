@@ -1,7 +1,7 @@
 //! organismd joins a tailnet through a `tailscaled` it runs itself, here a
 //! fake one serving a fake LocalAPI, with auth keys minted from a fake
 //! Tailscale API, and gives each live App a Tailscale Service there that
-//! proxies straight to the App's Node. No test reaches a real tailnet.
+//! proxies straight to the App's Instance. No test reaches a real tailnet.
 
 mod harness;
 
@@ -200,12 +200,14 @@ fn joins_with_a_minted_key_and_keeps_the_node_across_restarts() {
     );
     assert_eq!(api.keys().len(), 1);
 
-    // A clean stop stops tailscaled after the Nodes drain.
+    // A clean stop stops tailscaled after the Instances drain.
     let second = pid(&tailscale);
     daemon.stop();
     assert!(!process_alive(second), "tailscaled {second} survived");
     let logs = daemon.logs();
-    let nodes = logs.find("stopping every Node").expect("Nodes drained");
+    let nodes = logs
+        .find("stopping every Instance")
+        .expect("Instances drained");
     let stopped = logs
         .find("stopping tailscaled")
         .expect("tailscaled stopped");
@@ -446,14 +448,14 @@ fn wait_advertised(fake: &FakeTailscaled, services: &[&str]) {
     );
 }
 
-/// The public port `daemon` reports for the App `name`'s Node.
+/// The public port `daemon` reports for the App `name`'s Instance.
 fn port(daemon: &Daemon, name: &str) -> u64 {
     let (status, body) = daemon.request("GET", &format!("/apps/{name}"), None);
     assert_eq!(status, 200, "{body}");
     body["port"].as_u64().expect("the App's port")
 }
 
-/// The serve config that serves `apps`, each proxying to its Node's public
+/// The serve config that serves `apps`, each proxying to its Instance's public
 /// port on loopback as `daemon` reports it.
 fn serve_config(daemon: &Daemon, apps: &[&str]) -> Value {
     let services: serde_json::Map<String, Value> = apps
@@ -668,9 +670,9 @@ fn a_restart_never_drops_a_restored_apps_service() {
             _ => {}
         }
     }
-    // Its Node kept its port, which the service still proxies to.
+    // Its Instance kept its port, which the service still proxies to.
     let expected = serve_config(&daemon, &["shop"]);
-    wait_until("shop to proxy to its Node", JOIN_TIMEOUT, || {
+    wait_until("shop to proxy to its Instance", JOIN_TIMEOUT, || {
         (wait_serving(data.path(), &["svc:shop"]) == expected).then_some(())
     });
 }
@@ -741,7 +743,7 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     wait_advertised(&fake, &["svc:shop"]);
     wait_service(&daemon, "shop", "serving");
 
-    // Status reports the service's approval apart from the Node's health.
+    // Status reports the service's approval apart from the Instance's health.
     let (_, status) = daemon.request("GET", "/status", None);
     let shop = &status["apps"][0];
     assert_eq!(own_service(shop)["state"], "serving", "{shop}");
@@ -751,30 +753,38 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
         serve_config(&daemon, &["shop"])
     );
 
-    // The Node restarting on a new port moves the Serve target in place,
+    // The Instance restarting on a new port moves the Serve target in place,
     // without redefining, unserving or unadvertising the service.
     let defines = api.defines().len();
     let advertises = fake.events_named("advertise").len();
     let configs = fake.events_named("serve-config").len();
     let first = shop["instances"][0].clone();
     let taken = first["publicPort"].as_u64().unwrap();
-    // Another process takes the port while the Node is down, before the
+    // Another process takes the port while the Instance is down, before the
     // crash backoff restarts it. workerd binds `--listen` as it starts, so the
-    // port frees only once the Node is gone.
+    // port frees only once the Instance is gone.
     signal(first["pid"].as_u64().unwrap() as u32, libc::SIGKILL);
-    let _squatter = wait_until("the killed Node to free its port", RESTART_TIMEOUT, || {
-        std::net::TcpListener::bind(("127.0.0.1", taken as u16)).ok()
-    });
-    let moved = wait_until("the Node to restart on a new port", RESTART_TIMEOUT, || {
-        let (_, app) = daemon.request("GET", "/apps/shop", None);
-        let node = &app["instances"][0];
-        (node["pid"] != first["pid"] && node["running"] == true).then(|| port(&daemon, "shop"))
-    });
+    let _squatter = wait_until(
+        "the killed Instance to free its port",
+        RESTART_TIMEOUT,
+        || std::net::TcpListener::bind(("127.0.0.1", taken as u16)).ok(),
+    );
+    let moved = wait_until(
+        "the Instance to restart on a new port",
+        RESTART_TIMEOUT,
+        || {
+            let (_, app) = daemon.request("GET", "/apps/shop", None);
+            let node = &app["instances"][0];
+            (node["pid"] != first["pid"] && node["running"] == true).then(|| port(&daemon, "shop"))
+        },
+    );
     assert_ne!(moved, taken);
     let expected = serve_config(&daemon, &["shop"]);
-    wait_until("shop to proxy to its Node's new port", JOIN_TIMEOUT, || {
-        (wait_serving(data.path(), &["svc:shop"]) == expected).then_some(())
-    });
+    wait_until(
+        "shop to proxy to its Instance's new port",
+        JOIN_TIMEOUT,
+        || (wait_serving(data.path(), &["svc:shop"]) == expected).then_some(()),
+    );
     assert_eq!(api.defines().len(), defines, "{:?}", api.defines());
     for event in &fake.events_named("advertise")[advertises..] {
         assert_eq!(event["services"], json!(["svc:shop"]), "{event}");
@@ -812,8 +822,8 @@ fn a_roll_swaps_the_serve_target_while_the_service_stays_advertised() {
     let defines = api.defines().len();
     let advertises = fake.events_named("advertise").len();
 
-    // A changed config Rolls the App onto a Node of the next generation and
-    // port; Serve's target moves in place, and the old Node hands off only
+    // A changed config Rolls the App onto an Instance of the next generation and
+    // port; Serve's target moves in place, and the old Instance hands off only
     // after that.
     let (status, rolled) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 192 })));
     assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
@@ -914,9 +924,9 @@ fn serve_answers_every_request_across_a_rolls_swap() {
         .unwrap() as u32;
     let serve = serve_port(data.path());
     assert_eq!(through_serve(serve, "shop").0, 200);
-    // A slow serve-config write holds Serve on the old Node for a while
+    // A slow serve-config write holds Serve on the old Instance for a while
     // after the new one serves, which the Roll must wait out before it
-    // stops the old Node.
+    // stops the old Instance.
     std::fs::write(
         data.path().join("tailscale/fake-serve-config-delay-ms"),
         "1500",
@@ -924,8 +934,8 @@ fn serve_answers_every_request_across_a_rolls_swap() {
     .unwrap();
 
     // Requests through Serve, each on its own connection, run from before
-    // the Roll until after the old Node's Handoff, so they cross both the
-    // swap of Serve's target and the old Node's stop.
+    // the Roll until after the old Instance's Handoff, so they cross both the
+    // swap of Serve's target and the old Instance's stop.
     let done = AtomicBool::new(false);
     let (rolled, answers) = thread::scope(|scope| {
         let requests = scope.spawn(|| {
@@ -963,7 +973,7 @@ fn serve_answers_every_request_across_a_rolls_swap() {
     for (_, body, _) in &answers {
         assert_eq!(body, &format!("shop shop.{SUFFIX}"));
     }
-    // Serve proxied to the old Node, then to the new one, never back.
+    // Serve proxied to the old Instance, then to the new one, never back.
     let targets: Vec<&str> = answers
         .iter()
         .map(|(_, _, target)| target.as_str())
@@ -1067,17 +1077,21 @@ fn each_service_proxies_to_its_own_apps_node() {
     deploy(&daemon, "evil");
     wait_advertised(&fake, &["svc:evil", "svc:shop"]);
     let expected = serve_config(&daemon, &["evil", "shop"]);
-    wait_until("each service to proxy to its Node", JOIN_TIMEOUT, || {
-        (fake
-            .events_named("serve-config")
-            .last()
-            .map(|event| &event["config"])
-            == Some(&expected))
-        .then_some(())
-    });
+    wait_until(
+        "each service to proxy to its Instance",
+        JOIN_TIMEOUT,
+        || {
+            (fake
+                .events_named("serve-config")
+                .last()
+                .map(|event| &event["config"])
+                == Some(&expected))
+            .then_some(())
+        },
+    );
 
     // The fake doesn't carry traffic, so each App is reached where its
-    // service proxies: its own Node, and never another App's.
+    // service proxies: its own Instance, and never another App's.
     let target = |app: &str| {
         expected["Services"][format!("svc:{app}")]["Web"][format!("{app}.{SUFFIX}:443")]["Handlers"]
             ["/"]["Proxy"]
@@ -1165,7 +1179,7 @@ fn each_worker_with_a_service_gets_its_own_and_unnamed_hosts_reach_the_default_s
     assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
 
     // Each Worker with a Service gets its own, with its own tags, reaching
-    // it through the App's one Node; the Service of shop's first Worker,
+    // it through the App's one Instance; the Service of shop's first Worker,
     // which this Commit drops, goes, and blog's stays.
     wait_advertised(&fake, &["svc:api", "svc:blog", "svc:greeter"]);
     assert_eq!(service_tags(&api, "svc:greeter"), json!(["tag:greeter"]));
@@ -1588,7 +1602,7 @@ fn a_failed_service_deletion_is_retried_with_the_apps_cleanup() {
     deploy(&daemon, "shop");
     wait_advertised(&fake, &["svc:shop"]);
     let address = daemon.app_address("shop");
-    wait_until("shop's Node to answer", JOIN_TIMEOUT, || {
+    wait_until("shop's Instance to answer", JOIN_TIMEOUT, || {
         (harness::http_get(&address, "/").0 == 200).then_some(())
     });
 
@@ -1683,7 +1697,7 @@ fn a_clean_stop_drains_the_services_and_keeps_their_definitions() {
 fn gated_worker() -> Value {
     // A Worker can't fetch loopback addresses, so the slow request holds for
     // a fixed time instead of waiting on a listener; `/started` counts the
-    // slow requests the Node accepted.
+    // slow requests the Instance accepted.
     let module = format!(
         r#"
 let started = 0;
@@ -1714,24 +1728,28 @@ export default {{
 /// (1800 ms) that workerd waits for connections after SIGTERM.
 const SLOW_REQUEST_MS: u64 = 1500;
 
-/// Sends a request straight to the App `name`'s Node on its public port,
-/// the address its Serve config proxies to, returns once the Node has accepted it, and the thread
+/// Sends a request straight to the App `name`'s Instance on its public port,
+/// the address its Serve config proxies to, returns once the Instance has accepted it, and the thread
 /// answers its status, its body, and
 /// when the answer ended, in Unix milliseconds like the fake's `at`.
 fn request_in_flight(daemon: &Daemon, name: &str) -> thread::JoinHandle<(u16, String, f64)> {
     let address = format!("127.0.0.1:{}", port(daemon, name));
     let host = format!("{name}.{SUFFIX}");
     let request = thread::spawn(move || {
-        let stream = std::net::TcpStream::connect(address).expect("connect to the Node");
+        let stream = std::net::TcpStream::connect(address).expect("connect to the Instance");
         send(stream, &host, "/")
     });
     // The Worker counts the slow requests it accepted; Worker console output
     // isn't captured (INFRA-483).
     let address = format!("127.0.0.1:{}", port(daemon, name));
-    wait_until("the Node to accept the slow request", JOIN_TIMEOUT, || {
-        let answer = try_http_get(&address, &host_of(name), "/started", Some(JOIN_TIMEOUT));
-        answer.ok().filter(|answer| answer.body == "1").map(drop)
-    });
+    wait_until(
+        "the Instance to accept the slow request",
+        JOIN_TIMEOUT,
+        || {
+            let answer = try_http_get(&address, &host_of(name), "/started", Some(JOIN_TIMEOUT));
+            answer.ok().filter(|answer| answer.body == "1").map(drop)
+        },
+    );
     request
 }
 
@@ -1800,7 +1818,7 @@ fn a_clean_stop_finishes_requests_in_flight_before_clearing_the_serve_config() {
     wait_advertised(&fake, &["svc:shop"]);
     wait_serving(data.path(), &["svc:shop"]);
 
-    // shop stays advertised and served until the request its Node accepted
+    // shop stays advertised and served until the request its Instance accepted
     // is answered: workerd finishes its connections within stopTimeoutMs of
     // the SIGTERM, which outlasts the held request.
     let request = request_in_flight(&daemon, "shop");
@@ -1841,10 +1859,10 @@ fn deleting_an_app_finishes_its_requests_in_flight_before_clearing_its_service()
     wait_advertised(&fake, &["svc:cart", "svc:shop"]);
     wait_serving(data.path(), &["svc:cart", "svc:shop"]);
 
-    // shop stays advertised and served until the request its Node accepted
+    // shop stays advertised and served until the request its Instance accepted
     // is answered; only then is the service cleared and its definition
     // deleted. The delete is held at its Registry write until the request
-    // is in flight, so the Node's drain begins while it is.
+    // is in flight, so the Instance's drain begins while it is.
     proxy.hold_matching("_organism/apps/shop.json");
     let (status, body, answered) = thread::scope(|scope| {
         let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));

@@ -1,4 +1,4 @@
-//! Keeps each App's Nodes running and tears them down with the App.
+//! Keeps each App's Instances running and tears them down with the App.
 
 mod assets;
 pub(crate) mod backoff;
@@ -92,7 +92,7 @@ pub struct Supervisor {
     reserved: Vec<u16>,
     /// The concrete bound TCP API and the Apps granted access to it.
     native_api: Option<(SocketAddr, Vec<String>)>,
-    /// How long a Roll waits for the App's new Node to serve.
+    /// How long a Roll waits for the App's new Instance to serve.
     roll_timeout: Duration,
     d1_migration_timeout: Duration,
     operator_max_body_bytes: usize,
@@ -115,7 +115,7 @@ pub struct Supervisor {
     /// failed or was abandoned and whose restoring failed too. The name's
     /// next write restores it first, and is refused until it can.
     unrepaired: Mutex<BTreeMap<String, Record>>,
-    /// Set, under the `apps` lock, once organismd starts stopping; no Node is
+    /// Set, under the `apps` lock, once organismd starts stopping; no Instance is
     /// restarted after that.
     closing: AtomicBool,
     /// Cancels sleeping and in-flight background cleanup on shutdown.
@@ -128,7 +128,7 @@ pub struct Supervisor {
     created: AtomicU64,
     /// organismd's tailnet node, when it runs one.
     tailscale: Option<Arc<Tailscaled>>,
-    /// Confines every Node; `None` with `sandbox.mode` `none`.
+    /// Confines every Instance; `None` with `sandbox.mode` `none`.
     sandbox: Option<Sandbox>,
     sandbox_view: SandboxView,
     cgroup_parent: Option<PathBuf>,
@@ -170,14 +170,14 @@ struct Entry {
     /// Distinguishes a Commit Roll from an unpublished crash restore for Operator admission.
     workerd_committing: bool,
     workerd_roll: Option<(u64, Arc<WorkerdInstance>, Arc<WorkerdInstance>)>,
-    /// Why a restored App's Node could not start; retried with the crash
+    /// Why a restored App's Instance could not start; retried with the crash
     /// backoff until it does.
     start_error: Option<String>,
     deletion: Deletion,
     created: u64,
-    /// The generation of the App's Node; see [`Record::generation`].
+    /// The generation of the App's Instance; see [`Record::generation`].
     generation: u64,
-    /// The Node's public port as the App's Registry record last named it.
+    /// The Instance's public port as the App's Registry record last named it.
     port: u16,
     /// The Version of the App's last Commit.
     version: Option<String>,
@@ -195,10 +195,10 @@ struct Entry {
     /// which its next write must still find; `None` when unknown, such as
     /// after a restore or a failed write.
     stored: Option<UpdateVersion>,
-    /// Held for the whole of a Commit or a change to the App's Nodes, so
+    /// Held for the whole of a Commit or a change to the App's Instances, so
     /// none of them overlap.
     roll_lock: Arc<tokio::sync::Mutex<()>>,
-    /// The App's recent Node output, across its Nodes; closed when the
+    /// The App's recent Instance output, across its Instances; closed when the
     /// entry goes, so followers' streams end with the App.
     logs: Arc<AppLogs>,
     /// Cancels the App's Operator requests. The receiver lives with the Roll hold.
@@ -240,11 +240,11 @@ pub struct AppView {
     pub next_cleanup_retry: Option<u64>,
     /// Time left on that monotonic timer, in milliseconds.
     pub cleanup_retry_remaining_ms: Option<u64>,
-    /// Why a restored App's Node could not start, while it is retried.
+    /// Why a restored App's Instance could not start, while it is retried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_error: Option<String>,
     /// Why rolling back a Commit cut short between its first and last
-    /// deploy failed; the App's Node starts are held while it is retried.
+    /// deploy failed; the App's Instance starts are held while it is retried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollback_error: Option<String>,
     /// Why the D1 migrations of the App's first Commit failed, which kept
@@ -263,7 +263,7 @@ pub struct AppView {
     /// the App's last Commit was one of `workers`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_script: Option<String>,
-    /// The public port of the App's Node, which its Tailscale Service
+    /// The public port of the App's Instance, which its Tailscale Service
     /// proxies to on loopback and an external ingress follows.
     pub port: u16,
     /// The App's Instance, then the new one starting beside it while a Roll runs.
@@ -282,13 +282,13 @@ pub struct AppView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RollView {
-    /// `rolling` while the new Node starts beside the old one, which keeps
-    /// serving; `failed` once the new Node didn't serve and was stopped.
+    /// `rolling` while the new Instance starts beside the old one, which keeps
+    /// serving; `failed` once the new Instance didn't serve and was stopped.
     pub state: RollState,
-    /// The new Node's generation.
+    /// The new Instance's generation.
     pub generation: u64,
-    /// How far the two Nodes overcommit the host's memory budget while
-    /// both run: the old Node's share, which the new one also takes.
+    /// How far the two Instances overcommit the host's memory budget while
+    /// both run: the old Instance's share, which the new one also takes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overcommit_mb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -448,7 +448,7 @@ impl Supervisor {
         apps.iter().any(|name| name == app).then_some(*address)
     }
 
-    /// Gives a Roll's new Node `timeout` to serve.
+    /// Sets the D1 migration timeout and the Operator body cap.
     pub fn with_operator(mut self, migration_timeout: Duration, max_body_bytes: usize) -> Self {
         self.d1_migration_timeout = migration_timeout;
         self.operator_max_body_bytes = max_body_bytes;
@@ -459,6 +459,7 @@ impl Supervisor {
         self.operator_max_body_bytes
     }
 
+    /// Gives a Roll's new Instance `timeout` to serve.
     pub fn with_roll_timeout(mut self, timeout: Duration) -> Self {
         self.roll_timeout = timeout;
         self
@@ -480,7 +481,7 @@ impl Supervisor {
         self
     }
 
-    /// Confines every Node in its own Landlock domain, and reports `view`
+    /// Confines every Instance in its own Landlock domain, and reports `view`
     /// in status.
     pub fn with_sandbox(mut self, sandbox: Option<Sandbox>, view: SandboxView) -> Self {
         self.sandbox = sandbox;
@@ -488,13 +489,13 @@ impl Supervisor {
         self
     }
 
-    /// What a Node of App `app` (incarnation `created`) about to start
+    /// What an Instance of App `app` (incarnation `created`) about to start
     /// needs that takes time, so it's had before the `apps` lock is taken:
     /// the App's storage credentials, issued, proved and stored unless they
     /// were already, and a fresh
     /// base ruleset, which takes tens of thousands of syscalls (`None` when
-    /// Nodes run unconfined).
-    async fn node_base(&self, app: &str, created: u64) -> anyhow::Result<Option<BaseRuleset>> {
+    /// Instances run unconfined).
+    async fn instance_base(&self, app: &str, created: u64) -> anyhow::Result<Option<BaseRuleset>> {
         self.storage.credentials().ensure(app, created).await?;
         match &self.sandbox {
             Some(sandbox) => sandbox.prepare().await.map(Some),
@@ -512,14 +513,14 @@ impl Supervisor {
         self
     }
 
-    /// Lets Apps ask for a public hostname under the endpoint's domains,
-    /// and routes each to its Node through it.
     /// Reports the State reseal pass and its rotation report in status.
     pub fn with_state_reseal(mut self, reseal: Arc<crate::state::Reseal>) -> Self {
         self.reseal = Some(reseal);
         self
     }
 
+    /// Lets Apps ask for a public hostname under the endpoint's domains,
+    /// and routes each to its Instance through it.
     pub fn with_public(mut self, public: Option<Arc<Public>>) -> Self {
         if let Some(public) = &public {
             public.notify(self.changed.clone());
@@ -558,7 +559,7 @@ impl Supervisor {
         let _changing = self.app_settings.lock().await;
         self.refuse_while_closing()?;
         // The App's block of ports is picked before the record is written,
-        // so the record names it, by its first Node's public port, from the
+        // so the record names it, by its first Instance's public port, from the
         // start.
         let port = {
             let apps = self.apps.lock().unwrap();
@@ -622,7 +623,7 @@ impl Supervisor {
         }
     }
 
-    /// Starts the Nodes of every App the Registry holds, and finishes the
+    /// Starts the Instances of every App the Registry holds, and finishes the
     /// delete of every App whose record is a tombstone. An App that fails to
     /// start is reported and skipped; it stays in the Registry. Stops once
     /// the Bucket lease's fence fires.
@@ -633,7 +634,7 @@ impl Supervisor {
             self.created.fetch_max(newest + 1, Ordering::SeqCst);
         }
         records.retain(|record| !record.deleted);
-        // Every live App is tracked before any Node starts, so each Node's
+        // Every live App is tracked before any Instance starts, so each Instance's
         // share of the host counts every App.
         {
             let mut apps = self.apps.lock().unwrap();
@@ -849,7 +850,7 @@ impl Supervisor {
         Ok(self.with_service(view))
     }
 
-    /// The App's recent Node output, for a principal confined to `scope`
+    /// The App's recent Instance output, for a principal confined to `scope`
     /// when it is a deploy token's.
     pub fn logs_for(&self, name: &str, scope: Option<&Scope>) -> Result<Arc<AppLogs>, Error> {
         let apps = self.apps.lock().unwrap();
@@ -877,7 +878,10 @@ impl Supervisor {
                 let draining = entry.deletion == Deletion::Active;
                 // Pingap withdraws a down Instance's routes; its Services stay
                 // advertised, so a crash never redefines or deletes one.
-                let up = entry.workerd.as_ref().is_some_and(|node| node.running());
+                let up = entry
+                    .workerd
+                    .as_ref()
+                    .is_some_and(|instance| instance.running());
                 if up && !exposure.hostnames.is_empty() {
                     routes.insert(
                         name.clone(),
@@ -931,11 +935,11 @@ impl Supervisor {
     }
 
     /// Cancels and waits for the App's Operator requests, marks the App deleted in
-    /// the Registry, drains its Nodes, then deletes its data directories,
+    /// the Registry, drains its Instances, then deletes its data directories,
     /// Prefix, and record. A Commit in progress finishes first, so nothing is
     /// removed while the Commit writes; marking the App deleting refuses
     /// new Commits and operator commands, and ends the running Commit's wait
-    /// for its Nodes. A delete that presents a Stack lease is refused unless
+    /// for its Instances. A delete that presents a Stack lease is refused unless
     /// the lease is live and its stack and stage manage the App, checked
     /// before the App is marked deleting and again once the Commit ends.
     pub async fn delete(self: &Arc<Self>, name: &str, claim: Option<Claim>) -> Result<(), Error> {
@@ -1016,7 +1020,7 @@ impl Supervisor {
         self.changed.notify_one();
         self.publish_services();
         let (_commit, ()) = tokio::join!(commit.lock(), operators.closed());
-        // Read after the Commit ends: no Node is replaced once deleting is set.
+        // Read after the Commit ends: no Instance is replaced once deleting is set.
         let Some((record, workerd)) = self.apps.lock().unwrap().get(name).map(|entry| {
             let mut record = entry.record();
             record.deleting = pending;
@@ -1063,7 +1067,7 @@ impl Supervisor {
                 self.schedule_cleanup(name, created, &error);
             } else {
                 let landed = uncertain || self.unrepaired.lock().unwrap().contains_key(name);
-                // A tombstone may have landed. Stop the Nodes, which turn
+                // A tombstone may have landed. Stop the Instances, which turn
                 // new requests away while they drain, and keep the delete
                 // active until they have stopped so a retry cannot overlap
                 // their drain.
@@ -1083,16 +1087,16 @@ impl Supervisor {
             self.publish_services();
             return Err(error);
         }
-        // The Node goes and the Prefix with it, so there is no one to hand
+        // The Instance goes and the Prefix with it, so there is no one to hand
         // ownership to. Its service stays advertised and keeps proxying to
-        // the Node while it finishes the requests it accepted and turns new
+        // the Instance while it finishes the requests it accepted and turns new
         // ones away with a 503, and is cleared only once it has stopped, by
         // `finish_delete`.
         drain().await;
         // A tombstone can commit just before the lease is lost, including
-        // during the Node drain. Keep it delete-only for another authorized
+        // during the Instance drain. Keep it delete-only for another authorized
         // DELETE rather than removing the Prefix under a stale lease.
-        // Once pending, the stopped Node's service no longer drains.
+        // Once pending, the stopped Instance's service no longer drains.
         if let Err(error) = state::check_for(claim.as_ref(), name, managed_by.as_ref()).await {
             self.schedule_cleanup(name, created, &error);
             self.publish_services();
@@ -1100,7 +1104,7 @@ impl Supervisor {
         }
 
         if let Err(error) = self.finish_delete(&tombstone).await {
-            // The Nodes are stopped; a retried delete finishes the job.
+            // The Instances are stopped; a retried delete finishes the job.
             self.schedule_cleanup(name, created, &error);
             self.publish_services();
             return Err(error);
@@ -1197,7 +1201,7 @@ impl Supervisor {
                 .await
                 .with_context(|| format!("delete Prefix {name}"))?;
             // Only once the Prefix is gone, so a retry can still delete it;
-            // the App's Nodes have stopped by now.
+            // the App's Instances have stopped by now.
             let removed = credentials.remove_bucket(name, &self.bucket);
             lease::guard(self.registry.fence(), removed).await?;
             lease::guard(self.registry.fence(), credentials.revoke(name)).await?;
@@ -1248,7 +1252,7 @@ impl Supervisor {
         self.workerd_tasks.closed().await;
     }
 
-    /// Kills every Node of every App at once, with no drain, for when
+    /// Kills every Instance of every App at once, with no drain, for when
     /// organismd no longer owns the bucket and must stop writing to it.
     pub async fn kill(&self) {
         self.close();
@@ -1319,17 +1323,17 @@ impl Supervisor {
         self.data_dir.join("apps").join(app)
     }
 
-    /// The data directory of the App's Node at `generation`.
-    fn node_dir(&self, app: &str, generation: u64) -> PathBuf {
+    /// The data directory of the App's Instance at `generation`.
+    fn instance_dir(&self, app: &str, generation: u64) -> PathBuf {
         self.app_dir(app).join("nodes").join(generation.to_string())
     }
 
-    /// The public and operator ports of App `app`'s Node of `generation`:
+    /// The public and operator ports of App `app`'s Instance of `generation`:
     /// its slot of the block `placement` names, while the range still holds
-    /// that block, no other App's Node or record holds it, no reserved port
+    /// that block, no other App's Instance or record holds it, no reserved port
     /// is in it, and nothing else is bound to the slot's ports. Else, as
     /// `placement` allows, its slot of the next free block after it.
-    fn node_ports(
+    fn instance_ports(
         &self,
         apps: &BTreeMap<String, Entry>,
         app: &str,
@@ -1388,9 +1392,9 @@ impl Supervisor {
             && !(self.reserved.iter()).any(|port| self.port_range.block_of(*port) == Some(block))
     }
 
-    /// The block of every App but `except`: each one its Nodes hold,
-    /// including the Nodes of an App being deleted, until its entry is gone,
-    /// and the one each live App's Registry record names, so a Node not
+    /// The block of every App but `except`: each one its Instances hold,
+    /// including the Instances of an App being deleted, until its entry is gone,
+    /// and the one each live App's Registry record names, so an Instance not
     /// started yet, during a restore or while its start is retried, keeps
     /// its block.
     fn allocated_blocks(&self, apps: &BTreeMap<String, Entry>, except: &str) -> HashSet<u16> {
@@ -1407,8 +1411,8 @@ impl Supervisor {
                 entry
                     .workerd
                     .iter()
-                    .filter(|node| node.running())
-                    .map(|node| node.port)
+                    .filter(|instance| instance.running())
+                    .map(|instance| instance.port)
                     .chain(entry.workerd_pending_port)
                     .chain(recorded)
                     .collect::<Vec<_>>()
@@ -1453,7 +1457,7 @@ fn create_fallback(record: &Record, existing: Option<Record>) -> Result<Record, 
     }
 }
 
-/// Every App whose Nodes count against the host budget.
+/// Every App whose Instances count against the host budget.
 fn live(apps: &BTreeMap<String, Entry>) -> impl Iterator<Item = &App> {
     apps.values()
         .filter(|entry| entry.deletion == Deletion::Live)
@@ -1706,20 +1710,20 @@ impl Entry {
     }
 }
 
-/// Where in its App's block a Node starts, named by a port in that block.
+/// Where in its App's block an Instance starts, named by a port in that block.
 #[derive(Clone, Copy)]
 enum Placement {
     /// Its generation's slot of the block, else that slot of the next free
-    /// block: a Node starting, or starting again as itself.
+    /// block: an Instance starting, or starting again as itself.
     Keep(u16),
     /// Its generation's slot of the block, or the start fails: a Roll's
-    /// Node, and a restart while a Roll runs, as both Nodes share the block.
+    /// Instance, and a restart while a Roll runs, as both Instances share the block.
     Stay(u16),
 }
 
-/// The public port of the Node of `generation` in an App's `block`: slot A,
+/// The public port of the Instance of `generation` in an App's `block`: slot A,
 /// the block's first port, for an even generation, and slot B, its third,
-/// for an odd one, so a Roll's two Nodes never share one. Its operator port
+/// for an odd one, so a Roll's two Instances never share one. Its operator port
 /// is the next.
 fn slot(block: u16, generation: u64) -> u16 {
     block + if generation.is_multiple_of(2) { 0 } else { 2 }
@@ -1741,7 +1745,7 @@ impl std::fmt::Display for PortsExhausted {
 
 impl std::error::Error for PortsExhausted {}
 
-/// The slot of the App's block a Node must start in, whose public port this
+/// The slot of the App's block an Instance must start in, whose public port this
 /// is, is taken.
 #[derive(Debug)]
 struct SlotTaken(u16);
@@ -1750,7 +1754,7 @@ impl std::fmt::Display for SlotTaken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "public port {} or operator port {}, the Node's slot of the App's port block, is taken",
+            "public port {} or operator port {}, the Instance's slot of the App's port block, is taken",
             self.0,
             self.0.wrapping_add(1)
         )
@@ -1759,8 +1763,8 @@ impl std::fmt::Display for SlotTaken {
 
 impl std::error::Error for SlotTaken {}
 
-/// A Node of App `name` that could not start: a conflict when the port
-/// range is exhausted or the Node's slot is taken, which the operator
+/// An Instance of App `name` that could not start: a conflict when the port
+/// range is exhausted or the Instance's slot is taken, which the operator
 /// resolves, else an internal error.
 fn start_failed(name: &str, error: anyhow::Error) -> Error {
     if let Some(exhausted) = error.downcast_ref::<PortsExhausted>() {
@@ -1778,7 +1782,7 @@ fn loopback(port: u16) -> SocketAddr {
 
 /// Whether nothing is bound to the loopback `port` now. organismd picks
 /// ports before workerd binds them; a process outside organismd can still
-/// take one first, and supervision handles the Node's bind failure.
+/// take one first, and supervision handles the Instance's bind failure.
 fn bindable(port: u16) -> bool {
     TcpListener::bind(loopback(port)).is_ok()
 }
@@ -1871,13 +1875,13 @@ mod port_tests {
     }
 
     #[test]
-    fn a_node_keeps_its_slot_of_its_apps_block() {
+    fn an_instance_keeps_its_slot_of_its_apps_block() {
         let (supervisor, first) = supervisor();
         let block = first + BLOCK_PORTS;
         let apps = apps(&[("shop", block)]);
         for generation in [0, 1] {
             for placement in [Placement::Keep(block + 1), Placement::Stay(block + 3)] {
-                let port = public(supervisor.node_ports(&apps, "shop", generation, placement));
+                let port = public(supervisor.instance_ports(&apps, "shop", generation, placement));
                 assert_eq!(port, slot(block, generation));
             }
         }
@@ -1888,15 +1892,15 @@ mod port_tests {
         let (supervisor, first) = supervisor();
         let apps = apps(&[("shop", first), ("other", first + BLOCK_PORTS)]);
         let _squatter = TcpListener::bind(loopback(first + 3)).unwrap();
-        let port = public(supervisor.node_ports(&apps, "shop", 1, Placement::Keep(first)));
+        let port = public(supervisor.instance_ports(&apps, "shop", 1, Placement::Keep(first)));
         assert_eq!(port, slot(first + 2 * BLOCK_PORTS, 1));
         let error = supervisor
-            .node_ports(&apps, "shop", 1, Placement::Stay(first))
+            .instance_ports(&apps, "shop", 1, Placement::Stay(first))
             .unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
-                "public port {} or operator port {}, the Node's slot of the App's port block, is taken",
+                "public port {} or operator port {}, the Instance's slot of the App's port block, is taken",
                 first + 2,
                 first + 3
             )
@@ -1915,7 +1919,7 @@ mod port_tests {
             "{error}"
         );
         let error = supervisor
-            .node_ports(&apps, "shop", 0, Placement::Keep(first + 2 * BLOCK_PORTS))
+            .instance_ports(&apps, "shop", 0, Placement::Keep(first + 2 * BLOCK_PORTS))
             .unwrap_err();
         assert!(error.downcast_ref::<PortsExhausted>().is_some(), "{error}");
         let freed = apps.into_iter().filter(|(name, _)| name != "one").collect();

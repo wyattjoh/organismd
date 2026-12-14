@@ -78,15 +78,15 @@ pub struct Record {
     /// the new one.
     #[serde(default)]
     pub created: u64,
-    /// The generation of the App's Node, which names it
+    /// The generation of the App's Instance, which names it
     /// (`<app>.<generation>`) and its data directory. A Commit Roll advances
     /// it; a crash restart keeps it.
     pub generation: u64,
-    /// The loopback public port of the App's Node, so a restarted daemon
-    /// starts the Node on it again unless something else took it.
+    /// The loopback public port of the App's Instance, so a restarted daemon
+    /// starts the Instance on it again unless something else took it.
     pub port: u16,
     /// A tombstone: the App's delete began, so a restarted daemon finishes
-    /// it instead of starting the App's Nodes against a half-deleted Prefix.
+    /// it instead of starting the App's Instances against a half-deleted Prefix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleting: bool,
     /// The App's delete finished. The record stays, so no Registry object

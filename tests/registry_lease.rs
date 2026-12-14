@@ -15,7 +15,7 @@ use harness::{
 };
 use serde_json::{Value, json};
 
-const NODE_TIMEOUT: Duration = Duration::from_secs(30);
+const INSTANCE_TIMEOUT: Duration = Duration::from_secs(30);
 const LEASE_TTL: Duration = Duration::from_secs(6);
 /// organismd's clock-skew margin, a sixth of the TTL, which a daemon taking
 /// over waits past the expiry it reads.
@@ -28,14 +28,18 @@ fn short_lease() -> DaemonConfig {
     }
 }
 
-/// Waits until the App's only Node is running, returning its pid.
-fn running_node(daemon: &harness::Daemon, name: &str) -> u32 {
-    wait_until(&format!("App {name}'s Node to run"), NODE_TIMEOUT, || {
-        let (status, app) = daemon.request("GET", &format!("/apps/{name}"), None);
-        assert_eq!(status, 200, "get {name}: {app}\n{}", daemon.logs());
-        let node = &app["instances"][0];
-        (node["running"] == true).then(|| node["pid"].as_u64().unwrap() as u32)
-    })
+/// Waits until the App's only Instance is running, returning its pid.
+fn running_instance(daemon: &harness::Daemon, name: &str) -> u32 {
+    wait_until(
+        &format!("App {name}'s Instance to run"),
+        INSTANCE_TIMEOUT,
+        || {
+            let (status, app) = daemon.request("GET", &format!("/apps/{name}"), None);
+            assert_eq!(status, 200, "get {name}: {app}\n{}", daemon.logs());
+            let instance = &app["instances"][0];
+            (instance["running"] == true).then(|| instance["pid"].as_u64().unwrap() as u32)
+        },
+    )
 }
 
 /// Creates the App and commits a Worker, since an App has an Instance only
@@ -72,8 +76,8 @@ fn a_restarted_daemon_restores_every_app_from_the_registry() {
         .map(|app| app["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["blog", "shop"], "{}", second.logs());
-    assert!(process_alive(running_node(&second, "shop")));
-    assert!(process_alive(running_node(&second, "blog")));
+    assert!(process_alive(running_instance(&second, "shop")));
+    assert!(process_alive(running_instance(&second, "blog")));
 
     // Deleting an App marks its record deleted, so it stays gone; the
     // record itself stays, so the name's object never becomes absent again.
@@ -153,7 +157,7 @@ fn a_second_daemon_on_the_same_bucket_is_refused() {
     // The refused daemon touched nothing the first one runs.
     let (status, _) = first.request("GET", "/apps/shop", None);
     assert_eq!(status, 200);
-    assert!(process_alive(running_node(&first, "shop")));
+    assert!(process_alive(running_instance(&first, "shop")));
 }
 
 #[test]
@@ -162,15 +166,17 @@ fn a_crashed_daemons_lease_expires_and_another_daemon_takes_over() {
     let bucket = harness.bucket();
     let mut crashed = harness.daemon_with(&bucket, short_lease());
     deployed(&crashed, "shop");
-    let old_pid = running_node(&crashed, "shop");
+    let old_pid = running_instance(&crashed, "shop");
     crashed.kill();
-    // Its Nodes die with it where the kernel has a parent-death signal; macOS
-    // has none, so there the test ends the Node as that signal would.
+    // Its Instances die with it where the kernel has a parent-death signal; macOS
+    // has none, so there the test ends the Instance as that signal would.
     #[cfg(not(target_os = "linux"))]
     harness::signal(old_pid, libc::SIGKILL);
-    wait_until("the crashed daemon's Node to exit", NODE_TIMEOUT, || {
-        (!process_alive(old_pid)).then_some(())
-    });
+    wait_until(
+        "the crashed daemon's Instance to exit",
+        INSTANCE_TIMEOUT,
+        || (!process_alive(old_pid)).then_some(()),
+    );
 
     // Until the crashed daemon's lease runs out, no one may take over.
     let output = harness.daemon_refusal(&bucket, short_lease());
@@ -183,7 +189,7 @@ fn a_crashed_daemons_lease_expires_and_another_daemon_takes_over() {
 
     thread::sleep(LEASE_TTL + SKEW_MARGIN);
     let successor = harness.daemon_with(&bucket, short_lease());
-    let pid = running_node(&successor, "shop");
+    let pid = running_instance(&successor, "shop");
     assert_ne!(pid, old_pid);
     assert!(process_alive(pid));
 }
@@ -198,12 +204,12 @@ fn a_daemon_that_loses_its_lease_kills_every_node_and_stops() {
     }
     first.stop();
 
-    // Every App's Node restored from the Registry, not only one created
+    // Every App's Instance restored from the Registry, not only one created
     // through this daemon.
     let mut daemon = harness.daemon_with(&bucket, short_lease());
     let pids: Vec<u32> = ["shop", "blog"]
         .into_iter()
-        .map(|name| running_node(&daemon, name))
+        .map(|name| running_instance(&daemon, name))
         .collect();
 
     // Another daemon's write replaces the lease, so the next renewal fails
@@ -213,15 +219,15 @@ fn a_daemon_that_loses_its_lease_kills_every_node_and_stops() {
         r#"{"holder":"another daemon","expiresAt":99999999999999}"#,
     );
 
-    // Well within the TTL, and far shorter than a Node's drain grace.
+    // Well within the TTL, and far shorter than an Instance's drain grace.
     let status = daemon.wait(LEASE_TTL);
     assert!(!status.success());
     for pid in pids {
-        assert!(!process_alive(pid), "Node {pid} survived");
+        assert!(!process_alive(pid), "Instance {pid} survived");
     }
     let logs = daemon.logs();
     assert!(logs.contains("lost the Bucket lease"), "{logs}");
-    assert!(!logs.contains("stopping every Node"), "{logs}");
+    assert!(!logs.contains("stopping every Instance"), "{logs}");
 }
 
 #[test]
@@ -356,7 +362,7 @@ fn stale_listing_after_a_delete_fails_instead_of_looping_or_finishing() {
     // The first ListObjectsV2 request for this exact bucket and case-sensitive
     // Prefix reads the real key. Replace the next listing, after its deletion,
     // with that now-stale key. Pinning the path and query avoids consuming an
-    // unrelated ListObjectsV2 request (for example, a Node's subprefix).
+    // unrelated ListObjectsV2 request (for example, an Instance's subprefix).
     let stale_listing = format!("/{}?list-type=2&prefix=shop%2F HTTP/1.1", bucket.name);
     proxy.reply_after_matching(&stale_listing, 1, stale_page);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
@@ -491,7 +497,7 @@ fn a_failed_cleanup_retries_without_another_delete() {
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["deleting"], true);
-    wait_until("another failed automatic cleanup", NODE_TIMEOUT, || {
+    wait_until("another failed automatic cleanup", INSTANCE_TIMEOUT, || {
         (daemon
             .logs()
             .matches("could not finish deleting App shop")
@@ -503,7 +509,7 @@ fn a_failed_cleanup_retries_without_another_delete() {
     proxy.refuse_matching(None);
     wait_until(
         "automatic cleanup after storage recovers",
-        NODE_TIMEOUT,
+        INSTANCE_TIMEOUT,
         || (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(()),
     );
     assert!(bucket.keys("shop").is_empty());
@@ -561,12 +567,12 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
         }
         app
     };
-    let first_at = wait_until("first scheduled retry", NODE_TIMEOUT, || {
+    let first_at = wait_until("first scheduled retry", INSTANCE_TIMEOUT, || {
         observe(&daemon)["nextCleanupRetry"].as_u64()
     });
     let second = wait_until(
         "updated cleanup retry after another failure",
-        NODE_TIMEOUT,
+        INSTANCE_TIMEOUT,
         || {
             let app = observe(&daemon);
             (app["nextCleanupRetry"]
@@ -576,7 +582,7 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
         },
     );
     let second_at = second["nextCleanupRetry"].as_u64().unwrap();
-    wait_until("third cleanup failure", NODE_TIMEOUT, || {
+    wait_until("third cleanup failure", INSTANCE_TIMEOUT, || {
         let app = observe(&daemon);
         (app["nextCleanupRetry"]
             .as_u64()
@@ -630,11 +636,11 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
 
     assert!(daemon.stop().success());
     let restarted = harness.daemon_with(&bucket, config());
-    wait_until("restored cleanup retry", NODE_TIMEOUT, || {
+    wait_until("restored cleanup retry", INSTANCE_TIMEOUT, || {
         observe(&restarted)["nextCleanupRetry"].as_u64()
     });
     proxy.refuse_matching(None);
-    wait_until("restored cleanup completes", NODE_TIMEOUT, || {
+    wait_until("restored cleanup completes", INSTANCE_TIMEOUT, || {
         (restarted.request("GET", "/apps/shop", None).0 == 404).then_some(())
     });
     let (_, status) = restarted.request("GET", "/status", None);
@@ -672,9 +678,11 @@ fn disconnecting_after_a_durable_tombstone_does_not_strand_cleanup() {
         "DELETE /apps/shop HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     )
     .unwrap();
-    wait_until("cleanup after the durable tombstone", NODE_TIMEOUT, || {
-        proxy.holding().then_some(())
-    });
+    wait_until(
+        "cleanup after the durable tombstone",
+        INSTANCE_TIMEOUT,
+        || proxy.holding().then_some(()),
+    );
     let record: Value =
         serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
     assert_eq!(record["deleting"], true, "{record}");
@@ -683,7 +691,7 @@ fn disconnecting_after_a_durable_tombstone_does_not_strand_cleanup() {
     // operation must release Active and schedule a retry without a client.
     proxy.refuse_matching(Some("list-type=2"));
     proxy.release_held();
-    wait_until("cleanup failure after disconnect", NODE_TIMEOUT, || {
+    wait_until("cleanup failure after disconnect", INSTANCE_TIMEOUT, || {
         daemon
             .logs()
             .contains("could not finish deleting App shop")
@@ -691,7 +699,7 @@ fn disconnecting_after_a_durable_tombstone_does_not_strand_cleanup() {
     });
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
     proxy.refuse_matching(None);
-    wait_until("cleanup without another DELETE", NODE_TIMEOUT, || {
+    wait_until("cleanup without another DELETE", INSTANCE_TIMEOUT, || {
         (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
     });
     assert!(bucket.keys("shop").is_empty());
@@ -715,7 +723,7 @@ fn a_manual_failure_supersedes_an_older_retry_timer() {
     // Fault only the App Prefix listing; other listings are not the retry.
     proxy.refuse_matching(Some("?list-type=2&prefix=shop%2F HTTP/1.1"));
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
-    wait_until("first automatic failure", NODE_TIMEOUT, || {
+    wait_until("first automatic failure", INSTANCE_TIMEOUT, || {
         (daemon
             .logs()
             .matches("could not finish deleting App shop")
@@ -736,13 +744,13 @@ fn a_manual_failure_supersedes_an_older_retry_timer() {
         "the superseded timer started cleanup early"
     );
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
-    wait_until("the manual failure's own retry", NODE_TIMEOUT, || {
+    wait_until("the manual failure's own retry", INSTANCE_TIMEOUT, || {
         proxy.holding().then_some(())
     });
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 409, "{response}");
     proxy.release_held();
-    wait_until("automatic cleanup finishes", NODE_TIMEOUT, || {
+    wait_until("automatic cleanup finishes", INSTANCE_TIMEOUT, || {
         (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
     });
     assert_deleted(&bucket, "shop");
@@ -762,17 +770,19 @@ fn a_manual_delete_cannot_overlap_a_held_automatic_retry_or_delete_its_replaceme
     );
     daemon.create_app("shop");
     bucket.put("shop/old", "old data");
-    // Exclude concurrent Node listings of shop/cells/ and other subprefixes.
+    // Exclude concurrent Instance listings of shop/cells/ and other subprefixes.
     proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
-    wait_until("automatic retry listing the Prefix", NODE_TIMEOUT, || {
-        proxy.holding().then_some(())
-    });
+    wait_until(
+        "automatic retry listing the Prefix",
+        INSTANCE_TIMEOUT,
+        || proxy.holding().then_some(()),
+    );
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 409, "{response}");
     proxy.release_held();
-    wait_until("automatic retry finishes", NODE_TIMEOUT, || {
+    wait_until("automatic retry finishes", INSTANCE_TIMEOUT, || {
         (daemon.request("GET", "/apps/shop", None).0 == 404).then_some(())
     });
     assert_deleted(&bucket, "shop");
@@ -796,18 +806,20 @@ fn a_held_cleanup_retry_stops_with_organismd_and_restart_resumes_it() {
     let mut daemon = harness.daemon_with(&bucket, config());
     daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
-    // Fault only the App Prefix listing; the Node may list its subprefixes.
+    // Fault only the App Prefix listing; the Instance may list its subprefixes.
     proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
-    wait_until("held cleanup retry before shutdown", NODE_TIMEOUT, || {
-        proxy.holding().then_some(())
-    });
+    wait_until(
+        "held cleanup retry before shutdown",
+        INSTANCE_TIMEOUT,
+        || proxy.holding().then_some(()),
+    );
     daemon.stop();
     proxy.forward_held();
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
     let restarted = harness.daemon_with(&bucket, config());
-    wait_until("restored tombstone cleanup", NODE_TIMEOUT, || {
+    wait_until("restored tombstone cleanup", INSTANCE_TIMEOUT, || {
         (restarted.request("GET", "/apps/shop", None).0 == 404).then_some(())
     });
     assert_deleted(&bucket, "shop");
@@ -828,11 +840,11 @@ fn a_held_cleanup_retry_stops_on_bucket_lease_loss() {
     );
     daemon.create_app("shop");
     bucket.put("shop/leftover", "intact");
-    // Fault only the App Prefix listing; the Node may list its subprefixes.
+    // Fault only the App Prefix listing; the Instance may list its subprefixes.
     proxy.refuse_first_matching("?list-type=2&prefix=shop%2F HTTP/1.1");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.hold_matching("list-type=2");
-    wait_until("held cleanup retry", NODE_TIMEOUT, || {
+    wait_until("held cleanup retry", INSTANCE_TIMEOUT, || {
         proxy.holding().then_some(())
     });
     bucket.put(
@@ -842,9 +854,11 @@ fn a_held_cleanup_retry_stops_on_bucket_lease_loss() {
     assert!(!daemon.wait(LEASE_TTL).success());
     let answered = proxy.forwarded_answers();
     proxy.forward_held();
-    wait_until("the forwarded listing to be answered", NODE_TIMEOUT, || {
-        (proxy.forwarded_answers() > answered).then_some(())
-    });
+    wait_until(
+        "the forwarded listing to be answered",
+        INSTANCE_TIMEOUT,
+        || (proxy.forwarded_answers() > answered).then_some(()),
+    );
     assert_eq!(bucket.get("shop/leftover").as_deref(), Some("intact"));
     let record: Value =
         serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
@@ -873,7 +887,7 @@ fn a_restarted_daemon_finishes_an_interrupted_delete() {
     assert_eq!(status, 404, "{}", second.logs());
     assert!(bucket.keys("shop").is_empty());
     assert_deleted(&bucket, "shop");
-    assert!(process_alive(running_node(&second, "blog")));
+    assert!(process_alive(running_instance(&second, "blog")));
 }
 
 /// A failed cleanup must keep its durable tombstone, including after restore.
@@ -886,7 +900,7 @@ fn assert_pending_delete(daemon: &Daemon, bucket: &TestBucket, artifact: &str) {
             .as_array()
             .unwrap()
             .iter()
-            .all(|node| node["running"] == false)
+            .all(|instance| instance["running"] == false)
     );
     let record: Value =
         serde_json::from_str(&bucket.get("_organism/apps/shop.json").unwrap()).unwrap();
@@ -946,7 +960,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
     proxy.hold_matching("_organism/secrets/shop");
     thread::scope(|scope| {
         let deleting = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
-        wait_until("secret cleanup to start", NODE_TIMEOUT, || {
+        wait_until("secret cleanup to start", INSTANCE_TIMEOUT, || {
             proxy.holding().then_some(())
         });
         assert!(bucket.keys("shop").is_empty());
@@ -967,7 +981,7 @@ fn failed_cleanup_stays_delete_only_during_retry_and_across_restart() {
     let daemon = harness.daemon_with(&bucket, config());
     // Restore tries cleanup while the storage fault remains. Its API must
     // never serve the tombstone as a live App, even before retry.
-    wait_until("failed restored cleanup", NODE_TIMEOUT, || {
+    wait_until("failed restored cleanup", INSTANCE_TIMEOUT, || {
         daemon
             .logs()
             .contains("could not finish deleting App shop")
@@ -1055,7 +1069,7 @@ fn a_committed_tombstone_with_a_lost_response_cannot_be_repaired_live() {
     proxy.hold_first_response_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
     thread::scope(|scope| {
         let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
-        wait_until("the committed tombstone response", NODE_TIMEOUT, || {
+        wait_until("the committed tombstone response", INSTANCE_TIMEOUT, || {
             proxy.holding_response().then_some(())
         });
         let record: Value =
@@ -1103,7 +1117,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
     proxy.hold_first_response_matching(&format!("PUT /{}/_organism/apps/shop.json", bucket.name));
     thread::scope(|scope| {
         let delete = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
-        wait_until("the tombstone response", NODE_TIMEOUT, || {
+        wait_until("the tombstone response", INSTANCE_TIMEOUT, || {
             proxy.holding_response().then_some(())
         });
         let record: Value =
@@ -1128,7 +1142,7 @@ fn a_committed_tombstone_with_a_lost_response_and_failed_repair_stays_delete_onl
             .as_array()
             .unwrap()
             .iter()
-            .all(|node| node["running"] == false),
+            .all(|instance| instance["running"] == false),
         "{app}"
     );
     // Without storage, retry cannot prove a tombstone and cannot destroy
@@ -1167,13 +1181,13 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
         },
     );
     deployed(&daemon, "shop");
-    running_node(&daemon, "shop");
+    running_instance(&daemon, "shop");
     bucket.put("shop/data", "kept");
     let record = bucket
         .get("_organism/apps/shop.json")
         .expect("shop's record");
     let mut keys = bucket.keys("shop");
-    // workerd may write a probe range while the Node starts, independently of
+    // workerd may write a probe range while the Instance starts, independently of
     // App deletion. Compare the App's keys, not those transient probe keys.
     keys.retain(|key| !key.starts_with("shop/probe/"));
     keys.sort();
@@ -1198,7 +1212,7 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
             .contains("still being deleted")
             .then_some(())
     });
-    daemon.wait_for_log("killing every Node", LEASE_TTL * 2);
+    daemon.wait_for_log("killing every Instance", LEASE_TTL * 2);
 
     // Once the bucket answers again, nothing organismd started before the
     // fence may land.

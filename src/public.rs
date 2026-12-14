@@ -1,18 +1,18 @@
 //! organismd's public endpoint: a Cloudflare Tunnel (`cloudflared`) that
 //! forwards the Organism's public hostnames to Pingap on loopback, which
-//! routes each by its `Host` to the App's Node. organismd runs both as
+//! routes each by its `Host` to the App's Instance. organismd runs both as
 //! children, like `tailscaled` (ADR 0009), started after the Bucket lease is
-//! taken, killed with every Node on a fence and stopped after the Nodes
+//! taken, killed with every Instance on a fence and stopped after the Instances
 //! drain, so the operator installs nothing else.
 //!
 //! Every live App with a `public` setting gets one route, kept as Pingap's
 //! own config files under `<dataDir>/public/pingap`, which Pingap reloads on
-//! its own. A route proxies straight to the App's Node on its loopback
-//! public port; when the Node's port changes, as on a Roll, only its route
-//! follows it, and [`Public::unserved`] lets the Roll stop the old Node only
+//! its own. A route proxies straight to the App's Instance on its loopback
+//! public port; when the Instance's port changes, as on a Roll, only its route
+//! follows it, and [`Public::unserved`] lets the Roll stop the old Instance only
 //! once Pingap has taken up the new port. An App whose delete is running
-//! keeps its route while its Node drains, so the requests it accepted reach
-//! their clients, and loses it only once the Node has stopped
+//! keeps its route while its Instance drains, so the requests it accepted reach
+//! their clients, and loses it only once the Instance has stopped
 //! ([`Public::remove_route`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +38,7 @@ use crate::supervisor::backoff::Backoff;
 mod pingap;
 
 /// How long Pingap may take to pick up a changed route: its config watch
-/// and reload, with a margin. A Roll waits this long before the old Node
+/// and reload, with a margin. A Roll waits this long before the old Instance
 /// stops; a delete, before it answers.
 const RELOAD_GRACE: Duration = pingap::RELOAD_GRACE;
 /// How long a stopping child may take to exit before it is killed.
@@ -52,18 +52,18 @@ pub struct Route {
     /// The App's public hostnames: its effective own, or each its Workers
     /// take.
     pub hostnames: Vec<String>,
-    /// The public port of the App's Node, which Pingap proxies to on
+    /// The public port of the App's Instance, which Pingap proxies to on
     /// loopback.
     pub port: u16,
     /// The App is being deleted: its route is no longer added, but one
-    /// Pingap already has stays, so the Node finishes the requests it
+    /// Pingap already has stays, so the Instance finishes the requests it
     /// accepted and their clients receive them, until
     /// [`Public::remove_route`] drops it.
     pub draining: bool,
 }
 
 /// The routes by App name: every live App with a public hostname, and the
-/// Apps whose deletes are running, whose Nodes drain.
+/// Apps whose deletes are running, whose Instances drain.
 pub type Routes = BTreeMap<String, Route>;
 
 /// The public endpoint as status reports it.
@@ -293,7 +293,7 @@ impl Public {
         }
     }
 
-    /// Drops the route of `app`, which is no longer live and whose Node has
+    /// Drops the route of `app`, which is no longer live and whose Instance has
     /// stopped, and waits out Pingap's reload: what a deleted App's cleanup
     /// does. A route that is already gone counts as removed.
     pub async fn remove_route(&self, app: &str) -> anyhow::Result<()> {
@@ -313,9 +313,9 @@ impl Public {
     }
 
     /// Stops Pingap and `cloudflared` gracefully and waits for them to exit.
-    /// Call it once the Nodes have stopped: until then every route stays in
+    /// Call it once the Instances have stopped: until then every route stays in
     /// place, so the Apps' clients receive the responses to the requests the
-    /// Nodes finish while workerd turns new ones away with a 503. The route
+    /// Instances finish while workerd turns new ones away with a 503. The route
     /// files stay, so a restarted organismd serves them again at once.
     pub async fn stop(&self) {
         println!("organismd: stopping the public endpoint");
@@ -468,7 +468,7 @@ impl Public {
     /// Writes the routes whenever they change, after the first set arrives.
     /// A written port counts as served at once, and an old one stops
     /// counting only once Pingap's reload grace has passed with no newer
-    /// write, so a Roll never stops a Node Pingap may still proxy to. A
+    /// write, so a Roll never stops an Instance Pingap may still proxy to. A
     /// failed write is retried.
     async fn keep_routes(self: Arc<Self>) {
         let mut routes = self.routes.subscribe();

@@ -1,5 +1,5 @@
-//! An App's live Node output, `GET /apps/{name}/logs`, exercised through TCP
-//! against a real Node.
+//! An App's live Instance output, `GET /apps/{name}/logs`, exercised through TCP
+//! against a real Instance.
 
 mod harness;
 
@@ -36,7 +36,7 @@ fn mint(daemon: &Daemon, body: Value) -> String {
     minted["token"].as_str().unwrap().to_string()
 }
 
-/// Asks the App's Node for `path`, which the Worker logs.
+/// Asks the App's Instance for `path`, which the Worker logs.
 fn visit(daemon: &Daemon, path: &str) {
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     let address = format!("127.0.0.1:{}", app["port"]);

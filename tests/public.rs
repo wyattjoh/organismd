@@ -105,7 +105,7 @@ fn each_worker_takes_public_hostnames_no_other_app_holds() {
         daemon.request("POST", "/apps/shop/commit", Some(request))
     };
 
-    // Each Worker's hostnames route to the App's Node.
+    // Each Worker's hostnames route to the App's Instance.
     let (status, body) = commit(json!([
         member(&api, "api", &["api.apps.example.net"]),
         member(&web, "web", &["Web.Example.com.", "www.example.com"]),
@@ -281,7 +281,7 @@ fn pingap_routes_each_public_app_to_its_node() {
     daemon.create_app("private");
     routed(&daemon, &[("shop.example.com", port(&shop))]);
 
-    // A changed hostname moves the route; a Roll moves it to the new Node.
+    // A changed hostname moves the route; a Roll moves it to the new Instance.
     publish(&daemon, "shop", &["store.example.com"]);
     let (_, shop) = daemon.request("GET", "/apps/shop", None);
     routed(&daemon, &[("store.example.com", port(&shop))]);

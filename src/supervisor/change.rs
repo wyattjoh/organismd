@@ -12,10 +12,10 @@ use crate::state::{self, Claim};
 
 impl Supervisor {
     /// Applies `patch` to the App: refused when it no longer fits the host
-    /// budget, then written to the Registry, at once when the App's Node
-    /// can keep running, or else by the Roll that brings it a Node with the
-    /// new config, once that Node serves. A Roll that fails leaves the App,
-    /// its Registry record and its Node as they were. Other Apps' Nodes keep
+    /// budget, then written to the Registry, at once when the App's Instance
+    /// can keep running, or else by the Roll that brings it an Instance with the
+    /// new config, once that Instance serves. A Roll that fails leaves the App,
+    /// its Registry record and its Instance as they were. Other Apps' Instances keep
     /// their share until they next start. A change that presents a Stack
     /// lease is refused, before anything is written, unless the lease is
     /// live and its stack and stage manage the App, and its Registry write
@@ -94,16 +94,16 @@ impl Supervisor {
         // on credentials about to be replaced.
         let _roll = lock.lock().await;
         self.refuse_while_closing()?;
-        let node = self.live_entry(name, |entry| {
+        let instance = self.live_entry(name, |entry| {
             check_incarnation(name, created, entry.created)?;
-            Ok::<_, Error>(entry.workerd.clone().filter(|node| node.running()))
+            Ok::<_, Error>(entry.workerd.clone().filter(|instance| instance.running()))
         })??;
         let credentials = self.storage.credentials();
         let old = credentials.rotate(name, created).await.map_err(|error| {
             Error::Internal(error.context(format!("rotate App {name}'s storage credentials")))
         })?;
-        if let Some(node) = node
-            && let Err(error) = self.swap_credentials(name, &node, &old).await
+        if let Some(instance) = instance
+            && let Err(error) = self.swap_credentials(name, &instance, &old).await
         {
             if let Err(restore) = credentials.restore(name, created, &old).await {
                 eprintln!(
@@ -123,17 +123,17 @@ impl Supervisor {
         Ok(self.with_service(view))
     }
 
-    /// Replaces `node`'s credentials file by rename with the App's current
+    /// Replaces `instance`'s credentials file by rename with the App's current
     /// credentials and confirms the Instance is still alive and ready on
     /// them; on failure puts `old` back in the file.
     async fn swap_credentials(
         &self,
         name: &str,
-        node: &Arc<super::workerd_instance::WorkerdInstance>,
+        instance: &Arc<super::workerd_instance::WorkerdInstance>,
         old: &crate::config::Credentials,
     ) -> anyhow::Result<()> {
         let new = self.app_credentials(name)?;
-        let file = &node.credentials;
+        let file = &instance.credentials;
         let put = |credentials: &crate::config::Credentials| {
             file.rotate(
                 &credentials.access_key_id,
@@ -145,10 +145,10 @@ impl Supervisor {
         let confirmed = async {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                if !node.running() {
+                if !instance.running() {
                     anyhow::bail!("the Instance exited after its credentials were replaced");
                 }
-                if node.answers_ready().await {
+                if instance.answers_ready().await {
                     return Ok(());
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -172,9 +172,9 @@ impl Supervisor {
     }
 
     /// Records the change to incarnation `created` of the App, unless its
-    /// Node has to be Rolled to run it: then returns the changed App,
+    /// Instance has to be Rolled to run it: then returns the changed App,
     /// unrecorded, for the Roll. A share of the host that only grew because
-    /// other Apps changed waits for the Node's next start; an explicit
+    /// other Apps changed waits for the Instance's next start; an explicit
     /// limit, and any limit this change sets, rolls out whichever way it
     /// moved.
     async fn record_change(
@@ -206,7 +206,7 @@ impl Supervisor {
             let apps = self.apps.lock().unwrap();
             let entry = live_in(&apps, name)?;
             match (takeover, &claim) {
-                // It changes nothing the Node runs, so it never Rolls.
+                // It changes nothing the Instance runs, so it never Rolls.
                 (Some(owner), Some(claim)) => {
                     // A takeover can't carry `env`, so it keeps whatever
                     // key organism refuses the App's record holds.

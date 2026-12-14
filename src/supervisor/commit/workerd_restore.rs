@@ -20,13 +20,13 @@ impl Supervisor {
         // The boot caller races the Bucket fence. Never drop a start in the
         // middle of launching a child or settling its Registry write.
         tokio::spawn(async move {
-            let node = supervisor
+            let instance = supervisor
                 .try_restore_workerd(&name, created, 0, None)
                 .await;
-            if node.is_some() {
+            if instance.is_some() {
                 println!("organismd: restored App {name}");
             }
-            supervisor.supervise_workerd(name, created, node);
+            supervisor.supervise_workerd(name, created, instance);
         })
         .await
         .expect("workerd restore task panicked");
@@ -38,7 +38,7 @@ impl Supervisor {
         self: &Arc<Self>,
         name: String,
         created: u64,
-        mut node: Option<Arc<WorkerdInstance>>,
+        mut instance: Option<Arc<WorkerdInstance>>,
     ) {
         let closing = self.cleanup_stop.clone();
         let fence = self.bucket.fence().clone();
@@ -46,21 +46,21 @@ impl Supervisor {
         tokio::spawn(async move {
             let mut backoff = Backoff::default();
             loop {
-                let (uptime, restarts) = if let Some(node) = &node {
+                let (uptime, restarts) = if let Some(instance) = &instance {
                     tokio::select! {
                         _ = closing.cancelled() => return,
                         _ = fence.cancelled() => return,
-                        _ = node.retired.cancelled() => return,
-                        _ = node.exited() => {},
+                        _ = instance.retired.cancelled() => return,
+                        _ = instance.exited() => {},
                     }
-                    (node.uptime(), node.restarts.saturating_add(1))
+                    (instance.uptime(), instance.restarts.saturating_add(1))
                 } else {
                     (Duration::ZERO, 0)
                 };
                 let mut delay = backoff.delay(uptime);
                 loop {
-                    if let Some(node) = &node {
-                        node.backing_off(delay);
+                    if let Some(instance) = &instance {
+                        instance.backing_off(delay);
                         if let Some(supervisor) = weak.upgrade() {
                             supervisor.changed.notify_one();
                         }
@@ -73,20 +73,20 @@ impl Supervisor {
                     let Some(supervisor) = weak.upgrade() else {
                         return;
                     };
-                    if node
+                    if instance
                         .as_ref()
-                        .is_some_and(|node| node.retired.is_cancelled())
+                        .is_some_and(|instance| instance.retired.is_cancelled())
                         || supervisor.workerd_restore_lock(&name, created).is_none()
                     {
                         return;
                     }
                     // Do not let cancellation drop an admitted candidate.
                     if let Some(replacement) = supervisor
-                        .try_restore_workerd(&name, created, restarts, node.as_deref())
+                        .try_restore_workerd(&name, created, restarts, instance.as_deref())
                         .await
                     {
                         println!("organismd: restarted App {name}");
-                        node = Some(replacement);
+                        instance = Some(replacement);
                         break;
                     }
                     delay = backoff.delay(Duration::ZERO);
@@ -106,7 +106,7 @@ impl Supervisor {
             // An Active DELETE can be refused; serialize with it rather
             // than leaving its still-live App permanently down.
             && matches!(entry.deletion, Deletion::Live | Deletion::Active)
-            && !entry.workerd.as_ref().is_some_and(|node| node.running()))
+            && !entry.workerd.as_ref().is_some_and(|instance| instance.running()))
         .then(|| entry.roll_lock.clone())
     }
 
@@ -124,7 +124,7 @@ impl Supervisor {
             _ = self.bucket.fence().cancelled() => return None,
             lock = lock.lock() => lock,
         };
-        if previous.is_some_and(|node| node.retired.is_cancelled())
+        if previous.is_some_and(|instance| instance.retired.is_cancelled())
             || self.workerd_restore_lock(name, created).is_none()
         {
             return None;
@@ -144,7 +144,7 @@ impl Supervisor {
             );
         }
         match self.start_committed_workerd(name, created, restarts).await {
-            Ok(node) => Some(node),
+            Ok(instance) => Some(instance),
             Err(error) => {
                 let message = error.message();
                 let _ = self.live_entry(name, |entry| {
@@ -196,7 +196,7 @@ impl Supervisor {
                 &secrets,
             )
             .await?;
-        let node = Arc::new(self.own_workerd(
+        let instance = Arc::new(self.own_workerd(
             candidate.instance,
             candidate.port,
             candidate.ceiling_mb,
@@ -212,7 +212,7 @@ impl Supervisor {
         };
         let settled = async {
             self.live_entry(name, |_| self.refuse_while_closing())??;
-            if !node.running() {
+            if !instance.running() {
                 return Err(Error::Conflict(format!("App {name}'s workerd candidate exited during restore")));
             }
             if record.version != fallback.version {
@@ -224,7 +224,7 @@ impl Supervisor {
             }
             if record.version != fallback.version || record.port != fallback.port || record.sqlite_class_keys != fallback.sqlite_class_keys {
                 self.write_record_while(&record, None, fallback.clone(), async {
-                    node.exited().await;
+                    instance.exited().await;
                     Error::Conflict(format!("App {name}'s workerd candidate exited during restore"))
                 }).await?;
             }
@@ -232,7 +232,7 @@ impl Supervisor {
         }
         .await;
         if let Err(error) = settled {
-            node.stop().await;
+            instance.stop().await;
             return Err(error);
         }
         let installed = {
@@ -243,11 +243,11 @@ impl Supervisor {
             entry.port = record.port;
             entry.version = record.version;
             entry.sqlite_class_keys = record.sqlite_class_keys;
-            self.install_workerd(entry, &node)
+            self.install_workerd(entry, &instance)
         };
         self.changed.notify_one();
         if !installed {
-            node.stop().await;
+            instance.stop().await;
             return Err(Error::Conflict(format!(
                 "App {name}'s restored Instance could not be published"
             )));
@@ -259,6 +259,6 @@ impl Supervisor {
             );
         }
         self.publish_services();
-        Ok(node)
+        Ok(instance)
     }
 }
