@@ -73,15 +73,14 @@ pub async fn run(config_path: &Path) -> anyhow::Result<()> {
             "organismd: sandbox.mode is \"none\": Instances run unconfined, with organismd's uid and everything it can reach"
         ),
     }
-    match (&cgroup_parent, config.limits.mode) {
-        (Some(parent), LimitsMode::Cgroup) => println!(
+    match &cgroup_parent {
+        Some(parent) => println!(
             "organismd: Instance memory limits use delegated cgroup v2 subtree {}",
             parent.display()
         ),
-        (None, LimitsMode::None) => eprintln!(
+        None => eprintln!(
             "organismd: limits.mode is \"none\": Instances run without cgroup memory ceilings"
         ),
-        _ => unreachable!(),
     }
     let credentials = Credentials::from_env()?;
     let sealer = config

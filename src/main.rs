@@ -1,7 +1,6 @@
 mod access;
 mod api;
 mod app;
-#[allow(dead_code)]
 mod app_config;
 mod artifact;
 mod bucket;

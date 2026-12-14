@@ -1018,7 +1018,7 @@ fn write_app_bundled_services(
         at += 3;
     }
     if plan.has_d1 {
-        add_app_bundled_worker_service(
+        add_bundled_worker_service(
             services,
             at,
             D1_SERVICE,
@@ -1052,7 +1052,7 @@ fn write_app_bundled_services(
             .iter()
             .map(|(script, _)| *script)
             .collect::<BTreeSet<_>>();
-        add_app_bundled_worker_service(
+        add_bundled_worker_service(
             services,
             at,
             QUEUES_SERVICE,
@@ -1091,7 +1091,7 @@ fn write_app_bundled_services(
         at += 2;
     }
     if !plan.workflows.is_empty() {
-        add_app_bundled_worker_service(
+        add_bundled_worker_service(
             services,
             at,
             WORKFLOWS_SERVICE,
@@ -1129,7 +1129,7 @@ fn write_app_bundled_services(
     }
     if !plan.crons.is_empty() {
         let target_workers = plan.crons.keys().collect::<Vec<_>>();
-        add_app_bundled_worker_service(
+        add_bundled_worker_service(
             services,
             at,
             CRON_SERVICE,
@@ -1167,9 +1167,7 @@ fn write_app_bundled_services(
             "cron",
             redact_secrets,
         );
-        at += 2;
     }
-    let _ = at;
     Ok(())
 }
 
@@ -1210,166 +1208,8 @@ fn queue_consumers_for_plan(consumers: &[(&str, &Value)]) -> Result<Value, Strin
     Ok(Value::Object(result))
 }
 
-#[allow(dead_code)]
-fn write_bundled_services(
-    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
-    mut at: usize,
-    worker: &WorkerInput<'_>,
-    storage_root: &Path,
-) -> Result<usize, String> {
-    let config = &worker.artifact.config;
-    let root = storage_root.join(worker.script);
-    if !array(config.get("d1_databases"), "d1_databases")?.is_empty() {
-        let name = format!("{}-d1", worker.script);
-        add_bundled_worker_service(
-            services,
-            at,
-            &name,
-            "d1",
-            Some("D1Database"),
-            crate::app_config::BUNDLED_D1_KEY,
-            1,
-        );
-        add_bundled_disk_service(
-            services,
-            at + 1,
-            format!("{name}-storage"),
-            &root.join("d1"),
-        );
-        let bindings = services
-            .reborrow()
-            .get(at as u32)
-            .init_worker()
-            .get_bindings()
-            .map_err(|error| error.to_string())?;
-        bindings.get(0).set_name("DATABASE");
-        at += 2;
-    }
-    let queues = config.get("queues");
-    let producers = array(queues.and_then(|v| v.get("producers")), "queues.producers")?;
-    let consumers = array(queues.and_then(|v| v.get("consumers")), "queues.consumers")?;
-    if !producers.is_empty() || !consumers.is_empty() {
-        let name = format!("{}-queues", worker.script);
-        add_bundled_worker_service(
-            services,
-            at,
-            &name,
-            "queues",
-            Some("QueueShard"),
-            crate::app_config::BUNDLED_QUEUES_KEY,
-            2 + usize::from(!consumers.is_empty()),
-        );
-        add_bundled_disk_service(
-            services,
-            at + 1,
-            format!("{name}-storage"),
-            &root.join("queues"),
-        );
-        let mut bindings = services
-            .reborrow()
-            .get(at as u32)
-            .init_worker()
-            .get_bindings()
-            .map_err(|error| error.to_string())?;
-        bindings.reborrow().get(0).set_name("SHARD");
-        let mut consumer_binding = bindings.reborrow().get(1);
-        consumer_binding.set_name("CONSUMERS");
-        let consumers_config = queue_consumers(consumers)?;
-        consumer_binding.set_json(consumers_config.to_string());
-        if !consumers.is_empty() {
-            let mut target_binding = bindings.get(2);
-            target_binding.set_name("worker");
-            target_binding.init_service().set_name(worker.script);
-        }
-        at += 2;
-    }
-    let workflows = array(config.get("workflows"), "workflows")?;
-    if !workflows.is_empty() {
-        let name = format!("{}-workflows", worker.script);
-        add_bundled_worker_service(
-            services,
-            at,
-            &name,
-            "workflows",
-            None,
-            "",
-            workflows.len() + 1,
-        );
-        add_bundled_disk_service(
-            services,
-            at + 1,
-            format!("{name}-storage"),
-            &root.join("workflows"),
-        );
-        let mut bindings = services
-            .reborrow()
-            .get(at as u32)
-            .init_worker()
-            .get_bindings()
-            .map_err(|error| error.to_string())?;
-        for (index, item) in workflows.iter().enumerate() {
-            let workflow = item
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "workflows[].name must be a string".to_string())?;
-            let mut binding = bindings.reborrow().get(index as u32);
-            binding.set_name(format!("workflow:{workflow}"));
-            let mut namespace = binding.init_durable_object_namespace();
-            namespace.set_class_name(crate::app_config::workflow_unique_key(workflow));
-            namespace.set_service_name(worker.script);
-        }
-        let mut definition = bindings.get(workflows.len() as u32);
-        definition.set_name("WORKFLOWS");
-        definition.set_json(workflow_settings(workflows)?.to_string());
-        at += 2;
-    }
-    let crons = array(
-        config.get("triggers").and_then(|v| v.get("crons")),
-        "triggers.crons",
-    )?;
-    if !crons.is_empty() {
-        if matches!(worker.script, "SCHEDULE" | "CRONS") {
-            return Err(format!(
-                "A Worker named {} cannot have triggers.crons.",
-                worker.script
-            ));
-        }
-        let name = format!("{}-cron", worker.script);
-        add_bundled_worker_service(
-            services,
-            at,
-            &name,
-            "cron",
-            Some("Schedule"),
-            crate::app_config::BUNDLED_CRON_KEY,
-            3,
-        );
-        add_bundled_disk_service(
-            services,
-            at + 1,
-            format!("{name}-storage"),
-            &root.join("cron"),
-        );
-        let mut bindings = services
-            .reborrow()
-            .get(at as u32)
-            .init_worker()
-            .get_bindings()
-            .map_err(|error| error.to_string())?;
-        bindings.reborrow().get(0).set_name("SCHEDULE");
-        let mut cron_list = bindings.reborrow().get(1);
-        cron_list.set_name("CRONS");
-        cron_list.set_json(serde_json::json!({worker.script:crons}).to_string());
-        let mut target = bindings.get(2);
-        target.set_name(worker.script);
-        target.init_service().set_name(worker.script);
-        at += 2;
-    }
-    Ok(at)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn add_app_bundled_worker_service<F>(
+fn add_bundled_worker_service<F>(
     services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
     index: usize,
     name: &str,
@@ -1419,38 +1259,6 @@ where
     }
     let mut bindings = worker.init_bindings(binding_count as u32);
     configure(&mut bindings)
-}
-
-fn add_bundled_worker_service(
-    services: &mut capnp::struct_list::Builder<'_, crate::workerd_capnp::service::Owned>,
-    index: usize,
-    name: &str,
-    module: &str,
-    class: Option<&str>,
-    key: &str,
-    binding_count: usize,
-) {
-    let mut service = services.reborrow().get(index as u32);
-    service.set_name(name);
-    let mut worker = service.init_worker();
-    let mut modules = worker.reborrow().init_modules(1);
-    let mut module_config = modules.reborrow().get(0);
-    module_config.set_name(format!("{module}.js"));
-    module_config.set_bundled(format!("/workerd/{module}.js"));
-    worker.reborrow().set_compatibility_date("2026-01-01");
-    worker.reborrow().init_compatibility_flags(0);
-    let storage = format!("{name}-storage");
-    worker
-        .reborrow()
-        .init_durable_object_storage()
-        .set_local_disk(&storage);
-    if let Some(class) = class {
-        let mut namespace = worker.reborrow().init_durable_object_namespaces(1).get(0);
-        namespace.set_class_name(class);
-        namespace.set_unique_key(key);
-        namespace.set_enable_sql(true);
-    }
-    worker.init_bindings(binding_count as u32);
 }
 
 fn add_bundled_disk_service(
@@ -1584,14 +1392,6 @@ fn workflow_duration_ms(value: &Value) -> Option<f64> {
         _ => return None,
     };
     Some(number.parse::<f64>().ok()? * factor)
-}
-
-fn workflow_settings(workflows: &[Value]) -> Result<Value, String> {
-    workflows
-        .iter()
-        .map(|item| Ok((workflow_name(item)?.into(), workflow_settings_entry(item))))
-        .collect::<Result<Map<_, _>, _>>()
-        .map(Value::Object)
 }
 
 fn write_sockets(config: &mut crate::workerd_capnp::config::Builder<'_>, sockets: &SocketBindings) {
