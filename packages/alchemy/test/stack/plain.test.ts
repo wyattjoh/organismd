@@ -7,6 +7,7 @@ import {
   DEPLOY_TIMEOUT,
   api,
   attributes,
+  expectKnownFailure,
   expectSuccess,
   pollUntil,
   stack,
@@ -75,17 +76,22 @@ export default {
             .filter((line) => line.startsWith(`[${attrs.organism.app}/`) && line.includes(tag))
             .map((line) => line.slice(line.indexOf("cell_console: ") + "cell_console: ".length)),
         );
-      const lines = await pollUntil(tagged, (found) => found.length >= 3, {
-        timeoutMs: 30_000,
-        intervalMs: 250,
+      // Known limitation (INFRA-483): native workerd's Worker log capture is
+      // disabled, so no tagged lines reach organismd's log. The assertion stays
+      // live and fails loudly once capture lands.
+      await expectKnownFailure("INFRA-483", async () => {
+        const lines = await pollUntil(tagged, (found) => found.length >= 3, {
+          timeoutMs: 30_000,
+          intervalMs: 250,
+        });
+        expect(lines).toEqual(
+          expect.arrayContaining([
+            `${tag}module evaluated`,
+            `ERROR ${tag}request failed`,
+            `ERROR ${tag}at line two`,
+          ]),
+        );
       });
-      expect(lines).toEqual(
-        expect.arrayContaining([
-          `${tag}module evaluated`,
-          `ERROR ${tag}request failed`,
-          `ERROR ${tag}at line two`,
-        ]),
-      );
     },
     DEPLOY_TIMEOUT,
   );

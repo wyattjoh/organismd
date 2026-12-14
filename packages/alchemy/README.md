@@ -13,6 +13,14 @@ The `1.0.0` release requires the coordinated dependency versions below:
 
 Avoid `alchemy plan --detailed` for stacks declaring stock raw/JWK `SecretKey` props: Alchemy beta.88 unwraps those values before rendering the detailed plan, so they may be displayed. The default `alchemy state read` view masks values. This is the known INFRA-466 limitation; do not treat the default State masking as protection for detailed plans.
 
+## Known limitations
+
+These are accepted limitations of the pinned stock workerd and Alchemy, tracked as follow-ups; their stack assertions run as expected failures that fail loudly once the limitation is lifted.
+
+- **Assets Range requests (INFRA-482):** pinned workerd `1.20261117.1` answers a Range request to its Assets service with HTTP 200 and the full body, not 206. Access still gates it (an unauthorized Range request gets 403). Do not rely on partial content from Assets.
+- **Worker log capture (INFRA-483):** native workerd Worker `console` output is not ingested into organismd's log, so the ADR 0018 `[organism:<script>]` tag reaches no organismd log line. Read Worker output another way until capture lands.
+- **`alchemy plan --detailed` (INFRA-466):** see the SecretKey note above.
+
 Install `@alchemy.run/cloudflare` directly in stacks that import Cloudflare resources, and replace the removed Alchemy subpath:
 
 ```ts
