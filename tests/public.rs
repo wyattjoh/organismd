@@ -245,7 +245,7 @@ fn port(app: &Value) -> u64 {
 }
 
 #[test]
-fn pingap_routes_each_public_app_to_its_node() {
+fn pingap_routes_each_public_app_to_its_instance() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let fakes = FakePublic::default();

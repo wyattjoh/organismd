@@ -12,7 +12,7 @@ use harness::{
 };
 use serde_json::{Value, json};
 
-const NODE_TIMEOUT: Duration = Duration::from_secs(60);
+const INSTANCE_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn two_blocks() -> (u16, u16) {
     let first = free_blocks(2);
@@ -145,7 +145,7 @@ fn an_app_restored_into_an_exhausted_port_range_fails_alone_and_reports_it() {
     let squatter = TcpListener::bind(("127.0.0.1", stuck as u16)).unwrap();
     let daemon = harness.daemon_with(&bucket, config());
     let range = format!("portRange {first}-{last} has no free port block");
-    let app = wait_until("alpha to report its start error", NODE_TIMEOUT, || {
+    let app = wait_until("alpha to report its start error", INSTANCE_TIMEOUT, || {
         let (status, app) = daemon.request("GET", "/apps/alpha", None);
         (status == 200
             && app["startError"]
@@ -163,7 +163,7 @@ fn an_app_restored_into_an_exhausted_port_range_fails_alone_and_reports_it() {
         .find(|app| app["name"] == "alpha")
         .unwrap_or_else(|| panic!("alpha is missing from status: {status}"));
     assert!(listed["startError"].is_string(), "{listed}");
-    let beta = wait_until("beta to run", NODE_TIMEOUT, || {
+    let beta = wait_until("beta to run", INSTANCE_TIMEOUT, || {
         let (_, beta) = daemon.request("GET", "/apps/beta", None);
         (beta["instances"].get(0)?["running"] == true).then_some(beta)
     });
@@ -172,7 +172,7 @@ fn an_app_restored_into_an_exhausted_port_range_fails_alone_and_reports_it() {
 
     // Once its port is free again, the retried start takes it.
     drop(squatter);
-    let app = wait_until("alpha to start on its port", NODE_TIMEOUT, || {
+    let app = wait_until("alpha to start on its port", INSTANCE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/alpha", None);
         (app["instances"].get(0)?["running"] == true).then_some(app)
     });
@@ -204,7 +204,7 @@ fn a_restarted_daemon_starts_each_app_on_its_recorded_port() {
     // Something else holds one App's port while organismd is down.
     let _squatter = TcpListener::bind(("127.0.0.1", taken as u16)).unwrap();
     let second = harness.daemon_with(&bucket, config());
-    let (kept_app, taken_app) = wait_until("the restored Apps", NODE_TIMEOUT, || {
+    let (kept_app, taken_app) = wait_until("the restored Apps", INSTANCE_TIMEOUT, || {
         let (_, kept_app) = second.request("GET", "/apps/kept", None);
         let (_, taken_app) = second.request("GET", "/apps/taken", None);
         (kept_app["instances"].get(0)?["running"] == true
@@ -221,7 +221,7 @@ fn a_restarted_daemon_starts_each_app_on_its_recorded_port() {
     let moved = taken_app["port"].as_u64().unwrap();
     assert_ne!(moved, taken, "{taken_app}");
     assert_eq!(taken_app.get("startError"), None, "{taken_app}");
-    wait_until("the new port in the Registry", NODE_TIMEOUT, || {
+    wait_until("the new port in the Registry", INSTANCE_TIMEOUT, || {
         (recorded_port(&bucket, "taken") == Some(moved)).then_some(())
     });
     assert_eq!(recorded_port(&bucket, "kept"), Some(kept));

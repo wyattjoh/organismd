@@ -432,7 +432,7 @@ impl AppCredentials {
         self.errors.lock().unwrap().remove(app);
     }
 
-    /// Clears only the status error [`UNUSED_KEY`] begins, never another
+    /// Clears only the unused-key status error, never another
     /// one, such as a `migrate` fallback.
     fn unused_key_revoked(&self, app: &str) {
         let mut errors = self.errors.lock().unwrap();

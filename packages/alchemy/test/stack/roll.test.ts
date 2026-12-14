@@ -118,7 +118,7 @@ describe.skipIf(oneBlock === undefined)("an App on an Organism with one port blo
         expect(proxy.count(commits)).toBe(1);
         expect(run.exitCode).not.toBe(0);
         expect(run.output).toContain(
-          `public port ${Number(oneBlock) + 2} or operator port ${Number(oneBlock) + 3}, the Node's slot of the App's port block, is taken`,
+          `public port ${Number(oneBlock) + 2} or operator port ${Number(oneBlock) + 3}, the Instance's slot of the App's port block, is taken`,
         );
 
         const view = (await api("GET", path)).body;

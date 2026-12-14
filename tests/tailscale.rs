@@ -1063,7 +1063,7 @@ fn deploy(daemon: &Daemon, name: &str) {
 }
 
 #[test]
-fn each_service_proxies_to_its_own_apps_node() {
+fn each_service_proxies_to_its_own_apps_instance() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let api = FakeTailscaleApi::start();

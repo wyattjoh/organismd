@@ -285,8 +285,8 @@ impl App {
     /// Validates an App its Registry record holds, as [`Self::validated`]
     /// does, except that it keeps an `env` key organism refuses, which a
     /// record written before the refusal can hold, and returns a warning for
-    /// each. Its Instance never gets a controlled key's value
-    /// (its value is never passed), and one naming a removed legacy setting
+    /// each. Its Instance never gets a controlled key's value,
+    /// and one naming a removed legacy setting
     /// fails to start until a change drops it.
     pub fn restored(self) -> Result<(Self, Vec<String>), String> {
         self.check_settings()?;

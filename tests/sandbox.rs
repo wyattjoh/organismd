@@ -105,7 +105,7 @@ fn outside_listener() -> u16 {
     port
 }
 
-fn only_node(app: &Value) -> &Value {
+fn only_instance(app: &Value) -> &Value {
     let nodes = app["instances"].as_array().unwrap();
     assert_eq!(nodes.len(), 1, "{app}");
     &nodes[0]
@@ -141,7 +141,7 @@ fn a_worker_reaches_the_outside_but_no_other_app_or_the_api() {
     let get = |name: &str| daemon.request("GET", &format!("/apps/{name}"), None).1;
     let (a, b) = (get("alpha"), get("beta"));
     for app in [&a, &b] {
-        let node = only_node(app);
+        let node = only_instance(app);
         assert_eq!(node["sandboxed"], true, "{app}");
         let pid = node["pid"].as_u64().unwrap() as u32;
         assert_eq!(process_no_new_privs(pid), Some(true), "{app}");
@@ -214,7 +214,7 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     let (status, rolled) =
         daemon.request("PATCH", "/apps/steady", Some(json!({ "memoryMb": 192 })));
     assert_eq!(status, 200, "{rolled}\n{}", daemon.logs());
-    let node = only_node(&rolled);
+    let node = only_instance(&rolled);
     assert_eq!(node["generation"], 1, "{rolled}");
     assert_eq!(node["sandboxed"], true, "{rolled}");
     assert_eq!(count(&daemon), 3);
@@ -224,7 +224,7 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     signal(pid as u32, libc::SIGKILL);
     let restarted = wait_until("the Instance to restart", INSTANCE_TIMEOUT, || {
         let (_, app) = daemon.request("GET", "/apps/steady", None);
-        let node = only_node(&app).clone();
+        let node = only_instance(&app).clone();
         (node["pid"] != pid && node["running"] == true && node["ready"] == true).then_some(node)
     });
     assert_eq!(restarted["sandboxed"], true, "{restarted}");
@@ -275,7 +275,7 @@ fn an_unconfined_organism_says_so() {
     daemon.create_app("loose");
     daemon.commit_artifact("loose", counter());
     let (_, app) = daemon.request("GET", "/apps/loose", None);
-    assert_eq!(only_node(&app)["sandboxed"], false, "{app}");
+    assert_eq!(only_instance(&app)["sandboxed"], false, "{app}");
     let (_, status) = daemon.request("GET", "/status", None);
     assert_eq!(status["sandbox"], json!({ "mode": "none", "abi": null }));
     let printed = daemon.organismctl(&["status"]);
