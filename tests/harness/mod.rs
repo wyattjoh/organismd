@@ -292,18 +292,17 @@ fn seed() -> u64 {
         )
 }
 
-/// One free port in 30000-32699, outside SeaweedFS's and the kernel's ranges and
-/// every test Node's `portRange`.
+/// One free port for a helper outside organismd: in the second half of
+/// `ORGANISM_TEST_PORT_RANGE` when it is set (a host that fences loopback
+/// ports by uid leaves only that range reachable), else in 30000-32699.
 pub fn free_port() -> u16 {
-    let (first, last) = FREE_PORTS;
+    let (first, last) = test_port_halves().map_or(FREE_PORTS, |(_, helpers)| helpers);
     let count = u64::from(last - first + 1);
     let seed = seed();
-    let taken = test_port_range();
     (0..count)
         .map(|step| first + ((seed + step) % count) as u16)
-        .filter(|port| !taken.is_some_and(|(low, high)| (low..=high).contains(port)))
         .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .expect("a free port in 30000-32699 outside ORGANISM_TEST_PORT_RANGE")
+        .unwrap_or_else(|| panic!("a free port in {first}-{last}"))
 }
 
 /// The first of `blocks` whole blocks of free ports, an App's four each, for
