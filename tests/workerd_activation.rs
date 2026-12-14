@@ -811,7 +811,7 @@ fn asset_directives_apply_on_first_commit_roll_and_empty_disk_restore() {
     artifact["assets"][1] = stage_asset(&daemon, "_headers", header_two);
     daemon.commit_artifact("shop", artifact);
     let rolled = daemon.request("GET", "/apps/shop", None).1;
-    assert_eq!(rolled["nodes"][0]["generation"], 1);
+    assert_eq!(rolled["instances"][0]["generation"], 1);
     assert_ne!(rolled["version"], first["version"]);
     check(&format!("127.0.0.1:{}", rolled["port"]), "two");
 
@@ -822,11 +822,11 @@ fn asset_directives_apply_on_first_commit_roll_and_empty_disk_restore() {
         Duration::from_secs(12),
         || {
             let view = restored.request("GET", "/apps/shop", None).1;
-            view["nodes"][0]["pid"].is_u64().then_some(view)
+            view["instances"][0]["pid"].is_u64().then_some(view)
         },
     );
     assert_eq!(view["version"], rolled["version"]);
-    assert_eq!(view["nodes"][0]["generation"], 1);
+    assert_eq!(view["instances"][0]["generation"], 1);
     check(&format!("127.0.0.1:{}", view["port"]), "two");
 }
 
@@ -869,8 +869,11 @@ fn invalid_directive_bodies_leave_the_accepted_instance_running_before_a_stop_fi
         assert!(!response.to_string().contains("directive-canary"));
         assert!(!daemon.logs().contains("directive-canary"));
         let now = current();
-        assert_eq!(now["nodes"][0]["pid"], old["nodes"][0]["pid"]);
-        assert_eq!(now["nodes"][0]["generation"], old["nodes"][0]["generation"]);
+        assert_eq!(now["instances"][0]["pid"], old["instances"][0]["pid"]);
+        assert_eq!(
+            now["instances"][0]["generation"],
+            old["instances"][0]["generation"]
+        );
         assert_eq!(now["port"], old["port"]);
         assert_eq!(bucket.get(record).as_deref(), Some(accepted.as_str()));
         assert_eq!(http_get(&address, "/"), (200, "original".into()));
@@ -2096,7 +2099,7 @@ fn class_transfer_keeps_data_through_lost_ack_replay_and_restart() {
     assert_eq!(status, 200, "{response}");
     counter_at(&daemon, "4");
     commit["workers"][2]["artifact"] = json!(daemon.stage(greeter("after")));
-    let old_pid = daemon.request("GET", "/apps/shop", None).1["nodes"][0]["pid"]
+    let old_pid = daemon.request("GET", "/apps/shop", None).1["instances"][0]["pid"]
         .as_u64()
         .unwrap() as u32;
     proxy.hold_first_matching(&put);

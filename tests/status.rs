@@ -179,13 +179,68 @@ fn events_tick_with_instances_while_subscribed() {
     daemon.commit_artifact("shop", counter());
 
     let address = daemon.remote.expect("TCP API enabled");
-    let mut events = Ndjson::open(address, "/events", TOKEN, Duration::from_secs(4));
+    let mut events = Ndjson::open(address, "/events", TOKEN, Duration::from_secs(7));
     let snapshots = events.until(Duration::from_secs(12), |status| {
         status["apps"][0]["instances"][0]["ready"] == true
     });
     let last = snapshots.last().unwrap();
     assert_eq!(app(last, "shop")["instanceHealth"]["ready"], 1, "{last}");
     assert_eq!(app(last, "shop").get("nodes"), None, "{last}");
+
+    // Nothing notifies once the Instance is ready, so a snapshot whose
+    // uptime has moved on by seconds can only be the 5 s tick.
+    let uptime = |status: &Value| app(status, "shop")["instances"][0]["uptimeSeconds"].as_u64();
+    let first = uptime(last).expect("a running Instance has an uptime");
+    let later = events.until(Duration::from_secs(14), |status| {
+        uptime(status).is_some_and(|seconds| seconds >= first + 3)
+    });
+    let ticked = later.last().unwrap();
+    assert_eq!(
+        app(ticked, "shop")["instanceHealth"]["ready"],
+        1,
+        "{ticked}"
+    );
+}
+
+#[test]
+fn a_stalled_instance_reports_not_ready_until_it_answers_again() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("slow");
+    daemon.commit_artifact("slow", counter());
+    wait_until("the Instance to be ready", INSTANCE_TIMEOUT, || {
+        (app(&status(&daemon), "slow")["instances"][0]["ready"] == true).then_some(())
+    });
+    let pid = app(&status(&daemon), "slow")["instances"][0]["pid"]
+        .as_u64()
+        .unwrap();
+
+    // A frozen process still runs, but its `GET /ready` probe times out.
+    signal(pid as u32, libc::SIGSTOP);
+    let stalled = wait_until("the Instance to be not ready", INSTANCE_TIMEOUT, || {
+        let status = status(&daemon);
+        let instance = app(&status, "slow")["instances"][0].clone();
+        (instance["health"] == "not ready").then_some((status, instance))
+    });
+    let (stalled_status, instance) = stalled;
+    assert_eq!(instance["running"], true, "{instance}");
+    assert_eq!(instance["ready"], false, "{instance}");
+    assert_eq!(
+        app(&stalled_status, "slow")["instanceHealth"]["ready"],
+        0,
+        "{stalled_status}"
+    );
+    assert_eq!(
+        app(&stalled_status, "slow")["converged"],
+        false,
+        "{stalled_status}"
+    );
+
+    signal(pid as u32, libc::SIGCONT);
+    wait_until("the Instance to be ready again", INSTANCE_TIMEOUT, || {
+        (app(&status(&daemon), "slow")["instances"][0]["health"] == "ready").then_some(())
+    });
 }
 
 #[test]

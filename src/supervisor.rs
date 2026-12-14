@@ -288,7 +288,7 @@ pub struct AppView {
     /// The public port of the App's Node, which its Tailscale Service
     /// proxies to on loopback and an external ingress follows.
     pub port: u16,
-    /// The App's Instance.
+    /// The App's Instance, then the new one starting beside it while a Roll runs.
     pub instances: Vec<InstanceView>,
     /// How many of those Instances are ready.
     pub instance_health: InstanceHealthView,
@@ -2187,10 +2187,12 @@ impl Entry {
                 (deadline, Some(remaining))
             })
             .unwrap_or((None, None));
-        let instances: Vec<InstanceView> = self
-            .workerd
-            .iter()
-            .map(|instance| instance.view(&self.app.name, self.generation))
+        let candidate =
+            (self.workerd_roll.as_ref()).map(|(generation, _, candidate)| (candidate, *generation));
+        let instances: Vec<InstanceView> = (self.workerd.iter())
+            .map(|instance| (instance, self.generation))
+            .chain(candidate)
+            .map(|(instance, generation)| instance.view(&self.app.name, generation))
             .collect();
         AppView {
             name: self.app.name.clone(),

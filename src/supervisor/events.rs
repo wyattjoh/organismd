@@ -1,5 +1,5 @@
 //! One latest-value feed for every API subscriber. App changes wake it at
-//! once; stock celld's diagnostics are sampled while anyone is watching.
+//! once; each Instance's cgroup figures are re-read every 5 s while anyone is watching.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

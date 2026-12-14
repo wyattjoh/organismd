@@ -210,8 +210,10 @@ impl WorkerdInstance {
 
     /// What organismd reports of the Instance: its own `GET /ready` probe,
     /// cgroup figures and exit, never anything workerd says about itself.
-    pub(super) fn health(&self) -> InstanceHealth {
-        if self.running() {
+    /// `health` for a caller that already holds the exit watch's guard and
+    /// must not borrow it again: a second read can deadlock behind a writer.
+    fn health_with(&self, running: bool) -> InstanceHealth {
+        if running {
             return match (
                 self.sampled.probed.load(Ordering::Acquire),
                 self.sampled.ready.load(Ordering::Acquire),
@@ -230,7 +232,7 @@ impl WorkerdInstance {
     pub(super) fn view(&self, app: &str, generation: u64) -> InstanceView {
         let exit = self.exit.borrow();
         let running = exit.is_none();
-        let health = self.health();
+        let health = self.health_with(running);
         let mut cgroup = match exit.as_ref() {
             Some(exit) => exit.cgroup.clone(),
             None => self.cgroup.as_ref().map(|path| CgroupStats::read(path)),
@@ -331,5 +333,107 @@ async fn sample(
 impl Drop for WorkerdInstance {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn instance(exit: watch::Receiver<Option<InstanceExit>>) -> WorkerdInstance {
+        WorkerdInstance {
+            pid: 1,
+            port: 1,
+            operator_path: PathBuf::new(),
+            started: Instant::now(),
+            restarts: 0,
+            backoff: Mutex::new(None),
+            sandboxed: false,
+            stop: CancellationToken::new(),
+            retired: CancellationToken::new(),
+            published: Arc::new(AtomicBool::new(false)),
+            handoff: Arc::new(AtomicBool::new(false)),
+            exit,
+            cgroup: None,
+            ceiling_mb: 0,
+            version: String::new(),
+            sampled: Arc::new(Sampled {
+                probed: AtomicBool::new(false),
+                ready: AtomicBool::new(false),
+                cpu_milli_percent: AtomicU64::new(0),
+                cpu_sampled: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    fn gone() -> InstanceExit {
+        InstanceExit {
+            status: Err("gone".into()),
+            reason: None,
+            cgroup: None,
+        }
+    }
+
+    #[test]
+    fn health_follows_the_probe_the_exit_and_the_backoff() {
+        let (exit, receiver) = watch::channel(None);
+        let instance = instance(receiver);
+        assert_eq!(
+            instance.health_with(instance.running()),
+            InstanceHealth::Starting
+        );
+        instance.sampled.probed.store(true, Ordering::Release);
+        assert_eq!(
+            instance.health_with(instance.running()),
+            InstanceHealth::NotReady
+        );
+        instance.sampled.ready.store(true, Ordering::Release);
+        assert_eq!(
+            instance.health_with(instance.running()),
+            InstanceHealth::Ready
+        );
+        instance.sampled.ready.store(false, Ordering::Release);
+        assert_eq!(
+            instance.health_with(instance.running()),
+            InstanceHealth::NotReady
+        );
+
+        exit.send_replace(Some(gone()));
+        assert_eq!(
+            instance.health_with(instance.running()),
+            InstanceHealth::Exited
+        );
+        assert_eq!(instance.view("shop", 0).health, InstanceHealth::Exited);
+        instance.backing_off(Duration::from_secs(1));
+        assert_eq!(
+            instance.health_with(instance.running()),
+            InstanceHealth::Backoff
+        );
+        assert_eq!(instance.view("shop", 0).health, InstanceHealth::Backoff);
+    }
+
+    /// `view` must not read the exit watch again while it holds a guard: a
+    /// writer queued between the two reads would deadlock it.
+    #[test]
+    fn view_never_borrows_the_exit_watch_twice() {
+        let (exit, receiver) = watch::channel(None);
+        let instance = Arc::new(instance(receiver));
+        let (done, finished) = mpsc::channel();
+        let reader = instance.clone();
+        std::thread::spawn(move || {
+            for _ in 0..200_000 {
+                reader.view("shop", 0);
+            }
+            let _ = done.send(());
+        });
+        for _ in 0..200_000 {
+            exit.send_replace(None);
+        }
+        finished
+            .recv_timeout(Duration::from_secs(30))
+            .expect("view deadlocked against the exit watch's writer");
     }
 }
