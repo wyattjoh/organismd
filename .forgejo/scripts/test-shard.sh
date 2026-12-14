@@ -18,7 +18,7 @@ set -euo pipefail
 RUST_SHARDS=3
 STACKS_SHARDS=3
 RUST_SHARD_1=(workerd_activation registry_lease public stack_lease_apps supervision app_management static_assets containers app_cli events harness_smoke state_read_bench)
-RUST_SHARD_2=(tailscale daemon_nodes status remote_api)
+RUST_SHARD_2=(tailscale daemon_apps status remote_api)
 RUST_SHARD_3=(state_service commit_race storage_credentials commit sandbox api_scopes logs d1_migrations)
 STACKS_SHARD_1=(
   test/stack/queues.test.ts
