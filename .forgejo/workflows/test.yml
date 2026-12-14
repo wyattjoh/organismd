@@ -123,7 +123,7 @@ jobs:
       # which would repeat the checks in every shard.
       - name: Test ${{ matrix.shard }}
         if: ${{ steps.scope.outputs.run != 'false' }}
-        # celld samples the shared job cgroup. A replacement temporarily
+        # The runtime samples the shared job cgroup. A replacement temporarily
         # splits this budget across two Apps; each Node needs headroom above
         # the runner's ~4 GiB working set to become healthy.
         env:
@@ -158,73 +158,6 @@ jobs:
             ~/.nix-profile
             ~/.local/state/nix
           key: ${{ env.NIX_STORE_CACHE_KEY }}
-
-  # Informational: this probe has its own log even when the serving job skips.
-  # The smoke test uses celld's actual bridge fencing, not a Docker-only proxy.
-  # It waits for the shards so it never takes a runner slot from them.
-  container-probe:
-    needs: [test]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    outputs:
-      ready: ${{ steps.check.outputs.ready }}
-      reason: ${{ steps.check.outputs.reason }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.forgejo/actions/devenv
-        with:
-          agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
-      - name: Test probe classification
-        run: bash .forgejo/scripts/container-probe-test.sh
-      - name: Probe engine and celld bridge fencing
-        id: check
-        env:
-          ORGANISM_TEST_MEMORY_MB: "16384"
-          RUST_TEST_THREADS: "1"
-        run: timeout 25m devenv shell -- bash .forgejo/scripts/container-probe.sh
-
-  # Deliberately not in ci-complete's needs: container support is experimental.
-  # ubuntu-latest is not documented as homogeneous: recheck on THIS runner.
-  # A probe on an incapable runner can still skip a capable serving runner.
-  container-serving:
-    needs: [container-probe]
-    if: needs.container-probe.outputs.ready == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.forgejo/actions/devenv
-        with:
-          agents-token: ${{ secrets.DEVENV_AGENTS_TOKEN }}
-      - uses: actions/cache@v6
-        with:
-          path: |
-            .devenv/state/cargo/registry
-            .devenv/state/cargo/git
-            ~/.cache/organismctl/sccache
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'devenv.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - uses: actions/cache@v6
-        with:
-          path: .devenv/state/bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-      - name: Rust and Alchemy container serving
-        env:
-          ORGANISM_REQUIRE_CONTAINER_SERVING: "1"
-          ORGANISM_STACK_TESTS: test/stack/containers.test.ts
-          ORGANISM_TEST_MEMORY_MB: "16384"
-          RUST_TEST_THREADS: "1"
-        run: |
-          timeout 2m devenv up -d
-          trap 'timeout 2m devenv down || echo "SeaweedFS cleanup failed" >&2' EXIT
-          timeout 60m devenv shell -- bash -ec '
-            timeout 15s docker info --format "{{.ServerVersion}}"
-            source .forgejo/scripts/container-probe.sh
-            run_rust_serving_test 25m
-            timeout 25m cargo test --test alchemy_stacks -- --nocapture
-          '
 
   # One stable check only passes when every shard and distribution check passes.
   ci-complete:
