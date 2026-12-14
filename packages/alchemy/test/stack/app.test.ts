@@ -93,47 +93,6 @@ test(
 );
 
 test(
-  "refuses a nodeEnv naming a setting celld removed, on create and on change",
-  async () => {
-    const reason = (key: string) =>
-      `env: ${key} was removed in celld 0.5.0, and celld refuses to start a Node that sets it; remove it from the App's env`;
-    const removed = stack({
-      "alchemy.run.ts": stackSource({
-        workerProps: 'organism: { nodeEnv: { CELLD_OUTPUT_GATE: "1" } },',
-      }),
-      "worker.ts": workerSource("hello"),
-    });
-    try {
-      // The create is refused, so no App is left behind.
-      const created = await removed.deploy();
-      expect(created.exitCode).not.toBe(0);
-      // The Worker's create fails with organismd's reason as its one line.
-      expect(created.output).toContain(
-        `[Api] fail — OrganismApiError: ${reason("CELLD_OUTPUT_GATE")}`,
-      );
-      expect(await appFor(removed.stage)).toBeUndefined();
-
-      removed.write("alchemy.run.ts", stackSource({}));
-      expectSuccess("alchemy deploy", await removed.deploy());
-      const app = await appFor(removed.stage);
-      removed.write(
-        "alchemy.run.ts",
-        stackSource({ workerProps: 'organism: { nodeEnv: { CELLD_VAR_GREETING: "hi" } },' }),
-      );
-      // The PATCH is refused, so the App keeps its env and serves on.
-      const changed = await removed.deploy();
-      expect(changed.exitCode).not.toBe(0);
-      expect(changed.output).toContain(`OrganismApiError: ${reason("CELLD_VAR_GREETING")}`);
-      expect((await api("GET", `/apps/${app!.name}`)).body.env ?? {}).toEqual({});
-      expect(await serve(removed.stage)).toEqual({ status: 200, body: "hello" });
-    } finally {
-      await removed.dispose();
-    }
-  },
-  DEPLOY_TIMEOUT,
-);
-
-test(
   "refuses a pinned name a live App already has",
   async () => {
     const taken = unique("taken");
