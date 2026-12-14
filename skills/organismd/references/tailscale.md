@@ -9,7 +9,7 @@ On a Tailscale-enabled Organism every Worker gets a Tailscale Service of its own
 - `worker.url` is that service URL (unless the Worker has a `domain`, whose URL comes first), which proxies straight to its App's Instance on loopback; `Organism.attributesOf(worker).port` is that Instance's public port. Both are as of the last deploy; `GET /apps/{name}` reports the Instance's current `port`.
 - `Organism.attributesOf(worker).service` holds the service's `service`, `url`, `state` and `error` as organismd reported them at the end of the deploy.
 - `organism: { tailscale: { tags: ["tag:shop"] } }` on a Worker replaces the daemon's default service tags for that Worker's service. Tags don't isolate Workers of one App: a client that reaches any of the App's services reaches every Worker of it, so Workers needing separate trust go in separate Apps (ADR 0019).
-- An App with more than one Worker is served by the generated `__organism-router` service in its App Config, which sends a request whose Host starts with a Worker's script name to that Worker and the rest to the anchor Worker, whose script is the App's name. Each script name with a service is unique across the Organism's Apps and services.
+- Every App is served by the generated `__organism-router` service in its App Config, which sends a request whose Host starts with a Worker's script name to that Worker and the rest to the anchor Worker, whose script is the App's name. Each script name with a service is unique across the Organism's Apps and services.
 
 Pin a Worker's `name` to choose its service name. On an Organism without Tailscale, `url` is `http://127.0.0.1:<port>` for an external ingress to front, there is no `service` attribute, and setting `organism.tailscale.tags` is refused.
 

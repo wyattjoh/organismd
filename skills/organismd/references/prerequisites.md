@@ -82,6 +82,6 @@ When working in the organismd checkout, consult:
 - `packages/alchemy/src/component.ts`, `settings.ts`, `url.ts`, `providers.ts`, and `state.ts`: how Workers group into Apps and Commit, `organism` settings, URLs, provider mode, and Stack lease behavior.
 - `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0007-destroy-deletes-prefix.md`, `0011-landlock-node-sandbox-and-public-endpoint.md`, and `0013-worker-is-the-deploy-unit.md`: isolation, data lifecycle, the Instance sandbox and public endpoint, and the deployment boundary.
 
-One App owns one Cluster (a one-Instance Cluster at the App's Prefix). A resource with the same name bound by two Apps holds independent datasets; all Apps still share the bucket's credentials, so this is not an IAM security boundary.
+One App owns one Cluster (a one-Instance Cluster at the App's Prefix). A resource with the same name bound by two Apps holds independent datasets; in `shared` storage-credentials mode all Apps share the bucket's credentials, so that is not an IAM security boundary; `prefix` mode gives each App its own key.
 
 For a Tailscale-enabled Organism, the tailnet policy, OAuth client and `tailscale` config section are prerequisites too; see [Tailscale Services](tailscale.md).

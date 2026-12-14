@@ -6,7 +6,7 @@ status: accepted
 
 Ingress kept organismd in every App request to do Host routing and round-robin across an App's Nodes. Tailscale Serve proxies each Service port to exactly one backend and does no health checking, so a Service can't replace that round-robin. We removed Ingress and Hosts, and an App now runs exactly one Node. Its Service, `svc:<app>`, proxies HTTPS 443 straight to that Node's loopback public port. organismd stays out of the request path. An Organism without Tailscale exposes the Node's loopback port for an external ingress, which the operator runs.
 
-_Amended by [ADR 0027](0027-commit-rolls-the-app-config.md) (2026-12-14): under workerd an App has one Instance, Rolled onto a generated App Config, and the Roll's health gate is `/ready`. Node reads as Instance, Fleet as Cluster, and the celld write-latency and `rollTimeoutSeconds` details below are history._
+_Amended by [ADR 0027](0027-commit-rolls-the-app-config.md) (2026-12-14): under workerd an App has one Instance, Rolled onto a generated App Config, and the Roll's health gate is `/ready`. Node reads as Instance, Fleet as Cluster, and the celld write-latency details below are history. `rollTimeoutSeconds` stays a top-level setting (default 120)._
 
 ## Considered Options
 

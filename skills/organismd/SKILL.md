@@ -102,7 +102,7 @@ curl --fail-with-body --max-time 15 \
 curl --fail-with-body --max-time 15 "$APP_URL/"
 ```
 
-`APP_URL` is the stack's `url` output (test every entry of `urls` for a Worker with a `domain`); without Tailscale, run the request on the daemon host, or through the operator's ingress, using the App's current `port`. Match the App by its returned physical name; confirm its Version and its Instance's `running` and `healthy` flags. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json`, and `organismctl app show APP_NAME` use the local Unix socket; read logs with `GET /apps/APP_NAME/logs`; in a source checkout use `cargo run --` in place of `organismctl`.
+`APP_URL` is the stack's `url` output (test every entry of `urls` for a Worker with a `domain`); without Tailscale, run the request on the daemon host, or through the operator's ingress, using the App's current `port`. Match the App by its returned physical name; confirm its Version and its Instance's `running`, `ready` and `health` fields. Verify an application-specific response or behavior, not just HTTP 200. On the daemon host, `organismctl status --json`, and `organismctl app show APP_NAME` use the local Unix socket; read logs with `GET /apps/APP_NAME/logs`; in a source checkout use `cargo run --` in place of `organismctl`.
 
 Give deploy/diagnostic commands an explicit execution timeout and bound any readiness wait. If a timeout expires, inspect status and report what is live before retrying: a lost response does not prove that Commit failed.
 

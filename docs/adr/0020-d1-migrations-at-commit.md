@@ -6,7 +6,7 @@ status: accepted
 
 The celld implementation below is historical. Workerd applies migrations through the per-Instance Operator socket as described in [ADR 0027](0027-commit-rolls-the-app-config.md); `POST /apps/{name}/celld` has been removed.
 
-_Amended 2026-12-14 for workerd (amends by [ADR 0027](0027-commit-rolls-the-app-config.md)):_
+_Amended 2026-12-14 for workerd (amended by [ADR 0027](0027-commit-rolls-the-app-config.md)):_
 
 - Migrations run after the old Instance has handed off to the new one, through the `__organism-operator` service on the Operator socket, not through any `celld d1` command.
 - Each migration file runs as one D1 query array (the file's SQL plus its tracking INSERT) in the unchanged `d1_migrations` table.

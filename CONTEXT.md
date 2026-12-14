@@ -34,7 +34,7 @@ _Avoid_: Fleet, pool
 
 **Instance**:
 One running stock workerd process of an App's Cluster, started from the App's App Config.
-_Avoid_: Node, worker, replica, process
+_Avoid_: Node, cell, worker, replica, process
 
 **Prefix**:
 The bucket key prefix holding all of one App's state; its name is the App's name.
@@ -157,7 +157,7 @@ _Avoid_: Node line, system log, daemon line
 
 **Ceiling**:
 The memory an Instance may use, in MiB: its App's explicit limit or automatic share, which organismd enforces as the Instance's cgroup `memory.max`. An Instance that passes it is OOM-killed and restarted under the crash backoff (ADR 0026).
-_Avoid_: quota, cap, memory limit (an App's explicit one only), Pressure, Shedding
+_Avoid_: quota, cap, memory limit (an App's explicit one only), Pressure, Shedding, Paged cell, Hydration, Epoch GC
 
 ### Access
 

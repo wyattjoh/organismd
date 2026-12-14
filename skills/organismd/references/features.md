@@ -4,7 +4,7 @@
 
 Put Worker bindings and values in `Cloudflare.Worker`'s `env` or stock Alchemy binding layers, not `organism.nodeEnv`. The latter is the App's `env`, compatibility metadata on workerd that the Worker cannot read as its own environment.
 
-- Strings become plain vars; structured values are delivered through the Entry wrapper as parsed JSON.
+- Strings become plain vars; structured values are native `{type: "json"}` bindings (the Entry wrapper only adds the console tag).
 - `effect/Redacted` values become native text bindings. Acquire the value from the application's existing secret provider or a redacted Effect config value, never a source-code literal.
 - Names starting with `__ORGANISM_` are reserved.
 
@@ -29,7 +29,7 @@ A rotation changes the Worker's input and takes effect on its next successful Co
 Use stock Alchemy Workers bindings for KV, D1, R2, Queue producers/consumers, and Durable Objects. The provider translates them into the App Config organismd generates for workerd; it does not provision real Cloudflare resources. Data lives under each App's Prefix even when two Apps reference the same resource declaration.
 
 - Queue consumers must target a Worker the stack deploys (one a root of its App reaches). Multiple consumers of the same queue are refused.
-- Durable Object classes must be hosted by the Worker binding them, and stay keyed by that Worker's script name. Cross-Worker classes (`Counter.from(WorkerA)`), two Workers of one App hosting the same class, and class renames/deletes/transfers are refused.
+- Durable Object classes must be hosted by the Worker binding them, and stay keyed by that Worker's script name. Cross-Worker classes (`Counter.from(WorkerA)`), two Workers of one App hosting the same class, are refused. Renames and same-App transfers are carried, and a class a Worker stops hosting is retired.
 - Keep the application's scheduled handlers and stock cron declarations on any Worker. The App Config dispatches each cron to the Worker declaring it; there is no router fan-out.
 
 ## Dynamic Workers

@@ -5,6 +5,8 @@ supersedes: 0005
 
 # Secrets are bindings in the App Config
 
+_Amends [ADR 0017](0017-seal-redacted-values-in-alchemy-state.md)._
+
 An App secret is a native `text`, `json` or `cryptoKey` binding in the generated App Config ([ADR 0027](0027-commit-rolls-the-app-config.md)). Stock workerd injects it into `env`, so nothing between organismd and the Worker brokers it. This supersedes [ADR 0005](0005-brokered-secrets-entry-wrapper.md): the secret broker, App tokens, `PUT /apps/{name}/secrets` and the Entry wrapper's env view are removed. [ADR 0018](0018-workers-tag-their-console-output.md) keeps the wrapper for the console tag only.
 
 The Commit carries the values for each Worker's `secret_text`, `json` and `secret_key` bindings. organismd seals them under the secrets identity as one immutable set at `_organism/secrets/<app>/<created>/`, which the App's Registry record names. The previous set is kept until the next Commit settles, so a failed Roll or a restore can still read the set its Registry record names. A set is never edited: rotating a secret changes the Commit's input and so makes a new set and a Roll.
