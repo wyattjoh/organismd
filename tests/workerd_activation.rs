@@ -112,9 +112,16 @@ fn native_private_api_binding_preserves_grants_auth_and_scope() {
         assert_eq!(probe(granted, "/scope", Some(&observer)), 200);
         assert_eq!(probe(granted, "/scope", Some(&deploy)), 403);
         assert_eq!(probe(&origins[1], "/status", Some(&observer)), 501);
-        for origin in &origins {
-            assert_eq!(probe(origin, "/global", Some(&observer)), 502);
-        }
+        // App Workers' global fetch may reach loopback (the explicit network
+        // service), so only Landlock keeps an App off the API: the granted App
+        // reaches it, an ungranted one is refused when the sandbox is on.
+        assert_eq!(probe(&origins[0], "/global", Some(&observer)), 200);
+        let ungranted = if harness::sandbox_mode() == "landlock" {
+            502
+        } else {
+            200
+        };
+        assert_eq!(probe(&origins[1], "/global", Some(&observer)), ungranted);
     }
 }
 
