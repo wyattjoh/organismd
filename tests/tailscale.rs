@@ -2167,44 +2167,24 @@ fn worker_access_cap_follows_the_committed_app_across_all_its_services() {
     daemon.create_app("shop");
     let shop = daemon.stage(worker("shop"));
     let alias = daemon.stage(worker("shop-alias"));
-    let base_router = json!({
-        "module": { "name": "router.js", "content": "export default { fetch() { return new Response(null, {status: 403}) } };" },
-        "config": {
-            "compatibility_date": "2026-09-01",
-            "services": [
-                { "binding": "SHOP", "service": "shop" },
-                { "binding": "ALIAS", "service": "shop-alias" },
-            ],
-            "vars": { "__ORGANISM_ROUTES": json!({
-                "defaultScript": "SHOP", "services": { "shop": "SHOP", "shop-alias": "ALIAS" }
-            }).to_string() }
-        }
-    });
-    let mut gated_router = base_router.clone();
     let policy =
         r#"{"version":1,"policies":[{"include":[{"kind":"everyone"}],"require":[],"exclude":[]}]}"#;
-    gated_router["config"]["vars"]["__ORGANISM_ACCESS"] = json!(
-        json!({
-            "version": 1, "app": "shop", "bindings": {
-                "SHOP": { "script": "shop", "policy": policy },
-                "ALIAS": { "script": "shop-alias", "policy": null }
-            },
-        })
-        .to_string()
-    );
     let open = exposed(&shop, "shop", json!({}));
     let mut gated = open.clone();
     gated["access"] = json!({ "version": 1, "policyCount": 1, "requiresCaps": true,
-        "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e" });
-    let commit =
-        |daemon: &Daemon, root: Value, router: Value| {
-            let router = daemon.stage(router);
-            let (code, body) = daemon.request("POST", "/apps/shop/commit", Some(json!({
-            "defaultScript": "shop", "workers": [exposed(&alias, "shop-alias", json!({})), root,
-                { "artifact": router, "router": true }]
-        })));
-            assert_eq!(code, 200, "{body}");
-        };
+        "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e",
+        "policy": policy });
+    let commit = |daemon: &Daemon, root: Value| {
+        let (code, body) = daemon.request(
+            "POST",
+            "/apps/shop/commit",
+            Some(json!({
+                "defaultScript": "shop",
+                "workers": [exposed(&alias, "shop-alias", json!({})), root]
+            })),
+        );
+        assert_eq!(code, 200, "{body}\n{}", daemon.logs());
+    };
     let check = |daemon: &Daemon, gated: bool| {
         let mut expected = serve_config(daemon, &["blog", "shop"]);
         let shop_handler = format!("shop.{SUFFIX}:443");
@@ -2236,7 +2216,7 @@ fn worker_access_cap_follows_the_committed_app_across_all_its_services() {
             },
         );
     };
-    commit(&daemon, gated, gated_router);
+    commit(&daemon, gated.clone());
     check(&daemon, true);
     let config_writes = fake.events_named("serve-config").len();
     let advertisements = fake.events_named("advertise").len();
@@ -2251,7 +2231,7 @@ fn worker_access_cap_follows_the_committed_app_across_all_its_services() {
     let daemon = harness.daemon_with(&bucket, config());
     running(&daemon, None);
     check(&daemon, true);
-    commit(&daemon, open, base_router);
+    commit(&daemon, open);
     check(&daemon, false);
 }
 

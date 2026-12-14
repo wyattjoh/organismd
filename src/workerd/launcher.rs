@@ -1327,12 +1327,23 @@ export class MovedCounter {
     fn listener_binding_uses_private_operator_directory_and_unix_socket() {
         let dir = tempfile::tempdir().unwrap();
         let op_dir = dir.path().join("operator");
-        let public = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let cluster = SocketAddr::new(public.ip(), public.port() + 1);
-        let sockets = InstanceSockets::bind(public, &op_dir, "instance.sock", cluster).unwrap();
+        // The cluster listener must sit right after the public port, and a bare
+        // port + 1 is not reserved: another process may already hold it. Reserve
+        // both while choosing, and retry the whole pair when a neighbour is taken
+        // or another process takes either port between release and bind.
+        let sockets = (0..100)
+            .find_map(|_| {
+                let public_probe = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+                let public = public_probe.local_addr().ok()?;
+                let cluster = SocketAddr::new(public.ip(), public.port().checked_add(1)?);
+                let cluster_probe = std::net::TcpListener::bind(cluster).ok()?;
+                drop((public_probe, cluster_probe));
+                let _ = fs::remove_dir_all(&op_dir);
+                let sockets =
+                    InstanceSockets::bind(public, &op_dir, "instance.sock", cluster).ok()?;
+                Some(sockets)
+            })
+            .expect("two adjacent free loopback ports");
         assert_eq!(fs::metadata(&op_dir).unwrap().mode() & 0o777, 0o700);
         assert_eq!(
             fs::metadata(op_dir.join("instance.sock")).unwrap().mode() & 0o777,

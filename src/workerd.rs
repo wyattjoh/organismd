@@ -83,6 +83,28 @@ mod tests {
 
     use super::check_program_version;
 
+    /// A freshly written script can fail to exec with ETXTBSY ("Text file
+    /// busy") while another test thread forks: the child briefly holds the
+    /// write descriptor this thread has already closed. Retry only that error.
+    fn check(program: &std::path::Path, pinned: &str) -> anyhow::Result<()> {
+        let mut attempts = 0;
+        loop {
+            let result = check_program_version(program.to_str().unwrap(), pinned);
+            let busy = result.as_ref().err().is_some_and(|error| {
+                error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.raw_os_error() == Some(libc::ETXTBSY))
+                })
+            });
+            attempts += 1;
+            if !busy || attempts >= 50 {
+                return result;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn accepts_the_pinned_workerd_version() {
         let directory = tempdir().unwrap();
@@ -90,7 +112,7 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-11-17\\n'\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(check_program_version(program.to_str().unwrap(), "1.20261117.1").is_ok());
+        assert!(check(&program, "1.20261117.1").is_ok());
     }
 
     #[test]
@@ -100,7 +122,7 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\nprintf 'workerd 2026-11-16\\n'\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let error = check_program_version(program.to_str().unwrap(), "1.20261117.1").unwrap_err();
+        let error = check(&program, "1.20261117.1").unwrap_err();
         assert!(error.to_string().contains("version 2026-11-16"));
         assert!(
             error
