@@ -7,7 +7,7 @@ use serde_json::json;
 use super::super::{
     AppConfigInput, ClusterSettings, SocketBindings, WorkerInput, encode_app_config_with_runtime,
 };
-use super::{Credentials, PROXY, R2Store, STORE, service, worker};
+use super::{PROXY, R2Store, STORE, service, worker};
 
 fn artifact(config: serde_json::Value) -> crate::artifact::Artifact {
     serde_json::from_value(json!({
@@ -24,11 +24,7 @@ fn cluster(seed: &str) -> ClusterSettings {
             region: "auto".into(),
             bucket: "physical".into(),
             prefix: "shop".into(),
-            credentials: Credentials {
-                access_key_id: format!("{seed}-access"),
-                secret_access_key: format!("{seed}-secret"),
-                session_token: Some(format!("{seed}-session")),
-            },
+            credentials_dir: format!("/data/{seed}/credentials").into(),
         }),
         ..ClusterSettings::default()
     }
@@ -69,7 +65,7 @@ fn r2_config_has_one_private_proxy_and_a_secret_free_version() {
         .get_root::<crate::workerd_capnp::config::Reader<'_>>()
         .unwrap();
     let services = config.get_services().unwrap();
-    assert_eq!(services.len(), 5);
+    assert_eq!(services.len(), 6);
     for (index, expected_buckets) in [(0, &["photos", "videos"][..]), (1, &["photos"][..])] {
         let service::Which::Worker(app_worker) = services.get(index).which().unwrap() else {
             panic!("expected App Worker")
@@ -104,18 +100,22 @@ fn r2_config_has_one_private_proxy_and_a_secret_free_version() {
         STORE
     );
     let bindings = proxy.get_bindings().unwrap();
-    for (index, name, value) in [
-        (4, "ACCESS_KEY", "initial-access"),
-        (5, "SECRET_KEY", "initial-secret"),
-        (6, "SESSION_TOKEN", "initial-session"),
-    ] {
-        let binding = bindings.get(index);
-        assert_eq!(binding.get_name().unwrap(), name);
-        let worker::binding::Which::Text(text) = binding.which().unwrap() else {
-            panic!("expected secret text binding")
-        };
-        assert_eq!(text.unwrap(), value);
-    }
+    // No credential sits in the Config: the proxy reads the file by service.
+    assert_eq!(bindings.len(), 5);
+    let binding = bindings.get(4);
+    assert_eq!(binding.get_name().unwrap(), "CREDENTIALS");
+    let worker::binding::Which::Service(target) = binding.which().unwrap() else {
+        panic!("expected the credentials service binding")
+    };
+    assert_eq!(target.unwrap().get_name().unwrap(), super::CREDENTIALS);
+    let disk = services.get(4);
+    assert_eq!(disk.get_name().unwrap(), super::CREDENTIALS);
+    let service::Which::Disk(disk) = disk.which().unwrap() else {
+        panic!("expected a disk service")
+    };
+    let disk = disk.unwrap();
+    assert_eq!(disk.get_path().unwrap(), "/data/initial/credentials");
+    assert!(!disk.get_writable());
     let outbound = services.get(3);
     assert_eq!(outbound.get_name().unwrap(), STORE);
     let service::Which::External(outbound) = outbound.which().unwrap() else {

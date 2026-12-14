@@ -129,6 +129,18 @@ impl Supervisor {
         {
             return None;
         }
+        // A shared-to-prefix switch whose new credentials fail keeps the App
+        // on organismd's own; a rotation a stopped organismd left half done
+        // is finished or undone before the Instance reads the credentials.
+        let credentials = self.storage.credentials();
+        if let Some(error) = credentials.migrate(name, created).await {
+            eprintln!(
+                "organismd: App {name} stays on organismd's own storage credentials: {error:#}"
+            );
+        }
+        if let Err(error) = credentials.settle(name, created).await {
+            eprintln!("organismd: could not settle App {name}'s storage rotation: {error:#}");
+        }
         match self.start_committed_workerd(name, created, restarts).await {
             Ok(node) => Some(node),
             Err(error) => {

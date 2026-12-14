@@ -180,28 +180,165 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
     );
 }
 
+/// A Worker that writes a Durable Object (`/do?name=`) and an R2 object
+/// (`/r2?k=`), so each write goes through the credentials its Instance holds:
+/// the first through workerd's cluster storage, the second through the R2
+/// proxy.
+fn writer() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+export class Counter {
+  constructor(state) { this.state = state; }
+  async fetch() {
+    const n = ((await this.state.storage.get("n")) ?? 0) + 1;
+    await this.state.storage.put("n", n);
+    return new Response(String(n));
+  }
+}
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/r2") {
+      await env.PHOTOS.put(url.searchParams.get("k"), "v");
+      return new Response("ok");
+    }
+    const name = url.searchParams.get("name");
+    return env.COUNTER.get(env.COUNTER.idFromName(name)).fetch(request);
+  },
+};
+"#,
+        },
+        "config": {
+            "compatibility_date": "2026-11-17",
+            "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
+            "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }],
+            "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "photos" }],
+        },
+    })
+}
+
+fn node_generation(daemon: &Daemon, app: &str) -> Value {
+    view_of(daemon, app)["instances"][0]["generation"].clone()
+}
+
 #[test]
-fn a_rotation_is_refused_for_a_workerd_app_until_it_has_a_roll_and_leaves_its_key() {
-    // INFRA-490 gives a workerd App a Roll that can rotate; until then the
-    // backend's rotate, retire and restore are covered by unit tests only.
+fn a_rotation_replaces_a_running_instances_key_in_place_under_load() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, prefix_mode());
     daemon.create_app("shop");
-    daemon.commit_artifact("shop", greeter("hello"));
+    daemon.commit_artifact("shop", writer());
+    let pid = running_node(&daemon, "shop");
+    let generation = node_generation(&daemon, "shop");
+    let (access, secret, _) = node_key(&daemon, "shop");
+    assert_eq!(wait_to_serve(&daemon, "shop", "/do?name=a"), "1");
+    assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=before"), "ok");
+
+    // DO and R2 writes keep landing, one after the other, across the swap.
+    let address = daemon.app_address("shop");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let load = {
+        let (address, stop) = (address.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut failures = Vec::new();
+            let mut count = 0usize;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                for path in ["/do?name=a".to_string(), format!("/r2?k=load-{count}")] {
+                    match try_http_get(&address, &address, &path, Some(Duration::from_secs(10))) {
+                        Ok(response) if response.status == 200 => {}
+                        other => failures.push(format!("{path}: {:?}", other.map(|r| r.status))),
+                    }
+                }
+                count += 1;
+            }
+            (count, failures)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    std::thread::sleep(Duration::from_millis(1500));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (count, failures) = load.join().unwrap();
+    assert!(count > 0);
+    assert!(
+        failures.is_empty(),
+        "writes failed across the swap: {failures:?}"
+    );
+
+    // Same Instance: no Roll, no restart.
+    assert_eq!(running_node(&daemon, "shop"), pid);
+    assert_eq!(node_generation(&daemon, "shop"), generation);
+    let (new_access, new_secret, _) = node_key(&daemon, "shop");
+    assert_ne!(new_access, access);
+    assert!(bucket.allows(
+        &new_access,
+        &new_secret,
+        KeyAccess::Write,
+        "shop/after-rotation"
+    ));
+    assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/old-key"));
+    // The old key is gone, and the Instance still writes with the new one.
+    assert_eq!(daemon.app_get("shop", "/do?name=a").0, 200);
+    assert_eq!(daemon.app_get("shop", "/r2?k=after"), (200, "ok".into()));
+    assert!(!bucket.keys("shop/").is_empty());
+    assert_eq!(
+        view_of(&daemon, "shop")["storageCredentials"],
+        json!({ "state": "issued" })
+    );
+}
+
+#[test]
+fn a_rotation_whose_old_key_cannot_be_revoked_finishes_when_the_daemon_restarts() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let data = tempfile::TempDir::new().unwrap();
+    let identity = identity();
+    let config = || DaemonConfig {
+        endpoint: Some(proxy.endpoint.clone()),
+        data_dir: Some(data.path().to_path_buf()),
+        storage_credentials: prefix_mode(),
+        secrets_identity: Some(identity.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", writer());
     let (access, secret, _) = node_key(&daemon, "shop");
 
+    // The new key is proved, stored and swapped in; the revoke of the old
+    // one is refused, so the rotation stops half done.
+    proxy.refuse_matching(Some("Action=DeleteAccessKey"));
     let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
-    assert_eq!(status, 409, "{body}\n{}", daemon.logs());
+    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
+    assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/old-still-works"));
+    let (new_access, new_secret, _) = node_key(&daemon, "shop");
+    assert_ne!(new_access, access);
     assert!(
-        body["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("cannot rotate storage credentials")),
-        "{body}"
+        bucket
+            .keys("_organism/secrets/shop")
+            .iter()
+            .any(|key| key.ends_with("storage-rotation.age")),
+        "the rotation is recorded until it settles"
     );
-    assert_eq!(node_key(&daemon, "shop").1, secret);
-    assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-the-refusal"));
-    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
+    daemon.kill();
+
+    proxy.refuse_matching(None);
+    let daemon = harness.daemon_with(&bucket, config());
+    assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=restarted"), "ok");
+    assert_eq!(node_key(&daemon, "shop").0, new_access);
+    assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/old-key"));
+    assert!(bucket.allows(&new_access, &new_secret, KeyAccess::Write, "shop/new-key"));
+    assert!(
+        !bucket
+            .keys("_organism/secrets/shop")
+            .iter()
+            .any(|key| key.ends_with("storage-rotation.age")),
+        "the settled rotation is forgotten"
+    );
 }
 
 /// The App's view, as `GET /apps/{name}` answers it.
@@ -375,10 +512,7 @@ fn switching_from_shared_to_prefix_moves_every_app_onto_its_own_key() {
 }
 
 #[test]
-fn an_app_whose_key_fails_the_probe_on_the_switch_is_not_restored_until_it_passes() {
-    // A workerd App has no fallback onto organismd's own credentials:
-    // `AppCredentials::migrate` has no caller until INFRA-490, so the App
-    // stays down, retried, while its new key fails the probe.
+fn an_app_whose_key_fails_the_probe_on_the_switch_keeps_serving_on_organismds_own_until_rotated() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -402,29 +536,37 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_is_not_restored_until_it_passe
     proxy.refuse_matching(Some("/shop/organism-credentials-probe"));
     let daemon = harness.daemon_with(&bucket, config(prefix_mode()));
     assert_eq!(wait_to_serve(&daemon, "shop-2", "/"), "howdy");
+    // It serves on organismd's own, and says why.
+    assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
     daemon.wait_for_log(
-        "could not restore workerd App shop: App shop's credentials can't write inside its Prefix",
+        "App shop stays on organismd's own storage credentials",
         NODE_TIMEOUT,
     );
+    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     let view = view_of(&daemon, "shop");
-    assert_eq!(view["instances"], json!([]), "{view}");
+    assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
     assert_eq!(
         view_of(&daemon, "shop-2")["storageCredentials"],
         json!({ "state": "issued" })
     );
     assert!(
-        bucket.keys("_organism/secrets/shop").is_empty(),
+        bucket
+            .keys("_organism/secrets/shop/")
+            .iter()
+            .all(|key| !key.ends_with("storage-credentials.age")),
         "the failed key was revoked, not stored"
     );
 
-    // Once the probe passes, the retry puts the App on a key of its own.
+    // A rotation, once the probe passes, moves it onto a key of its own.
     proxy.refuse_matching(None);
-    assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
+    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
     let (access, secret, _) = node_key(&daemon, "shop");
     assert_ne!(access, harness.store.access_key);
     bucket.put("shop/seed", "mine");
     assert!(bucket.allows(&access, &secret, KeyAccess::Read, "shop/seed"));
     assert!(!bucket.allows(&access, &secret, KeyAccess::Read, "shop-2/seed"));
+    assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
 }
 
 #[test]

@@ -127,6 +127,7 @@ pub struct InstanceSpec {
 }
 
 /// A rename-rotated workerd AWS credentials file.
+#[derive(Clone)]
 pub struct CredentialsFile {
     path: PathBuf,
 }
@@ -150,6 +151,11 @@ impl CredentialsFile {
         };
         file.rotate(access_key_id, secret_access_key, session_token)?;
         Ok(file)
+    }
+
+    /// The file of a running Instance, to rotate it.
+    pub fn at(path: PathBuf) -> Self {
+        Self { path }
     }
 
     pub fn path(&self) -> &Path {
@@ -198,6 +204,7 @@ pub struct Instance {
     stderr_task: tokio::task::JoinHandle<Vec<u8>>,
     stdout_task: tokio::task::JoinHandle<()>,
     cgroup: Option<InstanceCgroup>,
+    credentials: CredentialsFile,
 }
 
 impl Instance {
@@ -334,6 +341,7 @@ impl Instance {
             stderr_task,
             stdout_task,
             cgroup: spec.cgroup,
+            credentials: spec.credentials.clone(),
         };
         let written = tokio::select! {
             biased;
@@ -401,6 +409,12 @@ impl Instance {
             )
             .await;
         }
+    }
+
+    /// The Instance's `aws_credentials_file`, which workerd rereads when it
+    /// is replaced by rename.
+    pub(crate) fn credentials(&self) -> &CredentialsFile {
+        &self.credentials
     }
 
     /// The cluster listener the Instance answers `GET /ready` on.
@@ -614,6 +628,7 @@ mod tests {
             stderr_task,
             stdout_task,
             cgroup: None,
+            credentials: CredentialsFile::at(PathBuf::new()),
         };
 
         assert_eq!(candidate.pid(), Some(pid));

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{BackoffView, Deletion, Entry, InstanceHealth, InstanceView, Supervisor};
 use crate::workerd::cgroup::CgroupStats;
-use crate::workerd::launcher::{Instance, ready};
+use crate::workerd::launcher::{CredentialsFile, Instance, ready};
 
 /// How often an Instance's `GET /ready` is probed.
 const READY_INTERVAL: Duration = Duration::from_secs(1);
@@ -35,6 +35,9 @@ pub(super) struct WorkerdInstance {
     pid: u32,
     pub(super) port: u16,
     pub(super) operator_path: PathBuf,
+    /// The Instance's `aws_credentials_file`, rotated in place by rename.
+    pub(super) credentials: CredentialsFile,
+    cluster: SocketAddr,
     started: Instant,
     pub(super) restarts: u32,
     backoff: Mutex<Option<(Instant, Duration)>>,
@@ -75,6 +78,8 @@ impl Supervisor {
             pid: instance.pid().expect("the ready Instance has a pid"),
             port,
             operator_path: instance.operator_path().to_owned(),
+            credentials: instance.credentials().clone(),
+            cluster: instance.cluster_addr(),
             started: Instant::now(),
             restarts,
             backoff: Mutex::new(None),
@@ -198,6 +203,11 @@ impl WorkerdInstance {
 
     pub(super) async fn exited(&self) {
         let _ = self.exit.clone().wait_for(Option::is_some).await;
+    }
+
+    /// Whether the Instance answers `GET /ready` on its cluster listener.
+    pub(super) async fn answers_ready(&self) -> bool {
+        matches!(ready(self.cluster).await, Ok(true))
     }
 
     pub(super) fn uptime(&self) -> Duration {
@@ -348,6 +358,8 @@ mod tests {
             pid: 1,
             port: 1,
             operator_path: PathBuf::new(),
+            credentials: CredentialsFile::at(PathBuf::new()),
+            cluster: SocketAddr::from(([127, 0, 0, 1], 0)),
             started: Instant::now(),
             restarts: 0,
             backoff: Mutex::new(None),

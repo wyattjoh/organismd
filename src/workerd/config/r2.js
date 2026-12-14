@@ -44,7 +44,23 @@ async function hmac(secret, value) {
 
 // No request-controlled authority, redirects, or inherited headers. The Config
 // also routes every outbound fetch from this Worker to the one ExternalServer.
+async function credentials(env) {
+  const response = await env.CREDENTIALS.fetch("http://credentials/aws-credentials");
+  if (!response.ok) throw new Error(`storage credentials unreadable: ${response.status}`);
+  const values = {};
+  for (const line of (await response.text()).split("\n")) {
+    const at = line.indexOf("=");
+    if (at > 0) values[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+  }
+  return {
+    accessKey: values.AWS_ACCESS_KEY_ID,
+    secretKey: values.AWS_SECRET_ACCESS_KEY,
+    sessionToken: values.AWS_SESSION_TOKEN,
+  };
+}
+
 async function s3(env, method, key, params = {}, attributes, body = null) {
+  const creds = await credentials(env);
   const headers = new Headers(attributes);
   const path = `/${awsEncode(env.BUCKET)}${key === null ? "" : `/${awsPath(key)}`}`;
   const query = Object.entries(params)
@@ -58,7 +74,7 @@ async function s3(env, method, key, params = {}, attributes, body = null) {
   headers.set("host", new URL(env.ORIGIN).host);
   headers.set("x-amz-date", timestamp);
   headers.set("x-amz-content-sha256", "UNSIGNED-PAYLOAD");
-  if (env.SESSION_TOKEN) headers.set("x-amz-security-token", env.SESSION_TOKEN);
+  if (creds.sessionToken) headers.set("x-amz-security-token", creds.sessionToken);
   const names = [...headers.keys()].sort();
   const canonicalHeaders = names
     .map(
@@ -72,7 +88,7 @@ async function s3(env, method, key, params = {}, attributes, body = null) {
   const signed = names.join(";");
   const canonical = [method, path, query, canonicalHeaders, signed, "UNSIGNED-PAYLOAD"].join("\n");
   const hash = hex(await crypto.subtle.digest("SHA-256", encoder.encode(canonical)));
-  const dayKey = await hmac(encoder.encode(`AWS4${env.SECRET_KEY}`), date);
+  const dayKey = await hmac(encoder.encode(`AWS4${creds.secretKey}`), date);
   const regionKey = await hmac(dayKey, env.REGION);
   const serviceKey = await hmac(regionKey, "s3");
   const signingKey = await hmac(serviceKey, "aws4_request");
@@ -81,7 +97,7 @@ async function s3(env, method, key, params = {}, attributes, body = null) {
   );
   headers.set(
     "authorization",
-    `AWS4-HMAC-SHA256 Credential=${env.ACCESS_KEY}/${scope}, SignedHeaders=${signed}, Signature=${signature}`,
+    `AWS4-HMAC-SHA256 Credential=${creds.accessKey}/${scope}, SignedHeaders=${signed}, Signature=${signature}`,
   );
   const send = (outboundBody) =>
     fetch(`${env.ORIGIN}${path}${query ? `?${query}` : ""}`, {

@@ -1,9 +1,10 @@
 //! Generate the private R2 protocol Worker and its single S3 outbound target.
 
+use std::path::PathBuf;
+
 use serde_json::{Value, json};
 
 use super::{WorkerInput, array};
-use crate::config::Credentials;
 use crate::workerd_capnp::{service, worker};
 
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod tests;
 
 pub(super) const PROXY: &str = "__organism-r2";
 const STORE: &str = "__organism-r2-store";
+const CREDENTIALS: &str = "__organism-r2-credentials";
 const MODULE: &str = include_str!("r2.js");
 
 pub(crate) struct R2Store {
@@ -18,7 +20,10 @@ pub(crate) struct R2Store {
     pub bucket: String,
     pub prefix: String,
     pub region: String,
-    pub credentials: Credentials,
+    /// The directory holding the Instance's `aws-credentials` file, which
+    /// the proxy reads on each request so a rotation by rename reaches it
+    /// with no restart.
+    pub credentials_dir: PathBuf,
 }
 
 pub(super) fn bindings<'a>(worker: &WorkerInput<'a>) -> Result<&'a [Value], String> {
@@ -32,14 +37,14 @@ pub(super) fn service_count(workers: &[WorkerInput<'_>]) -> Result<usize, String
             if worker.artifact.module.is_none() {
                 return Err("r2_buckets needs a Worker, but there is no main".into());
             }
-            count = 2;
+            count = 3;
         }
     }
     Ok(count)
 }
 
 pub(super) fn private_service(name: &str) -> bool {
-    matches!(name, PROXY | STORE)
+    matches!(name, PROXY | STORE | CREDENTIALS)
 }
 
 pub(super) fn write_binding(
@@ -113,6 +118,19 @@ pub(super) fn write_services(
         external.init_http();
     }
 
+    // The proxy reads the App's credentials file on each request, through a
+    // read-only disk service, so a rotation by rename reaches it with no
+    // restart and no secret sits in the Config.
+    let path = if redact {
+        PathBuf::from("<credentials>")
+    } else {
+        store.credentials_dir.clone()
+    };
+    let mut disk = services.reborrow().get((at + 2) as u32);
+    disk.set_name(CREDENTIALS);
+    let mut disk_config = disk.init_disk();
+    disk_config.set_path(path.to_string_lossy());
+    disk_config.set_writable(false);
     let mut service = services.reborrow().get(at as u32);
     service.set_name(PROXY);
     let mut proxy = service.init_worker();
@@ -122,27 +140,20 @@ pub(super) fn write_services(
     let mut module = modules.reborrow().get(0);
     module.set_name("r2.js");
     module.set_es_module(MODULE);
-    // Workerd's schema represents secret text as ordinary Text bindings. Only
-    // the private Worker receives these values, and Version input uses blanks.
-    let credentials = &store.credentials;
-    let secret = |value| if redact { "" } else { value };
     let settings = [
         ("ORIGIN", endpoint.as_str().trim_end_matches('/')),
         ("REGION", store.region.as_str()),
         ("BUCKET", store.bucket.as_str()),
         ("APP", store.prefix.as_str()),
-        ("ACCESS_KEY", secret(&credentials.access_key_id)),
-        ("SECRET_KEY", secret(&credentials.secret_access_key)),
-        (
-            "SESSION_TOKEN",
-            secret(credentials.session_token.as_deref().unwrap_or("")),
-        ),
     ];
-    let mut bindings = proxy.init_bindings(settings.len() as u32);
+    let mut bindings = proxy.init_bindings(settings.len() as u32 + 1);
     for (index, (name, value)) in settings.into_iter().enumerate() {
         let mut binding = bindings.reborrow().get(index as u32);
         binding.set_name(name);
         binding.set_text(value);
     }
+    let mut credentials = bindings.get(settings.len() as u32);
+    credentials.set_name("CREDENTIALS");
+    credentials.init_service().set_name(CREDENTIALS);
     Ok(())
 }

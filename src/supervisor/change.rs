@@ -65,11 +65,13 @@ impl Supervisor {
         .map_err(|error| Error::Internal(anyhow!("the change to App failed: {error}")))?
     }
 
-    /// Rotates the App's storage credentials: new ones are issued and
-    /// proved beside the App's, the App is Rolled onto them, and its old
-    /// ones are revoked once the old Node has stopped. A Roll that fails
-    /// leaves the App on its old credentials and revokes the new. Refused
-    /// in `shared` mode, where Apps hold organismd's own.
+    /// Rotates the App's storage credentials without a Roll: new ones are
+    /// issued and proved beside the App's, each running Instance's
+    /// `aws_credentials_file` is replaced by rename (workerd rereads it when
+    /// it changes, so its PID and generation stay), and, once the Instance
+    /// still answers, the old ones are revoked. A failure before then puts
+    /// the old ones back and revokes the new. Refused in `shared` mode,
+    /// where Apps hold organismd's own.
     pub async fn rotate_storage_credentials(
         self: &Arc<Self>,
         name: &str,
@@ -80,7 +82,7 @@ impl Supervisor {
                 "App {name} has no storage credentials of its own to rotate: storageCredentials.mode is shared"
             )));
         }
-        let (_lock, created, managed_by) = self.live_entry(name, |entry| {
+        let (lock, created, managed_by) = self.live_entry(name, |entry| {
             (
                 entry.roll_lock.clone(),
                 entry.created,
@@ -88,11 +90,85 @@ impl Supervisor {
             )
         })?;
         state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
-        check_incarnation(name, created, self.live_entry(name, |entry| entry.created)?)?;
-        // The workerd Roll doesn't reissue an App's storage credentials yet.
-        Err(Error::Conflict(format!(
-            "App {name} cannot rotate storage credentials without a supported Roll"
-        )))
+        // Held across the rotation, so no Roll or restart starts an Instance
+        // on credentials about to be replaced.
+        let _roll = lock.lock().await;
+        self.refuse_while_closing()?;
+        let node = self.live_entry(name, |entry| {
+            check_incarnation(name, created, entry.created)?;
+            Ok::<_, Error>(entry.workerd.clone().filter(|node| node.running()))
+        })??;
+        let credentials = self.storage.credentials();
+        let old = credentials.rotate(name, created).await.map_err(|error| {
+            Error::Internal(error.context(format!("rotate App {name}'s storage credentials")))
+        })?;
+        if let Some(node) = node
+            && let Err(error) = self.swap_credentials(name, &node, &old).await
+        {
+            if let Err(restore) = credentials.restore(name, created, &old).await {
+                eprintln!(
+                    "organismd: could not put App {name} back on its old storage credentials: {restore:#}"
+                );
+            }
+            return Err(Error::Internal(error.context(format!(
+                "App {name} stays on its old storage credentials"
+            ))));
+        }
+        credentials.retire(name, created, &old).await.map_err(|error| {
+            Error::Internal(error.context(format!(
+                "App {name} runs on its new storage credentials, but its old ones are not revoked yet"
+            )))
+        })?;
+        let view = self.live_entry(name, |entry| entry.view())?;
+        Ok(self.with_service(view))
+    }
+
+    /// Replaces `node`'s credentials file by rename with the App's current
+    /// credentials and confirms the Instance is still alive and ready on
+    /// them; on failure puts `old` back in the file.
+    async fn swap_credentials(
+        &self,
+        name: &str,
+        node: &Arc<super::workerd_instance::WorkerdInstance>,
+        old: &crate::config::Credentials,
+    ) -> anyhow::Result<()> {
+        let new = self.app_credentials(name)?;
+        let file = &node.credentials;
+        let put = |credentials: &crate::config::Credentials| {
+            file.rotate(
+                &credentials.access_key_id,
+                &credentials.secret_access_key,
+                credentials.session_token.as_deref(),
+            )
+        };
+        put(&new)?;
+        let confirmed = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if !node.running() {
+                    anyhow::bail!("the Instance exited after its credentials were replaced");
+                }
+                if node.answers_ready().await {
+                    return Ok(());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "the Instance did not answer ready after its credentials were replaced"
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        .await;
+        if let Err(error) = confirmed {
+            if let Err(put_back) = put(old) {
+                eprintln!(
+                    "organismd: could not put App {name}'s old credentials file back: {put_back:#}"
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Records the change to incarnation `created` of the App, unless its

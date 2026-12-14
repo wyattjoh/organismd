@@ -41,20 +41,12 @@ pub trait CredentialBackend: Send + Sync {
     async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()>;
     /// Revokes whatever App `app` was issued; Ok when it holds nothing.
     async fn revoke(&self, app: &str) -> anyhow::Result<()>;
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation is wired by INFRA-490"
-    )]
     /// Issues App `app` credentials beside `current`, which keep working
     /// until [`CredentialBackend::revoke_key`] revokes them, so its Nodes
     /// can Roll from one to the other.
     async fn rotate(&self, _app: &str, _current: &Credentials) -> anyhow::Result<Credentials> {
         anyhow::bail!("this store can't rotate an App's storage credentials")
     }
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation is wired by INFRA-490"
-    )]
     /// Revokes only `credentials`, one of those App `app` was issued,
     /// leaving the others working; Ok when they are already gone.
     async fn revoke_key(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
@@ -369,10 +361,6 @@ impl AppCredentials {
         ensured
     }
 
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation is wired by INFRA-490"
-    )]
     /// [`Self::ensure`] for App `app`, incarnation `created`, restored from
     /// the Registry. One without stored credentials ran on organismd's own
     /// before `shared` was switched off; should its new ones fail, it keeps
@@ -445,10 +433,6 @@ impl AppCredentials {
         self.errors.lock().unwrap().insert(app.to_string(), error);
     }
 
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation is wired by INFRA-490"
-    )]
     /// Whether `credentials` are organismd's own, as an App left on them by
     /// [`Self::migrate`] holds.
     fn is_own(&self, credentials: &Credentials) -> bool {
@@ -540,10 +524,6 @@ impl AppCredentials {
         self.vault.is_some() && self.backend.rotates()
     }
 
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation is wired by INFRA-490"
-    )]
     /// Issues and proves new credentials for App `app`, incarnation
     /// `created`, beside those it holds, and holds and stores them in their
     /// place, so its next Node runs on them. Returns the old ones, which
@@ -565,6 +545,7 @@ impl AppCredentials {
         .with_context(|| format!("issue App {app} new storage credentials"))?;
         let kept = async {
             self.backend.probe(app, &new).await?;
+            vault.save_pending(app, created, &old, &new).await?;
             vault.save(app, created, &new).await
         }
         .await;
@@ -578,33 +559,65 @@ impl AppCredentials {
                     "organismd: could not revoke App {app}'s new storage credentials after the rotation failed: {revoke:#}"
                 );
             }
+            let _ = vault.remove_pending(app, created).await;
             return Err(error);
         }
         self.held(app, created, new);
         Ok(old)
     }
 
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation is wired by INFRA-490"
-    )]
     /// Revokes `old`, the credentials App `app` held before a rotation,
     /// once no Node holds them; organismd's own, which an App left on them
     /// by [`Self::migrate`] held, are only no longer used.
-    pub async fn retire(&self, app: &str, old: &Credentials) -> anyhow::Result<()> {
-        if self.is_own(old) {
-            return Ok(());
-        }
-        self.backend
-            .revoke_key(app, old)
-            .await
-            .with_context(|| format!("revoke App {app}'s old storage credentials"))
+    pub async fn retire(&self, app: &str, created: u64, old: &Credentials) -> anyhow::Result<()> {
+        let _changing = self.changing.lock().await;
+        self.retired(app, created, old).await
     }
 
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation is wired by INFRA-490"
-    )]
+    /// [`Self::retire`], under the `changing` lock.
+    async fn retired(&self, app: &str, created: u64, old: &Credentials) -> anyhow::Result<()> {
+        if !self.is_own(old) {
+            self.backend
+                .revoke_key(app, old)
+                .await
+                .with_context(|| format!("revoke App {app}'s old storage credentials"))?;
+        }
+        match &self.vault {
+            Some(vault) => vault.remove_pending(app, created).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Finishes or undoes a rotation a stopped organismd left half done,
+    /// before App `app`, incarnation `created`, starts: holding the new
+    /// credentials, it revokes the old; still on the old, it revokes the new.
+    /// Never run while a rotation of the App is in flight (the caller holds
+    /// the App's Roll lock).
+    pub async fn settle(&self, app: &str, created: u64) -> anyhow::Result<()> {
+        let _changing = self.changing.lock().await;
+        let Some(vault) = &self.vault else {
+            return Ok(());
+        };
+        let Some((old, new)) = vault.load_pending(app, created).await? else {
+            return Ok(());
+        };
+        let Some(held) = vault.load(app, created).await? else {
+            return vault.remove_pending(app, created).await;
+        };
+        if held.access_key_id == new.access_key_id {
+            return self.retired(app, created, &old).await;
+        }
+        if held.access_key_id == old.access_key_id {
+            let revoked = match self.is_own(&old) {
+                true => self.backend.revoke(app).await,
+                false => self.backend.revoke_key(app, &new).await,
+            };
+            revoked
+                .with_context(|| format!("revoke App {app}'s unused new storage credentials"))?;
+        }
+        vault.remove_pending(app, created).await
+    }
+
     /// Puts App `app`, incarnation `created`, back on `old` after a
     /// rotation whose Roll failed, and revokes the credentials it rotated
     /// to. An App rotated off organismd's own goes back to them, with
@@ -626,6 +639,7 @@ impl AppCredentials {
             }
             false => vault.save(app, created, old).await?,
         }
+        vault.remove_pending(app, created).await?;
         let new = (self.issued.lock().unwrap()).insert(app.to_string(), (created, old.clone()));
         let Some((_, new)) = new.filter(|(_, new)| new.access_key_id != old.access_key_id) else {
             return Ok(());
@@ -655,6 +669,32 @@ struct Stored {
     secret_access_key: String,
 }
 
+impl Stored {
+    fn of(credentials: &Credentials) -> Self {
+        Self {
+            access_key_id: credentials.access_key_id.clone(),
+            secret_access_key: credentials.secret_access_key.clone(),
+        }
+    }
+
+    fn credentials(self) -> Credentials {
+        Credentials {
+            access_key_id: self.access_key_id,
+            secret_access_key: self.secret_access_key,
+            session_token: None,
+        }
+    }
+}
+
+/// A rotation in flight, stored before the App's credentials move from `old`
+/// to `new`, so a restarted organismd can finish it (revoke `old`) or undo
+/// it (revoke `new`) by which of the two the App holds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Pending {
+    old: Stored,
+    new: Stored,
+}
+
 impl Vault {
     fn key(app: &str, created: u64) -> String {
         format!("_organism/secrets/{app}/{created}/storage-credentials.age")
@@ -681,15 +721,56 @@ impl Vault {
         }))
     }
 
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation is wired by INFRA-490"
-    )]
     async fn remove(&self, app: &str, created: u64) -> anyhow::Result<()> {
         self.bucket()?
             .delete(&Self::key(app, created))
             .await
             .with_context(|| format!("remove App {app}'s stored storage credentials"))
+    }
+
+    fn pending_key(app: &str, created: u64) -> String {
+        format!("_organism/secrets/{app}/{created}/storage-rotation.age")
+    }
+
+    async fn save_pending(
+        &self,
+        app: &str,
+        created: u64,
+        old: &Credentials,
+        new: &Credentials,
+    ) -> anyhow::Result<()> {
+        let pending = Pending {
+            old: Stored::of(old),
+            new: Stored::of(new),
+        };
+        let ciphertext = (self.sealer.seal(&serde_json::to_vec(&pending)?))
+            .with_context(|| format!("encrypt App {app}'s pending storage rotation"))?;
+        self.bucket()?
+            .put(&Self::pending_key(app, created), ciphertext)
+            .await
+            .with_context(|| format!("store App {app}'s pending storage rotation"))
+    }
+
+    async fn load_pending(
+        &self,
+        app: &str,
+        created: u64,
+    ) -> anyhow::Result<Option<(Credentials, Credentials)>> {
+        let Some(ciphertext) = self.bucket()?.get(&Self::pending_key(app, created)).await? else {
+            return Ok(None);
+        };
+        let plaintext = (self.sealer.open(&ciphertext))
+            .with_context(|| format!("decrypt App {app}'s pending storage rotation"))?;
+        let pending: Pending = serde_json::from_slice(&plaintext)
+            .with_context(|| format!("read App {app}'s pending storage rotation"))?;
+        Ok(Some((pending.old.credentials(), pending.new.credentials())))
+    }
+
+    async fn remove_pending(&self, app: &str, created: u64) -> anyhow::Result<()> {
+        self.bucket()?
+            .delete(&Self::pending_key(app, created))
+            .await
+            .with_context(|| format!("remove App {app}'s pending storage rotation"))
     }
 
     async fn save(&self, app: &str, created: u64, credentials: &Credentials) -> anyhow::Result<()> {

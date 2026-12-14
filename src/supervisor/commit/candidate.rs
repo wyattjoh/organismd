@@ -241,8 +241,9 @@ impl Supervisor {
             .await
             .map_err(Error::Internal)?;
         let app_credentials = self.app_credentials(app).map_err(Error::Internal)?;
+        let credentials_dir = data_dir.join("credentials");
         let credentials = CredentialsFile::new(
-            &data_dir,
+            &credentials_dir,
             &app_credentials.access_key_id,
             &app_credentials.secret_access_key,
             app_credentials.session_token.as_deref(),
@@ -257,7 +258,7 @@ impl Supervisor {
             bucket: store_bucket.to_owned(),
             prefix: app.clone(),
             region: region.to_owned(),
-            credentials: app_credentials,
+            credentials_dir,
         };
         let mut bucket_options = vec![
             format!("aws_region={region}"),
