@@ -325,8 +325,8 @@ export const workerAccessWithin = Effect.fn(function* (stack: AccessStack, fqn: 
 });
 
 /**
- * Why celld can't serve the Worker's `assets` as given, or `undefined` when
- * it can. celld's asset routing takes what Alchemy's does except the legacy
+ * Why organismd can't serve the Worker's `assets` as given, or `undefined` when
+ * it can. organismd's asset routing takes what Alchemy's does except the legacy
  * `serveDirectly`, and it checks `runWorkerFirst` routes the same way.
  */
 const assetsRefusal = (assets: unknown): string | undefined => {
@@ -496,7 +496,7 @@ export type DataCheck<Props> = {
    */
   pinned: (props: Props) => string | undefined;
   /**
-   * Why celld can't use `name`, or `undefined` when it can.
+   * Why organismd can't use `name`, or `undefined` when it can.
    */
   checkName: (name: string) => string | undefined;
   /**
@@ -506,7 +506,7 @@ export type DataCheck<Props> = {
 };
 
 /**
- * celld's rule for a name that becomes a cell scope (KV, D1, and Queue): 1
+ * organismd's rule for a name that becomes a scope (KV, D1, and Queue): 1
  * to 255 ASCII letters, digits, and `_ - . : $`.
  */
 const cellScopeName = (name: string) =>
@@ -519,7 +519,7 @@ const cellScopeName = (name: string) =>
     : "use 1 to 255 ASCII letters, digits, and `_ - . : $`";
 
 /**
- * celld's rule for an R2 bucket name, which becomes one key segment in the
+ * organismd's rule for an R2 bucket name, which becomes one key segment in the
  * App's Prefix.
  */
 const bucketName = (name: string) =>
@@ -561,7 +561,7 @@ export const KV_CHECK: DataCheck<Cloudflare.KV.NamespaceProps> = {
 
 /**
  * D1 databases: named by their name, without imports or clones; their
- * migrations' table must be one celld takes, and the sweep reads their files
+ * migrations' table must be one organismd takes, and the sweep reads their files
  * (`d1MigrationsRefusal`).
  */
 export const D1_CHECK: DataCheck<Cloudflare.D1.DatabaseProps> = {
@@ -577,7 +577,7 @@ export const D1_CHECK: DataCheck<Cloudflare.D1.DatabaseProps> = {
 
 /**
  * Queues: named by their name, without a jurisdiction or any queue-level
- * retention or delivery settings, which celld has none of.
+ * retention or delivery settings, which organismd has none of.
  */
 export const QUEUE_CHECK: DataCheck<Cloudflare.Queues.QueueProps> = {
   kind: "Queue",
@@ -662,7 +662,7 @@ export const consumersOf = (stack: Declared, fqn: string) =>
 /**
  * Why a stack's Queue Consumers can't be deployed, or `undefined` when they
  * can: each must name a Worker its component deploys, whose own Artifact
- * carries the consumer; and no two may consume one queue, because celld delivers a queue to one consumer.
+ * carries the consumer; and no two may consume one queue, because organismd delivers a queue to one consumer.
  */
 const consumersRefusal = Effect.fn(function* (stack: Declared) {
   const consumed = new Map<string, string>();
@@ -771,7 +771,7 @@ const serviceTargetRefusal = (stack: Declared, fqn: string) => {
 
 /**
  * Why an App's Workers can't run together, or `undefined` when they can:
- * celld keeps one Durable Object class registry per App and fails a
+ * organismd keeps one Durable Object class registry per App and fails a
  * generation that declares a class twice, which leaves its Node unable to
  * start, so two of its Workers hosting one class are refused, naming both.
  */
@@ -947,7 +947,7 @@ const resourceRefusal = (
 };
 
 /**
- * Why celld can't apply a D1 database's migrations, naming it, or
+ * Why organismd can't apply a D1 database's migrations, naming it, or
  * `undefined` when it can or the resource is no database.
  */
 const d1MigrationsRefusal = Effect.fn(function* (

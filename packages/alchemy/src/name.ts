@@ -1,25 +1,25 @@
 // Script names: an App's name doubles as its Prefix and its anchor Worker's
-// script name, so it follows celld's script-name rules.
+// script name, so it follows organismd's script-name rules.
 import { createPhysicalName } from "alchemy/PhysicalName";
 import * as Effect from "effect/Effect";
 
 /**
- * celld's script-name length limit.
+ * organismd's script-name length limit.
  */
 export const MAX_SCRIPT_NAME = 63;
 
 /**
- * Whether `name` follows celld's script-name rules: 1 to 63 bytes of
+ * Whether `name` follows organismd's script-name rules: 1 to 63 bytes of
  * `[a-z0-9-]`, starting and ending with a letter or digit.
  *
  * @param name - The candidate name.
- * @returns `true` when celld accepts it.
+ * @returns `true` when organismd accepts it.
  */
 export const isScriptName = (name: string): boolean =>
   name.length <= MAX_SCRIPT_NAME && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(name);
 
 /**
- * Normalizes a generated name to celld's script-name rules: lowercase, every
+ * Normalizes a generated name to organismd's script-name rules: lowercase, every
  * other character a dash, runs of dashes collapsed, and no dash at either end.
  *
  * @param name - A name such as Alchemy's physical name.
@@ -34,7 +34,7 @@ export const normalizeScriptName = (name: string): string =>
 
 /**
  * The default name for a resource: Alchemy's full physical name (stack,
- * logical ID, stage, and instance ID), normalized to celld's script-name
+ * logical ID, stage, and instance ID), normalized to organismd's script-name
  * rules. Because it includes the instance ID, a Replacement always gets a
  * fresh name (ADR 0007).
  *

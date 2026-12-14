@@ -68,8 +68,7 @@ pub enum Stream {
 
 /// A line's level. A Worker's `console.error` and `console.warn` are
 /// `error` and `warn`; its other `console` methods are all `log`, since
-/// celld prints them alike. celld's own lines keep their tracing level,
-/// though .
+/// workerd prints them alike. organismd's own lines keep their tracing level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {

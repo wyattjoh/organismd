@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use super::Module;
 
-/// celld's tracking table when a database sets no `migrations_table`.
+/// organismd's tracking table when a database sets no `migrations_table`.
 const DEFAULT_TABLE: &str = "d1_migrations";
 /// The directory a database's migrations are in when it sets no
 /// `migrations_dir`.
@@ -34,7 +34,7 @@ pub(crate) fn declared(config: &Map<String, Value>) -> Result<Vec<Declared<'_>>,
         };
         if entry.get("migrations_pattern").is_some() {
             return Err(format!(
-                "{field}.migrations_pattern: celld reads every .sql file in migrations_dir instead"
+                "{field}.migrations_pattern: organismd reads every .sql file in migrations_dir instead"
             ));
         }
         let table = match entry.get("migrations_table") {
@@ -97,7 +97,7 @@ pub(crate) fn normalize_workerd_bindings(config: &mut Map<String, Value>) -> Res
     Ok(())
 }
 
-/// Whether `name` is the plain identifier celld takes as a tracking table.
+/// Whether `name` is the plain identifier organismd takes as a tracking table.
 fn identifier(name: &str) -> bool {
     let mut characters = name.chars();
     characters
@@ -108,7 +108,7 @@ fn identifier(name: &str) -> bool {
 
 /// Checks the Artifact's `migrations` against its `config`: each a
 /// `.sql` file directly inside a declared database's `migrations_dir`,
-/// named with the numeric prefix celld orders them by, none used twice nor
+/// named with the numeric prefix organismd orders them by, none used twice nor
 /// one of `taken`, the project's other files.
 pub(super) fn validate(
     config: &Map<String, Value>,
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_settings_celld_does_not_take() {
+    fn refuses_settings_organismd_does_not_take() {
         for (entry, why) in [
             (
                 json!({ "database_name": "shop", "migrations_table": "bad-name" }),

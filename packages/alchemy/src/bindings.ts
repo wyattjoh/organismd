@@ -1,6 +1,6 @@
 // A Worker's binding data, as the stock Cloudflare binding layers record it
 // through `worker.bind`, its Queue Consumers, and its string `env` values,
-// translated into celld's `wrangler.json` shapes. What celld can't run is
+// translated into organismd's `wrangler.json` shapes. What organismd can't run is
 // refused by name before anything is written.
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import { isResolved } from "alchemy/Diff";
@@ -64,7 +64,7 @@ export const ENV_BINDING_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Keys Alchemy adds to a binding for its own use, which celld never sees.
+ * Keys Alchemy adds to a binding for its own use, which organismd never sees.
  */
 const ALCHEMY_ONLY_KEYS = new Set(["queueId", "shim"]);
 
@@ -152,7 +152,7 @@ const serviceKey = (entry: Record<string, unknown>) =>
 
 /**
  * The refusal for a Workflow binding `name` whose class `className` is
- * hosted by the Worker `host`, naming the workaround. celld runs a Workflow
+ * hosted by the Worker `host`, naming the workaround. organismd runs a Workflow
  * only in the Worker that declares it.
  *
  * @param name - The binding's name.
@@ -186,7 +186,7 @@ const isHosted = (item: Item, script: string | undefined) =>
 
 /**
  * The refusal for a Durable Object binding `name` that reaches class
- * `className` on the Worker `host`, naming the workaround. celld drops a
+ * `className` on the Worker `host`, naming the workaround. organismd drops a
  * binding's `script_name` and keys its objects by the binding Worker, so it
  * can't reach another Worker's objects.
  *
@@ -375,7 +375,7 @@ export const refusalOf = (
 
 /**
  * The Durable Object classes a Worker has retired: those it hosted before or
- * had retired, and hosts no longer. celld leaves their objects in the App's
+ * had retired, and hosts no longer. organismd leaves their objects in the App's
  * Prefix, so hosting one again under the same script serves them again.
  *
  * @param previous - The classes the Worker hosted before.
@@ -401,14 +401,14 @@ export const hostedBindings = (rows: readonly BindingRow[], script: string | und
   );
 
 /**
- * One binding in the shape celld's `wrangler.json` section for its type
+ * One binding in the shape organismd's `wrangler.json` section for its type
  * takes, without the Alchemy-only keys.
  */
 const wranglerEntry = (item: Item): Record<string, unknown> => {
   switch (item.type) {
     case "kv_namespace":
       return { binding: item.name, id: item.namespaceId };
-    // celld identifies a D1 database by its name; an Organism's D1 ids are
+    // organismd identifies a D1 database by its name; an Organism's D1 ids are
     // their names.
     case "d1":
       return { binding: item.name, database_name: item.databaseId };
@@ -444,7 +444,7 @@ const wranglerEntry = (item: Item): Record<string, unknown> => {
 };
 
 /**
- * One Queue Consumer in celld's `queues.consumers` shape. celld counts the
+ * One Queue Consumer in organismd's `queues.consumers` shape. organismd counts the
  * batch timeout in whole seconds, so Alchemy's milliseconds round up.
  *
  * @param props - The Consumer resource's resolved props.
@@ -466,7 +466,7 @@ export const consumerEntry = (props: Cloudflare.Queues.ConsumerProps): Record<st
 };
 
 /**
- * The celld `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
+ * The organismd `wrangler.json` keys for a Worker's bindings: KV namespaces, D1
  * databases, R2 buckets, Queue producers and consumers, service bindings to
  * the App's other Workers, Dynamic Worker loaders, the Workflows it hosts,
  * and the Durable Object namespaces it hosts, each of whose classes a migration
@@ -510,10 +510,10 @@ export const bindingConfig = (
     durable_objects: durableObjects.length > 0 ? { bindings: durableObjects } : undefined,
     services: entries("service"),
     worker_loaders: entries("worker_loader"),
-    // celld keeps a Workflow's instances as cells of a hidden class of this
+    // workerd keeps a Workflow's instances in a hidden class of this
     // script, so each one is hosted here.
     workflows: entries("workflow").map((entry) => ({ ...entry, script_name: script })),
-    // celld keeps no migration history of its own, so each class gets the
+    // organismd keeps no migration history, so each class gets the
     // step that creates it, every time.
     migrations: [
       ...classes.map((className) => ({

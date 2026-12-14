@@ -186,7 +186,7 @@ pub(crate) fn validate_class_requests(requested: &[RequestedClass]) -> Result<()
     Ok(())
 }
 
-/// ADR 0025's celld-compatible class key. `str::len()` is UTF-8 byte length.
+/// ADR 0025's class key. `str::len()` is UTF-8 byte length.
 pub fn derive_unique_key(class: &ClassId) -> String {
     format!(
         "cells:v1:{}:{}:{}",
@@ -206,7 +206,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derives_celld_compatible_keys_using_utf8_byte_length() {
+    fn derives_class_keys_using_utf8_byte_length() {
         let class = ClassId::new("shop", "Counter");
         assert_eq!(derive_unique_key(&class), "cells:v1:4:shop:Counter");
         let unicode = ClassId::new("é", "Counter");

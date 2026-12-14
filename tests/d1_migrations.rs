@@ -139,8 +139,8 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
     };
     let anchor = daemon.stage(shop("v1"));
     committed(&daemon, &[(&store, "store"), (&anchor, "shop")]);
-    // Applied once for both Workers: celld would skip a second run, so
-    // only organismd's log tells one run from two.
+    // Applied once for both Workers: the daemon would skip a second run, so
+    // only its log tells one run from two.
     assert_eq!(applied_lines(&daemon, "0001_items.sql", "shop-db"), 1);
     assert_eq!(applied_lines(&daemon, "0001_lines.sql", "logs-db"), 1);
 

@@ -1,6 +1,6 @@
 // Identity-only providers for the stock Cloudflare data resources: KV
 // namespaces, D1 databases, Queues, and R2 buckets. On an Organism each one
-// is just a name that celld resolves inside the binding App's Prefix, so
+// is just a name that organismd resolves inside the binding App's Prefix, so
 // creating one writes nothing, its id is its name, and deleting it is a
 // no-op; the data goes when the App's Prefix does (ADR 0007). Queue Consumers
 // are identity-only too: the consuming Worker's Artifact carries them, as
@@ -199,7 +199,7 @@ export const NamespaceLive = () =>
 
 /**
  * The D1 database provider: its `databaseId` is its name, which is how
- * celld identifies it. Its migrations ship in the Artifact of each Worker
+ * organismd identifies it. Its migrations ship in the Artifact of each Worker
  * binding it, and organismd applies them at Commit (ADR 0020).
  */
 export const DatabaseLive = () =>
@@ -285,7 +285,7 @@ export const BucketLive = () =>
   });
 
 /**
- * The Queue Consumer provider. celld attaches a consumer when its Worker is
+ * The Queue Consumer provider. organismd attaches a consumer when its Worker is
  * deployed, so the Worker provider folds every Consumer into its Worker's
  * Artifact (ADR 0004) and the Consumer itself writes nothing. Deleting one
  * changes its Worker's Artifact, whose next Commit detaches it.
@@ -415,7 +415,7 @@ type WorkflowProps = Cloudflare.WorkflowResourceProps;
 type WorkflowAttributes = Cloudflare.WorkflowResourceAttrs;
 
 /**
- * The Workflow provider. celld runs a Workflow in the Worker that
+ * The Workflow provider. organismd runs a Workflow in the Worker that
  * declares it, so the Worker provider puts each Workflow binding in its
  * Worker's Artifact and the Workflow itself writes nothing; its instances
  * live in the App's Prefix. Its host is its `scriptName`, or, for a pinned

@@ -1,8 +1,8 @@
 //! Artifacts: pre-built Workers staged with organismd before an App Commits
 //! them. An Artifact is one JavaScript module, optional wasm modules, and
-//! config already in celld's `wrangler.json` shapes (ADR 0004), plus the
+//! config already in organismd's `wrangler.json` shapes (ADR 0004), plus the
 //! manifest of its static assets, whose bodies are staged on their own
-//! (`assets`). An asset-only Artifact has no module and deploys as celld's
+//! (`assets`). An asset-only Artifact has no module and deploys as organismd's
 //! asset-only project. It is stored content-addressed under
 //! `_organism/artifacts/`.
 
@@ -23,21 +23,21 @@ use serde_json::{Map, Value};
 const ARTIFACTS_PREFIX: &str = "_organism/artifacts";
 
 /// Keys organismd writes into the generated `wrangler.json` itself, and keys
-/// that only change celld's esbuild run, which `no_bundle` skips.
+/// that only change organismd's esbuild run, which `no_bundle` skips.
 const RESERVED_CONFIG_KEYS: &[&str] = &["name", "main", "no_bundle", "define", "rules"];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Artifact {
-    /// The JavaScript module; absent for an asset-only Worker, which celld
+    /// The JavaScript module; absent for an asset-only Worker, which organismd
     /// serves without running code. Left out when absent, so the id of an
     /// Artifact with a module stays what it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<Module>,
     #[serde(default)]
     pub wasm: Vec<Module>,
-    /// celld `wrangler.json` keys, such as `compatibility_date`, `vars`, and
-    /// bindings, already in celld's shapes.
+    /// organismd `wrangler.json` keys, such as `compatibility_date`, `vars`, and
+    /// bindings, already in organismd's shapes.
     #[serde(default)]
     pub config: Map<String, Value>,
     /// The static assets `config.assets` serves. Left out when empty, so the

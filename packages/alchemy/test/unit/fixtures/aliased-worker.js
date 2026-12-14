@@ -15,7 +15,7 @@ const seen = (env) => ({
 });
 
 class Backfill extends WorkflowEntrypoint {
-  // celld calls only `run` on a Workflow instance.
+  // workerd calls only `run` on a Workflow instance.
   async run() {
     return seen(this.env);
   }

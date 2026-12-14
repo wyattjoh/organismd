@@ -1,5 +1,5 @@
 // A Worker with no server bundle serves only its static assets: a Vite SPA,
-// a Foldkit app or a StaticSite alone in its App deploys as celld's
+// a Foldkit app or a StaticSite alone in its App deploys as organismd's
 // asset-only project, which honors its `notFoundHandling` and
 // `htmlHandling`, and one bound into a routed App answers every request from
 // its assets through its own Service.

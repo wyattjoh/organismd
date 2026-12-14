@@ -10,7 +10,7 @@ import {
   normalizeScriptName,
 } from "../../src/name.ts";
 
-test("follows celld's script-name rules", () => {
+test("follows the script-name rules", () => {
   for (const name of ["a", "shop", "shop-2", "0x", "a".repeat(MAX_SCRIPT_NAME)]) {
     expect(isScriptName(name)).toBe(true);
   }

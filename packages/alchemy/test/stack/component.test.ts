@@ -401,7 +401,7 @@ export default Alchemy.Stack(
 });
 
 describe("`organism` settings on the Workers of an App", () => {
-  // Explicit limits sized to the host budget: in CI celld measures the whole
+  // Explicit limits sized to the host budget: in CI the daemon measures the whole
   // job cgroup, so a fixed small limit would leave the Node shedding load.
   const memoryMb = memoryBudgetMb / 2;
   const changedMemoryMb = (memoryBudgetMb * 3) / 8;

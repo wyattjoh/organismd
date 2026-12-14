@@ -80,7 +80,7 @@ const sweep = async (
 };
 
 describe("Workflow bindings", () => {
-  test("deploy as celld workflows hosted by the declaring Worker", () => {
+  test("deploy as workflows hosted by the declaring Worker", () => {
     const rows = [workflowRow("Orders")];
     expect(refusalOf(rows, { script: "api", previousClasses: [] })).toBeUndefined();
     expect(bindingConfig(rows, "api")).toEqual({

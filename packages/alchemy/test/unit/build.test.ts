@@ -34,7 +34,7 @@ const input = (overrides: Partial<BuildInput>): BuildInput => ({
 
 /**
  * Runs a built ordinary Worker's module in a fresh Bun process whose console
- * records each call as celld's would see it, then fetches it once.
+ * records each call as organismd's would see it, then fetches it once.
  */
 const consoleCalls = async (module: string): Promise<unknown[][]> => {
   const dir = mkdtempSync(path.join(tmpdir(), "organism-console-"));
@@ -103,7 +103,7 @@ const exportedClass = async (module: string, name: string, method: string) => {
 };
 
 /**
- * Runs a built ordinary Worker's module in a fresh Bun process under celld's
+ * Runs a built ordinary Worker's module in a fresh Bun process under organismd's
  * `raw` env (`cloudflare:workers` stubbed with it as the importable
  * `env`), and returns what it reports: the default export's `fetch`
  * response, and what each `[class, method]` of `calls` returns on a new

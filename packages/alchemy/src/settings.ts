@@ -21,7 +21,7 @@ export type OrganismWorkerOptions = {
    */
   memoryMb?: number | undefined;
   /**
-   * Environment variables of the App's Node's celld process, not the
+   * Environment variables of the App's Node's workerd process, not the
    * Worker's bindings. App-wide, as `memoryMb` is.
    */
   nodeEnv?: Record<string, string> | undefined;

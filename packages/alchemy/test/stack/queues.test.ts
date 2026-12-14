@@ -55,7 +55,7 @@ export default Alchemy.Stack(
         "consumed first",
       );
 
-      // celld fires a `* * * * *` cron at the top of each minute.
+      // organismd fires a `* * * * *` cron at the top of each minute.
       expect(await eventually(shop.stage, "/cron", "fired * * * * *", 120_000)).toBe(
         "fired * * * * *",
       );

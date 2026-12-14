@@ -1173,7 +1173,7 @@ fn a_fence_mid_delete_stops_every_bucket_write() {
         .get("_organism/apps/shop.json")
         .expect("shop's record");
     let mut keys = bucket.keys("shop");
-    // celld may write a probe range while the Node starts, independently of
+    // workerd may write a probe range while the Node starts, independently of
     // App deletion. Compare the App's keys, not those transient probe keys.
     keys.retain(|key| !key.starts_with("shop/probe/"));
     keys.sort();

@@ -759,7 +759,7 @@ fn a_service_follows_its_nodes_port_and_stays_advertised_while_unhealthy() {
     let first = shop["instances"][0].clone();
     let taken = first["publicPort"].as_u64().unwrap();
     // Another process takes the port while the Node is down, before the
-    // crash backoff restarts it. celld binds `--listen` as it starts, so the
+    // crash backoff restarts it. workerd binds `--listen` as it starts, so the
     // port frees only once the Node is gone.
     signal(first["pid"].as_u64().unwrap() as u32, libc::SIGKILL);
     let _squatter = wait_until("the killed Node to free its port", RESTART_TIMEOUT, || {

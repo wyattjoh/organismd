@@ -38,7 +38,7 @@ const refusal = (bound: BindingRow[], previousClasses: string[] = []) =>
   refusalOf(bound, { script: "shop", previousClasses });
 
 describe("bindingConfig", () => {
-  test("translates each binding into celld's shape", () => {
+  test("translates each binding into organismd's shape", () => {
     expect(refusal(rows)).toBeUndefined();
     expect(bindingConfig(rows, "shop")).toEqual({
       kv_namespaces: [{ binding: "Cache", id: "cache" }],
@@ -221,7 +221,7 @@ describe("refusalOf", () => {
   const hosted = (name: string, className: string, more: Record<string, unknown> = {}) =>
     row(name, { type: "durable_object_namespace", name, className, ...more });
 
-  test("allows retiring a Durable Object class, leaving it out of celld's config", () => {
+  test("allows retiring a Durable Object class, leaving it out of organismd's config", () => {
     const tally = [hosted("Tally", "Tally")];
     expect(refusal(tally, ["Counter"])).toBeUndefined();
     expect(refusal([], ["Counter"])).toBeUndefined();

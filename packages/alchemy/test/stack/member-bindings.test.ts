@@ -262,7 +262,7 @@ export default {
     "fires it on both Workers through the router",
     async () => {
       expectSuccess("alchemy deploy", await shop.deploy());
-      // celld fires a `* * * * *` cron at the top of each minute.
+      // organismd fires a `* * * * *` cron at the top of each minute.
       const expected = "api: fired * * * * *, greeter: fired * * * * *";
       expect(
         await pollUntil(

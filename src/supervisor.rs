@@ -254,7 +254,7 @@ pub struct AppView {
     /// The Version of the App's last Commit.
     pub version: Option<String>,
     /// The Artifact that Commit deployed; `null` when the Version was
-    /// adopted from celld, so organismd can't say.
+    /// adopted from a legacy record, so organismd can't say.
     pub artifact: Option<String>,
     /// Every Worker of the App's last Commit, in deploy order, without
     /// configs; empty when nothing is recorded, as for an adopted Version.
@@ -933,7 +933,7 @@ impl Supervisor {
     /// Cancels and waits for the App's Operator requests, marks the App deleted in
     /// the Registry, drains its Nodes, then deletes its data directories,
     /// Prefix, and record. A Commit in progress finishes first, so nothing is
-    /// removed while celld deploy writes; marking the App deleting refuses
+    /// removed while the Commit writes; marking the App deleting refuses
     /// new Commits and operator commands, and ends the running Commit's wait
     /// for its Nodes. A delete that presents a Stack lease is refused unless
     /// the lease is live and its stack and stage manage the App, checked
@@ -1299,7 +1299,7 @@ impl Supervisor {
             .map_err(|error| Error::Conflict(format!("App {}: {error}", app.name)))
     }
 
-    /// The bucket credentials App `app` was issued, which every celld
+    /// The bucket credentials App `app` was issued, which every workerd
     /// process of its Fleet holds.
     fn app_credentials(&self, app: &str) -> anyhow::Result<crate::config::Credentials> {
         self.storage
@@ -1308,7 +1308,7 @@ impl Supervisor {
             .with_context(|| format!("App {app} has no storage credentials issued yet"))
     }
 
-    /// The App's Fleet as celld names it: `<bucket>/<prefix>`, in the App's
+    /// The App's Fleet: `<bucket>/<prefix>`, in the App's
     /// own bucket when it has one.
     fn fleet_bucket(&self, app: &str) -> String {
         let bucket = self.storage.credentials().bucket(app);
@@ -1725,7 +1725,7 @@ fn slot(block: u16, generation: u64) -> u16 {
     block + if generation.is_multiple_of(2) { 0 } else { 2 }
 }
 
-/// `celld.portRange` has no block left for an App.
+/// `portRange` has no block left for an App.
 #[derive(Debug)]
 struct PortsExhausted(PortRange);
 
@@ -1733,7 +1733,7 @@ impl std::fmt::Display for PortsExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "celld.portRange {} has no free port block: other Apps hold or other processes bind every one",
+            "portRange {} has no free port block: other Apps hold or other processes bind every one",
             self.0
         )
     }
@@ -1777,7 +1777,7 @@ fn loopback(port: u16) -> SocketAddr {
 }
 
 /// Whether nothing is bound to the loopback `port` now. organismd picks
-/// ports before celld binds them; a process outside organismd can still
+/// ports before workerd binds them; a process outside organismd can still
 /// take one first, and supervision handles the Node's bind failure.
 fn bindable(port: u16) -> bool {
     TcpListener::bind(loopback(port)).is_ok()
@@ -1803,7 +1803,7 @@ fn remove_dir(dir: &std::path::Path) -> anyhow::Result<()> {
 mod port_tests {
     use super::*;
 
-    /// A Supervisor whose `celld.portRange` is three blocks of free ports,
+    /// A Supervisor whose `portRange` is three blocks of free ports,
     /// below the kernel's ephemeral range so no other test's socket takes
     /// one meanwhile.
     fn supervisor() -> (Supervisor, u16) {

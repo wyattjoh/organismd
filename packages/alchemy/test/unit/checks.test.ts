@@ -102,7 +102,7 @@ describe("refuseUnsupported", () => {
     );
   });
 
-  test("allows assets and refuses routing celld doesn't take", async () => {
+  test("allows assets and refuses routing organismd doesn't take", async () => {
     expect(
       await sweep([
         worker({
@@ -1454,7 +1454,7 @@ describe("refuseUnsupported for D1 migrations", () => {
     );
   });
 
-  test("refuses migrations celld can't apply", async () => {
+  test("refuses migrations organismd can't apply", async () => {
     const nested = dir("nested", { "20260101_init/migration.sql": "SELECT 1;" });
     expect(await sweep([database("Db", { migrations: nested })])).toContain(
       "D1 database Db: `migrations`",

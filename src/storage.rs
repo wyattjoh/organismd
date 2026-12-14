@@ -1,4 +1,4 @@
-//! The bucket credentials each App's Nodes, `celld deploy` and operator
+//! The bucket credentials each App's Nodes and operator
 //! commands hold (`storageCredentials` in the config). A
 //! [`CredentialBackend`] issues an App's credentials, proves they reach
 //! only its Prefix, and revokes them; [`AppCredentials`] keeps them,
@@ -28,7 +28,7 @@ use crate::config::{Config, Credentials, StorageBackend, StorageCredentialsConfi
 use crate::secrets::Sealer;
 use crate::token;
 
-/// Issues, proves and revokes the credentials an App's celld processes hold.
+/// Issues, proves and revokes the credentials an App's workerd processes hold.
 /// Each storage mode and backend is one; the lifecycle around it lives in
 /// [`AppCredentials`].
 #[async_trait]
@@ -147,7 +147,7 @@ impl Retry {
 
 /// The policy that confines a key to `<bucket>/<app>/`: object reads,
 /// writes, deletes and multipart aborts under it, and listings only of it
-/// (PRO-272's spike, which found celld needs no more and SeaweedFS refuses
+/// (PRO-272's spike, which found workerd needs no more and SeaweedFS refuses
 /// `s3:ListMultipartUploadParts`).
 pub fn prefix_policy(bucket: &str, app: &str) -> serde_json::Value {
     json!({
@@ -214,7 +214,7 @@ pub struct StorageView {
 /// dashes.
 const CHECK_APP: &str = "organism.startup-check";
 
-/// Each App's credentials: issued, proved and stored before its first celld
+/// Each App's credentials: issued, proved and stored before its first workerd
 /// process needs them, and revoked when the App is deleted.
 pub struct AppCredentials {
     backend: Box<dyn CredentialBackend>,

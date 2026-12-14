@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// celld's script-name limit; the App name doubles as its Prefix and its
+/// organismd's script-name limit; the App name doubles as its Prefix and its
 /// anchor Worker's script name.
 const MAX_NAME_BYTES: usize = 63;
 const MAX_OWNER_BYTES: usize = 512;
@@ -19,7 +19,7 @@ pub struct App {
     /// the App as its own. Set on create, and changed only by a takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// The App's Node's memory limit, which sets celld's `CELLD_MAX_RSS_MB`.
+    /// The App's Node's memory limit, which sets workerd's memory limit.
     /// Unset gives the App an even share of the host budget left over after
     /// explicit limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,7 +27,7 @@ pub struct App {
     /// Legacy Registry field only; it no longer participates in allocation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_weight: Option<u64>,
-    /// Extra environment for the App's Nodes, such as celld tuning, OTEL, or
+    /// Extra environment for the App's Nodes, such as workerd tuning, OTEL, or
     /// `RUST_LOG`. Keys organism controls are refused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -286,7 +286,7 @@ impl App {
     /// does, except that it keeps an `env` key organism refuses, which a
     /// record written before the refusal can hold, and returns a warning for
     /// each. Its Node never gets a controlled key's value
-    /// (`Supervisor::node_env`), and one naming a removed celld setting
+    /// (`Supervisor::node_env`), and one naming a removed legacy setting
     /// fails to start until a change drops it.
     pub fn restored(self) -> Result<(Self, Vec<String>), String> {
         self.check_settings()?;
@@ -324,7 +324,7 @@ impl App {
     }
 }
 
-/// celld's script-name rules (`deploy.rs` `valid_script_name`): 1 to 63
+/// The App's script-name rules: 1 to 63
 /// bytes of `[a-z0-9-]`, starting and ending with a letter or digit. `_`
 /// is never valid, which keeps `_organism/` free of App Prefixes.
 pub fn validate_name(name: &str) -> Result<(), String> {
@@ -415,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn follows_celld_script_name_rules() {
+    fn follows_script_name_rules() {
         for name in ["a", "shop", "shop-2", "0x", &"a".repeat(63)] {
             assert!(validate_name(name).is_ok(), "{name}");
         }

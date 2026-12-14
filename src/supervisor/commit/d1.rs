@@ -81,7 +81,7 @@ pub(super) async fn apply(
 }
 
 async fn apply_database(socket: &Path, db: &Database, deadline: Instant) -> anyhow::Result<()> {
-    // Keep celld's column definitions and filename keys unchanged (ADR 0020).
+    // Keep organismd's column definitions and filename keys unchanged (ADR 0020).
     let table = &db.table;
     let results = query(socket, &db.identity, deadline, json!([
         {"sql": format!("CREATE TABLE IF NOT EXISTS \"{table}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP);")},

@@ -198,7 +198,7 @@ main() {
       run_workerd_fixture
       tests=" $(rust_test_args 1) "
       # Verify workerd before the legacy App test binaries, which can still
-      # fail on celld-only expectations. Keep all selected binaries required.
+      # fail on legacy expectations. Keep all selected binaries required.
       if [[ "$tests" == *" --test workerd_activation "* ]]; then
         cargo test --test workerd_activation
         tests=${tests/ --test workerd_activation / }

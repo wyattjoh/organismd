@@ -1,11 +1,11 @@
 // A Worker's static assets for an Organism: read the way Alchemy's stock
 // provider reads them (`.assetsignore`, `base`, `_headers` and `_redirects`),
-// described in the Artifact by path, digest and size, and served by celld
+// described in the Artifact by path, digest and size, and served by workerd
 // with the documented `assets` config and `ASSETS` binding. The bodies never
 // ride in the Artifact or in Alchemy's state; they are staged with organismd
 // on their own, content-addressed, and only the ones it lacks are sent.
 //
-// Like `celld deploy`, which never sees the directory itself, the asset tree
+// Like the daemon, which never sees the directory itself, the asset tree
 // may hold only directories and regular files: a symbolic link could publish
 // a file from outside it. The tree is walked without following links, and
 // each body is read by opening it without following one and checking it is
@@ -28,7 +28,7 @@ import * as Effect from "effect/Effect";
 import type { AssetEntry, Client } from "./client.ts";
 
 /**
- * celld's limit on a Deployment's assets in total.
+ * organismd's limit on a Deployment's assets in total.
  */
 const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
 
@@ -49,14 +49,14 @@ type Identity = { dev: bigint; ino: bigint };
 type Source = { file: string; identity: Identity } | { text: string };
 
 /**
- * An asset directory celld can't deploy.
+ * An asset directory organismd can't deploy.
  */
 export class UnsafeAssetError extends Data.TaggedError("UnsafeAssetError")<{
   readonly message: string;
 }> {}
 
 /**
- * A Worker's assets: celld's `assets` config, the Artifact's manifest, and
+ * A Worker's assets: organismd's `assets` config, the Artifact's manifest, and
  * where each digest's body is read from.
  */
 export type SiteAssets = {
@@ -143,7 +143,7 @@ const attempt = <A>(read: () => A) =>
   });
 
 /**
- * celld's `assets` block for Alchemy's asset routing config. The binding is
+ * organismd's `assets` block for Alchemy's asset routing config. The binding is
  * always `ASSETS`, as the stock provider binds it.
  */
 const wranglerConfig = (config: Cloudflare.AssetsConfig | undefined) => ({
@@ -160,10 +160,10 @@ const wranglerConfig = (config: Cloudflare.AssetsConfig | undefined) => ({
 /**
  * Reads the Worker's `assets` prop: every file Alchemy would upload, plus
  * `_headers` and `_redirects` (the props' own, else the directory's), which
- * celld reads from the asset directory.
+ * organismd reads from the asset directory.
  *
  * @param assets - The Worker's `assets` prop.
- * @returns The assets, or fails when they exceed celld's limits.
+ * @returns The assets, or fails when they exceed organismd's limits.
  */
 export const readSiteAssets = Effect.fn("Organism.readSiteAssets")(function* (
   assets: Cloudflare.WorkerAssetsConfig,

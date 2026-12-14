@@ -1,5 +1,5 @@
 //! Staging static asset bodies, content-addressed, and writing an
-//! Artifact's assets into a Commit's project directory for `celld deploy`.
+//! Artifact's assets into a Commit's project directory for the Commit's workerd config.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

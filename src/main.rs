@@ -29,7 +29,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// Run several celld applications side by side on one host.
+/// Run several workerd applications side by side on one host.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {

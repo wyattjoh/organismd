@@ -1,4 +1,4 @@
-// Keep the Access V1 verifier in sync with the celld-only Alchemy router
+// Keep the Access V1 verifier in sync with the legacy Alchemy router
 // until that provider is retired. Neither runtime resolves policy references.
 const ACCESS_CAP = "organism.dev/cap/access";
 const ACCESS_VERSION = 1;

@@ -51,7 +51,7 @@ type RawWorker = {
 };
 
 /**
- * Each single-Worker App's raw Artifact `config`, in celld's `wrangler.json`
+ * Each single-Worker App's raw Artifact `config`, in `wrangler.json`
  * shapes, as `_organism/artifacts/<sha>.json` holds it. Var values are
  * deliberately sensitive-looking so the Worker's redaction shows.
  */
@@ -528,8 +528,8 @@ const SAMPLE_LOGS: { level: LogLine["level"]; message: (script: string) => strin
 
 // What the fixture's Nodes print, in turn, no Worker's.
 const NODE_LOGS: { level: LogLine["level"]; message: string }[] = [
-  { level: "info", message: "celld::fleet: cell lease renewed" },
-  { level: "warn", message: "celld::actor: ownership renewal slow" },
+  { level: "info", message: "organismd::supervisor: node health check passed" },
+  { level: "warn", message: "organismd::supervisor: node restart backoff elapsed" },
 ];
 
 /**

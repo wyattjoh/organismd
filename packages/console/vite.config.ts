@@ -10,7 +10,7 @@ import { decodeSubscribe, shownFor } from "./src/messages.ts";
 
 /**
  * Serves the production WebSocket protocol from fixtures during vite dev,
- * so the SPA runs without celld or organismd: snapshots, and sample log
+ * so the SPA runs without organismd: snapshots, and sample log
  * lines for the App a socket subscribes to.
  */
 const fixtureFeed = (): Plugin => ({

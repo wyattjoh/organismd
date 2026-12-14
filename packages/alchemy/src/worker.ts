@@ -4,7 +4,7 @@
 // service bindings is, which the component's roots
 // create and Commit, meeting when there are several (`coordinator.ts`), and
 // its last member deletes (`component.ts`). The Artifact also
-// carries the Worker's Queue Consumers, which celld attaches when the Worker
+// carries the Worker's Queue Consumers, which organismd attaches when the Worker
 // is deployed, and the manifest of its static assets, whose bodies are
 // staged first.
 import { createHash } from "node:crypto";
@@ -529,7 +529,7 @@ const queueIdentity = Effect.fn(function* (fqn: string, wait: boolean) {
 });
 
 /**
- * The Worker's Queue Consumers in celld's `queues.consumers` shape, read from
+ * The Worker's Queue Consumers in organismd's `queues.consumers` shape, read from
  * the stack's Consumer resources, or `undefined` while a Queue one of them
  * names isn't known yet. With `wait`, the reconcile waits for such a Queue.
  */

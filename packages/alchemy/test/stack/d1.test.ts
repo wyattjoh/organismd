@@ -1,6 +1,6 @@
 // A D1 database's `migrations` ship with the stack, in the Artifact of each
 // Worker binding it, and organismd applies them when it Commits the App
-// (ADR 0020), tracked in celld's own table.
+// (ADR 0020), tracked in organismd's own table.
 import { afterAll, describe, expect, test } from "bun:test";
 import {
   DEPLOY_TIMEOUT,
@@ -15,7 +15,7 @@ import {
 
 /**
  * An ordinary Worker reporting the notes its migrations wrote and the
- * migrations celld recorded, with `tag` in its answer so changing it
+ * migrations organismd recorded, with `tag` in its answer so changing it
  * Commits a new Version.
  */
 const notesWorker = (tag: string) => `

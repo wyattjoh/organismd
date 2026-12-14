@@ -62,7 +62,7 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The Artifact the App's last Commit deployed as that Version; `None`
-    /// when the Version was adopted from what celld serves instead.
+    /// when the Version was adopted from a legacy record instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
     /// Inputs to regenerate the last acknowledged App Config; `None` until first Commit.
@@ -106,7 +106,7 @@ pub struct Record {
 }
 
 /// What one Commit deployed: its Workers in deploy order, a router last,
-/// the vars it added to each, and (for older celld records) whether it
+/// the vars it added to each, and (for legacy records) whether it
 /// issued one. The token itself is never kept; a rollback issues a fresh
 /// one.
 #[derive(Clone, Deserialize, Serialize)]

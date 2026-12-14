@@ -37,7 +37,7 @@ pub struct Stopping(pub watch::Receiver<bool>);
 /// The largest Artifact the API accepts, wasm included.
 const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
-/// The largest asset body the API accepts, celld's limit for one asset.
+/// The largest asset body the API accepts, organismd's limit for one asset.
 const MAX_ASSET_BYTES: usize = crate::artifact::assets::MAX_FILE_BYTES as usize;
 
 /// The API, every route behind [`authorize`]. Serve it through [`local`] or

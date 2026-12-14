@@ -393,7 +393,7 @@ const isJs = (file: string) => /\.m?js$/.test(file);
 
 /**
  * Refuses an output that isn't one JavaScript module plus wasm (source maps
- * aside), naming its files, since celld's `no_bundle` deploy takes exactly
+ * aside), naming its files, since organismd's `no_bundle` deploy takes exactly
  * one module.
  */
 const singleModule = (fqn: string, output: Bundle.BundleOutput) => {
@@ -541,7 +541,7 @@ const writeServerOutput = (output: Bundle.BundleOutput, dir: string) => {
  * output, its entry first, collapses into that module there. A Worker with
  * no server output (no `main` and no Website source, or a Vite SPA) serves
  * only its assets (see {@link assetOnly}). Fails when the output splits into
- * several chunks or carries any other file, because celld's `no_bundle`
+ * several chunks or carries any other file, because organismd's `no_bundle`
  * deploy takes exactly one module.
  *
  * @param input - The Worker to build.
@@ -549,7 +549,7 @@ const writeServerOutput = (output: Bundle.BundleOutput, dir: string) => {
  */
 export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: BuildInput) {
   // The console tag carries the script name, and organismd parses it back
-  // by celld's script-name rules (ADR 0018).
+  // by organismd's script-name rules (ADR 0018).
   if (!isScriptName(input.script)) {
     return yield* new WorkerBuildError({
       message: `Organism: Worker ${input.fqn} has the script name ${JSON.stringify(input.script)}, which organismd doesn't accept; use 1 to 63 lowercase letters, digits, or dashes, starting and ending with a letter or digit`,
@@ -665,13 +665,13 @@ const assetOnly = (
 };
 
 /**
- * The keys of an asset-only Worker's celld config that bind nothing.
+ * The keys of an asset-only Worker's organismd config that bind nothing.
  */
 const ASSET_ONLY_KEYS = ["compatibility_date", "compatibility_flags", "assets", "vars"];
 
 /**
- * The built Worker as celld deploys it, once its bindings and env are in
- * its config: unchanged unless it has no module, when celld serves it as an
+ * The built Worker as organismd deploys it, once its bindings and env are in
+ * its config: unchanged unless it has no module, when organismd serves it as an
  * asset-only project, which takes no bindings or vars. Its env values reach
  * only its build (a Vite SPA inlines its `VITE_` ones into its client
  * bundle), so its vars are left out, while its digest, which a plan
@@ -699,7 +699,7 @@ export const assetOnlyDeploy = (fqn: string, built: Built) => {
 };
 
 /**
- * The celld config every build of the Worker starts from.
+ * The organismd config every build of the Worker starts from.
  */
 const wranglerConfig = (input: BuildInput) => ({
   compatibility_date: input.compatibility.date,
@@ -744,7 +744,7 @@ export const withSource = (built: Built, source: string): Built => ({
 });
 
 /**
- * What a plan knows of a Worker's build without running it: its celld
+ * What a plan knows of a Worker's build without running it: its organismd
  * config, with neither module nor assets. With {@link withSource} its digest
  * is the one a build of the same source gives.
  *
@@ -761,11 +761,11 @@ export const plannedBuild = (input: BuildInput): Built => {
 };
 
 /**
- * The built Worker with `config` added to its Artifact's celld config, such
+ * The built Worker with `config` added to its Artifact's organismd config, such
  * as its translated bindings.
  *
  * @param built - A built Worker.
- * @param config - celld `wrangler.json` keys to add.
+ * @param config - organismd `wrangler.json` keys to add.
  * @returns The Worker with the combined config and its new digest.
  */
 export const withConfig = (built: Built, config: Record<string, unknown>): Built => {
@@ -795,11 +795,11 @@ export const withD1Migrations = (
 };
 
 /**
- * The built Worker serving `assets` beside its code: celld's `assets` config
+ * The built Worker serving `assets` beside its code: organismd's `assets` config
  * and the manifest, whose digests change the Worker's digest.
  *
  * @param built - A built Worker.
- * @param assets - celld's `assets` block and the asset manifest.
+ * @param assets - organismd's `assets` block and the asset manifest.
  * @returns The Worker with its assets and its new digest.
  */
 export const withAssets = (

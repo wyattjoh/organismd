@@ -24,7 +24,7 @@ export const FeedError = Schema.Struct({
 /**
  * One line of an App's Node output, as organismd's `GET /apps/{name}/logs`
  * streams it: when organismd read it (Unix milliseconds), the Node, its
- * output, the level recovered from celld's text, the Worker that printed it
+ * output, the level recovered from organismd's text, the Worker that printed it
  * (`null` for a line no Worker claims) and the message.
  */
 export const LogLine = Schema.Struct({

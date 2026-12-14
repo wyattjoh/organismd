@@ -13,7 +13,7 @@ export default class Console extends Cloudflare.Worker<Console>()(
   Effect.gen(function* () {
     // Alchemy folds this flag to true in runtime bundles. Keep the dynamic
     // import behind it so profile storage and provider/build tooling never
-    // enter celld, and cold starts use only the deployed env bindings.
+    // enter the Worker, and cold starts use only the deployed env bindings.
     if (globalThis.__ALCHEMY_RUNTIME__) return { main: import.meta.url };
     const [{ credentials }, { default: Site }] = yield* Effect.promise(() =>
       Promise.all([import("@wyattjoh/organism-alchemy"), import("./site.ts")]),

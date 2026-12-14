@@ -315,7 +315,7 @@ impl Public {
     /// Stops Pingap and `cloudflared` gracefully and waits for them to exit.
     /// Call it once the Nodes have stopped: until then every route stays in
     /// place, so the Apps' clients receive the responses to the requests the
-    /// Nodes finish while celld turns new ones away with a 503. The route
+    /// Nodes finish while workerd turns new ones away with a 503. The route
     /// files stay, so a restarted organismd serves them again at once.
     pub async fn stop(&self) {
         println!("organismd: stopping the public endpoint");
@@ -437,7 +437,7 @@ impl Public {
                 check_token_file(&self.config.tunnel_token_file)?;
                 command
                     // cloudflared's metrics server would otherwise take a port of
-                    // 20241-20245, inside the default celld.portRange.
+                    // 20241-20245, inside the default portRange.
                     .args([
                         "tunnel",
                         "--no-autoupdate",

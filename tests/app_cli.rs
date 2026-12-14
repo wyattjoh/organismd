@@ -1,4 +1,4 @@
-//! organismctl's App commands through a Unix-socket HTTP API, without celld
+//! organismctl's App commands through a Unix-socket HTTP API, without workerd
 //! or a bucket. Real-daemon behavior is covered in app_management.rs.
 
 use std::collections::VecDeque;

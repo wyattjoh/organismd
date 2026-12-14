@@ -21,7 +21,7 @@ pub struct WorkerAccess {
     pub digest: String,
     pub policy_count: usize,
     pub requires_caps: bool,
-    /// The exact compiled JSON bytes covered by `digest` (absent in celld records).
+    /// The exact compiled JSON bytes covered by `digest` (absent in legacy records).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
 }

@@ -1,5 +1,5 @@
 // An ordinary Worker binding its WorkflowEntrypoint under a dotted name, as
-// Domain binds its backfill (`<Model>.DomainBackfill`), which celld can't
+// Domain binds its backfill (`<Model>.DomainBackfill`), which organismd can't
 // take as a binding name: it starts an instance through its handler's `env`
 // and reads it back through the importable `env` of `cloudflare:workers`.
 import { env as imported, WorkflowEntrypoint } from "cloudflare:workers";

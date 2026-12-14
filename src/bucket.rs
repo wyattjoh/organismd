@@ -237,12 +237,12 @@ pub fn store(config: &Config, credentials: &Credentials) -> anyhow::Result<Amazo
         .with_access_key_id(&credentials.access_key_id)
         .with_secret_access_key(&credentials.secret_access_key)
         // The Registry's Bucket lease relies on If-Match writes, as
-        // celld's own leases do.
+        // the Registry's other leases do.
         .with_conditional_put(S3ConditionalPut::ETagMatch);
     if let Some(token) = &credentials.session_token {
         builder = builder.with_token(token);
     }
-    // Path-style against explicit S3-compatible endpoints, as celld does.
+    // Path-style against explicit S3-compatible endpoints, as the Supervisor's own bucket client does.
     if let Some(endpoint) = &config.endpoint {
         builder = builder
             .with_endpoint(endpoint)

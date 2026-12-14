@@ -2,7 +2,7 @@
 // `migrations` directory is read here and its files carried in the Artifact
 // of every Worker binding it, under a `migrations_dir` of the database's
 // own, and organismd applies them at Commit once the
-// App's Commit serves. celld tracks them in its own table (`d1_migrations`
+// App's Commit serves. organismd tracks them in its own table (`d1_migrations`
 // unless `migrations.table` names one), never Alchemy's
 // `__alchemy_migrations`.
 import { createHash } from "node:crypto";
@@ -23,20 +23,20 @@ import { resolveKnown } from "./checks.ts";
 export type MigrationFile = { file: string; content: string };
 
 /**
- * The migrations a D1 database gives the Workers binding it: the table celld
+ * The migrations a D1 database gives the Workers binding it: the table organismd
  * tracks them in, when one is named, and its files, in name order.
  */
 export type D1Migrations = { table: string | undefined; files: MigrationFile[] };
 
 /**
- * The table celld tracks a database's migrations in when it names none.
+ * The table organismd tracks a database's migrations in when it names none.
  */
 export const DEFAULT_TABLE = "d1_migrations";
 
 /**
  * A database's `migrations` prop, parsed: none, one waiting on another
  * resource's output (a part of it {@link UNRESOLVED}), one an Organism
- * refuses, or a directory and the table celld tracks it in, when named.
+ * refuses, or a directory and the table organismd tracks it in, when named.
  */
 export type MigrationsInput =
   | { kind: "none" }
@@ -49,7 +49,7 @@ const isIdentifier = (name: string) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
 /**
  * Parses a database's `migrations` prop: a directory, a `{ dir, table }`
  * object, or a Drizzle schema's `{ out }`, as Alchemy's own D1 provider
- * takes it. celld takes a plain identifier as its tracking table.
+ * takes it. organismd takes a plain identifier as its tracking table.
  *
  * @param value - The `migrations` prop, resolved as far as it can be.
  * @returns The parsed input.
@@ -98,13 +98,13 @@ const isPathComponent = (name: string) =>
   /^[A-Za-z0-9._-]+$/.test(name) && name !== "." && name !== "..";
 
 /**
- * The largest numeric prefix organismd and celld take: an unsigned 64-bit
+ * The largest numeric prefix organismd takes: an unsigned 64-bit
  * number.
  */
 const MAX_PREFIX = 18446744073709551615n;
 
 /**
- * Why celld can't apply a migration file named `name`, or `undefined` when
+ * Why organismd can't apply a migration file named `name`, or `undefined` when
  * it can: it needs the numeric prefix it orders migrations by, which fits an
  * unsigned 64-bit number, and organismd a name of letters, digits, `.`, `_`
  * and `-`.
@@ -132,8 +132,8 @@ const byCodePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
  * Reads the migrations in a parsed `migrations` directory: the `.sql`
  * files directly inside it (relative to the working directory, as Alchemy
  * reads it), each named `NNNN_description.sql` with the numeric prefix
- * celld applies them in, in code-point order. A subdirectory holding `.sql`
- * files, such as drizzle-kit's layout, is refused, as celld refuses it.
+ * organismd applies them in, in code-point order. A subdirectory holding `.sql`
+ * files, such as drizzle-kit's layout, is refused, as organismd refuses it.
  *
  * @param input - The parsed `migrations` prop.
  * @returns An Effect producing the migrations (none unless `input` names a
@@ -185,7 +185,7 @@ export const readMigrations = (input: MigrationsInput): Effect.Effect<D1Migratio
   });
 
 /**
- * What tells two databases' migrations apart: their table, as celld tracks
+ * What tells two databases' migrations apart: their table, as organismd tracks
  * it, and their files.
  *
  * @param migrations - A database's migrations.

@@ -1,10 +1,10 @@
 //! An Artifact's static assets. The Artifact carries only a manifest: each
 //! asset's path, SHA-256 digest and size. The bodies are staged beforehand,
 //! content-addressed under `_organism/artifacts/assets/`, and a Commit writes
-//! them into the project's asset directory, from which `celld deploy` uploads
-//! them into the App's Prefix.
+//! them into the project's asset directory, from which the daemon serves them
+//! out of the App's Prefix.
 //!
-//! The limits and path rules mirror `celld deploy`'s, so an Artifact that
+//! The limits and path rules mirror the daemon's Commit checks, so an Artifact that
 //! stages also deploys.
 
 use std::collections::HashSet;
@@ -19,7 +19,7 @@ const ASSETS_PREFIX: &str = "_organism/artifacts/assets";
 /// generated `assets.directory` names.
 pub const DIRECTORY: &str = "assets";
 
-/// celld's limits for one Deployment.
+/// organismd's limits for one Deployment.
 pub const MAX_FILES: usize = 20_000;
 pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -80,7 +80,7 @@ pub fn valid_digest(digest: &str) -> bool {
     crate::token::is_sha256_hex(digest)
 }
 
-/// Checks the manifest and the `assets` config against celld's limits and
+/// Checks the manifest and the `assets` config against organismd's limits and
 /// rules. Assets need `config.assets`; `config.assets` alone deploys an
 /// empty asset directory.
 pub fn validate(assets: &[Asset], config: Option<&Value>) -> Result<(), String> {
@@ -97,7 +97,7 @@ pub fn validate(assets: &[Asset], config: Option<&Value>) -> Result<(), String> 
                 return Err(if key == "directory" {
                     "config.assets.directory: organismd sets this key itself".to_string()
                 } else {
-                    format!("config.assets.{key}: celld does not support this key")
+                    format!("config.assets.{key}: organismd does not support this key")
                 });
             }
         }
@@ -149,8 +149,8 @@ pub fn validate(assets: &[Asset], config: Option<&Value>) -> Result<(), String> 
     Ok(())
 }
 
-/// A relative path celld deploys: plain components, none of them `.` or
-/// `..`, and not one of the root names celld refuses.
+/// A relative path organismd deploys: plain components, none of them `.` or
+/// `..`, and not one of the root names organismd refuses.
 fn validate_path(path: &str) -> Result<(), String> {
     if path.len() > MAX_PATH_BYTES {
         return Err(format!("longer than {MAX_PATH_BYTES} bytes"));
@@ -168,7 +168,7 @@ fn validate_path(path: &str) -> Result<(), String> {
     }
     let root = path.split('/').next().unwrap_or_default();
     if root == "_worker.js" || path == ".assetsignore" {
-        return Err(format!("celld refuses {root:?} in an asset directory"));
+        return Err(format!("organismd refuses {root:?} in an asset directory"));
     }
     Ok(())
 }
@@ -200,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_celld_refuses() {
+    fn refuses_what_organismd_refuses() {
         let config = json!({});
         for assets in [
             vec![asset("../index.html", 1)],

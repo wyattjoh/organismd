@@ -55,7 +55,7 @@ const env = {
 /**
  * The host memory budget (MB) the Organism under test splits between Apps,
  * as `Harness::memory_budget_mb` sets it: 2048 locally, more in CI, where
- * celld measures the whole job cgroup against a Node's share.
+ * the daemon measures the whole job cgroup against a Node's share.
  */
 export const memoryBudgetMb = Number(process.env.ORGANISM_TEST_MEMORY_MB ?? 2048);
 
@@ -67,7 +67,7 @@ export const memoryBudgetMb = Number(process.env.ORGANISM_TEST_MEMORY_MB ?? 2048
 export const tailscaleEnabled = process.env.ORGANISM_TEST_TAILSCALE !== "off";
 
 /**
- * The first port of the one block in the Organism's `celld.portRange`, when
+ * The first port of the one block in the Organism's `portRange`, when
  * the runner's third pass gives it only one and holds its slot B
  * (`ORGANISM_TEST_ONE_BLOCK`), so every Roll fails.
  */

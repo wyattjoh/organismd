@@ -123,7 +123,7 @@ pub fn secret_from_env() -> anyhow::Result<Secret> {
 }
 
 /// Refuses a `tailscaled` on PATH older than [`MIN_VERSION`], the way a
-/// mismatched celld is refused.
+/// mismatched workerd is refused.
 pub fn check_version() -> anyhow::Result<()> {
     let output = std::process::Command::new("tailscaled")
         .arg("--version")
@@ -644,7 +644,7 @@ impl Tailscaled {
     /// `tailscaled` gracefully and waits for it to exit. Call it once the
     /// Nodes have stopped: until then every service stays advertised and
     /// served, so the tailnet's clients receive the responses to the
-    /// requests the Nodes finish while celld turns new ones away with a 503.
+    /// requests the Nodes finish while workerd turns new ones away with a 503.
     /// A fence during the drain kills `tailscaled` at once instead.
     pub async fn stop(&self) {
         println!("organismd: stopping tailscaled");
@@ -1158,7 +1158,7 @@ impl Tailscaled {
     ) -> anyhow::Result<bool> {
         let advertised = self.local.advertised().await?;
         // A draining App's Node is finishing the requests the tailnet sent
-        // it and turning new ones away with celld's 503: keep advertising
+        // it and turning new ones away with workerd's 503: keep advertising
         // it, since unadvertising drops its established connections, but
         // never advertise it anew, so once its removal unadvertises it no
         // pass brings it back.

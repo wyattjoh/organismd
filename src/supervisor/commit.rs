@@ -1,6 +1,6 @@
 //! Staging Artifacts and Committing them to an App (ADR 0004): materialize
-//! the Artifact, generate its `wrangler.json`, run `celld deploy` against the
-//! App's Prefix, then reload every Node until each serves the new Version.
+//! the Artifact, generate its `wrangler.json`, roll the App's workerd config
+//! onto the App's Prefix, then reload every Node until each serves the new Version.
 
 mod candidate;
 mod d1;
@@ -317,9 +317,9 @@ pub struct Committed {
 /// The config of the Artifact an App's last Commit deployed.
 pub struct CommittedConfig {
     pub version: Option<String>,
-    /// `None` before any Commit, and when the Version was adopted from celld.
+    /// `None` before any Commit, and when the Version was adopted from a legacy record.
     pub artifact: Option<String>,
-    /// The Artifact's own celld config, without the vars its Commit added.
+    /// The Artifact's own config, without the vars its Commit added.
     pub config: Option<serde_json::Map<String, Value>>,
 }
 
@@ -420,7 +420,7 @@ pub struct CommittedWorkers {
     pub managed_by: Option<crate::app::ManagedBy>,
     pub durable_object_classes: Vec<crate::app_config::ClassId>,
     /// In deploy order; empty before any Commit, when the Version was
-    /// adopted from celld, or for a record from before an App could have
+    /// adopted from a legacy record, or for a record from before an App could have
     /// several Workers.
     pub workers: Vec<(WorkerView, serde_json::Map<String, Value>)>,
 }

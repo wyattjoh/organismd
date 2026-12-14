@@ -14,7 +14,7 @@ export const DataBinding = Schema.Struct({
 });
 
 /**
- * A Queue consumer, in celld's `queues.consumers` shape.
+ * A Queue consumer, in organismd's `queues.consumers` shape.
  */
 export const QueueConsumer = Schema.Struct({
   queue: Schema.String,
@@ -32,7 +32,7 @@ export const DurableObjectBinding = Schema.Struct({
 });
 
 /**
- * A container-backed Durable Object class, in celld's `containers` shape.
+ * A container-backed Durable Object class, in organismd's `containers` shape.
  */
 export const ContainerEntry = Schema.Struct({
   class_name: Schema.String,
@@ -112,7 +112,7 @@ export type AppWorkers = typeof AppWorkers.Type;
  * organismd's `GET /apps/{name}/workers` body: every Worker of the App's
  * last Commit in deploy order, each with its Artifact's raw `config`.
  * `workers` is empty before the App's first Commit, or once it adopted a
- * Version celld served without one.
+ * Version organismd served without one.
  */
 export const CommittedWorkers = Schema.Struct({
   app: Schema.String,
@@ -141,7 +141,7 @@ const SECRET_NAMES_VAR = `${RESERVED_PREFIX}SECRET_NAMES`;
 type Raw = Record<string, any>;
 
 /**
- * Projects a raw Artifact `config` (celld's `wrangler.json` keys) onto
+ * Projects a raw Artifact `config` (organismd's `wrangler.json` keys) onto
  * {@link AppConfig}, keeping names and dropping every var value.
  */
 export const publicConfig = (

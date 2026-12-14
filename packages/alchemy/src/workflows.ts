@@ -222,7 +222,7 @@ export const workflowRemovalWarning = (label: string, workflowName: string, host
 
 /**
  * The plan warnings for the Workflows the state records that the stack no
- * longer declares, while their App stays: celld errors an instance whose
+ * longer declares, while their App stays: organismd errors an instance whose
  * Workflow is gone on its next activation and keeps its cells in the App's
  * Prefix. A Workflow whose App goes too goes with its Prefix.
  *

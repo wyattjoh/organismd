@@ -53,7 +53,7 @@ export default Alchemy.Stack(
       expect(rendered(home.body, "Home", 0)).toBe(true);
       expect(home.body).toContain('id="state"');
 
-      // No prerendered page: HtmlServerVite's handler renders it in celld.
+      // No prerendered page: HtmlServerVite's handler renders it in the Worker.
       const counter = await fetchApp(app, "/counter/42?count=3");
       expect(counter.status).toBe(200);
       expect(rendered(counter.body, "Counter", 3)).toBe(true);

@@ -15,7 +15,7 @@ test("a subscribe frame names an App and Worker only by valid script names", () 
     worker: null,
   });
   // Nothing a viewer sends can steer organismd's request: no path, query or
-  // encoded text, and nothing outside celld's script names.
+  // encoded text, and nothing outside organismd's script names.
   for (const [app, worker] of [
     ["store-4b7e?tail=1", null],
     ["..", null],
