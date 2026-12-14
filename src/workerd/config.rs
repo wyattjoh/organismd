@@ -18,6 +18,8 @@ pub(crate) use self::r2::R2Store;
 
 const CONSOLE_API_SERVICE: &str = "__organism-console-api";
 const CONSOLE_API_BINDING: &str = "__ORGANISM_CONSOLE_API";
+/// The explicit network service every App Worker uses as its `globalOutbound`.
+const NETWORK_SERVICE: &str = "__organism-network";
 
 pub(crate) use self::classes::{
     ClassPlan, preflight_class_roll, preflight_class_update, restore_class_plan,
@@ -248,7 +250,8 @@ fn encode_config(
         + r2_service_count
         + usize::from(console_api.is_some())
         + usize::from(sockets.router.is_some())
-        + usize::from(operator_bindings.is_some());
+        + usize::from(operator_bindings.is_some())
+        + usize::from(worker_service_count != 0);
     let mut config_services = config.reborrow().init_services(total_services as u32);
     let mut names = BTreeSet::new();
     for worker in workers {
@@ -282,6 +285,14 @@ fn encode_config(
         worker_service_index += 1;
         service.set_name(worker.script);
         let mut target = service.init_worker();
+        // workerd's default "internet" service allows only public addresses.
+        // Landlock and the sandbox grants isolate Apps from each other and the
+        // API, so App Workers may also reach private networks (the tailnet)
+        // and loopback. Built-in Workers keep their own outbound.
+        target
+            .reborrow()
+            .init_global_outbound()
+            .set_name(NETWORK_SERVICE);
         if let Some(module) = module {
             let wasm = &worker.artifact.wasm;
             let mut modules = target.reborrow().init_modules((1 + wasm.len()) as u32);
@@ -635,7 +646,19 @@ fn encode_config(
         infrastructure_index += 1;
     }
     if let Some(bindings) = operator_bindings {
-        operator::write(config_services.get(infrastructure_index as u32), bindings);
+        operator::write(
+            config_services.reborrow().get(infrastructure_index as u32),
+            bindings,
+        );
+        infrastructure_index += 1;
+    }
+    if worker_service_count != 0 {
+        let mut service = config_services.reborrow().get(infrastructure_index as u32);
+        service.set_name(NETWORK_SERVICE);
+        let mut allow = service.init_network().init_allow(3);
+        allow.set(0, "public");
+        allow.set(1, "private");
+        allow.set(2, "local");
     }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
@@ -1863,7 +1886,11 @@ mod tests {
             .get_root::<crate::workerd_capnp::config::Reader<'_>>()
             .unwrap();
         let services = config.get_services().unwrap();
-        assert_eq!(services.len(), 1);
+        assert_eq!(
+            services.len(),
+            2,
+            "the Worker and the shared network service"
+        );
         let worker = match services.get(0).which().unwrap() {
             crate::workerd_capnp::service::Which::Worker(worker) => worker.unwrap(),
             _ => panic!("expected Worker service"),
@@ -1909,6 +1936,63 @@ mod tests {
     }
 
     #[test]
+    fn app_workers_reach_public_private_and_local_networks() {
+        let worker = WorkerInput {
+            script: "shop",
+            artifact: &artifact(),
+        };
+        let input = AppConfigInput {
+            workers: std::slice::from_ref(&worker),
+            assets_root: Path::new("/assets"),
+            secret_vars: &BTreeSet::new(),
+        };
+        let encoded = encode_app_config(&input).unwrap();
+        let reader =
+            capnp::serialize::read_message(encoded.bytes.as_slice(), ReaderOptions::new()).unwrap();
+        let config = reader
+            .get_root::<crate::workerd_capnp::config::Reader<'_>>()
+            .unwrap();
+        let services = config.get_services().unwrap();
+        let mut network = None;
+        let mut outbound = None;
+        for service in services.iter() {
+            match service.which().unwrap() {
+                crate::workerd_capnp::service::Which::Network(allowed) => {
+                    network = Some((
+                        service.get_name().unwrap().to_string().unwrap(),
+                        allowed.unwrap(),
+                    ));
+                }
+                crate::workerd_capnp::service::Which::Worker(worker)
+                    if service.get_name().unwrap() == "shop" =>
+                {
+                    outbound = Some(
+                        worker
+                            .unwrap()
+                            .get_global_outbound()
+                            .unwrap()
+                            .get_name()
+                            .unwrap()
+                            .to_string()
+                            .unwrap(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        let (name, network) = network.expect("a network service for App Workers");
+        let allow = network
+            .get_allow()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.unwrap().to_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(allow, ["public", "private", "local"]);
+        assert_eq!(network.get_deny().unwrap().len(), 0);
+        assert_eq!(outbound.as_deref(), Some(name.as_str()));
+    }
+
+    #[test]
     fn app_workers_share_one_bundled_kv_service_and_namespace() {
         let mut first = artifact();
         first.config.insert(
@@ -1948,7 +2032,7 @@ mod tests {
         let services = config.get_services().unwrap();
         assert_eq!(
             services.len(),
-            5,
+            6,
             "two Workers share one KV service, storage disk, and BLOBS bucket"
         );
         let kv = match services.get(2).which().unwrap() {

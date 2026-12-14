@@ -69,7 +69,7 @@ fn r2_config_has_one_private_proxy_and_a_secret_free_version() {
         .get_root::<crate::workerd_capnp::config::Reader<'_>>()
         .unwrap();
     let services = config.get_services().unwrap();
-    assert_eq!(services.len(), 4);
+    assert_eq!(services.len(), 5);
     for (index, expected_buckets) in [(0, &["photos", "videos"][..]), (1, &["photos"][..])] {
         let service::Which::Worker(app_worker) = services.get(index).which().unwrap() else {
             panic!("expected App Worker")
