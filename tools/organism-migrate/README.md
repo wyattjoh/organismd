@@ -1,5 +1,20 @@
 # organism-migrate
 
+**Owner:** the organismd maintainers.
+
+**Exit condition:** strix has cut over to workerd (ORG-191) and no Registry
+holds a `Runtime::Celld` record.
+
+**Removal task:** delete this tool (`tools/organism-migrate`, its CI and
+`devenv test` step in `.forgejo/scripts/test-shard.sh` and `devenv.nix`), and
+delete the `Runtime::Celld` variant with its Registry decode and refusal paths
+(`src/registry.rs`, `src/supervisor.rs`, `src/config.rs`'s celld refusal).
+
+CI and `devenv test` build the tool and run its tests
+(`run_migrate_tool` in `.forgejo/scripts/test-shard.sh`). The `tests/export.rs`
+fixtures need the pinned celld and run only where one is available (see
+Disposable fixtures).
+
 This standalone workspace is for the celld-to-workerd cutover, not part of the
 `organismctl` distribution. **This is not a complete cutover tool.** It exports
 legacy App data, installs and verifies the supported workerd layout, and

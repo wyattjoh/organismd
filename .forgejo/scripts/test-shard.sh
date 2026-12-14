@@ -186,6 +186,22 @@ run_workerd_fixture() {
   }
 }
 
+# tools/organism-migrate is a standalone workspace (its own Cargo.lock), so
+# `cargo test` at the root never builds it. Build it and run its tests here.
+# The tests/export.rs fixtures are `#[ignore]`d: they need the pinned celld,
+# which devenv and CI do not provide. They run too when ORGANISM_MIGRATE_TEST_CELLD
+# names a celld, or one is on PATH; otherwise CI proves the tool and its fixtures
+# build and run whatever tests do not need celld.
+run_migrate_tool() {
+  local manifest=tools/organism-migrate/Cargo.toml
+  cargo test --locked --manifest-path "$manifest"
+  if [[ -n "${ORGANISM_MIGRATE_TEST_CELLD:-}" ]] || command -v celld > /dev/null; then
+    cargo test --locked --manifest-path "$manifest" --test export -- --ignored --test-threads=1
+  else
+    echo "Not run: organism-migrate's celld fixtures need the pinned celld (set ORGANISM_MIGRATE_TEST_CELLD)."
+  fi
+}
+
 main() {
   local shard=$1
   wait_for_seaweedfs
@@ -211,6 +227,8 @@ main() {
       tests=$(rust_test_args "${shard#rust-}")
       # shellcheck disable=SC2086
       [[ -z "$tests" ]] || cargo test $tests
+      # tools/ changes always run every shard, so a narrowed run skips the tool.
+      if [[ "$shard" == rust-3 ]] && ! scoped; then run_migrate_tool; fi
       ;;
     stacks-1)
       checks

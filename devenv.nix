@@ -166,6 +166,7 @@ in
     bun run --cwd packages/console test
     bun run --cwd packages/console build
     bash -c 'source .forgejo/scripts/test-shard.sh; run_workerd_fixture'
+    bash -c 'source .forgejo/scripts/test-shard.sh; run_migrate_tool'
     cargo test -- --skip alchemy_stacks_deploy_through_organismd
     # Show each stack test as it finishes instead of buffering the entire suite.
     cargo test --test alchemy_stacks -- --nocapture
