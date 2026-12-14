@@ -181,7 +181,7 @@ export default {
 }
 
 #[test]
-fn a_router_serves_the_app_and_its_anchor_keeps_its_durable_objects() {
+fn the_default_worker_keeps_its_durable_objects_across_multi_worker_commits() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
@@ -198,23 +198,16 @@ fn a_router_serves_the_app_and_its_anchor_keeps_its_durable_objects() {
     commit(json!([{ "artifact": api, "script": "api" }]));
     assert_eq!(count(), (200, "1".to_string()));
 
-    // The router deploys last, so it serves the App, while the anchor
-    // stays under its own script and keeps its Durable Objects.
+    // The default Worker comes last and keeps its Durable Objects when a
+    // member joins the Commit.
     let greeter = daemon.stage(greeter("hello"));
-    let router = daemon.stage(router());
     let body = commit(json!([
         { "artifact": greeter, "script": "greeter" },
         { "artifact": api, "script": "api" },
-        { "artifact": router, "router": true },
     ]));
-    assert_eq!(body["artifact"], router.as_str());
+    assert_eq!(body["artifact"], api.as_str());
     assert_eq!(count(), (200, "2".to_string()));
     let address = daemon.app_address("shop");
-    let response = try_http_get(&address, "greeter.example.test", "/", Some(NODE_TIMEOUT)).unwrap();
-    assert_eq!((response.status, response.body.as_str()), (200, "hello"));
-
-    // Without the router, the anchor serves the App again.
-    commit(json!([{ "artifact": api, "script": "api" }]));
     let response = try_http_get(
         &address,
         "greeter.example.test",
@@ -224,36 +217,22 @@ fn a_router_serves_the_app_and_its_anchor_keeps_its_durable_objects() {
     .unwrap();
     assert_eq!((response.status, response.body.as_str()), (200, "3"));
 
-    let named = |script: &str| json!({ "artifact": greeter, "script": script });
-    let routed = json!({ "artifact": router, "router": true });
-    for (artifacts, error) in [
-        (json!([routed]), "besides a router"),
-        (
-            json!([routed, named("api")]),
-            "workers[0]: only the last Worker of a Commit can be the App's router",
-        ),
-        (
-            json!([named("organism-router"), named("api"), routed]),
-            "organism-router is reserved for the App's router",
-        ),
-    ] {
-        let request = json!({ "workers": artifacts, "defaultScript": "api" });
-        let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
-        assert_eq!(status, 400, "{artifacts} -> {body}");
-        let message = body["error"].as_str().unwrap();
-        assert!(message.contains(error), "{body}");
-    }
-    daemon.create_app("organism-router");
-    let request = json!({ "workers": [named("api"), routed], "defaultScript": "api" });
-    let (status, body) = daemon.request("POST", "/apps/organism-router/commit", Some(request));
+    // An App generates its own router, so a router Artifact is refused.
+    let router = daemon.stage(router());
+    let request = json!({
+        "workers": [{ "artifact": api, "script": "api" }, { "artifact": router, "router": true }],
+        "defaultScript": "api",
+    });
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(request));
     assert_eq!(status, 400, "{body}");
     assert!(
         body["error"]
             .as_str()
             .unwrap()
-            .contains("named like the script its router deploys under"),
+            .contains("generates its own router"),
         "{body}"
     );
+    assert_eq!(count(), (200, "4".to_string()));
 }
 
 /// One Worker of a Commit in the per-Worker shape, exposed nowhere.
@@ -282,34 +261,31 @@ fn each_worker_deploys_under_its_own_script_and_unnamed_hosts_reach_the_default_
     // script, which also serves every Host naming no Worker.
     let api = daemon.stage(counter());
     let greeter = daemon.stage(greeter("hello"));
-    let router = daemon.stage(router());
     let body = commit(json!({
         "workers": [
             member(&greeter, "greeter"),
             member(&api, "api"),
-            { "artifact": router, "router": true },
         ],
         "defaultScript": "api",
     }));
-    assert_eq!(body["artifact"], router.as_str());
-    assert_eq!(count("greeter.example.test"), (200, "hello".to_string()));
-    assert_eq!(count("other.example.test"), (200, "1".to_string()));
+    assert_eq!(body["artifact"], api.as_str());
+    assert_eq!(count("greeter.example.test"), (200, "1".to_string()));
+    assert_eq!(count("other.example.test"), (200, "2".to_string()));
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["defaultScript"], "api", "{app}");
     let scripts: Vec<&str> = (app["workers"].as_array().unwrap().iter())
         .map(|worker| worker["script"].as_str().unwrap())
         .collect();
-    assert_eq!(scripts, ["greeter", "api", "organism-router"], "{app}");
+    assert_eq!(scripts, ["greeter", "api"], "{app}");
 
     // Without a router the default script serves every Host, and its
     // Durable Objects stay keyed by its own script.
     commit(json!({ "workers": [member(&api, "api")], "defaultScript": "api" }));
-    assert_eq!(count("greeter.example.test"), (200, "2".to_string()));
+    assert_eq!(count("greeter.example.test"), (200, "3".to_string()));
 
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["workers"][0]["script"], "api", "{app}");
 
-    let routed = json!({ "artifact": router, "router": true });
     for (request, error) in [
         (
             json!({ "workers": [member(&api, "api")], "defaultScript": "web" }),
@@ -317,21 +293,14 @@ fn each_worker_deploys_under_its_own_script_and_unnamed_hosts_reach_the_default_
         ),
         (
             json!({
-                "workers": [member(&api, "api"), member(&greeter, "greeter")],
-                "defaultScript": "api",
-            }),
-            "defaultScript: api must be the last Worker of a Commit without a router",
-        ),
-        (
-            json!({
-                "workers": [member(&api, "api"), member(&greeter, "api"), routed],
+                "workers": [member(&api, "api"), member(&greeter, "api")],
                 "defaultScript": "api",
             }),
             "workers[1].script: api names two Workers",
         ),
         (
             json!({ "workers": [{ "artifact": api }], "defaultScript": "api" }),
-            "workers[0]",
+            "invalid Commit request body",
         ),
         (
             json!({ "workers": [member(&api, "api")] }),
@@ -562,7 +531,7 @@ fn staged_config(artifact: &Value) -> Value {
 }
 
 #[test]
-fn a_routed_apps_workers_are_its_committed_artifacts() {
+fn an_apps_workers_are_its_committed_artifacts() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
@@ -570,10 +539,8 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
 
     let greeter_artifact = member_greeter("hello");
     let api_artifact = caller();
-    let router_artifact = router();
     let greeter = daemon.stage(greeter_artifact.clone());
     let api = daemon.stage(api_artifact.clone());
-    let router = daemon.stage(router_artifact.clone());
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
@@ -581,7 +548,6 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
             "workers": [
                 { "artifact": greeter, "script": "greeter" },
                 { "artifact": api, "script": "api" },
-                { "artifact": router, "router": true },
             ],
             "defaultScript": "api",
             "vars": { "ADDED": "by the Commit" },
@@ -598,6 +564,9 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
         body,
         json!({
             "app": "shop",
+            "durableObjectClasses": [],
+            "managedBy": null,
+            "owner": null,
             "version": version,
             "workers": [
                 {
@@ -612,12 +581,6 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
                     "artifact": api,
                     "config": staged_config(&api_artifact),
                 },
-                {
-                    "role": "router",
-                    "script": "organism-router",
-                    "artifact": router,
-                    "config": staged_config(&router_artifact),
-                },
             ],
         })
     );
@@ -626,7 +589,6 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
     let listed = json!([
         { "role": "member", "script": "greeter", "artifact": greeter },
         { "role": "anchor", "script": "api", "artifact": api },
-        { "role": "router", "script": "organism-router", "artifact": router },
     ]);
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["workers"], listed, "{app}");
@@ -644,8 +606,8 @@ fn a_routed_apps_workers_are_its_committed_artifacts() {
         json!({
             "app": "shop",
             "version": version,
-            "artifact": router,
-            "config": staged_config(&router_artifact),
+            "artifact": api,
+            "config": staged_config(&api_artifact),
         })
     );
 }
@@ -669,7 +631,14 @@ fn an_apps_workers_follow_its_last_commit() {
     assert_eq!(
         workers(&first),
         (
-            json!({ "app": "shop", "version": null, "workers": [] }),
+            json!({
+                "app": "shop",
+                "durableObjectClasses": [],
+                "managedBy": null,
+                "owner": null,
+                "version": null,
+                "workers": []
+            }),
             json!([])
         )
     );
@@ -697,6 +666,9 @@ fn an_apps_workers_follow_its_last_commit() {
         (
             json!({
                 "app": "shop",
+                "durableObjectClasses": [],
+                "managedBy": null,
+                "owner": null,
                 "version": version,
                 "workers": [
                     {
@@ -729,6 +701,9 @@ fn an_apps_workers_follow_its_last_commit() {
         (
             json!({
                 "app": "shop",
+                "durableObjectClasses": [],
+                "managedBy": null,
+                "owner": null,
                 "version": version,
                 "workers": [{
                     "role": "anchor",
@@ -807,23 +782,17 @@ fn refuses_invalid_artifacts_and_commits() {
         assert!(message.contains(error), "{body}");
     }
 
-    // A config celld refuses fails the Commit with celld's reason.
-    let mut refused = greeter("x");
-    refused["config"]["routes"] = json!(["shop.test/*"]);
-    let refused = daemon.stage(refused);
+    // An Artifact whose Worker workerd cannot load fails the Commit and
+    // leaves the App uncommitted.
+    let mut broken = greeter("x");
+    broken["module"]["content"] = "export default {".into();
+    let broken = daemon.stage(broken);
     let (status, body) = daemon.request(
         "POST",
         "/apps/shop/commit",
-        Some(only_worker("shop", &refused)),
+        Some(only_worker("shop", &broken)),
     );
-    assert_eq!(status, 500, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("celld deploy failed"),
-        "{body}"
-    );
+    assert!(status >= 400, "{status}: {body}");
     let (_, app) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(app["version"], Value::Null);
 }
@@ -855,19 +824,16 @@ fn status_reports_a_frozen_node_unhealthy() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
-    let app = daemon.create_app("lone");
-    let nodes = app["instances"].as_array().unwrap();
-    assert_eq!(nodes.len(), 1, "{app}");
-    assert_eq!(nodes[0]["id"], "lone.0");
-    assert!(daemon.data_dir.join("apps/lone/nodes/0").is_dir());
-
+    daemon.create_app("lone");
     let artifact = daemon.stage(identifier());
     commit(&daemon, "lone", &artifact);
     let (status, served) = daemon.app_get("lone", "/");
     assert_eq!(status, 200, "{served}");
+    let (_, app) = daemon.request("GET", "/apps/lone", None);
+    let nodes = app["instances"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1, "{app}");
 
-    // A Node that stops answering celld's health endpoint is reported
-    // unhealthy.
+    // A Node that stops answering its health probe is reported unhealthy.
     let frozen = app["instances"][0]["pid"].as_u64().unwrap() as u32;
     signal(frozen, libc::SIGSTOP);
     let resume = Resume(frozen);
@@ -889,9 +855,21 @@ fn status_reports_a_frozen_node_unhealthy() {
 fn deleting_an_app_waits_for_its_commit() {
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let daemon = harness.daemon(&bucket);
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            ..DaemonConfig::default()
+        },
+    );
     daemon.create_app("race");
     let artifact = daemon.stage(greeter("racing"));
+    // Pause the Commit once it has begun reading its Artifact.
+    proxy.hold_first_response_matching(&format!(
+        "GET /{}/_organism/artifacts/{artifact}.json",
+        bucket.name
+    ));
 
     let (committed, deleted) = std::thread::scope(|scope| {
         let committing = scope.spawn(|| {
@@ -901,16 +879,13 @@ fn deleting_an_app_waits_for_its_commit() {
                 Some(only_worker("race", &artifact)),
             )
         });
-        // Delete once the Commit has begun its deploy.
         wait_until("the Commit to start", NODE_TIMEOUT, || {
-            daemon
-                .data_dir
-                .join("apps/race/commits")
-                .is_dir()
-                .then_some(())
+            proxy.holding_response().then_some(())
         });
-        let deleted = daemon.request("DELETE", "/apps/race", None);
-        (committing.join().unwrap(), deleted)
+        let deleting = scope.spawn(|| daemon.request("DELETE", "/apps/race", None));
+        std::thread::sleep(Duration::from_millis(500));
+        proxy.forward_held_response();
+        (committing.join().unwrap(), deleting.join().unwrap())
     });
 
     assert_eq!(deleted.0, 204, "{}", deleted.1);
