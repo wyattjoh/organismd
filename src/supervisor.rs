@@ -33,7 +33,7 @@ use crate::app::{App, ManagedBy};
 use crate::bucket::Bucket;
 use crate::config::{BLOCK_PORTS, Budget, PortRange, SandboxMode};
 use crate::lease;
-use crate::log::{AppLogs, log_line};
+use crate::log::AppLogs;
 use crate::public::{Public, Route};
 use crate::registry::{Deployed, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
@@ -299,11 +299,6 @@ pub struct RollView {
 #[serde(rename_all = "camelCase")]
 pub enum RollState {
     Rolling,
-    #[allow(
-        dead_code,
-        reason = "reported by clients; no failed Roll is recorded in memory now"
-    )]
-    Failed,
 }
 
 /// What organismd itself sees of an Instance.
@@ -1319,30 +1314,6 @@ impl Supervisor {
 
     fn app_dir(&self, app: &str) -> PathBuf {
         self.data_dir.join("apps").join(app)
-    }
-
-    /// Deletes the data directories of every generation of the App's Node
-    /// but `generation`: what a daemon that died mid-Roll left behind, either
-    /// the Roll's Node or, once the Registry named it, the one it replaced.
-    #[allow(dead_code, reason = "used by runtime-specific restore paths")]
-    fn prune_generations(&self, app: &str, generation: u64) {
-        let nodes = self.app_dir(app).join("nodes");
-        let Ok(entries) = std::fs::read_dir(&nodes) else {
-            return;
-        };
-        let keep = generation.to_string();
-        for entry in entries.flatten() {
-            if entry.file_name() == keep.as_str() {
-                continue;
-            }
-            if let Err(error) = remove_dir(&entry.path()) {
-                log_line(
-                    true,
-                    &format!("[{app}]"),
-                    &format!("organism: could not delete an old Node's data: {error:#}"),
-                );
-            }
-        }
     }
 
     /// The data directory of the App's Node at `generation`.

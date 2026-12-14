@@ -77,27 +77,6 @@ impl CredentialBackend for Buckets {
         Ok(())
     }
 
-    async fn rotate(&self, app: &str, _current: &Credentials) -> anyhow::Result<Credentials> {
-        let name = issued_name(&self.config, app);
-        self.api.create_token(&name, &name).await
-    }
-
-    /// Deletes the token whose id is `credentials`' access key id, only
-    /// when it is one of the App's, so no other token of the account is
-    /// ever deleted.
-    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
-        let name = issued_name(&self.config, app);
-        let id = &credentials.access_key_id;
-        if !self.api.tokens_named(&name).await?.contains(id) {
-            return Ok(());
-        }
-        self.api.delete_token(id).await
-    }
-
-    fn rotates(&self) -> bool {
-        true
-    }
-
     fn store(&self) -> String {
         format!("Cloudflare R2 in account {}", self.api.account)
     }
@@ -558,50 +537,6 @@ pub(super) mod tests {
             received[3].body["policies"][0]["resources"],
             json!({ resource: "*" })
         );
-    }
-
-    #[tokio::test]
-    async fn bucket_per_app_rotates_onto_a_second_token_and_revokes_only_the_old() {
-        let config = r2_config();
-        let name = issued_name(&config, "shop");
-        let (api, received) = cloudflare(vec![
-            // rotate: a second token of the App's name, the first kept.
-            ok(json!({ "id": "second", "name": name, "value": "cf-second-value" })),
-            // revoke_key: the old token, found among the App's.
-            listed("first", &name),
-            ok(json!({ "id": "first" })),
-            // revoke_key of a token that isn't the App's deletes nothing.
-            listed("second", &name),
-        ])
-        .await;
-        let backend = Buckets::new(api, config);
-        assert!(backend.rotates());
-        let first = Credentials {
-            access_key_id: "first".into(),
-            secret_access_key: "first-secret".into(),
-            session_token: None,
-        };
-        let second = backend.rotate("shop", &first).await.unwrap();
-        assert_eq!(second.access_key_id, "second");
-        backend.revoke_key("shop", &first).await.unwrap();
-        let foreign = Credentials {
-            access_key_id: "other".into(),
-            ..first
-        };
-        backend.revoke_key("shop", &foreign).await.unwrap();
-
-        let received = received.lock().unwrap();
-        let requests: Vec<_> = received.iter().map(|r| r.request.as_str()).collect();
-        assert_eq!(
-            requests,
-            [
-                "POST /client/v4/accounts/acct/tokens",
-                "GET /client/v4/accounts/acct/tokens?page=1&per_page=50",
-                "DELETE /client/v4/accounts/acct/tokens/first",
-                "GET /client/v4/accounts/acct/tokens?page=1&per_page=50",
-            ]
-        );
-        assert_eq!(received[0].body["name"], json!(name));
     }
 
     #[tokio::test]

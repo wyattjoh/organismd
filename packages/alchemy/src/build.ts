@@ -620,7 +620,7 @@ export const buildWorker = Effect.fn("Organism.buildWorker")(function* (input: B
       name: website ? path.basename(file.path) : file.path,
       content: base64(file.content),
     })),
-    config: celldConfig(input),
+    config: wranglerConfig(input),
   };
   return {
     artifact,
@@ -654,7 +654,7 @@ const assetOnly = (
   }
   const artifact: Artifact = {
     wasm: [],
-    config: celldConfig(input),
+    config: wranglerConfig(input),
   };
   return Effect.succeed({
     artifact,
@@ -701,7 +701,7 @@ export const assetOnlyDeploy = (fqn: string, built: Built) => {
 /**
  * The celld config every build of the Worker starts from.
  */
-const celldConfig = (input: BuildInput) => ({
+const wranglerConfig = (input: BuildInput) => ({
   compatibility_date: input.compatibility.date,
   compatibility_flags: input.compatibility.flags,
   ...(input.crons.length > 0 ? { triggers: { crons: input.crons } } : {}),
@@ -755,7 +755,7 @@ export const plannedBuild = (input: BuildInput): Built => {
   const artifact: Artifact = {
     module: { name: plannedModuleName(input.output) ?? "entry.js", content: "" },
     wasm: [],
-    config: celldConfig(input),
+    config: wranglerConfig(input),
   };
   return { artifact, digest: digestOf(artifact) };
 };

@@ -62,9 +62,10 @@ let
   };
   rendered = json.generate "organism.json" cfg.settings;
   identityName = "organism-secrets-identity";
-  # Sequential API + concurrent Nodes (operator request + grace) + managed
-  # Tailscale + public children, then 15s for scheduling/lease/I/O cleanup.
-  minimumStopSeconds = 60 + builtins.div (cfg.nodeDrainTimeoutMs + 999) 1000 + 7 + 20 + 20 + 15;
+  # Sequential API + concurrent workerd Instances (the launcher's fixed 10s
+  # STOP_TIMEOUT) + managed Tailscale + public children, then 15s for
+  # scheduling/lease/I/O cleanup.
+  minimumStopSeconds = 60 + 10 + 7 + 20 + 20 + 15;
 in
 {
   options.services.organism = {
@@ -133,11 +134,6 @@ in
       type = types.listOf types.package;
       default = [ ];
       description = "Optional child tools (tailscale, pingap, cloudflared, engine CLI). Managed tailscaled remains owned by organismd.";
-    };
-    nodeDrainTimeoutMs = mkOption {
-      type = types.ints.positive;
-      default = 40000;
-      description = "Instance drain bound in milliseconds, used to size the systemd stop deadline.";
     };
     shutdownTimeoutSeconds = mkOption {
       type = types.ints.positive;

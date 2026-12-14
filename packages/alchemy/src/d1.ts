@@ -1,7 +1,7 @@
 // D1 migrations shipped with a stack (ADR 0020): a D1 database's
 // `migrations` directory is read here and its files carried in the Artifact
 // of every Worker binding it, under a `migrations_dir` of the database's
-// own, and organismd applies them with `celld d1 migrations apply` once the
+// own, and organismd applies them at Commit once the
 // App's Commit serves. celld tracks them in its own table (`d1_migrations`
 // unless `migrations.table` names one), never Alchemy's
 // `__alchemy_migrations`.

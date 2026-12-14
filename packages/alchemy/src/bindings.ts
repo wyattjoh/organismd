@@ -358,8 +358,8 @@ export const refusalOf = (
     const previous = seen.get(name);
     if (!unresolvedProps && Object.values(item).every(known)) {
       if (previous !== undefined) {
-        const old = celldEntry(previous);
-        const next = celldEntry(item);
+        const old = wranglerEntry(previous);
+        const next = wranglerEntry(item);
         const service = type === "service" || previous.type === "service";
         const equal = service
           ? type === previous.type && serviceKey(old) === serviceKey(next)
@@ -404,7 +404,7 @@ export const hostedBindings = (rows: readonly BindingRow[], script: string | und
  * One binding in the shape celld's `wrangler.json` section for its type
  * takes, without the Alchemy-only keys.
  */
-const celldEntry = (item: Item): Record<string, unknown> => {
+const wranglerEntry = (item: Item): Record<string, unknown> => {
   switch (item.type) {
     case "kv_namespace":
       return { binding: item.name, id: item.namespaceId };
@@ -492,7 +492,7 @@ export const bindingConfig = (
   }
   const items = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
   const entries = (type: string) =>
-    items.filter((item) => item.type === type).map((item) => celldEntry(item));
+    items.filter((item) => item.type === type).map((item) => wranglerEntry(item));
   const classes = hostedClasses(rows, script);
   const producers = entries("queue");
   const durableObjects = entries("durable_object_namespace");

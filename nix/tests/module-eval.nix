@@ -102,12 +102,11 @@ assert rejects "shutdownTimeoutSeconds" (enabled {
   shutdownTimeoutSeconds = 100;
 });
 assert rejects "shutdownTimeoutSeconds" (enabled {
-  nodeDrainTimeoutMs = 120000;
-  shutdownTimeoutSeconds = 180;
+  shutdownTimeoutSeconds = 131;
 });
 assert
-  (enabled { nodeDrainTimeoutMs = 120000; }).systemd.services.organism.serviceConfig.TimeoutStopSec
-  == "242s";
+  (enabled { shutdownTimeoutSeconds = 200; }).systemd.services.organism.serviceConfig.TimeoutStopSec
+  == "200s";
 assert failures custom == [ ];
 assert custom.services.organism.settings.dataDir == "/var/lib/custom-organism";
 assert custom.services.organism.settings.api.socket == "/run/custom-organism/api.sock";

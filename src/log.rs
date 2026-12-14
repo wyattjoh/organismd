@@ -1,8 +1,9 @@
 //! organismd's log lines, the forwarding of a child process's output into
 //! them, and each App's recent Node output, kept for `GET /apps/{name}/logs`.
+
 #![allow(
     dead_code,
-    reason = "workerd Instance output is not captured into App logs yet"
+    reason = "INFRA-483 seam: the ring buffer and line parser await workerd Instance output capture"
 )]
 
 use std::collections::{BTreeSet, VecDeque};

@@ -146,7 +146,7 @@ const attempt = <A>(read: () => A) =>
  * celld's `assets` block for Alchemy's asset routing config. The binding is
  * always `ASSETS`, as the stock provider binds it.
  */
-const celldConfig = (config: Cloudflare.AssetsConfig | undefined) => ({
+const wranglerConfig = (config: Cloudflare.AssetsConfig | undefined) => ({
   binding: "ASSETS",
   ...(config?.htmlHandling === undefined ? {} : { html_handling: config.htmlHandling }),
   ...(config?.notFoundHandling === undefined
@@ -231,7 +231,7 @@ export const readSiteAssets = Effect.fn("Organism.readSiteAssets")(function* (
     );
   }
   return {
-    config: celldConfig(read.config),
+    config: wranglerConfig(read.config),
     files: files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
     sources,
   } satisfies SiteAssets;

@@ -41,30 +41,6 @@ pub trait CredentialBackend: Send + Sync {
     async fn probe(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()>;
     /// Revokes whatever App `app` was issued; Ok when it holds nothing.
     async fn revoke(&self, app: &str) -> anyhow::Result<()>;
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation returns with the workerd Roll"
-    )]
-    /// Issues App `app` credentials beside `current`, which keep working
-    /// until [`CredentialBackend::revoke_key`] revokes them, so its Nodes
-    /// can Roll from one to the other.
-    async fn rotate(&self, _app: &str, _current: &Credentials) -> anyhow::Result<Credentials> {
-        anyhow::bail!("this store can't rotate an App's storage credentials")
-    }
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation returns with the workerd Roll"
-    )]
-    /// Revokes only `credentials`, one of those App `app` was issued,
-    /// leaving the others working; Ok when they are already gone.
-    async fn revoke_key(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
-        anyhow::bail!("this store can't revoke one of an App's storage credentials")
-    }
-    /// Whether [`CredentialBackend::rotate`] and
-    /// [`CredentialBackend::revoke_key`] work.
-    fn rotates(&self) -> bool {
-        false
-    }
     /// The store that issues, as an error names it, such as `MinIO at
     /// http://127.0.0.1:9000`.
     fn store(&self) -> String;
@@ -369,30 +345,6 @@ impl AppCredentials {
         ensured
     }
 
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation returns with the workerd Roll"
-    )]
-    /// [`Self::ensure`] for App `app`, incarnation `created`, restored from
-    /// the Registry. One without stored credentials ran on organismd's own
-    /// before `shared` was switched off; should its new ones fail, it keeps
-    /// organismd's own until it is rotated or organismd next starts, status
-    /// reports it as `error`, and the error says why. Stored credentials
-    /// that can't be read are left to `ensure`, which fails the same way.
-    pub async fn migrate(&self, app: &str, created: u64) -> Option<anyhow::Error> {
-        let _changing = self.changing.lock().await;
-        if !matches!(self.kept(app, created).await, Ok(None)) {
-            return None;
-        }
-        let error = self.issue(app, created).await.err()?;
-        (self.issued.lock().unwrap()).insert(app.to_string(), (created, self.own.clone()));
-        self.failed(
-            app,
-            format!("stays on organismd's own storage credentials: {error:#}"),
-        );
-        Some(error)
-    }
-
     /// The credentials of App `app`, incarnation `created`, that this
     /// process holds or that are stored for it.
     async fn kept(&self, app: &str, created: u64) -> anyhow::Result<Option<Credentials>> {
@@ -443,16 +395,6 @@ impl AppCredentials {
 
     fn failed(&self, app: &str, error: String) {
         self.errors.lock().unwrap().insert(app.to_string(), error);
-    }
-
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation returns with the workerd Roll"
-    )]
-    /// Whether `credentials` are organismd's own, as an App left on them by
-    /// [`Self::migrate`] holds.
-    fn is_own(&self, credentials: &Credentials) -> bool {
-        credentials.access_key_id == self.own.access_key_id
     }
 
     /// The storage credential mode and backend in force.
@@ -537,104 +479,7 @@ impl AppCredentials {
     /// Whether Apps hold credentials of their own that the store can
     /// rotate.
     pub fn rotates(&self) -> bool {
-        self.vault.is_some() && self.backend.rotates()
-    }
-
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation returns with the workerd Roll"
-    )]
-    /// Issues and proves new credentials for App `app`, incarnation
-    /// `created`, beside those it holds, and holds and stores them in their
-    /// place, so its next Node runs on them. Returns the old ones, which
-    /// keep working until [`AppCredentials::retire`] or
-    /// [`AppCredentials::restore`]. An App left on organismd's own by
-    /// [`Self::migrate`] is issued credentials of its own instead.
-    pub async fn rotate(&self, app: &str, created: u64) -> anyhow::Result<Credentials> {
-        let _changing = self.changing.lock().await;
-        let vault = self
-            .vault
-            .as_ref()
-            .context("shared credentials aren't rotated")?;
-        let old = self.ensured(app, created).await?;
-        let first = self.is_own(&old);
-        let new = match first {
-            true => self.backend.issue(app).await,
-            false => self.backend.rotate(app, &old).await,
-        }
-        .with_context(|| format!("issue App {app} new storage credentials"))?;
-        let kept = async {
-            self.backend.probe(app, &new).await?;
-            vault.save(app, created, &new).await
-        }
-        .await;
-        if let Err(error) = kept {
-            let revoked = match first {
-                true => self.backend.revoke(app).await,
-                false => self.backend.revoke_key(app, &new).await,
-            };
-            if let Err(revoke) = revoked {
-                eprintln!(
-                    "organismd: could not revoke App {app}'s new storage credentials after the rotation failed: {revoke:#}"
-                );
-            }
-            return Err(error);
-        }
-        self.held(app, created, new);
-        Ok(old)
-    }
-
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation returns with the workerd Roll"
-    )]
-    /// Revokes `old`, the credentials App `app` held before a rotation,
-    /// once no Node holds them; organismd's own, which an App left on them
-    /// by [`Self::migrate`] held, are only no longer used.
-    pub async fn retire(&self, app: &str, old: &Credentials) -> anyhow::Result<()> {
-        if self.is_own(old) {
-            return Ok(());
-        }
-        self.backend
-            .revoke_key(app, old)
-            .await
-            .with_context(|| format!("revoke App {app}'s old storage credentials"))
-    }
-
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation returns with the workerd Roll"
-    )]
-    /// Puts App `app`, incarnation `created`, back on `old` after a
-    /// rotation whose Roll failed, and revokes the credentials it rotated
-    /// to. An App rotated off organismd's own goes back to them, with
-    /// nothing stored.
-    pub async fn restore(&self, app: &str, created: u64, old: &Credentials) -> anyhow::Result<()> {
-        let _changing = self.changing.lock().await;
-        let vault = self
-            .vault
-            .as_ref()
-            .context("shared credentials aren't rotated")?;
-        match self.is_own(old) {
-            true => {
-                vault.remove(app, created).await?;
-                self.failed(
-                    app,
-                    "stays on organismd's own storage credentials: the Roll onto its own failed"
-                        .to_string(),
-                );
-            }
-            false => vault.save(app, created, old).await?,
-        }
-        let new = (self.issued.lock().unwrap()).insert(app.to_string(), (created, old.clone()));
-        let Some((_, new)) = new.filter(|(_, new)| new.access_key_id != old.access_key_id) else {
-            return Ok(());
-        };
-        let revoked = match self.is_own(old) {
-            true => self.backend.revoke(app).await,
-            false => self.backend.revoke_key(app, &new).await,
-        };
-        revoked.with_context(|| format!("revoke App {app}'s unused new storage credentials"))
+        self.vault.is_some()
     }
 }
 
@@ -679,17 +524,6 @@ impl Vault {
             secret_access_key: stored.secret_access_key,
             session_token: None,
         }))
-    }
-
-    #[allow(
-        dead_code,
-        reason = "storage credential rotation returns with the workerd Roll"
-    )]
-    async fn remove(&self, app: &str, created: u64) -> anyhow::Result<()> {
-        self.bucket()?
-            .delete(&Self::key(app, created))
-            .await
-            .with_context(|| format!("remove App {app}'s stored storage credentials"))
     }
 
     async fn save(&self, app: &str, created: u64, credentials: &Credentials) -> anyhow::Result<()> {
