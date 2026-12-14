@@ -6,6 +6,8 @@ status: accepted
 
 Workerd's console output does not identify the Worker's script. The Alchemy Entry wrapper tags each code Worker's own console output before its modules evaluate. The wrapper has no other runtime behavior: it re-exports Alchemy's generated entry unchanged. The App Config supplies native bindings, the Assets service and cron dispatch (ADRs [0023](0023-stock-workerd-in-cluster-mode.md) and [0027](0027-commit-rolls-the-app-config.md)).
 
+_Amended by [ADR 0023](0023-stock-workerd-in-cluster-mode.md) (2026-12-14): under stock workerd the wrapper only applies this console tag. It no longer fetches secrets or builds an env view ([ADR 0028](0028-secrets-are-bindings-in-the-app-config.md)), wraps Durable Objects, or fans out crons. Ingesting tagged lines from workerd's output is open (INFRA-483)._
+
 ## Tag format
 
 The wrapper prefixes every line passed to the original workerd `console.debug`, `console.error`, `console.info`, `console.log` or `console.warn` method:

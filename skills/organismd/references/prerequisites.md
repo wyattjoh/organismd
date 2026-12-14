@@ -34,29 +34,28 @@ A live Organism deployment does not need Cloudflare credentials. `alchemy dev` i
 
 ## Start organismd only when needed
 
-The daemon uses Linux-only process APIs; use a Linux host for it. By default it runs every Node in a Landlock sandbox and refuses to start without Landlock ABI 9 (Linux 7.1 or newer); on an older kernel the operator must set `"sandbox": { "mode": "none" }`, which runs Nodes unconfined. Confirm that choice with the user rather than making it for them. A deployment client can run elsewhere. In the organismd checkout, the `devenv shell` supplies the pinned Rust tools and unmodified celld binary. Check the checkout's README and `nix/celld.nix` for the current celld version; the config's `celld.version` must match the executable.
+The daemon uses Linux-only process APIs; use a Linux host for it. By default it runs every Instance in a Landlock sandbox and refuses to start without Landlock ABI 9 (Linux 7.1 or newer); on an older kernel the operator must set `"sandbox": { "mode": "none" }`, which runs Instances unconfined. Confirm that choice with the user rather than making it for them. A deployment client can run elsewhere. In the organismd checkout, the `devenv shell` supplies the pinned Rust tools and the unmodified workerd binary. `src/workerd-version` holds the pinned version; organismd checks the executable against it at startup, so the config has no version key (`celld.*` keys are refused).
 
-Provision an existing bucket with read, write, list, delete, and conditional-write permissions. Safe destructive cleanup requires strongly consistent, lexically ordered LIST results after writes and deletes. AWS S3 general-purpose buckets satisfy this; the local MinIO service is for tests and is not a celld-qualified production backend. An arbitrary S3-compatible endpoint is not automatically suitable.
+Provision an existing bucket with read, write, list, delete, and conditional-write permissions. Safe destructive cleanup requires strongly consistent, lexically ordered LIST results after writes and deletes. AWS S3 general-purpose buckets satisfy this; the devenv SeaweedFS service is for tests (SeaweedFS replaces MinIO in tests, CI and devenv). An arbitrary S3-compatible endpoint is not automatically suitable.
 
-A minimal `organism.jsonc` for the currently pinned celld:
+A minimal `organism.jsonc`:
 
 ```jsonc
 {
   "bucket": "my-organism-bucket",
   "region": "us-east-1",
   "api": { "listen": "127.0.0.1:8081" },
-  "celld": { "version": "0.6.3" },
-  "budget": { "memoryMb": 4096, "placementWeight": 8 },
-  "secrets": { "listen": "127.0.0.1:3005", "identityFile": "/run/secrets/organism-identity" },
+  "budget": { "memoryMb": 4096 },
+  "secrets": { "identityFile": "/run/secrets/organism-identity" },
   "storageCredentials": { "mode": "prefix", "backend": "aws" },
 }
 ```
 
-A fresh install must set `storageCredentials`: with it unset and no App yet, organismd refuses to start, naming the choices (`prefix` with `minio`, `aws` or `seaweedfs`; `bucketPerApp` with `r2`; or `shared`, where every App's Nodes hold organismd's own credentials). `prefix` needs the `secrets` section, whose 0600 age identity encrypts each App's key, and an admin identity allowed to issue keys (README "Scope storage credentials").
+A fresh install must set `storageCredentials`: with it unset and no App yet, organismd refuses to start, naming the choices (`prefix` with `minio`, `aws` or `seaweedfs`; `bucketPerApp` with `r2`; or `shared`, where every App's Instances hold organismd's own credentials). `prefix` needs the `secrets` section, whose 0600 age identity encrypts each App's key, and an admin identity allowed to issue keys (README "Scope storage credentials").
 
-Choose the bucket, addresses, budget, and celld version for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and the optional break-glass admin token `ORGANISM_API_TOKEN` in the daemon's environment, never in this file; day-to-day clients use API tokens minted with `organismctl token create`.
+Choose the bucket, addresses and budget for the target. Set `endpoint` for an S3-compatible store. Keep AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`) and the optional break-glass admin token `ORGANISM_API_TOKEN` in the daemon's environment, never in this file; day-to-day clients use API tokens minted with `organismctl token create`.
 
-Nodes take their loopback ports from `celld.portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`; the sandbox refuses an overlap), clear of `api.listen`, and large enough for one block of four ports per App. Under the sandbox no Worker can connect to a port in the range, or to the TCP API's port, on any host, so keep it narrow and clear of ports Workers fetch from.
+Instances take their loopback ports from `portRange` (default `{ "first": 20000, "last": 29999 }`). Keep it below the host's ephemeral range (`net.ipv4.ip_local_port_range`; the sandbox refuses an overlap), clear of `api.listen`, and large enough for one block of four ports per App. Under the sandbox no Worker can connect to a port in the range, or to the TCP API's port, on any host, so keep it narrow and clear of ports Workers fetch from.
 
 Start from the checkout inside `devenv shell`:
 
@@ -66,9 +65,9 @@ cargo run -- daemon --config organism.jsonc
 
 This is a long-running process: use a managed/background session, and bound the readiness check. Check `GET /status` on the authenticated TCP listener before continuing. A Unix socket is enabled independently for local `organismctl` commands; `api.listen` is what makes remote Alchemy deployments possible.
 
-The TCP API serves plain HTTP. Keep it on a trusted network or protect it with an appropriate TLS front end; bearer authentication is not transport encryption. Without Tailscale or a `public` section, each App answers only on its Node's loopback port; DNS, public HTTPS, and an ingress that follows the port after each Roll are the operator's to provide.
+The TCP API serves plain HTTP. Keep it on a trusted network or protect it with an appropriate TLS front end; bearer authentication is not transport encryption. Without Tailscale or a `public` section, each App answers only on its Instance's loopback port; DNS, public HTTPS, and an ingress that follows the port after each Roll are the operator's to provide.
 
-The config's `sandbox` section also takes `readPaths` (more paths every Node may read, for a host whose celld needs one) and `apiApps` (the Apps whose Workers may connect to the TCP API, such as the console). When a Worker fails on a denied path or port, read the denial with `journalctl -k` on the daemon host.
+The config's `sandbox` section also takes `readPaths` (more paths every Instance may read, for a host whose workerd needs one) and `apiApps` (the Apps whose Workers may connect to the TCP API, such as the console). When a Worker fails on a denied path or port, read the denial with `journalctl -k` on the daemon host.
 
 ## Public hostnames
 
@@ -81,8 +80,8 @@ When working in the organismd checkout, consult:
 - `README.md`: operator setup and canonical deployment example.
 - `CONTEXT.md`: App, member, anchor Worker, Prefix, Artifact, Commit, and lease vocabulary.
 - `packages/alchemy/src/component.ts`, `settings.ts`, `url.ts`, `providers.ts`, and `state.ts`: how Workers group into Apps and Commit, `organism` settings, URLs, provider mode, and Stack lease behavior.
-- `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0007-destroy-deletes-prefix.md`, `0011-landlock-node-sandbox-and-public-endpoint.md`, and `0013-worker-is-the-deploy-unit.md`: isolation, data lifecycle, the Node sandbox and public endpoint, and the deployment boundary.
+- `docs/adr/0002-one-app-one-fleet-one-prefix.md`, `0007-destroy-deletes-prefix.md`, `0011-landlock-node-sandbox-and-public-endpoint.md`, and `0013-worker-is-the-deploy-unit.md`: isolation, data lifecycle, the Instance sandbox and public endpoint, and the deployment boundary.
 
-One App owns one Fleet and Prefix. A resource with the same name bound by two Apps holds independent datasets; all Apps still share the bucket's credentials, so this is not an IAM security boundary.
+One App owns one Cluster (a one-Instance Cluster at the App's Prefix). A resource with the same name bound by two Apps holds independent datasets; all Apps still share the bucket's credentials, so this is not an IAM security boundary.
 
 For a Tailscale-enabled Organism, the tailnet policy, OAuth client and `tailscale` config section are prerequisites too; see [Tailscale Services](tailscale.md).

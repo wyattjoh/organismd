@@ -23,5 +23,6 @@ Objects live at `<app>/buckets/<bucket_name>/<key>`, with the key unencoded. `ht
 - Reject key spellings the URL parser or store would silently map to another key (dot segments, leading and repeated slashes), rather than folding them or storing percent-encoded substitutes.
 - Rotating an App's storage key Rolls the App, as ADR 0015's rotation already does.
 - The import phase converts celld's `<app>/r2/` objects into the new layout: copy, verify, then delete the old ones. The new root is separate, so the conversion can be rerun after a crash.
+- _Amended 2026-12-14 (INFRA-459/460 retention decision):_ the migration does not delete the old objects. It keeps the legacy celld objects and authenticated raw recovery copies. `organism-migrate prune` is a read-only preview with no apply path. Offline Registry `rollback` works only before the first workerd launch attempt and is not a reverse sync of newer state.
 - `customMetadata` shares the store's user-metadata cap (2 KiB on AWS S3) with the envelope's other fields.
 - A missing key has to answer 404 under the App's credential policy on every backend. On AWS, a policy without `s3:ListBucket` answers 403 instead, which still has to be checked.

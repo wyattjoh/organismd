@@ -1,5 +1,7 @@
 # Replace Ingress with Tailscale Services
 
+Note: this plan predates the migration from celld to stock workerd in cluster mode ([ADR 0023](../adr/0023-stock-workerd-in-cluster-mode.md)). It is kept as history: Node now reads Instance, Fleet reads Cluster, and celld mentions describe the runtime at the time. Read `CONTEXT.md` and `.claude/rules/tailscale.md` for current behavior.
+
 Status: agreed implementation plan, October 7, 2026. Decision record:
 [ADR 0010](../adr/0010-services-proxy-to-one-node.md).
 

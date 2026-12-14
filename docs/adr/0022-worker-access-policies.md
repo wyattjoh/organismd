@@ -10,6 +10,8 @@ Compile the supported identity subset of the stock Worker `access` declaration a
 
 For stock workerd the Commit carries the compiled V1 IR as the `policy` JSON string beside each Worker's Access summary; organismd checks it against the summary and builds the internal router service when generating the App Config. A missing or invalid IR never opens a gated Worker's route. The provenance requirements below still apply.
 
+_Amended by [ADR 0029](0029-generated-router-service.md) (2026-12-14): the router that runs this gate is the generated `__organism-router` service in the App Config, not a router Artifact._
+
 ## Policy and ingress contract
 
 The Worker accepts `access: { policies, name? }`, with inline policies or references to stack-local Policy declarations. Group references resolve only to declared Groups or `cap-group:<slug>` labels. Policies are allow-only. V1 supports `email`, `emailDomain`, `everyone`, `group`, and `serviceToken` with `cap-service:<slug>` IDs. `everyone` still requires a proven principal. Email predicates accept only ASCII email-shaped Serve logins: local parts match exactly, and domains match the complete DNS name case-insensitively. Standalone or shared Applications, remote lookups, session and identity-provider options, and other selectors are not supported.

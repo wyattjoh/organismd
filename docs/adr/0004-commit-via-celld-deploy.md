@@ -1,3 +1,7 @@
+---
+status: superseded by ADR-0027
+---
+
 # Commit Deployments by running `celld deploy` on a generated wrangler.json
 
 Superseded by [ADR 0027](0027-commit-rolls-the-app-config.md).

@@ -1,8 +1,10 @@
 ---
-status: accepted
+status: superseded by ADR-0029
 ---
 
 # Worker Services reach their Workers through a generated router; an App may have several Services
+
+Superseded by [ADR 0029](0029-generated-router-service.md) for the router mechanism (the `organism-router` script, its Commit step and cron fan-out). The Worker Service concept stays.
 
 Amended by [ADR 0013](0013-worker-is-the-deploy-unit.md). `Organism.App` and its `workerServices` are gone. Every Worker with `workersDev` on has a Worker Service named by its own script, with its own tags from `organism.tailscale.tags`, set per Worker by the App's Commit. Every Worker, the Primary Worker (now the anchor) included, deploys under its own script; the anchor's script is the App's name, so its Durable Objects stay where they were without aliasing. The router sends Hosts naming no Worker to the Commit's `defaultScript`. The router itself, its crons and its place in the Commit are unchanged. The Service marker keeps its wording: a Service whose script is the App's name carries the App's own marker, any other the Worker Service's.
 

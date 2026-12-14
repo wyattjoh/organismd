@@ -1,6 +1,6 @@
 # organism
 
-Runs several celld applications side by side on one host, deployed through Alchemy, so each app gets its own isolated celld fleet without hand-managing processes, ports, or bucket layout.
+Runs several workerd applications side by side on one host, deployed through Alchemy, so each App gets its own isolated workerd Cluster without hand-managing processes, ports, or bucket layout.
 
 ## Language
 
@@ -8,10 +8,10 @@ Runs several celld applications side by side on one host, deployed through Alche
 
 **Organism**:
 One organismd together with the bucket it owns and every App it runs.
-_Avoid_: cluster, instance, installation
+_Avoid_: installation, deployment
 
 **organismd**:
-The long-running daemon that supervises Nodes and serves the API for organismctl and Alchemy. App requests never pass through it.
+The long-running daemon that supervises Instances and serves the API for organismctl and Alchemy. App requests never pass through it.
 _Avoid_: server, agent, controller
 
 **organismctl**:
@@ -25,16 +25,16 @@ _Avoid_: bucket lock
 ### Apps and their parts
 
 **App**:
-A named, isolated application that an Organism runs, owning exactly one Fleet, one Prefix, and one Node.
+A named, isolated application that an Organism runs, owning exactly one Cluster and one Prefix.
 _Avoid_: project, service, tenant, site
 
-**Fleet**:
-celld's term for every Node sharing one Prefix; in an Organism each App has exactly one, holding a single Node except briefly during a Roll.
-_Avoid_: cluster, pool
+**Cluster**:
+workerd's cluster mode as an App uses it: the Instances sharing one Prefix. Each App has exactly one, holding a single Instance except briefly during a Roll.
+_Avoid_: Fleet, pool
 
-**Node**:
-One running celld process belonging to an App's Fleet.
-_Avoid_: instance, worker, replica, process
+**Instance**:
+One running stock workerd process of an App's Cluster, started from the App's App Config.
+_Avoid_: Node, worker, replica, process
 
 **Prefix**:
 The bucket key prefix holding all of one App's state; its name is the App's name.
@@ -53,15 +53,19 @@ Replacing an App's Instance because its Config changed. A Commit Rolls the App o
 _Avoid_: restart, redeploy, rollout
 
 **Port block**:
-The four loopback ports an App owns, holding the two Slots its Nodes run in.
+The four consecutive loopback ports of `portRange` an App owns, holding the two Slots its Instances run in.
 _Avoid_: port range, port pair, allocation
 
 **Slot**:
-One half of a Port block, a public and an operator port; a Roll's new Node takes the Slot its old Node doesn't hold.
+One half of a Port block, a public and a cluster port; a Roll's new Instance takes the Slot its old Instance doesn't hold, and the two peer over their cluster ports while they overlap.
 _Avoid_: side, lane, color
 
+**Operator socket**:
+The private Unix socket each Instance holds for organismd's D1, KV and R2 operator routes. It never leaves organismd's host, and a Worker cannot reach it.
+_Avoid_: operator port, control plane, admin socket
+
 **Sandbox**:
-The Landlock domain each Node runs in, which confines it to its own data directory, its App's Port block and what every Node needs.
+The Landlock domain each Instance runs in, which confines it to its own data directory, its App's Port block and what every Instance needs.
 _Avoid_: jail, container, isolation (for this specifically)
 
 ### Code and deployments
@@ -72,10 +76,10 @@ _Avoid_: script, function, service
 
 **Component**:
 The Workers of a stack joined by service bindings, in either direction and transitively, which deploy together as one App. A lone Worker is a component of one.
-_Avoid_: group, cluster, bundle
+_Avoid_: group, bundle
 
 **Member**:
-A Worker of an App. It shares the App's Node, Prefix and data with the other members, and belongs to exactly one App, which it never leaves for another while deployed.
+A Worker of an App. It shares the App's Instance, Prefix and data with the other members, and belongs to exactly one App, which it never leaves for another while deployed.
 _Avoid_: Co-hosted Worker, sidecar, dependency
 
 **Root**:
@@ -83,27 +87,27 @@ A member no other member binds. A root reconciles after every member it reaches,
 _Avoid_: entry worker, top-level worker
 
 **Anchor Worker**:
-The member an App is named after: its single root, or else the root whose logical ID sorts first. Its script is the App's name and the Commit's default script, which gets every request no other Worker's Host names; in a single-Worker App celld fires its crons, and in a routed App the Router does.
+The member an App is named after: its single root, or else the root whose logical ID sorts first. Its script is the App's name and the Commit's default script, which gets every request no other Worker's Host names.
 _Avoid_: Primary Worker, main worker, entry worker
 
 **Router**:
-The Worker the Alchemy provider generates for an App with more than one Worker, deployed last under the reserved script `organism-router` so celld's Fleet-wide selector ends on it. It sends each request whose Host names a Worker Service to that Service's Worker, and every other request to the anchor Worker. It declares every Worker's crons, which celld fires only for the script it serves, and runs each on every Worker declaring it through the reserved scheduled entrypoint of that Worker's Entry wrapper.
-_Avoid_: gateway, proxy, dispatcher
+The `__organism-router` service organismd generates into every App Config; it is no Worker and no staged script. The public socket reaches it first: it routes by Host (an exact public hostname, then a Worker Service label, then the anchor Worker), applies the Access gate and enforces `limits.maxRequestBodyBytes`. It does not fan out crons: each Worker's crons come from the App Config.
+_Avoid_: gateway, proxy, dispatcher, `organism-router` script
 
 **Artifact**:
 A built Worker that has been staged with organismd but is not yet part of any App.
 _Avoid_: bundle, build, package, upload
 
-**Deployment**:
-celld's immutable, versioned copy of an App's Workers inside its Prefix.
-_Avoid_: release, rollout, publish
+**App Config**:
+The workerd Config organismd generates for an App from every member's staged Artifact, its App settings and its bundled services. workerd cannot reload one, so a new App Config is a new Instance.
+_Avoid_: deployment, manifest, release
 
 **Version**:
-The content-derived identifier of a secret-free App Config. A Commit can Roll onto different assets without changing its Version.
+The content hash of an App Config, secret values excluded. A Commit can Roll onto different assets without changing its Version.
 _Avoid_: revision, tag, build number
 
 **Commit**:
-Generating an App Config from every member's staged Artifact and making it the one the App serves. The first Commit starts an Instance; later Commits Roll. Only a ready, acknowledged Config replaces the previous one.
+Generating an App Config from every member's staged Artifact and making it the one the App serves. The first Commit starts an Instance; later Commits Roll. Only a ready Config whose Registry record is acknowledged replaces the previous one.
 _Avoid_: publish, promote, release, apply
 
 **Replacement**:
@@ -112,19 +116,27 @@ _Avoid_: redeploy, recreate, migration
 
 ### Secrets and configuration
 
-**Commit binding**:
-A named value passed in a workerd Commit, scoped to a Worker script; organismd encrypts the set and only the Registry names the accepted set. workerd hands it to the Worker as a native text, JSON or CryptoKey binding.
-_Avoid_: brokered secret, env overlay
+**App secret**:
+A secret value passed in a Commit and bound by Worker script and binding name; workerd hands it to the Worker as a native text, JSON or CryptoKey binding in the App Config. organismd encrypts the set, and only the Registry names the accepted one. It carries no App token, broker or env view.
+_Avoid_: Commit binding, brokered secret, env overlay, App token
+
+**Daemon config**:
+organismd's own configuration file (such as `api`, `budget`, `portRange`, `secrets`, `storageCredentials`, `tailscale`, `public`, `sandbox`, `limits`), read at startup. Retired `celld.*` keys are refused.
+_Avoid_: settings, App config
+
+**App settings**:
+What an App carries in its Registry record, not in the Worker code: `memoryMb`, `env` and `owner`, set at creation, by `PATCH` or by a Commit's `settings`. A change to what an Instance runs under Rolls it.
+_Avoid_: daemon config, App Config
 
 **Sealed value**:
 A Redacted value in Alchemy State, encrypted with the secrets identity and bound to the stack, stage, State key and field it belongs to, which the State API opens again before answering.
 _Avoid_: encrypted state, hidden secret
 
 **Generated entry**:
-The module organism builds around a Worker's entry point for console tagging, class exports and scheduled dispatch. The Worker receives workerd's environment directly.
+The module organism builds around a Worker's entry point for console tagging. It keeps the source's exports, and the Worker receives workerd's native `env` and classes unwrapped.
 
 **Storage credentials**:
-The bucket key an App's Node, `celld deploy` and operator commands hold: organismd's own in `shared` mode, or, in `prefix` mode, one issued for the App that reaches only its Prefix, stored encrypted in the App's secrets namespace.
+The bucket key an App's Instance and the Operator socket's routes hold: organismd's own in `shared` mode, or, in `prefix` mode, one issued for the App that reaches only its Prefix, stored encrypted in the App's secrets namespace.
 _Avoid_: S3 key, bucket token, IAM user
 
 **Stack lease**:
@@ -137,40 +149,20 @@ _Avoid_: state lock, deploy lock
 The `[organism:<script>] ` prefix a Worker's Entry wrapper puts on each line of its console output, naming the Worker that printed it (ADR 0018).
 _Avoid_: log prefix, worker marker
 
-**Node line**:
-A line of an App's logs that no Worker of the App printed: celld's own output, untagged output, a tag naming no Worker of the App, and organismd's word on the Node's lifecycle. Every Worker's view of the logs shows them.
-_Avoid_: system log, daemon line
+**Instance line**:
+A line of an App's logs that no Worker of the App printed: workerd's own output, untagged output, a tag naming no Worker of the App, and organismd's word on the Instance's lifecycle. Every Worker's view of the logs shows them.
+_Avoid_: Node line, system log, daemon line
 
-### Node load
+### Instance load
 
 **Ceiling**:
-The memory a Node may use, in MiB: its App's explicit limit or automatic share, which organismd hands celld as `CELLD_MAX_RSS_MB` and against which celld weighs the Node's in-use memory.
-_Avoid_: quota, cap, memory limit (an App's explicit one only)
-
-**Pressure**:
-celld's verdict, from its latest load sample, that a Node's memory has passed a watermark below its Ceiling.
-_Avoid_: overload, OOM
-
-**Shedding**:
-celld releasing a pressured Node's coldest cells, giving its reason while it lasts, to bring the Node back under its Ceiling.
-_Avoid_: eviction (for this specifically), throttling
-
-**Paged cell**:
-A cell, celld's database for one Durable Object, that a Node restored paged: it serves at once from a sparse local file and reads each page from the bucket on first use instead of downloading its whole cut first.
-_Avoid_: D1 cell, lazy restore
-
-**Hydration**:
-celld's background fill of a Paged cell's remaining pages at the Node's `CELLD_LTX_HYDRATE_MBPS`, one cell at a time per Node, until it holds its whole cut. organismd reads it from celld's lines as hydrating, complete, disabled, stopped or closed.
-_Avoid_: D1 hydration, warm-up, sync
-
-**Epoch GC**:
-celld's deletion of a cell's superseded epoch prefixes, the ones no restore reads, by the cell's owner once they are older than the Node's `CELLD_LTX_RETENTION_SECS`; Off unless an App's Node environment sets it; the retired `celld.ltxRetentionSeconds` is refused.
-_Avoid_: compaction, retention policy, pruning
+The memory an Instance may use, in MiB: its App's explicit limit or automatic share, which organismd enforces as the Instance's cgroup `memory.max`. An Instance that passes it is OOM-killed and restarted under the crash backoff (ADR 0026).
+_Avoid_: quota, cap, memory limit (an App's explicit one only), Pressure, Shedding
 
 ### Access
 
 **API token**:
-A bearer credential for the Organism's TCP API, minted by organismd and kept only as a hash, with a role: admin (everything), observer (read-only, for the console) or deploy (one Scope).
+A bearer credential for the Organism's TCP API, minted by organismd and kept only as a hash, with a role: admin (everything), observer (read-only, for the console) or deploy (one Scope). Apps hold none: an App's Workers reach organismd through no token.
 _Avoid_: App token, deploy key, API key
 
 **Scope**:
@@ -191,20 +183,20 @@ _Avoid_: API key, Tailscale token
 A single-use, pre-authorized key carrying the node's tags, minted from the Client secret when the Tailnet node has no state, and consumed by that one join.
 _Avoid_: join token, login key
 
-**Service**:
-The Tailscale Service of one Worker Service, `svc:<script>`. organismd defines each, serves it from the Tailnet node by proxying directly to the App's one Node, and advertises it, in that order; its comment is organismd's ownership marker naming the Organism and App, and the Worker Service unless its script is the App's name. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes all of them; a clean stop only drains them.
-_Avoid_: VIP service, tailnet App, endpoint
+**Tailscale Service**:
+The Tailscale Service of one Worker Service, `svc:<script>`. organismd defines each, serves it from the Tailnet node by proxying directly to the App's one Instance, and advertises it, in that order; its comment is organismd's ownership marker naming the Organism and App, and the Worker Service unless its script is the App's name. Its state, kept in memory only, is `defining`, `awaitingApproval` (not yet in the node's `Self.CapMap["service-host"]`), `serving`, `conflict` (a service of its name without organismd's marker) or `error`. Deleting the App deletes all of them; a clean stop only drains them.
+_Avoid_: Service (bare), VIP service, tailnet App, endpoint
 
 **Worker Service**:
-A Worker's own name on the network, its script name, as each Cloudflare Worker has its own URL: every Worker has one unless its `workersDev` is off. It is a Service of its own on an Organism with Tailscale, and on any Organism a Host the App's Router sends to that Worker. Unique across the Organism's App names and Worker Services.
+A Worker's own name on the network, its script name, as each Cloudflare Worker has its own URL: every Worker has one unless its `workersDev` is off. It is a Tailscale Service of its own on an Organism with Tailscale, and on any Organism a Host the App's Router sends to that Worker. Unique across the Organism's App names and Worker Services.
 _Avoid_: Worker route, subdomain, alias
 
 **Service name**:
-`<script>.<MagicDNS suffix>`, the HTTPS address clients use to reach a Worker through its Service.
+`<script>.<MagicDNS suffix>`, the HTTPS address clients use to reach a Worker through its Tailscale Service.
 _Avoid_: tailnet Host, MagicDNS name, Host
 
 **API Service**:
-The optional Tailscale Service, named in organismd's configuration, that exposes the Organism API over HTTPS. It carries only the API, never App requests.
+The optional Tailscale Service, named in the Daemon config, that exposes the Organism API over HTTPS. It carries only the API, never App requests.
 _Avoid_: control Service, API endpoint
 
 ### Public endpoint
@@ -218,5 +210,5 @@ A DNS name, exactly one label under one of the Organism's public domains, at whi
 _Avoid_: custom domain, public URL, Host
 
 **Route**:
-The Public endpoint's mapping of one Public hostname to its App's Node, which follows the Node across Rolls and goes away only once a deleted App's Node has stopped.
+The Public endpoint's mapping of one Public hostname to its App's Instance, which follows the Instance across Rolls and goes away only once a deleted App's Instance has stopped.
 _Avoid_: rule, vhost, location

@@ -4,7 +4,15 @@ status: accepted
 
 # D1 migrations are applied at Commit by organismd
 
-The celld implementation below is historical. Workerd applies migrations through the private Operator socket as described in [ADR 0027](0027-commit-rolls-the-app-config.md); `POST /apps/{name}/celld` has been removed.
+The celld implementation below is historical. Workerd applies migrations through the per-Instance Operator socket as described in [ADR 0027](0027-commit-rolls-the-app-config.md); `POST /apps/{name}/celld` has been removed.
+
+_Amended 2026-12-14 for workerd (amends by [ADR 0027](0027-commit-rolls-the-app-config.md)):_
+
+- Migrations run after the old Instance has handed off to the new one, through the `__organism-operator` service on the Operator socket, not through any `celld d1` command.
+- Each migration file runs as one D1 query array (the file's SQL plus its tracking INSERT) in the unchanged `d1_migrations` table.
+- Each run is bounded by `d1.migrationTimeoutSeconds` (default 120), replacing `celld.deployTimeoutSeconds`.
+- A failure Rolls the App back to the previous Commit. The first-Commit rule (keep the Version, record `migrationError`) is unchanged.
+- "Node", "Fleet", "Deployment" and "App token" below read as Instance, Cluster, App Config and nothing: App tokens are removed ([ADR 0028](0028-secrets-are-bindings-in-the-app-config.md)).
 
 A Worker's D1 database needs its schema before the code that reads it serves, and an App's Workers ship as Artifacts that organismd Commits with `celld deploy` (ADR 0004). `celld deploy` never applies migrations; celld applies them only through `celld d1 migrations apply <database> <project>`, which reads the project's `wrangler.json` and its `migrations_dir`, finds a live Node of the Fleet through the bucket's Node leases, and has the database's cell apply and record each pending file in one transaction, in the database's `migrations_table` (`d1_migrations` by default). So organismd applies them itself, as part of the Commit, for every client of its API, not only the Alchemy provider.
 

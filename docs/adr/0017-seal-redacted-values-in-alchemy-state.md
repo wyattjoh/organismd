@@ -21,6 +21,8 @@ Existing State is resealed in place by a background pass. The pass runs after th
 
 The digests of secrets that Alchemy records (a Worker's `hash.input`, an App's `organism.secrets`) were bare SHA-256, guessable offline for a low-entropy secret. They are now HMAC-SHA256 under a key organismd derives with HKDF from the identity for each stack and stage. The key is never stored. It is served by `GET /state/stacks/{stack}/stages/{stage}/digest-key` only to a request presenting that stage's live Stack lease. Under the scoped API tokens of [ADR 0016](0016-scoped-api-tokens.md) the route is `Deployers` in `access::ROUTES` and sits behind the `stage_in_scope` layer like every State route naming a stage. An admin reaches it, and so does a deploy token whose Scope holds the stack and stage, and only for that stack and stage. An observer is refused with 403.
 
+_Amended by [ADR 0028](0028-secrets-are-bindings-in-the-app-config.md) (2026-12-14): the broker is gone, but the age secrets identity stays. It still seals State, and it now also seals each Commit's App secret set. "Brokered secrets" below reads as App secrets._
+
 ## Considered Options
 
 - **Digest-only `secrets` attribute in the provider.** Covers only the provider's own attribute. The engine still persists the props and binding data, and the Committing root reads its members' secrets back from State.

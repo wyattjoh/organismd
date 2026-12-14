@@ -5,16 +5,18 @@
 The opt-in `tests/state_read_bench.rs` integration test starts organismd with the shared harness, writes State **through the HTTP API** under a Stack lease, and reads over the Unix HTTP API. Every case gets a separate disposable bucket; organismd stops before its bucket is removed. It never targets a live Organism or changes the State layout.
 
 ```sh
-# Start this checkout's pinned MinIO; stop afterward with `devenv down`.
+# Start this checkout's pinned SeaweedFS; stop afterward with `devenv down`.
 devenv up -d
 timeout 1200 devenv shell -- cargo test --test state_read_bench -- --ignored --nocapture
 ```
 
 The approved-gate cases have **16/48/128 accepted State writes**, not App Commits, and 4/12/24 resources. Additional scaling cases use 128 writes / 48 resources and 192 writes / 96 resources (the 24-resource gate is unchanged). The oldest resource has status `replaced`; later resources are updated round-robin; every 16th State write updates the output (including the last). The five reads are an old and a recent resource lookup, output lookup, resource listing and replaced-resource query. Each operation/profile has one unmeasured warmup and five serial HTTP samples. The output pairs each sample's latency with the bucket request and response counts observed during that **same** sample, then prints the median pair and the slowest pair. `worst_of_5_ms` is a nearest-rank p95 **estimate**, exactly the worst of five, not a statistically stable population p95. No time-based assertion runs in CI.
 
-Profiles add either 0 or 10 ms *per MinIO HTTP response* at the harness proxy after setup; they include MinIO's own local latency. Counts are HTTP request/status lines, not packets. Concurrent Bucket-lease renewal can add a request/response. If counts do not approximately agree, do not interpret the injected-latency results as a valid per-response profile.
+Profiles add either 0 or 10 ms *per bucket HTTP response* at the harness proxy after setup; they include the local store's own latency. Counts are HTTP request/status lines, not packets. Concurrent Bucket-lease renewal can add a request/response. If counts do not approximately agree, do not interpret the injected-latency results as a valid per-response profile.
 
 ## Recorded baseline (pre-optimization)
+
+The recorded runs below predate the move from MinIO to SeaweedFS as the test store, so their MinIO figures are historical; rerun for current numbers.
 
 Runs A and B were separate complete invocations at pre-rebase `27e6502`; C is a complete invocation after the sample-pairing and vocabulary corrections, and D ran on the rebased ticket 04 head over integration base `ab83c78`. All passed. A/B printed nearest-rank p95 (worst of five) and request/response *ranges*, not counts paired to a particular latency. C and D print paired counts. These were not isolated from unrelated host activity; MinIO was started in this checkout for D. A/B/C/D are repeat-run evidence, not independent production environments.
 

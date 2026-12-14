@@ -1,4 +1,10 @@
+---
+status: superseded by ADR-0028
+---
+
 # Broker secrets through organismd and inject them with an Entry wrapper
+
+Superseded by [ADR 0028](0028-secrets-are-bindings-in-the-app-config.md).
 
 celld has no secret binding, and a Worker can't see its Node's process environment. So the provider removes every `secret_text` value from the Deployment and sends it to organismd. organismd stores it age-encrypted under `_organism/secrets/<app>`, with the key held only by the daemon. The Deployment carries just the organismd URL and a revocable App token as plain vars. On an isolate's first event, the Entry wrapper fetches the secrets once, caches them, and merges them into `env` before user handlers run. Structured (`json`) env values ride the same wrapper as JSON strings. The wrapper's runtime dependency on the daemon adds no new failure mode, because Nodes already stop when organismd stops.
 
