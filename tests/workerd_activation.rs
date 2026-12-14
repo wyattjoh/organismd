@@ -516,6 +516,171 @@ fn raw_router_request(address: &str, request: &str) -> (u16, String) {
     )
 }
 
+/// Ported from the celld-era reproductions of the router's `redirect: "manual"`
+/// fix (d3310ff): the router must hand a Worker's 3xx, `Location` and
+/// `Set-Cookie` to the client unchanged instead of following it, with or
+/// without a spoofed Access header on the request.
+#[test]
+fn public_router_passes_a_worker_redirect_through_unchanged() {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let redirect = daemon.stage(json!({
+        "module": {"name": "redirect.js", "content": r#"
+            export default {
+              fetch(request) {
+                if (new URL(request.url).pathname !== '/sign-in') return new Response('followed');
+                const headers = new Headers({
+                  Location: 'http://127.0.0.1:1/followed',
+                  'Set-Cookie': 'state=opaque; Path=/; Secure; HttpOnly',
+                  'X-Seen-Jwt': String(request.headers.has('Cf-Access-Jwt-Assertion')),
+                });
+                return new Response(null, { status: 302, headers });
+              },
+            };
+        "#},
+        "config": {"compatibility_date": "2026-09-01"},
+    }));
+    let (status, result) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "defaultScript": "shop",
+            "workers": [{"artifact": redirect, "script": "shop"}],
+        })),
+    );
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    let (_, view) = daemon.request("GET", "/apps/shop", None);
+    let address = format!("127.0.0.1:{}", view["port"]);
+    let timeout = Duration::from_secs(5);
+    for spoofed in [false, true] {
+        let mut stream = TcpStream::connect_timeout(&address.parse().unwrap(), timeout).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        let extra = if spoofed {
+            "Cf-Access-Jwt-Assertion: untrusted\r\n"
+        } else {
+            ""
+        };
+        write!(
+            stream,
+            "GET /sign-in HTTP/1.1\r\nHost: shop.example\r\n{extra}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let head = response.to_ascii_lowercase();
+        assert!(
+            head.starts_with("http/1.1 302"),
+            "spoofed={spoofed}: {response}"
+        );
+        assert!(
+            head.contains("location: http://127.0.0.1:1/followed"),
+            "{response}"
+        );
+        assert!(
+            head.contains("set-cookie: state=opaque; path=/; secure; httponly"),
+            "{response}"
+        );
+        assert!(
+            head.contains("x-seen-jwt: false"),
+            "spoofed={spoofed}: {response}"
+        );
+    }
+}
+
+/// Ported from tests/websocket_close.rs (celld #122): celld refused close
+/// code 1001 on an accepted WebSocket. workerd must accept it.
+#[test]
+fn workerd_accepts_going_away_on_an_accepted_websocket() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("socket");
+    daemon.commit_artifact(
+        "socket",
+        json!({
+            "module": {"name": "worker.js", "content": r#"
+                export default {
+                  fetch(request) {
+                    const [, server] = Object.values(new WebSocketPair());
+                    server.accept();
+                    const code = new URL(request.url).pathname === "/normal" ? 1000 : 1001;
+                    try {
+                      server.close(code, "going away");
+                      return new Response("closed");
+                    } catch (error) {
+                      return new Response(error.name);
+                    }
+                  },
+                };
+            "#},
+            "config": {"compatibility_date": "2026-09-01"},
+        }),
+    );
+    assert_eq!(
+        daemon.app_get("socket", "/normal"),
+        (200, "closed".to_owned())
+    );
+    assert_eq!(
+        daemon.app_get("socket", "/going-away"),
+        (200, "closed".to_owned())
+    );
+}
+
+/// Ported from tests/module_scope_timers.rs (celld 0.6.3 silently never ran a
+/// module-scope timer outside a request). workerd refuses the operation loudly
+/// at startup instead of losing it, so a Commit fails naming the global scope,
+/// and the same timer set inside a handler fires.
+#[test]
+fn workerd_refuses_a_module_scope_timeout_loudly_and_serves_a_handler_timeout() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("timer");
+    let module_scope = daemon.stage(json!({
+        "module": {"name": "worker.js", "content": r#"
+            setTimeout(() => {}, 0);
+            export default { fetch() { return new Response("up"); } };
+        "#},
+        "config": {"compatibility_date": "2026-09-01"},
+    }));
+    let (status, result) = daemon.request(
+        "POST",
+        "/apps/timer/commit",
+        Some(json!({"defaultScript": "timer", "workers": [{"artifact": module_scope, "script": "timer"}]})),
+    );
+    assert_eq!(status, 500, "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("within global scope"),
+        "{result}"
+    );
+    daemon.commit_artifact(
+        "timer",
+        json!({
+            "module": {"name": "worker.js", "content": r#"
+                export default {
+                  async fetch() {
+                    let fired = false;
+                    setTimeout(() => { fired = true; }, 0);
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                    return new Response(fired ? "fired" : "pending");
+                  },
+                };
+            "#},
+            "config": {"compatibility_date": "2026-09-01"},
+        }),
+    );
+    assert_eq!(daemon.app_get("timer", "/"), (200, "fired".to_owned()));
+}
+
 #[test]
 fn public_router_caps_announced_and_chunked_bodies_before_dispatch() {
     let harness = Harness::start();
