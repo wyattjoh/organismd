@@ -7,7 +7,9 @@ mod harness;
 use std::net::TcpListener;
 use std::time::Duration;
 
-use harness::{DaemonConfig, Harness, TestBucket, free_blocks, greeter, process_alive, wait_until};
+use harness::{
+    DaemonConfig, Harness, TestBucket, counter, free_blocks, greeter, process_alive, wait_until,
+};
 use serde_json::{Value, json};
 
 const NODE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -230,12 +232,14 @@ fn stopping_the_daemon_stops_every_instance_and_keeps_the_apps() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let mut daemon = harness.daemon(&bucket);
-    let id = daemon.stage(greeter("hello"));
+    let id = daemon.stage(counter());
     let pids: Vec<u32> = ["one", "two"]
         .iter()
         .map(|name| {
             daemon.create_app(name);
             daemon.commit(name, &id);
+            // A Durable Object write puts objects under the App's Prefix.
+            assert_eq!(daemon.app_get(name, "/?name=a"), (200, "1".into()));
             pid_of(&daemon.request("GET", &format!("/apps/{name}"), None).1)
         })
         .collect();
@@ -246,8 +250,9 @@ fn stopping_the_daemon_stops_every_instance_and_keeps_the_apps() {
     for pid in pids {
         assert!(!process_alive(pid), "Instance {pid} outlived organismd");
     }
-    // Stopping the daemon isn't deleting its Apps.
+    // Stopping the daemon isn't deleting its Apps or their Prefixes.
     for name in ["one", "two"] {
+        assert!(!bucket.keys(name).is_empty(), "{name}'s Prefix is empty");
         assert!(
             recorded_port(&bucket, name).is_some(),
             "{name}'s record is gone"
