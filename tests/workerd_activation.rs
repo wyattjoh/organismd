@@ -125,6 +125,65 @@ fn native_private_api_binding_preserves_grants_auth_and_scope() {
     }
 }
 
+/// Link-local addresses (cloud metadata at 169.254.169.254 among them) are
+/// denied to an App Worker whatever the sandbox mode, while loopback stays
+/// reachable.
+#[test]
+fn app_workers_cannot_reach_link_local_addresses() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, DaemonConfig::default());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let outside = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    let artifact = daemon.stage(json!({
+        "module": {"name": "worker.js", "content": r#"
+            export default { async fetch(request) {
+                const url = new URL(request.url).searchParams.get('url');
+                try {
+                    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+                    return new Response('reached ' + response.status);
+                } catch (error) { return new Response('failed ' + error); }
+            }};
+        "#},
+        "config": {"compatibility_date": "2026-11-17"},
+    }));
+    daemon.create_app("linklocal");
+    daemon.commit("linklocal", &artifact);
+    let probe = |target: &str| {
+        let (status, body) = daemon.app_get("linklocal", &format!("/?url={target}"));
+        assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+        body
+    };
+    assert_eq!(
+        probe(&format!("http://127.0.0.1:{outside}/")),
+        "reached 200"
+    );
+    for target in [
+        "http://169.254.169.254/",
+        "http://169.254.1.1:80/",
+        "http://[fe80::1]:80/",
+    ] {
+        let body = probe(target);
+        assert!(body.starts_with("failed"), "{target}: {body}");
+        // workerd hides the filter's reason ("blocked by restrictPeers()")
+        // behind "internal error". Without the deny, 169.254.169.254 hangs
+        // until the 5 s abort, so a refusal is told apart from a timeout.
+        assert!(body.contains("internal error"), "{target}: {body}");
+        assert!(
+            !body.contains("imeout") && !body.contains("bort"),
+            "{target}: {body}"
+        );
+    }
+}
+
 #[test]
 fn native_secrets_are_sealed_and_restored_from_the_accepted_commit() {
     use age::secrecy::ExposeSecret as _;

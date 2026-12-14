@@ -660,6 +660,12 @@ fn encode_config(
         allow.set(0, "public");
         allow.set(1, "private");
         allow.set(2, "local");
+        // "private" covers link-local, so deny it back out: cloud instance
+        // metadata (169.254.169.254) stays unreachable. kj's NetworkFilter
+        // lets a deny entry override an allow.
+        let mut deny = network.reborrow().init_deny(2);
+        deny.set(0, "169.254.0.0/16");
+        deny.set(1, "fe80::/10");
         // workerd's implicit internet service trusts the browser CAs; an
         // explicit Network without TLS options can't make any https:// fetch.
         network.init_tls_options().set_trust_browser_cas(true);
@@ -1792,7 +1798,15 @@ mod tests {
             .map(|entry| entry.unwrap().to_string().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(allow, ["public", "private", "local"]);
-        assert_eq!(network.get_deny().unwrap().len(), 0);
+        // Link-local (and so cloud metadata at 169.254.169.254) is always
+        // denied; kj's NetworkFilter lets a deny entry override "private".
+        let deny = network
+            .get_deny()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.unwrap().to_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(deny, ["169.254.0.0/16", "fe80::/10"]);
         // An explicit Network without TLS options has no TLS client at all,
         // so every https:// global fetch would fail.
         assert!(network.has_tls_options());
