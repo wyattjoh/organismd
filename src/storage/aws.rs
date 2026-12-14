@@ -78,6 +78,31 @@ impl CredentialBackend for Prefix {
         self.iam.delete_user(&user).await
     }
 
+    /// A second access key of the App's user. A user holds at most two, so
+    /// any but `current`, which a rotation cut short left, goes first.
+    async fn rotate(&self, app: &str, current: &Credentials) -> anyhow::Result<Credentials> {
+        let user = issued_name(&self.config, app);
+        for key in self.iam.access_keys(&user).await? {
+            if key != current.access_key_id {
+                self.iam.delete_access_key(&user, &key).await?;
+            }
+        }
+        self.iam.create_access_key(&user).await
+    }
+
+    /// Deletes the key only as the App's user's, so no other user's key is
+    /// ever deleted.
+    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let user = issued_name(&self.config, app);
+        self.iam
+            .delete_access_key(&user, &credentials.access_key_id)
+            .await
+    }
+
+    fn rotates(&self) -> bool {
+        true
+    }
+
     fn store(&self) -> String {
         format!("AWS IAM at {}", self.iam.endpoint)
     }
@@ -677,6 +702,66 @@ mod tests {
             iam.actions(),
             ["ListAccessKeys", "DeleteUserPolicy", "DeleteUser"]
         );
+    }
+
+    const LIST_TWO_KEYS: &str = r#"<ListAccessKeysResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">
+  <ListAccessKeysResult>
+    <UserName>organism-x</UserName>
+    <AccessKeyMetadata>
+      <member><UserName>organism-x</UserName><AccessKeyId>AKIAOLDKEY</AccessKeyId><Status>Active</Status></member>
+      <member><UserName>organism-x</UserName><AccessKeyId>AKIASTRAYKEY</AccessKeyId><Status>Active</Status></member>
+    </AccessKeyMetadata>
+    <IsTruncated>false</IsTruncated>
+  </ListAccessKeysResult>
+  <ResponseMetadata><RequestId>7a62c49f-347e-4fc4-9331-6e8eEXAMPLE</RequestId></ResponseMetadata>
+</ListAccessKeysResponse>"#;
+
+    fn old_key() -> Credentials {
+        Credentials {
+            access_key_id: "AKIAOLDKEY".into(),
+            secret_access_key: "old-secret".into(),
+            session_token: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn rotates_onto_a_second_key_of_the_apps_user() {
+        let iam = FakeIam::answering(vec![
+            // rotate: a stray key left by an earlier rotation goes, the
+            // current one stays, and a second is created.
+            (200, LIST_TWO_KEYS),
+            (200, DELETED),
+            (200, CREATE_ACCESS_KEY),
+            // revoke_key: only the old key.
+            (200, DELETED),
+        ])
+        .await;
+        let backend = iam.backend();
+        assert!(backend.rotates());
+        let new = backend.rotate("shop", &old_key()).await.unwrap();
+        assert_eq!(new.access_key_id, "AKIAIOSFODNN7EXAMPLE");
+        backend.revoke_key("shop", &old_key()).await.unwrap();
+        assert_eq!(
+            iam.actions(),
+            [
+                "ListAccessKeys",
+                "DeleteAccessKey",
+                "CreateAccessKey",
+                "DeleteAccessKey"
+            ]
+        );
+        let user = param(&iam.request(0), "UserName");
+        assert_eq!(param(&iam.request(1), "AccessKeyId"), "AKIASTRAYKEY");
+        assert_eq!(param(&iam.request(2), "UserName"), user);
+        assert_eq!(param(&iam.request(3), "AccessKeyId"), "AKIAOLDKEY");
+        assert_eq!(param(&iam.request(3), "UserName"), user);
+    }
+
+    #[tokio::test]
+    async fn revoking_a_key_already_gone_succeeds() {
+        let iam = FakeIam::answering(vec![(404, NO_SUCH_ENTITY)]).await;
+        iam.backend().revoke_key("shop", &old_key()).await.unwrap();
+        assert_eq!(iam.actions(), ["DeleteAccessKey"]);
     }
 
     #[tokio::test]

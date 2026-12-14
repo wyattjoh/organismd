@@ -209,6 +209,25 @@ impl CredentialBackend for Prefix {
         self.iam.delete_user(&name).await
     }
 
+    /// A second access key of the App's user, under the same policy.
+    async fn rotate(&self, app: &str, _current: &Credentials) -> anyhow::Result<Credentials> {
+        let name = super::issued_name(&self.config, app);
+        self.iam.create_access_key(&name).await
+    }
+
+    /// Deletes the key only as the App's user's, so no other user's key is
+    /// ever deleted.
+    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let name = super::issued_name(&self.config, app);
+        self.iam
+            .delete_access_key(&name, &credentials.access_key_id)
+            .await
+    }
+
+    fn rotates(&self) -> bool {
+        true
+    }
+
     fn store(&self) -> String {
         format!("SeaweedFS at {}", self.iam.endpoint)
     }
@@ -384,8 +403,42 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name} in {form:?}"))
     }
 
+    const CREATED_KEY: &str = r#"<CreateAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><CreateAccessKeyResult><AccessKey><UserName>organism-0123456789abcdef</UserName><AccessKeyId>AKIASECONDKEY</AccessKeyId><Status>Active</Status><SecretAccessKey>second-secret</SecretAccessKey></AccessKey></CreateAccessKeyResult><ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></CreateAccessKeyResponse>"#;
     const DELETED_KEY: &str = r#"<DeleteAccessKeyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ResponseMetadata><RequestId>2</RequestId></ResponseMetadata></DeleteAccessKeyResponse>"#;
     const NO_SUCH_ENTITY: &str = r#"<ErrorResponse><Error><Code>NoSuchEntity</Code><Message>the access key was not found</Message></Error></ErrorResponse>"#;
+
+    #[tokio::test]
+    async fn rotates_onto_a_second_key_of_the_apps_user() {
+        let (backend, requests) = fake_iam(vec![
+            (200, CREATED_KEY),
+            (200, DELETED_KEY),
+            (404, NO_SUCH_ENTITY),
+        ])
+        .await;
+        assert!(backend.rotates());
+        let old = Credentials {
+            access_key_id: "AKIAOLDKEY".into(),
+            secret_access_key: "old-secret".into(),
+            session_token: None,
+        };
+        let new = backend.rotate("web", &old).await.unwrap();
+        assert_eq!(new.access_key_id, "AKIASECONDKEY");
+        assert_eq!(new.secret_access_key, "second-secret");
+        backend.revoke_key("web", &old).await.unwrap();
+        // A key already gone counts as revoked.
+        backend.revoke_key("web", &old).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        let actions: Vec<_> = requests.iter().map(|form| param(form, "Action")).collect();
+        assert_eq!(
+            actions,
+            ["CreateAccessKey", "DeleteAccessKey", "DeleteAccessKey"]
+        );
+        let user = param(&requests[0], "UserName");
+        assert_eq!(user, super::super::issued_name(&backend.config, "web"));
+        assert_eq!(param(&requests[1], "UserName"), user);
+        assert_eq!(param(&requests[1], "AccessKeyId"), "AKIAOLDKEY");
+    }
 
     const LISTED_TWO_KEYS: &str = r#"<ListAccessKeysResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ListAccessKeysResult><AccessKeyMetadata><member><UserName>organism-0123456789abcdef</UserName><AccessKeyId>AKIAFIRSTKEY</AccessKeyId><Status>Active</Status></member><member><UserName>organism-0123456789abcdef</UserName><AccessKeyId>AKIASECONDKEY</AccessKeyId><Status>Active</Status></member></AccessKeyMetadata><IsTruncated>false</IsTruncated></ListAccessKeysResult></ListAccessKeysResponse>"#;
     const DELETED_POLICY: &str = r#"<DeleteUserPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><ResponseMetadata><RequestId>3</RequestId></ResponseMetadata></DeleteUserPolicyResponse>"#;
@@ -614,6 +667,17 @@ mod tests {
                 .unwrap(),
             "seed"
         );
+
+        // A rotation's second key works beside the first, under the same
+        // policy, until the first alone is revoked.
+        let rotated = backend.rotate("web", &credentials).await.unwrap();
+        backend.probe("web", &rotated).await.unwrap();
+        scoped.get(&Path::from("web/seed")).await.unwrap();
+        backend.revoke_key("web", &credentials).await.unwrap();
+        assert!(denied(scoped.get(&Path::from("web/seed")).await));
+        let scoped = crate::bucket::store(&config, &rotated).unwrap();
+        scoped.get(&Path::from("web/seed")).await.unwrap();
+        assert!(denied(scoped.get(&Path::from("other/seed")).await));
 
         backend.revoke("web").await.unwrap();
         backend.revoke("web").await.unwrap();

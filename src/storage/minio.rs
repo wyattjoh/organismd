@@ -86,6 +86,29 @@ impl CredentialBackend for Prefix {
             .await
     }
 
+    async fn rotate(&self, app: &str, current: &Credentials) -> anyhow::Result<Credentials> {
+        let [user, other] = self.users(app);
+        let next = if current.access_key_id == user {
+            other
+        } else {
+            user
+        };
+        self.put_key(app, next).await
+    }
+
+    async fn revoke_key(&self, app: &str, credentials: &Credentials) -> anyhow::Result<()> {
+        let user = &credentials.access_key_id;
+        anyhow::ensure!(
+            self.users(app).contains(user),
+            "MinIO user {user} is not one of App {app}'s"
+        );
+        self.admin.remove_user(user).await
+    }
+
+    fn rotates(&self) -> bool {
+        true
+    }
+
     fn store(&self) -> String {
         format!("MinIO at {}", self.admin.endpoint)
     }
