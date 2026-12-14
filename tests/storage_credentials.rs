@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, KeyAccess, TestBucket, counter, free_blocks, greeter,
-    process_environ, wait_until,
+    Daemon, DaemonConfig, Harness, KeyAccess, TestBucket, counter, greeter, process_environ,
+    try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -26,21 +26,35 @@ fn identity() -> String {
         .to_string()
 }
 
-/// The bucket credentials the App's Node runs with, and the whole
-/// environment they came from.
+const NODE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// An App has an Instance only after its first Commit: this waits until
+/// that Instance runs and returns its pid.
+fn running_node(daemon: &Daemon, app: &str) -> u32 {
+    wait_until(&format!("App {app}'s Node to run"), NODE_TIMEOUT, || {
+        let (status, view) = daemon.request("GET", &format!("/apps/{app}"), None);
+        assert_eq!(status, 200, "{view}");
+        let node = &view["instances"][0];
+        (node["running"] == true).then(|| node["pid"].as_u64().unwrap() as u32)
+    })
+}
+
+/// The bucket credentials the App's workerd Instance runs with, and the
+/// whole environment it was started with. The Instance reads them from the
+/// credentials file its `AWS_CREDENTIALS_FILE` names, never from its own
+/// environment.
 fn node_key(daemon: &Daemon, app: &str) -> (String, String, Vec<String>) {
-    let (status, view) = daemon.request("GET", &format!("/apps/{app}"), None);
-    assert_eq!(status, 200, "{view}");
-    let pid = view["instances"][0]["pid"]
-        .as_u64()
-        .expect("the App has a Node") as u32;
-    let environ = process_environ(pid).expect("read the Node's environment");
+    let environ = process_environ(running_node(daemon, app)).expect("read the Node's environment");
+    let path = environ
+        .iter()
+        .find_map(|entry| entry.strip_prefix("AWS_CREDENTIALS_FILE="))
+        .expect("the Node's environment names its credentials file");
+    let file = std::fs::read_to_string(path).expect("read the Node's credentials file");
     let read = |name: &str| {
         let prefix = format!("{name}=");
-        environ
-            .iter()
-            .find_map(|entry| entry.strip_prefix(&prefix))
-            .unwrap_or_else(|| panic!("the Node's environment has no {name}"))
+        file.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("the credentials file has no {name}"))
             .to_string()
     };
     let (access, secret) = (read("AWS_ACCESS_KEY_ID"), read("AWS_SECRET_ACCESS_KEY"));
@@ -69,6 +83,8 @@ fn each_apps_node_holds_a_key_that_reaches_only_its_own_prefix() {
     daemon.commit_artifact("shop-2", greeter("howdy"));
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
     assert_eq!(daemon.app_get("shop-2", "/"), (200, "howdy".into()));
+    bucket.put("shop/seed", "mine");
+    bucket.put("shop-2/seed", "theirs");
 
     let (access, secret, environ) = node_key(&daemon, "shop");
     let (other, other_secret, other_environ) = node_key(&daemon, "shop-2");
@@ -82,15 +98,15 @@ fn each_apps_node_holds_a_key_that_reaches_only_its_own_prefix() {
     }
 
     let allows = |what, key: &str| bucket.allows(&access, &secret, what, key);
-    // Its own Prefix: what celld wrote there, and anything new.
-    assert!(allows(KeyAccess::Read, "shop/deploy/current.json"));
+    // Its own Prefix: what is there, and anything new.
+    assert!(allows(KeyAccess::Read, "shop/seed"));
     assert!(allows(KeyAccess::Write, "shop/written-by-its-key"));
     assert!(allows(KeyAccess::List, "shop"));
     // Another App's Prefix and organismd's own state.
     for (what, key) in [
-        (KeyAccess::Read, "shop-2/deploy/current.json"),
-        (KeyAccess::Write, "shop-2/deploy/current.json"),
-        (KeyAccess::Delete, "shop-2/deploy/current.json"),
+        (KeyAccess::Read, "shop-2/seed"),
+        (KeyAccess::Write, "shop-2/seed"),
+        (KeyAccess::Delete, "shop-2/seed"),
         (KeyAccess::List, "shop-2"),
         (KeyAccess::Read, "_organism/lease.json"),
         (KeyAccess::Write, "_organism/lease.json"),
@@ -98,7 +114,7 @@ fn each_apps_node_holds_a_key_that_reaches_only_its_own_prefix() {
     ] {
         assert!(!allows(what, key), "App shop's key may {what:?} {key}");
     }
-    assert!(bucket.get("shop-2/deploy/current.json").is_some());
+    assert!(bucket.get("shop-2/seed").is_some());
 
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}\n{}", daemon.logs());
@@ -165,74 +181,12 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
 }
 
 #[test]
-fn a_rotation_rolls_the_app_onto_a_new_key_and_revokes_the_old() {
+fn a_rotation_is_refused_for_a_workerd_app_until_it_has_a_roll_and_leaves_its_key() {
+    // INFRA-490 gives a workerd App a Roll that can rotate; until then the
+    // backend's rotate, retire and restore are covered by unit tests only.
     let harness = Harness::start();
     let bucket = harness.bucket();
-    let data = tempfile::TempDir::new().unwrap();
-    let identity = identity();
-    let config = || DaemonConfig {
-        data_dir: Some(data.path().to_path_buf()),
-        storage_credentials: prefix_mode(),
-        secrets_identity: Some(identity.clone()),
-        ..DaemonConfig::default()
-    };
-    let mut daemon = harness.daemon_with(&bucket, config());
-    daemon.create_app("shop");
-    daemon.commit_artifact("shop", greeter("hello"));
-    let (access, secret, _) = node_key(&daemon, "shop");
-
-    let output = daemon.organismctl(&["app", "rotate-storage-credentials", "shop", "--json"]);
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        daemon.logs()
-    );
-    let view: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(view["instances"][0]["generation"], 1, "{view}");
-    let (rotated, rotated_secret, _) = node_key(&daemon, "shop");
-    assert_ne!(rotated_secret, secret);
-    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
-    assert!(bucket.allows(
-        &rotated,
-        &rotated_secret,
-        KeyAccess::Read,
-        "shop/deploy/current.json"
-    ));
-    assert!(!bucket.allows(
-        &access,
-        &secret,
-        KeyAccess::Read,
-        "shop/deploy/current.json"
-    ));
-
-    // A Commit, and a restarted daemon, run on the new key.
-    daemon.commit_artifact("shop", greeter("hello again"));
-    assert_eq!(daemon.app_get("shop", "/"), (200, "hello again".into()));
-    daemon.stop();
-    let daemon = harness.daemon_with(&bucket, config());
-    wait_until("the restored App to serve", Duration::from_secs(60), || {
-        Some(daemon.app_get("shop", "/")).filter(|(status, _)| *status == 200)
-    });
-    assert_eq!(node_key(&daemon, "shop").1, rotated_secret);
-}
-
-#[test]
-fn a_rotation_whose_roll_fails_leaves_the_app_on_its_old_key() {
-    let harness = Harness::start();
-    let bucket = harness.bucket();
-    let port = free_blocks(1);
-    // Something else holds the block's slot B, which the Roll's Node needs.
-    let _squatter = std::net::TcpListener::bind(("127.0.0.1", port + 2)).unwrap();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            port_range: Some((port, port + 3)),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity()),
-            ..DaemonConfig::default()
-        },
-    );
+    let daemon = daemon(&harness, &bucket, prefix_mode());
     daemon.create_app("shop");
     daemon.commit_artifact("shop", greeter("hello"));
     let (access, secret, _) = node_key(&daemon, "shop");
@@ -242,15 +196,12 @@ fn a_rotation_whose_roll_fails_leaves_the_app_on_its_old_key() {
     assert!(
         body["error"]
             .as_str()
-            .is_some_and(|error| error.contains("Roll to Node 1 failed")),
+            .is_some_and(|error| error.contains("cannot rotate storage credentials")),
         "{body}"
     );
     assert_eq!(node_key(&daemon, "shop").1, secret);
+    assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-the-refusal"));
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
-    assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-the-roll"));
-    // A Commit still runs on the old key.
-    daemon.commit_artifact("shop", greeter("hello again"));
-    assert_eq!(daemon.app_get("shop", "/"), (200, "hello again".into()));
 }
 
 /// The App's view, as `GET /apps/{name}` answers it.
@@ -266,6 +217,7 @@ fn status_reports_the_mode_and_each_apps_credential_state_but_never_a_key() {
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, prefix_mode());
     daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
     let (access, secret, _) = node_key(&daemon, "shop");
 
     let (status, body) = daemon.request("GET", "/status", None);
@@ -333,9 +285,7 @@ fn a_commit_and_a_roll_run_on_the_apps_key() {
         Some(json!({ "env": { "ROLLED": "yes" } })),
     );
     assert_eq!(status, 200, "{body}\n{}", daemon.logs());
-    assert_eq!(body["instances"][0]["generation"], 1, "{body}");
-    let (rolled_access, rolled_secret, environ) = node_key(&daemon, "shop");
-    assert!(environ.iter().any(|entry| entry == "ROLLED=yes"));
+    let (rolled_access, rolled_secret, _) = node_key(&daemon, "shop");
     assert_eq!((rolled_access, rolled_secret), (access, secret));
     assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
 
@@ -374,10 +324,13 @@ fn a_restarted_daemon_reuses_the_stored_key() {
 /// The App's Node serves its restored Deployment.
 fn wait_to_serve(daemon: &Daemon, app: &str, path: &str) -> String {
     let what = format!("App {app} to serve");
-    let (_, body) = wait_until(&what, Duration::from_secs(60), || {
-        Some(daemon.app_get(app, path)).filter(|(status, _)| *status == 200)
-    });
-    body
+    wait_until(&what, NODE_TIMEOUT, || {
+        let address = daemon.app_address(app);
+        try_http_get(&address, &address, path, Some(Duration::from_secs(5)))
+            .ok()
+            .filter(|response| response.status == 200)
+            .map(|response| response.body)
+    })
 }
 
 #[test]
@@ -404,6 +357,8 @@ fn switching_from_shared_to_prefix_moves_every_app_onto_its_own_key() {
         );
     }
     assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
+    bucket.put("shop/seed", "mine");
+    bucket.put("shop-2/seed", "theirs");
     daemon.stop();
 
     let daemon = harness.daemon_with(&bucket, config(prefix_mode()));
@@ -413,20 +368,17 @@ fn switching_from_shared_to_prefix_moves_every_app_onto_its_own_key() {
     for (app, other) in [("shop", "shop-2"), ("shop-2", "shop")] {
         let (access, secret, _) = node_key(&daemon, app);
         let allows = |what, key: &str| bucket.allows(&access, &secret, what, key);
-        assert!(allows(
-            KeyAccess::Read,
-            &format!("{app}/deploy/current.json")
-        ));
-        assert!(!allows(
-            KeyAccess::Read,
-            &format!("{other}/deploy/current.json")
-        ));
+        assert!(allows(KeyAccess::Read, &format!("{app}/seed")));
+        assert!(!allows(KeyAccess::Read, &format!("{other}/seed")));
         assert!(!allows(KeyAccess::Read, "_organism/lease.json"));
     }
 }
 
 #[test]
-fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() {
+fn an_app_whose_key_fails_the_probe_on_the_switch_is_not_restored_until_it_passes() {
+    // A workerd App has no fallback onto organismd's own credentials:
+    // `AppCredentials::migrate` has no caller until INFRA-490, so the App
+    // stays down, retried, while its new key fails the probe.
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -449,71 +401,30 @@ fn an_app_whose_key_fails_the_probe_on_the_switch_stays_on_shared_credentials() 
     // App shop's new key can't write its own Prefix.
     proxy.refuse_matching(Some("/shop/organism-credentials-probe"));
     let daemon = harness.daemon_with(&bucket, config(prefix_mode()));
-    assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
     assert_eq!(wait_to_serve(&daemon, "shop-2", "/"), "howdy");
-    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
-    assert!(
-        daemon.logs().contains(
-            "App shop stays on organismd's own storage credentials: App shop's credentials can't write inside its Prefix"
-        ),
-        "{}",
-        daemon.logs()
+    daemon.wait_for_log(
+        "could not restore workerd App shop: App shop's credentials can't write inside its Prefix",
+        NODE_TIMEOUT,
     );
-
-    // Status reports it as an error, and why.
-    let (_, view) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
-    assert!(
-        view["storageCredentials"]["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("stays on organismd's own storage credentials")),
-        "{view}"
-    );
+    let view = view_of(&daemon, "shop");
+    assert_eq!(view["instances"], json!([]), "{view}");
     assert_eq!(
         view_of(&daemon, "shop-2")["storageCredentials"],
         json!({ "state": "issued" })
     );
-    let shown = daemon.organismctl(&["app", "show", "shop"]);
-    let shown = String::from_utf8_lossy(&shown.stdout);
     assert!(
-        shown.contains("STORAGE CREDENTIALS") && shown.contains("stays on organismd's own"),
-        "{shown}"
+        bucket.keys("_organism/secrets/shop").is_empty(),
+        "the failed key was revoked, not stored"
     );
 
-    // It stays on them through a Roll.
+    // Once the probe passes, the retry puts the App on a key of its own.
     proxy.refuse_matching(None);
-    let (status, body) = daemon.request(
-        "PATCH",
-        "/apps/shop",
-        Some(json!({ "env": { "ROLLED": "yes" } })),
-    );
-    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
-    assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
-    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
-    // A rotation moves it onto a key of its own, and only stops using
-    // organismd's, which keep working.
-    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
-    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
-    assert_eq!(
-        body["storageCredentials"],
-        json!({ "state": "issued" }),
-        "{body}"
-    );
+    assert_eq!(wait_to_serve(&daemon, "shop", "/"), "hello");
     let (access, secret, _) = node_key(&daemon, "shop");
     assert_ne!(access, harness.store.access_key);
-    assert!(bucket.allows(
-        &access,
-        &secret,
-        KeyAccess::Read,
-        "shop/deploy/current.json"
-    ));
-    assert!(bucket.allows(
-        &harness.store.access_key,
-        &harness.store.secret_key,
-        KeyAccess::Write,
-        "_organism/still-organismds"
-    ));
-    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
+    bucket.put("shop/seed", "mine");
+    assert!(bucket.allows(&access, &secret, KeyAccess::Read, "shop/seed"));
+    assert!(!bucket.allows(&access, &secret, KeyAccess::Read, "shop-2/seed"));
 }
 
 #[test]
@@ -527,6 +438,7 @@ fn a_replacement_gets_a_key_of_its_own() {
 
     // Alchemy's Replacement creates the App anew under another name.
     daemon.create_app("shop-next");
+    daemon.commit_artifact("shop-next", greeter("next"));
     let (replacement, _, _) = node_key(&daemon, "shop-next");
     assert_ne!(replacement, access);
 
@@ -535,6 +447,7 @@ fn a_replacement_gets_a_key_of_its_own() {
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 204, "{body}");
     daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("again"));
     let (_, recreated, _) = node_key(&daemon, "shop");
     assert_ne!(recreated, secret);
     assert!(
@@ -544,7 +457,7 @@ fn a_replacement_gets_a_key_of_its_own() {
 }
 
 #[test]
-fn an_app_whose_key_fails_the_probe_is_not_created() {
+fn an_app_whose_key_fails_the_probe_is_not_committed() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
@@ -557,23 +470,35 @@ fn an_app_whose_key_fails_the_probe_is_not_created() {
             ..DaemonConfig::default()
         },
     );
-    // The App's own key can't write its own Prefix.
+    // An App's credentials are issued with its first Commit, and its own key
+    // can't write its own Prefix.
+    daemon.create_app("shop");
+    let artifact = daemon.stage(greeter("hello"));
     proxy.refuse_matching(Some("/shop/organism-credentials-probe"));
-    let (status, body) = daemon.request("POST", "/apps", Some(json!({ "name": "shop" })));
-    assert_eq!(status, 500, "{body}");
-    assert!(
-        body["error"].as_str().is_some_and(
-            |error| error.contains("App shop's credentials can't write inside its Prefix")
-        ),
-        "{body}"
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(harness::only_worker("shop", &artifact)),
     );
-    let (status, _) = daemon.request("GET", "/apps/shop", None);
-    assert_eq!(status, 404);
-    let (_, status) = daemon.request("GET", "/status", None);
-    assert_eq!(status["apps"], json!([]), "{status}");
+    assert_ne!(status, 200, "{body}");
+    assert!(
+        daemon
+            .logs()
+            .contains("App shop's credentials can't write inside its Prefix")
+            || body.to_string().contains("can't write inside its Prefix"),
+        "{body}\n{}",
+        daemon.logs()
+    );
+    let view = view_of(&daemon, "shop");
+    assert_eq!(view["instances"], json!([]), "{view}");
+    assert!(
+        bucket.keys("_organism/secrets/shop").is_empty(),
+        "no key was stored"
+    );
 
     proxy.refuse_matching(None);
-    daemon.create_app("shop");
+    daemon.commit("shop", &artifact);
+    assert_eq!(daemon.app_get("shop", "/"), (200, "hello".into()));
 }
 
 #[test]
@@ -628,12 +553,11 @@ fn an_existing_install_with_storage_credentials_unset_keeps_shared_with_the_warn
     let bucket = harness.bucket();
     let mut first = daemon(&harness, &bucket, Some(json!({ "mode": "shared" })));
     first.create_app("shop");
+    first.commit_artifact("shop", greeter("hello"));
     first.stop();
 
     let daemon = daemon(&harness, &bucket, None);
-    wait_until("App shop to restore", Duration::from_secs(60), || {
-        Some(()).filter(|()| view_of(&daemon, "shop")["instances"][0]["pid"].is_u64())
-    });
+    running_node(&daemon, "shop");
     assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     let (_, status) = daemon.request("GET", "/status", None);
     assert_eq!(
@@ -659,6 +583,7 @@ fn shared_mode_hands_every_app_organismds_own_credentials() {
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, Some(json!({ "mode": "shared" })));
     daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
     assert_eq!(node_key(&daemon, "shop").0, harness.store.access_key);
     let (_, status) = daemon.request("GET", "/status", None);
     assert_eq!(
