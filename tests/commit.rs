@@ -353,30 +353,15 @@ fn a_restored_app_serves_on_the_same_port() {
 const ACCESS_POLICY: &str =
     r#"{"version":1,"policies":[{"include":[{"kind":"everyone"}],"require":[],"exclude":[]}]}"#;
 
-fn access_router(policy: Value) -> Value {
-    json!({
-        "module": { "name": "router.js", "content": "export default { fetch() { return new Response(null, {status: 403}) } };" },
-        "config": {
-            "compatibility_date": "2026-09-01",
-            "services": [{ "binding": "__ORGANISM_WORKER_0", "service": "shop" }],
-            "vars": {
-                "__ORGANISM_ROUTES": json!({ "defaultScript": "__ORGANISM_WORKER_0", "services": {} }).to_string(),
-                "__ORGANISM_ACCESS": json!({ "version": 1, "app": "shop", "bindings": {
-                    "__ORGANISM_WORKER_0": { "script": "shop", "policy": policy }
-                }}).to_string(),
-            }
-        }
-    })
-}
-
-fn access_request(member: &str, router: &str) -> Value {
+fn access_request(member: &str, policy: Value) -> Value {
     json!({
         "defaultScript": "shop",
         "workers": [{
             "artifact": member, "script": "shop",
             "access": { "version": 1, "policyCount": 1, "requiresCaps": true,
-                "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e" }
-        }, { "artifact": router, "router": true }]
+                "digest": "b90ebe90b5390498c3d38554b7e1d795f4467aa75571d7878ae535f3234aeb7e",
+                "policy": policy }
+        }]
     })
 }
 
@@ -406,24 +391,26 @@ fn worker_access_requires_matching_artifact_and_survives_only_confined_restore()
     let (_, status) = first.request("GET", "/status", None);
     assert_eq!(status["workerAccessVersion"], 1);
     let member = first.stage(greeter("must not be served"));
-    let router = first.stage(access_router(json!(ACCESS_POLICY)));
-    let request = access_request(&member, &router);
+    let request = access_request(&member, json!(ACCESS_POLICY));
+    // The generated router replaces the router Artifact, so "missing router"
+    // is gone; a legacy policy var in an Artifact is its refusal instead.
+    let legacy = first.stage({
+        let mut artifact = greeter("legacy");
+        artifact["config"]["vars"]["__ORGANISM_ACCESS"] = json!("{}");
+        artifact
+    });
+    let mut missing = request.clone();
+    missing["workers"][0]["access"]["policy"] = Value::Null;
+    let mut malformed = request.clone();
+    malformed["workers"][0]["access"]["policy"] = json!("not JSON");
+    let mut legacy_request = request.clone();
+    legacy_request["workers"][0]["artifact"] = json!(legacy);
     for (bad, why) in [
-        (
-            first.stage(access_router(Value::Null)),
-            "missing marked router policy",
-        ),
-        (
-            first.stage(access_router(json!("not JSON"))),
-            "malformed policy IR",
-        ),
-        (first.stage(greeter("missing table")), "missing router"),
+        (missing, "missing compiled policy IR"),
+        (malformed, "malformed policy IR"),
+        (legacy_request, "legacy policy vars are not supported"),
     ] {
-        let (code, body) = first.request(
-            "POST",
-            "/apps/shop/commit",
-            Some(access_request(&member, &bad)),
-        );
+        let (code, body) = first.request("POST", "/apps/shop/commit", Some(bad));
         assert_eq!(code, 400, "{body}");
         assert!(body["error"].as_str().unwrap().contains(why), "{body}");
     }
@@ -431,6 +418,10 @@ fn worker_access_requires_matching_artifact_and_survives_only_confined_restore()
     mismatched["workers"][0]["access"]["requiresCaps"] = json!(false);
     let (code, body) = first.request("POST", "/apps/shop/commit", Some(mismatched));
     assert_eq!(code, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("does not match"),
+        "{body}"
+    );
     let (_, app) = first.request("GET", "/apps/shop", None);
     assert!(
         app["version"].is_null(),
