@@ -234,7 +234,9 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     // the cluster hands it to the restarted one (about 20 s), and requests
     // for it get no response until then.
     let deadline = std::time::Instant::now() + NODE_TIMEOUT;
+    let mut attempts = 0u64;
     let body = loop {
+        attempts += 1;
         let address = daemon.app_address("steady");
         match try_http_get(
             &address,
@@ -251,8 +253,12 @@ fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
         }
         std::thread::sleep(Duration::from_secs(1));
     };
-    // A request that timed out may still have counted.
-    assert!(body.trim().parse::<u64>().unwrap() >= 4, "{body}");
+    // A request that timed out may still have counted, but only once each.
+    let count = body.trim().parse::<u64>().unwrap();
+    assert!(
+        (4..=4 + attempts).contains(&count),
+        "{count} after {attempts} attempts"
+    );
 }
 
 #[test]
@@ -276,4 +282,43 @@ fn an_unconfined_organism_says_so() {
     let printed = String::from_utf8_lossy(&printed.stdout);
     assert!(printed.contains("Sandbox: none (warning"), "{printed}");
     assert!(daemon.logs().contains("sandbox.mode is \"none\""));
+}
+
+/// Whether this host can reach a public HTTPS origin; says why a test skips
+/// when it can't, and fails it when `ORGANISM_REQUIRE_INTERNET` is `1`.
+fn internet_available(test: &str) -> bool {
+    use std::net::ToSocketAddrs as _;
+    let reachable = ("example.com", 443)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+        .is_some_and(|address| {
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)).is_ok()
+        });
+    if reachable {
+        return true;
+    }
+    assert!(
+        std::env::var("ORGANISM_REQUIRE_INTERNET").as_deref() != Ok("1"),
+        "{test}: the internet is required, but example.com:443 is unreachable"
+    );
+    println!("SKIPPED {test}: example.com:443 is unreachable");
+    false
+}
+
+/// The explicit `__organism-network` outbound carries workerd's browser CAs,
+/// as its implicit internet service does; without them every https:// fetch
+/// of a Worker fails with "this client has no TLS configuration".
+#[test]
+fn a_worker_fetches_a_public_https_origin() {
+    if !internet_available("a_worker_fetches_a_public_https_origin") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("alpha");
+    daemon.commit_artifact("alpha", probe());
+    let body = probe_from(&daemon, "alpha", "https://example.com/");
+    assert_eq!(body, "reached 200", "{}", daemon.logs());
 }

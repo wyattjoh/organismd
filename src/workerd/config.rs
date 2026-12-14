@@ -655,10 +655,14 @@ fn encode_config(
     if worker_service_count != 0 {
         let mut service = config_services.reborrow().get(infrastructure_index as u32);
         service.set_name(NETWORK_SERVICE);
-        let mut allow = service.init_network().init_allow(3);
+        let mut network = service.init_network();
+        let mut allow = network.reborrow().init_allow(3);
         allow.set(0, "public");
         allow.set(1, "private");
         allow.set(2, "local");
+        // workerd's implicit internet service trusts the browser CAs; an
+        // explicit Network without TLS options can't make any https:// fetch.
+        network.init_tls_options().set_trust_browser_cas(true);
     }
     write_sockets(&mut config, sockets);
     write_cluster(&mut config, cluster, redact_secrets);
@@ -1989,6 +1993,10 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(allow, ["public", "private", "local"]);
         assert_eq!(network.get_deny().unwrap().len(), 0);
+        // An explicit Network without TLS options has no TLS client at all,
+        // so every https:// global fetch would fail.
+        assert!(network.has_tls_options());
+        assert!(network.get_tls_options().unwrap().get_trust_browser_cas());
         assert_eq!(outbound.as_deref(), Some(name.as_str()));
     }
 
