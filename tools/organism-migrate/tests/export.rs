@@ -207,6 +207,8 @@ export class Fixture {
     }
     this.state.storage.sql.exec('CREATE TABLE IF NOT EXISTS records (value TEXT)');
     this.state.storage.sql.exec('INSERT INTO records (rowid, value) VALUES (42, ?1)', 'fixture row');
+    this.state.storage.sql.exec("CREATE VIRTUAL TABLE IF NOT EXISTS item_search USING fts5(content, tokenize='unicode61')");
+    this.state.storage.sql.exec('INSERT INTO item_search (content) VALUES (?1)', 'fixture bookmark searchable');
     await this.state.storage.put('counter', { count: 42, bytes: new Uint8Array([1, 2, 3]) });
     /* alarm fixture */
     return new Response('written');
@@ -628,6 +630,7 @@ export default {
     let cell = &cells[0];
     assert_eq!(cell["rows"]["records"], 1);
     assert_eq!(cell["rows"]["_cf_KV"], 1);
+    assert_eq!(cell["rows"]["item_search"], 1);
     assert!(
         cells
             .iter()
@@ -2406,7 +2409,8 @@ export class Fixture {
     const row = this.ctx.storage.sql.exec('SELECT value FROM records WHERE rowid = 42').one();
     const value = await this.ctx.storage.get('counter');
     const alarms = await this.ctx.storage.get('alarms') ?? 0;
-    return Response.json({ row: row.value, count: value.count, bytes: Array.from(value.bytes), alarms });
+    const matches = this.ctx.storage.sql.exec("SELECT content FROM item_search WHERE item_search MATCH 'bookmark'").toArray().map(r => r.content);
+    return Response.json({ row: row.value, count: value.count, bytes: Array.from(value.bytes), alarms, matches });
   }
   async alarm() {
     const n = await this.ctx.storage.get('alarms') ?? 0;
@@ -2625,7 +2629,7 @@ const config :Workerd.Config = (
         );
         assert_eq!(
             serde_json::from_slice::<Value>(&response.stdout).unwrap(),
-            json!({"row":"fixture row", "count":42, "bytes":[1,2,3], "alarms":u8::from(actor.is_empty())})
+            json!({"row":"fixture row", "count":42, "bytes":[1,2,3], "alarms":u8::from(actor.is_empty()), "matches":["fixture bookmark searchable"]})
         );
     }
     workflow::check_target(root).await;

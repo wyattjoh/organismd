@@ -28,11 +28,8 @@ fn inspect_private(path: &Path) -> Result<Fingerprint> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // Sorting the canonical rows must not spill plaintext into a shared temp directory.
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
-    let integrity = db.query_row("PRAGMA integrity_check(1)", [], |row| {
-        row.get::<_, String>(0)
-    })?;
     ensure!(
-        integrity == "ok",
+        integrity_check(path)? == "ok",
         "restored SQLite database failed integrity check"
     );
 
@@ -91,6 +88,19 @@ fn inspect_private(path: &Path) -> Result<Fingerprint> {
         sha256: format!("{:x}", dump.finalize()),
         sqlite_sha256: format!("{:x}", file_digest.finalize()),
     })
+}
+
+/// SQLite 3.45's FTS5 xIntegrity checks its index by running the
+/// 'integrity-check' command, an INSERT, so it fails on a read-only
+/// connection. Check through a writable one inside a transaction that is
+/// rolled back, so the private image is never changed.
+fn integrity_check(path: &Path) -> rusqlite::Result<String> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
+    let tx = db.transaction()?;
+    let integrity = tx.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+    tx.rollback()?;
+    Ok(integrity)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,5 +389,35 @@ impl io::Write for DigestWriter<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A celld cell whose App uses FTS5 (twitter-bookmarks' item_search), in
+    // the WAL mode celld leaves restored images in.
+    #[test]
+    fn inspects_a_wal_image_with_an_fts5_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cell.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE _cf_KV (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k));
+             CREATE VIRTUAL TABLE item_search USING fts5(content, tokenize='unicode61');
+             INSERT INTO item_search(content) VALUES ('fixture bookmark');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        drop(db);
+        let before = format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap()));
+        let fingerprint = inspect(&path).unwrap();
+        assert_eq!(fingerprint.rows["item_search"], 1);
+        assert_eq!(
+            fingerprint.sqlite_sha256, before,
+            "inspect must not change the image"
+        );
     }
 }
