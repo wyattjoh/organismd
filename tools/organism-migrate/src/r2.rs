@@ -694,6 +694,7 @@ impl Copier {
             .client
             .put(url)
             .headers(request.into_parts().0.headers)
+            .header(http::header::CONTENT_LENGTH, plan.source.record.size)
             .timeout(Duration::from_secs(3600))
             .body(reqwest::Body::wrap_stream(object.into_stream()))
             .send()
