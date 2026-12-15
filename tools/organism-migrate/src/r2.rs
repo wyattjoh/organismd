@@ -47,6 +47,22 @@ pub struct CopyPlan {
     source: Source,
     destination: Key,
     attributes: Attributes,
+    /// Multipart sources (ETag `<md5>-<n>`) are re-uploaded as one PUT, so the
+    /// destination ETag is the plain body MD5 (the proxy serves S3's ETag).
+    multipart: bool,
+}
+
+/// S3 multipart ETag shape: 32 lowercase hex digits, '-', a part count.
+fn multipart_etag(etag: &str) -> bool {
+    let Some((md5, parts)) = etag.split_once('-') else {
+        return false;
+    };
+    md5.len() == 32
+        && md5.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !parts.starts_with('0')
+        && parts.len() <= 5
+        && !parts.is_empty()
+        && parts.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub struct Copier {
@@ -55,6 +71,30 @@ pub struct Copier {
     credentials: AwsCredential,
     bucket: String,
     region: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::multipart_etag;
+
+    #[test]
+    fn recognizes_only_multipart_etag_shapes() {
+        let md5 = "0123456789abcdef0123456789abcdef";
+        assert!(multipart_etag(&format!("{md5}-2")));
+        assert!(multipart_etag(&format!("{md5}-10000")));
+        for bad in [
+            md5.to_owned(),
+            format!("{md5}-0"),
+            format!("{md5}-"),
+            format!("{md5}-02"),
+            format!("{md5}-2x"),
+            format!("{md5}-123456"),
+            format!("{}-2", md5.to_uppercase()),
+            format!("{}-2", &md5[1..]),
+        ] {
+            assert!(!multipart_etag(&bad), "{bad}");
+        }
+    }
 }
 
 pub fn source_prefix(app: &str) -> String {
@@ -288,11 +328,12 @@ impl CopyPlan {
             .as_deref()
             .context("legacy R2 object has no ETag")?
             .trim_matches('"');
+        let multipart = multipart_etag(etag);
         ensure!(
             source.meta.version.is_none()
-                && etag == source.body_md5
+                && (etag == source.body_md5 || multipart)
                 && source.record.size <= 5 * 1024 * 1024 * 1024,
-            "R2 publication supports only unversioned single-part objects with a content MD5 ETag"
+            "R2 publication supports only unversioned objects of at most 5 GiB with a content MD5 or multipart ETag"
         );
         let mut headers = source.attributes.headers.clone();
         ensure!(
@@ -389,6 +430,7 @@ impl CopyPlan {
             source,
             destination,
             attributes,
+            multipart,
         })
     }
 
@@ -407,10 +449,18 @@ impl CopyPlan {
             inventoried.is_none_or(|meta| same_version(&object.meta, meta)),
             "destination R2 object changed during verification"
         );
-        ensure!(
+        let etag_ok = if self.multipart {
+            object
+                .meta
+                .e_tag
+                .as_deref()
+                .map(|tag| tag.trim_matches('"'))
+                == Some(self.source.body_md5.as_str())
+        } else {
             object.meta.e_tag == self.source.meta.e_tag
-                && object.meta.size == self.source.record.size
-                && object.meta.version.is_none(),
+        };
+        ensure!(
+            etag_ok && object.meta.size == self.source.record.size && object.meta.version.is_none(),
             "destination R2 size, ETag or version mismatch"
         );
         let mut attributes = attributes(&object)?;
@@ -529,6 +579,9 @@ impl Copier {
             .e_tag
             .as_deref()
             .context("legacy R2 object has no ETag")?;
+        if plan.multipart {
+            return self.upload(store, plan, lease, etag).await;
+        }
         let source = wire_path(&self.bucket, &plan.source.record.source_key);
         let url = self
             .endpoint
@@ -577,6 +630,77 @@ impl Copier {
         ensure!(
             plan.check(store, None).await?,
             "destination R2 copy was not confirmed"
+        );
+        Ok(())
+    }
+}
+
+impl Copier {
+    /// CopyObject would carry a multipart ETag over. Stream the source into one
+    /// create-only PUT instead, guarded by the source ETag and Content-MD5.
+    async fn upload(
+        &self,
+        store: &dyn ObjectStore,
+        plan: &CopyPlan,
+        lease: &lease::Lease,
+        etag: &str,
+    ) -> Result<()> {
+        use base64::Engine as _;
+        let object = store
+            .get_opts(
+                &plan.source.meta.location,
+                GetOptions {
+                    if_match: Some(etag.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot read multipart legacy R2 object"))?;
+        let url = self
+            .endpoint
+            .join(&wire_path(
+                &self.bucket,
+                &plan.source.record.destination_key,
+            ))
+            .map_err(|_| anyhow::anyhow!("invalid R2 destination URL"))?;
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in &plan.attributes.headers {
+            headers.insert(
+                http::HeaderName::from_bytes(name.as_bytes())?,
+                http::HeaderValue::from_str(value)?,
+            );
+        }
+        let md5: Vec<u8> = (0..16)
+            .map(|i| u8::from_str_radix(&plan.source.body_md5[2 * i..2 * i + 2], 16))
+            .collect::<Result<_, _>>()?;
+        headers.insert("if-none-match", http::HeaderValue::from_static("*"));
+        headers.insert(
+            "content-md5",
+            http::HeaderValue::from_str(&base64::engine::general_purpose::STANDARD.encode(md5))?,
+        );
+        headers.insert(
+            "x-amz-meta-r2",
+            http::HeaderValue::from_str(&plan.attributes.user["r2"])?,
+        );
+        let mut request = http::Request::builder()
+            .method("PUT")
+            .uri(url.as_str())
+            .body(HttpRequestBody::empty())?;
+        *request.headers_mut() = headers;
+        AwsAuthorizer::new(&self.credentials, "s3", &self.region).authorize(&mut request, None);
+        lease.check()?;
+        // As with CopyObject, only the readback decides success.
+        let _ = self
+            .client
+            .put(url)
+            .headers(request.into_parts().0.headers)
+            .timeout(Duration::from_secs(3600))
+            .body(reqwest::Body::wrap_stream(object.into_stream()))
+            .send()
+            .await;
+        ensure!(
+            plan.check(store, None).await?,
+            "destination R2 upload was not confirmed"
         );
         Ok(())
     }

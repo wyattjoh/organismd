@@ -26,6 +26,18 @@ const SECRET: &str = "migration-fixture-not-a-real-secret";
 const APP: &str = "migration-fixture";
 const CRON_CELL: &str = ".cron:migration-fixture";
 
+const MULTIPART_READ: &str = r#"
+async function multipartReadback(env) {
+  const o = await env.R2.get('multi/big.bin');
+  const {key, version, etag, size, httpMetadata, customMetadata, storageClass} = o;
+  const body = new Uint8Array(await o.arrayBuffer());
+  const sha256 = [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))].map(b => b.toString(16).padStart(2, '0')).join('');
+  const edge = await env.R2.get('multi/big.bin', {range: {offset: 5 * 1024 * 1024 - 4, length: 8}});
+  const head = await env.R2.head('multi/big.bin');
+  return Response.json({key, version, etag, size, httpMetadata, customMetadata, storageClass, sha256, range: await edge.text(), headEtag: head.etag, headSize: head.size});
+}
+"#;
+
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     command
@@ -257,6 +269,16 @@ export default {
       const {key, version, etag, uploaded, httpMetadata, customMetadata, storageClass} = o;
       return Response.json({key, version, etag, uploaded, httpMetadata, customMetadata, storageClass, md5: o.checksums.toJSON().md5, body: await o.text()});
     }
+
+    if (new URL(req.url).pathname === '/r2mp') {
+      const upload = await env.R2.createMultipartUpload('multi/big.bin', {customMetadata: {Kind: 'multipart'}, httpMetadata: {contentType: 'application/octet-stream'}});
+      const parts = [
+        await upload.uploadPart(1, new Uint8Array(5 * 1024 * 1024).fill(0x61)),
+        await upload.uploadPart(2, new Uint8Array(5 * 1024 * 1024 + 7).fill(0x62))
+      ];
+      await upload.complete(parts);
+      return await multipartReadback(env);
+    }
     if (new URL(req.url).pathname === '/kv') {
       const expiration = Math.floor(Date.now() / 1000) + 600;
       await env.KV.put('small', 'celld KV', {metadata: {World: '🌍'}, expiration});
@@ -271,7 +293,7 @@ export default {
     return new Response(new URL(req.url).pathname === '/unique' ? id.toString() : 'written');
   }
 };
-"#.replace("/* alarm fixture */", if alarm { "await this.state.storage.setAlarm(Date.now() + 600000);" } else { "" }) + D1_READ + workflow::CLASS + workflow::SOURCE).unwrap();
+"#.replace("/* alarm fixture */", if alarm { "await this.state.storage.setAlarm(Date.now() + 600000);" } else { "" }) + D1_READ + MULTIPART_READ + workflow::CLASS + workflow::SOURCE).unwrap();
     let prefix = format!("{bucket}/{APP}");
     assert!(
         output(command(&celld).current_dir(root).args([
@@ -405,6 +427,12 @@ export default {
         let response = curl("http://127.0.0.1:30560/r2").await;
         assert!(response.status.success(), "celld R2 write: {response:?}");
         fs::write(root.join("legacy-r2.json"), response.stdout).unwrap();
+        let response = curl("http://127.0.0.1:30560/r2mp").await;
+        assert!(
+            response.status.success(),
+            "celld multipart R2 write: {response:?}"
+        );
+        fs::write(root.join("legacy-r2mp.json"), response.stdout).unwrap();
         let response = curl("http://127.0.0.1:30560/kv").await;
         assert!(
             response.status.success(),
@@ -1843,8 +1871,19 @@ async fn r2_inventory(root: &Path, store: &dyn celld_ltx::object_store::ObjectSt
     let bytes = fs::read(export.join("manifest.json")).unwrap();
     let document: Value = serde_json::from_slice(&bytes).unwrap();
     let objects = document["r2_objects"].as_array().unwrap();
-    assert_eq!(objects.len(), 1);
+    assert_eq!(objects.len(), 2);
+    let multi = &objects[0];
+    assert_eq!(
+        multi["source_key"],
+        format!("{APP}/r2/fixture-r2/multi/big.bin")
+    );
+    assert_eq!(
+        multi["destination_key"],
+        format!("{APP}/buckets/fixture-r2/multi/big.bin")
+    );
+    assert_eq!(multi["size"], 2 * 5 * 1024 * 1024 + 7);
     let legacy = format!("{APP}/r2/fixture-r2/nested/ma%C3%B1ana%25%7E");
+    let objects = &objects[1..];
     assert_eq!(objects[0]["source_key"], legacy);
     assert_eq!(
         objects[0]["destination_key"],
@@ -2438,6 +2477,7 @@ export default { queue(batch) {
     const {key, version, etag, uploaded, httpMetadata, customMetadata, storageClass} = o;
     return Response.json({key, version, etag, uploaded, httpMetadata, customMetadata, storageClass, md5: o.checksums.toJSON().md5, body: await o.text()});
   })();
+  if (actor === 'r2mp') return multipartReadback(env);
   if (actor === 'kv') return (async () => {
     const {value, metadata} = await env.KV.getWithMetadata('small');
     const {keys} = await env.KV.list({prefix:'small'});
@@ -2451,7 +2491,7 @@ export default { queue(batch) {
   const id = actor ? env.OBJECT.idFromString(actor) : env.OBJECT.idFromName('fixture');
   return env.OBJECT.get(id).fetch(req);
 } };
-"#.to_owned() + D1_READ + workflow::CLASS + workflow::SOURCE + workflow::TARGET,
+"#.to_owned() + D1_READ + MULTIPART_READ + workflow::CLASS + workflow::SOURCE + workflow::TARGET,
     )
     .unwrap();
     fs::create_dir(root.join("workerd-queues")).unwrap();
@@ -2729,5 +2769,39 @@ const config :Workerd.Config = (
     assert_eq!(source["storageClass"], "Standard");
     assert_eq!(source["customMetadata"], json!({"MixedCase":"🌍"}));
     assert_eq!(source, migrated);
+    let response = curl("http://127.0.0.1:30564/r2mp").await;
+    assert!(
+        response.status.success(),
+        "workerd multipart R2: {response:?}: {}",
+        fs::read_to_string(root.join("workerd.log")).unwrap()
+    );
+    let source: Value =
+        serde_json::from_slice(&fs::read(root.join("legacy-r2mp.json")).unwrap()).unwrap();
+    let migrated: Value = serde_json::from_slice(&response.stdout).unwrap();
+    let mut body = vec![0x61u8; 5 * 1024 * 1024];
+    body.extend(vec![0x62u8; 5 * 1024 * 1024 + 7]);
+    let sha = format!("{:x}", Sha256::digest(&body));
+    assert_eq!(source["size"], body.len());
+    assert_eq!(source["sha256"], sha);
+    assert_eq!(source["range"], "aaaabbbb");
+    assert!(
+        source["etag"].as_str().unwrap().ends_with("-2"),
+        "celld serves a multipart ETag: {source}"
+    );
+    assert_eq!(migrated["sha256"], sha, "full GET digest");
+    assert_eq!(migrated["size"], body.len());
+    assert_eq!(migrated["range"], "aaaabbbb", "range GET");
+    assert_eq!(migrated["customMetadata"], source["customMetadata"]);
+    assert_eq!(migrated["httpMetadata"], source["httpMetadata"]);
+    // The destination is one PUT: its ETag is the body MD5 and the original
+    // multipart ETag is kept as the version.
+    assert_eq!(migrated["version"], source["version"]);
+    assert_eq!(
+        migrated["etag"],
+        format!("{:x}", md5::Md5::digest(&body)),
+        "single-part ETag"
+    );
+    assert_eq!(migrated["headEtag"], migrated["etag"]);
+    assert_eq!(migrated["headSize"], body.len());
     process.kill().await.unwrap();
 }

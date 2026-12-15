@@ -186,9 +186,13 @@ headers and legacy envelope into the ADR 0024 `x-amz-meta-r2` format and
 checks the body, ETag, and metadata of the resulting object. Matching copies
 are reused; a conflicting or ambiguous destination is never replaced. Source
 objects and the proxy's private `<app>/r2-multipart/` receipts are left alone.
-The copy path supports unversioned, single-part objects whose ETag matches
-content MD5. Multipart or versioned sources, non-Standard storage classes,
-and checksums other than MD5 are not convertible in this slice. `verify`
+The copy path supports unversioned objects of at most 5 GiB whose ETag matches
+content MD5 (server-side CopyObject) or has the multipart shape `<md5>-<n>`.
+A multipart source is streamed into one create-only PUT guarded by the source
+ETag and Content-MD5, so its destination ETag is the body MD5 while the
+envelope `version` keeps the original multipart ETag; verify compares the
+body SHA-256 and that MD5 ETag. Versioned sources, non-Standard storage
+classes, and checksums other than MD5 are not convertible in this slice. `verify`
 needs no gateway opt-in because it does not write.
 
 ## Registry handoff
