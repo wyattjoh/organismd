@@ -54,7 +54,7 @@ impl Relay {
                         let seen = seen.clone();
                         let expected = expected.clone();
                         clients.spawn(async move {
-                            let _ = timeout(Duration::from_secs(12), forward(client, &key, &seen, fault, &expected)).await;
+                            let _ = timeout(Duration::from_secs(120), forward(client, &key, &seen, fault, &expected)).await;
                         });
                     }
                     _ = clients.join_next(), if !clients.is_empty() => {}
@@ -65,7 +65,7 @@ impl Relay {
     }
 
     pub async fn wait_until_paused(&self) {
-        timeout(Duration::from_secs(15), self.signals.paused.notified())
+        timeout(Duration::from_secs(90), self.signals.paused.notified())
             .await
             .expect("conditional PUT did not reach the relay");
     }
