@@ -475,7 +475,6 @@ export default {
         "an incomplete export must not be published"
     );
 
-    // SIGTERM runs celld's real fold, flush and seal path.
     if solo {
         // The daemon's stop: celld's Preserve handoff on the internal port.
         let stopped = output(command("curl").args([
@@ -491,6 +490,7 @@ export default {
         .await;
         assert!(stopped.status.success(), "preserve shutdown: {stopped:?}");
     } else {
+        // SIGTERM runs celld's real fold, flush and seal path.
         for node in &nodes {
             assert_eq!(
                 unsafe { libc::kill(node.id().unwrap() as libc::pid_t, libc::SIGTERM) },
@@ -530,7 +530,7 @@ export default {
         }
     })
     .await
-    .expect("sealed celld Node leases did not expire");
+    .expect("stopped celld Node leases did not expire");
     if matches!(case, Case::RoundTrip | Case::SoloPreserve) {
         r2_inventory(root, &store, &bucket).await;
     }
