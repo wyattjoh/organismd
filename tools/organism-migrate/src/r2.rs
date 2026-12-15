@@ -687,7 +687,10 @@ impl Copier {
             .uri(url.as_str())
             .body(HttpRequestBody::empty())?;
         *request.headers_mut() = headers;
-        AwsAuthorizer::new(&self.credentials, "s3", &self.region).authorize(&mut request, None);
+        // The body is streamed: sign headers only, not a payload hash.
+        AwsAuthorizer::new(&self.credentials, "s3", &self.region)
+            .with_sign_payload(false)
+            .authorize(&mut request, None);
         lease.check()?;
         // As with CopyObject, only the readback decides success.
         let _ = self
