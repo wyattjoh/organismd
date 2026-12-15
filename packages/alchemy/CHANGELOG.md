@@ -6,11 +6,9 @@
 ### Features
 
 * **alchemy:** delegate ingress router generation ([bccc313](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/bccc3132572be07a782f662c55dfd138c9593a92))
-* **alchemy:** delegate ingress router generation ([bccc313](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/bccc3132572be07a782f662c55dfd138c9593a92))
 * **alchemy:** refuse unsupported Containers ([15066d2](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/15066d220490c3e81848f10bbce6652f532d873a))
 * **alchemy:** release v1 provider ([8eb7ed3](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/8eb7ed3ab0e72284a41c0525039d8579425a67bf))
 * **alchemy:** remove placement weight setting ([4a3bd77](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/4a3bd7797031464f9a31b6d3f23cb084b9e41ef1))
-* **alchemy:** simplify Worker builds for App Config ([daa7ee1](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/daa7ee1195553a355ad42f2bf6264197d3b5ba4f))
 * **alchemy:** simplify Worker builds for App Config ([daa7ee1](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/daa7ee1195553a355ad42f2bf6264197d3b5ba4f))
 * **alchemy:** support JSON service binding props ([4e4a4dd](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/4e4a4dd72cd7e0702e3c48978fe4f0d169fd6c17))
 * **alchemy:** support SecretKey bindings ([24b4842](https://git.trex-neon.ts.net/wyattjoh/organismd/commit/24b484272e466cd6219043fe6ea6b2d0d1753289))
