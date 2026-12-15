@@ -89,8 +89,18 @@ async fn previews_prune_without_deleting_legacy_objects() {
     fixture(Case::Prune).await;
 }
 
+// A strix-shaped fleet: one celld Node, default durability, so celld never
+// opens a fleet log and every ack is bucket-proved. It is stopped with the
+// daemon's Preserve handoff and exported from its log-less, expired lease.
+#[tokio::test]
+#[ignore = "requires pinned celld and SeaweedFS, plus free local migration ports"]
+async fn exports_a_single_node_app_with_no_celld_log() {
+    fixture(Case::SoloPreserve).await;
+}
+
 #[derive(PartialEq, Eq)]
 enum Case {
+    SoloPreserve,
     Alarm,
     Prune,
     QueueState,
@@ -275,53 +285,65 @@ export default {
         .success(),
         "celld fixture deploy failed"
     );
+    let solo = case == Case::SoloPreserve;
     let mut nodes = Vec::new();
-    for (index, port) in [(1, 30560), (2, 30562)] {
+    let members: &[(u32, u16)] = if solo {
+        &[(1, 30560)]
+    } else {
+        &[(1, 30560), (2, 30562)]
+    };
+    for &(index, port) in members {
         let name = format!("migration-fixture.{index}");
         let log = File::create(root.join(format!("{name}.log"))).unwrap();
+        let mut node = command(&celld);
+        node.current_dir(root)
+            .env("CELLD_WATCH", root.join(&name))
+            .env("CELLD_NODE", &name);
+        if solo {
+            node.env("CELLD_LTX_RETENTION_SECS", "3600");
+        } else {
+            node.env("CELLD_DURABILITY", "fleet")
+                .env("CELLD_READY_FLEET_GATE_MS", "0");
+        }
         nodes.push(
-            command(&celld)
-                .current_dir(root)
-                .env("CELLD_WATCH", root.join(&name))
-                .env("CELLD_NODE", &name)
-                .env("CELLD_DURABILITY", "fleet")
-                .env("CELLD_READY_FLEET_GATE_MS", "0")
-                .args([
-                    "--bucket",
-                    &prefix,
-                    "--endpoint",
-                    ENDPOINT,
-                    "--listen",
-                    &format!("127.0.0.1:{port}"),
-                    "--internal-listen",
-                    &format!("127.0.0.1:{}", port + 1),
-                ])
-                .stdout(log.try_clone().unwrap())
-                .stderr(log)
-                .spawn()
-                .unwrap(),
+            node.args([
+                "--bucket",
+                &prefix,
+                "--endpoint",
+                ENDPOINT,
+                "--listen",
+                &format!("127.0.0.1:{port}"),
+                "--internal-listen",
+                &format!("127.0.0.1:{}", port + 1),
+            ])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
         );
         wait_for_port(port).await;
     }
     // A solo celld node can write to S3 but never opens a fleet log. Wait for
     // both members to recruit before writing cell data.
-    timeout(Duration::from_secs(25), async {
-        for index in [1, 2] {
-            let key = format!("{APP}/nodes/migration-fixture.{index}.json").into();
-            loop {
-                if let Ok(object) = store.get(&key).await {
-                    let record: Value =
-                        serde_json::from_slice(&object.bytes().await.unwrap()).unwrap();
-                    if record["log"]["state"] == "open" {
-                        break;
+    if !solo {
+        timeout(Duration::from_secs(25), async {
+            for index in [1, 2] {
+                let key = format!("{APP}/nodes/migration-fixture.{index}.json").into();
+                loop {
+                    if let Ok(object) = store.get(&key).await {
+                        let record: Value =
+                            serde_json::from_slice(&object.bytes().await.unwrap()).unwrap();
+                        if record["log"]["state"] == "open" {
+                            break;
+                        }
                     }
+                    sleep(Duration::from_millis(100)).await;
                 }
-                sleep(Duration::from_millis(100)).await;
             }
-        }
-    })
-    .await
-    .expect("celld did not open real fleet logs");
+        })
+        .await
+        .expect("celld did not open real fleet logs");
+    }
     let written = output(command("curl").args([
         "--noproxy",
         "*",
@@ -386,7 +408,7 @@ export default {
             response.status.success(),
             "celld KV write: {response:?}: {}\n{}",
             fs::read_to_string(root.join("migration-fixture.1.log")).unwrap(),
-            fs::read_to_string(root.join("migration-fixture.2.log")).unwrap()
+            fs::read_to_string(root.join("migration-fixture.2.log")).unwrap_or_default()
         );
         fs::write(root.join("kv-expiration"), response.stdout).unwrap();
         let response = curl("http://127.0.0.1:30560/unique").await;
@@ -425,18 +447,56 @@ export default {
     let export = root.join("export");
     let open = output(&mut cli(&bucket, &export)).await;
     assert!(!open.status.success());
-    assert!(String::from_utf8_lossy(&open.stderr).contains("unsealed"));
+    let refused = String::from_utf8_lossy(&open.stderr);
+    if solo {
+        assert!(refused.contains("still live"), "{refused}");
+        let key = format!("{APP}/nodes/migration-fixture.1.json").into();
+        let record: Value =
+            serde_json::from_slice(&store.get(&key).await.unwrap().bytes().await.unwrap()).unwrap();
+        assert!(
+            record.get("log").is_none(),
+            "a solo Node must have no log: {record}"
+        );
+        let log_prefix = Key::from(format!("{APP}/log"));
+        assert!(
+            store
+                .list(Some(&log_prefix))
+                .try_next()
+                .await
+                .unwrap()
+                .is_none(),
+            "a solo Node must write no log objects"
+        );
+    } else {
+        assert!(refused.contains("open or recovering"), "{refused}");
+    }
     assert!(
         !export.exists(),
         "an incomplete export must not be published"
     );
 
     // SIGTERM runs celld's real fold, flush and seal path.
-    for node in &nodes {
-        assert_eq!(
-            unsafe { libc::kill(node.id().unwrap() as libc::pid_t, libc::SIGTERM) },
-            0
-        );
+    if solo {
+        // The daemon's stop: celld's Preserve handoff on the internal port.
+        let stopped = output(command("curl").args([
+            "--noproxy",
+            "*",
+            "-fsS",
+            "--max-time",
+            "30",
+            "-X",
+            "POST",
+            "http://127.0.0.1:30561/shutdown?handoff=preserve",
+        ]))
+        .await;
+        assert!(stopped.status.success(), "preserve shutdown: {stopped:?}");
+    } else {
+        for node in &nodes {
+            assert_eq!(
+                unsafe { libc::kill(node.id().unwrap() as libc::pid_t, libc::SIGTERM) },
+                0
+            );
+        }
     }
     for node in &mut nodes {
         assert!(
@@ -448,12 +508,16 @@ export default {
         );
     }
     timeout(Duration::from_secs(15), async {
-        for index in [1, 2] {
+        for &(index, _) in members {
             let key = format!("{APP}/nodes/migration-fixture.{index}.json").into();
             loop {
                 let object = store.get(&key).await.unwrap();
                 let record: Value = serde_json::from_slice(&object.bytes().await.unwrap()).unwrap();
-                assert_eq!(record["log"]["state"], "sealed");
+                if solo {
+                    assert!(record.get("log").is_none(), "{record}");
+                } else {
+                    assert_eq!(record["log"]["state"], "sealed");
+                }
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -467,7 +531,7 @@ export default {
     })
     .await
     .expect("sealed celld Node leases did not expire");
-    if case == Case::RoundTrip {
+    if matches!(case, Case::RoundTrip | Case::SoloPreserve) {
         r2_inventory(root, &store, &bucket).await;
     }
     let sealed = output(&mut cli(&bucket, &export)).await;
@@ -2395,23 +2459,13 @@ export default { queue(batch) {
     fs::create_dir(root.join("workerd-workflows")).unwrap();
     fs::write(
         root.join("workflows.js"),
-        include_str!(
-            "fixtures/workerd/workflows.js"
-        ),
+        include_str!("fixtures/workerd/workflows.js"),
     )
     .unwrap();
     fs::create_dir(root.join("workerd-d1")).unwrap();
-    fs::write(
-        root.join("d1.js"),
-        include_str!("fixtures/workerd/d1.js"),
-    )
-    .unwrap();
+    fs::write(root.join("d1.js"), include_str!("fixtures/workerd/d1.js")).unwrap();
     fs::create_dir(root.join("workerd-kv")).unwrap();
-    fs::write(
-        root.join("kv.js"),
-        include_str!("fixtures/workerd/kv.js"),
-    )
-    .unwrap();
+    fs::write(root.join("kv.js"), include_str!("fixtures/workerd/kv.js")).unwrap();
     fs::write(
         root.join("r2.js"),
         include_str!("../../../src/workerd/config/r2.js"),

@@ -25,8 +25,11 @@ starts no Instance; the Stack redeploy is a separate cutover step.
 
 Use a stopped Organism and a stopped celld fleet. This increment reads one App
 whose Prefix and prior Registry record share a Bucket. All celld Nodes found
-for that App must have sealed folded logs and expired leases; this also
-refuses a fleet with no sealed log evidence, such as a solo bucket-only Node.
+for that App must have expired leases and either a sealed folded log or none.
+A Node with no log (a single-Node App, whose celld never opens a fleet log and
+acks every write from the bucket) is complete, as in celld's takeover gate. An
+open or recovering log, a live lease, a node-log data-loss incident, or log
+objects under a Node whose lease records no log are refused.
 Restore plans from the initial inventory and reads each LTX object at its
 recorded ETag. Export checks the App Prefix and Registry again before
 publishing. Those checks do not replace stopping the daemon and Nodes.
@@ -224,7 +227,7 @@ does not take the Bucket lease or write to the Bucket. Apply by adding both
 `--confirm` and `--stopped-and-sealed`, with the daemon's matching
 `--lease-ttl-seconds`. Keep organismd, both runtimes and every direct writer
 stopped from verification through completion. The flag is an operator
-attestation, not a process probe; the tool checks sealed celld logs, expired
+attestation, not a process probe; the tool checks celld logs (sealed or absent), expired
 celld Node leases and the offline workerd layout. The Bucket lease fences
 cooperating daemon writers, not arbitrary S3 clients. Use a backend that
 enforces conditional PUT and unversioned Registry objects.
@@ -260,7 +263,7 @@ predecessor for re-importing the original Export.
 
 `prune` takes the same arguments as `verify`, plus `--allowlist-sha256`.
 It reports exact celld LTX segment keys only. Keep organismd, both runtimes,
-and direct writers stopped and the celld logs sealed. The preview checks
+and direct writers stopped and the celld logs sealed or absent. The preview checks
 expired celld Node leases, the destination data, the exact idle Registry
 stub, and the original Registry backup authenticated by the Export. It does
 not cover an App after its first workerd Commit. The preview takes no Bucket

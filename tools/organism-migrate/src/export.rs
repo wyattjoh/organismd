@@ -360,7 +360,7 @@ async fn inventory(store: &dyn ObjectStore, app: &str) -> Result<Inventory> {
 }
 
 async fn check_nodes(store: &dyn ObjectStore, inventory: &Inventory, app: &str) -> Result<()> {
-    let mut nodes = BTreeSet::new();
+    let mut nodes = BTreeMap::new();
     let prefix = format!("{app}/");
     let now: u64 = SystemTime::now()
         .duration_since(UNIX_EPOCH)?
@@ -381,18 +381,26 @@ async fn check_nodes(store: &dyn ObjectStore, inventory: &Inventory, app: &str) 
                 .is_some_and(|name| name == node.node && !name.contains('/') && !name.is_empty()),
             "unexpected celld Node lease key"
         );
+        // celld's takeover gate: no folded log (a Node that never opened a
+        // fleet ensemble, so every ack was bucket-proved) or a sealed one
+        // means the bucket is complete; Open or Recovering needs celld
+        // recovery first.
         ensure!(
             node.log
-                .is_some_and(|log| log.state == "sealed" && log.epoch > 0),
-            "unsealed or missing celld Node log; stop the celld fleet and seal it before export"
+                .as_ref()
+                .is_none_or(|log| log.state == "sealed" && log.epoch > 0),
+            "open or recovering celld Node log; stop the celld fleet cleanly so it seals before export"
         );
         ensure!(
             node.expires_ms <= now,
             "celld Node lease is still live; stop the fleet before export"
         );
-        nodes.insert(node.node);
+        nodes.insert(node.node, node.log.is_some());
     }
-    ensure!(!nodes.is_empty(), "no sealed celld Node logs found for App");
+    ensure!(
+        !nodes.is_empty(),
+        "no stopped celld Node leases found for App"
+    );
     for key in inventory.keys() {
         let relative = key
             .as_ref()
@@ -406,9 +414,12 @@ async fn check_nodes(store: &dyn ObjectStore, inventory: &Inventory, app: &str) 
             let Some((node, _)) = log.split_once('/') else {
                 bail!("unexpected legacy celld Node log record")
             };
+            let Some(logged) = nodes.get(node) else {
+                bail!("celld Node log is missing its stopped Node lease record")
+            };
             ensure!(
-                nodes.contains(node),
-                "celld Node log is missing its sealed Node lease record"
+                *logged,
+                "celld Node lease records no log but log objects exist; refusing an unexplained state"
             );
         }
     }
@@ -613,4 +624,120 @@ fn publish(stage: &Path, out: &Path, manifest: Manifest) -> Result<()> {
     }
     fs::rename(staged_manifest, out.join("manifest.json")).context("publish Export manifest")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use celld_ltx::object_store::PutPayload;
+    use celld_ltx::object_store::memory::InMemory;
+
+    use super::*;
+
+    const APP: &str = "app";
+
+    async fn put(store: &InMemory, key: &str, body: impl Into<PutPayload>) {
+        store.put(&Key::from(key), body.into()).await.unwrap();
+    }
+
+    fn lease(node: &str, expires_ms: u64, log: Option<(&str, u64)>) -> String {
+        let mut value = serde_json::json!({"node": node, "expires_ms": expires_ms});
+        if let Some((state, epoch)) = log {
+            value["log"] = serde_json::json!({"state": state, "epoch": epoch});
+        }
+        value.to_string()
+    }
+
+    async fn check(objects: &[(&str, String)]) -> Result<()> {
+        let store = InMemory::new();
+        for (key, body) in objects {
+            put(&store, key, body.clone()).await;
+        }
+        let before = inventory(&store, APP).await?;
+        check_nodes(&store, &before, APP).await
+    }
+
+    fn refusal(result: Result<()>) -> String {
+        format!("{:#}", result.unwrap_err())
+    }
+
+    #[tokio::test]
+    async fn accepts_a_stopped_node_with_no_log() {
+        check(&[("app/nodes/app.0.json", lease("app.0", 1, None))])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepts_a_stopped_node_with_a_sealed_log() {
+        check(&[
+            (
+                "app/nodes/app.0.json",
+                lease("app.0", 1, Some(("sealed", 1))),
+            ),
+            ("app/log/app.0/1.json", "{}".into()),
+        ])
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuses_open_recovering_and_unepoched_logs() {
+        for (state, epoch) in [("open", 1), ("recovering", 1), ("sealed", 0)] {
+            let error = refusal(
+                check(&[(
+                    "app/nodes/app.0.json",
+                    lease("app.0", 1, Some((state, epoch))),
+                )])
+                .await,
+            );
+            assert!(error.contains("open or recovering"), "{state}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_live_lease_with_or_without_a_log() {
+        let live = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + 60_000;
+        for log in [None, Some(("sealed", 1))] {
+            let error =
+                refusal(check(&[("app/nodes/app.0.json", lease("app.0", live, log))]).await);
+            assert!(error.contains("still live"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_logless_node_that_has_log_objects() {
+        let error = refusal(
+            check(&[
+                ("app/nodes/app.0.json", lease("app.0", 1, None)),
+                ("app/log/app.0/1.json", "{}".into()),
+            ])
+            .await,
+        );
+        assert!(error.contains("records no log"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_data_loss_incident() {
+        let error = refusal(
+            check(&[
+                ("app/nodes/app.0.json", lease("app.0", 1, None)),
+                ("app/log/app.0.loss.json", "{}".into()),
+            ])
+            .await,
+        );
+        assert!(error.contains("data-loss"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn refuses_an_app_with_no_node_leases() {
+        let error = refusal(check(&[("app/other", "x".into())]).await);
+        assert!(error.contains("no stopped celld Node leases"), "{error}");
+    }
 }
