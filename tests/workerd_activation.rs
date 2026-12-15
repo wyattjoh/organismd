@@ -125,7 +125,7 @@ fn native_private_api_binding_preserves_grants_auth_and_scope() {
     }
 }
 
-/// Link-local addresses (cloud metadata at 169.254.169.254 among them) are
+/// Link-local and cloud metadata addresses (AWS, Alibaba, IPv4-mapped forms) are
 /// denied to an App Worker whatever the sandbox mode, while loopback stays
 /// reachable.
 #[test]
@@ -170,6 +170,9 @@ fn app_workers_cannot_reach_link_local_addresses() {
         "http://169.254.169.254/",
         "http://169.254.1.1:80/",
         "http://[fe80::1]:80/",
+        "http://[fd00:ec2::254]:80/",
+        "http://100.100.100.200/",
+        "http://[::ffff:169.254.169.254]/",
     ] {
         let body = probe(target);
         assert!(body.starts_with("failed"), "{target}: {body}");
