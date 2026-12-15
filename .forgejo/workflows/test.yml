@@ -40,8 +40,7 @@ jobs:
           # No .git, reference submodules, private development inputs, or JS.
           source=$(mktemp -d)
           trap 'rm -rf "$source"' EXIT
-          git archive HEAD Cargo.toml Cargo.lock build.rs src nix flake.nix flake.lock \
-            tests/fixtures/container-rules.json | tar -x -C "$source"
+          git archive HEAD Cargo.toml Cargo.lock build.rs src nix flake.nix flake.lock | tar -x -C "$source"
           timeout 55m nix flake check "path:$source" --system x86_64-linux --print-build-logs
 
   # The integration tests run one at a time, so they are split across

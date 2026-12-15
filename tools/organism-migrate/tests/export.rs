@@ -2389,27 +2389,27 @@ export default { queue(batch) {
     fs::create_dir(root.join("workerd-queues")).unwrap();
     fs::write(
         root.join("queues.js"),
-        include_str!("../../../.claude/references/workerd/src/workerd/server/queues/queues.js"),
+        include_str!("fixtures/workerd/queues.js"),
     )
     .unwrap();
     fs::create_dir(root.join("workerd-workflows")).unwrap();
     fs::write(
         root.join("workflows.js"),
         include_str!(
-            "../../../.claude/references/workerd/src/workerd/server/workflows/workflows.js"
+            "fixtures/workerd/workflows.js"
         ),
     )
     .unwrap();
     fs::create_dir(root.join("workerd-d1")).unwrap();
     fs::write(
         root.join("d1.js"),
-        include_str!("../../../.claude/references/workerd/src/workerd/server/d1/d1.js"),
+        include_str!("fixtures/workerd/d1.js"),
     )
     .unwrap();
     fs::create_dir(root.join("workerd-kv")).unwrap();
     fs::write(
         root.join("kv.js"),
-        include_str!("../../../.claude/references/workerd/src/workerd/server/kv/kv.js"),
+        include_str!("fixtures/workerd/kv.js"),
     )
     .unwrap();
     fs::write(

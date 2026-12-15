@@ -137,7 +137,7 @@ check workerd-activation-only pull_request 'tests/workerd_activation.rs' '' \
 
 # Changes to the producer, test harness, build inputs, or runtime package select
 # the full shard; the full selection must actually contain the App API test.
-for dependency in src/workerd/config.rs tests/harness/daemon.rs tests/fixtures/container-rules.json build.rs Cargo.lock nix/workerd.nix devenv.nix; do
+for dependency in src/workerd/config.rs tests/harness/daemon.rs build.rs Cargo.lock nix/workerd.nix devenv.nix; do
   check "workerd dependency: $dependency" pull_request "$dependency" '' \
     "$full" "$full" "$full" "$full" "$full" "$full"
 done
