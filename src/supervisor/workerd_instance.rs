@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -19,6 +19,10 @@ use crate::workerd::launcher::{CredentialsFile, Instance, ready};
 const READY_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an Instance's cgroup CPU time is sampled.
 const CPU_INTERVAL: Duration = Duration::from_secs(5);
+/// How long after an Instance dies without handing off its objects no other
+/// can claim them: workerd's 20 s ownership lease, and the 4 s of clock skew
+/// it allows for.
+const OWNERSHIP_LEASE: Duration = Duration::from_secs(24);
 
 /// What organismd's own samplers last saw of an Instance.
 #[derive(Default)]
@@ -43,9 +47,14 @@ pub(super) struct WorkerdInstance {
     backoff: Mutex<Option<(Instant, Duration)>>,
     sandboxed: bool,
     stop: CancellationToken,
+    /// Cancelled once a published Instance has failed its readiness probe
+    /// for the Supervisor's `unready_restart`: it is killed, not drained.
+    unready: CancellationToken,
     pub(super) retired: CancellationToken,
     published: Arc<AtomicBool>,
     handoff: Arc<AtomicBool>,
+    /// When the leases an earlier Instance of the App died holding lapse.
+    inherited_leases: OnceLock<Instant>,
     exit: watch::Receiver<Option<InstanceExit>>,
     cgroup: Option<PathBuf>,
     pub(super) ceiling_mb: u64,
@@ -55,7 +64,10 @@ pub(super) struct WorkerdInstance {
 }
 
 struct InstanceExit {
+    at: Instant,
     status: Result<ExitStatus, String>,
+    /// Whether the process is known to be gone, however it ended.
+    reaped: bool,
     reason: Option<&'static str>,
     cgroup: Option<CgroupStats>,
 }
@@ -85,9 +97,11 @@ impl Supervisor {
             backoff: Mutex::new(None),
             sandboxed: self.sandbox.is_some(),
             stop: CancellationToken::new(),
+            unready: CancellationToken::new(),
             retired: CancellationToken::new(),
             published: Arc::default(),
             handoff: Arc::default(),
+            inherited_leases: OnceLock::new(),
             exit,
             cgroup: instance.cgroup().map(|group| group.path().to_path_buf()),
             ceiling_mb,
@@ -101,20 +115,34 @@ impl Supervisor {
             instance.cluster_addr(),
             handle.cgroup.clone(),
             handle.exit.clone(),
+            (self.unready_restart, handle.unready.clone()),
         ));
         let pid = handle.pid;
         let stop = handle.stop.clone();
+        let unready = handle.unready.clone();
+        let unready_after = self.unready_restart;
         let published = handle.published.clone();
         let handoff = handle.handoff.clone();
         let fence = self.bucket.fence().clone();
         let closing = self.cleanup_stop.clone();
         let supervisor = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut hung = false;
             let status = tokio::select! {
                 biased;
                 _ = fence.cancelled() => None,
                 _ = closing.cancelled() => None,
                 _ = stop.cancelled() => None,
+                // A hung Instance (a Worker's endless loop: workerd enforces
+                // no CPU limit) can't drain, so don't wait for SIGTERM.
+                _ = unready.cancelled() => {
+                    hung = true;
+                    eprintln!(
+                        "organismd: workerd Instance {pid} failed its readiness probe for {}s; killing it",
+                        unready_after.as_secs()
+                    );
+                    Some(instance.kill_for_supervision().await)
+                }
                 status = instance.wait() => Some(status),
             };
             let status = match status {
@@ -129,15 +157,18 @@ impl Supervisor {
             };
             // A failed graceful handoff can also be an OOM. Sample before
             // dropping the leaf without treating its exit as a clean drain.
-            let reason = instance.exit_reason();
+            let reason = instance.exit_reason().or(hung.then_some("unready"));
             let cgroup = instance
                 .cgroup()
                 .map(|group| CgroupStats::read(group.path()));
             if let Some(reason) = reason {
                 eprintln!("organismd: workerd Instance {pid} exited (reason: {reason})");
             }
+            let reaped = instance.reaped();
             drop(instance);
             exited.send_replace(Some(InstanceExit {
+                at: Instant::now(),
+                reaped,
                 status: status.map_err(|error| format!("{error:#}")),
                 reason,
                 cgroup,
@@ -197,15 +228,40 @@ impl WorkerdInstance {
         self.exited().await;
     }
 
-    /// Migrations need a successful handoff, not just a reaped predecessor.
-    pub(super) async fn finish_handoff(&self) -> anyhow::Result<()> {
+    /// Stops the Instance and answers when migrations may write to its
+    /// databases: at once (`None`) after a clean handoff, or once the leases
+    /// it died holding lapse. A killed Instance loses no acknowledged write:
+    /// workerd acknowledges one only when the bucket has it, and the next
+    /// owner's epoch fences whatever arrives late (ADR 0030). Fails unless
+    /// the process is known to be gone.
+    pub(super) async fn finish_handoff(&self) -> anyhow::Result<Option<Instant>> {
         self.stop().await;
-        match self.exit.borrow().as_ref().map(|exit| &exit.status) {
-            Some(Ok(status)) if status.success() => Ok(()),
-            Some(Err(error)) => Err(anyhow!("{error}")),
-            Some(Ok(status)) => Err(anyhow!("workerd exited with {status}")),
-            None => Err(anyhow!("workerd handoff was not acknowledged")),
+        match self.exit.borrow().as_ref() {
+            Some(exit) if exit.reaped => {}
+            Some(InstanceExit {
+                status: Err(error), ..
+            }) => return Err(anyhow!("{error}")),
+            _ => return Err(anyhow!("workerd's exit was not confirmed")),
         }
+        Ok(self.leases_lapse())
+    }
+
+    /// Takes over the wait for the leases `previous`, which this Instance
+    /// replaces, died holding.
+    pub(super) fn inherit_leases(&self, previous: &WorkerdInstance) {
+        if let Some(lapse) = previous.leases_lapse() {
+            let _ = self.inherited_leases.set(lapse);
+        }
+    }
+
+    /// When the leases this Instance, or one before it, died holding lapse.
+    fn leases_lapse(&self) -> Option<Instant> {
+        let exit = self.exit.borrow();
+        let own = exit
+            .as_ref()
+            .filter(|exit| !matches!(&exit.status, Ok(status) if status.success()))
+            .map(|exit| exit.at + OWNERSHIP_LEASE);
+        own.max(self.inherited_leases.get().copied())
     }
 
     pub(super) async fn exited(&self) {
@@ -295,6 +351,8 @@ impl WorkerdInstance {
 
 /// Probes the Instance's `GET /ready` every second and its cgroup CPU time
 /// every five, until it exits. A change in readiness wakes the status feed.
+/// A published Instance that fails every probe for `unready_after` is
+/// hung: cancel `unready` so its owner kills it and supervision restarts it.
 async fn sample(
     supervisor: std::sync::Weak<Supervisor>,
     sampled: Arc<Sampled>,
@@ -302,7 +360,9 @@ async fn sample(
     cluster: SocketAddr,
     cgroup: Option<PathBuf>,
     mut exit: watch::Receiver<Option<InstanceExit>>,
+    (unready_after, unready): (Duration, CancellationToken),
 ) {
+    let mut unready_since = None;
     let mut ready_tick = tokio::time::interval(READY_INTERVAL);
     ready_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut cpu_tick =
@@ -321,6 +381,9 @@ async fn sample(
                     Ok(Ok(true))
                 );
                 let before = sampled.ready.swap(now, Ordering::AcqRel);
+                if hung(&mut unready_since, now, published.load(Ordering::Acquire), unready_after) {
+                    unready.cancel();
+                }
                 let first = !sampled.probed.swap(true, Ordering::AcqRel);
                 if (first || before != now) && published.load(Ordering::Acquire)
                     && let Some(supervisor) = supervisor.upgrade()
@@ -345,6 +408,17 @@ async fn sample(
             }
         }
     }
+}
+
+/// Whether an Instance unready since `since` has been unready too long.
+/// Only a published Instance counts: a candidate's readiness has its own
+/// deadline, `rollTimeoutSeconds`.
+fn hung(since: &mut Option<Instant>, ready: bool, published: bool, after: Duration) -> bool {
+    if ready || !published {
+        *since = None;
+        return false;
+    }
+    since.get_or_insert_with(Instant::now).elapsed() >= after
 }
 
 impl Drop for WorkerdInstance {
@@ -372,9 +446,11 @@ mod tests {
             backoff: Mutex::new(None),
             sandboxed: false,
             stop: CancellationToken::new(),
+            unready: CancellationToken::new(),
             retired: CancellationToken::new(),
             published: Arc::new(AtomicBool::new(false)),
             handoff: Arc::new(AtomicBool::new(false)),
+            inherited_leases: OnceLock::new(),
             exit,
             cgroup: None,
             ceiling_mb: 0,
@@ -390,7 +466,9 @@ mod tests {
 
     fn gone() -> InstanceExit {
         InstanceExit {
+            at: Instant::now(),
             status: Err("gone".into()),
+            reaped: true,
             reason: None,
             cgroup: None,
         }
@@ -432,6 +510,49 @@ mod tests {
             InstanceHealth::Backoff
         );
         assert_eq!(instance.view("shop", 0).health, InstanceHealth::Backoff);
+    }
+
+    #[test]
+    fn only_a_published_instance_unready_for_the_whole_window_is_hung() {
+        let after = Duration::from_millis(50);
+        let mut since = None;
+        assert!(!hung(&mut since, false, false, after), "a candidate");
+        assert_eq!(since, None);
+        assert!(!hung(&mut since, false, true, after), "just went unready");
+        std::thread::sleep(after);
+        assert!(!hung(&mut since, true, true, after), "answered again");
+        assert_eq!(since, None);
+        assert!(!hung(&mut since, false, true, after));
+        std::thread::sleep(after);
+        assert!(hung(&mut since, false, true, after));
+    }
+
+    #[tokio::test]
+    async fn migrations_wait_out_the_leases_a_dead_instance_held() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let (exit, receiver) = watch::channel(None);
+        let instance = instance(receiver);
+        let clean = |raw| InstanceExit {
+            status: Ok(ExitStatus::from_raw(raw)),
+            ..gone()
+        };
+
+        exit.send_replace(Some(clean(0)));
+        assert_eq!(instance.finish_handoff().await.unwrap(), None);
+        // One that never handed off, replaced before its leases lapsed.
+        let earlier = Instant::now() + Duration::from_secs(5);
+        instance.inherited_leases.set(earlier).unwrap();
+        assert_eq!(instance.finish_handoff().await.unwrap(), Some(earlier));
+
+        exit.send_replace(Some(clean(libc::SIGKILL)));
+        let lapse = instance.finish_handoff().await.unwrap().unwrap();
+        assert!(lapse > earlier && lapse <= Instant::now() + OWNERSHIP_LEASE);
+
+        exit.send_replace(Some(InstanceExit {
+            reaped: false,
+            ..gone()
+        }));
+        assert!(instance.finish_handoff().await.is_err());
     }
 
     /// `view` must not read the exit watch again while it holds a guard: a

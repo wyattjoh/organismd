@@ -158,6 +158,107 @@ fn a_restore_removes_what_other_generations_left() {
     }
 }
 
+/// A Worker that answers `ok`, except `/spin`, which never returns: workerd
+/// enforces no CPU limit, so the loop holds its only thread for good.
+fn spinner() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"export default { fetch(request) {
+  if (new URL(request.url).pathname === "/spin") for (;;) {}
+  return new Response("ok");
+} };"#,
+        },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+/// Leaves the App `spinner`'s Instance at `port` in an endless loop, giving up
+/// on the request that started it.
+fn hang(port: u64) {
+    let spin = try_http_get(
+        &format!("127.0.0.1:{port}"),
+        "instance.test",
+        "/spin",
+        Some(Duration::from_secs(1)),
+    );
+    assert!(spin.is_err(), "{spin:?}");
+}
+
+#[test]
+fn a_hung_app_takes_a_settings_change_and_a_deploy() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("spinner");
+    daemon.commit_artifact("spinner", spinner());
+    let app = get(&daemon, "spinner");
+    let version = app["version"].clone();
+    let first = pids(&app)[0];
+    hang(app["port"].as_u64().unwrap());
+
+    // What the docs give an operator to restart one App by hand: it keeps
+    // its Version.
+    let rolled = update(&daemon, "spinner", json!({ "memoryMb": 192 }));
+    assert!(!process_alive(first as u32));
+    assert_eq!(rolled["version"], version, "{rolled}");
+    let port = rolled["port"].as_u64().unwrap();
+    assert_eq!(instance_get(port, "/"), Some((200, "ok".into())));
+
+    hang(port);
+    daemon.commit_artifact("spinner", counter());
+    let app = get(&daemon, "spinner");
+    assert_ne!(app["version"], version, "{app}");
+    assert_eq!(count(&daemon, app["port"].as_u64().unwrap()), 1);
+}
+
+#[test]
+fn an_instance_that_stops_answering_is_killed_and_restarted() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            unready_restart_seconds: Some(3),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("spinner");
+    daemon.commit_artifact("spinner", spinner());
+    let app = get(&daemon, "spinner");
+    let pid = pids(&app)[0];
+    let port = app["port"].as_u64().unwrap();
+    assert_eq!(instance_get(port, "/"), Some((200, "ok".into())));
+
+    hang(port);
+    let hung = Instant::now();
+    let killed = wait_until("the hung Instance's kill", INSTANCE_TIMEOUT, || {
+        let instance = get(&daemon, "spinner")["instances"][0].clone();
+        (instance["running"] == false).then_some(instance)
+    });
+    assert!(
+        hung.elapsed() >= Duration::from_secs(2),
+        "killed too soon: {killed}"
+    );
+    assert_eq!(killed["exitReason"], "unready", "{killed}");
+    assert!(!process_alive(pid as u32));
+    assert!(
+        daemon.logs().contains("failed its readiness probe for 3s"),
+        "{}",
+        daemon.logs()
+    );
+
+    // After SIGKILL the replacement can also have to outlive the old
+    // cluster lease before it passes readiness.
+    let replacement = wait_until("the replacement Instance", Duration::from_secs(60), || {
+        let instance = get(&daemon, "spinner")["instances"][0].clone();
+        (instance["pid"].as_u64() != Some(pid) && instance["ready"] == true).then_some(instance)
+    });
+    assert_eq!(replacement["restarts"], 1, "{replacement}");
+    let port = get(&daemon, "spinner")["port"].as_u64().unwrap();
+    assert_eq!(instance_get(port, "/"), Some((200, "ok".into())));
+}
+
 /// The status and body of `GET <path>` on the Instance listening on `port`,
 /// or `None` when nothing answers there.
 fn instance_get(port: u64, path: &str) -> Option<(u16, String)> {

@@ -96,6 +96,7 @@ pub struct Supervisor {
     native_api: Option<(SocketAddr, Vec<String>)>,
     /// How long a Roll waits for the App's new Instance to serve.
     roll_timeout: Duration,
+    unready_restart: Duration,
     d1_migration_timeout: Duration,
     operator_max_body_bytes: usize,
     max_request_body_bytes: u64,
@@ -392,6 +393,7 @@ impl Supervisor {
             reserved: Vec::new(),
             native_api: None,
             roll_timeout: Duration::from_secs(120),
+            unready_restart: Duration::from_secs(30),
             d1_migration_timeout: Duration::from_secs(
                 crate::config::D1Config::default().migration_timeout_seconds,
             ),
@@ -464,6 +466,13 @@ impl Supervisor {
     /// Gives a Roll's new Instance `timeout` to serve.
     pub fn with_roll_timeout(mut self, timeout: Duration) -> Self {
         self.roll_timeout = timeout;
+        self
+    }
+
+    /// Kills and restarts a published Instance that fails its readiness
+    /// probe for `after`.
+    pub fn with_unready_restart(mut self, after: Duration) -> Self {
+        self.unready_restart = after;
         self
     }
 

@@ -50,6 +50,8 @@ pub struct DaemonConfig {
     pub env: Vec<(String, String)>,
     /// `rollTimeoutSeconds`; unset keeps organismd's default.
     pub roll_timeout_seconds: Option<u64>,
+    /// `unreadyRestartSeconds`; unset keeps organismd's default.
+    pub unready_restart_seconds: Option<u64>,
     /// `limits.maxRequestBodyBytes`; unset leaves the workerd router's default.
     pub router_body_limit: Option<u64>,
     /// `operator.maxBodyBytes`; unset keeps the Operator default.
@@ -96,6 +98,7 @@ impl Default for DaemonConfig {
             secrets_identity_credential: false,
             env: Vec::new(),
             roll_timeout_seconds: None,
+            unready_restart_seconds: None,
             router_body_limit: None,
             operator_body_limit: None,
             port_range: None,
@@ -265,6 +268,9 @@ impl Harness {
         }
         if let Some(timeout) = config.roll_timeout_seconds {
             body["rollTimeoutSeconds"] = json!(timeout);
+        }
+        if let Some(seconds) = config.unready_restart_seconds {
+            body["unreadyRestartSeconds"] = json!(seconds);
         }
         if let Some(bytes) = config.router_body_limit {
             body["limits"]["maxRequestBodyBytes"] = json!(bytes);

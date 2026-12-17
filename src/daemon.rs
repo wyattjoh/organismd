@@ -243,6 +243,7 @@ async fn serve(
         .with_native_api(api_address, config.sandbox.api_apps.clone())
         .with_sandbox(sandbox, sandbox_view)
         .with_roll_timeout(Duration::from_secs(config.roll_timeout_seconds))
+        .with_unready_restart(Duration::from_secs(config.unready_restart_seconds))
         .with_operator(
             Duration::from_secs(config.d1.migration_timeout_seconds),
             config.operator.max_body_bytes,

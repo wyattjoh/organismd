@@ -144,7 +144,10 @@ impl Supervisor {
                 "organismd: App {name} stays on organismd's own storage credentials: {error:#}"
             );
         }
-        match self.start_committed_workerd(name, created, restarts).await {
+        match self
+            .start_committed_workerd(name, created, restarts, previous)
+            .await
+        {
             Ok(instance) => Some(instance),
             Err(error) => {
                 let message = error.message();
@@ -168,6 +171,7 @@ impl Supervisor {
         name: &str,
         created: u64,
         restarts: u32,
+        previous: Option<&WorkerdInstance>,
     ) -> Result<Arc<WorkerdInstance>, Error> {
         let (fallback, tracked) = self.live_entry(name, |entry| {
             self.refuse_while_closing()?;
@@ -215,6 +219,9 @@ impl Supervisor {
             restarts,
             tracked.clone(),
         ));
+        if let Some(previous) = previous {
+            instance.inherit_leases(previous);
+        }
         let record = Record {
             port: candidate.port,
             version: Some(candidate.version),

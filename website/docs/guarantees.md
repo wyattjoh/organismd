@@ -53,7 +53,7 @@ Each app has one instance on one host. Organism does not run a second copy or mo
 | [Stop-first deploy](/docs/deploys#deploys-that-stop-the-app-first), such as one with D1 migration files | The app is unavailable for a short time |
 | Failed deploy | The old version serves. If it had been stopped first, it is started again |
 | One app crashes | It restarts after 1 second, or later if it keeps crashing. Its Durable Objects can be unavailable for up to 20 seconds. Other apps continue |
-| An app hangs without exiting | It is reported as not ready. It is not restarted |
+| An app hangs without exiting | After 30 seconds without a passing health check it is [killed and restarted](/docs/resources#cpu), as after a crash |
 | The daemon stops or crashes on Linux | All apps stop, until the daemon runs again |
 | The host is lost | All apps stop, until you start a daemon on another host |
 | The bucket is unreachable for longer than several seconds | Apps stop. They need the bucket back and a running daemon |

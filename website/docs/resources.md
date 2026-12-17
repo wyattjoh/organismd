@@ -57,7 +57,13 @@ There is no warning as an app approaches its limit. Watch `MEMORY` against `CEIL
 
 An app runs its JavaScript on one thread, so a busy app uses roughly one core. A long computation in one worker delays the others in the same app, so put heavy work in its own app.
 
-There is no per-request CPU limit. A worker in an endless loop keeps going until you deploy a fix or delete the app.
+There is no per-request CPU limit, and the `cpuMs` limit of a dynamically loaded worker has no effect. A worker in an endless loop blocks the whole app, so the daemon restarts an app that stops answering:
+
+1. The daemon checks every app once a second. If a serving app fails every check for `unreadyRestartSeconds`, 30 by default, the daemon kills it. Requests in flight fail.
+2. It logs `workerd Instance <pid> failed its readiness probe for 30s; killing it`.
+3. It starts the app again after 1 second, or later if the app keeps hanging, as after running out of memory.
+
+An app that is starting, being deployed or running D1 migrations is not affected. An app that is only busy, with a long computation or D1 query, looks the same as one that hangs. If yours can block for that long, raise [`unreadyRestartSeconds`](/docs/configuration#resources), which applies to every app.
 
 ## Request size
 

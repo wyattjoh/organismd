@@ -9,6 +9,7 @@ The celld implementation below is historical. Workerd applies migrations through
 _Amended 2026-12-14 for workerd (amended by [ADR 0027](0027-commit-rolls-the-app-config.md)):_
 
 - Migrations run after the old Instance has handed off to the new one, through the `__organism-operator` service on the Operator socket, not through any `celld d1` command.
+- An old Instance that died without handing off doesn't fail the Commit: its migrations wait until the leases it held lapse ([ADR 0030](0030-restart-unready-instances.md)).
 - Each migration file runs as one D1 query array (the file's SQL plus its tracking INSERT) in the unchanged `d1_migrations` table.
 - Each run is bounded by `d1.migrationTimeoutSeconds` (default 120), replacing `celld.deployTimeoutSeconds`.
 - A failure Rolls the App back to the previous Commit. The first-Commit rule (keep the Version, record `migrationError`) is unchanged.

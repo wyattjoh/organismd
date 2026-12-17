@@ -38,7 +38,7 @@ If you run your own proxy in front of an app, it must follow the app's [current 
 
 In these cases nothing serves for a short time:
 
-- **The app has D1 migration files.** This happens on every commit of such an app, even if all the files were applied earlier. All pending SQL must finish within `d1.migrationTimeoutSeconds`, 120 by default.
+- **The app has D1 migration files.** This happens on every commit of such an app, even if all the files were applied earlier. All pending SQL must finish within `d1.migrationTimeoutSeconds`, 120 by default. If the old instance hangs or has just crashed, the deploy first waits up to about 35 seconds until its databases are free.
 - **A Durable Object class is renamed or moved to another worker.**
 - **One commit both adds and removes worker names.**
 

@@ -18,7 +18,7 @@ Until then, record what you need yourself:
 journalctl -u organism -f
 ```
 
-This shows app restarts, out-of-memory kills, Tailscale changes, and the output of `tailscaled`, `pingap` and `cloudflared`. Pingap's access log covers public traffic only.
+This shows app restarts, out-of-memory kills, kills of apps that stopped answering, Tailscale changes, and the output of `tailscaled`, `pingap` and `cloudflared`. Pingap's access log covers public traffic only.
 
 If a new version fails to start, the deploy's error includes what workerd printed. For an app with secrets, Organism leaves that text out in case it repeats one.
 
@@ -58,7 +58,7 @@ Errors follow the tables. `organismctl app show shop` prints one app in detail, 
 | --- | --- |
 | `starting` | Running, not checked yet. |
 | `ready` | The last check passed. |
-| `not ready` | Running, but the last check failed. It is not restarted. |
+| `not ready` | Running, but the last check failed. After 30 seconds of failures it is [killed and restarted](/docs/resources#cpu). |
 | `restarting in ...` | It exited and will start again. |
 | `exited` | It stopped and no restart is pending. |
 

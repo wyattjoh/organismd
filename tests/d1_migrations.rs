@@ -5,7 +5,7 @@
 
 mod harness;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness::{
     Daemon, DaemonConfig, Harness, http_get, process_peak_memory, try_http_get, wait_until,
@@ -421,36 +421,105 @@ fn a_first_commit_migration_failure_keeps_the_version_and_reports_it() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("MIGRATION ERROR"));
 }
 
+/// Runs `sql` on the shop's database through the Operator.
+fn query(daemon: &Daemon, sql: &str) {
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/shop/d1/shop-db/query",
+        Some(json!({ "sql": sql })),
+    );
+    assert_eq!(status, 200, "{sql}: {body}\n{}", daemon.logs());
+}
+
 #[test]
-fn a_failed_handoff_refuses_migrations_and_restores_the_acknowledged_commit() {
+fn a_deploy_onto_a_hung_app_migrates_and_keeps_acknowledged_writes() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = harness.daemon(&bucket);
     daemon.create_app("shop");
     let databases = [("DB", "shop-db", None)];
     let good = daemon.stage(d1_worker("v1", &databases, &[]));
-    let failing = daemon.stage(d1_worker("v2", &databases, &[CREATE_ITEMS]));
+    let next = daemon.stage(d1_worker("v2", &databases, &[CREATE_ITEMS]));
     committed(&daemon, &[(&good, "shop")]);
+    query(&daemon, "CREATE TABLE kept (n INTEGER)");
+    query(&daemon, "INSERT INTO kept VALUES (7)");
 
-    // A stopped process cannot complete its SIGTERM handoff. The bounded
-    // drain kills it; reaping alone must not authorize the candidate's SQL.
+    // A stopped process can't answer SIGTERM, as one in an endless loop
+    // can't: the bounded drain kills it, and the migrations wait until the
+    // leases it held lapse.
     let pid = app(&daemon)["instances"][0]["pid"].as_u64().unwrap() as u32;
     harness::signal(pid, libc::SIGSTOP);
-    let (status, body) = commit(&daemon, &[(&failing, "shop")]);
-    assert_eq!(status, 500, "{body}");
+    committed(&daemon, &[(&next, "shop")]);
+    assert!(!harness::process_alive(pid));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "v2".to_string()));
+    assert_eq!(json_at(&daemon, "/rows?table=kept"), json!([7]));
+    assert_eq!(json_at(&daemon, "/rows?table=items"), json!([1]));
+}
+
+#[test]
+fn a_deploy_just_after_a_hung_instance_restarted_migrates() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            unready_restart_seconds: Some(3),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let databases = [("DB", "shop-db", None)];
+    let good = daemon.stage(d1_worker("v1", &databases, &[]));
+    let next = daemon.stage(d1_worker("v2", &databases, &[CREATE_ITEMS]));
+    committed(&daemon, &[(&good, "shop")]);
+    query(&daemon, "CREATE TABLE kept (n INTEGER)");
+    query(&daemon, "INSERT INTO kept VALUES (7)");
+
+    let pid = app(&daemon)["instances"][0]["pid"].as_u64().unwrap();
+    harness::signal(pid as u32, libc::SIGSTOP);
+    wait_until("the replacement", Duration::from_secs(30), || {
+        let instance = app(&daemon)["instances"][0].clone();
+        (instance["pid"].as_u64() != Some(pid) && instance["ready"] == true).then_some(())
+    });
+    // The replacement drains cleanly, but the killed Instance still holds
+    // the database's lease.
+    committed(&daemon, &[(&next, "shop")]);
+    assert_eq!(json_at(&daemon, "/rows?table=kept"), json!([7]));
+    assert_eq!(json_at(&daemon, "/rows?table=items"), json!([1]));
+}
+
+#[test]
+fn a_long_migration_is_not_taken_for_a_hung_instance() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            unready_restart_seconds: Some(1),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let databases = [("DB", "shop-db", None)];
+    let good = daemon.stage(d1_worker("v1", &databases, &[]));
+    committed(&daemon, &[(&good, "shop")]);
+
+    // Holds the candidate's only thread for several seconds.
+    let long = (
+        "migrations/0001_long.sql",
+        "CREATE TABLE counted (n INTEGER); INSERT INTO counted WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 40000000) SELECT count(*) FROM c;",
+    );
+    let next = daemon.stage(d1_worker("v2", &databases, &[long]));
+    let started = Instant::now();
+    committed(&daemon, &[(&next, "shop")]);
     assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("failed to hand off"),
-        "{body}"
+        started.elapsed() > Duration::from_secs(3),
+        "too quick to tell"
     );
-    assert_eq!(app(&daemon)["workers"][0]["artifact"], good.as_str());
-    assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
-    assert_eq!(
-        daemon.request("GET", "/apps/shop/d1/shop-db/migrations", None),
-        (200, json!([]))
-    );
+    assert_eq!(json_at(&daemon, "/rows?table=counted"), json!([40000000]));
+    let logs = daemon.logs();
+    assert!(!logs.contains("failed its readiness probe"), "{logs}");
+    assert_eq!(app(&daemon)["instances"][0]["restarts"], 0);
 }
 
 #[test]

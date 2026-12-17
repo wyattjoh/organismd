@@ -50,6 +50,8 @@ organismctl app delete shop [--yes]
 | `--env KEY=VALUE` | Replace all stored entries. Repeat it for every entry to keep. |
 | `--clear-env` | Remove all entries. Cannot be combined with `--env`. |
 
+**To restart an app**, set its memory limit to a different value. That starts a new process with the same version, even if the old one hangs. Set it back afterwards if you like, which restarts the app once more. Changing only `--env` does not restart it.
+
 `--env` sets metadata that your code cannot read. Set worker variables in your stack. If the command times out, the daemon carries on; check with `app show`.
 
 **`rotate-storage-credentials`** gives the app a new bucket key and revokes the old one, without a restart. It is refused when `storageCredentials.mode` is `shared`.

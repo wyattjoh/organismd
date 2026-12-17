@@ -523,6 +523,12 @@ impl Instance {
         self.kill_and_reap().await.map(|(status, _)| status)
     }
 
+    /// Whether workerd is known to be gone, whatever its exit status, so it
+    /// writes nothing more.
+    pub(crate) fn reaped(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     async fn kill_and_reap(&mut self) -> anyhow::Result<(ExitStatus, Vec<u8>)> {
         self.kill_tree();
         if self.child.try_wait()?.is_none() {

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::candidate::CandidateClasses;
 use super::d1;
@@ -136,7 +136,9 @@ impl Supervisor {
         // (`change_shared`), so let go of these references.
         drop(loaded);
         let same_block = old.as_ref().is_some_and(|instance| instance.running());
-        let needs_handoff = same_block && !migrations.is_empty();
+        // One that already died may still hold its databases' leases.
+        let needs_handoff = old.is_some() && !migrations.is_empty();
+        let mut leases_lapse = None;
         self.reserve_exposure(name, &commit)?;
         let candidate_generation = next.generation;
         let mut acknowledged = false;
@@ -170,7 +172,7 @@ impl Supervisor {
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
                     if stop_first && let Some(old) = &old {
-                        retire_predecessor(old, needs_handoff).await?;
+                        leases_lapse = retire_predecessor(old, needs_handoff).await?;
                         claimed().await?;
                         self.live_entry(name, |_| self.refuse_while_closing())??;
                     }
@@ -216,11 +218,17 @@ impl Supervisor {
                     // The candidate is ready but private. Keep the old record
                     // authoritative and finish handoff before applying SQL.
                     if !stop_first && let Some(old) = &old {
-                        retire_predecessor(old, needs_handoff).await?;
+                        leases_lapse = retire_predecessor(old, needs_handoff).await?;
                     }
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
                     instance.require_handoff();
+                    let migrated = async {
+                        if let Some(lapse) = leases_lapse {
+                            wait_for_leases(name, lapse).await;
+                        }
+                        d1::apply(&instance.operator_path, &migrations, self.d1_migration_timeout).await
+                    };
                     let failure = authority.fence("D1 migrations ran", async {
                         tokio::select! {
                             biased;
@@ -228,7 +236,7 @@ impl Supervisor {
                             _ = self.cleanup_stop.cancelled() => Err(Error::Conflict("organismd is stopping".into())),
                             _ = deleting.wait_for(|deleting| *deleting) => Err(Error::Conflict(format!("App {name} is being deleted"))),
                             _ = instance.exited() => Err(Error::Conflict(format!("App {name}'s workerd candidate exited during D1 migrations"))),
-                            migrated = d1::apply(&instance.operator_path, &migrations, self.d1_migration_timeout) => Ok(migrated.err().map(|error| format!("{error:#}"))),
+                            migrated = migrated => Ok(migrated.err().map(|error| format!("{error:#}"))),
                         }
                     }).await?;
                     if let Some(failure) = failure {
@@ -299,6 +307,7 @@ impl Supervisor {
                     self.await_workerd_ingress(name, old.port).await;
                 }
                 old.stop().await;
+                instance.inherit_leases(old);
             }
             // Only the acknowledged generation may restart from here on.
             if fallback.deployed.is_some() {
@@ -308,7 +317,7 @@ impl Supervisor {
             if !installed {
                 instance.stop().await;
                 if let Some(failure) = &failed_migrations {
-                    let restored = self.start_committed_workerd(name, created, 0).await;
+                    let restored = self.start_committed_workerd(name, created, 0, old.as_deref()).await;
                     self.supervise_workerd(name.to_owned(), created, restored.ok());
                     return Err(Error::Internal(anyhow::anyhow!("{failure}")));
                 }
@@ -342,7 +351,9 @@ impl Supervisor {
             if restart {
                 // A refused candidate after stop-first must restore the last
                 // acknowledged Commit, not run its operations a second time.
-                let restored = self.start_committed_workerd(name, created, 0).await;
+                let restored = self
+                    .start_committed_workerd(name, created, 0, old.as_deref())
+                    .await;
                 let recovered = restored.is_ok();
                 self.supervise_workerd(name.to_owned(), created, restored.ok());
                 if let Some(failure) = &failed_migrations {
@@ -428,18 +439,38 @@ fn ceiling_unchanged(
     Ok(())
 }
 
-async fn retire_predecessor(old: &WorkerdInstance, needs_handoff: bool) -> Result<(), Error> {
+/// Stops the old Instance; before migrations, answers when the leases it
+/// died holding lapse, if it did not hand its databases off.
+async fn retire_predecessor(
+    old: &WorkerdInstance,
+    needs_handoff: bool,
+) -> Result<Option<Instant>, Error> {
     use anyhow::Context as _;
     old.retired.cancel();
     if needs_handoff {
         old.finish_handoff()
             .await
-            .context("old Instance failed to hand off before D1 migrations")
+            .context(
+                "the old Instance could not be confirmed stopped, so no D1 migration ran; deploy again",
+            )
             .map_err(Error::Internal)
     } else {
         old.stop().await;
-        Ok(())
+        Ok(None)
     }
+}
+
+/// workerd refuses a database whose dead owner's lease still holds.
+async fn wait_for_leases(name: &str, lapse: Instant) {
+    let left = lapse.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return;
+    }
+    eprintln!(
+        "organismd: App {name}'s old Instance died without handing off its databases; waiting {}s for its leases to lapse before the D1 migrations",
+        left.as_secs() + 1
+    );
+    tokio::time::sleep(left).await;
 }
 
 fn inputs<'a>(

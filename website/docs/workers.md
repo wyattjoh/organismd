@@ -62,7 +62,7 @@ Every deploy replaces the process. Long downloads, streaming responses and WebSo
 
 The [memory limit](/docs/resources) covers the whole app, and an app that exceeds it is killed and restarted. Set it on any member with `organism: { memoryMb: 256 }`.
 
-There is no CPU limit, so a busy loop in one worker blocks every worker in the app. A request that declares a body over 1 GiB receives status 413. A body that does not declare its length is cut off at that size, and [forwarding one needs care](/docs/resources#request-size). The operator can lower the limit with `limits.maxRequestBodyBytes`.
+There is no CPU limit, so a busy loop in one worker blocks every worker in the app, until the daemon [restarts it](/docs/resources#cpu). A request that declares a body over 1 GiB receives status 413. A body that does not declare its length is cut off at that size, and [forwarding one needs care](/docs/resources#request-size). The operator can lower the limit with `limits.maxRequestBodyBytes`.
 
 ## Compatibility dates and Node.js
 

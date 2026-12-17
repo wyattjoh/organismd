@@ -40,6 +40,10 @@ pub struct Config {
     /// Seconds allowed for a replacement Instance to become ready.
     #[serde(default = "default_roll_timeout_seconds")]
     pub roll_timeout_seconds: u64,
+    /// Seconds a published Instance may fail its readiness probe before
+    /// organismd kills it and restarts it with the crash backoff.
+    #[serde(default = "default_unready_restart_seconds")]
+    pub unready_restart_seconds: u64,
     #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(default)]
@@ -667,6 +671,9 @@ impl Config {
         if self.roll_timeout_seconds == 0 {
             bail!("rollTimeoutSeconds: must be greater than 0");
         }
+        if self.unready_restart_seconds == 0 {
+            bail!("unreadyRestartSeconds: must be greater than 0");
+        }
         if self.d1.migration_timeout_seconds == 0 {
             bail!("d1.migrationTimeoutSeconds: must be greater than 0");
         }
@@ -834,6 +841,10 @@ fn default_roll_timeout_seconds() -> u64 {
     120
 }
 
+fn default_unready_restart_seconds() -> u64 {
+    30
+}
+
 fn default_lease_ttl_seconds() -> u64 {
     30
 }
@@ -902,6 +913,7 @@ mod tests {
         assert_eq!(config.bucket, "organism");
         assert_eq!(config.region, "us-east-1");
         assert_eq!(config.roll_timeout_seconds, 120);
+        assert_eq!(config.unready_restart_seconds, 30);
         assert_eq!(config.port_range, PortRange::default());
         assert_eq!(config.limits.mode, LimitsMode::Cgroup);
         assert_eq!(config.limits.max_request_body_bytes, 1 << 30);
@@ -995,6 +1007,22 @@ mod tests {
         let error = Config::parse(&with(0)).unwrap_err();
         assert!(
             error.to_string().starts_with("rollTimeoutSeconds: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn checks_the_unready_restart() {
+        let with = |seconds: u64| {
+            VALID.replace(
+                r#""budget""#,
+                &format!(r#""unreadyRestartSeconds": {seconds}, "budget""#),
+            )
+        };
+        assert_eq!(Config::parse(&with(5)).unwrap().unready_restart_seconds, 5);
+        let error = Config::parse(&with(0)).unwrap_err();
+        assert!(
+            error.to_string().starts_with("unreadyRestartSeconds: "),
             "{error}"
         );
     }

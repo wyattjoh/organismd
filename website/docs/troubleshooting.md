@@ -72,6 +72,12 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 
 **Fix:** correct that file and deploy again. If the message says `its SQL may have run`, inspect the [database](/docs/d1) first.
 
+### `the old Instance could not be confirmed stopped, so no D1 migration ran; deploy again`
+
+**Cause:** the daemon could not tell whether the app's old process had ended, so it did not touch the database.
+
+**Fix:** deploy again.
+
 ### `Unable to get redacted value`
 
 **Cause:** usually two copies of the `effect` package. One copy cannot read secrets made by the other.
@@ -103,6 +109,12 @@ Run `organismctl status` and read the daemon's log, `journalctl -u organism` on 
 **Cause:** the app's process is not answering.
 
 **Fix:** check its health with `organismctl app show <app>`.
+
+### `workerd Instance … failed its readiness probe for …s; killing it`
+
+**Cause:** the app stopped answering, usually because a worker is in an endless loop or a long computation. The daemon [restarts it](/docs/resources#cpu).
+
+**Fix:** correct the worker. If the work is legitimate, raise `unreadyRestartSeconds`.
 
 ## Every app stopped
 
