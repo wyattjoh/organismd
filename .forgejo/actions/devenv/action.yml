@@ -40,7 +40,7 @@ runs:
           /nix
           ~/.nix-profile
           ~/.local/state/nix
-        key: nix-v2-${{ runner.os }}-${{ hashFiles('devenv.lock', 'devenv.yaml', 'devenv.nix', 'nix/**', '.forgejo/actions/devenv/action.yml') }}
+        key: nix-v2-${{ runner.os }}-${{ hashFiles('flake.lock', 'devenv.lock', 'devenv.yaml', 'devenv.nix', 'nix/**', '.forgejo/actions/devenv/action.yml') }}
         restore-keys: nix-v2-${{ runner.os }}-
 
     - name: Export the Nix store cache key
@@ -52,12 +52,14 @@ runs:
         echo "NIX_STORE_CACHE_KEY=$KEY" >> "$GITHUB_ENV"
         echo "NIX_STORE_CACHE_HIT=$HIT" >> "$GITHUB_ENV"
 
+    # Take devenv from the nixpkgs in flake.lock: the newest nixpkgs can carry a
+    # devenv that is not in the binary cache yet, or that does not build.
     - name: Install Nix and devenv
       shell: bash
       run: |
         if [ ! -x "$HOME/.nix-profile/bin/devenv" ]; then
           curl -sSfL https://nixos.org/nix/install | sh -s -- --no-daemon --yes
-          "$HOME/.nix-profile/bin/nix" profile install nixpkgs#devenv
+          "$HOME/.nix-profile/bin/nix" profile install --inputs-from "path:$GITHUB_WORKSPACE" nixpkgs#devenv
         fi
         echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
 
