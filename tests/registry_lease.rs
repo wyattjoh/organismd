@@ -446,7 +446,9 @@ fn partial_prefix_deletion_can_be_retried_after_a_listing_failure() {
     fill_prefix(&bucket, "shop", 1007);
     bucket.put("shop-2/kept", "other App's data");
     // The first page is deleted; the fresh listing for the remainder fails.
-    proxy.refuse_after_matching("list-type=2", 1);
+    // Match shop's Prefix only: organismd also lists its own in the background,
+    // which would use up the one refusal.
+    proxy.refuse_after_matching("prefix=shop%2F", 1);
     let (status, response) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 500, "{response}\n{}", daemon.logs());
     let remaining = bucket.keys("shop");
@@ -604,15 +606,15 @@ fn deleting_app_reports_retry_diagnostics_across_failures_and_restart() {
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
     proxy.reply_after_matching("prefix=shop%2F", 0, "<invalid>");
     assert_eq!(daemon.request("DELETE", "/apps/shop", None).0, 500);
-    assert_eq!(
-        daemon
+    // The log line can arrive after the response does.
+    let reports = wait_until("a changed reason to be logged", INSTANCE_TIMEOUT, || {
+        let reports = daemon
             .logs()
             .matches("could not finish deleting App shop")
-            .count(),
-        4,
-        "a changed reason must be logged: {}",
-        daemon.logs()
-    );
+            .count();
+        (reports >= 4).then_some(reports)
+    });
+    assert_eq!(reports, 4, "{}", daemon.logs());
     proxy.refuse_matching(Some("prefix=shop%2F"));
     let text = daemon.organismctl(&["status"]);
     assert!(text.status.success(), "{text:?}");
