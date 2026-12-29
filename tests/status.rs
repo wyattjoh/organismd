@@ -107,7 +107,7 @@ fn a_ready_app_reports_its_version_and_converged_instances() {
 }
 
 /// Needs a delegated cgroup v2 subtree, so it runs only where an operator
-/// provides one (`ORGANISM_TEST_CGROUP=1`, on strix).
+/// provides one (`ORGANISM_TEST_CGROUP=1`).
 #[test]
 fn an_instance_reports_memory_against_its_ceiling_and_cpu() {
     const TOKEN: &str = "test-status-cgroup-token";

@@ -72,7 +72,7 @@ const singleWorkerConfigs: Record<string, { artifact: string; config: Record<str
       kv_namespaces: [{ binding: "CACHE", id: "blog-render-cache" }],
       triggers: { crons: ["*/15 * * * *"] },
       vars: {
-        SITE_URL: "https://www.wyattjoh.ca",
+        SITE_URL: "https://www.example.com",
         __ORGANISM_JSON_FEATURES: '{"comments":false}',
         [SECRETS]: '["WEBMENTION_TOKEN"]',
       },

@@ -183,7 +183,7 @@ port; the operator's external ingress follows it after each Roll.
 
 ### Live validation
 
-Run October 8, 2026 (UTC) on strix (`trex-neon.ts.net`, tailscaled 1.102.4,
+Run October 8, 2026 (UTC) on a Linux host (`<tailnet>.ts.net`, tailscaled 1.102.4,
 userspace networking) at integration commit 84dafa4, with throwaway Apps
 `live09` and `live09ws` deployed through `packages/alchemy` from a Mac on the
 tailnet. Services were auto-approved.
@@ -194,8 +194,8 @@ tailnet. Services were auto-approved.
 | Roll keeps the App reachable | Pass. Four env-change Rolls (started 04:31:14–04:32:12, each about 1.5 s; ports 21970 → 23498 → 22303 → 24240 → 21689) inside a 120 s load run (04:31:00–04:33:00) at one request per 100 ms: 1190/1190 returned 200, no 503 at the swap. A fifth Roll (04:33:27) during 1.5 s requests: 200/200 returned 200. |
 | WebSocket through Serve ≥ 10 min | Pass. Two sockets to `live09ws`, 04:30:52–04:41:55 (664 s): one echoed a message every 30 s (22/22), the other stayed idle and echoed after 11 min. Both closed normally (1000). |
 | Clean stop finishes in-flight requests | **Fail at the client.** Deleting `live09` at 04:37:26.28 under 1.5 s requests every 100 ms: the Node logged completing all 11 in-flight requests (04:37:26.70–27.71) inside its drain, yet each one timed out at the client after 20 s; the four requests that followed got celld's `503 {"draining":true}`, then every request hung until MagicDNS dropped the name at 04:37:40.8. An earlier delete with a WebSocket open (04:34:31) gave the same 11 lost requests; celld's drain waited 25 s on the WebSocket (`websockets=1`) and the delete took 28.1 s, and the WebSocket client never saw a close. |
-| API Service with bearer auth | Pass. `GET https://organism-api.trex-neon.ts.net/status`: 401 without a token, 401 with a wrong one, 200 with the right one. |
-| Restart keeps node identity and Services | Pass, with the clean-stop loss above. `systemctl restart organism.service` at 04:42:35: node ID `nuXhFDMTTj11CNTRL` and its node key unchanged, no second device, `svc:live09ws` still targets port 23662. Over 180 s at one request per 100 ms, `live09ws` returned 1748 × 200, 5 × 503 (draining), and 30 timeouts (04:42:35.2–39.7, the 10 in flight at the stop among them); the API Service, polled every 500 ms, returned 353 × 200, one 502 and 6 timeouts (04:42:36.4–39.4). |
+| API Service with bearer auth | Pass. `GET https://organism-api.<tailnet>.ts.net/status`: 401 without a token, 401 with a wrong one, 200 with the right one. |
+| Restart keeps node identity and Services | Pass, with the clean-stop loss above. `systemctl restart organism.service` at 04:42:35: node ID `<node-id>` and its node key unchanged, no second device, `svc:live09ws` still targets port 23662. Over 180 s at one request per 100 ms, `live09ws` returned 1748 × 200, 5 × 503 (draining), and 30 timeouts (04:42:35.2–39.7, the 10 in flight at the stop among them); the API Service, polled every 500 ms, returned 353 × 200, one 502 and 6 timeouts (04:42:36.4–39.4). |
 
 Follow-up bug: a deleted App's Node logs `organism: restarting in 1s` after it
 exits, though no Node restarts (checked with `ps`). The supervisor should not

@@ -2,7 +2,7 @@
 
 **Owner:** the organismd maintainers.
 
-**Exit condition:** strix has cut over to workerd (ORG-191) and no Registry
+**Exit condition:** the celld deployment has cut over to workerd (ORG-191) and no Registry
 holds a `Runtime::Celld` record.
 
 **Removal task:** delete this tool (`tools/organism-migrate`, its CI and

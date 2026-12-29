@@ -302,28 +302,28 @@ describe("Organism profiles", () => {
       }
     };
     const invoke = (...args: string[]) => invokeWith({}, ...args);
-    await invoke("profile", "create", "strix");
+    await invoke("profile", "create", "organism");
     await invoke(
       "profile",
       "edit",
       "--profile",
-      "strix",
+      "organism",
       "--add",
       "Organism",
       "--method",
       "stored",
       "--set",
-      "url=https://strix.example/api",
+      "url=https://organism.example/api",
       "--set",
       "apiToken=env:PROFILE_TEST_TOKEN",
     );
-    expect(await invoke("profile", "show", "--profile", "strix")).toContain("Organism");
+    expect(await invoke("profile", "show", "--profile", "organism")).toContain("Organism");
     const saved = JSON.parse(
-      await readFile(path.join(home, "cli/profiles/strix/organism.json"), "utf8"),
+      await readFile(path.join(home, "cli/profiles/organism/organism.json"), "utf8"),
     );
     expect(saved.values).toEqual({
       method: "stored",
-      url: "https://strix.example/api",
+      url: "https://organism.example/api",
       apiToken: token,
     });
 
@@ -359,7 +359,7 @@ describe("Organism profiles", () => {
         "profile",
         "edit",
         "--profile",
-        "strix",
+        "organism",
         "--reconfigure",
         "Organism",
         "--method",
@@ -370,14 +370,14 @@ describe("Organism profiles", () => {
         "apiToken=env:PROFILE_TEST_TOKEN",
       );
       const fixture = path.join(import.meta.dirname, "fixtures/profile-stack.ts");
-      await invoke("plan", "--config", fixture, "--profile", "strix", "--stage", "profile-test");
+      await invoke("plan", "--config", fixture, "--profile", "organism", "--stage", "profile-test");
       const consoleConfig = path.resolve(cwd, "alchemy.run.ts");
       const fallback = await invoke(
         "plan",
         "--config",
         consoleConfig,
         "--profile",
-        "strix",
+        "organism",
         "--stage",
         "profile-test",
         "--detailed",
@@ -389,7 +389,7 @@ describe("Organism profiles", () => {
         "--config",
         consoleConfig,
         "--profile",
-        "strix",
+        "organism",
         "--stage",
         "profile-test",
         "--detailed",

@@ -25,7 +25,7 @@ Apps were tailnet-only ([ADR 0010](0010-services-proxy-to-one-node.md)). An App 
 - Pingap can't remove request headers, only overwrite them, so each route overwrites `X-Forwarded-For` with `Cf-Connecting-Ip` and sets `X-Forwarded-Proto: https`; any other header a client sends reaches the Worker.
 - A Roll waits for both Serve and Pingap to leave the old Node's port before handing off, and a delete removes the public route only once the Node has stopped, as it does the Service.
 - [ADR 0013](0013-worker-is-the-deploy-unit.md) amends this one: a public hostname is a Worker's, from Cloudflare's `domain` (its `name` and `aliases`), carried in the App's Commit. An App no longer has a `public` setting or a default `<app>.<first domain>` hostname.
-- Hosts provide the secrets identity and the tunnel token as files. A systemd unit (strix's, outside this repository) supplies the identity with `LoadCredential=` and names the token file in `public.tunnelTokenFile`.
+- Hosts provide the secrets identity and the tunnel token as files. A systemd unit (the host's, outside this repository) supplies the identity with `LoadCredential=` and names the token file in `public.tunnelTokenFile`.
 
 ## Amendments
 

@@ -101,7 +101,7 @@ async fn previews_prune_without_deleting_legacy_objects() {
     fixture(Case::Prune).await;
 }
 
-// A strix-shaped fleet: one celld Node, default durability, so celld never
+// A single-host fleet: one celld Node, default durability, so celld never
 // opens a fleet log and every ack is bucket-proved. It is stopped with the
 // daemon's Preserve handoff and exported from its log-less, expired lease.
 #[tokio::test]

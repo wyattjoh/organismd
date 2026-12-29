@@ -25,8 +25,8 @@ const APPS: &str = "_organism/apps";
 pub enum Runtime {
     /// An explicitly classified legacy runtime during migration.
     ///
-    /// Migration scaffolding. Exit: strix has cut over to workerd (ORG-191)
-    /// and no Registry holds this record. Then delete the variant and its
+    /// Migration scaffolding. Exit: the celld deployment has cut over to workerd
+    /// (ORG-191) and no Registry holds this record. Then delete the variant and its
     /// decode and refusal paths, with `tools/organism-migrate`.
     Celld,
     Workerd,
