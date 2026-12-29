@@ -28,5 +28,5 @@ The TCP API took one bearer token from organismd's environment, and every App re
 - The console App holds an observer token, so a compromise of it no longer yields admin. Its deploy takes that token apart from the deploying credential (an observer can't take a Stack lease, and a deploy token can't read `/events`), and is refused when it is unset or the same.
 - A change already recorded when its token ends stays, and the request answers 409 saying so, as for a lost Stack lease.
 - A Stack lease recorded before leases named their token keeps working. Until its next renewal records one, revoking the token refuses the token's requests under the lease, but the lease holds its stage until its TTL runs out, an hour at most.
-- A mint, a revocation, and the taking, renewal and release of a Stack lease run to their end once started, even if the client disconnects, so a later revocation always sees the tokens and leases there are.
+- A mint, a revocation, and the taking, renewal and release of a Stack lease run to their end once started, even if the client disconnects, so a later revocation always sees the tokens and leases there are. A revocation that a crash cuts short is finished as organismd next starts: it ends every live lease whose token is no longer stored.
 - When a token was last used is kept in memory only, so authenticating never writes to the bucket.

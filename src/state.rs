@@ -779,11 +779,32 @@ impl Stacks {
         .map(drop)
     }
 
-    /// Ends every live Stack lease the stored API token `id` took, as a
-    /// release does, and answers how many. Called once the token is revoked:
-    /// a lease it was still taking then is either refused or ended here,
-    /// since both hold the lease's transition.
-    pub async fn end_leases(&self, id: &str) -> Result<usize, Error> {
+    /// Ends every live Stack lease whose API token is not among those `stored`
+    /// knows, which a daemon that died while revoking the token left.
+    /// organismd's own view of the leases isn't touched otherwise.
+    pub async fn end_orphaned_leases(&self, stored: impl Fn(&str) -> bool) -> Result<(), Error> {
+        let taken: Vec<Option<TokenRef>> = futures::stream::iter(self.leased_stages().await?)
+            .map(|(stack, stage)| async move {
+                Ok::<_, Error>(match self.read_lease(&lease_path(&stack, &stage)?).await? {
+                    Known::Held(record, _) if record.remaining().is_some() => record.api_token,
+                    _ => None,
+                })
+            })
+            .buffer_unordered(READ_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let orphaned: BTreeSet<String> = (taken.into_iter().flatten())
+            .map(|token| token.id)
+            .filter(|id| !stored(id))
+            .collect();
+        for id in orphaned {
+            self.end_leases(&id).await?;
+        }
+        Ok(())
+    }
+
+    /// The stack and stage of every Stack lease in the bucket, live or not.
+    async fn leased_stages(&self) -> Result<BTreeSet<(String, String)>, Error> {
         let stored: Vec<Path> = self
             .bucket
             .store()
@@ -793,7 +814,7 @@ impl Stacks {
             .await
             .context("list the Stack leases")
             .map_err(Error::Internal)?;
-        let mut stages: BTreeSet<(String, String)> = stored
+        stored
             .iter()
             .filter_map(|path| {
                 let mut segments = path.as_ref().split('/').skip(2);
@@ -801,7 +822,15 @@ impl Stacks {
                 Some((stack, segments.next()?.strip_suffix(".json")?))
             })
             .map(|(stack, stage)| Ok((decode(stack)?, decode(stage)?)))
-            .collect::<Result<_, Error>>()?;
+            .collect()
+    }
+
+    /// Ends every live Stack lease the stored API token `id` took, as a
+    /// release does, and answers how many. Called once the token is revoked:
+    /// a lease it was still taking then is either refused or ended here,
+    /// since both hold the lease's transition.
+    pub async fn end_leases(&self, id: &str) -> Result<usize, Error> {
+        let mut stages = self.leased_stages().await?;
         // One being taken for the first time isn't in the bucket yet.
         stages.extend(
             self.leases

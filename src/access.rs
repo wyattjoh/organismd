@@ -697,6 +697,11 @@ impl ApiTokens {
         Some((principal, Validity(Some(token))))
     }
 
+    /// Whether token `id` is stored, expired or not.
+    pub fn holds(&self, id: &str) -> bool {
+        self.held.lock().unwrap().grants.contains_key(id)
+    }
+
     /// Every stored token, by name.
     pub fn list(&self) -> Vec<TokenView> {
         let held = self.held.lock().unwrap();

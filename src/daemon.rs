@@ -324,6 +324,23 @@ async fn serve(
         let tokens = Arc::new(ApiTokens::load(bucket_for_tokens, admin_token).await?);
         credentials.check().await?;
         lease.check()?;
+        // Finishes a revocation that a crash cut short before the token's
+        // Stack leases ended, in the background and without refusing the
+        // start: until it succeeds, such a lease only runs out its TTL.
+        let ending = tokio::spawn({
+            let (stacks, tokens, fence) = (stacks.clone(), tokens.clone(), fence.clone());
+            async move {
+                tokio::select! {
+                    ended = stacks.end_orphaned_leases(|id| tokens.holds(id)) => if let Err(error) = ended {
+                        eprintln!(
+                            "organismd: could not end the Stack leases of revoked API tokens: {}",
+                            error.message()
+                        );
+                    },
+                    () = fence.cancelled() => {}
+                }
+            }
+        });
         let managers: Vec<_> = (records.iter())
             .filter(|record| !record.deleted)
             .filter_map(|record| Some((record.app.name.clone(), record.managed_by.clone()?)))
@@ -396,6 +413,7 @@ async fn serve(
             () = abandon => Ok(()),
         };
         resealing.abort();
+        ending.abort();
         served
     }
     .await;

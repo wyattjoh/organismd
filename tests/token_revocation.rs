@@ -368,6 +368,70 @@ fn a_revocation_whose_leases_could_not_be_ended_is_finished_by_another() {
 }
 
 #[test]
+fn a_revocation_cut_short_by_a_crash_is_finished_at_the_next_start() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let config = || DaemonConfig {
+        lease_ttl_seconds: Some(3),
+        ..config(Some(proxy.endpoint.clone()))
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    let leaked = deploy(&daemon, "leaked", None);
+    let next = deploy(&daemon, "next", None);
+    let keeper = admin(&daemon, "keeper");
+    take(&daemon, &leaked.value);
+    // Leases that outlive the restart: one of a stored token, and one that
+    // names none.
+    let others = [("staging", keeper.value.as_str()), ("dev", ADMIN)];
+    let acquire_other = |daemon: &Daemon, stage: &str, bearer: &str| {
+        let path = format!("/state/stacks/Shop/stages/{stage}/lease");
+        let hour = json!({ "ttlSeconds": 3600 });
+        daemon
+            .remote_request("POST", &path, Some(bearer), Some(hour))
+            .0
+    };
+    for (stage, bearer) in others {
+        assert_eq!(acquire_other(&daemon, stage, bearer), 201);
+    }
+
+    // organismd dies between dropping the token and ending its lease.
+    let lease_write = format!("PUT /{}/{LEASE_RECORD}", bucket.name);
+    proxy.hold_matching(&lease_write);
+    let path = format!("/api-tokens/{}", leaked.id);
+    let _revoking = daemon.send_remote_request("DELETE", &path, ADMIN, &[], Value::Null);
+    wait_held(&proxy);
+    daemon.kill();
+    proxy.release_held();
+    // The killed daemon's Bucket lease runs out first.
+    thread::sleep(Duration::from_secs(4));
+
+    // Failing to end it again doesn't keep organismd from starting.
+    proxy.refuse_matching(Some(&lease_write));
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.wait_for_log(
+        "could not end the Stack leases of revoked API tokens",
+        HOLD_TIMEOUT,
+    );
+    assert_eq!(acquire(&daemon, &leaked.value).0, 401, "revoked");
+    assert_eq!(acquire(&daemon, &next.value).0, 409);
+    daemon.stop();
+    proxy.refuse_matching(None);
+
+    let daemon = harness.daemon_with(&bucket, config());
+    wait_until("the revoked token's lease to end", HOLD_TIMEOUT, || {
+        (acquire(&daemon, &next.value).0 == 201).then_some(())
+    });
+    for (stage, _) in others {
+        assert_eq!(
+            acquire_other(&daemon, stage, ADMIN),
+            409,
+            "{stage} is still leased"
+        );
+    }
+}
+
+#[test]
 fn a_stack_lease_ends_when_its_token_expires() {
     let harness = Harness::start();
     let bucket = harness.bucket();
