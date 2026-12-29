@@ -3,6 +3,7 @@
 
 mod harness;
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
@@ -91,6 +92,36 @@ fn a_killed_instance_restarts_with_backoff() {
     assert_eq!(app["instanceHealth"]["total"], 1, "{app}");
     let (status, _) = daemon.app_get("crashy", "/?name=counter-0");
     assert_eq!(status, 200, "{}", daemon.logs());
+}
+
+#[test]
+fn an_instance_restarts_whatever_modes_it_left_in_its_data_directory() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let data = tempfile::TempDir::new().unwrap();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            data_dir: Some(data.path().to_path_buf()),
+            ..DaemonConfig::default()
+        },
+    );
+    committed(&daemon, "locked", None);
+
+    // The sandbox doesn't cover `chmod`, so a compromised Instance can take
+    // these permissions from the user it shares with organismd.
+    let nodes = data.path().join("apps/locked/nodes");
+    let inner = nodes.join("0/inner");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::write(inner.join("file"), "").unwrap();
+    for (dir, mode) in [(&inner, 0), (&nodes.join("0"), 0o500), (&nodes, 0o500)] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    crash(&daemon, "locked", 1);
+    assert!(!inner.exists());
+
+    let (status, body) = daemon.request("DELETE", "/apps/locked", None);
+    assert_eq!(status, 204, "{body}");
 }
 
 /// The status and body of `GET <path>` on the Instance listening on `port`,

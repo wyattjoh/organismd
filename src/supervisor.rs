@@ -1346,6 +1346,14 @@ impl Supervisor {
     /// Removes what the App's Instance at `generation`, which no longer runs,
     /// left on disk. Its state is in the bucket.
     fn remove_generation(&self, app: &str, generation: u64) -> anyhow::Result<()> {
+        let app_dir = self.app_dir(app);
+        for dir in [
+            &app_dir,
+            &app_dir.join("nodes"),
+            &app_dir.join("credentials"),
+        ] {
+            reopen(dir).with_context(|| format!("reopen {}", dir.display()))?;
+        }
         remove_dir(&self.instance_dir(app, generation))?;
         remove_dir(&self.credentials_dir(app, generation))
     }
@@ -1821,13 +1829,49 @@ fn free_slot(public: u16) -> Option<(SocketAddr, SocketAddr)> {
     (bindable(public) && bindable(operator)).then(|| (loopback(public), loopback(operator)))
 }
 
+/// Removes `dir` and everything in it, whatever modes an Instance left there:
+/// the sandbox can't refuse it `chmod`.
 fn remove_dir(dir: &std::path::Path) -> anyhow::Result<()> {
-    match std::fs::remove_dir_all(dir) {
+    let removed = std::fs::remove_dir_all(dir).or_else(|error| {
+        if error.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        reopen_tree(dir)?;
+        std::fs::remove_dir_all(dir)
+    });
+    match removed {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
             Err(error).with_context(|| format!("remove {}", dir.display()))
         }
         _ => Ok(()),
     }
+}
+
+/// Lets organismd list and change the directory `dir` again. Anything else,
+/// and a `dir` that doesn't exist, is left alone.
+fn reopen(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let found = match std::fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        found => found?,
+    };
+    let mode = found.permissions().mode();
+    if !found.is_dir() || mode & 0o700 == 0o700 {
+        return Ok(());
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode | 0o700))
+}
+
+/// [`reopen`]s `dir` and every directory in it, following no symlink.
+fn reopen_tree(dir: &std::path::Path) -> std::io::Result<()> {
+    reopen(dir)?;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            reopen_tree(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
