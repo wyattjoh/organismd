@@ -2077,12 +2077,6 @@ fn mixed_roll_cannot_spend_memory_from_a_delete_that_can_still_be_refused() {
     );
     daemon.create_app_with(json!({ "name": "shop", "memoryMb": 512 }));
     daemon.commit_artifact("shop", greeter("old"));
-    daemon.create_app_with(json!({ "name": "neighbor", "memoryMb": 1024 }));
-    let id = daemon.stage(greeter("new"));
-    let mut commit = only_worker("shop", &id);
-    commit["settings"] = json!({ "memoryMb": 1536 });
-    let key = "_organism/apps/shop.json";
-    let before = bucket.get(key).unwrap();
     let lease_path = "/state/stacks/neighbor/stages/test/lease";
     let (status, lease) = daemon.request("POST", lease_path, Some(json!({ "ttlSeconds": 60 })));
     assert_eq!(status, 201, "{lease}");
@@ -2091,6 +2085,19 @@ fn mixed_roll_cannot_spend_memory_from_a_delete_that_can_still_be_refused() {
         ("Organism-Stack", "neighbor"),
         ("Organism-Stage", "test"),
     ];
+    // Created under the lease, so its stack manages the App it deletes.
+    let (status, body) = daemon.request_with(
+        "POST",
+        "/apps",
+        &headers,
+        Some(json!({ "name": "neighbor", "memoryMb": 1024 })),
+    );
+    assert_eq!(status, 201, "{body}");
+    let id = daemon.stage(greeter("new"));
+    let mut commit = only_worker("shop", &id);
+    commit["settings"] = json!({ "memoryMb": 1536 });
+    let key = "_organism/apps/shop.json";
+    let before = bucket.get(key).unwrap();
     proxy.hold_first_matching(&format!(
         "PUT /{}/_organism/apps/neighbor.json",
         bucket.name
@@ -2937,8 +2944,6 @@ fn deleting_during_first_commit_keeps_its_acknowledged_block_if_delete_is_refuse
             ..DaemonConfig::default()
         },
     );
-    daemon.create_app("shop");
-    let id = daemon.stage(greeter("hello"));
     let lease_path = "/state/stacks/shop/stages/test/lease";
     let (status, lease) = daemon.request("POST", lease_path, Some(json!({ "ttlSeconds": 60 })));
     assert_eq!(status, 201, "{lease}");
@@ -2947,6 +2952,11 @@ fn deleting_during_first_commit_keeps_its_acknowledged_block_if_delete_is_refuse
         ("Organism-Stack", "shop"),
         ("Organism-Stage", "test"),
     ];
+    // Created under the lease, so its stack manages the App it deletes.
+    let (status, body) =
+        daemon.request_with("POST", "/apps", &headers, Some(json!({ "name": "shop" })));
+    assert_eq!(status, 201, "{body}");
+    let id = daemon.stage(greeter("hello"));
     let key = "_organism/apps/shop.json";
     let put = format!("PUT /{}/{key}", bucket.name);
     proxy.hold_first_response_matching(&put);
