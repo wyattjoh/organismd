@@ -105,6 +105,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
     env:
       RELEASE_TAG: ${{ inputs.tag || needs.release.outputs.tag }}
     steps:
@@ -126,7 +129,11 @@ jobs:
           package-manager-cache: false
       - run: npm install --global bun@1.4.4
       - run: bash .release-tooling/.github/scripts/npm-release.sh pack "$RELEASE_TAG" "$RUNNER_TEMP/pack"
+      - name: Record the tarball's digest
+        id: digest
+        run: echo "sha256=$(sha256sum "$RUNNER_TEMP"/pack/*.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: upload
         with:
           name: package
           path: ${{ runner.temp }}/pack/*.tgz
@@ -158,7 +165,13 @@ jobs:
           package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: package
+          artifact-ids: ${{ needs.pack.outputs.artifact }}
           path: ${{ runner.temp }}/pack
+      - name: Require the tarball that pack built
+        env:
+          SHA256: ${{ needs.pack.outputs.sha256 }}
+        run: |
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          echo "$SHA256  $(echo "$RUNNER_TEMP"/pack/*.tgz)" | sha256sum --check --strict
       - name: Publish the missing npm version
         run: bash .github/scripts/npm-release.sh publish "$RELEASE_TAG" "$RUNNER_TEMP"/pack/*.tgz
