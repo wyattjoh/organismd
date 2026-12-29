@@ -204,8 +204,7 @@ pub struct Validity(Option<StoredToken>);
 /// The stored API token a request authenticated with.
 #[derive(Clone, Debug)]
 struct StoredToken {
-    id: String,
-    expires_at: Option<u64>,
+    token: TokenRef,
     /// Cancelled once the token is revoked.
     revoked: CancellationToken,
 }
@@ -222,19 +221,14 @@ pub struct TokenRef {
 impl Validity {
     /// The stored API token behind the access, if one is.
     pub fn token(&self) -> Option<TokenRef> {
-        self.0.as_ref().map(|token| TokenRef {
-            id: token.id.clone(),
-            expires_at: token.expires_at,
-        })
+        self.0.as_ref().map(|stored| stored.token.clone())
     }
 
     /// The id of the token whose end has ended the access, if it has.
     pub fn ended_by(&self) -> Option<&str> {
-        let ended = self.0.as_ref().filter(|token| {
-            token.revoked.is_cancelled()
-                || token.expires_at.is_some_and(|expires| expires <= now_ms())
-        });
-        ended.map(|token| token.id.as_str())
+        let StoredToken { token, revoked } = self.0.as_ref()?;
+        let expired = token.expires_at.is_some_and(|expires| expires <= now_ms());
+        (expired || revoked.is_cancelled()).then_some(token.id.as_str())
     }
 
     /// Refuses once the access has ended.
@@ -245,11 +239,11 @@ impl Validity {
     /// Resolves with the token's id once it is revoked or expires; never
     /// for access that doesn't end.
     pub async fn ended(self) -> String {
-        let Some(token) = self.0 else {
+        let Some(StoredToken { token, revoked }) = self.0 else {
             return std::future::pending().await;
         };
         tokio::select! {
-            _ = token.revoked.cancelled() => {}
+            _ = revoked.cancelled() => {}
             _ = expiry(token.expires_at) => {}
         }
         token.id
@@ -690,8 +684,10 @@ impl ApiTokens {
         let expires_at = grant.expires_at;
         held.last_used.insert(id.to_string(), now);
         let token = StoredToken {
-            id: id.to_string(),
-            expires_at,
+            token: TokenRef {
+                id: id.to_string(),
+                expires_at,
+            },
             revoked: held.revocations.entry(id.to_string()).or_default().clone(),
         };
         Some((principal, Validity(Some(token))))
