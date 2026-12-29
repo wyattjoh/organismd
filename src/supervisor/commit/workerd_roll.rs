@@ -128,6 +128,8 @@ impl Supervisor {
                 preflight_class_update(&after, &fallback.class_keys).map_err(Error::Invalid)?;
             (Some(classes), false)
         };
+        // An Artifact still shared is copied when it is next changed
+        // (`change_shared`), so let go of these references.
         drop(loaded);
         let same_block = old.as_ref().is_some_and(|instance| instance.running());
         let needs_handoff = same_block && !migrations.is_empty();

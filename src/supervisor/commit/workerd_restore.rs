@@ -194,6 +194,8 @@ impl Supervisor {
             _ = self.bucket.fence().cancelled() => return Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
             artifacts = self.load_workerd_workers(name, deployed, false, &mut loaded) => artifacts?,
         };
+        // An Artifact still shared is copied when it is next changed
+        // (`change_shared`), so let go of these references.
         drop(loaded);
         let secrets = self.load_workerd_secrets(&fallback).await?;
         let candidate = self
