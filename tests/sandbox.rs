@@ -245,6 +245,7 @@ fn a_worker_cannot_reach_the_public_proxy() {
 /// TCP API's port and the outside listener's, prints one line per attempt.
 const SOCKETS: &str = r#"
 use strict;
+use POSIX ();
 my ($api, $outside) = @ARGV;
 sub report {
     my ($name, $ok) = @_;
@@ -260,12 +261,26 @@ sub connects {
     my $socket;
     report($name, socket($socket, 2, 1, $protocol) && connect($socket, address($port)));
 }
-# MSG_FASTOPEN connects as it sends, without the connect syscall.
+# Sends by each syscall that takes flags. MSG_FASTOPEN connects as it sends,
+# without the connect syscall; without it, connect first.
+my ($sendmsg, $sendmmsg) = (POSIX::uname())[4] eq "x86_64" ? (46, 307) : (211, 269);
 sub sends {
-    my ($name, $port) = @_;
-    my $socket;
-    report($name, socket($socket, 2, 1, 6)
-        && defined send($socket, "x", 0x20000000, address($port)));
+    my ($name, $flags, $port) = @_;
+    my ($data, $to) = ("x", address($port));
+    my $vector = pack("P Q", $data, 1);
+    # A struct msghdr, and the length that makes it a struct mmsghdr.
+    my $message = pack("P L x4 P Q x16 l x4 x8", $to, length $to, $vector, 1, 0);
+    my %calls = (
+        sendto => sub { defined send($_[0], $data, $flags, $to) },
+        sendmsg => sub { syscall($sendmsg, fileno($_[0]), $message, $flags) == 1 },
+        sendmmsg => sub { syscall($sendmmsg, fileno($_[0]), $message, 1, $flags) == 1 },
+    );
+    for my $call ("sendto", "sendmsg", "sendmmsg") {
+        my $socket;
+        report("$name by $call", socket($socket, 2, 1, 6)
+            && ($flags || connect($socket, $to))
+            && $calls{$call}->($socket));
+    }
 }
 # TCP_FASTOPEN_CONNECT puts connect off until the first send.
 sub defers {
@@ -279,8 +294,9 @@ sub defers {
 connects("default stream to the outside", 0, $outside);
 connects("TCP to the outside", 6, $outside);
 connects("TCP to the API", 6, $api);
-sends("Fast Open to the outside", $outside);
-sends("Fast Open to the API", $api);
+sends("ordinary send to the outside", 0, $outside);
+sends("Fast Open to the outside", 0x20000000, $outside);
+sends("Fast Open to the API", 0x20000000, $api);
 defers("deferred Fast Open to the outside", $outside);
 defers("deferred Fast Open to the API", $api);
 connects("MPTCP to the API", 262, $api);
@@ -303,8 +319,9 @@ fn on_path(name: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| panic!("{name} is on PATH"))
 }
 
-/// The port rules cover TCP sockets only, Fast Open included, so an Instance
-/// gets no other kind that a TCP listener answers.
+/// The port rules cover TCP sockets only, so an Instance gets no other kind
+/// that a TCP listener answers. Nor may it send with Fast Open, even to a port
+/// it may connect to, since not every supported kernel checks the port.
 #[test]
 fn an_instance_opens_only_tcp_and_udp_internet_sockets() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -354,8 +371,15 @@ fn an_instance_opens_only_tcp_and_udp_internet_sockets() {
             "default stream to the outside: ok
 TCP to the outside: ok
 TCP to the API: errno {refused}
-Fast Open to the outside: ok
-Fast Open to the API: errno {refused}
+ordinary send to the outside by sendto: ok
+ordinary send to the outside by sendmsg: ok
+ordinary send to the outside by sendmmsg: ok
+Fast Open to the outside by sendto: errno {refused}
+Fast Open to the outside by sendmsg: errno {refused}
+Fast Open to the outside by sendmmsg: errno {refused}
+Fast Open to the API by sendto: errno {refused}
+Fast Open to the API by sendmsg: errno {refused}
+Fast Open to the API by sendmmsg: errno {refused}
 deferred Fast Open to the outside: ok
 deferred Fast Open to the API: errno {refused}
 MPTCP to the API: errno {refused}

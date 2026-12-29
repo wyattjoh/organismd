@@ -10,7 +10,7 @@
 //! connecting to the other slot's operator port, its data directory, reading
 //! its credentials file, workerd and the libraries and host files it reads.
 //! Those port rules cover plain TCP only, so [`seccomp`] refuses the Instance
-//! every internet socket but TCP and UDP.
+//! every internet socket but TCP and UDP, and TCP Fast Open sends.
 //!
 //! What to allow is planned by pure functions ([`connect_ports`],
 //! `Supervisor`'s instance ports, [`path_plan`]); only [`Sandbox::prepare`] and
@@ -517,8 +517,9 @@ pub fn check_ephemeral(range: PortRange) -> anyhow::Result<()> {
 
 /// What a forked Instance child runs before it execs: allows itself its own
 /// `/proc/self`, sets `PR_SET_NO_NEW_PRIVS`, enforces `ruleset`, logging
-/// denials after the exec, and gives up the sockets its port rules miss. It
-/// makes only syscalls and allocates nothing, so it is fit for `pre_exec`; the ruleset's descriptor closes on exec.
+/// denials after the exec, and gives up the sockets and sends its port rules
+/// miss. It makes only syscalls and allocates nothing, so it is fit for
+/// `pre_exec`; the ruleset's descriptor closes on exec.
 pub fn confinement(ruleset: Ruleset) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
     move || {
         #[cfg(target_os = "linux")]

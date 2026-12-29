@@ -1,10 +1,14 @@
-//! The seccomp filter that keeps an Instance to the sockets Landlock's TCP
-//! rules cover.
+//! The seccomp filter that keeps an Instance to the sockets and connects
+//! Landlock's TCP rules cover.
 //!
 //! Landlock checks TCP binds and connects on plain TCP sockets only, while an
 //! MPTCP or SMC socket also reaches an ordinary TCP listener. So the filter
 //! gives an Instance no internet socket but TCP and UDP, and no `io_uring`,
 //! which opens sockets without the `socket` syscall the filter sees.
+//!
+//! It also refuses `MSG_FASTOPEN`, which connects a TCP socket as it sends:
+//! Landlock checks that only from Linux 7.2, newer than organismd requires.
+//! `TCP_FASTOPEN_CONNECT` needs no refusal, since it goes through `connect`.
 
 use std::io;
 
@@ -43,6 +47,7 @@ mod sys {
 
     const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
     const EQUAL: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    const ANY_BIT: u32 = libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K;
     const AT_LEAST: u32 = libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K;
     const AND: u32 = libc::BPF_ALU | libc::BPF_AND | libc::BPF_K;
     const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
@@ -81,38 +86,49 @@ mod sys {
     }
 
     /// Jumps count the instructions to skip; the comments number them.
-    /// A refused socket fails with `EACCES`, as a port Landlock denies does.
-    static FILTER: [sock_filter; 21] = [
-        // 0: a call by another architecture's numbers is refused whole (20).
+    /// A refused socket or send fails with `EACCES`, as a port Landlock denies
+    /// does.
+    static FILTER: [sock_filter; 28] = [
+        // 0: a call by another architecture's numbers is refused whole (27).
         load(offset_of!(seccomp_data, arch)),
-        jump(EQUAL, ARCH, 0, 18),
+        jump(EQUAL, ARCH, 0, 25),
         load(offset_of!(seccomp_data, nr)),
-        jump(AT_LEAST, X32_SYSCALL_BIT, 16, 0),
-        jump(EQUAL, libc::SYS_io_uring_setup as u32, 15, 0),
-        // 5: any other call but `socket` is allowed (19).
-        jump(EQUAL, libc::SYS_socket as u32, 0, 13),
-        // 6: SMC's own family is refused (18); the others but the internet's
-        // are allowed (19).
+        jump(AT_LEAST, X32_SYSCALL_BIT, 23, 0),
+        jump(EQUAL, libc::SYS_io_uring_setup as u32, 22, 0),
+        // 5: any other call but `socket` (13) and the sends that take flags is
+        // allowed (26).
+        jump(EQUAL, libc::SYS_socket as u32, 7, 0),
+        jump(EQUAL, libc::SYS_sendmsg as u32, 4, 0),
+        jump(EQUAL, libc::SYS_sendto as u32, 1, 0),
+        jump(EQUAL, libc::SYS_sendmmsg as u32, 0, 17),
+        // 9: the flags of `sendto` and `sendmmsg`.
+        load_arg(3),
+        jump(ANY_BIT, libc::MSG_FASTOPEN as u32, 14, 15),
+        // 11: the flags of `sendmsg`.
+        load_arg(2),
+        jump(ANY_BIT, libc::MSG_FASTOPEN as u32, 12, 13),
+        // 13: SMC's own family is refused (25); the others but the internet's
+        // are allowed (26).
         load_arg(0),
         jump(EQUAL, AF_SMC, 10, 0),
         jump(EQUAL, libc::AF_INET as u32, 1, 0),
         jump(EQUAL, libc::AF_INET6 as u32, 0, 9),
-        // 10: only streams and datagrams, whose default protocols are TCP and
+        // 17: only streams and datagrams, whose default protocols are TCP and
         // UDP; a SOCK_SEQPACKET's is SCTP.
         load_arg(1),
         step(AND, SOCK_TYPE_MASK),
         jump(EQUAL, libc::SOCK_STREAM as u32, 1, 0),
         jump(EQUAL, libc::SOCK_DGRAM as u32, 0, 4),
-        // 14: the default protocol, TCP or UDP.
+        // 21: the default protocol, TCP or UDP.
         load_arg(2),
         jump(EQUAL, libc::IPPROTO_IP as u32, 3, 0),
         jump(EQUAL, libc::IPPROTO_TCP as u32, 2, 0),
         jump(EQUAL, libc::IPPROTO_UDP as u32, 1, 0),
-        // 18
+        // 25
         refuse(libc::EACCES),
-        // 19
+        // 26
         step(RETURN, libc::SECCOMP_RET_ALLOW),
-        // 20
+        // 27
         refuse(libc::EPERM),
     ];
 
