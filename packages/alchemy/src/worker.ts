@@ -79,9 +79,9 @@ import {
 import { workerMigrations } from "./d1.ts";
 import { movedFrom, moveSteps, planClassMoves } from "./do-moves.ts";
 import {
+  awaitNamedCallees,
   componentOf,
   declaredItemsOf,
-  orderNamedCallees,
   readRecordedWorkers,
   recordedAppsOf,
   recordedWorkersOf,
@@ -752,8 +752,8 @@ export const WorkerLive = () =>
       }
       const stack = yield* Stack;
       // Alchemy builds this provider before it resolves any Worker's bindings,
-      // so the plan sees each callee bound by name as its caller's upstream.
-      Object.assign(stack.bindings, orderNamedCallees(stack).bindings);
+      // so the plan sees each Worker a root reaches by name as its upstream.
+      Object.assign(stack.bindings, awaitNamedCallees(stack).bindings);
       const supportsWorkflowAliases = workerdWorkflowAliases === true;
       if (!supportsWorkflowAliases) {
         for (const resource of Object.values(stack.resources)) {

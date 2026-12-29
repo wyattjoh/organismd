@@ -41,13 +41,13 @@ import { envRefusal, workerEnv } from "./env.ts";
 import {
   accessKindOf,
   type AccessStack,
+  awaitNamedCallees,
   type Component,
   componentOf,
   componentsOf,
   type Declared,
   declaredItemsOf,
   localAccessId,
-  orderNamedCallees,
   propsOf,
   recordedWorkersOf,
   regroupingRefusal,
@@ -764,6 +764,13 @@ const describeTarget = (value: unknown) => {
 const serviceTargetRefusal = (stack: Declared, fqn: string) => {
   for (const item of declaredItemsOf(stack, fqn)) {
     if (item.type === "service" && workerNamedBy(stack, item.service) === undefined) {
+      const read = Object.values(Output.upstreamAny(item.service))
+        .filter((resource) => resource.Type === Cloudflare.Worker.Type)
+        .map((resource) => resource.FQN)
+        .sort();
+      if (read.length > 1) {
+        return `service binding ${item.name} reads more than one Worker (${read.join(", ")}), so the one it reaches isn't known; bind one Worker by its own value or its workerName output`;
+      }
       return `service binding ${item.name} reaches ${describeTarget(item.service)}, which is no Worker in this stack; an App Commits only Workers of its own stack, so declare that Worker here`;
     }
   }
@@ -1013,7 +1020,7 @@ export const refuseUnsupported = Effect.fn(function* () {
     sharedClassRefusal(stack) ??
     (yield* appSettingsSweep(stack)) ??
     regroupingRefusal(stack, yield* recordedWorkersOf(stack)) ??
-    orderNamedCallees(stack).refusal ??
+    awaitNamedCallees(stack).refusal ??
     (yield* d1MigrationsSweep(stack));
   if (stackRefusal !== undefined) {
     return yield* unsupportedResource(stackRefusal);

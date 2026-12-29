@@ -16,11 +16,12 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
+import { AWAITS_DATA } from "../../src/bindings.ts";
 import { pinnedNameRefusal, refuseUnsupported, workerAccessWithin } from "../../src/checks.ts";
 import {
+  awaitNamedCallees,
   componentOf,
   localAccessId,
-  orderNamedCallees,
   reachedWorkersOf,
 } from "../../src/graph.ts";
 import { accessStack } from "./fixtures/access-stack.ts";
@@ -327,6 +328,29 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     );
   });
 
+  test("refuses a service binding reading two Workers, naming both", async () => {
+    const refusal = await sweep([worker({}), helperOf({}), workerOf("Other")], {
+      Api: [
+        {
+          sid: "Both",
+          data: {
+            bindings: [
+              {
+                type: "service",
+                name: "Both",
+                service: Output.interpolate`${nameOf(helper)}-${nameOf(resource(workerOf("Other")))}`,
+              },
+            ],
+          },
+        },
+      ],
+    });
+    expect(refusal).toContain(
+      "Worker Api: service binding Both reads more than one Worker (Helper, Other)",
+    );
+    expect(refusal).not.toContain("no Worker in this stack");
+  });
+
   test("orders the Workers a root reaches callees before callers, cutting a cycle", () => {
     const [b, c] = [resource(workerOf("B")), resource(workerOf("C"))];
     const stack = {
@@ -340,7 +364,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     expect(reachedWorkersOf(stack, "Api")).toEqual(["C", "B", "Api"]);
   });
 
-  describe("orderNamedCallees", () => {
+  describe("awaitNamedCallees", () => {
     const named = (id: string, Props: Record<string, unknown> = {}) =>
       resource(workerOf(id, { name: id.toLowerCase(), ...Props }));
     const byName = (service: unknown) => ({
@@ -356,39 +380,34 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
     });
     const workerIdOf = (worker: object) =>
       new Output.PropExpr(Output.of(worker as any), "workerId") as Output.Output<string>;
-    /**
-     * What the only binding of `rows` waits on, when it is Worker B's
-     * `workerName`, and the value it resolves to.
-     */
-    const waited = async (rows: any) => {
-      const { service } = rows[0].data.bindings[0];
-      return {
-        on: /B\.workerName/.exec(String(service[Symbol.for("nodejs.util.inspect.custom")]()))?.[0],
-        value: await Effect.runPromise(
-          Output.evaluate(service, {
-            B: { workerId: "b-id", workerName: "b" },
-          }) as Effect.Effect<any>,
-        ),
-      };
-    };
     const upstreams = (rows: unknown) =>
       Object.values(Output.upstreamAny(rows)).map((upstream) => upstream.FQN);
+    /**
+     * The Workers `bindings` makes each root wait on, by FQN.
+     */
+    const waits = (bindings: Record<string, any[]>) =>
+      Object.fromEntries(
+        Object.entries(bindings).map(([fqn, rows]) => [
+          fqn,
+          upstreams(rows.at(-1).data[AWAITS_DATA]).sort(),
+        ]),
+      );
 
-    test("makes a callee bound by its pinned name or workerId its caller's upstream", () => {
+    test("makes a root wait on each Worker it reaches by a pinned name or workerId", () => {
       const [a, b, c] = [named("A"), named("B"), named("C")];
       const stack = declare([a, b, c], {
         A: [byName("b"), bindsTo(c)],
         B: [byName(new Output.PropExpr(Output.of(c as any), "workerId"))],
       });
-      const { bindings, refusal } = orderNamedCallees(stack);
+      const { bindings, refusal } = awaitNamedCallees(stack);
       expect(refusal).toBeUndefined();
-      expect(upstreams(bindings.A).sort()).toEqual(["B", "C"]);
-      expect(upstreams(bindings.B)).toEqual(["C"]);
-      expect(Object.keys(bindings).sort()).toEqual(["A", "B"]);
-      // The stack itself is left alone, and its result has nothing to change.
-      expect(upstreams(stack.bindings.B![0])).toEqual(["C"]);
-      expect(upstreams(byName("b"))).toEqual([]);
-      const again = orderNamedCallees({ ...stack, bindings: { ...stack.bindings, ...bindings } });
+      // It waits on C by its own binding already.
+      expect(waits(bindings)).toEqual({ A: ["B"] });
+      // The bindings keep their targets, and the result has nothing to change.
+      expect(bindings.A!.map((row) => row.data!.bindings)).toEqual(
+        stack.bindings.A!.map((row: any) => row.data.bindings),
+      );
+      const again = awaitNamedCallees({ ...stack, bindings: { ...stack.bindings, ...bindings } });
       expect(again).toEqual({ bindings: {}, refusal: undefined });
     });
 
@@ -396,59 +415,116 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       ["mapped", (id: Output.Output<string>) => Output.map(id, (name) => `${name}`)],
       ["interpolated", (id: Output.Output<string>) => Output.interpolate`${id}`],
     ] as const) {
-      test(`makes a callee bound by its ${what} workerId its caller's upstream`, async () => {
+      test(`makes a root wait on a callee it binds by its ${what} workerId`, () => {
         const [a, b] = [named("A"), named("B")];
         const service = derive(workerIdOf(b));
-        const { bindings, refusal } = orderNamedCallees(declare([a, b], { A: [byName(service)] }));
+        const { bindings, refusal } = awaitNamedCallees(declare([a, b], { A: [byName(service)] }));
         expect(refusal).toBeUndefined();
-        expect(await waited(bindings.A)).toEqual({ on: "B.workerName", value: "b-id" });
+        expect(waits(bindings)).toEqual({ A: ["B"] });
       });
     }
 
-    test("makes a callee bound by its ref's workerId its caller's upstream", async () => {
+    test("makes a root wait on a callee it binds by its ref's workerId", () => {
       const [a, b] = [named("A"), named("B")];
       const ref = new Output.RefExpr<any>(undefined, undefined, "B", { Type: b.Type });
       // As the plan binds a ref to a Worker the stack declares.
       Output.bindRef(ref, b as any);
-      const { bindings, refusal } = orderNamedCallees(
+      const { bindings, refusal } = awaitNamedCallees(
         declare([a, b], { A: [byName(new Output.PropExpr(ref, "workerId"))] }),
       );
       expect(refusal).toBeUndefined();
-      expect(await waited(bindings.A)).toEqual({ on: "B.workerName", value: "b-id" });
+      expect(waits(bindings)).toEqual({ A: ["B"] });
     });
 
-    test("leaves an expression that waits on the callee's workerName as it is", () => {
+    test("adds nothing for an expression that waits on the callee's workerName", () => {
       const [a, b] = [named("A"), named("B")];
       for (const service of [
         nameOf(b),
         Output.map(nameOf(b), (name) => `${name}`),
         Output.interpolate`${nameOf(b)}`,
       ]) {
-        expect(orderNamedCallees(declare([a, b], { A: [byName(service)] })).bindings).toEqual({});
+        expect(awaitNamedCallees(declare([a, b], { A: [byName(service)] })).bindings).toEqual({});
       }
     });
 
-    test("orders two callees naming each other one way, both before their root", () => {
-      const { bindings, refusal } = orderNamedCallees(
-        declare([named("A"), named("B"), named("Root")], {
-          A: [byName("b")],
-          B: [byName("a")],
-          Root: [byName("a")],
-        }),
-      );
-      expect(refusal).toBeUndefined();
-      expect(Object.keys(bindings).sort()).toEqual(["A", "Root"]);
+    describe("two callees binding each other by name", () => {
+      const [greeter, mid] = [named("Greeter"), named("Mid")];
+      const [root, web] = [named("Root"), named("Web")];
+      const literal = (worker: { FQN: string }) => worker.FQN.toLowerCase();
+      for (const [order, callees] of [
+        ["Greeter declared first", [greeter, mid]],
+        ["Mid declared first", [mid, greeter]],
+      ] as const) {
+        for (const [what, nameBy, roots] of [
+          ["literals", literal, { Root: [bindsTo(mid)], Web: [bindsTo(greeter)] }],
+          ["workerIds", workerIdOf, { Root: [bindsTo(mid)] }],
+          ["literals, a root too", literal, { Root: [byName(literal(mid))] }],
+        ] as [string, (worker: { FQN: string }) => unknown, Record<string, unknown[]>][]) {
+          test(`deploys both before every root: ${what}, ${order}`, async () => {
+            const stack = declare([...callees, root, ...("Web" in roots ? [web] : [])], {
+              Greeter: [byName(nameBy(mid))],
+              Mid: [byName(nameBy(greeter))],
+              ...roots,
+            });
+            const { bindings, refusal } = awaitNamedCallees(stack);
+            expect(refusal).toBeUndefined();
+            const ordered = { ...stack, bindings: { ...stack.bindings, ...bindings } };
+            for (const fqn of Object.keys(roots)) {
+              expect(componentOf(ordered, fqn)).toEqual(componentOf(stack, fqn));
+              expect(upstreams(ordered.bindings[fqn]).sort()).toEqual(["Greeter", "Mid"]);
+            }
+            expect(awaitNamedCallees(ordered)).toEqual({ bindings: {}, refusal: undefined });
+            // The extra wait is no binding data an Organism refuses.
+            const declared = [...callees, root, web].map(({ FQN: id, ...rest }) => ({
+              id,
+              ...rest,
+            }));
+            expect(await sweep(declared, ordered.bindings)).toBeUndefined();
+          });
+        }
+      }
+
+      test("makes a root wait on one that waits on another root", () => {
+        const late = named("Greeter", { tags: [nameOf(web)] });
+        const { bindings, refusal } = awaitNamedCallees(
+          declare([mid, late, root, web], {
+            Root: [bindsTo(mid), byName("greeter")],
+            Web: [bindsTo(mid)],
+          }),
+        );
+        expect(refusal).toBeUndefined();
+        expect(waits(bindings)).toEqual({ Root: ["Greeter"] });
+      });
+
+      test("is still refused when the one left waits on a root", () => {
+        for (const waitedOn of [root, web]) {
+          const late = named("Greeter", { tags: [nameOf(waitedOn)] });
+          const { refusal } = awaitNamedCallees(
+            declare([mid, late, root, web], {
+              Greeter: [byName("mid")],
+              Mid: [byName("greeter")],
+              Root: [bindsTo(mid)],
+              Web: [bindsTo(mid)],
+            }),
+          );
+          expect(refusal).toContain(
+            `Worker Mid binds Worker Greeter by its name (service binding NAMED), and Worker Greeter waits on an output of Worker ${waitedOn.FQN}`,
+          );
+        }
+      });
     });
 
     test("refuses a callee that waits on the root binding it by name", () => {
       const root = named("Root");
-      const { bindings, refusal } = orderNamedCallees(
+      const { bindings, refusal } = awaitNamedCallees(
         declare([root, named("A", { tags: [nameOf(root)] })], { Root: [byName("a")] }),
       );
       expect(bindings).toEqual({});
       expect(refusal).toContain(
         "Worker Root binds Worker A by its name (service binding NAMED), and Worker A waits on an output of Worker Root",
       );
+      expect(refusal).toEndWith("; remove that dependency");
+      expect(refusal).not.toContain("workerName");
     });
 
     test("refuses a callee that waits on the root binding it by its workerId", () => {
@@ -459,7 +535,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         Output.map(workerIdOf(a), (name) => `${name}`),
         Output.interpolate`${workerIdOf(a)}`,
       ]) {
-        const { bindings, refusal } = orderNamedCallees(
+        const { bindings, refusal } = awaitNamedCallees(
           declare([root, a], { Root: [byName(service)] }),
         );
         expect(bindings).toEqual({});
@@ -471,7 +547,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       const root: ReturnType<typeof resource> = named("Root", { env: {} });
       const a = named("A", { tags: [nameOf(root)] });
       root.Props.env = { NAME: workerIdOf(a) };
-      const { refusal } = orderNamedCallees(declare([root, a], { Root: [byName("a")] }));
+      const { refusal } = awaitNamedCallees(declare([root, a], { Root: [byName("a")] }));
       expect(refusal).toContain("Worker Root binds Worker A by its name (service binding NAMED)");
     });
   });

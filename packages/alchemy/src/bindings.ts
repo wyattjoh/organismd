@@ -43,6 +43,13 @@ export type Item = Record<string, unknown> & { type: string; name: string };
 const IGNORED_DATA = new Set(["cache", "observability"]);
 
 /**
+ * The key of the binding data by which `awaitNamedCallees` (`graph.ts`) makes
+ * a root wait on Workers it reaches by name alone: an expression over their
+ * `workerName` outputs that resolves to nothing, so it only orders the deploy.
+ */
+export const AWAITS_DATA = "organismAwaits";
+
+/**
  * The binding types that name a data resource (KV, D1, R2, and a Queue
  * producer), which an Organism deploys alongside Durable Object namespaces.
  */
@@ -244,6 +251,7 @@ export const refusalOf = (
         IGNORED_DATA.has(key) ||
         key === "crons" ||
         key === "bindings" ||
+        key === AWAITS_DATA ||
         // Env values the Entry wrapper delivers (see `env.ts`).
         key === "env"
       ) {

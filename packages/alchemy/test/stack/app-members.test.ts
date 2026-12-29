@@ -274,6 +274,10 @@ describe("a callee bound by an expression over its workerId", () => {
         expect((await fetchHost(app, "elsewhere.example")).body).toBe(`api: ${secret}`);
       }
       await expectSettled(shop);
+      for (const service of ["greeter.workerName", "greeter.workerId"]) {
+        shop.write("alchemy.run.ts", source(service, "rotated-secret-2"));
+        await expectSettled(shop);
+      }
     },
     DEPLOY_TIMEOUT,
   );
@@ -291,6 +295,85 @@ describe("a callee bound by an expression over its workerId", () => {
     DEPLOY_TIMEOUT,
   );
 });
+
+for (const [how, serviceTo, roots] of [
+  [
+    "their pinned names, each under a root of its own",
+    (_: string, pinned: string) => `"${pinned}"`,
+    { Api: "mid.workerName", Web: "greeter.workerName" },
+  ],
+  ["their workerIds", (worker: string) => `${worker}.workerId`, { Api: "mid.workerName" }],
+  [
+    "their pinned names, as their root does",
+    (_: string, pinned: string) => `"${pinned}"`,
+    { Api: undefined },
+  ],
+] as const)
+  describe(`two callees binding each other by ${how}`, () => {
+    const [greeter, mid] = [unique("greeter"), unique("mid")];
+    const bind = (caller: string, name: string, service: string) =>
+      `yield* ${caller}.bind("${name}", { bindings: [{ type: "service", name: "${name}", service: ${service} }] });`;
+    const source = (secret: string) =>
+      program(`const worker = (id, main, name) => Cloudflare.Worker(id, {
+      name,
+      main,
+      compatibility,
+      env: { TOKEN: Redacted.make("${secret}") },
+    });
+    const greeter = yield* worker("Greeter", "./greeter.js", "${greeter}");
+    const mid = yield* worker("Mid", "./mid.js", "${mid}");
+    ${bind("greeter", "MID", serviceTo("mid", mid))}
+    ${bind("mid", "GREETER", serviceTo("greeter", greeter))}
+    ${Object.entries(roots)
+      .map(
+        ([
+          root,
+          service,
+        ]) => `const ${root} = yield* Cloudflare.Worker("${root}", { main: "./api.js", compatibility });
+    ${bind(root, "GREETER", service ?? `"${mid}"`)}`,
+      )
+      .join("\n    ")}`);
+    const shop = stack({
+      "alchemy.run.ts": source("first-secret"),
+      "api.js": caller("api"),
+      "mid.js": `export default {
+  async fetch(request, env) {
+    return new Response(env.TOKEN + " " + (await (await env.GREETER.fetch(request)).text()));
+  },
+};`,
+      "greeter.js": "export default { fetch(request, env) { return new Response(env.TOKEN); } };",
+    });
+    afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+    /**
+     * Checks that deploying again Commits nothing. Alchemy can't settle what
+     * two Workers reading each other's outputs expose, their `workerId`
+     * included, so it plans an update for their root each time.
+     */
+    const expectUncommitted = async () => {
+      const { run, commits } = await deployCounting(shop);
+      expectSuccess("alchemy deploy", run);
+      expect(commits).toBe(0);
+    };
+
+    test(
+      "serves the rotated secrets of both in the same deploy",
+      async () => {
+        expectSuccess("alchemy deploy", await shop.deploy());
+        const { app } = (await attributes(shop.stage, "Api")).organism;
+        const served = async () => (await fetchHost(app, "elsewhere.example")).body;
+        expect(await served()).toBe("api: first-secret first-secret");
+        await expectUncommitted();
+        shop.write("alchemy.run.ts", source("second-secret"));
+        const { run, commits } = await deployCounting(shop);
+        expectSuccess("alchemy deploy", run);
+        expect(commits).toBe(1);
+        expect(await served()).toBe("api: second-secret second-secret");
+        await expectUncommitted();
+      },
+      DEPLOY_TIMEOUT,
+    );
+  });
 
 for (const [how, serviceOf] of [
   ["its pinned name", (pinned: string) => `"${pinned}"`],
