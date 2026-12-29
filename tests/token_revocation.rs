@@ -226,6 +226,56 @@ fn a_request_held_open_across_revocation_is_refused() {
     assert_eq!(daemon.request("GET", "/apps/late", None).0, 404);
 }
 
+/// A daemon whose App `shop` runs a Worker with the KV namespace `cache` and
+/// the R2 bucket `photos`.
+fn storing(harness: &Harness, bucket: &TestBucket) -> Daemon {
+    let daemon = harness.daemon_with(bucket, config(None));
+    daemon.create_app("shop");
+    let mut artifact = greeter("stored");
+    artifact["config"]["kv_namespaces"] = json!([{ "binding": "CACHE", "id": "cache" }]);
+    artifact["config"]["r2_buckets"] = json!([{ "binding": "PHOTOS", "bucket_name": "photos" }]);
+    daemon.commit_artifact("shop", artifact);
+    daemon
+}
+
+#[test]
+fn an_operator_upload_cut_short_leaves_the_instance_running() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = storing(&harness, &bucket);
+    let pid = || daemon.request("GET", "/apps/shop", None).1["instances"][0]["pid"].clone();
+    let serving = pid();
+    assert!(serving.is_u64(), "{serving}");
+    let laptop = admin(&daemon, "laptop");
+    let kept = admin(&daemon, "kept");
+    let key = "/apps/shop/kv/cache/keys/late";
+    let hold =
+        |token: &Token| daemon.hold_remote_request("PUT", key, &token.value, &[], json!("late"));
+    // The App takes one Operator request at a time, so this waits for the
+    // upload before it to end.
+    let read = || {
+        wait_until("the upload to end", HOLD_TIMEOUT, || {
+            let (status, _) = daemon.request("GET", key, None);
+            (status != 409).then_some(status)
+        })
+    };
+
+    let revoked = hold(&laptop);
+    revoke(&daemon, &laptop);
+    assert_eq!(read(), 404, "{}", daemon.logs());
+    assert_eq!(pid(), serving, "after a revocation");
+    let (status, body) = revoked.finish();
+    assert_eq!(status, 401, "{body}");
+
+    drop(hold(&kept));
+    assert_eq!(read(), 404, "{}", daemon.logs());
+    assert_eq!(pid(), serving, "after a disconnect");
+
+    let (status, body) = hold(&kept).finish();
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(read(), 200);
+}
+
 #[test]
 fn a_mint_waiting_behind_its_own_tokens_revocation_is_refused() {
     let harness = Harness::start();

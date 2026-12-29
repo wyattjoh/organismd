@@ -71,7 +71,6 @@ pub(super) async fn forward(
         Ok(session) => session,
         Err(error) => return error.into_response(),
     };
-    let deadline = session.deadline();
     let mut uri = route.path(&target);
     if let Some(query) = request.uri().query() {
         uri.push('?');
@@ -104,7 +103,8 @@ pub(super) async fn forward(
             .get(header::CONTENT_LENGTH)
             .and_then(|len| len.to_str().ok())
             .and_then(|len| len.parse::<u64>().ok());
-        let (length, body) = match session.until(deadline, upload(body, length, limit)).await {
+        let staging = upload(body, length, limit);
+        let (length, body) = match session.until(session.deadline(), staging).await {
             Ok(Ok(upload)) => upload,
             Ok(Err(error)) => return error.into_response(),
             Err(error) => return error.into_response(),
@@ -118,6 +118,8 @@ pub(super) async fn forward(
         Ok(request) => request,
         Err(_) => return super::error(StatusCode::BAD_REQUEST, "invalid Operator request".into()),
     };
+    // A slow upload leaves the Instance its whole time to answer.
+    let deadline = session.deadline();
     // Let a dispatched write finish even if the management caller goes away.
     // Only a complete reply or reaping the Instance lets a Roll follow it.
     match tokio::spawn(session.forward(deadline, request, writes)).await {
@@ -129,23 +131,22 @@ pub(super) async fn forward(
     }
 }
 
+/// The whole of `body` and its length, refused past `limit`, as soon as a
+/// declared `length` is.
 async fn upload(
     mut body: Body,
     length: Option<u64>,
     limit: usize,
 ) -> Result<(u64, Body), UploadError> {
     let limit = limit as u64;
-    if let Some(length) = length {
-        // Hyper enforces the incoming HTTP framing. A declared length can
-        // stream straight through; an incomplete upload fails the connection.
-        return if length > limit {
-            Err(UploadError::TooLarge)
-        } else {
-            Ok((length, body))
-        };
+    if length.is_some_and(|length| length > limit) {
+        return Err(UploadError::TooLarge);
     }
-    // R2 needs an exact length and no oversized request may partly commit.
-    // Stage an unknown-length body in an anonymous file, never in RAM.
+    // A client that leaves, or a token that ends, mid-upload must fail the
+    // request before the Instance hears of it: a write cut short there reaps
+    // the Instance. R2 needs an exact length too. Stage the body, whether it
+    // declares its length (which hyper holds it to) or not, in an anonymous
+    // file, never in RAM: it goes with the request.
     let mut file = tempfile::tempfile()
         .map(tokio::fs::File::from_std)
         .map_err(UploadError::Stage)?;
