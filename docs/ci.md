@@ -33,8 +33,10 @@ A release pull request opened with `GITHUB_TOKEN` does not start `test.yml`; clo
 
 Versions up to 1.0.0 are only in the private Forgejo registry. The first version on npm is the next one.
 
-1. Push the `organism-alchemy-v*` tags to GitHub and create a GitHub release for `organism-alchemy-v1.0.0`, so release-please finds its starting point.
-2. In GitHub, create the environment `npm`, limited to `main`, with yourself as a required reviewer. Add a tag ruleset that restricts who can create, move or delete `organism-alchemy-v*`, but still lets the release workflow create them. Under Actions settings, allow GitHub Actions to create and approve pull requests.
+GitHub already has the older tags, a release for `organism-alchemy-v1.0.0` as release-please's starting point, an `npm` environment limited to `main`, a ruleset that stops release tags from being moved or deleted, and permission for Actions to open pull requests.
+
+1. Make the repository public.
+2. Add yourself as a required reviewer of the `npm` environment. GitHub does not offer that for a private repository on this plan.
 3. Set `RELEASES_ENABLED` to `true`, run `release.yml` from `main`, and merge the release pull request it opens.
 4. Publish that version by hand, since a trusted publisher can only be added to an existing package. From a checkout of its tag:
 
