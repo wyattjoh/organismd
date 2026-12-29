@@ -61,7 +61,11 @@ There is no per-request CPU limit. A worker in an endless loop keeps going until
 
 ## Request size
 
-`limits.maxRequestBodyBytes` caps request bodies for all apps, at 1 GiB by default. Larger requests get a `413`. If a request does not declare its length, your worker sees it only after the whole body has arrived.
+`limits.maxRequestBodyBytes` caps request bodies for all apps, at 1 GiB by default. A request that declares a larger `Content-Length` gets a `413` before your worker runs.
+
+If a request does not declare its length, your worker receives the body as it arrives. At the limit the body is cut off, and your worker's read of it fails. That failure is lost if your worker passes the body on with `fetch(request)`, to a Durable Object or another worker: the receiver sees a cut-off body as a complete one, whether it went over the limit or its client left. Where that matters, require a `Content-Length`, pass the stream over RPC, or read the body before you forward it.
+
+A `GET` or `HEAD` body that does not declare its length may hold at most 64 KiB.
 
 ## Ports
 
