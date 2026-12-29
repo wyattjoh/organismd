@@ -42,11 +42,13 @@ test("the profile deployment path leaves unset environment values absent", async
 });
 
 test("explicit deployment URLs validate and the API token is redacted", async () => {
-  const token = "fixture-only-console-token";
+  const token = "fixture-only-deploy-token";
+  const runtimeToken = "fixture-only-console-token";
   const result = await load({
     ORGANISM_URL: "https://deploy.example.test",
     ORGANISM_API_TOKEN: token,
     ORGANISM_RUNTIME_URL: "http://127.0.0.1:9000",
+    ORGANISM_RUNTIME_TOKEN: runtimeToken,
   });
   expect(result.code).toBe(0);
   const values = JSON.parse(result.stdout);
@@ -54,6 +56,8 @@ test("explicit deployment URLs validate and the API token is redacted", async ()
   expect(values.ORGANISM_RUNTIME_URL).toBe("http://127.0.0.1:9000");
   expect(values.ORGANISM_API_TOKEN).not.toBe(token);
   expect(result.stdout + result.stderr).not.toContain(token);
+  expect(values.ORGANISM_RUNTIME_TOKEN).not.toBe(runtimeToken);
+  expect(result.stdout + result.stderr).not.toContain(runtimeToken);
 });
 
 test("malformed deployment URLs are refused", async () => {

@@ -24,5 +24,5 @@ The TCP API took one bearer token from organismd's environment, and every App re
 - A deploy token's `GET /status` lists only its Scope's Apps and the Organism-wide facts a deploy reads; its `GET /events` is refused.
 - Every route needs an entry in the authorization table, which a test checks against the routers.
 - organismd refuses to start when it can't read `_organism/api-tokens.json`.
-- The console App holds an observer token, so a compromise of it no longer yields admin.
+- The console App holds an observer token, so a compromise of it no longer yields admin. Its deploy takes that token apart from the deploying credential (an observer can't take a Stack lease, and a deploy token can't read `/events`), and is refused when it is unset or the same.
 - When a token was last used is kept in memory only, so authenticating never writes to the bucket.

@@ -155,7 +155,7 @@ After upgrading from a release that stored them in plaintext:
 
 1. Deploy organismd. In the background it reseals the existing State in place; `organismctl status` shows `State reseal: running`, then `done`.
 2. Run `organismctl status --json` and read `stateReseal.rotate`: each stack and stage, its Apps, and the names of the secrets that sat in plaintext.
-3. Rotate each listed secret at its source (Doppler, `.env`, …) and run `alchemy deploy`; the entry clears once the stage no longer holds the old value. Rotate the daemon's `ORGANISM_API_TOKEN` too when a console carries it. The first deploy of each Worker with secrets after upgrading updates it once, since its secrets digest is now keyed.
+3. Rotate each listed secret at its source (Doppler, `.env`, …) and run `alchemy deploy`; the entry clears once the stage no longer holds the old value. Rotate the daemon's `ORGANISM_API_TOKEN` too if a console was ever deployed with it. The first deploy of each Worker with secrets after upgrading updates it once, since its secrets digest is now keyed.
 4. Once a backup taken after the reseal is verified, forget the backup snapshots taken before it, and compact the storage (for SeaweedFS, `volume.vacuum`) so overwritten objects are gone.
 
 ## Scope storage credentials

@@ -1,5 +1,5 @@
-// organismd's authenticated TCP API. The bearer token `ORGANISM_API_TOKEN`
-// is a Brokered secret, so it never enters the Worker's Artifact.
+// organismd's authenticated TCP API. The bearer token `ORGANISM_API_TOKEN`,
+// the deploy's observer `ORGANISM_RUNTIME_TOKEN`, is a Brokered secret, so it never enters the Worker's Artifact.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";

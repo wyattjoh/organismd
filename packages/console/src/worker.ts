@@ -4,6 +4,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import ConsoleLive from "./live.ts";
@@ -22,6 +23,26 @@ export default class Console extends Cloudflare.Worker<Console>()(
     const runtimeUrl = yield* Config.option(Config.String("ORGANISM_RUNTIME_URL")).pipe(
       Effect.orDie,
     );
+    // The Worker never holds the credential that deploys it: it is public,
+    // and only reads.
+    const token = Redacted.make(
+      Option.match(
+        yield* Config.option(Config.Redacted("ORGANISM_RUNTIME_TOKEN")).pipe(Effect.orDie),
+        { onNone: () => "", onSome: (value) => Redacted.value(value).trim() },
+      ),
+    );
+    if (
+      Redacted.value(token) === "" ||
+      Redacted.value(token) === Redacted.value(connection.token).trim()
+    ) {
+      return yield* Effect.die(
+        new Error(
+          "Console: set ORGANISM_RUNTIME_TOKEN to an observer API token " +
+            "(organismctl token create --name console --observer) " +
+            "other than the one that deploys",
+        ),
+      );
+    }
     // The App's name, pinned so it stays put; the stack test deploys
     // another name its Organism lets reach the API.
     const name = yield* Config.String("ORGANISM_CONSOLE_NAME").pipe(
@@ -35,7 +56,7 @@ export default class Console extends Cloudflare.Worker<Console>()(
         ...(Option.isSome(runtimeUrl)
           ? { ORGANISM_RUNTIME_URL: runtimeUrl.value }
           : { ORGANISM_URL: connection.url }),
-        ORGANISM_API_TOKEN: connection.token,
+        ORGANISM_API_TOKEN: token,
         SITE: yield* Site,
       },
       compatibility: { date: "2026-09-01" },

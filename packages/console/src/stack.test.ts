@@ -1,23 +1,29 @@
-import { expect } from "bun:test";
+import { describe, expect } from "bun:test";
 import { Stage } from "alchemy/Stage";
 import * as Test from "@alchemy.run/test/Bun";
+import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Redacted from "effect/Redacted";
 import * as Organism from "@wyattjoh/organism-alchemy";
 import ConsoleStack from "../alchemy.run.ts";
 
-// Compiles the console's stack in local mode, so no Organism is needed. The
-// console Worker's props still resolve Organism credentials, so give it a
-// placeholder pair when the environment has none; nothing is contacted.
-if (process.env.ORGANISM_URL === undefined && process.env.ORGANISM_API_TOKEN === undefined) {
-  process.env.ORGANISM_URL = "http://127.0.0.1:1";
-  process.env.ORGANISM_API_TOKEN = "unused";
-}
+// Compiles the console's stack in local mode, so no Organism is needed and
+// nothing is contacted. Each case brings its own environment.
+const deploy = { ORGANISM_URL: "http://127.0.0.1:1", ORGANISM_API_TOKEN: "deploy-credential" };
 const { test } = Test.make({ providers: Organism.providers(), dev: true, sidecar: false });
+
+const compile = (env: Record<string, string>) =>
+  ConsoleStack.pipe(
+    Effect.provideService(Stage, "unit"),
+    Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnvRecord(env)),
+  );
 
 test(
   "the console is its Worker, named console, serving a private Vite SPA",
   Effect.gen(function* () {
-    const stack = yield* ConsoleStack.pipe(Effect.provideService(Stage, "unit"));
+    const stack = yield* compile({ ...deploy, ORGANISM_RUNTIME_TOKEN: "runtime-observer" });
     const resources = Object.values(stack.resources);
     const worker = resources.find((resource) => resource.LogicalId === "Console");
     const site = resources.find((resource) => resource.LogicalId === "ConsoleSite");
@@ -28,8 +34,30 @@ test(
     expect(site?.Type).toBe("Cloudflare.Worker");
     expect(site?.Props).toHaveProperty("vite");
     expect(site?.Props).toHaveProperty("workersDev", false);
-    expect(Object.keys((worker?.Props as { env?: object } | undefined)?.env ?? {})).toContain(
-      "SITE",
+    const env = (worker?.Props as { env?: Record<string, unknown> } | undefined)?.env ?? {};
+    expect(Object.keys(env)).toContain("SITE");
+    // The Worker holds the runtime token and never the deploy credential.
+    const secrets = Object.values(env).flatMap((value) =>
+      Redacted.isRedacted(value) ? [Redacted.value(value)] : [],
     );
+    expect(secrets).toEqual(["runtime-observer"]);
   }),
 );
+
+describe("a deploy without a separate runtime token is refused", () => {
+  for (const [title, runtime] of [
+    ["unset", {}],
+    ["empty", { ORGANISM_RUNTIME_TOKEN: " " }],
+    ["the deploy credential", { ORGANISM_RUNTIME_TOKEN: "deploy-credential" }],
+  ] as const) {
+    test(
+      title,
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(compile({ ...deploy, ...runtime }));
+        const message = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "deployed";
+        expect(message).toContain("set ORGANISM_RUNTIME_TOKEN to an observer API token");
+        expect(message).not.toContain("deploy-credential");
+      }),
+    );
+  }
+});

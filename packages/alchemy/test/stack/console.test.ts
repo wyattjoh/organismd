@@ -33,7 +33,12 @@ export default Alchemy.Stack("ConsoleStreamTest", {
 }));
 `,
 });
-afterAll(() => site.dispose(), DEPLOY_TIMEOUT);
+// The console runs on an observer token of its own, never the deploying one.
+let observer: string | undefined;
+afterAll(async () => {
+  await site.dispose();
+  if (observer !== undefined) await api("DELETE", `/api-tokens/${observer}`);
+}, DEPLOY_TIMEOUT);
 
 const connect = async () => {
   const socket = new WebSocket(`ws://${await nodeAddress(name)}/api/live`);
@@ -81,7 +86,20 @@ const connect = async () => {
 test(
   "the console serves its SPA, and its Durable Object streams public snapshots and App changes, on its Node's port",
   async () => {
+    const minted = await api("POST", "/api-tokens", { name: "console", role: "observer" });
+    expect(minted.status).toBe(201);
+    observer = minted.body.id;
+    const runtimeToken: string = minted.body.token;
+    process.env.ORGANISM_RUNTIME_TOKEN = runtimeToken;
     expectSuccess("deploy console", await site.deploy());
+    // The deployed Worker holds the observer token alone.
+    const deployed = await api(
+      "GET",
+      `/state/stacks/ConsoleStreamTest/stages/${site.stage}/resources/Console`,
+    );
+    expect(deployed.status).toBe(200);
+    expect(JSON.stringify(deployed.body)).toContain(runtimeToken);
+    expect(JSON.stringify(deployed.body)).not.toContain(process.env.ORGANISM_API_TOKEN!);
     expect((await fetchApp(name, "/api/live")).status).toBe(426);
     // The Worker serves the SPA it binds, deep links included.
     for (const route of ["/", "/apps/shop"]) {
@@ -101,6 +119,7 @@ test(
         ).toContainEqual({ name: "ConsoleLive", class_name: "ConsoleLive" });
         const serialized = JSON.stringify(message);
         expect(serialized).not.toContain(process.env.ORGANISM_API_TOKEN!);
+        expect(serialized).not.toContain(runtimeToken);
         expect(serialized).not.toContain('"managedBy"');
         expect(serialized).not.toContain('"owner"');
       }
