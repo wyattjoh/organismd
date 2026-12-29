@@ -194,6 +194,11 @@ export type Client = {
     settings?: CommitSettings | undefined,
   ) => Effect.Effect<CommitResult, OrganismApiError>;
   /**
+   * Whether the deploy holds a Stack lease, so the Apps it creates or takes
+   * over are managed by its stack; never with a state organismd doesn't keep.
+   */
+  leased: () => boolean;
+  /**
    * The key, hex, that the deploy's stack and stage key their secrets
    * digests with, which organismd derives from its secrets identity and
    * hands only to the holder of that stage's live Stack lease; `undefined`
@@ -582,6 +587,7 @@ export const make = (
         },
         { leased: true },
       ).pipe(Effect.map((response) => response.body)),
+    leased: () => fence.held() !== undefined,
     digestKey: () => {
       const held = fence.held();
       if (held === undefined) {

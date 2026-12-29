@@ -18,7 +18,7 @@ The TCP API took one bearer token from organismd's environment, and every App re
 
 ## Consequences
 
-- A stack whose App predates leased creates, and so has no `managedBy`, must be deployed once by an admin with `alchemy deploy --adopt` before it can be changed or destroyed through Alchemy again.
+- A stack whose App predates leased creates, and so has no `managedBy`, must be deployed once by an admin with `alchemy deploy --adopt` before it can be changed or destroyed through Alchemy again. This applies to a stack that keeps its state in `Organism.state()`: one that keeps it elsewhere presents no Stack lease, so no stack ever manages its Apps and an admin deploys it as before, without `--adopt`.
 - A compromised repo reaches only its own stack's Apps, State and leases. It can still take free names in the Organism-wide namespaces (App names, unless its Scope lists them, and Worker Services), and exhaust the memory budget its Apps may claim.
 - A Commit by a deploy token may still claim any free public hostname under the Organism's domains. An allowlist of hostnames per Scope is deferred to PRO-480; until then this is a known residual.
 - Artifacts stay global and content-addressed, so a deploy token that learns another stack's Artifact id can deploy that code into its own App. Artifacts carry no secrets or App tokens (ADR 0005).

@@ -462,7 +462,7 @@ const unboundAppOf = Effect.fn(function* (
   const recorded = recordedAppsOf(yield* recordedWorkersOf(yield* Stack));
   const app = namedApp(ownAppOf(output), recorded.get(worker.fqn))?.app;
   const view = app === undefined ? undefined : yield* client.getApp(app);
-  return view !== undefined && (yield* needsBinding(worker, view)) ? view : undefined;
+  return view !== undefined && (yield* needsBinding(client, worker, view)) ? view : undefined;
 });
 
 /**

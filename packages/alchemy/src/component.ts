@@ -516,12 +516,14 @@ export const ownedByStack = Effect.fn(function* (view: Client.AppView) {
 /**
  * Whether the App `view`, which the state records for the Worker, still has
  * to be bound to this stack: one of its own that no stack manages, as from
- * before leased creates, which only a deploy that adopts may change. The
- * state may name any App, so one that someone else owns is refused, whether
+ * before leased creates, which only a deploy that adopts may change. A deploy
+ * without a Stack lease has nothing to bind it with, and organismd takes its
+ * changes to such an App as they are, so it never has to. The state may name any App, so one that someone else owns is refused, whether
  * or not this deploy adopts: `--adopt` takes over an App by the name a Worker
  * declares, never by what the state alone says.
  */
 export const needsBinding = Effect.fn(function* (
+  client: Client.Client,
   worker: { id: string; fqn: string },
   view: Client.AppView,
 ) {
@@ -530,7 +532,7 @@ export const needsBinding = Effect.fn(function* (
       message: `Organism: the state records Worker ${worker.id} in App ${view.name}, which ${view.owner ?? "another"} owns, not this stack, so it is left as it is. Correct the Worker's row in the state, or remove the Worker, which leaves that App alone`,
     });
   }
-  return (view.managedBy ?? undefined) === undefined;
+  return client.leased() && (view.managedBy ?? undefined) === undefined;
 });
 
 /**
@@ -560,7 +562,7 @@ const recordedApp = Effect.fn(function* (
   app: string,
 ) {
   const view = yield* client.getApp(app);
-  if (view === undefined || !(yield* needsBinding(worker, view))) {
+  if (view === undefined || !(yield* needsBinding(client, worker, view))) {
     return view;
   }
   yield* refuseUnbound(worker, view);

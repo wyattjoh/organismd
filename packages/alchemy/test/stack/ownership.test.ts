@@ -1,7 +1,8 @@
 // A deploy changes and deletes only Apps its stack manages, whatever App the
 // state names: a Worker's recorded App that someone else owns is left alone,
 // and one of the stack's own that no stack manages, from before leased
-// creates, is bound to it only with `--adopt`.
+// creates, is bound to it only with `--adopt`. A deploy whose state is kept
+// elsewhere holds no Stack lease to bind one to, and needs no such thing.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   api,
@@ -146,6 +147,31 @@ describe("a stack's own App that no stack manages", () => {
       shop.write("worker.ts", workerSource("v2"));
       expectSuccess("alchemy deploy", await shop.deploy());
       expect(await serve(shop.stage)).toEqual({ status: 200, body: "v2" });
+      expectSuccess("alchemy destroy", await shop.destroy());
+      expect((await api("GET", `/apps/${name}`)).status).toBe(404);
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("a stack keeping its state outside the Organism", () => {
+  const shop = stack({
+    "alchemy.run.ts": stackSource({}).replace("Organism.state()", "Alchemy.localState()"),
+    "worker.ts": workerSource("v1"),
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "changes and deletes its App, which no stack manages, without --adopt",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      const { name, managedBy } = (await appFor(shop.stage))!;
+      expect(managedBy ?? null).toBeNull();
+
+      shop.write("worker.ts", workerSource("v2"));
+      expectSuccess("alchemy deploy", await shop.deploy());
+      expect(await serve(shop.stage)).toEqual({ status: 200, body: "v2" });
+
       expectSuccess("alchemy destroy", await shop.destroy());
       expect((await api("GET", `/apps/${name}`)).status).toBe(404);
     },
