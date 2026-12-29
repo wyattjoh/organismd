@@ -54,6 +54,29 @@ In these cases nothing serves for a short time:
 
 Write migrations that the previous version of your code can tolerate, because that version can end up running against the new schema.
 
+## Size limits
+
+Organism refuses a deploy that is over one of these fixed limits, and names the field and the limit. An app that was deployed before a limit existed keeps running, and must fit at its next deploy.
+
+| For one app | Limit |
+| --- | --- |
+| Workers | 64 |
+| Workers with a Tailscale service | 64 |
+| Public hostnames | 64 |
+| Tailscale tags on one service | 16 |
+| Plain variables, names and values | 8 MiB, counted once for each worker |
+| Built code of all workers | 256 MiB as stored, counted once for each worker |
+
+| For one worker | Limit |
+| --- | --- |
+| Configuration | 1 MiB |
+| D1 databases | 32 |
+| Durable Object classes | 256 |
+| D1 migration files | 1,000 |
+| WebAssembly modules | 64 |
+
+"Counted once for each worker" means that two workers which share the same code or variables count them twice. Static files are not part of the built code and have [their own limits](/docs/static-assets).
+
 ## Crashes
 
 If an instance exits, Organism starts the same commit again. The first restart waits one second, and the wait doubles up to 60 seconds. It resets once an instance has stayed up for 60 seconds. An instance that is running but does not answer is reported as not ready, and is not restarted.
