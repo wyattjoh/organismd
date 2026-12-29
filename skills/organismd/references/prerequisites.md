@@ -1,24 +1,14 @@
 # Deployment prerequisites
 
-## Consume the private provider
+## Install the provider
 
-The provider `@wyattjoh/organism-alchemy` is published to the private Forgejo npm registry, from `packages/alchemy` in the organismd repository. For a new application, start from the create-organism-app template (`ssh://forgejo@git.trex-neon.ts.net/wyattjoh/create-organism-app.git`): its CLI, `create-organism-app create --agent`, renders a Bun + Effect app that already installs the provider, pins the versions below and carries a guarded Forgejo deploy. The rest of this section adapts an existing application repository.
-
-Map the scope to the registry in the application's `.npmrc`, with nothing else in it:
-
-```ini
-@wyattjoh:registry=https://git.trex-neon.ts.net/api/packages/wyattjoh/npm/
-```
-
-The package-read credential belongs in the user's own untracked `~/.npmrc` (`//git.trex-neon.ts.net/api/packages/wyattjoh/npm/:_authToken=<token>`, mode 0600), never in the repository; a project `_authToken` line would override it. Reuse a saved credential, and ask the user before writing one.
-
-Install the provider alone. Its manifest pins the Alchemy, `@alchemy.run/cloudflare` and Effect versions it was built with, so they come along:
+The provider `@wyattjoh/organism-alchemy` is on npm, published from `packages/alchemy` in the organismd repository. Install the provider alone. Its manifest pins the Alchemy, `@alchemy.run/cloudflare` and Effect versions it was built with, so they come along:
 
 ```sh
 bun add @wyattjoh/organism-alchemy
 ```
 
-An application that already depends on any of them must resolve to the same versions: read the installed provider's `package.json`, match its pins, and hold every `@effect/*` package at that Effect version through `overrides`. Check with `bun why effect` that there is one copy; separate Effect copies can make Redacted secrets unreadable. Import `Cloudflare` from `@alchemy.run/cloudflare`, not from `alchemy/Cloudflare`, which provider releases up to 0.8.0 used. Commit the generated lockfile with its registry tarball and integrity.
+An application that already depends on any of them must resolve to the same versions: read the installed provider's `package.json`, match its pins, and hold every `@effect/*` package at that Effect version through `overrides`. Check with `bun why effect` that there is one copy; separate Effect copies can make Redacted secrets unreadable. Import `Cloudflare` from `@alchemy.run/cloudflare`, not from `alchemy/Cloudflare`, which provider releases up to 0.8.0 used. Commit the generated lockfile.
 
 Adapt the existing package manager and lockfile rather than adding a second one. Confirm the application can import `alchemy`, `@alchemy.run/cloudflare` (on the newer releases), `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.
 

@@ -1,8 +1,7 @@
 name: Release Alchemy to npm
 
 # Two parts, each off until its repository variable is 'true'; see docs/ci.md.
-# RELEASES_ENABLED runs release-please, so Forgejo stays the only version
-# authority until then. NPM_PUBLISH publishes a release to public npm with
+# RELEASES_ENABLED runs release-please. NPM_PUBLISH publishes a release to public npm with
 # trusted publishing, after a release-please release or a dispatch naming an
 # existing tag. npm ties the trusted publisher to this file name and the npm
 # environment, so both parts stay here.

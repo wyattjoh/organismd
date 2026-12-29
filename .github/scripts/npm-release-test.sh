@@ -10,8 +10,7 @@ export fixture
 mkdir -p "$fixture/packages/alchemy/src"
 : > "$fixture/packages/alchemy/src/index.ts"
 manifest="$fixture/packages/alchemy/package.json"
-printf '%s\n' '{"name":"@wyattjoh/organism-alchemy","version":"1.2.3","files":["src"],"publishConfig":{"registry":"https://forge.invalid/npm/"}}' > "$manifest"
-original=$(< "$manifest")
+printf '%s\n' '{"name":"@wyattjoh/organism-alchemy","version":"1.2.3","files":["src"],"publishConfig":{"access":"public","registry":"https://registry.npmjs.org/"}}' > "$manifest"
 tag=organism-alchemy-v1.2.3
 tarball="$fixture/out/wyattjoh-organism-alchemy-1.2.3.tgz"
 
@@ -38,8 +37,6 @@ export REGISTRY_BODY='{"versions":{"1.2.3":{}}}'
 
 (cd "$fixture" && bash "$script" pack "$tag" out 2> /dev/null)
 test -f "$tarball"
-test "$(< "$manifest")" = "$original"
-tar -xOzf "$tarball" package/package.json | grep -Fq '"access": "public"'
 tar -tzf "$tarball" | grep -Fqx package/src/index.ts
 
 # run_case <registry status> <exit status> <published: yes|no> [tag] [tarball]
@@ -63,7 +60,8 @@ unset CURL_FAILURE
 run_case 404 1 no organism-alchemy-v9.9.9
 run_case 404 1 no v1.2.3
 NPM_VERSION=11.4.0 run_case 404 1 no
-# A tarball that still names another registry is never published.
+# A tarball that names another registry is never published.
+printf '%s\n' '{"name":"@wyattjoh/organism-alchemy","version":"1.2.3","files":["src"],"publishConfig":{"registry":"https://forge.invalid/npm/"}}' > "$manifest"
 (cd "$fixture/packages/alchemy" && bun pm pack --destination "$fixture/raw" > /dev/null)
 run_case 404 1 no "$tag" "$fixture/raw/wyattjoh-organism-alchemy-1.2.3.tgz"
 echo 'npm release pack, tag, version, skip, and registry guards passed'

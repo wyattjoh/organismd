@@ -26,7 +26,7 @@ Deploy the application's Workers through Alchemy to the intended Organism and st
 
 ## Establish the target
 
-Read [prerequisites](references/prerequisites.md) when installing the private provider package, preparing an application repository, or starting organismd. Reuse a running daemon unless host setup is requested.
+Read [prerequisites](references/prerequisites.md) when installing the provider package, preparing an application repository, or starting organismd. Reuse a running daemon unless host setup is requested.
 
 Identify:
 

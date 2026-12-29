@@ -6,9 +6,10 @@ test("packs the Bun-source entrypoint and generated Worker's runtime", async () 
   expect(manifest.version).toMatch(/^\d+\.\d+\.\d+$/);
   expect(manifest).not.toHaveProperty("private", true);
   expect(manifest.exports["."]).toBe("./src/index.ts");
-  expect(manifest.publishConfig.registry).toBe(
-    "https://git.trex-neon.ts.net/api/packages/wyattjoh/npm/",
-  );
+  expect(manifest.publishConfig).toEqual({
+    access: "public",
+    registry: "https://registry.npmjs.org/",
+  });
 
   const process = Bun.spawn([Bun.argv[0]!, "pm", "pack", "--dry-run", "--ignore-scripts"], {
     cwd: fileURLToPath(new URL("../..", import.meta.url)),

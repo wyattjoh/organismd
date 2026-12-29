@@ -34,17 +34,9 @@ Checking a box in the bot's open Dependency Dashboard, or in an open bot PR that
 
 ## Provider distribution
 
-`@wyattjoh/organism-alchemy` publishes TypeScript source for Bun consumers, including `src/runtime.ts`, which the Worker builder resolves relative to its own module. The package pins its Alchemy and Effect dependencies; consumers must keep their Effect overrides aligned. Configure the `@wyattjoh` scope to use `https://git.trex-neon.ts.net/api/packages/wyattjoh/npm/` and supply a package-read credential for private installs. Do not commit registry credentials.
+`@wyattjoh/organism-alchemy` publishes TypeScript source for Bun consumers, including `src/runtime.ts`, which the Worker builder resolves relative to its own module. The package pins its Alchemy and Effect dependencies; consumers must keep their Effect overrides aligned.
 
-Pushes to `main` run [Release Alchemy](../.forgejo/workflows/release.yml) using the Forgejo-aware fork of release-please, pinned to a full commit in `wyattjoh/release-please` (not the GitHub-only upstream Action or the public npm package). Releasable Conventional Commits affecting `packages/alchemy` open or update a version/changelog PR. Merge that PR to create an `organism-alchemy-v<version>` release and publish its exact tagged source after formatting, lint, typecheck, unit tests, and a pack dry run. Only Alchemy is released; the private workspace and console are excluded. Breaking changes stay below 1.0 until deliberately promoted. The bootstrap SHA excludes history before this branch's package-distribution work.
-
-Configure these repository Actions secrets before enabling releases:
-
-- `RELEASE_PLEASE_TOKEN`: a Forgejo token able to read the private `wyattjoh/release-please` fork and read/write this repository's branches, tags, releases, PRs, issues, labels, and comments. The fork's exact least-privilege scope matrix is not independently verified; verify access with the bot identity and branch protection settings.
-- `NPM_TOKEN`: a Forgejo credential with package read/write access for owner `wyattjoh`. The workflow creates an ephemeral `packages/.npmrc` (Bun reads the workspace root's, not the package's) referencing this environment variable and removes it on exit; no token is committed.
-- `DEVENV_AGENTS_TOKEN`: the existing optional CI credential for the private devenv input, if required by your runner.
-
-`publishConfig.registry` targets Forgejo rather than public npm. Already-published versions are skipped; registry authentication, transport, and server errors fail the job rather than being treated as a missing version. If publication fails after a release is created, rerun the workflow (or use `workflow_dispatch` on `main`) before merging another release PR. The publish job checks out the release tag's source but runs the publication scripts from the workflow's own commit, so a fix to them on `main` applies to an existing release. Never overwrite a published version. Publishing and a clean authenticated install must succeed before a consumer switches from its local provider link to the registry version.
+It is released from GitHub to public npm; see [CI and releases](ci.md#releases). Only the provider is released; the private workspace and console are excluded. Never overwrite a published version.
 
 ## Agent skills
 

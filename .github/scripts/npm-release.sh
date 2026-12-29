@@ -2,13 +2,11 @@
 # Publishes a released @wyattjoh/organism-alchemy to public npm. Run from the
 # repository root of the release tag's checkout.
 #
-#   npm-release.sh pack <tag> <directory>   pack, with publishConfig for npm
+#   npm-release.sh pack <tag> <directory>   pack and verify
 #   npm-release.sh publish <tag> <tarball>  verify, then publish if missing
 #
-# The checkout keeps its Forgejo publishConfig, which the Forgejo release
-# asserts; only the packed package.json is rewritten. publish needs npm 11.5.1
-# or newer and the workflow's OIDC identity, and takes no token. DRY_RUN=1
-# passes --dry-run to npm.
+# publish needs npm 11.5.1 or newer and the workflow's OIDC identity, and takes
+# no token. DRY_RUN=1 passes --dry-run to npm.
 set -euo pipefail
 
 name=@wyattjoh/organism-alchemy
@@ -36,29 +34,16 @@ verify() {
   ' "$tag" "$name" "$registry"
 }
 
-# Not local to their functions: the EXIT trap reads it after they return.
+# Not local to publish: the EXIT trap reads it after publish returns.
 work=""
 
 pack() {
   local tag=$1 out=$2 packed
   mkdir -p "$out"
   out=$(cd "$out" && pwd)
-  work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
-  (cd packages/alchemy && bun pm pack --ignore-scripts --destination "$work" >&2)
-  packed=("$work"/*.tgz)
-  tar -xzf "${packed[0]}" -C "$work"
-  node -e '
-    const fs = require("fs");
-    const [file, registry] = process.argv.slice(1);
-    const p = JSON.parse(fs.readFileSync(file, "utf8"));
-    p.publishConfig = { registry, access: "public" };
-    fs.writeFileSync(file, JSON.stringify(p, null, 2) + "\n");
-  ' "$work/package/package.json" "$registry"
-  # Files only, as the original had no directory entries.
-  (cd "$work" && find package -type f | sort > files &&
-    COPYFILE_DISABLE=1 tar -czf "$out/${packed[0]##*/}" -T files)
-  verify "$tag" "$out/${packed[0]##*/}"
+  (cd packages/alchemy && bun pm pack --ignore-scripts --destination "$out" >&2)
+  packed=("$out"/*.tgz)
+  verify "$tag" "${packed[0]}"
 }
 
 publish() {

@@ -4,9 +4,7 @@
 
 ## Alchemy beta.88 compatibility
 
-The release-please configuration temporarily sets `release-as: 1.0.0` to create the workerd-only major release; the released manifest remains unchanged until its version PR is merged. Remove that one-shot override after the release PR updates `.release-please-manifest.json` to `1.0.0`, before preparing another release. Do not publish from this preparation branch.
-
-The `1.0.0` release requires the coordinated dependency versions below:
+Version 1 requires the coordinated dependency versions below:
 
 - `alchemy`, `@alchemy.run/cloudflare` and any other `@alchemy.run/*` dependencies: `2.0.0-beta.88`.
 - `effect` and any `@effect/*` dependencies or overrides: `4.2.1`.

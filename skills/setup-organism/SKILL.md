@@ -30,7 +30,7 @@ Configure the project's chosen Alchemy stack to target the intended Organism, pr
 
 Read the target repository's guidance, manifests/lockfile, Alchemy stack entries, Worker/runtime entry points, binding layers, build scripts, and CI/deployment configuration. Identify the installed Alchemy API generation: this provider uses the Effect-based `Alchemy.Stack` API, not legacy async Alchemy. Treat a required Alchemy/Effect upgrade as a separate decision, not a mechanical import replacement.
 
-Locate the organismd source checkout. If `$SKILL_DIR/../..` contains `packages/alchemy/package.json` and `docs/adr/0013-worker-is-the-deploy-unit.md`, use it; otherwise ask for its location. The provider is private, published to the Forgejo npm registry rather than npm. Read its manifest and `packages/package.json` overrides for authoritative versions, and `packages/alchemy/src/index.ts`, `packages/alchemy/src/providers.ts`, and `packages/alchemy/src/checks.ts` for the available API and refusals. Installed source wins over newer general Alchemy examples.
+Locate the organismd source checkout. If `$SKILL_DIR/../..` contains `packages/alchemy/package.json` and `docs/adr/0013-worker-is-the-deploy-unit.md`, use it; otherwise ask for its location. Read its manifest and `packages/package.json` overrides for authoritative versions, and `packages/alchemy/src/index.ts`, `packages/alchemy/src/providers.ts`, and `packages/alchemy/src/checks.ts` for the available API and refusals. Installed source wins over newer general Alchemy examples.
 
 Call the Skill tool with "organismd" for provider prerequisites and feature constraints, keeping this task setup-only rather than following its deployment workflow. When general Alchemy syntax needs clarification, call the Skill tool with "alchemy" and check the answer against the project's pinned dependency. Where the harness has no Skill tool, use its supported skill-loading mechanism. If the companion skill is unavailable, use the checkout's `docs/`, relevant ADRs, and provider source rather than guessing.
 
@@ -52,7 +52,7 @@ Confirm unresolved decisions together, leading with recommendations: stack entry
 
 ## Configure the approved target
 
-Use the existing package manager/workspace and lockfile. Install `@wyattjoh/organism-alchemy` from the Forgejo npm registry as the organismd skill's prerequisites describe: a project `.npmrc` holding only the scope-to-registry mapping, the read credential in the user's own `~/.npmrc`, and an exact release pinned with its Alchemy/Effect versions and required `@effect/*` overrides. Ensure the provider and application resolve a single Effect installation: separate copies can make Redacted secrets unreadable. Commit the generated lockfile; never link a machine-only `file:` path.
+Use the existing package manager/workspace and lockfile. Install `@wyattjoh/organism-alchemy` from npm as the organismd skill's prerequisites describe: an exact release pinned with its Alchemy/Effect versions and required `@effect/*` overrides. Ensure the provider and application resolve a single Effect installation: separate copies can make Redacted secrets unreadable. Commit the generated lockfile; never link a machine-only `file:` path.
 
 Reuse the existing resource declarations and compose the Organism provider with unrelated provider layers the stack still needs. Adapt this minimal example to the approved stack and existing Worker rather than replacing the whole stack:
 

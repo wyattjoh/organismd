@@ -142,7 +142,6 @@ checks() {
   cargo fmt --check
   bash .forgejo/scripts/changed-scope-test.sh
   bun install --cwd packages --frozen-lockfile
-  bash .forgejo/scripts/publish-alchemy-test.sh
   bash .github/scripts/npm-release-test.sh
   local package
   for package in alchemy console; do
