@@ -1358,6 +1358,28 @@ impl Supervisor {
         remove_dir(&self.credentials_dir(app, generation))
     }
 
+    /// Removes what every generation of the App but `kept` left on disk, as
+    /// a Roll cut short by a crash does. The caller holds the App's Roll
+    /// lock, so none of them runs.
+    fn remove_other_generations(&self, app: &str, kept: u64) -> anyhow::Result<()> {
+        for kind in ["nodes", "credentials"] {
+            let dir = self.app_dir(app).join(kind);
+            let entries = match std::fs::read_dir(&dir) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                entries => entries.with_context(|| format!("list {}", dir.display()))?,
+            };
+            for entry in entries {
+                let name = entry?.file_name();
+                if let Some(generation) = name.to_str().and_then(|name| name.parse().ok())
+                    && generation != kept
+                {
+                    self.remove_generation(app, generation)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The public and operator ports of App `app`'s Instance of `generation`:
     /// its slot of the block `placement` names, while the range still holds
     /// that block, no other App's Instance or record holds it, no reserved port

@@ -181,6 +181,12 @@ impl Supervisor {
         // A no-op restore must not publish against an uncertain record left
         // by a previous failed write, either.
         self.finish_repair(name).await?;
+        // The settled record names the one generation to keep.
+        if let Err(error) = self.remove_other_generations(name, fallback.generation) {
+            eprintln!(
+                "organismd: could not remove what App {name}'s other generations left: {error:#}"
+            );
+        }
         let mut loaded = LoadedArtifacts::new();
         let artifacts = tokio::select! {
             biased;

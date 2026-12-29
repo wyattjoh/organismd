@@ -94,6 +94,13 @@ fn a_killed_instance_restarts_with_backoff() {
     assert_eq!(status, 200, "{}", daemon.logs());
 }
 
+/// The names in the directory `dir`.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    (std::fs::read_dir(dir).unwrap())
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
 #[test]
 fn an_instance_restarts_whatever_modes_it_left_in_its_data_directory() {
     let harness = Harness::start();
@@ -122,6 +129,33 @@ fn an_instance_restarts_whatever_modes_it_left_in_its_data_directory() {
 
     let (status, body) = daemon.request("DELETE", "/apps/locked", None);
     assert_eq!(status, 204, "{body}");
+}
+
+#[test]
+fn a_restore_removes_what_other_generations_left() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let data = tempfile::TempDir::new().unwrap();
+    let config = || DaemonConfig {
+        data_dir: Some(data.path().to_path_buf()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    committed(&daemon, "shop", None);
+    daemon.stop();
+
+    // As a crash during a Roll leaves the candidate's.
+    let kept = ["nodes", "credentials"].map(|kind| data.path().join("apps/shop").join(kind));
+    for dir in &kept {
+        std::fs::create_dir(dir.join("1")).unwrap();
+        std::fs::write(dir.join("1/left"), "").unwrap();
+    }
+    let daemon = harness.daemon_with(&bucket, config());
+    daemon.wait_restored();
+    assert_eq!(daemon.app_get("shop", "/?name=counter-0").0, 200);
+    for dir in &kept {
+        assert_eq!(names(dir), ["0"], "{}", dir.display());
+    }
 }
 
 /// The status and body of `GET <path>` on the Instance listening on `port`,
