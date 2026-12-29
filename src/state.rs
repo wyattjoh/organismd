@@ -578,24 +578,8 @@ impl Stacks {
         let token_digest = digest(token);
         let gate = self.gate(stack);
         let _exclusive = gate.write().await;
-        let records: Vec<_> = self
-            .bucket
-            .store()
-            .list(Some(&Path::from(LEASES).join(stack)))
-            .try_collect()
-            .await
-            .context("list the stack's leases")
-            .map_err(Error::Internal)?;
         let mut mine = None;
-        for meta in records {
-            let Some(stage) = meta
-                .location
-                .filename()
-                .and_then(|name| name.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            let stage = decode(stage)?;
+        for (_, stage) in self.leased_stages(Some(stack)).await? {
             let lease = self.stage_lease(stack, &stage);
             let Known::Held(record, _) = self.known(&lease, stack, &stage).await? else {
                 continue;
@@ -823,7 +807,7 @@ impl Stacks {
     /// knows, which a daemon that died while revoking the token left.
     /// organismd's own view of the leases isn't touched otherwise.
     pub async fn end_orphaned_leases(&self, stored: impl Fn(&str) -> bool) -> Result<(), Error> {
-        let taken: Vec<Option<TokenRef>> = futures::stream::iter(self.leased_stages().await?)
+        let taken: Vec<Option<TokenRef>> = futures::stream::iter(self.leased_stages(None).await?)
             .map(|(stack, stage)| async move {
                 Ok::<_, Error>(match self.read_lease(&lease_path(&stack, &stage)?).await? {
                     Known::Held(record, _) if record.remaining().is_some() => record.api_token,
@@ -843,12 +827,20 @@ impl Stacks {
         Ok(())
     }
 
-    /// The stack and stage of every Stack lease in the bucket, live or not.
-    async fn leased_stages(&self) -> Result<BTreeSet<(String, String)>, Error> {
+    /// The stack and stage of every Stack lease in the bucket, live or not,
+    /// or of those of `stack` alone.
+    async fn leased_stages(
+        &self,
+        stack: Option<&str>,
+    ) -> Result<BTreeSet<(String, String)>, Error> {
+        let mut prefix = Path::from(LEASES);
+        if let Some(stack) = stack {
+            prefix = prefix.join(stack);
+        }
         let stored: Vec<Path> = self
             .bucket
             .store()
-            .list(Some(&Path::from(LEASES)))
+            .list(Some(&prefix))
             .map_ok(|meta| meta.location)
             .try_collect()
             .await
@@ -870,7 +862,7 @@ impl Stacks {
     /// a lease it was still taking then is either refused or ended here,
     /// since both hold the lease's transition.
     pub async fn end_leases(&self, id: &str) -> Result<usize, Error> {
-        let mut stages = self.leased_stages().await?;
+        let mut stages = self.leased_stages(None).await?;
         // One being taken for the first time isn't in the bucket yet.
         stages.extend(
             self.leases
