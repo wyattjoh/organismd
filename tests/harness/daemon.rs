@@ -73,6 +73,8 @@ pub struct DaemonConfig {
     /// The data directory; unset gives each daemon a fresh one. Pin it
     /// across a restart to keep Instance and tailnet state.
     pub data_dir: Option<PathBuf>,
+    /// organismd's working directory; unset takes the test's.
+    pub current_dir: Option<PathBuf>,
     /// The config's `storageCredentials` section, `shared` by default,
     /// since organismd refuses a fresh install that leaves it unset;
     /// `None` leaves it out.
@@ -104,6 +106,7 @@ impl Default for DaemonConfig {
             sandbox_read_paths: Vec::new(),
             sandbox_api_apps: Vec::new(),
             data_dir: None,
+            current_dir: None,
             storage_credentials: Some(json!({ "mode": "shared" })),
         }
     }
@@ -303,6 +306,9 @@ impl Harness {
             .env_remove("ORGANISM_TAILSCALE_CLIENT_SECRET")
             .env_remove("CREDENTIALS_DIRECTORY")
             .stdin(Stdio::null());
+        if let Some(dir) = &config.current_dir {
+            command.current_dir(dir);
+        }
         if let Some(token) = &config.api_token {
             command.env("ORGANISM_API_TOKEN", token);
         }

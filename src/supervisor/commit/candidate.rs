@@ -250,7 +250,12 @@ impl Supervisor {
             .await
             .map_err(Error::Internal)?;
         let app_credentials = self.app_credentials(app).map_err(Error::Internal)?;
+        // Absolute, since workerd runs in the data directory and `dataDir` may
+        // be relative.
         let credentials_dir = self.credentials_dir(app, generation);
+        let credentials_dir = fs::create_dir_all(&credentials_dir)
+            .and_then(|()| credentials_dir.canonicalize())
+            .map_err(|error| Error::Internal(error.into()))?;
         let credentials = CredentialsFile::new(
             &credentials_dir,
             &app_credentials.access_key_id,
@@ -258,9 +263,6 @@ impl Supervisor {
             app_credentials.session_token.as_deref(),
         )
         .map_err(Error::Internal)?;
-        let credentials_dir = credentials_dir
-            .canonicalize()
-            .map_err(|error| Error::Internal(error.into()))?;
         let (endpoint, region) = self.storage.storage_location();
         let fleet = self.fleet_bucket(app);
         let bucket = format!("s3://{fleet}");

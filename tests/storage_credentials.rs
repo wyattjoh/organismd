@@ -512,6 +512,43 @@ fn an_instances_credentials_file_is_outside_its_data_directory_and_goes_with_it(
     assert!(!second.exists());
 }
 
+/// workerd resolves paths against the Instance's data directory, not
+/// organismd's working directory.
+#[test]
+fn an_instance_finds_its_credentials_under_a_relative_data_directory() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let current = tempfile::TempDir::new().unwrap();
+    let identity = identity();
+    let config = || DaemonConfig {
+        current_dir: Some(current.path().to_path_buf()),
+        data_dir: Some("data".into()),
+        storage_credentials: prefix_mode(),
+        secrets_identity: Some(identity.clone()),
+        ..DaemonConfig::default()
+    };
+    let mut daemon = harness.daemon_with(&bucket, config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", writer());
+    let file = PathBuf::from(instance_env(&daemon, "shop", "AWS_CREDENTIALS_FILE"));
+    let data = current.path().canonicalize().unwrap().join("data");
+    assert!(file.starts_with(&data), "{}", file.display());
+    assert_eq!(wait_to_serve(&daemon, "shop", "/do?name=a"), "1");
+    assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=started"), "ok");
+
+    let (status, body) = daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=rotated"), "ok");
+
+    daemon.stop();
+    let daemon = harness.daemon_with(&bucket, config());
+    let count: u64 = wait_to_serve(&daemon, "shop", "/do?name=a")
+        .parse()
+        .unwrap();
+    assert!(count > 1, "{count}");
+    assert_eq!(wait_to_serve(&daemon, "shop", "/r2?k=restarted"), "ok");
+}
+
 /// organismd once kept the credentials file in the Instance's data
 /// directory; an App it left that way restarts and loses that copy.
 #[test]
