@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, counter, free_blocks, signal, try_http_get, wait_until,
+    Daemon, DaemonConfig, Harness, counter, free_blocks, only_worker, signal, try_http_get,
+    wait_until,
 };
 use serde_json::{Value, json};
 
@@ -508,4 +509,43 @@ fn an_instance_inherits_none_of_the_daemons_own_environment() {
     assert_eq!(process_env(pid, "AWS_ACCESS_KEY_ID"), None);
     assert_eq!(process_env(pid, "AWS_SECRET_ACCESS_KEY"), None);
     assert!(process_env(pid, "HOME").is_some());
+}
+
+/// A Worker whose module throws an error far longer than the stderr tail
+/// organismd keeps, which workerd prints before it exits.
+fn noisy_failure() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+throw new Error("first-of-stderr " + "x".repeat(1024 * 1024) + " last-of-stderr");
+export default { fetch() { return new Response("never"); } };
+"#,
+        },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+#[test]
+fn a_noisy_instance_leaves_a_bounded_tail_of_its_stderr() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("noisy");
+    let artifact = daemon.stage(noisy_failure());
+
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/noisy/commit",
+        Some(only_worker("noisy", &artifact)),
+    );
+
+    // The Instance wrote a mebibyte and still exited, so its stderr was
+    // drained, and the refusal quotes only the end of it.
+    assert_eq!(status, 500, "{}", daemon.logs());
+    let error = body.to_string();
+    let head: String = error.chars().take(500).collect();
+    assert!(error.len() < 80 * 1024, "{} bytes: {head}", error.len());
+    assert!(error.contains("last-of-stderr"), "{head}");
+    assert!(!error.contains("first-of-stderr"), "{head}");
 }

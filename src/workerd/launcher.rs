@@ -9,6 +9,7 @@
     reason = "the launcher is a public seam consumed by INFRA-445 and INFRA-446"
 )]
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -32,6 +33,9 @@ use crate::workerd::cgroup::InstanceCgroup;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+/// How much of an Instance's stderr organismd keeps to explain a failure. It
+/// is daemon memory, which the Instance's Ceiling doesn't bound.
+const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 /// Bound listeners owned by organismd and passed to workerd by descriptor.
 pub struct InstanceSockets {
@@ -327,14 +331,13 @@ impl Instance {
             .context("workerd stderr was not piped")?;
         let confidential = spec.confidential_config;
         let stderr_task = tokio::spawn(async move {
-            let mut s = stderr;
-            let mut b = Vec::new();
+            let mut stderr = stderr;
             if confidential {
-                let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                Vec::new()
             } else {
-                let _ = s.read_to_end(&mut b).await;
+                drain_to_tail(stderr).await
             }
-            b
         });
         let mut stdout = child
             .stdout
@@ -566,6 +569,18 @@ impl Instance {
     }
 }
 
+/// Reads `output` to its end, so its writer never blocks, and returns the last
+/// [`STDERR_TAIL_BYTES`] of it.
+async fn drain_to_tail(mut output: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+    let mut tail = VecDeque::new();
+    let mut chunk = [0; 8 * 1024];
+    while let Ok(read @ 1..) = output.read(&mut chunk).await {
+        tail.extend(&chunk[..read]);
+        tail.drain(..tail.len().saturating_sub(STDERR_TAIL_BYTES));
+    }
+    tail.into()
+}
+
 fn control_stream_pair() -> anyhow::Result<(TokioUnixStream, UnixStream)> {
     let (parent, child) = UnixStream::pair()?;
     parent.set_nonblocking(true)?;
@@ -610,6 +625,25 @@ mod tests {
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("AWS_ACCESS_KEY_ID=id"), "{content}");
         assert!(!stale.exists());
+    }
+
+    #[tokio::test]
+    async fn stderr_past_the_cap_is_drained_and_only_its_tail_is_kept() {
+        // A pipe far smaller than the output: the writer finishes only if it
+        // is drained all the way.
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let mut output = vec![b'x'; 4 * STDERR_TAIL_BYTES];
+        output.extend_from_slice(b"last words");
+        let write = async {
+            writer.write_all(&output).await.unwrap();
+            drop(writer);
+        };
+        let (tail, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(drain_to_tail(reader), write)
+        })
+        .await
+        .expect("the writer must not block");
+        assert_eq!(tail, output[output.len() - STDERR_TAIL_BYTES..]);
     }
 
     #[tokio::test]
