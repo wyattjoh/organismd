@@ -27,7 +27,7 @@ export type StateOptions = {
   ttlSeconds?: number;
   /**
    * Names this deploy in the refusal a concurrent one gets. Defaults to the
-   * user, host, and process id.
+   * user, host, and process id. At most 256 bytes, without control characters.
    */
   holder?: string;
 };

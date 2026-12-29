@@ -256,6 +256,116 @@ fn without_a_secrets_identity_redacted_state_is_refused() {
     assert_eq!(status, 409);
 }
 
+#[test]
+fn a_write_without_a_live_lease_is_refused_before_it_is_sealed() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, sealing(&identity()));
+    let token = acquire(&daemon, "dev");
+    // Sealing would refuse each of these with 400.
+    let refused = [
+        json!({ "attr": { "__organism_sealed__": { "v": 1, "age": "" } } }),
+        redacted(1001),
+    ];
+    let write = |token: &str, expected: u16| {
+        for path in ["resources/Api", "output"] {
+            for value in &refused {
+                let (status, body) = put(&daemon, &format!("{STAGE}/{path}"), token, value);
+                // Not the body, which echoes an accepted value.
+                assert_eq!(status, expected, "{path}");
+                let message = body["error"].as_str().unwrap();
+                assert_eq!(message.contains("Stack lease"), expected == 409, "{body}");
+            }
+        }
+    };
+    write("not-a-lease", 409);
+    write(&token, 400);
+    let lease = format!("{STAGE}/lease");
+    let (status, _) = daemon.request_with("DELETE", &lease, &[(LEASE, &token)], None);
+    assert_eq!(status, 204);
+    write(&token, 409);
+    assert!(bucket.keys("_organism/state").is_empty());
+}
+
+/// A value holding `count` Redacted values.
+fn redacted(count: usize) -> Value {
+    let items: Vec<_> = (0..count)
+        .map(|index| json!({ "__redacted__": index }))
+        .collect();
+    json!({ "items": items })
+}
+
+#[test]
+fn a_value_over_a_sealing_limit_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(&bucket, sealing(&identity()));
+    let token = acquire(&daemon, "dev");
+    // The path of the one item is its key, a separator and the index 0.
+    let at_path = |bytes: usize, item: Value| json!({ "k".repeat(bytes - 2): [item] });
+    let secret = json!({ "__redacted__": "canary-limit-5" });
+    for (name, fits, over, limit) in [
+        ("Items", redacted(1000), redacted(1001), "1000 Redacted"),
+        (
+            "Sealed",
+            at_path(4096, secret.clone()),
+            at_path(4097, secret),
+            "4096 bytes",
+        ),
+        (
+            "Plain",
+            at_path(4096, json!("visible")),
+            at_path(4097, json!("visible")),
+            "4096 bytes",
+        ),
+    ] {
+        let path = format!("{STAGE}/resources/{name}");
+        let (status, body) = put(&daemon, &path, &token, &over);
+        assert_eq!(status, 400, "{name}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains(limit), "{name}: {message}");
+        assert!(message.len() < 200, "{name} repeats the value");
+        assert_eq!(daemon.request("GET", &path, None), (200, Value::Null));
+        let (status, body) = put(&daemon, &path, &token, &fits);
+        assert!(
+            (status, &body) == (200, &fits),
+            "{name}: {status} {:.300}",
+            body.to_string()
+        );
+        assert!(daemon.request("GET", &path, None) == (200, fits), "{name}");
+    }
+    // Every sealed value carries the resource's name too.
+    let long = format!("{STAGE}/resources/{}", "f".repeat(4097));
+    let (status, body) = put(&daemon, &long, &token, &json!({}));
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(holding(&bucket, &["canary-limit-5"]), Vec::<String>::new());
+}
+
+#[test]
+fn stored_state_over_the_limits_still_opens() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    // Older State the reseal pass seals, as an older organismd would have.
+    let mut stored = redacted(1001);
+    stored["k".repeat(5000)] = json!([{ "__redacted__": "canary-stored-6" }]);
+    let api = format!("{STAGE}/resources/Api");
+    bucket.put(
+        "_organism/state/shop/dev/resources/Api.json",
+        &stored.to_string(),
+    );
+    let daemon = harness.daemon_with(&bucket, sealing(&identity()));
+    resealed(&daemon);
+    assert_eq!(holding(&bucket, &["canary-stored-6"]), Vec::<String>::new());
+    assert!(daemon.request("GET", &api, None) == (200, stored.clone()));
+
+    // Its stage takes other writes, and only writing it again is refused.
+    let token = acquire(&daemon, "dev");
+    let other = format!("{STAGE}/resources/Other");
+    assert_eq!(put(&daemon, &other, &token, &json!({})).0, 200);
+    assert_eq!(put(&daemon, &api, &token, &stored).0, 400);
+    assert!(daemon.request("GET", &api, None) == (200, stored));
+}
+
 /// A row of the legacy, unsealed State an older organismd wrote.
 fn legacy(canary: &str) -> String {
     worker_row(canary).to_string()

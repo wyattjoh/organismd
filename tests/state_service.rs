@@ -368,6 +368,113 @@ fn lease_ttls_are_bounded() {
 }
 
 #[test]
+fn lease_holders_are_short_and_printable() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let lease = format!("{STAGE}/lease");
+    // The limit counts bytes, not characters.
+    for holder in ["h".repeat(257), "\u{e9}".repeat(129)] {
+        let (status, body) = daemon.request("POST", &lease, Some(json!({ "holder": holder })));
+        assert_eq!(status, 400, "{body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("holder: must be at most 256 bytes"));
+        assert!(!message.contains(&holder));
+    }
+    for control in ["\u{1b}", "\n", "\r", "\0", "\u{7f}", "\u{9b}"] {
+        let holder = format!("ci{control}[2J");
+        let (status, body) = daemon.request("POST", &lease, Some(json!({ "holder": holder })));
+        assert_eq!(status, 400, "{control:?}: {body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("control characters"), "{message}");
+        assert!(!message.contains(control), "{message}");
+    }
+    // A refused holder takes nothing, so the stage is still free.
+    acquire(&daemon, "dev", &"\u{e9}".repeat(128), 60);
+    acquire(&daemon, "prod", "dev@laptop (pid 1)", 60);
+}
+
+/// `levels` arrays nested in each other.
+fn nested(levels: usize) -> Value {
+    (1..levels).fold(json!([]), |inner, _| json!([inner]))
+}
+
+#[test]
+fn a_value_nested_too_deep_is_refused_and_leaves_its_stage_readable() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    let token = acquire(&daemon, "dev", "laptop", 60);
+    let resource = format!("{STAGE}/resources/Deep");
+    let output = format!("{STAGE}/output");
+    for path in [&resource, &output] {
+        // 125 levels still parse as a request, but not inside a snapshot.
+        for levels in [65, 125] {
+            let (status, body) = with_lease(&daemon, "PUT", path, &token, Some(nested(levels)));
+            assert_eq!(status, 400, "{path} {levels}: {body}");
+            let message = body["error"].as_str().unwrap();
+            assert!(message.contains("64 levels"), "{message}");
+        }
+        assert_eq!(daemon.request("GET", path, None), (200, Value::Null));
+        let deepest = nested(64);
+        assert_eq!(
+            with_lease(&daemon, "PUT", path, &token, Some(deepest.clone())),
+            (200, deepest)
+        );
+    }
+    for _ in 0..2 {
+        for path in [&resource, &output] {
+            assert_eq!(daemon.request("GET", path, None), (200, nested(64)));
+        }
+        assert_eq!(
+            daemon.request("GET", "/state/stacks", None),
+            (200, json!(["shop"]))
+        );
+        daemon.stop();
+        daemon = harness.daemon(&bucket);
+    }
+    let (status, _) = with_lease(&daemon, "DELETE", &resource, &token, None);
+    assert_eq!(status, 204);
+}
+
+#[test]
+fn a_stage_whose_snapshot_no_longer_parses_can_be_deleted() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    let token = acquire(&daemon, "dev", "laptop", 60);
+    let resource = format!("{STAGE}/resources/Worker");
+    let value = json!({ "status": "created" });
+    let (status, _) = with_lease(&daemon, "PUT", &resource, &token, Some(value.clone()));
+    assert_eq!(status, 200);
+    // As an older organismd committed a value nested too deep to read back.
+    let row = json!({ "deleted": false, "value": nested(125) });
+    let snapshot = json!({ "values": { "resources/Worker.json": row }, "cleared": false });
+    for key in bucket.keys("_organism/state-journal/shop/dev") {
+        bucket.put(&key, &snapshot.to_string());
+    }
+    assert_eq!(daemon.request("GET", "/state/stacks", None).0, 500);
+
+    let (status, body) = with_lease(
+        &daemon,
+        "DELETE",
+        "/state/stacks/shop?stage=dev",
+        &token,
+        None,
+    );
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(
+        daemon.request("GET", "/state/stacks", None),
+        (200, json!([]))
+    );
+    assert_eq!(daemon.request("GET", &resource, None), (200, Value::Null));
+    assert_eq!(
+        with_lease(&daemon, "PUT", &resource, &token, Some(value.clone())),
+        (200, value)
+    );
+}
+
+#[test]
 fn the_tcp_api_serves_state_behind_the_bearer_token() {
     let harness = Harness::start();
     let bucket = harness.bucket();

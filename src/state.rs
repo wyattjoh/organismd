@@ -131,6 +131,9 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 /// its stack and stage for long.
 pub const MAX_TTL: Duration = Duration::from_secs(3600);
 
+/// How many bytes the name of a Stack lease's holder may take.
+pub const MAX_HOLDER: usize = 256;
+
 /// How many stages a stack listing checks at once.
 const READ_CONCURRENCY: usize = 16;
 
@@ -249,11 +252,21 @@ impl Stacks {
     }
 
     /// `value` as it is stored at `path`: every Redacted value sealed.
-    /// Refuses a value holding the envelope key, and, without a secrets
-    /// identity, one holding a Redacted value, which would otherwise be
-    /// stored in plaintext.
+    /// Refuses a value over a limit or holding the envelope key, and, without
+    /// a secrets identity, one holding a Redacted value, which would otherwise
+    /// be stored in plaintext.
     fn sealed(&self, path: &Path, value: &Value) -> Result<Value, Error> {
         let key = state_key(path);
+        // Every sealed subtree carries the key beside its path.
+        if key.len() > seal::MAX_PATH {
+            return Err(Error::Invalid(format!(
+                "a resource's State key may take at most {} bytes",
+                seal::MAX_PATH
+            )));
+        }
+        if let Some(over) = seal::over_limit(value) {
+            return Err(Error::Invalid(over));
+        }
         if seal::reserved(value) {
             return Err(Error::Invalid(format!(
                 "a State value may not hold the key {}, which only organismd writes",
@@ -387,6 +400,30 @@ impl Stacks {
             .collect())
     }
 
+    /// Seals `value` and commits it at `path`. The Stack lease is checked
+    /// before the value is, so a caller without one costs no sealing, and
+    /// again, as for every write, up to the commit.
+    async fn put(
+        &self,
+        stack: &str,
+        stage: &str,
+        path: &Path,
+        token: Option<&str>,
+        value: &Value,
+    ) -> Result<(), Error> {
+        let sealed = async { self.sealed(path, value) };
+        let value = self
+            .fenced(stack, stage, token, "the value was sealed", sealed)
+            .await?;
+        self.write(
+            stack,
+            stage,
+            token,
+            self.commit_state(stack, stage, path, token, Some(&value)),
+        )
+        .await
+    }
+
     pub async fn set(
         &self,
         stack: &str,
@@ -396,14 +433,7 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
-        let value = self.sealed(&path, value)?;
-        self.write(
-            stack,
-            stage,
-            token,
-            self.commit_state(stack, stage, &path, token, Some(&value)),
-        )
-        .await
+        self.put(stack, stage, &path, token, value).await
     }
 
     pub async fn delete(
@@ -436,14 +466,7 @@ impl Stacks {
         value: &Value,
     ) -> Result<(), Error> {
         let path = output(stack, stage)?;
-        let value = self.sealed(&path, value)?;
-        self.write(
-            stack,
-            stage,
-            token,
-            self.commit_state(stack, stage, &path, token, Some(&value)),
-        )
-        .await
+        self.put(stack, stage, &path, token, value).await
     }
 
     /// Deletes a stage's state, which needs its Stack lease. Deleting a whole
@@ -609,6 +632,18 @@ impl Stacks {
                 "ttlSeconds: must be between 1 and {}",
                 MAX_TTL.as_secs()
             )));
+        }
+        // The refusal another deploy gets names the holder, and its CLI
+        // prints that to a terminal or a CI log.
+        if holder.len() > MAX_HOLDER {
+            return Err(Error::Invalid(format!(
+                "holder: must be at most {MAX_HOLDER} bytes"
+            )));
+        }
+        if holder.chars().any(char::is_control) {
+            return Err(Error::Invalid(
+                "holder: must not hold control characters".to_string(),
+            ));
         }
         let lease = self.stage_lease(stack, stage);
         let live = |known: &Known| match known {
@@ -1001,14 +1036,21 @@ impl Stacks {
             {
                 anyhow::bail!("the Stack lease expired before the State commit");
             }
-            let mut snapshot = self
-                .snapshot(stack, stage, record.state_root.as_deref())
-                .await?;
-            if key == STAGE_TOMBSTONE {
-                snapshot.values.clear();
-                snapshot.cleared = true;
-                snapshot.legacy_resources = false;
-            } else {
+            // A tombstone keeps nothing of the accepted snapshot, so it
+            // doesn't read it: a stage whose snapshot no longer parses can
+            // still be deleted.
+            let mut snapshot = match key == STAGE_TOMBSTONE {
+                true => StateSnapshot {
+                    values: BTreeMap::new(),
+                    cleared: true,
+                    legacy_resources: false,
+                },
+                false => {
+                    self.snapshot(stack, stage, record.state_root.as_deref())
+                        .await?
+                }
+            };
+            if key != STAGE_TOMBSTONE {
                 if record.state_root.is_none() {
                     // After the first commit, freshly created stages need no
                     // raw-key listing. A preexisting raw resource not touched

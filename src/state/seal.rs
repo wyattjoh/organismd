@@ -38,6 +38,16 @@ use crate::secrets::Sealer;
 /// The key of a sealed subtree's envelope, which no State value written
 /// through the API may hold.
 pub const SEALED: &str = "__organism_sealed__";
+/// How many arrays and objects of a State value written through the API may
+/// nest in each other. serde_json reads back at most 127, and a snapshot
+/// wraps the value in a few of its own.
+pub const MAX_LEVELS: usize = 64;
+/// How many sensitive subtrees such a value may hold, each sealed on its own.
+pub const MAX_SENSITIVE: usize = 1000;
+/// How many bytes the JSON path of anything in such a value may take, its
+/// object keys and array indices joined by `/`. Every sealed subtree carries
+/// its own path.
+pub const MAX_PATH: usize = 4096;
 /// Alchemy's `REDACTED_MARKER`.
 const REDACTED: &str = "__redacted__";
 const VERSION: u64 = 1;
@@ -335,15 +345,60 @@ pub fn reserved(value: &Value) -> bool {
     }
 }
 
-/// Whether `value` holds a sensitive subtree that isn't sealed.
-pub fn unsealed(value: &Value) -> bool {
+/// How many sensitive subtrees `value` holds that aren't sealed.
+fn count_unsealed(value: &Value) -> usize {
     let mut copy = value.clone();
-    let mut any = false;
+    let mut count = 0;
     let _ = visit(&mut copy, "", &mut Vec::new(), &mut |_, _, _| {
-        any = true;
+        count += 1;
         Ok(())
     });
-    any
+    count
+}
+
+/// Whether `value` holds a sensitive subtree that isn't sealed.
+pub fn unsealed(value: &Value) -> bool {
+    count_unsealed(value) > 0
+}
+
+/// Why a value written through the API is over a limit, if it is. It never
+/// repeats any of the value. Only new writes are held to the limits: State
+/// already stored is sealed, copied and opened whatever its size.
+pub fn over_limit(value: &Value) -> Option<String> {
+    over_shape(value, 0, 0).or_else(|| {
+        (count_unsealed(value) > MAX_SENSITIVE).then(|| {
+            format!("a State value may hold at most {MAX_SENSITIVE} Redacted values and secret binding fields")
+        })
+    })
+}
+
+/// Why `value`, inside `levels` arrays and objects at a path of `path`
+/// bytes, nests too deep or holds too long a path.
+fn over_shape(value: &Value, levels: usize, path: usize) -> Option<String> {
+    // A Redacted value is sealed whole, so what it holds is at no path of
+    // the value's own and is measured from the Redacted value.
+    let path = match value.as_object().and_then(sensitive) {
+        Some(Sensitive::Whole) => 0,
+        _ => path,
+    };
+    let inner = |bytes: usize, item: &Value| {
+        let path = path + usize::from(levels > 0) + bytes;
+        if path > MAX_PATH {
+            return Some(format!(
+                "the path of a field in a State value may take at most {MAX_PATH} bytes"
+            ));
+        }
+        over_shape(item, levels + 1, path)
+    };
+    match value {
+        Value::Array(_) | Value::Object(_) if levels == MAX_LEVELS => Some(format!(
+            "a State value may nest at most {MAX_LEVELS} levels deep"
+        )),
+        Value::Array(items) => (items.iter().enumerate())
+            .find_map(|(index, item)| inner(index.to_string().len(), item)),
+        Value::Object(object) => object.iter().find_map(|(key, item)| inner(key.len(), item)),
+        _ => None,
+    }
 }
 
 /// The plaintext secrets `value` holds, sealed or not, opening sealed ones
