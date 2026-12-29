@@ -59,3 +59,7 @@ There is also a [NixOS module](docs/nix.md#nixos-service).
 - [Contributing](docs/contributing.md)
 
 Using a coding agent? Point it at [`skills/`](skills/).
+
+## License
+
+[MIT](LICENSE)

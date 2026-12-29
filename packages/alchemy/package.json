@@ -1,6 +1,14 @@
 {
   "name": "@wyattjoh/organism-alchemy",
   "version": "1.0.0",
+  "description": "Alchemy provider that deploys Cloudflare Workers to your own Organism",
+  "homepage": "https://organismd.dev",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wyattjoh/organismd.git",
+    "directory": "packages/alchemy"
+  },
   "files": [
     "src"
   ],

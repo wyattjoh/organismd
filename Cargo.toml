@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Orchestrate multiple workerd applications"
 license = "MIT"
-repository = "https://github.com/wyattjoh/organismctl"
+repository = "https://github.com/wyattjoh/organismd"
 rust-version = "1.89"
 
 [dependencies]
