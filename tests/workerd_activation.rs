@@ -25,6 +25,9 @@ fn native_private_api_binding_preserves_grants_auth_and_scope() {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
+        // A later daemon's App can take an earlier one's port, where a kept
+        // connection is dead.
+        .pool_max_idle_per_host(0)
         .build()
         .unwrap();
     for (listen, available) in [
@@ -1715,8 +1718,16 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     let (status, committed) = daemon.request("POST", "/apps/idle/commit", Some(commit.clone()));
     assert_eq!(status, 200, "{committed}\n{}", daemon.logs());
 
-    let (status, running) = daemon.request("GET", "/apps/idle", None);
-    assert_eq!(status, 200, "{running}");
+    // An Instance reads as ready only once organismd's sampler has probed it.
+    let ready = |daemon: &harness::Daemon| {
+        wait_until("a ready Instance", Duration::from_secs(10), || {
+            let (status, app) = daemon.request("GET", "/apps/idle", None);
+            assert_eq!(status, 200, "{app}");
+            assert_eq!(app["startError"], Value::Null, "{app}\n{}", daemon.logs());
+            (app["instances"][0]["ready"] == true).then_some(app)
+        })
+    };
+    let running = ready(&daemon);
     assert!(!committed["version"].as_str().unwrap().is_empty());
     assert_eq!(running["version"], committed["version"]);
     assert_eq!(
@@ -1728,7 +1739,6 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     let pid = node["pid"].as_u64().unwrap() as u32;
     assert!(process_alive(pid));
     assert_eq!(node["running"], true, "{node}");
-    assert_eq!(node["ready"], true, "{node}");
     if harness::sandbox_mode() == "landlock" {
         assert_eq!(node["sandboxed"], true, "{node}");
         assert_eq!(process_no_new_privs(pid), Some(true), "{node}");
@@ -1760,11 +1770,8 @@ fn first_commit_serves_a_worker_and_durable_object_across_an_empty_disk_restart(
     );
     let restored = harness.daemon(&bucket);
     assert_ne!(restored.data_dir, daemon.data_dir);
-    let (status, app) = restored.request("GET", "/apps/idle", None);
-    assert_eq!(status, 200, "{app}");
-    assert_eq!(app["startError"], Value::Null, "{app}\n{}", restored.logs());
+    let app = ready(&restored);
     assert_eq!(app["version"], committed["version"], "{app}");
-    assert_eq!(app["instances"][0]["ready"], true, "{app}");
     if harness::sandbox_mode() == "landlock" {
         let node = &app["instances"][0];
         assert_eq!(node["sandboxed"], true, "{node}");
@@ -2255,7 +2262,8 @@ fn mixed_overlap_roll_acknowledges_settings_and_workers_together() {
         http_get(&format!("127.0.0.1:{port}"), "/"),
         (200, "old".into())
     );
-    for port in [port + 2, port + 3] {
+    // The PATCH moved the App to slot B, so the candidate had slot A.
+    for port in [port - 2, port - 1] {
         assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
     assert_eq!(retained["memoryMb"], 128);
@@ -2285,6 +2293,7 @@ fn mixed_overlap_roll_acknowledges_settings_and_workers_together() {
 #[test]
 fn mixed_roll_rechecks_budget_after_another_apps_patch() {
     let harness = Harness::start();
+    let first = harness::free_blocks(2);
     let bucket = harness.bucket();
     let proxy = harness.proxy();
     let daemon = harness.daemon_with(
@@ -2292,6 +2301,9 @@ fn mixed_roll_rechecks_budget_after_another_apps_patch() {
         DaemonConfig {
             endpoint: Some(proxy.endpoint.clone()),
             budget_memory_mb: Some(2048),
+            // Away from the other tests' daemons, one of which could take the
+            // candidate's slot: a 409 too, before the budget is checked again.
+            port_range: Some((first, first + 7)),
             ..DaemonConfig::default()
         },
     );
@@ -3397,10 +3409,13 @@ fn bucket_fence_reaps_both_the_serving_instance_and_one_waiting_for_registry_ack
         "{}",
         daemon.logs()
     );
+    // The lease can also run out before the renewal that would find the
+    // successor.
+    let logs = daemon.logs();
     assert!(
-        daemon.logs().contains("lost the Bucket lease"),
-        "{}",
-        daemon.logs()
+        logs.contains("lost the Bucket lease")
+            || logs.contains("expired before it could be renewed"),
+        "{logs}"
     );
     assert!(pids.into_iter().all(|pid| !process_alive(pid)));
     proxy.release_held();
