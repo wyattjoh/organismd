@@ -7,7 +7,7 @@ use std::path::Path;
 use super::{Error, Supervisor};
 use crate::artifact::assets::{self, Asset, Directive, Directives};
 use crate::artifact::{self, Artifact};
-use crate::state::{self, Claim};
+use crate::state::Authority;
 use crate::token::sha256_hex;
 use anyhow::{Context, anyhow, bail};
 use futures::{StreamExt as _, TryStreamExt as _};
@@ -26,7 +26,7 @@ impl Supervisor {
         &self,
         digest: &str,
         body: bytes::Bytes,
-        claim: Option<Claim>,
+        authority: Authority,
     ) -> Result<(), Error> {
         if !assets::valid_digest(digest) {
             return Err(invalid_digest(digest));
@@ -51,12 +51,13 @@ impl Supervisor {
             self.bucket.put(&key, body.to_vec()).await
         };
         let what = format!("asset {digest} was stored");
-        state::fence(claim.as_ref(), &what, async {
-            (stored.await)
-                .with_context(|| format!("store asset {digest}"))
-                .map_err(Error::Internal)
-        })
-        .await
+        authority
+            .fence(&what, async {
+                (stored.await)
+                    .with_context(|| format!("store asset {digest}"))
+                    .map_err(Error::Internal)
+            })
+            .await
     }
 
     /// The digests among `digests` whose bodies aren't staged, in order.

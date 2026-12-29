@@ -394,6 +394,45 @@ impl Daemon {
         exchange(stream, method, path, &format!("{auth}{headers}"), body)
     }
 
+    /// Sends one request to the TCP API but its body's last byte, and waits
+    /// until organismd, past the headers, asks for the body.
+    pub fn hold_remote_request(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> HeldRequest {
+        let address = self.remote.expect("the daemon serves no TCP API");
+        let mut stream = TcpStream::connect(address).expect("connect to organismd over TCP");
+        stream.set_read_timeout(Some(self.request_timeout)).unwrap();
+        let headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        let mut body = body.to_string().into_bytes();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n{headers}Content-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        // Read alone, so nothing of the answer proper is taken with it.
+        const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut asked = [0; CONTINUE.len()];
+        stream.read_exact(&mut asked).expect("read the 100");
+        assert_eq!(
+            asked,
+            CONTINUE,
+            "{method} {path}: {}",
+            String::from_utf8_lossy(&asked)
+        );
+        let last = body.pop().expect("a body to hold");
+        stream.write_all(&body).unwrap();
+        HeldRequest { stream, last }
+    }
+
     /// Creates the App `name` with no further settings and returns it.
     pub fn create_app(&self, name: &str) -> Value {
         self.create_app_with(json!({ "name": name }))
@@ -555,6 +594,33 @@ impl Drop for Daemon {
     }
 }
 
+/// A request whose body's last byte is still to send.
+pub struct HeldRequest {
+    stream: TcpStream,
+    last: u8,
+}
+
+impl HeldRequest {
+    /// Sends the last byte, unless organismd answers without it, and reads
+    /// the response.
+    pub fn finish(mut self) -> (u16, Value) {
+        let timeout = self.stream.read_timeout().unwrap();
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        if self.stream.peek(&mut [0]).is_err() {
+            self.stream.write_all(&[self.last]).unwrap();
+        }
+        self.stream.set_read_timeout(timeout).unwrap();
+        self.answer()
+    }
+
+    /// Reads the response to the unfinished request.
+    pub fn answer(mut self) -> (u16, Value) {
+        read_response(&mut self.stream)
+    }
+}
+
 /// Decodes a chunked HTTP/1.1 body, or `None` when it is malformed or cut
 /// short.
 fn dechunk(mut body: &str) -> Option<String> {
@@ -604,6 +670,11 @@ fn exchange_bytes(
     )
     .unwrap();
     stream.write_all(body).unwrap();
+    read_response(&mut stream)
+}
+
+/// Reads a whole response, to the end of its connection.
+fn read_response(stream: &mut impl Read) -> (u16, Value) {
     let mut response = String::new();
     stream
         .read_to_string(&mut response)

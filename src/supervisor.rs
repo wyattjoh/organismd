@@ -38,7 +38,7 @@ use crate::public::{Public, Route};
 use crate::registry::{Deployed, Record, Registry};
 use crate::sandbox::{BaseRuleset, Sandbox, SandboxView};
 use crate::secrets::{self, Sealer};
-use crate::state::{self, Claim};
+use crate::state::Authority;
 use crate::tailscale::{AppService, Tailscaled};
 use crate::workerd::cgroup::CgroupStats;
 use backoff::Backoff;
@@ -70,6 +70,8 @@ fn cleanup_retry_times(deadline: Instant, now: Instant, wall: SystemTime) -> (Op
 
 pub enum Error {
     Invalid(String),
+    /// The request's API token was revoked or expired before it finished.
+    Unauthorized(String),
     /// An authenticated API token whose role or Scope doesn't reach what it
     /// asked for (ADR 0016).
     Forbidden(String),
@@ -552,7 +554,7 @@ impl Supervisor {
     pub async fn create(
         self: &Arc<Self>,
         app: App,
-        claim: Option<Claim>,
+        authority: Authority,
     ) -> Result<AppView, Error> {
         let app = app.validated().map_err(Error::Invalid)?;
         self.check_tailscale(&app)?;
@@ -573,7 +575,7 @@ impl Supervisor {
         let record = Record {
             app,
             runtime: Some(crate::registry::Runtime::Workerd),
-            managed_by: claim.as_ref().map(|claim| claim.managed_by.clone()),
+            managed_by: authority.managed_by().cloned(),
             previous_owner: None,
             class_keys: crate::app_config::ClassKeys::default(),
             sqlite_class_keys: Default::default(),
@@ -599,7 +601,7 @@ impl Supervisor {
         let fallback = create_fallback(&record, existing)?;
         // Creating an App is record-only. No runtime credentials, listener,
         // process or exposure exists until its first valid Commit.
-        let stored = match self.write_record(&record, claim.as_ref(), fallback).await {
+        let stored = match self.write_record(&record, &authority, fallback).await {
             Ok(stored) => stored,
             Err(error) => {
                 self.revoke_unused(&name).await;
@@ -707,10 +709,10 @@ impl Supervisor {
     async fn write_record(
         &self,
         record: &Record,
-        claim: Option<&Claim>,
+        authority: &Authority,
         fallback: Record,
     ) -> Result<UpdateVersion, Error> {
-        self.write_record_while(record, claim, fallback, std::future::pending())
+        self.write_record_while(record, authority, fallback, std::future::pending())
             .await
     }
 
@@ -719,19 +721,19 @@ impl Supervisor {
     async fn write_record_while(
         &self,
         record: &Record,
-        claim: Option<&Claim>,
+        authority: &Authority,
         fallback: Record,
         abort: impl Future<Output = Error>,
     ) -> Result<UpdateVersion, Error> {
         let name = &record.app.name;
         // Refused before anything is sent, there is nothing to repair.
-        state::check(claim).await?;
+        authority.check().await?;
         self.finish_repair(name).await?;
         let stored =
             (self.apps.lock().unwrap().get_mut(name)).and_then(|entry| entry.stored.take());
         let previous = stored.clone();
         let what = format!("the Registry record of App {name} was written");
-        let put = state::fence(claim, &what, async {
+        let put = authority.fence(&what, async {
             (self.registry.put(record, stored).await).map_err(|error| match crate::bucket::lost_race(&error) {
                 true => Error::Conflict(format!(
                     "the Registry record of App {name} changed while it was being written; try again"
@@ -764,10 +766,11 @@ impl Supervisor {
                         // Unlike a live fallback, this repair commits a
                         // delete. A lease lost during the first PUT cannot
                         // authorize another, unleased tombstone write.
-                        match state::fence(claim, &what, async {
-                            self.repair(record).await.map_err(Error::Internal)
-                        })
-                        .await
+                        match authority
+                            .fence(&what, async {
+                                self.repair(record).await.map_err(Error::Internal)
+                            })
+                            .await
                         {
                             Ok(version) => (Some(version.clone()), None, Ok(version)),
                             Err(failure) => {
@@ -942,11 +945,11 @@ impl Supervisor {
     /// for its Instances. A delete that presents a Stack lease is refused unless
     /// the lease is live and its stack and stage manage the App, checked
     /// before the App is marked deleting and again once the Commit ends.
-    pub async fn delete(self: &Arc<Self>, name: &str, claim: Option<Claim>) -> Result<(), Error> {
+    pub async fn delete(self: &Arc<Self>, name: &str, authority: Authority) -> Result<(), Error> {
         // The daemon owns the operation once it starts. Dropping the HTTP
         // request must not abandon an Active App after its durable tombstone
         // was written (or leave an ambiguous tombstone write unrepaired).
-        tokio::spawn(self.prepare_delete(name, claim)?)
+        tokio::spawn(self.prepare_delete(name, authority)?)
             .await
             .map_err(|error| Error::Internal(error.into()))?
     }
@@ -957,14 +960,14 @@ impl Supervisor {
     fn prepare_delete(
         self: &Arc<Self>,
         name: &str,
-        claim: Option<Claim>,
+        authority: Authority,
     ) -> Result<impl std::future::Future<Output = Result<(), Error>> + Send + 'static, Error> {
         let created = delete_target(&self.apps.lock().unwrap(), name)?;
         let supervisor = self.clone();
         let name = name.to_string();
         Ok(async move {
             supervisor
-                .delete_incarnation(&name, claim, created, None)
+                .delete_incarnation(&name, authority, created, None)
                 .await
         })
     }
@@ -972,7 +975,7 @@ impl Supervisor {
     async fn delete_incarnation(
         self: &Arc<Self>,
         name: &str,
-        claim: Option<Claim>,
+        authority: Authority,
         created: u64,
         expected_generation: Option<u64>,
     ) -> Result<(), Error> {
@@ -984,7 +987,7 @@ impl Supervisor {
             .map(|entry| (entry.managed_by.clone(), entry.created))
             .ok_or_else(|| not_found(name))?;
         check_incarnation(name, created, current)?;
-        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
+        authority.check_for(name, managed_by.as_ref()).await?;
         let (commit, operators, pending, uncertain) = {
             let mut apps = self.apps.lock().unwrap();
             self.refuse_while_closing()?;
@@ -1043,21 +1046,21 @@ impl Supervisor {
         // fallback over it. Both paths recheck authority after the Commit
         // lock wait, before cleanup can destroy anything.
         let marked = async {
-            state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
+            authority.check_for(name, managed_by.as_ref()).await?;
             if !pending {
                 // An earlier tombstone write may have landed without its
                 // answer. First complete any pending repair, then write a
                 // tombstone without a live fallback. The pending repair may
                 // also belong to a prior live change that never finished.
                 if uncertain {
-                    state::fence(claim.as_ref(), "the delete tombstone was repaired", async {
-                        self.finish_repair(name).await
-                    })
-                    .await?;
+                    authority
+                        .fence("the delete tombstone was repaired", async {
+                            self.finish_repair(name).await
+                        })
+                        .await?;
                 }
                 let fallback = if uncertain { tombstone.clone() } else { record };
-                self.write_record(&tombstone, claim.as_ref(), fallback)
-                    .await?;
+                self.write_record(&tombstone, &authority, fallback).await?;
             }
             Ok::<(), Error>(())
         }
@@ -1097,7 +1100,7 @@ impl Supervisor {
         // during the Instance drain. Keep it delete-only for another authorized
         // DELETE rather than removing the Prefix under a stale lease.
         // Once pending, the stopped Instance's service no longer drains.
-        if let Err(error) = state::check_for(claim.as_ref(), name, managed_by.as_ref()).await {
+        if let Err(error) = authority.check_for(name, managed_by.as_ref()).await {
             self.schedule_cleanup(name, created, &error);
             self.publish_services();
             return Err(error);
@@ -1114,9 +1117,9 @@ impl Supervisor {
         self.publish_services();
         // The App is gone either way; the answer says whether the deploy
         // that asked still held its lease.
-        state::check(claim.as_ref()).await.map_err(|refused| {
+        authority.check().await.map_err(|refused| {
             refused.map_conflict(|why| format!(
-                "App {name} was deleted, but the delete's Stack lease was lost before it finished: {why}"
+                "App {name} was deleted, but the delete's Stack lease was lost or its API token ended before it finished: {why}"
             ))
         })
     }
@@ -1182,7 +1185,7 @@ impl Supervisor {
             tokio::select! {
                 _ = supervisor.cleanup_stop.cancelled() => {}
                 _ = supervisor.registry.fence().cancelled() => {}
-                _ = supervisor.delete_incarnation(&name, None, created, Some(generation)) => {}
+                _ = supervisor.delete_incarnation(&name, Authority::default(), created, Some(generation)) => {}
             }
         });
     }
@@ -1236,7 +1239,7 @@ impl Supervisor {
             deleted: true,
             ..tombstone.clone()
         };
-        self.write_record(&deleted, None, tombstone.clone())
+        self.write_record(&deleted, &Authority::default(), tombstone.clone())
             .await
             .map(|_| ())
     }
@@ -1443,6 +1446,7 @@ impl Error {
     pub fn message(&self) -> String {
         match self {
             Self::Invalid(message)
+            | Self::Unauthorized(message)
             | Self::Forbidden(message)
             | Self::NotFound(message)
             | Self::Conflict(message) => message.clone(),
@@ -2037,7 +2041,7 @@ mod cleanup_tests {
         // This is the production path used by delete() before it spawns the
         // owned future. Do not poll that future until the name is reused.
         let prepared = supervisor
-            .prepare_delete("shop", None)
+            .prepare_delete("shop", Authority::default())
             .ok()
             .expect("the old App exists");
         supervisor

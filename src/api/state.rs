@@ -3,6 +3,7 @@
 //! State writes name their Stack lease in the `Organism-Stack-Lease` header.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,9 +20,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{JsonBody, error, no_content, respond};
-use crate::access::{self, Capability, Principal};
+use crate::access::{self, Capability, Principal, Validity};
 use crate::app::ManagedBy;
-use crate::state::{Claim, DEFAULT_TTL, STATE_STORE_VERSION, Stacks};
+use crate::state::{Authority, Claim, DEFAULT_TTL, Presented, STATE_STORE_VERSION, Stacks};
 use crate::supervisor::Error;
 
 /// The header a state write, renewal or release presents its lease token in.
@@ -31,13 +32,13 @@ pub const LEASE_HEADER: &str = "organism-stack-lease";
 pub const STACK_HEADER: &str = "organism-stack";
 pub const STAGE_HEADER: &str = "organism-stage";
 
-/// The Stack lease a request that changes an App presents, if any, read with
-/// the [`Stacks`] the router carries as an extension. Only an admin's
-/// request with none of the three headers, such as an operator's, goes
-/// unchecked; one with some of them, or with one that doesn't read, is
-/// refused as malformed. A deploy token must present a lease of its Scope,
+/// What a request that changes an App acts under: how long its API token
+/// lasts and the Stack lease it presents, if any, read with the [`Stacks`]
+/// the router carries as an extension. Only an admin's request may have none
+/// of the three headers, such as an operator's; one with some of them, or
+/// with one that doesn't read, is refused as malformed. A deploy token must present a lease of its Scope,
 /// and its claim then reaches only Apps that Scope's stages manage.
-pub struct Leased(pub Option<Claim>);
+pub struct Leased(pub Authority);
 
 impl<S: Send + Sync> FromRequestParts<S> for Leased {
     type Rejection = Response;
@@ -51,6 +52,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Leased {
             .extensions
             .get::<Principal>()
             .expect("every request carries its principal");
+        let validity = validity(parts);
         let scoped = |claim: Option<Claim>| -> Result<Option<Claim>, Error> {
             let Some(scope) = principal.scope() else {
                 return Ok(claim);
@@ -63,14 +65,37 @@ impl<S: Send + Sync> FromRequestParts<S> for Leased {
             };
             claim.scoped(scope.clone()).map(Some)
         };
-        claim(stacks, &parts.headers)
+        claim(stacks, &parts.headers, &validity)
             .and_then(scoped)
-            .map(Leased)
+            .map(|claim| Leased(Authority::new(claim, validity)))
             .map_err(IntoResponse::into_response)
     }
 }
 
-fn claim(stacks: &Arc<Stacks>, headers: &HeaderMap) -> Result<Option<Claim>, Error> {
+fn validity(parts: &Parts) -> Validity {
+    (parts.extensions.get::<Validity>())
+        .expect("every request carries how long its access lasts")
+        .clone()
+}
+
+/// The Stack lease token a State request presents, if any, and how long the
+/// request's access lasts.
+impl<S: Send + Sync> FromRequestParts<S> for Presented {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            lease: token(&parts.headers).map(str::to_string),
+            validity: validity(parts),
+        })
+    }
+}
+
+fn claim(
+    stacks: &Arc<Stacks>,
+    headers: &HeaderMap,
+    validity: &Validity,
+) -> Result<Option<Claim>, Error> {
     let named = |header: &str| -> Result<Option<String>, Error> {
         let Some(value) = headers.get(header) else {
             return Ok(None);
@@ -108,7 +133,10 @@ fn claim(stacks: &Arc<Stacks>, headers: &HeaderMap) -> Result<Option<Claim>, Err
     let claim = Claim::new(
         stacks.clone(),
         ManagedBy { stack, stage },
-        token.to_string(),
+        Presented {
+            lease: Some(token.to_string()),
+            validity: validity.clone(),
+        },
     )?;
     Ok(Some(claim))
 }
@@ -242,21 +270,19 @@ async fn get_resource(
 async fn set_resource(
     State(stacks): Shared,
     Path((stack, stage, fqn)): Path<(String, String, String)>,
-    headers: HeaderMap,
+    presented: Presented,
     JsonBody(value): JsonBody<Value>,
 ) -> Response {
-    let set = stacks
-        .set(&stack, &stage, &fqn, token(&headers), &value)
-        .await;
+    let set = stacks.set(&stack, &stage, &fqn, &presented, &value).await;
     respond(set.map(|()| value))
 }
 
 async fn delete_resource(
     State(stacks): Shared,
     Path((stack, stage, fqn)): Path<(String, String, String)>,
-    headers: HeaderMap,
+    presented: Presented,
 ) -> Response {
-    no_content(stacks.delete(&stack, &stage, &fqn, token(&headers)).await)
+    no_content(stacks.delete(&stack, &stage, &fqn, &presented).await)
 }
 
 async fn replaced(State(stacks): Shared, Path((stack, stage)): Path<(String, String)>) -> Response {
@@ -273,12 +299,10 @@ async fn get_output(
 async fn set_output(
     State(stacks): Shared,
     Path((stack, stage)): Path<(String, String)>,
-    headers: HeaderMap,
+    presented: Presented,
     JsonBody(value): JsonBody<Value>,
 ) -> Response {
-    let set = stacks
-        .set_output(&stack, &stage, token(&headers), &value)
-        .await;
+    let set = stacks.set_output(&stack, &stage, &presented, &value).await;
     respond(set.map(|()| value))
 }
 
@@ -293,14 +317,14 @@ async fn delete_stack(
     Extension(principal): Extension<Principal>,
     Path(stack): Path<String>,
     Query(query): Query<StageQuery>,
-    headers: HeaderMap,
+    presented: Presented,
 ) -> Response {
     if let Err(refused) = deletes_stack(&principal, &stack, query.stage.as_deref()) {
         return refused.into_response();
     }
     no_content(
         stacks
-            .delete_stack(&stack, query.stage.as_deref(), token(&headers))
+            .delete_stack(&stack, query.stage.as_deref(), &presented)
             .await,
     )
 }
@@ -338,6 +362,7 @@ struct AcquireRequest {
 async fn acquire(
     State(stacks): Shared,
     Path((stack, stage)): Path<(String, String)>,
+    Extension(validity): Extension<Validity>,
     body: Bytes,
 ) -> Response {
     let request = match body.is_empty() {
@@ -351,7 +376,7 @@ async fn acquire(
     let holder = request
         .holder
         .unwrap_or_else(|| "an unnamed deploy".to_string());
-    match stacks.acquire(&stack, &stage, ttl, holder).await {
+    match stacks.acquire(&stack, &stage, ttl, holder, &validity).await {
         Ok(grant) => (StatusCode::CREATED, Json(grant)).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -360,9 +385,9 @@ async fn acquire(
 async fn renew(
     State(stacks): Shared,
     Path((stack, stage)): Path<(String, String)>,
-    headers: HeaderMap,
+    presented: Presented,
 ) -> Response {
-    respond(stacks.renew(&stack, &stage, token(&headers)).await)
+    respond(stacks.renew(&stack, &stage, &presented).await)
 }
 
 /// The key a deploy holding the stage's live Stack lease keys its secrets
@@ -370,9 +395,9 @@ async fn renew(
 async fn digest_key(
     State(stacks): Shared,
     Path((stack, stage)): Path<(String, String)>,
-    headers: HeaderMap,
+    presented: Presented,
 ) -> Response {
-    match stacks.digest_key(&stack, &stage, token(&headers)).await {
+    match stacks.digest_key(&stack, &stage, &presented).await {
         Ok(key) => (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({ "key": key })),
@@ -385,7 +410,7 @@ async fn digest_key(
 async fn release(
     State(stacks): Shared,
     Path((stack, stage)): Path<(String, String)>,
-    headers: HeaderMap,
+    presented: Presented,
 ) -> Response {
-    no_content(stacks.release(&stack, &stage, token(&headers)).await)
+    no_content(stacks.release(&stack, &stage, &presented).await)
 }

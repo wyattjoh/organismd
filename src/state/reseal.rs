@@ -36,6 +36,7 @@ fn anyhow_of(error: Error) -> anyhow::Error {
     match error {
         Error::Internal(error) => error,
         Error::Invalid(message)
+        | Error::Unauthorized(message)
         | Error::NotFound(message)
         | Error::Conflict(message)
         | Error::Forbidden(message) => {

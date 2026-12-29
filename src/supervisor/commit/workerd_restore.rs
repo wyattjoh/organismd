@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 
 use super::{Deletion, Error, LoadedArtifacts, Supervisor, check_incarnation};
 use crate::registry::Record;
+use crate::state::Authority;
 use crate::supervisor::Backoff;
 use crate::supervisor::workerd_instance::WorkerdInstance;
 
@@ -225,7 +226,7 @@ impl Supervisor {
                 );
             }
             if record.version != fallback.version || record.port != fallback.port || record.sqlite_class_keys != fallback.sqlite_class_keys {
-                self.write_record_while(&record, None, fallback.clone(), async {
+                self.write_record_while(&record, &Authority::default(), fallback.clone(), async {
                     instance.exited().await;
                     Error::Conflict(format!("App {name}'s workerd candidate exited during restore"))
                 }).await?;

@@ -27,7 +27,7 @@ use crate::app;
 use crate::artifact::{self, Artifact};
 use crate::registry::Deployed;
 use crate::secrets::commit_sets::{SecretBindings, identity_required};
-use crate::state::{self, Claim};
+use crate::state::Authority;
 use crate::tailscale::ServiceView;
 
 pub(crate) use worker_access::VERSION as WORKER_ACCESS_VERSION;
@@ -458,7 +458,7 @@ impl Supervisor {
     /// Stores the Artifact content-addressed in the bucket and returns its id.
     /// Refused if it presents a Stack lease that isn't live, and abandoned
     /// the moment that lease stops being live.
-    pub async fn stage(&self, artifact: Artifact, claim: Option<Claim>) -> Result<String, Error> {
+    pub async fn stage(&self, artifact: Artifact, authority: Authority) -> Result<String, Error> {
         artifact::limits::check(&artifact)
             .and_then(|()| artifact.validate())
             .map_err(Error::Invalid)?;
@@ -467,12 +467,13 @@ impl Supervisor {
         let bytes = serde_json::to_vec(&artifact).context("encode the Artifact");
         let stored = async { self.bucket.put(&artifact::key(&id), bytes?).await };
         let what = format!("Artifact {id} was stored");
-        state::fence(claim.as_ref(), &what, async {
-            (stored.await)
-                .with_context(|| format!("store Artifact {id}"))
-                .map_err(Error::Internal)
-        })
-        .await?;
+        authority
+            .fence(&what, async {
+                (stored.await)
+                    .with_context(|| format!("store Artifact {id}"))
+                    .map_err(Error::Internal)
+            })
+            .await?;
         Ok(id)
     }
 
@@ -485,7 +486,7 @@ impl Supervisor {
         commit: Deployed,
         mut secrets: SecretBindings,
         settings: Option<crate::app::CommitSettings>,
-        claim: Option<Claim>,
+        authority: Authority,
     ) -> Result<Committed, Error> {
         limits::check(&commit)?;
         let (lock, managed_by, created) = self.live_entry(name, |entry| {
@@ -495,7 +496,7 @@ impl Supervisor {
                 entry.created,
             )
         })?;
-        let claimed = || state::check_for(claim.as_ref(), name, managed_by.as_ref());
+        let claimed = || authority.check_for(name, managed_by.as_ref());
         claimed().await?;
         secrets.retain(|_, bindings| !bindings.is_empty());
         if !secrets.is_empty() && self.sealer.as_ref().is_none() {
@@ -517,7 +518,7 @@ impl Supervisor {
             commit,
             workerd_roll::RollChange::Commit(&secrets),
             settings,
-            claim.as_ref(),
+            &authority,
         )
         .await
     }

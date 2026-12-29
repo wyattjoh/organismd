@@ -20,7 +20,9 @@ mod workers;
 
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
-pub use daemon::{Daemon, DaemonConfig, HttpResponse, http_get, only_worker, try_http_get};
+pub use daemon::{
+    Daemon, DaemonConfig, HeldRequest, HttpResponse, http_get, only_worker, try_http_get,
+};
 #[allow(unused_imports)]
 pub use ndjson::Ndjson;
 #[allow(unused_imports)]

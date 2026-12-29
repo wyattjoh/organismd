@@ -1,5 +1,6 @@
 //! organismd's HTTP/JSON API.
 
+mod body;
 mod operator;
 mod state;
 mod tokens;
@@ -117,8 +118,8 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
         .route("/artifacts/assets/missing", post(missing_assets))
         .layer(Extension(stacks.clone()))
         .with_state(supervisor)
-        .merge(state::router(stacks))
-        .merge(tokens::router(tokens))
+        .merge(state::router(stacks.clone()))
+        .merge(tokens::router(tokens, stacks))
         .layer(middleware::from_fn(authorize))
 }
 
@@ -137,7 +138,9 @@ pub fn remote(router: Router, tokens: Arc<ApiTokens>) -> Router {
 }
 
 /// Resolves the bearer token to the principal it authenticates as and how
-/// long that lasts, or refuses the request with a 401.
+/// long that lasts, or refuses the request with a 401. A request whose
+/// token ends, or whose body stops arriving, before its body is read is
+/// refused then ([`body::guard`]).
 async fn authenticate(
     State(tokens): State<Arc<ApiTokens>>,
     mut request: Request,
@@ -149,8 +152,9 @@ async fn authenticate(
         return unauthorized("a valid bearer token is required");
     };
     request.extensions_mut().insert(principal);
-    request.extensions_mut().insert(validity);
-    next.run(request).await
+    request.extensions_mut().insert(validity.clone());
+    let (request, body) = body::guard(request, validity);
+    body.explain(next.run(request).await)
 }
 
 /// Refuses, with a 403, a principal the route's entry in
@@ -432,7 +436,7 @@ fn scoped_status(status: Value, scope: &Scope) -> Value {
 async fn create_app(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(principal): Extension<Principal>,
-    Leased(claim): Leased,
+    Leased(authority): Leased,
     JsonBody(app): JsonBody<NewApp>,
 ) -> Response {
     let app = match app.into_app() {
@@ -449,7 +453,7 @@ async fn create_app(
         ))
         .into_response();
     }
-    match supervisor.create(app, claim).await {
+    match supervisor.create(app, authority).await {
         Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -543,34 +547,38 @@ fn shared_config<S: serde::Serializer>(
 async fn update_app(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
-    Leased(claim): Leased,
+    Leased(authority): Leased,
     JsonBody(patch): JsonBody<Patch>,
 ) -> Response {
     if let Err(refused) = patch.refused() {
         return supervisor::Error::Invalid(refused).into_response();
     }
-    respond(supervisor.update(&name, patch, claim).await)
+    respond(supervisor.update(&name, patch, authority).await)
 }
 
 async fn rotate_storage_credentials(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
-    Leased(claim): Leased,
+    Leased(authority): Leased,
 ) -> Response {
-    respond(supervisor.rotate_storage_credentials(&name, claim).await)
+    respond(
+        supervisor
+            .rotate_storage_credentials(&name, authority)
+            .await,
+    )
 }
 
 async fn delete_app(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
-    Leased(claim): Leased,
+    Leased(authority): Leased,
 ) -> Response {
-    no_content(supervisor.delete(&name, claim).await)
+    no_content(supervisor.delete(&name, authority).await)
 }
 
 async fn stage(
     State(supervisor): State<Arc<Supervisor>>,
-    Leased(claim): Leased,
+    Leased(authority): Leased,
     body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Response {
     if let Ok(Json(body)) = &body
@@ -589,7 +597,7 @@ async fn stage(
             return error(status, rejection.body_text());
         }
     };
-    match supervisor.stage(artifact, claim).await {
+    match supervisor.stage(artifact, authority).await {
         Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id }))).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -598,14 +606,14 @@ async fn stage(
 async fn stage_asset(
     State(supervisor): State<Arc<Supervisor>>,
     Path(digest): Path<String>,
-    Leased(claim): Leased,
+    Leased(authority): Leased,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
     let body = match body {
         Ok(body) => body,
         Err(rejection) => return error(rejection.status(), rejection.body_text()),
     };
-    no_content(supervisor.stage_asset(&digest, body, claim).await)
+    no_content(supervisor.stage_asset(&digest, body, authority).await)
 }
 
 #[derive(Deserialize)]
@@ -689,7 +697,7 @@ impl CommitRequest {
 async fn commit(
     State(supervisor): State<Arc<Supervisor>>,
     Path(name): Path<String>,
-    Leased(claim): Leased,
+    Leased(authority): Leased,
     request: Result<Json<CommitRequest>, JsonRejection>,
 ) -> Response {
     let request = match request {
@@ -711,7 +719,7 @@ async fn commit(
     let app_name = name.clone();
     let committed = tokio::spawn(async move {
         supervisor
-            .commit(&app_name, commit, secrets, settings, claim)
+            .commit(&app_name, commit, secrets, settings, authority)
             .await
     })
     .await
@@ -742,6 +750,7 @@ impl IntoResponse for supervisor::Error {
     fn into_response(self) -> Response {
         match self {
             Self::Invalid(message) => error(StatusCode::BAD_REQUEST, message),
+            Self::Unauthorized(message) => unauthorized(&message),
             Self::Forbidden(message) => error(StatusCode::FORBIDDEN, message),
             Self::NotFound(message) => error(StatusCode::NOT_FOUND, message),
             Self::Conflict(message) => error(StatusCode::CONFLICT, message),

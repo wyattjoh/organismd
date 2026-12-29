@@ -5,26 +5,38 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 
 use super::{JsonBody, no_content};
-use crate::access::{ApiTokens, NewToken};
+use crate::access::{ApiTokens, NewToken, Validity};
+use crate::state::Stacks;
+use crate::supervisor::Error;
 
-type Shared = State<Arc<ApiTokens>>;
+type Shared = State<Tokens>;
 
-pub fn router(tokens: Arc<ApiTokens>) -> Router {
+#[derive(Clone)]
+struct Tokens {
+    tokens: Arc<ApiTokens>,
+    stacks: Arc<Stacks>,
+}
+
+pub fn router(tokens: Arc<ApiTokens>, stacks: Arc<Stacks>) -> Router {
     Router::new()
         .route("/api-tokens", post(create).get(list))
         .route("/api-tokens/{id}", delete(revoke))
-        .with_state(tokens)
+        .with_state(Tokens { tokens, stacks })
 }
 
 /// Mints a token; its value is in this answer alone.
-async fn create(State(tokens): Shared, JsonBody(request): JsonBody<NewToken>) -> Response {
-    match tokens.create(request).await {
+async fn create(
+    State(Tokens { tokens, .. }): Shared,
+    Extension(validity): Extension<Validity>,
+    JsonBody(request): JsonBody<NewToken>,
+) -> Response {
+    match tokens.create(request, &validity).await {
         Ok(minted) => (
             StatusCode::CREATED,
             [(header::CACHE_CONTROL, "no-store")],
@@ -35,10 +47,34 @@ async fn create(State(tokens): Shared, JsonBody(request): JsonBody<NewToken>) ->
     }
 }
 
-async fn list(State(tokens): Shared) -> Response {
+async fn list(State(Tokens { tokens, .. }): Shared) -> Response {
     Json(tokens.list()).into_response()
 }
 
-async fn revoke(State(tokens): Shared, Path(id): Path<String>) -> Response {
-    no_content(tokens.revoke(&id).await)
+/// Revokes a token and ends the Stack leases it took. Revoking one already
+/// gone ends the leases an earlier revocation failed to, and is a 404 when
+/// there are none.
+async fn revoke(
+    State(Tokens { tokens, stacks }): Shared,
+    Extension(validity): Extension<Validity>,
+    Path(id): Path<String>,
+) -> Response {
+    // A disconnected caller must not leave a revoked token's leases behind.
+    let revoked = tokio::spawn(async move {
+        let revoked = tokens.revoke(&id, &validity).await;
+        if !matches!(revoked, Ok(()) | Err(Error::NotFound(_))) {
+            return revoked;
+        }
+        match stacks.end_leases(&id).await {
+            Ok(0) => revoked,
+            Ok(_) => Ok(()),
+            Err(error) => Err(Error::Internal(anyhow::anyhow!(
+                "API token {id} is revoked, but not every Stack lease it took has ended; revoke it again: {}",
+                error.message()
+            ))),
+        }
+    })
+    .await
+    .unwrap_or_else(|error| Err(Error::Internal(error.into())));
+    no_content(revoked)
 }

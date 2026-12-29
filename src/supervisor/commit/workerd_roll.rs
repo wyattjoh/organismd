@@ -14,7 +14,7 @@ use crate::app::{self, App, CommitSettings};
 use crate::artifact::Artifact;
 use crate::registry::{Deployed, Record};
 use crate::secrets::commit_sets::SecretBindings;
-use crate::state::{self, Claim};
+use crate::state::Authority;
 use crate::supervisor::workerd_instance::WorkerdInstance;
 use crate::supervisor::{Deletion, resources};
 use crate::workerd::config::{
@@ -52,7 +52,7 @@ impl Supervisor {
         commit: Deployed,
         change: RollChange<'_>,
         settings: Option<CommitSettings>,
-        claim: Option<&Claim>,
+        authority: &Authority,
     ) -> Result<Committed, Error> {
         let (fallback, old, tracked) = self.live_entry(name, |entry| {
             self.refuse_while_closing()?;
@@ -69,7 +69,7 @@ impl Supervisor {
             name,
             created,
         };
-        let claimed = || state::check_for(claim, name, fallback.managed_by.as_ref());
+        let claimed = || authority.check_for(name, fallback.managed_by.as_ref());
         claimed().await?;
         self.finish_repair(name).await?;
         let mut next = fallback.clone();
@@ -215,7 +215,7 @@ impl Supervisor {
                     claimed().await?;
                     self.live_entry(name, |_| self.refuse_while_closing())??;
                     instance.require_handoff();
-                    let failure = state::fence(claim, "D1 migrations ran", async {
+                    let failure = authority.fence("D1 migrations ran", async {
                         tokio::select! {
                             biased;
                             _ = self.bucket.fence().cancelled() => Err(Error::Conflict("organismd no longer holds the Bucket lease".into())),
@@ -246,7 +246,7 @@ impl Supervisor {
                 if !instance.running() {
                     return Err(Error::Conflict(format!("App {name}'s workerd candidate exited before Commit")));
                 }
-                self.write_record_while(&record, claim, fallback.clone(), async {
+                self.write_record_while(&record, authority, fallback.clone(), async {
                     instance.exited().await;
                     Error::Conflict(format!("App {name}'s workerd candidate exited during Commit"))
                 }).await
@@ -311,7 +311,7 @@ impl Supervisor {
             }
             self.supervise_workerd(name.to_owned(), created, Some(instance));
             claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
-                "App {name} committed Version {}, but the Commit's Stack lease was lost before it finished: {why}", candidate.version
+                "App {name} committed Version {}, but the Commit's Stack lease was lost or its API token ended before it finished: {why}", candidate.version
             )))?;
             Ok(Committed { version: candidate.version, artifact })
         }.await;

@@ -207,7 +207,38 @@ struct StoredToken {
     revoked: CancellationToken,
 }
 
+/// A stored API token as a Stack lease it took records it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenRef {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
 impl Validity {
+    /// The stored API token behind the access, if one is.
+    pub fn token(&self) -> Option<TokenRef> {
+        self.0.as_ref().map(|token| TokenRef {
+            id: token.id.clone(),
+            expires_at: token.expires_at,
+        })
+    }
+
+    /// The id of the token whose end has ended the access, if it has.
+    pub fn ended_by(&self) -> Option<&str> {
+        let ended = self.0.as_ref().filter(|token| {
+            token.revoked.is_cancelled()
+                || token.expires_at.is_some_and(|expires| expires <= now_ms())
+        });
+        ended.map(|token| token.id.as_str())
+    }
+
+    /// Refuses once the access has ended.
+    pub fn check(&self) -> Result<(), Error> {
+        self.ended_by().map_or(Ok(()), |id| Err(ended_token(id)))
+    }
+
     /// Resolves with the token's id once it is revoked or expires; never
     /// for access that doesn't end.
     pub async fn ended(self) -> String {
@@ -220,6 +251,14 @@ impl Validity {
         }
         token.id
     }
+}
+
+/// The refusal of a request whose API token `id` ended before the request
+/// did.
+pub fn ended_token(id: &str) -> Error {
+    Error::Unauthorized(format!(
+        "API token {id} was revoked or expired before the request finished"
+    ))
 }
 
 /// Resolves once the wall clock reaches `expires_at`, in Unix milliseconds.
@@ -671,8 +710,9 @@ impl ApiTokens {
         views
     }
 
-    /// Mints a token; it authenticates once its write has landed.
-    pub async fn create(&self, request: NewToken) -> Result<Minted, Error> {
+    /// Mints a token for a request whose access is `caller`; it
+    /// authenticates once its write has landed.
+    pub async fn create(&self, request: NewToken, caller: &Validity) -> Result<Minted, Error> {
         let now = now_ms();
         request.validate(now).map_err(Error::Invalid)?;
         let id = hex(&random::<ID_BYTES>().map_err(Error::Internal)?);
@@ -694,7 +734,7 @@ impl ApiTokens {
         // Never replace another token, whatever its role, should the random
         // id repeat one.
         let written = self
-            .write(|grants| match grants.contains_key(&id) {
+            .write(caller, |grants| match grants.contains_key(&id) {
                 true => false,
                 false => grants.insert(id.clone(), grant).is_none(),
             })
@@ -707,17 +747,16 @@ impl ApiTokens {
         Ok(minted)
     }
 
-    /// Revokes token `id`; once this returns it no longer authenticates, and
-    /// what waits on its [`Validity`] ends.
-    pub async fn revoke(&self, id: &str) -> Result<(), Error> {
-        let removed = self.write(|grants| grants.remove(id).is_some()).await?;
+    /// Revokes token `id` for a request whose access is `caller`; once this
+    /// returns it no longer authenticates, and what waits on its
+    /// [`Validity`] ends. The Stack leases it took are left to
+    /// [`crate::state::Stacks::end_leases`].
+    pub async fn revoke(&self, id: &str, caller: &Validity) -> Result<(), Error> {
+        let removed = self
+            .write(caller, |grants| grants.remove(id).is_some())
+            .await?;
         if !removed {
             return Err(Error::NotFound(format!("API token {id} does not exist")));
-        }
-        let mut held = self.held.lock().unwrap();
-        held.last_used.remove(id);
-        if let Some(revoked) = held.revocations.remove(id) {
-            revoked.cancel();
         }
         Ok(())
     }
@@ -725,11 +764,15 @@ impl ApiTokens {
     /// Applies `change` to the stored tokens and writes them conditionally
     /// on the version last read or written, then takes them up. `change`
     /// answers whether it changed anything; nothing is written otherwise.
+    /// Refused once `caller` has ended: a revocation cancels it before the
+    /// next write starts.
     async fn write(
         &self,
+        caller: &Validity,
         change: impl FnOnce(&mut HashMap<String, Grant>) -> bool,
     ) -> Result<bool, Error> {
         let _writing = self.writing.lock().await;
+        caller.check()?;
         let (mut grants, version) = {
             let held = self.held.lock().unwrap();
             (held.grants.clone(), held.version.clone())
@@ -765,6 +808,20 @@ impl ApiTokens {
         let mut held = self.held.lock().unwrap();
         held.grants = grants;
         held.version = Some(version);
+        let Held {
+            grants,
+            last_used,
+            revocations,
+            ..
+        } = &mut *held;
+        last_used.retain(|id, _| grants.contains_key(id));
+        revocations.retain(|id, revoked| {
+            let kept = grants.contains_key(id);
+            if !kept {
+                revoked.cancel();
+            }
+            kept
+        });
         Ok(true)
     }
 }

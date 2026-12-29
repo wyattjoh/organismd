@@ -8,7 +8,7 @@ use anyhow::anyhow;
 use super::{AppView, Error, Supervisor, check_incarnation, live_in};
 use crate::app::{self, App, Patch};
 use crate::registry::Record;
-use crate::state::{self, Claim};
+use crate::state::Authority;
 
 impl Supervisor {
     /// Applies `patch` to the App: refused when it no longer fits the host
@@ -26,7 +26,7 @@ impl Supervisor {
         self: &Arc<Self>,
         name: &str,
         patch: Patch,
-        claim: Option<Claim>,
+        authority: Authority,
     ) -> Result<AppView, Error> {
         let (lock, created) =
             self.live_entry(name, |entry| (entry.roll_lock.clone(), entry.created))?;
@@ -37,7 +37,7 @@ impl Supervisor {
         tokio::spawn(async move {
             let _changing = lock.lock().await;
             if let Some(app) = supervisor
-                .record_change(&name, created, patch, claim.clone())
+                .record_change(&name, created, patch, authority.clone())
                 .await?
             {
                 let workerd = supervisor.live_entry(&name, |entry| {
@@ -50,13 +50,13 @@ impl Supervisor {
                         "App {name} has no committed workerd App Config to Roll"
                     )));
                 };
-                supervisor.commit_workerd(&name, created, committed, super::commit::RollChange::Settings(app), None, claim.as_ref()).await?;
+                supervisor.commit_workerd(&name, created, committed, super::commit::RollChange::Settings(app), None, &authority).await?;
             }
             let view = supervisor.live_entry(&name, |entry| entry.view())?;
             let view = supervisor.with_service(view);
-            state::check(claim.as_ref()).await.map_err(|refused| {
+            authority.check().await.map_err(|refused| {
                 refused.map_conflict(|why| format!(
-                    "the change to App {name} is recorded and rolled out, but its Stack lease was lost before it finished: {why}"
+                    "the change to App {name} is recorded and rolled out, but its Stack lease was lost or its API token ended before it finished: {why}"
                 ))
             })?;
             Ok(view)
@@ -75,7 +75,7 @@ impl Supervisor {
     pub async fn rotate_storage_credentials(
         self: &Arc<Self>,
         name: &str,
-        claim: Option<Claim>,
+        authority: Authority,
     ) -> Result<AppView, Error> {
         if !self.storage.credentials().rotates() {
             return Err(Error::Conflict(format!(
@@ -89,10 +89,11 @@ impl Supervisor {
                 entry.managed_by.clone(),
             )
         })?;
-        state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?;
+        authority.check_for(name, managed_by.as_ref()).await?;
         // Held across the rotation, so no Roll or restart starts an Instance
         // on credentials about to be replaced.
         let _roll = lock.lock().await;
+        authority.check().await?;
         self.refuse_while_closing()?;
         let instance = self.live_entry(name, |entry| {
             check_incarnation(name, created, entry.created)?;
@@ -182,7 +183,7 @@ impl Supervisor {
         name: &str,
         created: u64,
         patch: Patch,
-        claim: Option<Claim>,
+        authority: Authority,
     ) -> Result<Option<App>, Error> {
         let _settings = self.app_settings.lock().await;
         self.refuse_while_closing()?;
@@ -199,21 +200,21 @@ impl Supervisor {
             &patch,
             fallback.app.owner.as_deref(),
             managed_by.is_some(),
-            claim.as_ref(),
+            authority.managed_by().is_some(),
         )?;
         // A takeover moves the App to the stack and stage whose lease it
         // presents, whichever managed it before, unless a deploy token
         // presents it: then only from a stage of its own Scope.
-        match (&takeover, &claim) {
-            (Some(_), Some(claim)) => claim.check_takeover(name, managed_by.as_ref()).await?,
-            _ => state::check_for(claim.as_ref(), name, managed_by.as_ref()).await?,
+        match &takeover {
+            Some(_) => authority.check_takeover(name, managed_by.as_ref()).await?,
+            None => authority.check_for(name, managed_by.as_ref()).await?,
         }
         let record = {
             let apps = self.apps.lock().unwrap();
             let entry = live_in(&apps, name)?;
-            match (takeover, &claim) {
+            match (takeover, authority.managed_by()) {
                 // It changes nothing the Instance runs, so it never Rolls.
-                (Some(owner), Some(claim)) => {
+                (Some(owner), Some(manager)) => {
                     // A takeover can't carry `env`, so it keeps whatever
                     // key organism refuses the App's record holds.
                     // Binding an App to the stack that already owns it takes it
@@ -232,7 +233,7 @@ impl Supervisor {
                     app::log_warnings(&warnings);
                     Record {
                         app,
-                        managed_by: Some(claim.managed_by.clone()),
+                        managed_by: Some(manager.clone()),
                         previous_owner,
                         ..entry.record()
                     }
@@ -254,7 +255,7 @@ impl Supervisor {
                 }
             }
         };
-        self.write_record(&record, claim.as_ref(), fallback).await?;
+        self.write_record(&record, &authority, fallback).await?;
         self.live_entry(name, |entry| {
             entry.app = record.app;
             entry.managed_by = record.managed_by;
@@ -277,9 +278,9 @@ fn takeover_of(
     patch: &Patch,
     owner: Option<&str>,
     managed: bool,
-    claim: Option<&Claim>,
+    leased: bool,
 ) -> Result<Option<String>, Error> {
-    let binds = patch.adopt && !managed && claim.is_some();
+    let binds = patch.adopt && !managed && leased;
     let Some(wanted) = (patch.owner.as_deref()).filter(|wanted| Some(*wanted) != owner || binds)
     else {
         if patch.adopt && patch.owner.is_none() {
@@ -295,7 +296,7 @@ fn takeover_of(
             owner.unwrap_or("no one")
         )));
     }
-    if claim.is_none() {
+    if !leased {
         return Err(Error::Invalid(format!(
             "adopt: taking App {name} over needs the Stack lease of the deploy taking it"
         )));

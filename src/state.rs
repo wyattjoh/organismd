@@ -33,6 +33,10 @@
 //! State-root commits use conditional writes and fresh nonces, so an old
 //! commit CAS cannot succeed again after lease handoff or identical payloads.
 //!
+//! A lease records the stored API token that took it and ends with that
+//! token: revoking the token ends the lease, and the lease never outlasts the
+//! token's expiry (ADR 0016).
+//!
 //! Every sensitive subtree of a value (a Redacted value, a secret binding
 //! item) is sealed with the secrets identity before any of these objects is
 //! written, and opened before the API answers ([`seal`], ADR 0017); the
@@ -41,7 +45,7 @@
 mod reseal;
 pub mod seal;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,7 +59,7 @@ use serde_json::Value;
 use tokio::sync::{RwLock, watch};
 
 pub use self::reseal::{Reseal, ResealView};
-use crate::access::{self, Scope};
+use crate::access::{self, Scope, TokenRef, Validity};
 use crate::app::ManagedBy;
 use crate::bucket::{self, Bucket};
 use crate::lease::now_ms;
@@ -148,6 +152,11 @@ struct LeaseRecord {
     ttl_seconds: u64,
     /// Milliseconds since the Unix epoch.
     expires_at: u64,
+    /// The stored API token that took the lease, whose end is the lease's.
+    /// `None` when none did, and in a lease from before leases recorded it
+    /// until its next renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_token: Option<TokenRef>,
     /// Id of the accepted, immutable per-stage snapshot. Preserved
     /// across release and reacquisition, including daemon restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,6 +176,29 @@ impl LeaseRecord {
     /// Whether `digest` is this lease's token digest.
     fn names(&self, digest: &str) -> bool {
         same_secret(self.token.as_bytes(), digest.as_bytes())
+    }
+}
+
+/// When a lease of `ttl_seconds` taken or renewed now runs out: never after
+/// the API token that took it.
+fn lease_expiry(ttl_seconds: u64, api_token: Option<&TokenRef>) -> u64 {
+    let full = now_ms() + ttl_seconds * 1000;
+    api_token
+        .and_then(|token| token.expires_at)
+        .map_or(full, |expires| expires.min(full))
+}
+
+/// What a request to a stage presents: its Stack lease's token, if any, and
+/// how long the request's own access lasts.
+#[derive(Clone)]
+pub struct Presented {
+    pub lease: Option<String>,
+    pub validity: Validity,
+}
+
+impl Presented {
+    fn lease(&self) -> Option<&str> {
+        self.lease.as_deref()
     }
 }
 
@@ -238,12 +270,12 @@ impl Stacks {
         &self,
         stack: &str,
         stage: &str,
-        token: Option<&str>,
+        presented: &Presented,
     ) -> Result<String, Error> {
         let Some(sealer) = &self.sealer else {
             return Err(Error::Conflict(secrets::commit_sets::identity_required()));
         };
-        self.fenced(stack, stage, token, "the digest key was read", async {
+        self.fenced(stack, stage, presented, "the digest key was read", async {
             Ok(())
         })
         .await?;
@@ -408,18 +440,18 @@ impl Stacks {
         stack: &str,
         stage: &str,
         path: &Path,
-        token: Option<&str>,
+        presented: &Presented,
         value: &Value,
     ) -> Result<(), Error> {
         let sealed = async { self.sealed(path, value) };
         let value = self
-            .fenced(stack, stage, token, "the value was sealed", sealed)
+            .fenced(stack, stage, presented, "the value was sealed", sealed)
             .await?;
         self.write(
             stack,
             stage,
-            token,
-            self.commit_state(stack, stage, path, token, Some(&value)),
+            presented,
+            self.commit_state(stack, stage, path, presented.lease(), Some(&value)),
         )
         .await
     }
@@ -429,11 +461,11 @@ impl Stacks {
         stack: &str,
         stage: &str,
         fqn: &str,
-        token: Option<&str>,
+        presented: &Presented,
         value: &Value,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
-        self.put(stack, stage, &path, token, value).await
+        self.put(stack, stage, &path, presented, value).await
     }
 
     pub async fn delete(
@@ -441,14 +473,14 @@ impl Stacks {
         stack: &str,
         stage: &str,
         fqn: &str,
-        token: Option<&str>,
+        presented: &Presented,
     ) -> Result<(), Error> {
         let path = resource(stack, stage, fqn)?;
         self.write(
             stack,
             stage,
-            token,
-            self.commit_state(stack, stage, &path, token, None),
+            presented,
+            self.commit_state(stack, stage, &path, presented.lease(), None),
         )
         .await
     }
@@ -462,11 +494,11 @@ impl Stacks {
         &self,
         stack: &str,
         stage: &str,
-        token: Option<&str>,
+        presented: &Presented,
         value: &Value,
     ) -> Result<(), Error> {
         let path = output(stack, stage)?;
-        self.put(stack, stage, &path, token, value).await
+        self.put(stack, stage, &path, presented, value).await
     }
 
     /// Deletes a stage's state, which needs its Stack lease. Deleting a whole
@@ -478,7 +510,7 @@ impl Stacks {
         &self,
         stack: &str,
         stage: Option<&str>,
-        token: Option<&str>,
+        presented: &Presented,
     ) -> Result<(), Error> {
         if let Some(stage) = stage {
             stage_path(stack, stage)?;
@@ -486,13 +518,19 @@ impl Stacks {
                 .write(
                     stack,
                     stage,
-                    token,
-                    self.publish(stack, stage, STAGE_TOMBSTONE.to_string(), token, None),
+                    presented,
+                    self.publish(
+                        stack,
+                        stage,
+                        STAGE_TOMBSTONE.to_string(),
+                        presented.lease(),
+                        None,
+                    ),
                 )
                 .await;
         }
         valid("stack", stack)?;
-        let Some(token) = token else {
+        let Some(token) = presented.lease() else {
             return Err(Error::Conflict(format!(
                 "deleting stack {stack} needs the Stack lease of one of its stages; no Stack lease token was presented"
             )));
@@ -544,6 +582,10 @@ impl Stacks {
                 Err(Error::Conflict(format!(
                     "the Stack lease presented for deleting stack {stack} ran out before the delete finished; renew it more often"
                 )))
+            }
+            id = presented.validity.clone().ended() => {
+                self.fence_abandoned(stack, &mine_stage, &token_digest).await?;
+                Err(cut_off(&id, "the delete finished"))
             }
             deleted = async {
                 for stage in self.named(Some(stack)).await? {
@@ -624,6 +666,7 @@ impl Stacks {
         stage: &str,
         ttl: Duration,
         holder: String,
+        validity: &Validity,
     ) -> Result<Grant, Error> {
         let path = lease_path(stack, stage)?;
         let ttl_seconds = ttl.as_secs();
@@ -662,6 +705,9 @@ impl Stacks {
         let _shared = gate.read().await;
         let _transition = lease.transition.lock().await;
         let known = self.load(&lease, &path).await?;
+        // Under the transition, so a revocation that ends the token's leases
+        // (`end_leases`) either comes first or finds this one.
+        validity.check()?;
         if let Some((record, remaining)) = live(&known) {
             return Err(held_by(stack, stage, &record, remaining));
         }
@@ -674,7 +720,8 @@ impl Stacks {
             token: digest(&token),
             holder,
             ttl_seconds,
-            expires_at: now_ms() + ttl.as_millis() as u64,
+            expires_at: lease_expiry(ttl_seconds, validity.token().as_ref()),
+            api_token: validity.token(),
             state_root,
             nonce: new_token().map_err(Error::Internal)?,
         };
@@ -683,46 +730,33 @@ impl Stacks {
         Ok(grant(token, record))
     }
 
-    /// Pushes the lease's expiry a full TTL out. Refused once it has expired.
-    /// It never waits on state writes, which follow the new expiry.
+    /// Pushes the lease's expiry a full TTL out, or to the end of the API
+    /// token that took it. Refused once it has expired. It never waits on
+    /// state writes, which follow the new expiry.
     pub async fn renew(
         &self,
         stack: &str,
         stage: &str,
-        token: Option<&str>,
+        presented: &Presented,
     ) -> Result<Grant, Error> {
-        let path = lease_path(stack, stage)?;
-        let lease = self.stage_lease(stack, stage);
-        let _transition = lease.transition.lock().await;
-        loop {
-            let known = self.load(&lease, &path).await?;
-            let (record, version, _) = held(stack, stage, &known, token)?;
-            let record = LeaseRecord {
-                expires_at: now_ms() + record.ttl_seconds * 1000,
-                nonce: new_token().map_err(Error::Internal)?,
-                ..record
-            };
-            match self
-                .write_lease(
-                    &lease,
-                    stack,
-                    stage,
-                    &path,
-                    record.clone(),
-                    PutMode::Update(version),
-                )
-                .await
-            {
-                Ok(()) => {
-                    return Ok(grant(
-                        token.expect("a held lease was presented").to_string(),
-                        record,
-                    ));
-                }
-                Err(Error::Conflict(_)) => continue, // A concurrent State commit changed the root.
-                Err(error) => return Err(error),
-            }
-        }
+        let renewed = self
+            .transition(stack, stage, |known| {
+                presented.validity.check()?;
+                let (record, ..) = held(stack, stage, known, presented.lease())?;
+                let api_token = record
+                    .api_token
+                    .clone()
+                    .or_else(|| presented.validity.token());
+                Ok(Some(LeaseRecord {
+                    expires_at: lease_expiry(record.ttl_seconds, api_token.as_ref()),
+                    api_token,
+                    ..record
+                }))
+            })
+            .await?
+            .expect("a held lease is renewed");
+        let token = presented.lease().expect("a held lease was presented");
+        Ok(grant(token.to_string(), renewed))
     }
 
     /// Hands the lease back, so the next deploy can take it at once. State
@@ -731,55 +765,144 @@ impl Stacks {
         &self,
         stack: &str,
         stage: &str,
-        token: Option<&str>,
+        presented: &Presented,
     ) -> Result<(), Error> {
+        self.transition(stack, stage, |known| {
+            // Retain the accepted root when handing the lease back.
+            let (record, ..) = held(stack, stage, known, presented.lease())?;
+            Ok(Some(LeaseRecord {
+                expires_at: 0,
+                ..record
+            }))
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Ends every live Stack lease the stored API token `id` took, as a
+    /// release does, and answers how many. Called once the token is revoked:
+    /// a lease it was still taking then is either refused or ended here,
+    /// since both hold the lease's transition.
+    pub async fn end_leases(&self, id: &str) -> Result<usize, Error> {
+        let stored: Vec<Path> = self
+            .bucket
+            .store()
+            .list(Some(&Path::from(LEASES)))
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+            .context("list the Stack leases")
+            .map_err(Error::Internal)?;
+        let mut stages: BTreeSet<(String, String)> = stored
+            .iter()
+            .filter_map(|path| {
+                let mut segments = path.as_ref().split('/').skip(2);
+                let stack = segments.next()?;
+                Some((stack, segments.next()?.strip_suffix(".json")?))
+            })
+            .map(|(stack, stage)| Ok((decode(stack)?, decode(stage)?)))
+            .collect::<Result<_, Error>>()?;
+        // One being taken for the first time isn't in the bucket yet.
+        stages.extend(
+            self.leases
+                .lock()
+                .expect("the lease map is never poisoned")
+                .keys()
+                .cloned(),
+        );
+        let ended: Vec<_> = futures::stream::iter(stages)
+            .map(|(stack, stage)| async move {
+                self.transition(&stack, &stage, |known| {
+                    let Known::Held(record, _) = known else {
+                        return Ok(None);
+                    };
+                    let took = record.api_token.as_ref().is_some_and(|by| by.id == id);
+                    Ok((took && record.remaining().is_some()).then(|| LeaseRecord {
+                        expires_at: 0,
+                        ..record.clone()
+                    }))
+                })
+                .await
+            })
+            .buffer_unordered(READ_CONCURRENCY)
+            .collect()
+            .await;
+        // Only now, so one that failed left none of the others live.
+        let ended: Vec<_> = ended.into_iter().collect::<Result<_, _>>()?;
+        Ok(ended.into_iter().flatten().count())
+    }
+
+    /// Gives a live lease a fresh nonce, so a State-root CAS an abandoned
+    /// request already sent under it can't land any more, and leaves it to
+    /// its holder.
+    async fn fence_abandoned(&self, stack: &str, stage: &str, token: &str) -> Result<(), Error> {
+        self.transition(stack, stage, |known| {
+            Ok(match known {
+                Known::Held(record, _) if record.names(token) && record.remaining().is_some() => {
+                    Some(record.clone())
+                }
+                _ => None,
+            })
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Writes the lease record `next` makes of organismd's view of the
+    /// lease, under a fresh nonce, asking it again whenever a concurrent
+    /// State commit changed the root first. `None` leaves the lease alone.
+    async fn transition(
+        &self,
+        stack: &str,
+        stage: &str,
+        next: impl Fn(&Known) -> Result<Option<LeaseRecord>, Error>,
+    ) -> Result<Option<LeaseRecord>, Error> {
         let path = lease_path(stack, stage)?;
         let lease = self.stage_lease(stack, stage);
         let _transition = lease.transition.lock().await;
         loop {
             let known = self.load(&lease, &path).await?;
-            // Retain the accepted root when handing the lease back.
-            let (record, version, _) = held(stack, stage, &known, token)?;
-            let released = LeaseRecord {
-                expires_at: 0,
+            let (Some(record), Known::Held(_, version)) = (next(&known)?, known) else {
+                return Ok(None);
+            };
+            let record = LeaseRecord {
                 nonce: new_token().map_err(Error::Internal)?,
                 ..record
             };
+            let mode = PutMode::Update(version);
             match self
-                .write_lease(
-                    &lease,
-                    stack,
-                    stage,
-                    &path,
-                    released,
-                    PutMode::Update(version),
-                )
+                .write_lease(&lease, stack, stage, &path, record.clone(), mode)
                 .await
             {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(Some(record)),
                 Err(Error::Conflict(_)) => continue,
                 Err(error) => return Err(error),
             }
         }
     }
 
-    /// Runs `work` only if `token` names the stage's live Stack lease, as
+    /// Runs `work` only if `presented` names the stage's live Stack lease, as
     /// organismd's own view of it has it, and abandons it the moment that
     /// lease stops being live: it expires, is released, or changes hands.
-    /// Renewals push that moment out. `what` names the work in the refusal.
+    /// Renewals push that moment out. The end of the request's own API token
+    /// abandons it too, whichever token took the lease. `what` names the work
+    /// in the refusal.
     pub async fn fenced<T>(
         &self,
         stack: &str,
         stage: &str,
-        token: Option<&str>,
+        presented: &Presented,
         what: &str,
         work: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
         lease_path(stack, stage)?;
         let lease = self.stage_lease(stack, stage);
         let known = self.known(&lease, stack, stage).await?;
-        held(stack, stage, &known, token)?;
-        let token = digest(token.expect("a held lease was presented"));
+        held(stack, stage, &known, presented.lease())?;
+        if let Some(id) = presented.validity.ended_by() {
+            return Err(cut_off(id, what));
+        }
+        let token = digest(presented.lease().expect("a held lease was presented"));
         tokio::select! {
             biased;
             () = lost(lease.known.subscribe(), &token) => {
@@ -790,6 +913,10 @@ impl Stacks {
                 Err(Error::Conflict(format!(
                     "the Stack lease of stack {stack} stage {stage} ran out before {what}; renew it more often"
                 )))
+            },
+            id = presented.validity.clone().ended() => {
+                self.fence_abandoned(stack, stage, &token).await?;
+                Err(cut_off(&id, what))
             },
             done = work => done,
         }
@@ -852,7 +979,7 @@ impl Stacks {
         &self,
         stack: &str,
         stage: &str,
-        token: Option<&str>,
+        presented: &Presented,
         write: impl Future<Output = anyhow::Result<T>>,
     ) -> Result<T, Error> {
         lease_path(stack, stage)?;
@@ -866,7 +993,7 @@ impl Stacks {
                 false => Error::Internal(error),
             })
         };
-        self.fenced(stack, stage, token, "the write landed", write)
+        self.fenced(stack, stage, presented, "the write landed", write)
             .await
     }
 
@@ -1284,20 +1411,24 @@ impl Stacks {
 #[derive(Clone)]
 pub struct Claim {
     stacks: Arc<Stacks>,
-    pub managed_by: ManagedBy,
-    token: String,
+    managed_by: ManagedBy,
+    presented: Presented,
     /// The Scope of the deploy token that presented the lease, whose Apps
     /// are the only ones it reaches (ADR 0016); `None` for an admin.
     scope: Option<Arc<Scope>>,
 }
 
 impl Claim {
-    pub fn new(stacks: Arc<Stacks>, managed_by: ManagedBy, token: String) -> Result<Self, Error> {
+    pub fn new(
+        stacks: Arc<Stacks>,
+        managed_by: ManagedBy,
+        presented: Presented,
+    ) -> Result<Self, Error> {
         lease_path(&managed_by.stack, &managed_by.stage)?;
         Ok(Self {
             stacks,
             managed_by,
-            token,
+            presented,
             scope: None,
         })
     }
@@ -1317,30 +1448,26 @@ impl Claim {
     /// the lease is live and, for a deploy token, the App is already in its
     /// Scope: a deploy token may move an App between its own stages, never
     /// take one from another stack.
-    pub async fn check_takeover(
-        &self,
-        app: &str,
-        managed_by: Option<&ManagedBy>,
-    ) -> Result<(), Error> {
+    async fn check_takeover(&self, app: &str, managed_by: Option<&ManagedBy>) -> Result<(), Error> {
         access::reach_app(self.scope.as_deref(), app, managed_by)?;
         self.check().await
     }
 
     /// Refuses unless the lease is live.
-    pub async fn check(&self) -> Result<(), Error> {
+    async fn check(&self) -> Result<(), Error> {
         self.fence("the change was checked", async { Ok(()) }).await
     }
 
     /// Runs `work` only while the lease is live, abandoning it, and dropping
     /// whatever it runs, the moment the lease stops being live.
-    pub async fn fence<T>(
+    async fn fence<T>(
         &self,
         what: &str,
         work: impl Future<Output = Result<T, Error>>,
     ) -> Result<T, Error> {
         let ManagedBy { stack, stage } = &self.managed_by;
         self.stacks
-            .fenced(stack, stage, Some(&self.token), what, work)
+            .fenced(stack, stage, &self.presented, what, work)
             .await
     }
 
@@ -1348,7 +1475,7 @@ impl Claim {
     /// that manage App `app`. One no stack manages changes under a lease only
     /// through a takeover ([`Claim::check_takeover`]), an admin's included, so
     /// a deploy misled about which App is its own can't touch it.
-    pub async fn check_for(&self, app: &str, managed_by: Option<&ManagedBy>) -> Result<(), Error> {
+    async fn check_for(&self, app: &str, managed_by: Option<&ManagedBy>) -> Result<(), Error> {
         access::reach_app(self.scope.as_deref(), app, managed_by)?;
         let Some(managed_by) = managed_by else {
             return Err(Error::Conflict(format!(
@@ -1365,37 +1492,77 @@ impl Claim {
     }
 }
 
-/// Runs [`Claim::check`] when a request presented a lease.
-pub async fn check(claim: Option<&Claim>) -> Result<(), Error> {
-    match claim {
-        Some(claim) => claim.check().await,
-        None => Ok(()),
+/// What a request that changes an App acts under: the Stack lease it
+/// presented, if any, and its API token. Checked before anything is
+/// recorded, however long the request waited since it authenticated. The
+/// default is organismd's own, which never ends.
+#[derive(Clone, Default)]
+pub struct Authority {
+    claim: Option<Claim>,
+    validity: Validity,
+}
+
+impl Authority {
+    pub fn new(claim: Option<Claim>, validity: Validity) -> Self {
+        Self { claim, validity }
+    }
+
+    /// The stack and stage whose Stack lease was presented.
+    pub fn managed_by(&self) -> Option<&ManagedBy> {
+        self.claim.as_ref().map(|claim| &claim.managed_by)
+    }
+
+    /// Refuses unless the lease presented, if any, is live and the API token
+    /// still stands.
+    pub async fn check(&self) -> Result<(), Error> {
+        self.fence("the change was checked", async { Ok(()) }).await
+    }
+
+    /// Runs `work` under [`Claim::fence`] when the request presented a
+    /// lease, and otherwise until its API token ends.
+    pub async fn fence<T>(
+        &self,
+        what: &str,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        if let Some(claim) = &self.claim {
+            return claim.fence(what, work).await;
+        }
+        tokio::select! {
+            biased;
+            id = self.validity.clone().ended() => Err(cut_off(&id, what)),
+            done = work => done,
+        }
+    }
+
+    /// Runs [`Claim::check_for`] when the request presented a lease.
+    pub async fn check_for(&self, app: &str, managed_by: Option<&ManagedBy>) -> Result<(), Error> {
+        match &self.claim {
+            Some(claim) => claim.check_for(app, managed_by).await,
+            None => self.check().await,
+        }
+    }
+
+    /// Runs [`Claim::check_takeover`], which needs a presented lease.
+    pub async fn check_takeover(
+        &self,
+        app: &str,
+        managed_by: Option<&ManagedBy>,
+    ) -> Result<(), Error> {
+        match &self.claim {
+            Some(claim) => claim.check_takeover(app, managed_by).await,
+            None => self.check().await,
+        }
     }
 }
 
-/// Runs `work` under [`Claim::fence`] when a request presented a lease, and
-/// as it is otherwise.
-pub async fn fence<T>(
-    claim: Option<&Claim>,
-    what: &str,
-    work: impl Future<Output = Result<T, Error>>,
-) -> Result<T, Error> {
-    match claim {
-        Some(claim) => claim.fence(what, work).await,
-        None => work.await,
-    }
-}
-
-/// Runs [`Claim::check_for`] when a request presented a lease.
-pub async fn check_for(
-    claim: Option<&Claim>,
-    app: &str,
-    managed_by: Option<&ManagedBy>,
-) -> Result<(), Error> {
-    match claim {
-        Some(claim) => claim.check_for(app, managed_by).await,
-        None => Ok(()),
-    }
+/// The 409 for work abandoned part-way because its request's API token
+/// ended: like a lost lease, and unlike the 401 of a request refused before
+/// it did anything, it may follow a change that was already recorded.
+fn cut_off(id: &str, what: &str) -> Error {
+    Error::Conflict(format!(
+        "API token {id} was revoked or expired before {what}"
+    ))
 }
 
 /// The live lease `token` names in `known`, its version, and how long it has

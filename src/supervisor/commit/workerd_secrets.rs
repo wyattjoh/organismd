@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::{Error, Supervisor};
 use crate::registry::Record;
 use crate::secrets::commit_sets::{self, SecretBindings, SetId, identity_required};
+use crate::state::Authority;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -177,7 +178,8 @@ impl Supervisor {
                 }
                 // Fence a late Registry CAS before deleting any set of the
                 // current incarnation, even when its first Commit never settled.
-                self.write_record(&record, None, record.clone()).await?;
+                self.write_record(&record, &Authority::default(), record.clone())
+                    .await?;
             }
             self.discard_swept_sets(name, created, ids).await?;
         } else {
