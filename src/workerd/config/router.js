@@ -208,6 +208,9 @@ const jwtHeader = "Cf-Access-Jwt-Assertion";
 // request instead makes the Worker's read throw. The abort drops the body before
 // the request, so a response still on its way to the router would leave a moment
 // where the read sees EOF; hold the body open until such a response is in.
+//
+// The abort goes no further than that Worker. If it forwards the body with
+// fetch, its callee reads EOF; ADR 0026 says what a Worker can do about it.
 const ABORT_DELAY_MS = 20;
 const streamWithinLimit = (request, limit) => {
   const reader = request.body.getReader();

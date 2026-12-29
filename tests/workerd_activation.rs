@@ -978,6 +978,131 @@ fn public_router_never_ends_a_cut_off_body_as_if_it_were_complete() {
     assert!(outcome("/gone").starts_with("/gone failed"));
 }
 
+/// What a Worker that passes its body on hands the next one when the body is cut
+/// off. ADR 0026 documents each of these: workerd keeps the failure when the
+/// client declared a length or the stream goes over RPC, and loses it when
+/// `fetch` forwards a body without a length. Should that last case start to
+/// fail as well, drop the exception from the ADR.
+#[test]
+fn public_router_cut_off_body_reaches_the_next_worker_as_documented() {
+    use std::net::TcpStream;
+
+    const WORKER: &str = r#"
+        import { DurableObject } from 'cloudflare:workers';
+        const outcomes = [];
+        const read = async (path, body) => {
+          let bytes = 0;
+          try {
+            for await (const chunk of body) bytes += chunk.byteLength;
+            outcomes.push(path + ' complete ' + bytes);
+          } catch {
+            outcomes.push(path + ' failed');
+          }
+        };
+        const handle = async (request, ctx) => {
+          const { pathname } = new URL(request.url);
+          if (request.method === 'GET') return new Response(outcomes.join('\n'));
+          const reading = read(pathname, request.body);
+          ctx.waitUntil(reading);
+          await reading;
+          return new Response('read');
+        };
+        export class Reader extends DurableObject {
+          fetch(request) { return handle(request, this.ctx); }
+          read(path, body) { return read(path, body); }
+        }
+        export default {
+          async fetch(request, env, ctx) {
+            const { pathname } = new URL(request.url);
+            const callee = pathname.split('/')[1];
+            if (callee === 'worker' || !env.OTHER) return handle(request, ctx);
+            if (callee === 'service') return env.OTHER.fetch(request);
+            const object = env.READER.get(env.READER.idFromName('reader'));
+            if (callee === 'object' || request.method === 'GET') return object.fetch(request);
+            await object.read(pathname, request.body);
+            return new Response('read');
+          }
+        };
+    "#;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            router_body_limit: Some(5),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    let other = daemon.stage(json!({
+        "module": {"name": "worker.js", "content": WORKER},
+        "config": {"compatibility_date": "2026-09-01"},
+    }));
+    // Its Assets service sits between the router and this Worker.
+    let shop = daemon.stage(json!({
+        "module": {"name": "worker.js", "content": WORKER},
+        "assets": [stage_asset(&daemon, "hello.txt", b"hello")],
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "assets": {},
+            "durable_objects": {"bindings": [{"name": "READER", "class_name": "Reader"}]},
+            "migrations": [{"tag": "v1", "new_sqlite_classes": ["Reader"]}],
+            "services": [{"binding": "OTHER", "service": "other"}],
+        },
+    }));
+    let (status, result) = daemon.request(
+        "POST",
+        "/apps/shop/commit",
+        Some(json!({
+            "defaultScript": "shop",
+            "workers": [
+                {"artifact": other, "script": "other"},
+                {"artifact": shop, "script": "shop"},
+            ],
+        })),
+    );
+    assert_eq!(status, 200, "{result}\n{}", daemon.logs());
+    let address = daemon.app_address("shop");
+
+    for (callee, undeclared) in [
+        ("worker", "failed"),
+        ("rpc", "failed"),
+        ("object", "complete 3"),
+        ("service", "complete 3"),
+    ] {
+        let outcome = |case: &str| {
+            let path = format!("/{callee}/{case} ");
+            wait_until("the body's read settles", Duration::from_secs(10), || {
+                let (_, outcomes) = http_get(&address, &format!("/{callee}/outcomes"));
+                let line = outcomes.lines().find_map(|line| line.strip_prefix(&path))?;
+                Some(line.to_owned())
+            })
+        };
+        let post = |case: &str, chunks: &str| {
+            let request = format!("POST /{callee}/{case} {CHUNKED_HEAD}{chunks}");
+            raw_router_request(&address, &request).0
+        };
+        let exact = post("exact", "2\r\n12\r\n3\r\n345\r\n0\r\n\r\n");
+        assert_eq!(exact, 200, "{callee}");
+        assert_eq!(outcome("exact"), "complete 5", "{callee}");
+        assert_eq!(post("over", "3\r\n123\r\n3\r\n456\r\n0\r\n\r\n"), 413);
+        assert_eq!(outcome("over"), undeclared, "{callee}");
+
+        // A client that goes away halfway through.
+        let leave = |request: String| {
+            let mut stream = TcpStream::connect(&address).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(200));
+        };
+        leave(format!("POST /{callee}/gone {CHUNKED_HEAD}3\r\n123\r\n"));
+        assert_eq!(outcome("gone"), undeclared, "{callee}");
+        leave(format!(
+            "POST /{callee}/declared HTTP/1.1\r\nHost: shop.example\r\nContent-Length: 5\r\n\r\n123"
+        ));
+        assert_eq!(outcome("declared"), "failed", "{callee}");
+    }
+}
+
 #[test]
 fn public_router_resolves_exact_hosts_before_service_labels_and_default() {
     let harness = Harness::start();

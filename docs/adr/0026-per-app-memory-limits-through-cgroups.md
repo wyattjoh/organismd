@@ -34,6 +34,7 @@ Open-source workerd enforces no CPU, heap or request-body limit: every isolate g
 ## Consequences
 
 - An App on an automatic share is killed at that share where celld would have shed its coldest cells, so a host whose Apps grow needs explicit `memoryMb` or a larger budget.
-- A Worker may have started, and acted on part of a body without a length, when that body passes the limit. It must treat a failed read as no body, as for any client that disconnects. A Worker that re-wraps the body in a stream of its own for another service loses the failure on that hop.
+- A Worker may have started, and acted on part of a body without a length, when that body passes the limit. It must treat a failed read as no body, as for any client that disconnects.
+- **The failure reaches only the Worker the router calls (its Assets service in between or not).** When that Worker forwards a body without a declared length with `fetch`, to a Durable Object or over a service binding, a cut-off body ends there as if it were complete: workerd carries only bytes and EOF on that hop, even when the Worker passes the request on unchanged. This holds for a body over the limit and for a client that breaks off, and `enable_request_signal` and `request_signal_passthrough` don't change it. The callee can't tell, so a Worker that forwards bodies its callee stores must do one of these: require a `Content-Length` (workerd then fails a short body on every unchanged forward), pass the stream as an RPC argument (which fails when cut), or read the body to its end before it forwards it.
 - Limits are Linux-only; macOS development and the test harness run `limits.mode` `none`.
 - celld's `idleEvictSeconds`, `maxResidentCells` and `ltxRetentionSeconds` have no workerd meaning and are refused.
