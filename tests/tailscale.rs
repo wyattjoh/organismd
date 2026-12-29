@@ -1313,6 +1313,98 @@ fn wait_service_tags(api: &FakeTailscaleApi, service: &str, tags: Value) {
     );
 }
 
+/// Commits the App `name` its `worker(name)` again, with the Service tags
+/// `tags`.
+fn commit_tagged(daemon: &Daemon, name: &str, tags: Value) {
+    let id = daemon.stage(worker(name));
+    let request = json!({
+        "workers": [exposed(&id, name, json!({ "tags": tags }))],
+        "defaultScript": name,
+    });
+    let (status, body) = daemon.request("POST", &format!("/apps/{name}/commit"), Some(request));
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+}
+
+/// Waits until the fake serves exactly the Services of `apps`.
+fn wait_served(daemon: &Daemon, data: &Path, apps: &[&str]) {
+    wait_until(&format!("Serve to hold {apps:?}"), JOIN_TIMEOUT, || {
+        let serving = std::fs::read_to_string(serving_file(data)).ok()?;
+        let serving: Value = serde_json::from_str(&serving).ok()?;
+        (serving["config"] == serve_config(daemon, apps)).then_some(())
+    });
+}
+
+#[test]
+fn a_service_whose_tags_cannot_change_is_withdrawn_until_they_do() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    deploy(&daemon, "shop");
+    deploy(&daemon, "cart");
+    wait_advertised(&fake, &["svc:cart", "svc:shop"]);
+    let serve = serve_port(data.path());
+
+    // The Commit succeeds, but its App is no longer reachable under the
+    // old tags, and status says why; other Apps stay.
+    api.fail_defines(usize::MAX);
+    commit_tagged(&daemon, "shop", json!(["tag:narrow"]));
+    wait_advertised(&fake, &["svc:cart"]);
+    wait_served(&daemon, data.path(), &["cart"]);
+    assert_eq!(through_serve(serve, "shop").0, 502);
+    assert_eq!(through_serve(serve, "cart").0, 200);
+    let failed = wait_service(&daemon, "shop", "error");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("fake services outage"),
+        "{failed}"
+    );
+    assert_eq!(service_tags(&api, "svc:shop"), json!(["tag:organism-svc"]));
+
+    // It is served again once the tags apply.
+    api.fail_defines(0);
+    wait_advertised(&fake, &["svc:cart", "svc:shop"]);
+    wait_served(&daemon, data.path(), &["cart", "shop"]);
+    assert_eq!(service_tags(&api, "svc:shop"), json!(["tag:narrow"]));
+    assert_eq!(through_serve(serve, "shop").0, 200);
+    wait_service(&daemon, "shop", "serving");
+}
+
+#[test]
+fn old_tags_restored_after_an_uncertain_change_are_applied_again() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let api = FakeTailscaleApi::start();
+    let fake = FakeTailscaled::new("1.102.4");
+    let runtime = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let daemon = harness.daemon_with(&bucket, tailnet(&fake, &api, runtime.path(), data.path()));
+    running(&daemon, None);
+    deploy(&daemon, "shop");
+    wait_advertised(&fake, &["svc:shop"]);
+
+    // The new tags take effect, but organismd never hears so.
+    api.fail_define_answers(usize::MAX);
+    commit_tagged(&daemon, "shop", json!(["tag:broad"]));
+    wait_service_tags(&api, "svc:shop", json!(["tag:broad"]));
+    wait_advertised(&fake, &[]);
+
+    // Going back to the old tags writes them again.
+    commit_tagged(&daemon, "shop", json!(["tag:organism-svc"]));
+    wait_service_tags(&api, "svc:shop", json!(["tag:organism-svc"]));
+    assert_eq!(advertised(&fake), Vec::<String>::new());
+
+    api.fail_define_answers(0);
+    wait_advertised(&fake, &["svc:shop"]);
+    wait_service(&daemon, "shop", "serving");
+}
+
 #[test]
 fn a_workers_own_tags_define_its_service() {
     let harness = Harness::start();

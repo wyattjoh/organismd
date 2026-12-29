@@ -42,7 +42,7 @@ organismd automates none of these; confirm them with the user before relying on 
 - `awaitingApproval`: served and advertised, but the tailnet hasn't approved the node as its host. Check `autoApprovers.services` for the service's tags.
 - `serving`: reachable from devices the grants allow. The first request can take about 20 seconds while the certificate is issued.
 - `conflict`: someone else's service holds the name; organismd leaves it alone. Delete it or pin another `name`.
-- `error`: the latest error says why (often a tag the client can't apply); organismd retries.
+- `error`: the latest error says why (often a tag the client can't apply); organismd retries. When a change of tags fails, the service is neither served nor advertised until the new tags apply.
 
 None of these fails a deploy. `alchemy deploy` waits up to 30 seconds for approval, then succeeds and warns, naming the state, when the service is still `awaitingApproval`, or is `conflict` or `error`; report that warning to the user rather than treating the deploy as fully verified.
 

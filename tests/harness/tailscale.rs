@@ -44,6 +44,8 @@ struct Recorded {
     addressed: usize,
     /// How many definitions failed so.
     failed_defines: usize,
+    /// How many definitions still take effect but answer a 500.
+    failing_define_answers: usize,
 }
 
 /// A fake Tailscale API on a loopback port, serving `POST
@@ -104,6 +106,12 @@ impl FakeTailscaleApi {
     /// Fails the next `count` service definitions with a 500.
     pub fn fail_defines(&self, count: usize) {
         self.recorded.lock().unwrap().failing_defines = count;
+    }
+
+    /// Applies the next `count` service definitions but answers each with a
+    /// 500, so the caller can't tell that it took effect.
+    pub fn fail_define_answers(&self, count: usize) {
+        self.recorded.lock().unwrap().failing_define_answers = count;
     }
 
     /// Fails the next `count` service deletions with a 500.
@@ -235,6 +243,10 @@ async fn define_service(
         * 1000.0;
     recorded.defines.push((definition.clone(), at));
     recorded.services.insert(name, definition.clone());
+    if recorded.failing_define_answers > 0 {
+        recorded.failing_define_answers -= 1;
+        return (StatusCode::INTERNAL_SERVER_ERROR, "fake lost answer").into_response();
+    }
     axum::Json(definition).into_response()
 }
 

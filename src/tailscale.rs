@@ -951,9 +951,9 @@ impl Tailscaled {
     /// services (and keeps advertising and serving a draining App's while
     /// its Instance stops), and then advertises them, again whenever one is not yet
     /// approved, since the node never re-checks a definition on its own. An
-    /// App whose definition fails is neither served nor advertised (one
-    /// already defined with other tags stays as it was), and is retried;
-    /// one in conflict is left alone. Records each App's service state; a
+    /// App whose definition fails is neither served nor advertised, one
+    /// already defined with other tags included, and is retried; one in
+    /// conflict is left alone. Records each App's service state; a
     /// failure of the node itself fails the whole pass. The API Service is
     /// kept the same way, unless an App holds its name. A Worker Service in
     /// `workers` that is no longer a target, and isn't draining, has its
@@ -1130,6 +1130,13 @@ impl Tailscaled {
                     self.record_service(label, target.api, ServiceState::Conflict, Some(why));
                 }
                 Err(error) => {
+                    // Tailscale may hold the old tags or, should only its
+                    // answer have been lost, the new ones: neither is known
+                    // to be what the deployer asked for, so withdraw the
+                    // service and define it anew on the next pass.
+                    if !current {
+                        defined.remove(label);
+                    }
                     let error = format!("{error:#}");
                     self.record_service(
                         label,
