@@ -27,6 +27,7 @@ workerd isolates each worker in V8, but isolates can have bugs. Organism therefo
 | Running programs | Programs in the system paths | Files the app wrote |
 | TCP listen | One internal port of its own | Every other port |
 | TCP connect | Ports outside `portRange`, except the API and Pingap ports | Other apps, the API and Pingap |
+| Other internet sockets | UDP | Every other protocol, such as MPTCP and SCTP, plus `io_uring` and TCP Fast Open, which could get around the TCP rules |
 | Signals and Unix sockets | Its own processes, and the host's name resolver | Everything else |
 
 If the bucket endpoint is on loopback, its port is always allowed.
