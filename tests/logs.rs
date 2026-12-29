@@ -3,9 +3,9 @@
 
 mod harness;
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use harness::{Daemon, DaemonConfig, Harness, Ndjson, try_http_get};
+use harness::{Daemon, DaemonConfig, Harness, Ndjson, now_ms, try_http_get};
 use serde_json::{Value, json};
 
 /// A Worker logging each request's path at the level its `level` query
@@ -27,13 +27,6 @@ export default {
         },
         "config": { "compatibility_date": "2026-09-01" },
     })
-}
-
-/// Mints a stored token over the Unix socket.
-fn mint(daemon: &Daemon, body: Value) -> String {
-    let (status, minted) = daemon.request("POST", "/api-tokens", Some(body.clone()));
-    assert_eq!(status, 201, "mint {body}: {minted}");
-    minted["token"].as_str().unwrap().to_string()
 }
 
 /// Asks the App's Instance for `path`, which the Worker logs.
@@ -85,15 +78,16 @@ fn logs_follow_to_whoever_may_read_the_app_and_end_with_it() {
     );
     daemon.create_app("shop");
     daemon.commit_artifact("shop", logger());
-    let observer = mint(&daemon, json!({ "name": "console", "role": "observer" }));
-    let outsider = mint(
-        &daemon,
-        json!({
+    let observer = daemon
+        .mint(json!({ "name": "console", "role": "observer" }))
+        .value;
+    let outsider = daemon
+        .mint(json!({
             "name": "blog-ci",
             "role": "deploy",
             "scope": { "stack": "blog", "stages": ["prod"], "allow": [] },
-        }),
-    );
+        }))
+        .value;
 
     assert_eq!(
         daemon
@@ -170,7 +164,9 @@ fn a_workers_log_view_checks_its_query() {
         })),
     );
     assert_eq!(status, 200, "commit: {body}");
-    let observer = mint(&daemon, json!({ "name": "console", "role": "observer" }));
+    let observer = daemon
+        .mint(json!({ "name": "console", "role": "observer" }))
+        .value;
 
     assert_eq!(
         daemon
@@ -212,10 +208,9 @@ fn every_principal_meets_the_scope_check_before_the_query_is_read() {
     );
     let deploy = |name: &str, stack: &str| {
         let scope = json!({ "stack": stack, "stages": ["prod"], "allow": ["create"] });
-        mint(
-            &daemon,
-            json!({ "name": name, "role": "deploy", "scope": scope }),
-        )
+        daemon
+            .mint(json!({ "name": name, "role": "deploy", "scope": scope }))
+            .value
     };
     let (inside, outside) = (deploy("shop-ci", "shop"), deploy("blog-ci", "blog"));
     // The App is managed by the `shop` stack's `prod` stage.
@@ -287,10 +282,9 @@ fn a_tokens_log_streams_end_once_it_is_revoked_or_expires() {
         Ndjson::open(address, path, token, Duration::from_secs(1))
     };
     let observer = |name: &str| json!({ "name": name, "role": "observer" });
-    let (status, revoked) = daemon.request("POST", "/api-tokens", Some(observer("revoked")));
-    assert_eq!(status, 201, "{revoked}");
-    let kept = mint(&daemon, observer("kept"));
-    let mut ending = open(revoked["token"].as_str().unwrap());
+    let revoked = daemon.mint(observer("revoked"));
+    let kept = daemon.mint(observer("kept")).value;
+    let mut ending = open(&revoked.value);
     let mut lasting = [
         open(&kept),
         open(BREAK_GLASS),
@@ -298,15 +292,14 @@ fn a_tokens_log_streams_end_once_it_is_revoked_or_expires() {
     ];
     assert!(ending.idles(), "the stream is open until the revocation");
 
-    let id = revoked["id"].as_str().unwrap();
-    let (status, body) = daemon.request("DELETE", &format!("/api-tokens/{id}"), None);
+    let revocation = format!("/api-tokens/{}", revoked.id);
+    let (status, body) = daemon.request("DELETE", &revocation, None);
     assert_eq!(status, 204, "{body}");
     ending.finish();
 
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let mut expiring = observer("expiring");
-    expiring["expiresAt"] = json!(now.as_millis() as u64 + 2_500);
-    let mut expiring = open(&mint(&daemon, expiring));
+    expiring["expiresAt"] = json!(now_ms() + 2_500);
+    let mut expiring = open(&daemon.mint(expiring).value);
     assert!(expiring.idles(), "the stream is open until the expiry");
     let deadline = Instant::now() + Duration::from_secs(4);
     while expiring.idles() {

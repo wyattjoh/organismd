@@ -352,11 +352,7 @@ impl Daemon {
     ) -> (u16, Value) {
         let stream = UnixStream::connect(&self.socket).expect("connect to organismd");
         stream.set_read_timeout(Some(self.request_timeout)).unwrap();
-        let headers: String = headers
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}\r\n"))
-            .collect();
-        exchange(stream, method, path, &headers, body)
+        exchange(stream, method, path, &header_lines(headers), body)
     }
 
     /// Sends one request to the TCP API, with `token` as the bearer token
@@ -381,17 +377,18 @@ impl Daemon {
         headers: &[(&str, &str)],
         body: Option<Value>,
     ) -> (u16, Value) {
-        let address = self.remote.expect("the daemon serves no TCP API");
-        let stream = TcpStream::connect(address).expect("connect to organismd over TCP");
-        stream.set_read_timeout(Some(self.request_timeout)).unwrap();
         let auth = token
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
-        let headers: String = headers
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}\r\n"))
-            .collect();
-        exchange(stream, method, path, &format!("{auth}{headers}"), body)
+        let headers = format!("{auth}{}", header_lines(headers));
+        exchange(self.connect_remote(), method, path, &headers, body)
+    }
+
+    fn connect_remote(&self) -> TcpStream {
+        let address = self.remote.expect("the daemon serves no TCP API");
+        let stream = TcpStream::connect(address).expect("connect to organismd over TCP");
+        stream.set_read_timeout(Some(self.request_timeout)).unwrap();
+        stream
     }
 
     /// Sends one request to the TCP API but its body's last byte, and waits
@@ -404,13 +401,8 @@ impl Daemon {
         headers: &[(&str, &str)],
         body: Value,
     ) -> HeldRequest {
-        let address = self.remote.expect("the daemon serves no TCP API");
-        let mut stream = TcpStream::connect(address).expect("connect to organismd over TCP");
-        stream.set_read_timeout(Some(self.request_timeout)).unwrap();
-        let headers: String = headers
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}\r\n"))
-            .collect();
+        let mut stream = self.connect_remote();
+        let headers = header_lines(headers);
         let mut body = body.to_string().into_bytes();
         write!(
             stream,
@@ -443,12 +435,8 @@ impl Daemon {
         headers: &[(&str, &str)],
         body: Value,
     ) -> TcpStream {
-        let address = self.remote.expect("the daemon serves no TCP API");
-        let mut stream = TcpStream::connect(address).expect("connect to organismd over TCP");
-        let headers: String = headers
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}\r\n"))
-            .collect();
+        let mut stream = self.connect_remote();
+        let headers = header_lines(headers);
         let body = body.to_string();
         write!(
             stream,
@@ -457,6 +445,17 @@ impl Daemon {
         )
         .unwrap();
         stream
+    }
+
+    /// Mints a stored API token (`POST /api-tokens`) over the Unix socket.
+    pub fn mint(&self, token: Value) -> ApiToken {
+        let (status, minted) = self.request("POST", "/api-tokens", Some(token.clone()));
+        assert_eq!(status, 201, "mint {token}: {minted}");
+        let field = |field: &str| minted[field].as_str().unwrap().to_string();
+        ApiToken {
+            id: field("id"),
+            value: field("token"),
+        }
     }
 
     /// Creates the App `name` with no further settings and returns it.
@@ -620,6 +619,13 @@ impl Drop for Daemon {
     }
 }
 
+/// A stored API token.
+pub struct ApiToken {
+    pub id: String,
+    /// What a request presents as its bearer token.
+    pub value: String,
+}
+
 /// A request whose body's last byte is still to send.
 pub struct HeldRequest {
     stream: TcpStream,
@@ -645,6 +651,14 @@ impl HeldRequest {
     pub fn answer(mut self) -> (u16, Value) {
         read_response(&mut self.stream)
     }
+}
+
+/// `headers` as the lines of a request, each ending in CRLF.
+fn header_lines(headers: &[(&str, &str)]) -> String {
+    headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect()
 }
 
 /// Decodes a chunked HTTP/1.1 body, or `None` when it is malformed or cut

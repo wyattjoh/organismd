@@ -181,13 +181,16 @@ fn d1_operator_requires_capability_and_scope_and_refuses_during_roll() {
             ..DaemonConfig::default()
         },
     );
-    let (_, shop) = mint(
-        &daemon,
-        deploy("shop", "Shop", &["prod"], &["create", "operator"]),
-    );
-    let (_, plain) = mint(&daemon, deploy("plain", "Shop", &["prod"], &[]));
-    let (_, other) = mint(&daemon, deploy("other", "Other", &["prod"], &["operator"]));
-    let (_, observer) = mint(&daemon, json!({ "name": "observer", "role": "observer" }));
+    let shop = daemon
+        .mint(deploy("shop", "Shop", &["prod"], &["create", "operator"]))
+        .value;
+    let plain = daemon.mint(deploy("plain", "Shop", &["prod"], &[])).value;
+    let other = daemon
+        .mint(deploy("other", "Other", &["prod"], &["operator"]))
+        .value;
+    let observer = daemon
+        .mint(json!({ "name": "observer", "role": "observer" }))
+        .value;
     let lease = Lease::take(&daemon, &shop, "Shop", "prod");
     let (status, body) = lease.send(
         &daemon,
@@ -420,16 +423,6 @@ fn daemon(harness: &Harness, bucket: &harness::TestBucket, admin: &str) -> Daemo
     )
 }
 
-/// Mints a token over the Unix socket and returns `(id, token)`.
-fn mint(daemon: &Daemon, body: Value) -> (String, String) {
-    let (status, minted) = daemon.request("POST", "/api-tokens", Some(body.clone()));
-    assert_eq!(status, 201, "mint {body}: {minted}");
-    (
-        minted["id"].as_str().unwrap().to_string(),
-        minted["token"].as_str().unwrap().to_string(),
-    )
-}
-
 fn deploy(name: &str, stack: &str, stages: &[&str], allow: &[&str]) -> Value {
     json!({
         "name": name,
@@ -443,7 +436,7 @@ fn status_advertises_workerd_commit_before_any_app_exists() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, ADMIN);
-    let (_, token) = mint(&daemon, deploy("shop-ci", "Shop", &["prod"], &[]));
+    let token = daemon.mint(deploy("shop-ci", "Shop", &["prod"], &[])).value;
 
     let (code, full) = daemon.request("GET", "/status", None);
     assert_eq!(code, 200, "{full}");
@@ -527,8 +520,10 @@ fn api_tokens_authenticate_by_role_and_survive_a_restart() {
         .trim()
         .to_string();
     assert!(observer.starts_with("organism-api."), "{observer}");
-    let (_, admin) = mint(&daemon, json!({ "name": "laptop", "role": "admin" }));
-    let (_, shop) = mint(&daemon, deploy("shop-ci", "Shop", &["prod"], &[]));
+    let admin = daemon
+        .mint(json!({ "name": "laptop", "role": "admin" }))
+        .value;
+    let shop = daemon.mint(deploy("shop-ci", "Shop", &["prod"], &[])).value;
 
     // Neither no token, an empty one, a near miss, nor an App token's shape
     // authenticates.
@@ -652,15 +647,20 @@ fn a_deploy_token_reaches_only_its_scopes_apps() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, ADMIN);
-    let (_, shop) = mint(
-        &daemon,
-        deploy("shop-ci", "Shop", &["prod", "pr-*"], &["create", "delete"]),
-    );
-    let (_, blog) = mint(
-        &daemon,
-        deploy("blog-ci", "Blog", &["prod"], &["create", "delete"]),
-    );
-    let (_, observer) = mint(&daemon, json!({ "name": "console", "role": "observer" }));
+    let shop = daemon
+        .mint(deploy(
+            "shop-ci",
+            "Shop",
+            &["prod", "pr-*"],
+            &["create", "delete"],
+        ))
+        .value;
+    let blog = daemon
+        .mint(deploy("blog-ci", "Blog", &["prod"], &["create", "delete"]))
+        .value;
+    let observer = daemon
+        .mint(json!({ "name": "console", "role": "observer" }))
+        .value;
 
     // A deploy token takes only its own stages' leases.
     let shop_lease = Lease::take(&daemon, &shop, "Shop", "prod");
@@ -892,13 +892,13 @@ fn capabilities_and_app_names_bound_a_deploy_token() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, ADMIN);
-    let (_, plain) = mint(&daemon, deploy("plain", "Shop", &["prod"], &[]));
+    let plain = daemon.mint(deploy("plain", "Shop", &["prod"], &[])).value;
     let named = json!({
         "name": "named",
         "role": "deploy",
         "scope": { "stack": "Shop", "stages": ["prod"], "apps": ["shop-*"], "allow": ["create"] },
     });
-    let (_, named) = mint(&daemon, named);
+    let named = daemon.mint(named).value;
     let lease = Lease::take(&daemon, &plain, "Shop", "prod");
 
     // Without `create` and `delete`, neither happens.
@@ -960,8 +960,12 @@ fn a_deploy_token_reaches_only_its_scopes_state() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, ADMIN);
-    let (_, shop) = mint(&daemon, deploy("shop-ci", "Shop", &["prod", "pr-*"], &[]));
-    let (_, blog) = mint(&daemon, deploy("blog-ci", "Blog", &["prod"], &["delete"]));
+    let shop = daemon
+        .mint(deploy("shop-ci", "Shop", &["prod", "pr-*"], &[]))
+        .value;
+    let blog = daemon
+        .mint(deploy("blog-ci", "Blog", &["prod"], &["delete"]))
+        .value;
 
     // The blog's State, written with its own lease.
     let blog_lease = Lease::take(&daemon, &blog, "Blog", "prod");
@@ -1045,9 +1049,13 @@ fn a_deploy_token_reads_only_its_scopes_digest_key() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let daemon = daemon(&harness, &bucket, ADMIN);
-    let (_, shop) = mint(&daemon, deploy("shop-ci", "Shop", &["dev", "pr-*"], &[]));
-    let (_, blog) = mint(&daemon, deploy("blog-ci", "Blog", &["*"], &[]));
-    let (_, observer) = mint(&daemon, json!({ "name": "console", "role": "observer" }));
+    let shop = daemon
+        .mint(deploy("shop-ci", "Shop", &["dev", "pr-*"], &[]))
+        .value;
+    let blog = daemon.mint(deploy("blog-ci", "Blog", &["*"], &[])).value;
+    let observer = daemon
+        .mint(json!({ "name": "console", "role": "observer" }))
+        .value;
     let key_path =
         |stack: &str, stage: &str| format!("/state/stacks/{stack}/stages/{stage}/digest-key");
 

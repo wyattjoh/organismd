@@ -5,10 +5,13 @@ mod harness;
 
 use std::io::Read as _;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
-use harness::{Daemon, DaemonConfig, Harness, Proxy, TestBucket, greeter, only_worker, wait_until};
+use harness::{
+    ApiToken, Daemon, DaemonConfig, Harness, Proxy, TestBucket, greeter, now_ms, only_worker,
+    wait_until,
+};
 use serde_json::{Value, json};
 
 /// The break-glass admin token in organismd's environment.
@@ -33,33 +36,18 @@ fn proxied(harness: &Harness, bucket: &TestBucket, proxy: &Proxy) -> Daemon {
     harness.daemon_with(bucket, config(Some(proxy.endpoint.clone())))
 }
 
-/// A stored API token.
-struct Token {
-    id: String,
-    value: String,
-}
-
-fn mint(daemon: &Daemon, body: Value) -> Token {
-    let (status, minted) = daemon.request("POST", "/api-tokens", Some(body));
-    assert_eq!(status, 201, "{minted}");
-    Token {
-        id: minted["id"].as_str().unwrap().to_string(),
-        value: minted["token"].as_str().unwrap().to_string(),
-    }
-}
-
-fn admin(daemon: &Daemon, name: &str) -> Token {
-    mint(daemon, json!({ "name": name, "role": "admin" }))
+fn admin(daemon: &Daemon, name: &str) -> ApiToken {
+    daemon.mint(json!({ "name": name, "role": "admin" }))
 }
 
 /// A deploy token of stack `Shop`'s `prod` stage.
-fn deploy(daemon: &Daemon, name: &str, expires_at: Option<u64>) -> Token {
+fn deploy(daemon: &Daemon, name: &str, expires_at: Option<u64>) -> ApiToken {
     let scope = json!({ "stack": "Shop", "stages": ["prod"], "allow": ["create"] });
     let body = json!({ "name": name, "role": "deploy", "scope": scope, "expiresAt": expires_at });
-    mint(daemon, body)
+    daemon.mint(body)
 }
 
-fn revoke(daemon: &Daemon, token: &Token) {
+fn revoke(daemon: &Daemon, token: &ApiToken) {
     let (status, body) = daemon.request("DELETE", &format!("/api-tokens/{}", token.id), None);
     assert_eq!(status, 204, "revoke: {body}");
 }
@@ -158,11 +146,6 @@ fn wait_response_held(proxy: &Proxy) {
     });
 }
 
-fn now_ms() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    since.as_millis() as u64
-}
-
 #[test]
 fn a_request_held_open_across_revocation_is_refused() {
     let harness = Harness::start();
@@ -179,7 +162,7 @@ fn a_request_held_open_across_revocation_is_refused() {
     let commit = || only_worker("shop", &artifact);
     let minting = |name: &str| json!({ "name": name, "role": "admin" });
 
-    let hold = |token: &Token, method, path, body| {
+    let hold = |token: &ApiToken, method, path, body| {
         daemon.hold_remote_request(method, path, &token.value, &[], body)
     };
     let hold_leased = |method, path, body| {
@@ -251,7 +234,7 @@ fn an_operator_upload_cut_short_leaves_the_instance_running() {
     let kept = admin(&daemon, "kept");
     let key = "/apps/shop/kv/cache/keys/late";
     let hold =
-        |token: &Token| daemon.hold_remote_request("PUT", key, &token.value, &[], json!("late"));
+        |token: &ApiToken| daemon.hold_remote_request("PUT", key, &token.value, &[], json!("late"));
     // The App takes one Operator request at a time, so this waits for the
     // upload before it to end.
     let read = || {
@@ -291,7 +274,7 @@ fn an_operator_read_ends_with_its_token() {
     assert_eq!(status, 200, "{body}");
 
     // Reads the value's first bytes, then the rest after `meanwhile`.
-    let read = |token: &Token, meanwhile: &dyn Fn()| {
+    let read = |token: &ApiToken, meanwhile: &dyn Fn()| {
         let mut reply = daemon.send_remote_request("GET", key, &token.value, &[], Value::Null);
         reply.set_read_timeout(Some(HOLD_TIMEOUT)).unwrap();
         let mut start = [0; 1024];
@@ -587,7 +570,7 @@ fn an_unfinished_state_write_is_refused_once_its_token_is_revoked() {
     let taker = deploy(&daemon, "taker", None);
     let lease = take(&daemon, &taker.value);
 
-    let write_across_revocation = |token: &Token| {
+    let write_across_revocation = |token: &ApiToken| {
         proxy.hold_first_matching(&format!(
             "PUT /{}/_organism/state-journal/Shop/prod/",
             bucket.name

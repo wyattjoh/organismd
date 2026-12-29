@@ -2,9 +2,9 @@
 
 mod harness;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use harness::{Daemon, DaemonConfig, Harness, Ndjson};
+use harness::{ApiToken, Daemon, DaemonConfig, Harness, Ndjson, now_ms};
 use serde_json::{Value, json};
 
 const TOKEN: &str = "test-event-stream-token";
@@ -94,19 +94,9 @@ fn idle_event_streams_end_without_holding_daemon_shutdown_open() {
     );
 }
 
-/// Mints a stored observer token over the Unix socket, answering its id and
-/// value.
-fn observer(daemon: &Daemon, name: &str, expires_at: Option<u64>) -> (String, String) {
-    let body = json!({ "name": name, "role": "observer", "expiresAt": expires_at });
-    let (status, minted) = daemon.request("POST", "/api-tokens", Some(body));
-    assert_eq!(status, 201, "mint {name}: {minted}");
-    let field = |field: &str| minted[field].as_str().unwrap().to_string();
-    (field("id"), field("token"))
-}
-
-fn now_ms() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    since.as_millis() as u64
+/// Mints a stored observer token.
+fn observer(daemon: &Daemon, name: &str, expires_at: Option<u64>) -> ApiToken {
+    daemon.mint(json!({ "name": name, "role": "observer", "expiresAt": expires_at }))
 }
 
 #[test]
@@ -127,13 +117,13 @@ fn a_tokens_event_streams_end_once_it_is_revoked_or_expires() {
         snapshot(&mut stream, |_| true);
         stream
     };
-    let (revoked_id, revoked) = observer(&daemon, "revoked", None);
-    let (_, kept) = observer(&daemon, "kept", Some(now_ms() + 3_600_000));
-    let mut ending = [open(&revoked), open(&revoked)];
+    let revoked = observer(&daemon, "revoked", None);
+    let kept = observer(&daemon, "kept", Some(now_ms() + 3_600_000));
+    let mut ending = [open(&revoked.value), open(&revoked.value)];
     let mut local = Ndjson::open_local(&daemon.socket, "/events", read_timeout);
-    let mut lasting = [open(&kept), open(TOKEN)];
+    let mut lasting = [open(&kept.value), open(TOKEN)];
 
-    let (status, body) = daemon.request("DELETE", &format!("/api-tokens/{revoked_id}"), None);
+    let (status, body) = daemon.request("DELETE", &format!("/api-tokens/{}", revoked.id), None);
     assert_eq!(status, 204, "{body}");
     // Every stream the token opened ends, sooner than the next sample.
     for stream in &mut ending {
@@ -141,8 +131,8 @@ fn a_tokens_event_streams_end_once_it_is_revoked_or_expires() {
     }
 
     let expires_at = now_ms() + 3_000;
-    let (_, expiring) = observer(&daemon, "expiring", Some(expires_at));
-    let mut expiring = open(&expiring);
+    let expiring = observer(&daemon, "expiring", Some(expires_at));
+    let mut expiring = open(&expiring.value);
     expiring.finish_within(Duration::from_secs(6));
     let ended = now_ms();
     assert!(

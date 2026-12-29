@@ -21,7 +21,7 @@ mod workers;
 // Not every test binary drives a daemon.
 #[allow(unused_imports)]
 pub use daemon::{
-    Daemon, DaemonConfig, HeldRequest, HttpResponse, http_get, only_worker, try_http_get,
+    ApiToken, Daemon, DaemonConfig, HeldRequest, HttpResponse, http_get, only_worker, try_http_get,
 };
 #[allow(unused_imports)]
 pub use ndjson::Ndjson;
@@ -47,6 +47,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The wall clock in Unix milliseconds, as organismd reads a token's expiry.
+pub fn now_ms() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    since.as_millis() as u64
+}
 
 /// Connection details for the devenv SeaweedFS S3 service.
 #[derive(Clone, Debug)]

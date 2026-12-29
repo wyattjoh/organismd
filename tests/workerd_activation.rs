@@ -43,11 +43,7 @@ fn native_private_api_binding_preserves_grants_auth_and_scope() {
                 ..DaemonConfig::default()
             },
         );
-        let mint = |body: Value| {
-            let (status, minted) = daemon.request("POST", "/api-tokens", Some(body));
-            assert_eq!(status, 201);
-            minted["token"].as_str().unwrap().to_owned()
-        };
+        let mint = |body: Value| daemon.mint(body).value;
         let observer = mint(json!({"name": "console", "role": "observer"}));
         let deploy = mint(json!({
             "name": "deploy", "role": "deploy", "scope": {"stack": "Other", "stages": ["prod"]}
