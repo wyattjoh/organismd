@@ -9,6 +9,8 @@
 //! the API's and `public.pingap.listen`'s, binding its own slot's ports and
 //! connecting to the other slot's operator port, its data directory, reading
 //! its credentials file, workerd and the libraries and host files it reads.
+//! Those port rules cover plain TCP only, so [`seccomp`] refuses the Instance
+//! every internet socket but TCP and UDP.
 //!
 //! What to allow is planned by pure functions ([`connect_ports`],
 //! `Supervisor`'s instance ports, [`path_plan`]); only [`Sandbox::prepare`] and
@@ -16,6 +18,7 @@
 //! [`std::io::ErrorKind::Unsupported`] off Linux.
 
 pub mod landlock;
+mod seccomp;
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -513,9 +516,9 @@ pub fn check_ephemeral(range: PortRange) -> anyhow::Result<()> {
 }
 
 /// What a forked Instance child runs before it execs: allows itself its own
-/// `/proc/self`, sets `PR_SET_NO_NEW_PRIVS` and enforces `ruleset`, logging
-/// denials after the exec. It makes only syscalls and allocates nothing, so
-/// it is fit for `pre_exec`; the ruleset's descriptor closes on exec.
+/// `/proc/self`, sets `PR_SET_NO_NEW_PRIVS`, enforces `ruleset`, logging
+/// denials after the exec, and gives up the sockets its port rules miss. It
+/// makes only syscalls and allocates nothing, so it is fit for `pre_exec`; the ruleset's descriptor closes on exec.
 pub fn confinement(ruleset: Ruleset) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
     move || {
         #[cfg(target_os = "linux")]
@@ -536,7 +539,8 @@ pub fn confinement(ruleset: Ruleset) -> impl FnMut() -> io::Result<()> + Send + 
         landlock::restrict_self(
             std::os::fd::AsRawFd::as_raw_fd(&ruleset),
             landlock::RESTRICT_SELF_LOG_NEW_EXEC_ON,
-        )
+        )?;
+        seccomp::restrict_sockets()
     }
 }
 

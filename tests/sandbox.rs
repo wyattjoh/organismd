@@ -241,6 +241,142 @@ fn a_worker_cannot_reach_the_public_proxy() {
     }
 }
 
+/// What an Instance's own process, rather than its Worker, may open: given the
+/// TCP API's port and the outside listener's, prints one line per attempt.
+const SOCKETS: &str = r#"
+use strict;
+my ($api, $outside) = @ARGV;
+sub report {
+    my ($name, $ok) = @_;
+    print "$name: ", $ok ? "ok" : "errno " . ($! + 0), "\n";
+}
+sub opens {
+    my ($name, $domain, $type, $protocol) = @_;
+    report($name, socket(my $socket, $domain, $type, $protocol));
+}
+sub address { pack("S n C4 x8", 2, $_[0], 127, 0, 0, 1) }
+sub connects {
+    my ($name, $protocol, $port) = @_;
+    my $socket;
+    report($name, socket($socket, 2, 1, $protocol) && connect($socket, address($port)));
+}
+# MSG_FASTOPEN connects as it sends, without the connect syscall.
+sub sends {
+    my ($name, $port) = @_;
+    my $socket;
+    report($name, socket($socket, 2, 1, 6)
+        && defined send($socket, "x", 0x20000000, address($port)));
+}
+# TCP_FASTOPEN_CONNECT puts connect off until the first send.
+sub defers {
+    my ($name, $port) = @_;
+    my $socket;
+    report($name, socket($socket, 2, 1, 6)
+        && setsockopt($socket, 6, 30, 1)
+        && connect($socket, address($port))
+        && defined send($socket, "x", 0));
+}
+connects("default stream to the outside", 0, $outside);
+connects("TCP to the outside", 6, $outside);
+connects("TCP to the API", 6, $api);
+sends("Fast Open to the outside", $outside);
+sends("Fast Open to the API", $api);
+defers("deferred Fast Open to the outside", $outside);
+defers("deferred Fast Open to the API", $api);
+connects("MPTCP to the API", 262, $api);
+opens("MPTCP over IPv6", 10, 1, 262);
+opens("default datagram", 2, 2, 0);
+opens("UDP", 2, 2, 17);
+opens("UDP over IPv6", 10, 2, 17);
+opens("SCTP", 2, 1, 132);
+opens("default SCTP", 2, 5, 0);
+opens("SMC", 2, 1, 256);
+opens("SMC's own family", 43, 1, 0);
+my $params = "\0" x 120;
+report("io_uring", syscall(425, 1, $params) >= 0);
+"#;
+
+/// The executable `name` on `PATH`, its symlinks resolved.
+fn on_path(name: &str) -> std::path::PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .find_map(|dir| dir.join(name).canonicalize().ok())
+        .unwrap_or_else(|| panic!("{name} is on PATH"))
+}
+
+/// The port rules cover TCP sockets only, Fast Open included, so an Instance
+/// gets no other kind that a TCP listener answers.
+#[test]
+fn an_instance_opens_only_tcp_and_udp_internet_sockets() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !sandbox_available("an_instance_opens_only_tcp_and_udp_internet_sockets") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let (api, outside) = (free_port(), outside_listener());
+    // A workerd that tries the sockets, confined as it is, before it serves.
+    let bin = tempfile::TempDir::new().unwrap();
+    let workerd = bin.path().join("workerd");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = serve ]; then\n'{}' - {api} {outside} >\"$HOME/sockets\" 2>&1 <<'EOF'\n{SOCKETS}\nEOF\nfi\nexec '{}' \"$@\"\n",
+        on_path("perl").display(),
+        on_path("workerd").display(),
+    );
+    std::fs::write(&workerd, script).unwrap();
+    std::fs::set_permissions(&workerd, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let daemon = sandboxed(
+        &harness,
+        &bucket,
+        DaemonConfig {
+            api_token: Some("token".to_string()),
+            api_listen: Some(([127, 0, 0, 1], api).into()),
+            env: vec![(
+                "PATH".to_string(),
+                format!("{}:{path}", bin.path().display()),
+            )],
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("alpha");
+    daemon.commit_artifact("alpha", probe());
+
+    let (_, app) = daemon.request("GET", "/apps/alpha", None);
+    let generation = only_instance(&app)["generation"].as_u64().unwrap();
+    let sockets = daemon
+        .data_dir
+        .join(format!("apps/alpha/nodes/{generation}/sockets"));
+    let (refused, forbidden) = (libc::EACCES, libc::EPERM);
+    assert_eq!(
+        std::fs::read_to_string(sockets).unwrap(),
+        format!(
+            "default stream to the outside: ok
+TCP to the outside: ok
+TCP to the API: errno {refused}
+Fast Open to the outside: ok
+Fast Open to the API: errno {refused}
+deferred Fast Open to the outside: ok
+deferred Fast Open to the API: errno {refused}
+MPTCP to the API: errno {refused}
+MPTCP over IPv6: errno {refused}
+default datagram: ok
+UDP: ok
+UDP over IPv6: ok
+SCTP: errno {refused}
+default SCTP: errno {refused}
+SMC: errno {refused}
+SMC's own family: errno {refused}
+io_uring: errno {forbidden}
+"
+        )
+    );
+
+    // The Worker still resolves names and reaches the outside.
+    let body = probe_from(&daemon, "alpha", &format!("http://localhost:{outside}/"));
+    assert_eq!(body, "reached 200", "{}", daemon.logs());
+}
+
 #[test]
 fn a_sandboxed_app_rolls_and_restarts_with_its_durable_objects() {
     if !sandbox_available("a_sandboxed_app_rolls_and_restarts_with_its_durable_objects") {
