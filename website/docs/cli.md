@@ -62,17 +62,17 @@ organismctl app delete shop [--yes]
 
 ## token
 
-[API tokens](/docs/api-tokens) explains the roles.
+[API tokens](/docs/api-tokens) explains the roles and has examples.
 
 ```sh
-organismctl token create --name laptop --admin
-organismctl token create --name monitoring --observer --expires 2027-06-30
-organismctl token create --name shop-ci --stack Shop --stage prod --stage 'pr-*' --allow create,delete
+organismctl token create --name <name> --admin
+organismctl token create --name <name> --observer
+organismctl token create --name <name> --stack <name> --stage <pattern>
 organismctl token list [--json]
 organismctl token revoke <id>
 ```
 
-`create` needs `--name` and exactly one of `--admin`, `--observer` or `--stack`. It prints the token once, alone on standard output.
+`create` prints the token once, alone on standard output.
 
 | Flag | Meaning |
 | --- | --- |

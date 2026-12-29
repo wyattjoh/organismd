@@ -60,6 +60,7 @@ export const groups: ReadonlyArray<DocGroup> = [
       page("resources", "Memory limits", "How the host's memory is shared between apps."),
       page("observability", "Status and logs", "What you can see of a running Organism, and what you cannot yet."),
       page("maintenance", "Backups and upgrades", "What to back up, and how to upgrade or move."),
+      page("macos", "macOS", "Run organismd on a Mac for development."),
       page("troubleshooting", "Troubleshooting", "Error messages, their causes and their fixes."),
       page("cli", "organismctl", "The command-line tool, command by command."),
     ],

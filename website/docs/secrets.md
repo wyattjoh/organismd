@@ -27,7 +27,7 @@ The deploy sends secrets to the Organism API, whose own listener is plain HTTP. 
 
 ## The secrets identity
 
-Organism encrypts with one [age](https://age-encryption.org) key pair, called the secrets identity. Create it once:
+Organism encrypts with one [age](https://age-encryption.org) key pair, called the secrets identity. Create it once, as root, with `age-keygen` from the age package (`nix shell nixpkgs#age`):
 
 ```sh
 install -d -m 700 /etc/organism
