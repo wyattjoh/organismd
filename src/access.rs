@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -11,6 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64URL;
 use object_store::path::Path;
 use object_store::{PutMode, UpdateVersion};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 use crate::app::ManagedBy;
 use crate::bucket::{self, Bucket};
@@ -27,6 +29,10 @@ const PREFIX: &str = "organism-api.";
 const ID_BYTES: usize = 8;
 const SECRET_BYTES: usize = 32;
 const MAX_NAME_BYTES: usize = 64;
+
+/// How long a wait for a token's expiry sleeps before it reads the clock
+/// again, so a clock that was set forward ends the token's streams too.
+const EXPIRY_RECHECK: Duration = Duration::from_secs(60);
 
 /// What an API token may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -183,6 +189,50 @@ impl Principal {
             },
             (Self::Deploy(_), _) => refused("a deploy token"),
         }
+    }
+}
+
+/// How long a request's access lasts: until its stored API token is revoked
+/// or expires. The default never ends, for the Unix socket and the
+/// break-glass token, which organismd doesn't store.
+#[derive(Clone, Debug, Default)]
+pub struct Validity(Option<StoredToken>);
+
+/// The stored API token a request authenticated with.
+#[derive(Clone, Debug)]
+struct StoredToken {
+    id: String,
+    expires_at: Option<u64>,
+    /// Cancelled once the token is revoked.
+    revoked: CancellationToken,
+}
+
+impl Validity {
+    /// Resolves with the token's id once it is revoked or expires; never
+    /// for access that doesn't end.
+    pub async fn ended(self) -> String {
+        let Some(token) = self.0 else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = token.revoked.cancelled() => {}
+            _ = expiry(token.expires_at) => {}
+        }
+        token.id
+    }
+}
+
+/// Resolves once the wall clock reaches `expires_at`, in Unix milliseconds.
+async fn expiry(expires_at: Option<u64>) {
+    let Some(expires_at) = expires_at else {
+        return std::future::pending().await;
+    };
+    loop {
+        let left = Duration::from_millis(expires_at.saturating_sub(now_ms()));
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(left.min(EXPIRY_RECHECK)).await;
     }
 }
 
@@ -537,6 +587,8 @@ struct Held {
     /// before the first.
     version: Option<UpdateVersion>,
     last_used: HashMap<String, u64>,
+    /// What revoking each token that has authenticated cancels.
+    revocations: HashMap<String, CancellationToken>,
 }
 
 /// The Organism's API tokens. organismd is the only writer of their
@@ -576,18 +628,19 @@ impl ApiTokens {
                     .collect(),
                 version,
                 last_used: HashMap::new(),
+                revocations: HashMap::new(),
             }),
             writing: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// The principal `bearer` authenticates as, or `None` for a missing,
-    /// malformed, unknown, revoked or expired token.
-    pub fn authenticate(&self, bearer: &str) -> Option<Principal> {
+    /// The principal `bearer` authenticates as and how long that lasts, or
+    /// `None` for a missing, malformed, unknown, revoked or expired token.
+    pub fn authenticate(&self, bearer: &str) -> Option<(Principal, Validity)> {
         if (self.admin.as_deref())
             .is_some_and(|admin| same_secret(bearer.as_bytes(), admin.as_bytes()))
         {
-            return Some(Principal::Admin);
+            return Some((Principal::Admin, Validity::default()));
         }
         let id = well_formed(bearer)?;
         let presented = sha256_hex(bearer.as_bytes());
@@ -598,8 +651,14 @@ impl ApiTokens {
             return None;
         }
         let principal = grant.principal()?;
+        let expires_at = grant.expires_at;
         held.last_used.insert(id.to_string(), now);
-        Some(principal)
+        let token = StoredToken {
+            id: id.to_string(),
+            expires_at,
+            revoked: held.revocations.entry(id.to_string()).or_default().clone(),
+        };
+        Some((principal, Validity(Some(token))))
     }
 
     /// Every stored token, by name.
@@ -648,13 +707,18 @@ impl ApiTokens {
         Ok(minted)
     }
 
-    /// Revokes token `id`; it no longer authenticates once this returns.
+    /// Revokes token `id`; once this returns it no longer authenticates, and
+    /// what waits on its [`Validity`] ends.
     pub async fn revoke(&self, id: &str) -> Result<(), Error> {
         let removed = self.write(|grants| grants.remove(id).is_some()).await?;
         if !removed {
             return Err(Error::NotFound(format!("API token {id} does not exist")));
         }
-        self.held.lock().unwrap().last_used.remove(id);
+        let mut held = self.held.lock().unwrap();
+        held.last_used.remove(id);
+        if let Some(revoked) = held.revocations.remove(id) {
+            revoked.cancel();
+        }
         Ok(())
     }
 

@@ -17,11 +17,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use bytes::Bytes;
+use futures::{Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::access::{self, ApiTokens, Principal, Scope};
+use crate::access::{self, ApiTokens, Principal, Scope, Validity};
 use crate::app::{NewApp, Patch, Retired};
 use crate::artifact::Artifact;
 use crate::registry::Deployed;
@@ -123,7 +124,9 @@ pub fn router(supervisor: Arc<Supervisor>, stacks: Arc<Stacks>, tokens: Arc<ApiT
 /// The API as the Unix socket serves it: every request is an admin's, since
 /// filesystem permissions guard the socket.
 pub fn local(router: Router) -> Router {
-    router.layer(Extension(Principal::Admin))
+    router
+        .layer(Extension(Principal::Admin))
+        .layer(Extension(Validity::default()))
 }
 
 /// The API as the TCP listener serves it: every request needs an API token,
@@ -132,18 +135,20 @@ pub fn remote(router: Router, tokens: Arc<ApiTokens>) -> Router {
     router.layer(middleware::from_fn_with_state(tokens, authenticate))
 }
 
-/// Resolves the bearer token to the principal it authenticates as, or
-/// refuses the request with a 401.
+/// Resolves the bearer token to the principal it authenticates as and how
+/// long that lasts, or refuses the request with a 401.
 async fn authenticate(
     State(tokens): State<Arc<ApiTokens>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(principal) = bearer(request.headers()).and_then(|bearer| tokens.authenticate(bearer))
+    let Some((principal, validity)) =
+        bearer(request.headers()).and_then(|bearer| tokens.authenticate(bearer))
     else {
         return unauthorized("a valid bearer token is required");
     };
     request.extensions_mut().insert(principal);
+    request.extensions_mut().insert(validity);
     next.run(request).await
 }
 
@@ -239,11 +244,33 @@ async fn d1_migrations(
     session.d1_request(database, None).await.map(Json)
 }
 
+/// A streamed NDJSON answer that ends once the access of the request it
+/// answers does, even with lines still to send.
+fn ndjson(
+    lines: impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static,
+    validity: Validity,
+) -> Response {
+    let ended = async move {
+        let id = validity.ended().await;
+        eprintln!("organismd: API token {id} was revoked or expired; ended its open stream");
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Body::from_stream(lines.take_until(ended)),
+    )
+        .into_response()
+}
+
 /// An authenticated, latest-value NDJSON feed. Each connection starts with
-/// a snapshot; reconnects need no cursor. Shutdown ends even idle streams.
+/// a snapshot; reconnects need no cursor. Shutdown ends even idle streams,
+/// as does the end of the request's API token.
 async fn events(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(Stopping(stopping)): Extension<Stopping>,
+    Extension(validity): Extension<Validity>,
 ) -> Response {
     let receiver = supervisor.subscribe_events();
     let body = futures::stream::unfold(receiver, move |mut receiver| {
@@ -265,14 +292,7 @@ async fn events(
             ))
         }
     });
-    (
-        [
-            (header::CONTENT_TYPE, "application/x-ndjson"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        Body::from_stream(body),
-    )
-        .into_response()
+    ndjson(body, validity)
 }
 
 /// `GET /apps/{name}/logs`'s query: `worker` narrows the lines to that
@@ -285,15 +305,17 @@ struct LogsQuery {
 
 /// An App's recent Instance output as NDJSON, one [`crate::log::Line`] per
 /// line: the buffered backlog, then each new line as its Instance prints it,
-/// until the App is deleted, organismd stops or the client goes away. A
-/// reader too slow for the live lines skips the ones it missed. With
-/// `?worker=<script>`, only that Worker's lines and the Instance's, which no
-/// Worker printed (404 when the App has no such Worker); with `?tail=<n>`,
-/// only the last `n` lines of the backlog.
+/// until the App is deleted, organismd stops, the request's API token is
+/// revoked or expires, or the client goes away. A reader too slow for the
+/// live lines skips the ones it missed. With `?worker=<script>`, only that
+/// Worker's lines and the Instance's, which no Worker printed (404 when the
+/// App has no such Worker); with `?tail=<n>`, only the last `n` lines of the
+/// backlog.
 async fn app_logs(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(Stopping(stopping)): Extension<Stopping>,
     Extension(principal): Extension<Principal>,
+    Extension(validity): Extension<Validity>,
     Path(name): Path<String>,
     uri: Uri,
 ) -> Response {
@@ -352,14 +374,7 @@ async fn app_logs(
             }
         }
     });
-    (
-        [
-            (header::CONTENT_TYPE, "application/x-ndjson"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        Body::from_stream(futures::StreamExt::chain(backlog, live)),
-    )
-        .into_response()
+    ndjson(backlog.chain(live), validity)
 }
 
 async fn status(

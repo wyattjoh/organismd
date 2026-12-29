@@ -1,15 +1,21 @@
 //! A streamed NDJSON response from the TCP API, such as `GET /events` or
 //! `GET /apps/{name}/logs`, read chunk by chunk as it arrives.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+/// The connection an NDJSON stream is read from, its read timeout set.
+trait Connection: Read + Write {}
+impl<T: Read + Write> Connection for T {}
+
 /// An open NDJSON stream past its headers.
 pub struct Ndjson {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Box<dyn Connection + Send>>,
     pending: Vec<u8>,
 }
 
@@ -18,16 +24,27 @@ impl Ndjson {
     /// `address` and reads past a 200's headers, failing the test on any
     /// other status. A read waits at most `read_timeout`.
     pub fn open(address: SocketAddr, path: &str, token: &str, read_timeout: Duration) -> Self {
-        let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
+        let socket = TcpStream::connect_timeout(&address, Duration::from_secs(3)).unwrap();
         socket.set_read_timeout(Some(read_timeout)).unwrap();
         socket
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        write!(
-            socket,
-            "GET {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
-        )
-        .unwrap();
+        let headers = format!("Host: {address}\r\nAuthorization: Bearer {token}\r\n");
+        Self::request(Box::new(socket), path, &headers)
+    }
+
+    /// As [`Self::open`], over the Unix socket at `socket`, with no token.
+    pub fn open_local(socket: &Path, path: &str, read_timeout: Duration) -> Self {
+        let socket = UnixStream::connect(socket).unwrap();
+        socket.set_read_timeout(Some(read_timeout)).unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        Self::request(Box::new(socket), path, "Host: organismd\r\n")
+    }
+
+    fn request(mut socket: Box<dyn Connection + Send>, path: &str, headers: &str) -> Self {
+        write!(socket, "GET {path} HTTP/1.1\r\n{headers}\r\n").unwrap();
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
@@ -88,9 +105,31 @@ impl Ndjson {
         }
     }
 
+    /// Whether an idle stream is still open once its read timeout passes:
+    /// one that ended has its last chunk, or the end of the connection, to
+    /// read instead.
+    pub fn idles(&mut self) -> bool {
+        self.pending.is_empty()
+            && (self.reader.fill_buf()).is_err_and(|error| {
+                matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+            })
+    }
+
     /// Reads values until the stream ends.
     pub fn finish(&mut self) {
         while self.next_value().is_some() {}
+    }
+
+    /// Reads values until the stream ends, failing the test should
+    /// `within` pass first, even while values still arrive.
+    pub fn finish_within(&mut self, within: Duration) {
+        let deadline = Instant::now() + within;
+        while self.next_value().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "still streaming after {within:?}"
+            );
+        }
     }
 
     /// What is left of the response, raw, once the server closes the
