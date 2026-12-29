@@ -1,10 +1,10 @@
 import type { Html } from "effect/ui/html";
 
-// The text of organism.svg and organism-small.svg, from vite.config.ts.
+// The text of organism-on-dark.svg and organism-small.svg, from vite.config.ts.
 declare const __ORGANISM_SVG__: string;
 declare const __ORGANISM_SMALL_SVG__: string;
 
-// The artwork is read from public/brand/organism.svg at build time. Replace
+// The artwork is read from public/brand/organism-on-dark.svg at build time. Replace
 // that file and every mascot changes, as long as its ids stay the same.
 interface Node {
   readonly tag: string;
@@ -35,7 +35,7 @@ const parse = (svg: string): Node => {
 const rig = parse(__ORGANISM_SVG__);
 const smallRig = parse(__ORGANISM_SMALL_SVG__);
 
-export type Tone = "purple" | "mint" | "white";
+export type Tone = "purple" | "violet" | "dusk";
 
 export interface MascotOptions {
   /** Unique on the page: it prefixes the artwork's ids, clip paths included. */
@@ -51,7 +51,7 @@ export interface MascotOptions {
 
 // Spreads the blinks out, and leaves every eye open for the first moments.
 const delayOf = (uid: string): string => {
-  const sum = [...uid].reduce((total, char) => (total * 31 + char.charCodeAt(0)) % 2800, 7);
+  const sum = [...uid].reduce((total, char) => (total * 31 + char.charCodeAt(0)) % 8000, 7);
   return `-${sum}ms`;
 };
 
@@ -82,7 +82,6 @@ export const Mascot = <M>(h: Html.H<M>, options: MascotOptions) => {
     .style({ "--blink-delay": delayOf(options.uid) })
     .attrs({
       ...rootAttrs,
-      "data-follow": "",
       ...(options.label === undefined
         ? { "aria-hidden": "true" }
         : { role: "img", "aria-label": options.label }),

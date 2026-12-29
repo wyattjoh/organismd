@@ -8,9 +8,7 @@
         "@alchemy.run/cloudflare": "2.0.0-beta.88",
         "@effect/platform-bun": "4.2.1",
         "@effect/platform-node": "4.2.1",
-        "@fontsource-variable/figtree": "^6.0.0",
-        "@fontsource-variable/sometype-mono": "^6.0.0",
-        "@fontsource/chango": "^6.0.0",
+        "@fontsource/paper-mono": "6.0.0",
         "alchemy": "2.0.0-beta.88",
         "effect": "4.2.1",
       },
@@ -144,11 +142,7 @@
 
     "@esbuild/win32-x64": ["@esbuild/win32-x64@0.28.2", "", { "os": "win32", "cpu": "x64" }, "sha512-5ebpxr3nWMzrL/rnUI755Jkuee0bHL/Gq0WTF9lvcpv73wAp5eu8MfBUgWK9bhWvZjj7yX8etf/8tI8Ney695g=="],
 
-    "@fontsource-variable/figtree": ["@fontsource-variable/figtree@6.0.0", "", {}, "sha512-fJjZUuNjKa3b/zyJzZC6+47M28sVtfJbaQjHziDSazPwhd+YpV9M967ygkPwVSvm6KHoZWBLG1aOruprrYh2Iw=="],
-
-    "@fontsource-variable/sometype-mono": ["@fontsource-variable/sometype-mono@6.0.0", "", {}, "sha512-sV8pi0n9w2R4rWgFUX0E3o35HA3MT9WpzXwjSJqqYmeu8pVL3c+QkN+abXWN3FFUHZkyrWkleMX4Pj+jRR3riw=="],
-
-    "@fontsource/chango": ["@fontsource/chango@6.0.0", "", {}, "sha512-Hpc/ii3q3wyd26tURgOj7ly49C30KsvKTT1p5/DqJxQVg/KbpRrYLl2dAMF3ECUQziBnRn1xZIY10ZaUwu/Y2A=="],
+    "@fontsource/paper-mono": ["@fontsource/paper-mono@6.0.0", "", {}, "sha512-3hcHBZOFkeMqb2Tr1EVv3ijT4znIWCvCxGyffBUXRge1jz8K9Kg2qrN317QLiU8+rJmjZgijUrKHnW+PTXOh5Q=="],
 
     "@img/colour": ["@img/colour@1.1.0", "", {}, "sha512-Td76q7j57o/tLVdgS746cYARfSyxk8iEfRxewL9h4OMzYhbW4TAcppl0mT4eyqXddh6L/jwoM75mo7ixa/pCeQ=="],
 

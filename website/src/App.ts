@@ -1,18 +1,20 @@
 // PROTOTYPE. Question: what should Organism's homepage look like in the Petri
-// style? Three variants on one route, switched with ?variant=A, B or C.
+// style? Two variants on one route, switched with ?variant=A or B.
 import { Schema } from "effect";
 import { Command, Head, Router, UiSchema } from "effect/ui";
 import { Html, HtmlHead, HtmlSubscription } from "effect/ui/html";
-import { FollowPointer } from "./mounts.ts";
+import { Footer, Header } from "./Frame.ts";
+import { ShowPage } from "./mounts.ts";
 import { PrototypeSwitcher, showSwitcher, step } from "./PrototypeSwitcher.ts";
 import { AppRoute } from "./routes.ts";
+import { SwapTheme } from "./theme.ts";
 import { VariantA } from "./variants/VariantA.ts";
 import { VariantB } from "./variants/VariantB.ts";
-import { VariantC } from "./variants/VariantC.ts";
 
 export const AppMessage = UiSchema.TaggedEnum({
   ChangedRoute: { route: AppRoute },
   TurnedVariant: { by: Schema.Literals([1, -1]) },
+  SwappedTheme: {},
 });
 
 export const App = Html.component({
@@ -36,6 +38,7 @@ export const App = Html.component({
         ).pipe(Command.asNoop),
       );
     },
+    SwappedTheme: ($) => $.run(SwapTheme.make()),
   },
   subscriptions: ({ model }) => [
     Router.subscription(AppRoute, model.route, (route) => AppMessage.ChangedRoute({ route })),
@@ -56,7 +59,8 @@ export const App = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h, { route }) =>
-    h.div.class("root").onMount(FollowPointer()).children(
+    h.div.class("root").onMount(ShowPage()).children(
+      Header(h, { swapped: AppMessage.SwappedTheme() }),
       route._tag === "NotFound"
         ? h.main.class("missing").children(
             h.h1("Nothing grows here."),
@@ -64,9 +68,8 @@ export const App = Html.component({
           )
         : route.search.variant === "A"
           ? VariantA(h, { key: "A" })
-          : route.search.variant === "B"
-            ? VariantB(h, { key: "B" })
-            : VariantC(h, { key: "C" }),
+          : VariantB(h, { key: "B" }),
+      Footer(h),
       route._tag === "Home" &&
         showSwitcher &&
         PrototypeSwitcher(h, {

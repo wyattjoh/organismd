@@ -9,7 +9,7 @@ const brand = (name: string) =>
 
 export default defineConfig({
   define: {
-    __ORGANISM_SVG__: brand("organism"),
+    __ORGANISM_SVG__: brand("organism-on-dark"),
     __ORGANISM_SMALL_SVG__: brand("organism-small"),
   },
   build: { outDir: "dist/client" },

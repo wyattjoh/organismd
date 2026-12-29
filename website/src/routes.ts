@@ -1,7 +1,7 @@
 import { Effect, Schema } from "effect";
 import { Route } from "effect/ui";
 
-export const Variant = Schema.Literals(["A", "B", "C"]);
+export const Variant = Schema.Literals(["A", "B"]);
 export type Variant = typeof Variant.Type;
 
 export const AppRoute = Route.union({

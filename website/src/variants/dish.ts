@@ -18,7 +18,7 @@ const weights = [1.45, 0.95, 1.1, 0.8, 1.15, 0.85, 1, 0.75, 0.95, 0.8, 1.05, 0.8
 
 const settle = (cells: ReadonlyArray<Cell>): ReadonlyArray<Cell> => {
   const area = cells.reduce((sum, cell) => sum + weights[cell.id]! ** 2, 0);
-  const unit = Math.min(0.42, Math.sqrt(0.56 / area));
+  const unit = Math.min(0.345, Math.sqrt(0.56 / area));
   const placed = cells.map((cell) => ({ ...cell, r: weights[cell.id]! * unit }));
   for (let round = 0; round < 400; round++) {
     // Keep the whole crowd centred, the big cells counting for more.
@@ -42,16 +42,26 @@ const settle = (cells: ReadonlyArray<Cell>): ReadonlyArray<Cell> => {
         b.y += dy * push;
       }
       const reach = Math.hypot(a.x, a.y);
-      const limit = 0.9 - a.r;
+      const limit = 0.94 - a.r;
       if (reach > limit) {
         a.x *= limit / reach;
         a.y *= limit / reach;
       }
     }
   }
+  // Shrink a crowd that did not find enough room, so no two cells ever touch.
+  const fit = placed.reduce(
+    (least, a) =>
+      placed.reduce(
+        (min, b) =>
+          a.id < b.id ? Math.min(min, Math.hypot(b.x - a.x, b.y - a.y) / (a.r + b.r) / 1.02) : min,
+        least,
+      ),
+    1,
+  );
   // Rounded, so the server's and the browser's markup agree.
   const round = (n: number) => Math.round(n * 1000) / 1000;
-  return placed.map((cell) => ({ ...cell, x: round(cell.x), y: round(cell.y), r: round(cell.r) }));
+  return placed.map((cell) => ({ ...cell, x: round(cell.x), y: round(cell.y), r: round(cell.r * fit) }));
 };
 
 export const divide = (cells: ReadonlyArray<Cell>, parentId: number): ReadonlyArray<Cell> => {

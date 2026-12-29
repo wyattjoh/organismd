@@ -3,13 +3,20 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#7cf9cb" />
+    <meta name="theme-color" content="#0c0c0f" />
     <link rel="icon" type="image/svg+xml" href="/brand/organism-small.svg" />
     <link rel="stylesheet" href="/src/styles.css" />
     <script>
+      // Dark unless the visitor picked light. Set before the first paint.
+      try {
+        if (localStorage.getItem("theme") === "light") {
+          document.documentElement.dataset.theme = "light";
+          document.querySelector("meta[name=theme-color]").content = "#f3f2f6";
+        }
+      } catch {}
       // The prerendered page is variant A. Hide it until the app has switched
-      // to the variant in the URL, so B and C never flash A first.
-      if (/[?&]variant=[BC]/.test(location.search)) {
+      // to the variant in the URL, so B never flashes A first.
+      if (/[?&]variant=B/.test(location.search)) {
         document.documentElement.classList.add("switching");
         setTimeout(() => document.documentElement.classList.remove("switching"), 3000);
       }

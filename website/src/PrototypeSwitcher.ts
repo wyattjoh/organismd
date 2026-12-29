@@ -1,11 +1,11 @@
 import type { Html } from "effect/ui/html";
 import type { Variant } from "./routes.ts";
 
-// PROTOTYPE: flips between the three homepages. Delete with the losing variants.
+// PROTOTYPE: flips between the two homepages. Delete with the losing variant.
 export const showSwitcher = import.meta.env.DEV || import.meta.env.VITE_PROTOTYPE === "1";
 
-const names: Record<Variant, string> = { A: "The dish", B: "Picture book", C: "Sticker sheet" };
-const order = ["A", "B", "C"] as const;
+const names: Record<Variant, string> = { A: "The dish", B: "Sticker sheet" };
+const order = ["A", "B"] as const;
 
 export const step = (variant: Variant, by: 1 | -1): Variant =>
   order[(order.indexOf(variant) + by + order.length) % order.length]!;
