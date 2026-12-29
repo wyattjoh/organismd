@@ -4,6 +4,9 @@ import { BrowserHost, BrowserRouter, HtmlHydrate } from "effect/ui/html";
 import { App } from "./App.ts";
 import { AppRoute } from "./routes.ts";
 
+// A new deploy replaces the docs' chunk; an open page then has to reload to find it.
+window.addEventListener("vite:preloadError", () => location.reload());
+
 const container = document.getElementById("app")!;
 const state = document.getElementById("state");
 

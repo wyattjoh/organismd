@@ -51,6 +51,6 @@ Configure these repository Actions secrets before enabling releases:
 - [`skills/setup-organism`](../skills/setup-organism/SKILL.md) provides `/setup-organism` (Codex: `$setup-organism`), an opt-in setup workflow that inventories an Alchemy project's Cloudflare dependencies, proposes compatible provider swaps, and configures the approved target without deploying or migrating data.
 - [`skills/organismd`](../skills/organismd/SKILL.md) guides agents through deploying an App, including local provider integration, plan approval, verifying the App at its URL, and safe recovery. Its bundled references cover daemon prerequisites and optional features.
 
-The website serves the same files: `npx skills add https://organismd.dev` installs them once it is deployed. [`website/`](../website/README.md) holds its source, and `.forgejo/workflows/website.yml` deploys it.
+The website serves the same files: `bunx skills add https://organismd.dev` installs them once it is deployed. [`website/`](../website/README.md) holds its source, and `.forgejo/workflows/website.yml` deploys it.
 
 Install or load these directories using your agent harness's skill support; setup uses the companion `organismd` skill for provider constraints.

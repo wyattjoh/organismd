@@ -1,7 +1,6 @@
 import { Schema } from "effect";
-import { Head, Router, UiSchema } from "effect/ui";
+import { Component, Head, Router, UiSchema } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
-import { Docs } from "./Docs.ts";
 import { docPath, first, pages } from "./docs-nav.ts";
 import { Footer, Header } from "./Frame.ts";
 import { Home } from "./Home.ts";
@@ -12,6 +11,9 @@ export const AppMessage = UiSchema.TaggedEnum({
   ChangedRoute: { route: AppRoute },
   SwappedTheme: {},
 });
+
+// The docs' text is large, so it loads only with the docs.
+const Docs = Component.lazy("Docs", () => import("./Docs.ts").then((module) => module.Docs));
 
 const SITE = "https://organismd.dev";
 const HOME = {
@@ -75,7 +77,12 @@ export const App = Html.component({
     return h.div.class("root").children(
       Header(h, { swapped: AppMessage.SwappedTheme() }),
       doc !== undefined
-        ? Docs(h, doc)
+        ? Docs(h, {
+            key: doc.slug,
+            props: { slug: doc.slug },
+            fallback: (result) =>
+              h.main.class("missing").children(result._tag === "Failure" ? h.p("Couldn't load the docs. Try reloading the page.") : ""),
+          })
         : route._tag === "Home"
           ? Home(h, { key: "home" })
           : h.main.class("missing").children(

@@ -1,9 +1,10 @@
 // The docs: a sidebar of pages, the page's Markdown, and its own contents.
-import type { Html } from "effect/ui/html";
-import { Markdown } from "effect/ui/html";
-import { Array, Option } from "effect";
+import { Array, Effect, Option, Schema } from "effect";
+import { Command, Component, UiSchema } from "effect/ui";
+import { Html, Markdown } from "effect/ui/html";
 import { Code, plain, sites } from "./content.ts";
-import { type DocPage, docPath, groups, pages } from "./docs-nav.ts";
+import { Diagram } from "./diagrams.ts";
+import { type DocPage, docPath, first, groups, pages } from "./docs-nav.ts";
 import { asLang } from "./highlight.ts";
 
 const files = import.meta.glob<Markdown.DocumentEncoded>("../docs/*.md", { eager: true, import: "default" });
@@ -13,6 +14,7 @@ const linkSites = (blocks: ReadonlyArray<Markdown.Block>, linked = new Set<strin
   const inline = (content: ReadonlyArray<Markdown.Inline>): ReadonlyArray<Markdown.Inline> =>
     content.flatMap((node): ReadonlyArray<Markdown.Inline> => {
       if (node._tag === "Strong" || node._tag === "Emphasis") return [{ ...node, content: inline(node.content) }];
+      if (node._tag === "Link") linked.add(words(node.content));
       if (node._tag !== "Text") return [node];
       return node.value.split(/\b(Alchemy|Tailscale|workerd)\b/).flatMap((value): ReadonlyArray<Markdown.Inline> => {
         if (value === "") return [];
@@ -79,7 +81,25 @@ const Step = <M>(h: Html.H<M>, to: DocPage | undefined, name: string) =>
     ? h.span
     : h.a.class("docs-step").attr("href", docPath(to.slug)).children(h.span(name), to.label);
 
-export const Docs = <M>(h: Html.H<M>, page: DocPage) => {
+const Copy = Command.make("Copy", { args: { text: Schema.String } }, ({ text }) =>
+  Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(Effect.ignore, Effect.as(Component.noop)),
+);
+
+const Message = UiSchema.TaggedEnum({ ClickedCopy: { at: Schema.Number, text: Schema.String } });
+
+export const Docs = Html.component({
+  name: "Docs",
+  props: Schema.Struct({ slug: Schema.String }),
+  // The code block copied last, by its place on the page.
+  model: Schema.Struct({ copied: Schema.Number }),
+  message: Message,
+}).make({
+  init: () => ({ copied: -1 }),
+  update: {
+    ClickedCopy: ($, { at, text }) => $.evolve({ copied: at }).run(Copy.make({ text })),
+  },
+  view: (h, { copied }) => {
+  const page = pages.find(({ slug }) => slug === h.props.slug) ?? first;
   const document = read(page.slug);
   const sections = document.blocks.filter(
     (block): block is Markdown.Heading => block._tag === "Heading" && block.level === 2,
@@ -94,6 +114,7 @@ export const Docs = <M>(h: Html.H<M>, page: DocPage) => {
     h.main.class("docs-page").children(
       h.article(
         Markdown.viewBlocks(h, document, {
+          islands: { Diagram },
           views: {
             Heading: (h, heading, content) => {
               const id = anchor(heading);
@@ -102,13 +123,24 @@ export const Docs = <M>(h: Html.H<M>, page: DocPage) => {
                 ? tag.children(words(heading.content))
                 : tag.attr("id", id).children(h.a.class("anchor").attr("href", `#${id}`).children(content));
             },
-            CodeBlock: (h, { language, value }) =>
-              Code(
-                h,
-                plain(value.replace(/\n$/, "")),
-                Option.getOrElse(language, () => "Example"),
-                asLang(Option.getOrUndefined(language)),
-              ),
+            // Short code stays on one line; longer code may wrap.
+            InlineCode: (h, { value }) => h.code.class(value.length <= 28 && "short").children(value),
+            CodeBlock: (h, { language, value }, at) => {
+              const text = value.replace(/\n$/, "");
+              return h.div.class("copyable").children(
+                Code(
+                  h,
+                  plain(text),
+                  Option.getOrElse(language, () => "Example"),
+                  asLang(Option.getOrUndefined(language)),
+                ),
+                h.button
+                  .class("copy")
+                  .attrs({ type: "button", "aria-live": "polite" })
+                  .on("click", Message.ClickedCopy({ at, text }))
+                  .children(copied === at ? "Copied" : "Copy"),
+              );
+            },
             Table: (h, _table, head, body) =>
               h.div.class("table").attrs({ tabindex: "0", role: "region", "aria-label": "Table" }).children(
                 h.table(h.thead(head), h.tbody(body)),
@@ -133,4 +165,5 @@ export const Docs = <M>(h: Html.H<M>, page: DocPage) => {
       ],
     ),
   );
-};
+  },
+});

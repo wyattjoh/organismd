@@ -16,13 +16,23 @@
 .docs-page li .code { color: var(--text); }
 .docs-page li > * + * { margin-top: 0.75rem; }
 .docs-page strong, .docs-page :not(pre) > code { color: var(--text); }
-.docs-page :not(pre) > code { overflow-wrap: anywhere; }
+.docs-page :not(pre) > code {
+  padding: 0.12em 0.4em; border: 1px solid var(--hair); border-radius: 5px; background: var(--raised);
+  font-size: 0.9em; overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone;
+}
 .docs-page article ul, .docs-page article ol { padding-left: 1.5rem; }
 .docs-page article ul { list-style: disc; }
 .docs-page article ol { padding-left: 2rem; list-style: decimal; }
 .docs-page li + li { margin-top: 0.6rem; }
 .docs-page li::marker { color: var(--violet); }
 .docs-page blockquote { margin-inline: 0; padding: 1rem 1.25rem; border-left: 2px solid var(--purple); background: var(--panel); }
+.docs-page .short { white-space: nowrap; }
+.copyable { position: relative; }
+.copy {
+  position: absolute; top: 0.7rem; right: 0.7rem; padding: 0.2rem 0.6rem; border: 1px solid var(--hair); border-radius: 6px;
+  background: var(--panel); color: var(--muted); font-size: 0.75rem;
+}
+.copy:hover { border-color: var(--edge); color: var(--text); }
 .docs-page .code { padding-block: 1.1rem; }
 .docs-page .line { padding-inline: 1.4rem; }
 .anchor { text-decoration: none; }
@@ -32,6 +42,25 @@
 .table th, .table td { padding: 0.75rem 1rem; text-align: left; vertical-align: top; }
 .table th { background: var(--panel); font-weight: 600; }
 .table td { min-width: 9rem; border-top: 1px solid var(--hair); color: color-mix(in srgb, var(--text) 72%, var(--bg)); }
+.diagram-scroll { overflow-x: auto; padding: 1.25rem; border: 1px solid var(--hair); border-radius: 12px; background: var(--panel); }
+.diagram svg { display: block; width: 100%; min-width: 620px; fill: none; font-size: 12px; }
+.diagram figcaption { margin-top: 0.75rem; color: var(--muted); font-size: 0.875rem; }
+.diagram text { fill: var(--text); font-variant-ligatures: none; }
+.diagram .d-label, .diagram .d-sub { fill: var(--muted); font-size: 11px; }
+.d-box rect { fill: var(--raised); stroke: var(--edge); }
+.d-frame rect { stroke: var(--edge); }
+.d-frame > text { font-weight: 600; }
+.d-live rect { stroke: var(--live); }
+.d-soft rect { stroke: var(--violet); }
+.d-quiet rect { stroke-dasharray: 4 4; }
+.diagram .d-quiet > text { fill: var(--muted); }
+.d-line, .d-cross { stroke: var(--muted); stroke-width: 1.4; }
+.d-head { fill: var(--muted); }
+.d-dashed .d-line { stroke-dasharray: 4 4; }
+.d-arrow.d-soft .d-line { stroke: var(--soft); }
+.d-arrow.d-soft .d-head { fill: var(--soft); }
+.d-cross { stroke: var(--removed); stroke-width: 2; }
+.table td:last-child { min-width: 15rem; }
 .docs-steps { display: flex; justify-content: space-between; gap: 1rem; margin-top: 4rem; padding-top: 1.5rem; border-top: 1px solid var(--hair); }
 .docs-step { display: grid; text-decoration: none; font-weight: 600; }
 .docs-step:last-child { text-align: right; }

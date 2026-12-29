@@ -103,7 +103,7 @@ Alchemy prints the worker's address: its Tailscale URL, or a local port on the h
 Install the Organism skills, and your agent can set up a project and deploy it. They are the same files as in the repository.
 
 ```sh
-npx skills add https://organismd.dev
+bunx skills add https://organismd.dev
 ```
 
 Agents can also read any page as Markdown by adding `.md` to its address, and find everything at `/llms.txt`.

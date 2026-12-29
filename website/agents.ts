@@ -11,12 +11,19 @@ const REPO = "https://github.com/wyattjoh/organismd";
 const SKILLS = new URL("../skills/", import.meta.url);
 const WELL_KNOWN = ".well-known/agent-skills";
 
-const docsMarkdown = pages.map(
-  ({ slug }) => [slug, readFileSync(new URL(`./docs/${slug}.md`, import.meta.url), "utf8")] as const,
-);
 /** The docs' Markdown under each page's own address, plus `.md`. */
 const markdownPath = (slug: string) => `${docPath(slug).slice(1)}.md`;
 
+const docsMarkdown = pages.map(
+  ({ slug }) =>
+    [
+      slug,
+      readFileSync(new URL(`./docs/${slug}.md`, import.meta.url), "utf8")
+        // A diagram becomes its description, and links go to the Markdown pages.
+        .replace(/^::Diagram\{.*text="([^"]*)".*\}$/gm, "> Diagram: $1")
+        .replace(/\]\(\/docs\/([\w-]+)/g, (_, to: string) => `](/${markdownPath(to)}`),
+    ] as const,
+);
 /** A ustar archive with fixed owners and times, so equal files give equal bytes. */
 const tar = (files: ReadonlyArray<readonly [path: string, body: Buffer]>): Buffer => {
   const parts = files.flatMap(([path, body]) => {
@@ -90,7 +97,7 @@ ${pages.map(({ slug, label, about }) => `- [${label}](${SITE}/${markdownPath(slu
 
 ## Skills
 
-Install them all with \`npx skills add ${SITE}\`.
+Install them all with \`bunx skills add ${SITE}\`.
 
 ${all.map(({ name, description }) => `- [${name}](${SITE}/${WELL_KNOWN}/${name}/SKILL.md): ${description}`).join("\n")}
 
