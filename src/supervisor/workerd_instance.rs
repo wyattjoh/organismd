@@ -118,7 +118,10 @@ impl Supervisor {
                 status = instance.wait() => Some(status),
             };
             let status = match status {
-                Some(status) => status,
+                Some(status) => {
+                    instance.clean_up().await;
+                    status
+                }
                 None if published.load(Ordering::Acquire) || handoff.load(Ordering::Acquire) => {
                     instance.stop_fenced(&fence).await
                 }

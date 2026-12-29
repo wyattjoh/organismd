@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, counter, free_blocks, only_worker, signal, try_http_get,
-    wait_until,
+    Daemon, DaemonConfig, Harness, child_pids, counter, free_blocks, only_worker, process_alive,
+    signal, try_http_get, wait_until, which,
 };
 use serde_json::{Value, json};
 
@@ -548,4 +548,219 @@ fn a_noisy_instance_leaves_a_bounded_tail_of_its_stderr() {
     assert!(error.len() < 80 * 1024, "{} bytes: {head}", error.len());
     assert!(error.contains("last-of-stderr"), "{head}");
     assert!(!error.contains("first-of-stderr"), "{head}");
+}
+
+/// A `workerd` whose every Instance first forks a process that inherits its
+/// output and its public listener, then runs the real one.
+struct ForkingWorkerd {
+    dir: tempfile::TempDir,
+    forked: Vec<u32>,
+}
+
+impl ForkingWorkerd {
+    /// `own_group` moves the forked process out of the Instance's process group.
+    fn new(own_group: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let program = dir.path().join("workerd");
+        let script = format!(
+            "#!{bash}\n{own_group}if [ \"$1\" = serve ]; then {sleep} 60 & fi\nexec {workerd} \"$@\"\n",
+            bash = which("bash").display(),
+            // Job control gives each background process a group of its own.
+            own_group = if own_group { "set -m\n" } else { "" },
+            sleep = which("sleep").display(),
+            workerd = which("workerd").display(),
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            dir,
+            forked: Vec::new(),
+        }
+    }
+
+    fn config(&self) -> DaemonConfig {
+        let path = std::env::var("PATH").unwrap();
+        DaemonConfig {
+            env: vec![(
+                "PATH".to_string(),
+                format!("{}:{path}", self.dir.path().display()),
+            )],
+            ..DaemonConfig::default()
+        }
+    }
+
+    /// The process the App's only Instance forked.
+    fn forked_by(&mut self, daemon: &Daemon, app: &str) -> u32 {
+        let instance = pids(&get(daemon, app))[0] as u32;
+        let children = child_pids(instance);
+        assert_eq!(children.len(), 1, "{children:?}\n{}", daemon.logs());
+        self.forked.push(children[0]);
+        children[0]
+    }
+}
+
+impl Drop for ForkingWorkerd {
+    fn drop(&mut self) {
+        for &pid in self.forked.iter().filter(|&&pid| process_alive(pid)) {
+            signal(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// A Worker that answers after a second and a half, and at `/started` how many
+/// such requests it has accepted.
+fn slow() -> Value {
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": r#"
+let started = 0;
+export default {
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/started") return new Response(String(started));
+    started += 1;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    return new Response("finished");
+  },
+};
+"#,
+        },
+        "config": { "compatibility_date": "2026-09-01" },
+    })
+}
+
+#[test]
+fn nothing_an_instance_forked_outlives_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut workerd = ForkingWorkerd::new(false);
+    let daemon = harness.daemon_with(&bucket, workerd.config());
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", slow());
+
+    let forked = workerd.forked_by(&daemon, "shop");
+    crash(&daemon, "shop", 1);
+    assert!(!process_alive(forked), "it survived a crash");
+
+    let forked = workerd.forked_by(&daemon, "shop");
+    let rolled = update(&daemon, "shop", json!({ "memoryMb": 192 }));
+    assert!(!process_alive(forked), "it survived a Roll");
+
+    // A delete still drains the request the Instance accepted.
+    let forked = workerd.forked_by(&daemon, "shop");
+    let port = rolled["port"].as_u64().unwrap();
+    let answer = std::thread::scope(|scope| {
+        let request = scope.spawn(|| instance_get(port, "/"));
+        wait_until("the slow request to start", INSTANCE_TIMEOUT, || {
+            (instance_get(port, "/started")?.1 == "1").then_some(())
+        });
+        let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+        assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+        request.join().unwrap()
+    });
+    assert_eq!(answer, Some((200, "finished".to_string())));
+    assert!(!process_alive(forked), "it survived a delete");
+}
+
+#[test]
+fn a_bucket_fence_kills_what_an_instance_forked() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut workerd = ForkingWorkerd::new(false);
+    let mut daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            lease_ttl_seconds: Some(6),
+            ..workerd.config()
+        },
+    );
+    committed(&daemon, "shop", None);
+    let forked = workerd.forked_by(&daemon, "shop");
+
+    bucket.put(
+        "_organism/lease.json",
+        r#"{"holder":"successor","expiresAt":99999999999999}"#,
+    );
+    assert!(!daemon.wait(Duration::from_secs(12)).success());
+    assert!(!process_alive(forked), "{}", daemon.logs());
+}
+
+#[test]
+fn a_process_holding_an_instances_output_open_cannot_delay_its_stop() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut workerd = ForkingWorkerd::new(true);
+    let mut daemon = harness.daemon_with(&bucket, workerd.config());
+
+    // A candidate that fails to start is refused with the end of its stderr.
+    daemon.create_app("noisy");
+    let artifact = daemon.stage(noisy_failure());
+    let started = Instant::now();
+    let (status, body) = daemon.request(
+        "POST",
+        "/apps/noisy/commit",
+        Some(only_worker("noisy", &artifact)),
+    );
+    let took = started.elapsed();
+    assert_eq!(status, 500, "{}", daemon.logs());
+    assert!(body.to_string().contains("last-of-stderr"));
+    assert!(took < Duration::from_secs(20), "{took:?}");
+
+    for app in ["deleted", "stopped"] {
+        committed(&daemon, app, None);
+        workerd.forked_by(&daemon, app);
+    }
+    let started = Instant::now();
+    let (status, body) = daemon.request("DELETE", "/apps/deleted", None);
+    let took = started.elapsed();
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert!(took < Duration::from_secs(20), "{took:?}");
+
+    let started = Instant::now();
+    assert!(daemon.stop().success(), "{}", daemon.logs());
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// Needs a delegated cgroup v2 subtree, so it runs only where an operator
+/// provides one (`ORGANISM_TEST_CGROUP=1`).
+#[test]
+fn an_instances_cgroup_holds_what_it_forked_into_another_process_group() {
+    if std::env::var("ORGANISM_TEST_CGROUP").as_deref() != Ok("1") {
+        eprintln!("SKIPPED: set ORGANISM_TEST_CGROUP=1 with a delegated cgroup v2 subtree");
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut workerd = ForkingWorkerd::new(true);
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            limits_mode: Some("cgroup".into()),
+            ..workerd.config()
+        },
+    );
+    committed(&daemon, "shop", None);
+    let cgroup_of = |pid| harness::process_cgroup(pid).expect("the process's cgroup");
+
+    let forked = workerd.forked_by(&daemon, "shop");
+    let cgroup = cgroup_of(forked);
+    crash(&daemon, "shop", 1);
+    assert!(!process_alive(forked), "it survived a crash");
+    assert!(!cgroup.exists(), "{} was left behind", cgroup.display());
+
+    let forked = workerd.forked_by(&daemon, "shop");
+    let cgroup = cgroup_of(forked);
+    update(&daemon, "shop", json!({ "memoryMb": 192 }));
+    assert!(!process_alive(forked), "it survived a Roll");
+    assert!(!cgroup.exists(), "{} was left behind", cgroup.display());
+
+    let forked = workerd.forked_by(&daemon, "shop");
+    let cgroup = cgroup_of(forked);
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    assert!(!process_alive(forked), "it survived a delete");
+    assert!(!cgroup.exists(), "{} was left behind", cgroup.display());
 }

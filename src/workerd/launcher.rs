@@ -23,7 +23,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream as TokioUnixStream};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
@@ -33,6 +33,9 @@ use crate::workerd::cgroup::InstanceCgroup;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an Instance's killed process tree has to exit and close its output.
+const TREE_TIMEOUT: Duration = Duration::from_secs(2);
+const TREE_POLL: Duration = Duration::from_millis(10);
 /// How much of an Instance's stderr organismd keeps to explain a failure. It
 /// is daemon memory, which the Instance's Ceiling doesn't bound.
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
@@ -219,10 +222,65 @@ pub struct Instance {
     control: TokioUnixStream,
     events: Vec<ListenEvent>,
     expected_sockets: [String; 2],
-    stderr_task: tokio::task::JoinHandle<Vec<u8>>,
-    stdout_task: tokio::task::JoinHandle<()>,
+    /// `None` once collected.
+    output: Option<Output>,
+    /// The child's pid, which also names the process group it leads.
+    group: libc::pid_t,
+    tree_killed: bool,
     cgroup: Option<InstanceCgroup>,
     credentials: CredentialsFile,
+}
+
+/// The tasks draining an Instance's stdout and stderr.
+struct Output {
+    stdout: tokio::task::JoinHandle<()>,
+    stderr: tokio::task::JoinHandle<Vec<u8>>,
+    /// Ends both tasks before the pipes do.
+    cut: CancellationToken,
+}
+
+impl Output {
+    fn drain(
+        stdout: impl AsyncRead + Unpin + Send + 'static,
+        stderr: impl AsyncRead + Unpin + Send + 'static,
+        confidential: bool,
+    ) -> Self {
+        let cut = CancellationToken::new();
+        Self {
+            stdout: tokio::spawn(discard_output(stdout, cut.clone())),
+            stderr: tokio::spawn({
+                let cut = cut.clone();
+                async move {
+                    if confidential {
+                        discard_output(stderr, cut).await;
+                        return Vec::new();
+                    }
+                    drain_to_tail(stderr, cut).await
+                }
+            }),
+            cut,
+        }
+    }
+
+    /// The stderr tail, once both pipes close. A process that outlived the
+    /// Instance can hold them open, so at `deadline` it is what came by then.
+    async fn collect(self, deadline: tokio::time::Instant) -> Vec<u8> {
+        let Self {
+            stdout,
+            stderr,
+            cut,
+        } = self;
+        let drained = async { tokio::join!(stdout, stderr).1.unwrap_or_default() };
+        tokio::pin!(drained);
+        tokio::select! {
+            tail = &mut drained => tail,
+            _ = tokio::time::sleep_until(deadline) => {
+                eprintln!("organismd: a process outside the stopped workerd Instance still holds its output open");
+                cut.cancel();
+                drained.await
+            }
+        }
+    }
 }
 
 impl Instance {
@@ -330,33 +388,20 @@ impl Instance {
             .stderr
             .take()
             .context("workerd stderr was not piped")?;
-        let confidential = spec.confidential_config;
-        let stderr_task = tokio::spawn(async move {
-            let mut stderr = stderr;
-            if confidential {
-                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-                Vec::new()
-            } else {
-                drain_to_tail(stderr).await
-            }
-        });
-        let mut stdout = child
+        let stdout = child
             .stdout
             .take()
             .context("workerd stdout was not piped")?;
-        let stdout_task = tokio::spawn(async move {
-            tokio::io::copy(&mut stdout, &mut tokio::io::sink())
-                .await
-                .ok();
-        });
+        let group = child.id().context("workerd has no pid")? as libc::pid_t;
         let mut instance = Self {
             child,
             sockets: Some(spec.sockets),
             control,
             events: Vec::new(),
             expected_sockets: [spec.socket_names.public, spec.socket_names.operator],
-            stderr_task,
-            stdout_task,
+            output: Some(Output::drain(stdout, stderr, spec.confidential_config)),
+            group,
+            tree_killed: false,
             cgroup: spec.cgroup,
             credentials: spec.credentials.clone(),
         };
@@ -393,9 +438,18 @@ impl Instance {
             if remaining.is_zero() {
                 bail!("timed out waiting for workerd listen events");
             }
-            let line = tokio::time::timeout(remaining, read_line(&mut self.control))
-                .await
-                .context("timed out reading workerd control events")??;
+            // The control stream alone doesn't tell of an exit: a process
+            // workerd forked can hold its other end open.
+            let line = tokio::select! {
+                biased;
+                line = tokio::time::timeout(remaining, read_line(&mut self.control)) => {
+                    line.context("timed out reading workerd control events")??
+                }
+                status = self.child.wait() => {
+                    let status = status.context("reap workerd")?;
+                    return Err(self.failure(status).await);
+                }
+            };
             let event: serde_json::Value =
                 serde_json::from_str(&line).context("parse workerd control event")?;
             if event["event"].as_str() == Some("listen") {
@@ -470,13 +524,60 @@ impl Instance {
     }
 
     async fn kill_and_reap(&mut self) -> anyhow::Result<(ExitStatus, Vec<u8>)> {
+        self.kill_tree();
         if self.child.try_wait()?.is_none() {
             self.child.start_kill().context("kill workerd")?;
         }
         let status = self.child.wait().await.context("reap killed workerd")?;
-        let _ = (&mut self.stdout_task).await;
-        let stderr = (&mut self.stderr_task).await.unwrap_or_default();
-        Ok((status, stderr))
+        Ok((status, self.finish_tree().await))
+    }
+
+    /// SIGKILLs everything the Instance started: its cgroup when it has one,
+    /// else its process group, which a process can leave. Signals only once,
+    /// since the group's id can be reused after the group is gone.
+    fn kill_tree(&mut self) {
+        if std::mem::replace(&mut self.tree_killed, true) {
+            return;
+        }
+        if let Some(cgroup) = &self.cgroup {
+            match cgroup.kill() {
+                Ok(()) => return,
+                Err(error) => eprintln!(
+                    "organismd: could not kill workerd Instance's cgroup, killing its process group: {error:#}"
+                ),
+            }
+        }
+        // SAFETY: killpg has no memory-safety preconditions. An empty group
+        // is refused with ESRCH.
+        unsafe { libc::killpg(self.group, libc::SIGKILL) };
+    }
+
+    fn tree_alive(&self) -> bool {
+        if let Some(cgroup) = &self.cgroup {
+            return cgroup.populated().unwrap_or(false);
+        }
+        // SAFETY: signal zero only checks whether the group has a member.
+        unsafe { libc::killpg(self.group, 0) == 0 }
+    }
+
+    /// After workerd is reaped: kills what it left running and answers its
+    /// stderr tail. Both waits share one deadline.
+    async fn finish_tree(&mut self) -> Vec<u8> {
+        self.kill_tree();
+        let deadline = tokio::time::Instant::now() + TREE_TIMEOUT;
+        while self.tree_alive() {
+            if tokio::time::Instant::now() >= deadline {
+                eprintln!(
+                    "organismd: processes a workerd Instance started are still exiting after SIGKILL"
+                );
+                break;
+            }
+            tokio::time::sleep(TREE_POLL).await;
+        }
+        match self.output.take() {
+            Some(output) => output.collect(deadline).await,
+            None => Vec::new(),
+        }
     }
 
     /// Abort an unready Instance while preserving its startup diagnostics.
@@ -515,17 +616,18 @@ impl Instance {
     }
 
     async fn failure(&mut self, status: ExitStatus) -> anyhow::Error {
-        let stderr = std::mem::replace(&mut self.stderr_task, tokio::spawn(async { Vec::new() }))
-            .await
-            .unwrap_or_default();
-        anyhow::anyhow!(
-            "workerd exited with {status}: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        )
+        exited(status, &self.finish_tree().await)
     }
 
+    /// Waits for workerd to exit on its own. The caller then calls
+    /// [`Instance::clean_up`].
     pub(crate) async fn wait(&mut self) -> anyhow::Result<ExitStatus> {
         self.child.wait().await.context("reap workerd")
+    }
+
+    /// Kills whatever an Instance that exited on its own left running.
+    pub(crate) async fn clean_up(&mut self) {
+        self.finish_tree().await;
     }
 
     pub async fn stop(mut self) -> anyhow::Result<ExitStatus> {
@@ -534,6 +636,7 @@ impl Instance {
 
     /// SIGTERM allows workerd's cluster handoff. Kill and reap immediately
     /// on a Bucket fence, or if workerd does not exit before the deadline.
+    /// Whatever workerd started is killed once it has exited.
     pub(crate) async fn stop_fenced(
         &mut self,
         fence: &CancellationToken,
@@ -541,41 +644,73 @@ impl Instance {
         if fence.is_cancelled() {
             return self.kill_for_supervision().await;
         }
-        let pid = self.child.id().context("workerd exited before stop")? as i32;
+        let Some(pid) = self.child.id() else {
+            return Err(self
+                .discard(anyhow::anyhow!("workerd exited before stop"))
+                .await);
+        };
+        let pid = pid as i32;
         // SAFETY: pid is the live child process id.
         if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
             let error = io::Error::last_os_error();
             return Err(self.discard(error.into()).await);
         }
-        let status = tokio::select! {
+        let (status, stderr) = tokio::select! {
             biased;
             _ = fence.cancelled() => return self.kill_for_supervision().await,
             status = tokio::time::timeout(STOP_TIMEOUT, self.child.wait()) => match status {
-                Ok(status) => status?,
-                Err(_) => {
-                    self.child.start_kill().context("kill workerd after drain deadline")?;
-                    self.child.wait().await.context("reap workerd after drain deadline")?
-                },
+                Ok(status) => (status?, self.finish_tree().await),
+                Err(_) => self
+                    .kill_and_reap()
+                    .await
+                    .context("kill workerd after drain deadline")?,
             }
         };
-        let _ = (&mut self.stdout_task).await;
-        let stderr = (&mut self.stderr_task).await.unwrap_or_default();
         if !status.success() {
-            bail!(
-                "workerd exited with {status}: {}",
-                String::from_utf8_lossy(&stderr).trim()
-            );
+            return Err(exited(status, &stderr));
         }
         Ok(status)
     }
 }
 
-/// Reads `output` to its end, so its writer never blocks, and returns the last
-/// [`STDERR_TAIL_BYTES`] of it.
-async fn drain_to_tail(mut output: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+impl Drop for Instance {
+    /// A launch that is abandoned part-way still leaves nothing running.
+    fn drop(&mut self) {
+        self.kill_tree();
+        if let Some(output) = &self.output {
+            output.cut.cancel();
+        }
+    }
+}
+
+fn exited(status: ExitStatus, stderr: &[u8]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "workerd exited with {status}: {}",
+        String::from_utf8_lossy(stderr).trim()
+    )
+}
+
+/// Reads `output` to its end, or until `cut`, so its writer never blocks.
+async fn discard_output(mut output: impl AsyncRead + Unpin, cut: CancellationToken) {
+    let mut sink = tokio::io::sink();
+    tokio::select! {
+        biased;
+        _ = cut.cancelled() => {}
+        _ = tokio::io::copy(&mut output, &mut sink) => {}
+    }
+}
+
+/// Like [`discard_output`], but returns the last [`STDERR_TAIL_BYTES`] read.
+async fn drain_to_tail(mut output: impl AsyncRead + Unpin, cut: CancellationToken) -> Vec<u8> {
     let mut tail = VecDeque::new();
     let mut chunk = [0; 8 * 1024];
-    while let Ok(read @ 1..) = output.read(&mut chunk).await {
+    loop {
+        let read = tokio::select! {
+            biased;
+            _ = cut.cancelled() => break,
+            read = output.read(&mut chunk) => read,
+        };
+        let Ok(read @ 1..) = read else { break };
         tail.extend(&chunk[..read]);
         tail.drain(..tail.len().saturating_sub(STDERR_TAIL_BYTES));
     }
@@ -640,7 +775,7 @@ mod tests {
             drop(writer);
         };
         let (tail, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(drain_to_tail(reader), write)
+            tokio::join!(drain_to_tail(reader, CancellationToken::new()), write)
         })
         .await
         .expect("the writer must not block");
@@ -664,21 +799,7 @@ mod tests {
             .unwrap();
         let pid = child.id().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let stdout_task = tokio::spawn(async move {
-            tokio::io::copy(
-                &mut tokio::io::BufReader::new(stdout),
-                &mut tokio::io::sink(),
-            )
-            .await
-            .ok();
-        });
         let stderr = child.stderr.take().unwrap();
-        let stderr_task = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            let mut stderr = stderr;
-            let _ = stderr.read_to_end(&mut bytes).await;
-            bytes
-        });
         let (control, _peer) = control_stream_pair().unwrap();
         let candidate = Instance {
             child,
@@ -686,8 +807,9 @@ mod tests {
             control,
             events: Vec::new(),
             expected_sockets: [String::new(), String::new()],
-            stderr_task,
-            stdout_task,
+            output: Some(Output::drain(stdout, stderr, false)),
+            group: pid as libc::pid_t,
+            tree_killed: false,
             cgroup: None,
             credentials: CredentialsFile::at(PathBuf::new()),
         };

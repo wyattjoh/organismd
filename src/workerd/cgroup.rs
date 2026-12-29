@@ -179,6 +179,21 @@ impl InstanceCgroup {
         Ok(oom_kill_count(&self.path.join("memory.events"))? > self.oom_kill_before)
     }
 
+    /// SIGKILLs every process in the cgroup and its descendants, whatever
+    /// process group or session it moved to. A concurrent fork can't escape.
+    pub fn kill(&self) -> anyhow::Result<()> {
+        let path = self.path.join("cgroup.kill");
+        fs::write(&path, "1").with_context(|| format!("write {}", path.display()))
+    }
+
+    /// Whether the cgroup or a descendant still holds a live process.
+    pub fn populated(&self) -> anyhow::Result<bool> {
+        let path = self.path.join("cgroup.events");
+        let events =
+            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        Ok(events.lines().any(|line| line == "populated 1"))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

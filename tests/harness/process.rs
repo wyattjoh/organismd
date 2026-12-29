@@ -71,6 +71,23 @@ pub fn process_no_new_privs(pid: u32) -> Option<bool> {
     }
 }
 
+/// The cgroup v2 directory the process runs in, which only Linux has.
+pub fn process_cgroup(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let membership = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let path = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))?;
+        Some(std::path::Path::new("/sys/fs/cgroup").join(path))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The most memory the process has held at once since it started, in bytes.
 pub fn process_peak_memory(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
