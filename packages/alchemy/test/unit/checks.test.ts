@@ -30,6 +30,16 @@ type Declared = { Type: string; id: string; Props: Record<string, unknown> };
 
 const resource = ({ Type, id, Props }: Declared) => ({ Type, FQN: id, LogicalId: id, Props });
 
+/**
+ * Every order of `items`.
+ */
+const permutationsOf = <T>(items: readonly T[]): T[][] =>
+  items.length === 0
+    ? [[]]
+    : items.flatMap((item, index) =>
+        permutationsOf(items.toSpliced(index, 1)).map((rest) => [item, ...rest]),
+      );
+
 // A value that waits on another resource's output, like `cache.namespaceId`
 // for a KV namespace the plan creates.
 const cache = resource({ Type: "Cloudflare.KV.Namespace", id: "Cache", Props: {} });
@@ -512,6 +522,205 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
           );
         }
       });
+    });
+
+    const kv = (id: string, title: unknown) =>
+      resource({ Type: "Cloudflare.KV.Namespace", id, Props: { title } });
+    const idOf = (namespace: object) =>
+      new Output.PropExpr(Output.of(namespace as any), "namespaceId");
+    const bindsKv = (namespace: object) => ({
+      sid: "Titles",
+      data: { bindings: [{ type: "kv_namespace", name: "TITLES", namespaceId: idOf(namespace) }] },
+    });
+
+    describe("a callee the root also reaches through a KV namespace", () => {
+      const a = named("A");
+      const titles = kv("Titles", nameOf(a));
+      for (const [how, service] of [
+        ["its name", "a"],
+        ["its workerId", workerIdOf(a)],
+      ] as const) {
+        for (const [what, workers, bindings] of [
+          ["the root binds", [named("Root")], { Root: [byName(service), bindsKv(titles)] }],
+          [
+            "the root reads in its props",
+            [named("Root", { tags: [idOf(titles)] })],
+            { Root: [byName(service)] },
+          ],
+          [
+            "a callee in between binds",
+            [named("Root"), named("Mid")],
+            { Root: [bindsTo(named("Mid"))], Mid: [byName(service), bindsKv(titles)] },
+          ],
+        ] as [string, ReturnType<typeof resource>[], Record<string, unknown[]>][]) {
+          test(`makes the root wait on it: bound by ${how}, a namespace ${what}`, () => {
+            const stack = declare([a, titles, ...workers], bindings);
+            const { bindings: rows, refusal } = awaitNamedCallees(stack);
+            expect(refusal).toBeUndefined();
+            expect(waits(rows)).toEqual({ Root: ["A"] });
+          });
+        }
+      }
+    });
+
+    test("refuses two roots whose waits would form a cycle, naming who waits on whom", () => {
+      const [api, web, other] = [named("Api"), named("Web"), named("Other")];
+      const greeter = named("Greeter", { tags: [nameOf(web)] });
+      const mid = named("Mid", { tags: [nameOf(api)] });
+      for (const [greeterName, midName] of [
+        ["greeter", "mid"],
+        [workerIdOf(greeter), workerIdOf(mid)],
+      ]) {
+        for (const workers of permutationsOf([api, web, other, greeter, mid])) {
+          const stack = declare(workers, {
+            Api: [byName(greeterName), bindsTo(other)],
+            Web: [byName(midName), bindsTo(other)],
+          });
+          const { bindings, refusal } = awaitNamedCallees(stack);
+          expect(bindings).toEqual({});
+          expect(refusal).toBe(
+            "Worker Web binds Worker Mid by its name (service binding NAMED), and Worker Mid waits on an output of Worker Api, which waits on Worker Greeter, which waits on Worker Web, so their App would be Committed before a change to Worker Mid; remove one of those dependencies",
+          );
+        }
+      }
+    });
+
+    // Every small stack of up to two roots (R, S), two callees (A, B) and a
+    // KV namespace (K), under every order of declaration.
+    describe("over generated stacks", () => {
+      type Form = "literal" | "workerId" | "workerName";
+      type Service = { from: string; to: string; form: Form };
+      /** A value one resource holds: `from` reads an output of `to`. */
+      type Read = { from: string; to: string; form: "workerId" | "workerName" | "namespaceId" };
+      type Shape = { services: Service[]; tags: Read[]; title?: string; binds?: string };
+      const service = (from: string, to: string, ...forms: Form[]): Service[][] =>
+        forms.map((form) => [{ from, to, form }]);
+      const read = (from: string, to: string, form: Read["form"] = "workerName"): Read[] => [
+        { from, to, form },
+      ];
+      const shapes: Shape[] = [];
+      for (const root of service("R", "A", "literal", "workerId", "workerName"))
+        for (const second of [[], ...service("S", "B", "literal", "workerId")])
+          for (const inner of [[], ...service("A", "B", "literal", "workerName")])
+            for (const back of [[], ...service("B", "A", "workerId")])
+              for (const aTags of [[], read("A", "R"), read("A", "S"), read("A", "R", "workerId")])
+                for (const bTags of [
+                  [],
+                  read("B", "R"),
+                  read("B", "S"),
+                  read("B", "K", "namespaceId"),
+                ])
+                  for (const between of [
+                    {},
+                    { title: "A", binds: "B" },
+                    { title: "A", tags: read("R", "K", "namespaceId") },
+                    { title: "R" },
+                  ] as { title?: string; binds?: string; tags?: Read[] }[]) {
+                    const services = [...root, ...second, ...inner, ...back];
+                    const tags = [...aTags, ...bTags, ...(between.tags ?? [])];
+                    const has = (id: string) =>
+                      id === "K"
+                        ? between.title !== undefined
+                        : id === "R" || services.some(({ from, to }) => from === id || to === id);
+                    const ends = [...services, ...tags].flatMap(({ from, to }) => [from, to]);
+                    if ([...ends, between.binds ?? "R"].every(has)) {
+                      shapes.push({ services, tags, title: between.title, binds: between.binds });
+                    }
+                  }
+
+      const idsOf = ({ services, title }: Shape) => [
+        ...new Set(services.flatMap(({ from, to }) => [from, to])),
+        ...(title === undefined ? [] : ["K"]),
+      ];
+      const reachedFrom = (edges: { from: string; to: string }[], from: string) => {
+        const seen = new Set<string>();
+        const next = [from];
+        for (const id of next) {
+          for (const edge of edges) {
+            if (edge.from === id && !seen.has(edge.to)) {
+              seen.add(edge.to);
+              next.push(edge.to);
+            }
+          }
+        }
+        return seen;
+      };
+
+      const build = (shape: Shape, order: string[]) => {
+        // Outputs read their resource's type and FQN, so the props that hold
+        // them are filled in once every resource exists.
+        const byId = Object.fromEntries(
+          order.map((id) => [id, id === "K" ? kv(id, undefined) : named(id, { tags: [] })]),
+        ) as Record<string, { FQN: string; Props: Record<string, any> }>;
+        const output = (id: string, form: string) =>
+          new Output.PropExpr(Output.of(byId[id] as any), form as never);
+        for (const { from, to, form } of shape.tags) byId[from]!.Props.tags.push(output(to, form));
+        if (shape.title !== undefined) byId.K!.Props.title = output(shape.title, "workerName");
+        const bindings: Record<string, unknown[]> = {};
+        for (const { from, to, form } of shape.services) {
+          (bindings[from] ??= []).push({
+            sid: to,
+            data: {
+              bindings: [
+                {
+                  type: "service",
+                  name: to,
+                  service: form === "literal" ? to.toLowerCase() : output(to, form),
+                },
+              ],
+            },
+          });
+        }
+        if (shape.binds !== undefined) (bindings[shape.binds] ??= []).push(bindsKv(byId.K!));
+        return declare(order.map((id) => byId[id]) as never, bindings);
+      };
+
+      test("gives every root a wait on every Worker it reaches, without a cycle, or refuses", () => {
+        const wrong = new Map<string, Shape>();
+        let refused = 0;
+        for (const shape of shapes) {
+          const { services, tags, title, binds } = shape;
+          const roots = ["R", "S"].filter((id) => services.some(({ from }) => from === id));
+          // What a change reaches: a Worker's id stays the same, as does the
+          // id of a namespace.
+          const waitsOn = [...services, ...tags].filter(({ form }) => form === "workerName");
+          // A literal is no reference: Alchemy doesn't see it.
+          const refers = [
+            ...services.filter(({ form }) => form !== "literal"),
+            ...tags,
+            ...(title === undefined ? [] : [{ from: "K", to: title }]),
+            ...(binds === undefined ? [] : [{ from: binds, to: "K" }]),
+          ];
+          const closes = (edges: { from: string; to: string }[]) =>
+            roots.some((root) => reachedFrom(edges, root).has(root));
+          const needed = roots.flatMap((from) =>
+            [...reachedFrom(services, from)]
+              .filter((to) => !reachedFrom(waitsOn, from).has(to))
+              .map((to) => ({ from, to })),
+          );
+          for (const order of permutationsOf(idsOf(shape))) {
+            const { bindings, refusal } = awaitNamedCallees(build(shape, order));
+            const added = Object.entries(waits(bindings as never)).flatMap(([from, on]) =>
+              on.map((to) => ({ from, to })),
+            );
+            const report = (what: string) => wrong.set(what, wrong.get(what) ?? shape);
+            // A stack whose own references form a cycle is Alchemy's to judge.
+            if (!closes(refers) && closes([...refers, ...added])) report("a cycle of waits");
+            if (refusal === undefined) {
+              for (const root of roots) {
+                const awaited = reachedFrom([...waitsOn, ...added], root);
+                if (![...reachedFrom(services, root)].every((id) => awaited.has(id)))
+                  report("a root that doesn't wait");
+              }
+            } else {
+              refused += 1;
+              if (!closes([...refers, ...needed])) report("a needless refusal");
+            }
+          }
+        }
+        expect(Object.fromEntries(wrong)).toEqual({});
+        expect(refused).toBeGreaterThan(0);
+      }, 120_000);
     });
 
     test("refuses a callee that waits on the root binding it by name", () => {

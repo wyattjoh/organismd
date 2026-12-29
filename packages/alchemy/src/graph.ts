@@ -174,6 +174,21 @@ const awaitedBy = (value: unknown, seen: WeakSet<object> = new WeakSet()): strin
 };
 
 /**
+ * The shortest path in `graph` from `from` to `to`, both included, or
+ * `undefined` when there is none.
+ */
+const pathIn = (graph: ReadonlyMap<string, string[]>, from: string, to: string) => {
+  const paths = new Map([[from, [from]]]);
+  for (const [fqn, path] of paths) {
+    if (fqn === to) return path;
+    for (const next of graph.get(fqn) ?? []) {
+      if (!paths.has(next)) paths.set(next, [...path, next]);
+    }
+  }
+  return undefined;
+};
+
+/**
  * Makes each root wait on the Workers it reaches by name alone: through a
  * literal, or any expression that doesn't wait on the callee, such as its
  * `workerId`. Alchemy deploys a Worker before the ones whose bindings hold
@@ -182,20 +197,24 @@ const awaitedBy = (value: unknown, seen: WeakSet<object> = new WeakSet()): strin
  * or not at all. Each root therefore waits, through {@link AWAITS_DATA}, on
  * every Worker it reaches but doesn't wait on yet. The Workers between them
  * need no order of their own, so callees may name each other. A callee that
- * itself waits on the root is refused.
+ * itself waits on the root, through whatever lies between them, is refused:
+ * the waits this gives the roots count too, since two roots' waits could
+ * otherwise form a cycle, which Alchemy never finishes planning.
  *
  * @param stack - The stack's declared resources, which stay as they are.
  * @returns `bindings`, the new binding rows of each root that has one, by
- *   FQN, and `refusal`, why a root would still Commit before a Worker it
- *   reaches, or `undefined`.
+ *   FQN, none when the stack is refused, and `refusal`, why a root would
+ *   still Commit before a Worker it reaches, or `undefined`.
  */
 export const awaitNamedCallees = (stack: Declared) => {
-  // What each resource and Action waits on when it changes, which decides
-  // what a Commit misses.
+  // What each Worker waits on when it changes, which decides what a Commit
+  // misses. It has no entry for any other resource: one keeps outputs of its
+  // own, such as its id, when the Worker it reads changes, so who reads those
+  // doesn't wait on that Worker.
   const awaits = new Map<string, string[]>();
-  // What each refers to, which decides the waits that would close a cycle. A
-  // service binding by name is left out: it leads on to a Worker checked on
-  // its own.
+  // What each resource and Action refers to, which decides the waits that
+  // would close a cycle. A service binding by name is left out: it leads on to
+  // a Worker checked on its own.
   const refersTo = new Map<string, string[]>();
   for (const resource of Object.values(stack.resources)) {
     const rows = (stack.bindings[resource.FQN] ?? []) as BindingRow[];
@@ -206,29 +225,27 @@ export const awaitNamedCallees = (stack: Declared) => {
         : { ...item, service: undefined };
     });
     const data = rows.map((row) => ({ ...row.data, bindings: undefined }));
-    awaits.set(resource.FQN, awaitedBy([resource.Props, rows]));
+    if (resource.Type === Cloudflare.Worker.Type) {
+      awaits.set(resource.FQN, awaitedBy([resource.Props, rows]));
+    }
     refersTo.set(resource.FQN, Object.keys(Output.upstreamAny([resource.Props, data, items])));
   }
   for (const action of Object.values(stack.actions ?? {})) {
-    const inputs = [action.Input, action.Captures];
-    awaits.set(action.FQN, awaitedBy(inputs));
-    refersTo.set(action.FQN, Object.keys(Output.upstreamAny(inputs)));
+    refersTo.set(action.FQN, Object.keys(Output.upstreamAny([action.Input, action.Captures])));
   }
-  const reaches = (graph: ReadonlyMap<string, string[]>, from: string, to: string) => {
-    const seen = new Set([from]);
-    for (const fqn of seen) {
-      graph.get(fqn)?.forEach((dependency) => seen.add(dependency));
-    }
-    return seen.has(to);
-  };
   const nameOf = (fqn: string) => stack.resources[fqn]?.LogicalId ?? fqn;
+  const labelOf = (fqn: string) => {
+    if (stack.resources[fqn] === undefined) return `Action ${fqn}`;
+    const isWorker = stack.resources[fqn].Type === Cloudflare.Worker.Type;
+    return `${isWorker ? "Worker" : "resource"} ${nameOf(fqn)}`;
+  };
   const bindings: Record<string, BindingRow[]> = {};
   const refusals: string[] = [];
   for (const { deploys, roots } of componentsOf(stack)) {
     for (const root of deploys ? roots : []) {
       const reached = reachedWorkersOf(stack, root);
-      const early = reached.filter((fqn) => !reaches(awaits, root, fqn));
-      const late = early.filter((fqn) => reaches(refersTo, fqn, root));
+      const early = reached.filter((fqn) => pathIn(awaits, root, fqn) === undefined);
+      const late = early.filter((fqn) => pathIn(refersTo, fqn, root) !== undefined);
       const awaited = early.filter((fqn) => !late.includes(fqn));
       const rows = (stack.bindings[root] ?? []) as BindingRow[];
       const last = rows.at(-1);
@@ -244,6 +261,10 @@ export const awaitNamedCallees = (stack: Declared) => {
           ...rows.slice(0, -1),
           { ...last, data: { ...last.data, [AWAITS_DATA]: wait } },
         ];
+        // The next roots are checked against this wait too.
+        for (const graph of [awaits, refersTo]) {
+          graph.set(root, [...(graph.get(root) ?? []), ...awaited]);
+        }
       }
       const edge = reached
         .filter((fqn) => !late.includes(fqn))
@@ -251,13 +272,18 @@ export const awaitNamedCallees = (stack: Declared) => {
         .find(({ callee }) => late.includes(callee));
       if (edge !== undefined) {
         const [caller, callee] = [nameOf(edge.caller), nameOf(edge.callee)];
+        const waitedOn = (pathIn(refersTo, edge.callee, root) ?? []).slice(1).map(labelOf);
+        const remedy = waitedOn.length > 1 ? "one of those dependencies" : "that dependency";
         refusals.push(
-          `Worker ${caller} binds Worker ${callee} by its name (service binding ${edge.name}), and Worker ${callee} waits on an output of Worker ${nameOf(root)}, so their App would be Committed before a change to Worker ${callee}; remove that dependency`,
+          `Worker ${caller} binds Worker ${callee} by its name (service binding ${edge.name}), and Worker ${callee} waits on an output of ${waitedOn.join(", which waits on ")}, so their App would be Committed before a change to Worker ${callee}; remove ${remedy}`,
         );
       }
     }
   }
-  return { bindings, refusal: refusals.at(0) };
+  // A refused stack gets no waits: they could form a cycle with what it
+  // declares, and planning would never reach the refusal.
+  const refusal = refusals.at(0);
+  return { bindings: refusal === undefined ? bindings : {}, refusal };
 };
 
 /**

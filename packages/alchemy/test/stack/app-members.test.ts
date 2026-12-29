@@ -375,6 +375,125 @@ for (const [how, serviceTo, roots] of [
     );
   });
 
+describe("a callee a resource between it and its root reads", () => {
+  const pinned = unique("greeter");
+  const bind = (caller: string, name: string, service: string) =>
+    `yield* ${caller}.bind("${name}", { bindings: [{ type: "service", name: "${name}", service: ${service} }] });`;
+  const bindTitles = (caller: string) =>
+    `yield* ${caller}.bind("Titles", { bindings: [{ type: "kv_namespace", name: "TITLES", namespaceId: titles.namespaceId }] });`;
+  // The namespace waits on Greeter's name, but its id stays the same when
+  // Greeter changes, so who reads the id doesn't wait on Greeter.
+  const source = (secret: string, rootProps: string, bindings: string) =>
+    program(`const greeter = yield* Cloudflare.Worker("Greeter", {
+      name: "${pinned}",
+      main: "./greeter.js",
+      compatibility,
+      env: { TOKEN: Redacted.make("${secret}") },
+    });
+    const titles = yield* Cloudflare.KV.Namespace("Titles", { title: greeter.workerName });
+    const root = yield* Cloudflare.Worker("Api", { main: "./api.js", compatibility, ${rootProps} });
+    ${bindings}`);
+  const mid = 'const mid = yield* Cloudflare.Worker("Mid", { main: "./mid.js", compatibility });';
+  const forms: [string, string][] = [
+    ["", `${bind("root", "GREETER", "greeter.workerId")}\n${bindTitles("root")}`],
+    ["", `${bind("root", "GREETER", `"${pinned}"`)}\n${bindTitles("root")}`],
+    ["tags: [titles.namespaceId],", bind("root", "GREETER", "greeter.workerId")],
+    [
+      "",
+      [
+        mid,
+        bind("mid", "GREETER", "greeter.workerId"),
+        bindTitles("mid"),
+        bind("root", "GREETER", "mid.workerName"),
+      ].join("\n"),
+    ],
+  ];
+  const shop = stack({
+    "alchemy.run.ts": source("first-secret", ...forms[0]!),
+    "api.js": caller("api"),
+    "mid.js": caller("mid"),
+    "greeter.js": "export default { fetch(request, env) { return new Response(env.TOKEN); } };",
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "serves its rotated secret in the same deploy",
+    async () => {
+      for (const [index, form] of forms.entries()) {
+        shop.write("alchemy.run.ts", source(`first-secret-${index}`, ...form));
+        expectSuccess("alchemy deploy", await shop.deploy());
+        shop.write("alchemy.run.ts", source(`rotated-secret-${index}`, ...form));
+        const { run, commits } = await deployCounting(shop);
+        expectSuccess("alchemy deploy", run);
+        expect(commits).toBe(1);
+        const { app } = (await attributes(shop.stage, "Api")).organism;
+        expect((await fetchHost(app, "elsewhere.example")).body).toEndWith(
+          `: rotated-secret-${index}`,
+        );
+        await expectSettled(shop);
+      }
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
+describe("two roots each binding by name a callee that waits on the other", () => {
+  const [greeter, mid] = [unique("greeter"), unique("mid")];
+  const declarations = {
+    web: 'const web = yield* Cloudflare.Worker("Web", { main: "./web.js", compatibility });',
+    api: 'const api = yield* Cloudflare.Worker("Api", { main: "./api.js", compatibility });',
+    greeter: `const greeter = yield* Cloudflare.Worker("Greeter", { name: "${greeter}", main: "./other.js", compatibility, tags: crossed ? [web.workerName] : [] });`,
+    mid: `const mid = yield* Cloudflare.Worker("Mid", { name: "${mid}", main: "./other.js", compatibility, tags: crossed ? [api.workerName] : [] });`,
+  };
+  const bind = (root: string, service: string) =>
+    `yield* ${root}.bind("Greeter", { bindings: [
+      { type: "service", name: "GREETER", service: ${service} },
+      { type: "service", name: "OTHER", service: other.workerName },
+    ] });`;
+  const source = (
+    order: (keyof typeof declarations)[],
+    { Api, Web }: { Api: string; Web: string },
+    crossed = true,
+  ) =>
+    program(`const crossed = ${crossed};
+    const other = yield* Cloudflare.Worker("Other", { main: "./other.js", compatibility });
+    ${order.map((id) => declarations[id]).join("\n    ")}
+    ${bind("api", Api)}
+    ${bind("web", Web)}`);
+  const literals = { Api: `"${greeter}"`, Web: `"${mid}"` };
+  const shop = stack({
+    "alchemy.run.ts": source(["web", "api", "greeter", "mid"], literals, false),
+    "api.js": caller("api"),
+    "web.js": caller("web"),
+    "other.js": greeterSource("hello"),
+  });
+  afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+  test(
+    "is refused in planning, whichever is declared first, naming who waits on whom",
+    async () => {
+      expectSuccess("alchemy deploy", await shop.deploy());
+      for (const order of [
+        ["web", "api", "greeter", "mid"],
+        ["api", "mid", "web", "greeter"],
+      ] as const) {
+        for (const services of [literals, { Api: "greeter.workerId", Web: "mid.workerId" }]) {
+          shop.write("alchemy.run.ts", source([...order], services));
+          // Waits that form a cycle would leave it planning for good.
+          const deploy = shop.startDeploy();
+          const hung = setTimeout(deploy.kill, 60_000);
+          const { exitCode, output } = await deploy.done.finally(() => clearTimeout(hung));
+          expect(exitCode).not.toBe(0);
+          expect(output).toContain(
+            "Worker Web binds Worker Mid by its name (service binding GREETER), and Worker Mid waits on an output of Worker Api, which waits on Worker Greeter, which waits on Worker Web",
+          );
+        }
+      }
+    },
+    DEPLOY_TIMEOUT,
+  );
+});
+
 for (const [how, serviceOf] of [
   ["its pinned name", (pinned: string) => `"${pinned}"`],
   ["its mapped workerId", () => "Output.map(greeter.workerId, (id) => id)"],
