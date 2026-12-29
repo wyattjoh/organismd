@@ -1,0 +1,196 @@
+name: test
+
+# The GitHub copy of .forgejo/workflows/test.yml. Forgejo reads only
+# .forgejo/workflows while that directory exists; the server_url guards keep
+# these jobs off it if it is ever removed. It uses no secrets, so pull requests
+# from forks run the same jobs.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Always run, including Nix-only pull requests. Do not enter devenv: this
+  # distribution lane has only the flake's public locked nixpkgs input. It runs
+  # without the Nix build sandbox, so it is not native sandbox evidence; see
+  # docs/nix.md.
+  nix-package:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Nix
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /nix
+          sudo chown "$(id -u):$(id -g)" /nix
+          curl -sSfL https://releases.nixos.org/nix/nix-2.34.8/install | sh -s -- --no-daemon --yes
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+      - name: Check clean distribution source
+        env:
+          NIX_CONFIG: |
+            experimental-features = nix-command flakes
+            build-users-group =
+            sandbox = false
+        run: |
+          set -euo pipefail
+          echo "Distribution checks: ephemeral runner VM; Nix sandbox disabled."
+          # No .git, reference submodules, private development inputs, or JS.
+          source=$(mktemp -d)
+          trap 'rm -rf "$source"' EXIT
+          git archive HEAD Cargo.toml Cargo.lock build.rs src nix flake.nix flake.lock | tar -x -C "$source"
+          timeout 80m nix flake check "path:$source" --system x86_64-linux --print-build-logs
+
+  # The same six shards as on Forgejo; .forgejo/scripts/test-shard.sh assigns
+  # the test files and changed-scope.sh narrows a pull request's run.
+  test:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [rust-1, rust-2, rust-3, stacks-1, stacks-2, stacks-3]
+    env:
+      # The repository's caches share 10 GB: six of these and one Nix store.
+      SCCACHE_CACHE_SIZE: 800M
+      # Smaller links and target/ on a small runner; backtraces keep lines.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The scope diffs the pull request against its base, so it needs history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eo pipefail
+          decision=$(mktemp)
+          bash .forgejo/scripts/changed-scope.sh ${{ matrix.shard }} > "$decision"
+          cat "$decision"
+          cat "$decision" >> "$GITHUB_OUTPUT"
+
+      # /nix, target/ and SeaweedFS need more than a hosted runner leaves free.
+      - name: Free disk space
+        if: ${{ steps.scope.outputs.run != 'false' }}
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # devenv-agents is public, so no token is passed.
+      - uses: ./.forgejo/actions/devenv
+        if: ${{ steps.scope.outputs.run != 'false' }}
+
+      # devenv points CARGO_HOME and BUN_INSTALL into .devenv/state. Only main
+      # saves caches, so pull requests do not evict them.
+      - uses: actions/cache/restore@v6
+        id: cargo
+        if: ${{ steps.scope.outputs.run != 'false' }}
+        with:
+          path: |
+            .devenv/state/cargo/registry
+            .devenv/state/cargo/git
+            ~/.cache/organismctl/sccache
+          key: cargo-${{ runner.os }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'devenv.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ matrix.shard }}-
+
+      - uses: actions/cache/restore@v6
+        id: bun
+        if: ${{ steps.scope.outputs.run != 'false' }}
+        with:
+          path: .devenv/state/bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('packages/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      # Hosted kernels are below Landlock ABI 9 (Linux 7.1), so the daemons run
+      # with sandbox.mode none and the sandbox tests skip.
+      - name: Report the Landlock ABI
+        if: ${{ steps.scope.outputs.run != 'false' }}
+        run: |
+          uname -r
+          # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
+          perl -e 'my $abi = syscall(444, 0, 0, 1);
+            my $line = $abi < 0 ? "unavailable ($!); tests run with sandbox.mode none"
+              : $abi < 9 ? "ABI $abi, below 9; tests run with sandbox.mode none"
+              : "ABI $abi; tests run sandboxed";
+            print STDOUT "Landlock: $line\n";'
+
+      - name: Test ${{ matrix.shard }}
+        if: ${{ steps.scope.outputs.run != 'false' }}
+        env:
+          # A budget the daemon divides between Apps, not an allocation, so it
+          # may exceed the runner's memory; see integration-tests.md.
+          ORGANISM_TEST_MEMORY_MB: "16384"
+          # Avoid competing daemons within a job.
+          RUST_TEST_THREADS: "1"
+          ORGANISM_REQUIRE_SANDBOX: ${{ vars.ORGANISM_REQUIRE_SANDBOX }}
+          ORGANISM_SCOPE_NARROWED: ${{ steps.scope.outputs.narrowed }}
+          ORGANISM_SCOPE_RUST_TESTS: ${{ steps.scope.outputs.rust_tests }}
+          ORGANISM_SCOPE_STACK_FILES: ${{ steps.scope.outputs.stack_files }}
+          ORGANISM_SCOPE_CHECKS_ONLY: ${{ steps.scope.outputs.checks_only == 'true' && '1' || '0' }}
+        run: |
+          # Build the shell first: on a cold store that alone outlasts the
+          # timeout on starting SeaweedFS.
+          devenv shell -- true
+          timeout 2m devenv up -d
+          trap 'timeout 2m devenv down || echo "SeaweedFS cleanup failed" >&2' EXIT
+          devenv shell -- bash .forgejo/scripts/test-shard.sh ${{ matrix.shard }}
+
+      - name: Save Cargo cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.scope.outputs.run != 'false' && steps.cargo.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .devenv/state/cargo/registry
+            .devenv/state/cargo/git
+            ~/.cache/organismctl/sccache
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+      - name: Save Bun cache
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'stacks-1' && steps.scope.outputs.run != 'false' && steps.bun.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: .devenv/state/bun/install/cache
+          key: ${{ steps.bun.outputs.cache-primary-key }}
+
+      - name: Save Nix store
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'stacks-1' && env.NIX_STORE_CACHE_HIT != 'true' && steps.scope.outputs.run != 'false' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /nix
+            ~/.nix-profile
+            ~/.local/state/nix
+          key: ${{ env.NIX_STORE_CACHE_KEY }}
+
+  # One stable check for branch protection. It runs even when a job it needs
+  # failed, since GitHub counts a skipped required check as passing.
+  ci-complete:
+    if: always() && github.server_url == 'https://github.com'
+    needs: [test, nix-package]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every job
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          for result in $RESULTS; do
+            test "$result" = success
+          done

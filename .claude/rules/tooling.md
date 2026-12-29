@@ -3,6 +3,7 @@ paths:
   - "flake.nix"
   - "flake.lock"
   - ".forgejo/workflows/test.yml"
+  - ".github/workflows/**"
   - "devenv.nix"
   - "devenv.yaml"
   - "Cargo.toml"
@@ -16,6 +17,8 @@ Keep the explicit stable Rust version in `devenv.nix`, its `rust-overlay` input 
 Keep distribution exports thin: `pkgs.callPackage ./nix/package.nix { }` owns the relocatable Rust build, and both it and devenv reuse `nix/workerd.nix`. Derive daemon runtime version defaults from the selected runtime package's `version`. Keep private development inputs and JavaScript out of the production closure. Update the source filter and consumer archive allowlists/cleanliness guards together when adding build inputs or unit-test fixtures.
 
 CI installs devenv from the nixpkgs in `flake.lock` (`.forgejo/actions/devenv/action.yml`), never from the unpinned registry `nixpkgs`. When updating `flake.lock`, check that its devenv for x86_64-linux is in cache.nixos.org.
+
+`.github/workflows/` mirrors `.forgejo/workflows/` for GitHub-hosted runners and reuses `.forgejo/actions/devenv` and `.forgejo/scripts/`; change both forges' workflows together. Forgejo reads only the first of `.forgejo/workflows`, `.gitea/workflows` and `.github/workflows` that exists. Renovate runs only on Forgejo. `.github/scripts/` holds the npm publication script; `docs/ci.md` documents the GitHub workflows and their switches.
 
 Run `nix flake check --option sandbox true` on native x86_64-linux capacity for strict package acceptance. The approved execution split keeps the always-running `nix-package` CI job inside existing rootless Podman isolation with Nix explicitly `sandbox = false`; its clean-archive checks are not native sandbox evidence. Require separate strict native Strix checks of the exact committed source for this implementation, and record both boundaries honestly. Keep runner privileges and host daemon sockets unchanged. See `docs/nix.md` for consumption, source provenance and acceptance requirements; evaluation alone is not build evidence.
 

@@ -68,7 +68,7 @@ package_json_scope() {
 # first matching rule wins.
 classify() {
   case "$1" in
-    src/* | Cargo.toml | Cargo.lock | build.rs | tests/harness/* | tests/fixtures/* | tests/*/* | nix/* | devenv.nix | devenv.yaml | devenv.lock | .forgejo/* | packages/bun.lock | packages/package.json | packages/bunfig.toml | rust-toolchain* | .cargo/*)
+    src/* | Cargo.toml | Cargo.lock | build.rs | tests/harness/* | tests/fixtures/* | tests/*/* | nix/* | devenv.nix | devenv.yaml | devenv.lock | .forgejo/* | .github/workflows/* | .github/actions/* | packages/bun.lock | packages/package.json | packages/bunfig.toml | rust-toolchain* | .cargo/*)
       echo full ;;
     # The release-please changelog joins its trio as checks-only.
     packages/alchemy/CHANGELOG.md) echo checks ;;
@@ -81,6 +81,8 @@ classify() {
     packages/console/*) echo console ;;
     # website.yml checks and deploys the website.
     website/*) echo checks ;;
+    # The rest of .github configures GitHub, not a test.
+    .github/*) echo checks ;;
     *.md | docs/* | .claude/* | skills/* | LICENSE | .gitignore | .editorconfig | lefthook.yml | .release-please-manifest.json | release-please-config.json)
       echo checks ;;
     *) echo full ;;

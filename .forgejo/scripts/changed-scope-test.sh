@@ -99,6 +99,12 @@ check release-please-dependency pull_request "$release_please" "$dependency_diff
 check unknown-path pull_request 'Makefile' '' \
   "$full" "$full" "$full" "$full" "$full" "$full"
 
+check github-workflow pull_request '.github/workflows/test.yml' '' \
+  "$full" "$full" "$full" "$full" "$full" "$full"
+
+check github-config pull_request '.github/dependabot.yml' '' \
+  "$skip" "$skip" "$skip" "$checks_only" "$skip" "$skip"
+
 check empty-list pull_request '' '' \
   "$full" "$full" "$full" "$full" "$full" "$full"
 
