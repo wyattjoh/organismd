@@ -1,8 +1,6 @@
 # Durable Objects
 
-Durable Objects work on Organism with SQLite storage, alarms, RPC and WebSockets. workerd runs them. Organism gives each app its own storage area, keeps every class's permanent identity, and checks renames and moves before they happen.
-
-A Durable Object is a class instance with a unique name or ID and its own private storage. Requests for one ID all reach the same live object.
+Durable Objects work on Organism with SQLite storage, alarms, RPC and WebSockets. All objects of an app run in its one process, and share its thread and memory limit.
 
 ## Declare a class
 
@@ -33,42 +31,36 @@ export default {
 };
 ```
 
-Every class uses SQLite storage, so `ctx.storage.sql` and the key-value methods are both available. You do not write migrations for new classes. A `storage` choice on the binding has no effect and produces a warning.
+Every class uses SQLite storage, so `ctx.storage.sql` and the key-value methods are both available. New classes need no migrations.
 
-## Where objects run
+## Storage
 
-An app has one workerd process, so all its objects run there. There is no choice of region, and objects do not spread over machines. During a deploy, two processes overlap briefly. workerd records one owner for each object in the bucket and sends requests to that owner.
+A write is acknowledged only after the bucket has it, so acknowledged writes [survive the loss of the host](/docs/guarantees). Write speed therefore depends on the bucket, and one on the same network is much faster than a remote one.
 
-An idle object leaves memory after about ten seconds. The next request creates it again, so keep important state in storage and not only in class fields. All objects in an app share its thread and memory limit.
+An idle object leaves memory after about ten seconds. Keep important state in storage, not only in class fields.
 
-## Storage and durability
-
-workerd keeps a working SQLite file on the host's disk and sends every committed change to the app's area of the bucket. A write is acknowledged only after the bucket has it. This has two effects:
-
-- Losing the host does not lose acknowledged writes, provided the bucket survives.
-- Write speed depends on the bucket. An object store on the same network gives much lower latency than a remote one.
-
-Deleting the app deletes its objects. See [State and recovery](/docs/state-and-recovery) for backups and moving hosts.
+Deleting the app deletes its objects.
 
 ## Deploys and crashes
 
-On a deploy, the old process hands its objects to the new one. A `fetch()` that arrives during the handover is forwarded to the new owner. An RPC call can fail once with a retryable error, so retry it when that is safe. Requests already running in an object have about one second to finish, and are then cancelled. They may have done part of their work, so make important operations safe to repeat.
+On a deploy, the old process hands its objects to the new one:
 
-After a crash there is no handover. The new process must wait for the old owner's claim to expire, which takes up to 20 seconds. The app can answer other requests during that time while requests to objects that were in use fail or wait.
+- An RPC call can fail once with a retryable error. Retry it when that is safe.
+- A request already running in an object has about one second to finish, and is then cancelled. It may have done part of its work, so make important operations safe to repeat.
+
+After a crash there is no handover. Requests to objects that were in use can fail or wait for up to 20 seconds.
 
 ## Alarms
 
-An alarm wakes an object at a chosen time, even if it is not in memory. The alarm is stored with the object and is also indexed in the bucket, so another process can find it after a restart.
+Alarms run at least once and survive restarts, so write handlers that can safely run twice. If a handler throws, workerd retries it up to six times, with a growing delay that starts at two seconds. An alarm that falls due while Organism is stopped runs after it starts again.
 
-Alarms run at least once. If the handler throws, workerd retries with a growing delay that starts at two seconds, for up to six retries. An alarm that falls due while Organism is stopped runs after it starts again. After a crash, expect a delay of roughly the 20-second claim period. Write handlers so that running twice is harmless.
-
-Alarms are workerd's own feature. Organism's test suite does not yet exercise a user-defined alarm directly, though queues, cron triggers and workflows all depend on them.
+Organism's test suite does not yet exercise a user-defined alarm directly, though queues, cron triggers and workflows all depend on them.
 
 ## WebSockets
 
-An ordinary worker or an object can accept WebSockets. workerd also implements the hibernation API (`ctx.acceptWebSocket()`), which lets an object leave memory while its clients stay connected.
+Workers and objects can accept WebSockets. workerd also implements the hibernation API (`ctx.acceptWebSocket()`), but Organism's tests do not cover it.
 
-Hibernation does not carry a connection to another process. **Every deploy of the app closes its WebSockets**, including a deploy that changes only another worker in the same app. A restart does the same. Clients must reconnect and restore their session from storage. Organism's tests cover a WebSocket on an ordinary worker, but not hibernation.
+**Every deploy or restart of the app closes its WebSockets**, even if the deploy changes only another worker in the same app. Hibernation does not prevent this. Clients must reconnect and restore their session from storage.
 
 ## Rename a class
 
@@ -78,13 +70,13 @@ Change the class name in code, and tell the stack the old name:
 env: { TALLY: Cloudflare.DurableObject("Tally", { renamedFrom: "Counter" }) },
 ```
 
-IDs and stored data stay the same. If you keep the binding name and change only `className`, Organism recognises the rename without `renamedFrom`:
+IDs and stored data stay the same. If you keep the binding name and change only `className`, you do not need `renamedFrom`:
 
 ```ts
 env: { COUNTER: Cloudflare.DurableObject("Counter", { className: "Tally" }) },
 ```
 
-You can leave the declaration in place after the deploy. Do not remove it and later add it back: the second attempt is refused because the old class no longer exists.
+You can leave `renamedFrom` in place after the deploy. If you remove it and later add it back, the deploy is refused.
 
 ## Move a class to another worker
 
@@ -93,12 +85,10 @@ Declare the class on its new host, name the old host, and remove the class from 
 ```ts
 const old = yield* Cloudflare.Worker("OldHost", {
   main: "./src/old.ts", // no longer exports or binds Counter
-  compatibility: { date: "2026-09-01" },
 });
 
 const api = yield* Cloudflare.Worker("Api", {
   main: "./src/api.ts", // now exports Counter
-  compatibility: { date: "2026-09-01" },
   env: {
     OLD: old,
     COUNTER: Cloudflare.DurableObject("Counter", { transferredFrom: "OldHost" }),
@@ -106,27 +96,22 @@ const api = yield* Cloudflare.Worker("Api", {
 });
 ```
 
-The rules are stricter than on Cloudflare:
-
-- Both workers must already belong to the same app, so they must be joined by service bindings.
-- A deploy in which the old host still has the class is refused.
+- Both workers must already belong to the same app.
 - A class cannot be renamed and moved in one step.
 - If you list several former hosts, exactly one must match.
-- `transferredFrom` is refused on a fresh stage, because there is no source to verify. Alchemy's Cloudflare provider ignores it in that case. Add it only to stages that hold the data.
+- `transferredFrom` is refused on a fresh stage. Add it only to stages that hold the data.
 
-Renames and moves stop the old process before starting the new one, so expect a short interruption. If the new process fails to start, Organism restarts the previous version.
+Renames and moves [stop the old process first](/docs/deploys), so expect a short interruption.
 
 ## Remove a class
 
-Removing a class from the stack retires it. Its data is **not deleted**, which differs from Cloudflare. The plan warns that the objects stay in the app's storage. If you add the class again under the same name and worker, it serves the same objects.
+Removing a class from the stack does **not delete its data**, unlike on Cloudflare. If you add the class again under the same name and worker, it serves the same objects.
 
-Organism has no command that deletes one retired class. To reclaim the space, call `ctx.storage.deleteAll()` in the objects before you remove the class, or delete the whole app.
+No command deletes one retired class. To reclaim the space, call `ctx.storage.deleteAll()` in the objects before you remove the class, or delete the whole app.
 
 ## Other differences from Cloudflare
 
 - **A binding cannot reach another worker's class**, even in the same app. Expose an RPC method on the worker that hosts the class and call it through a service binding.
-- **A class name can appear only once in an app.** Two bound workers cannot both host a class called `Counter`.
+- **A class name can appear only once in an app.**
 - **Containers attached to a class are refused.**
-- **A worker's name is part of the class identity.** Changing the pinned `name` of a deployed worker is refused.
-
-See also [Workflows](/docs/workflows), [Queues and cron](/docs/queues-and-cron) and [Guarantees](/docs/guarantees).
+- **A deployed worker's pinned `name` cannot change**, because it is part of the class identity.

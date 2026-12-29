@@ -1,0 +1,113 @@
+# Troubleshooting
+
+Run `organismctl status` and read the daemon's log, `journalctl -u organism` on NixOS. An ellipsis (`…`) stands for a value that varies.
+
+## The daemon does not start
+
+### `bucket … is leased by another organismd (…) for …s more`
+
+**Cause:** another daemon is using this bucket, or one crashed recently.
+
+**Fix:** stop the other daemon, or wait for the time shown. Do not delete the lease.
+
+### `read the Bucket lease: …`
+
+**Cause:** the bucket is unreachable, or the address or keys are wrong.
+
+**Fix:** check `bucket`, `endpoint`, `region` and the `AWS_*` keys in the [configuration](/docs/configuration).
+
+### `sandbox: this kernel has Landlock ABI …, but Instances need ABI 9 (Linux 7.1) or newer`
+
+**Cause:** the kernel is too old for the [sandbox](/docs/security).
+
+**Fix:** upgrade to Linux 7.1 or newer.
+
+### `sandbox: Landlock is built but not enabled (EOPNOTSUPP)`
+
+**Cause:** the kernel supports Landlock but did not turn it on at boot.
+
+**Fix:** add `landlock` to the kernel's `lsm=` boot parameter.
+
+### `workerd on PATH is version …, but organismd requires release …`
+
+**Cause:** each organismd release needs one exact workerd release.
+
+**Fix:** [install](/docs/install) the release named, and put it first on the daemon's `PATH`.
+
+### `limits.mode is cgroup; delegate a cgroup v2 memory subtree or set limits.mode to none`
+
+**Cause:** systemd has not given the daemon a cgroup, so it cannot limit memory.
+
+**Fix:** use the unit settings from [install](/docs/install).
+
+## A deploy fails
+
+### `stack … stage … is being deployed by …; its Stack lease expires in …s unless renewed`
+
+**Cause:** another deploy of this stage is running, or one crashed.
+
+**Fix:** let it finish, or wait for the lease to expire, 60 seconds by default.
+
+### `portRange … has no free port block: other Apps hold or other processes bind every one`
+
+**Cause:** each app needs four consecutive ports, and none are free.
+
+**Fix:** widen `portRange` and restart the daemon, or free some ports.
+
+### `wait for workerd candidate readiness: …`
+
+**Cause:** the new version crashed or was not ready within `rollTimeoutSeconds`, 120 by default. The previous version is kept.
+
+**Fix:** read the rest of the message, correct the worker's startup code, and deploy again.
+
+### `workerd candidate exited (reason: oom)`
+
+**Cause:** the new version passed its memory limit.
+
+**Fix:** raise `memoryMb`. See [resources](/docs/resources).
+
+### `D1 migrations for database …: apply …`
+
+**Cause:** the named migration file failed. Files applied before it stay applied.
+
+**Fix:** correct that file and deploy again. If the message says `its SQL may have run`, inspect the [database](/docs/d1) first.
+
+### `Unable to get redacted value`
+
+**Cause:** usually two copies of the `effect` package. One copy cannot read secrets made by the other.
+
+**Fix:** run `bun why effect`, then use `overrides` to pin `effect` and `@effect/*` to the provider's version.
+
+### `a valid bearer token is required`
+
+**Cause:** the token is missing, wrong, expired or revoked.
+
+**Fix:** create a new [API token](/docs/api-tokens).
+
+## An app is unreachable
+
+### `… is awaitingApproval; the Worker is deployed, but the tailnet hasn't approved this node to host the service`
+
+**Cause:** the deploy worked, but Tailscale needs approval for the service.
+
+**Fix:** approve it in the admin console, or set `autoApprovers` as shown in [Tailscale](/docs/tailscale).
+
+### An empty `403`
+
+**Cause:** the worker's [access policy](/docs/tailscale#limit-who-can-reach-a-worker) does not admit the caller. It never admits public requests.
+
+**Fix:** change the policy, or connect through your tailnet as an allowed user.
+
+### `502` from a Tailscale address
+
+**Cause:** the app's process is not answering.
+
+**Fix:** check its health with `organismctl app show <app>`.
+
+## Every app stopped
+
+### `…; killing every Instance`
+
+**Cause:** the daemon lost the bucket's lease, because the bucket was unreachable or another daemon took over.
+
+**Fix:** restore access to the bucket, or stop the other daemon. Then check that this one has restarted.

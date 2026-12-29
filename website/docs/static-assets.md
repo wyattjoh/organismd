@@ -1,6 +1,6 @@
 # Static assets and websites
 
-An app can serve static files beside its worker, or serve files with no worker code at all. Organism stores the files in your bucket, copies them to the host, and has workerd's built-in assets service answer requests for them. There is no content delivery network in front unless you add one.
+An app can serve static files beside its worker, or files alone with no worker code. They are served from the host's disk, with no content delivery network in front unless you add one.
 
 ## Serve a directory
 
@@ -16,9 +16,9 @@ yield* Cloudflare.Worker("Site", {
 });
 ```
 
-`assets: "./public"` is enough when the defaults suit you. Leave out `main` to deploy files alone.
+`assets: "./public"` is enough when the defaults suit you. Leave out `main` to deploy files alone. Such an app can't have bindings or `runWorkerFirst`.
 
-By default a request that matches a file is answered without running your worker, and everything else goes to the worker. `runWorkerFirst` reverses that, for every path with `true` or for the listed routes. A route starts with `/`, or with `!/` to exclude a path. The worker can fetch files itself through the `ASSETS` binding.
+By default a request that matches a file doesn't run your worker, and everything else does. `runWorkerFirst` sends requests to the worker first, for every path with `true` or for the listed routes. A route starts with `/`, or with `!/` to exclude a path. The worker can fetch files through the `ASSETS` binding.
 
 These options follow Cloudflare:
 
@@ -29,11 +29,11 @@ These options follow Cloudflare:
 | `headers`, `redirects` | Rules given in code instead of `_headers` and `_redirects` files |
 | `base` | Serve the files under a path such as `/docs` |
 
-`_headers`, `_redirects` and `.assetsignore` files in the directory are honored. The older `serveDirectly` option is refused. If the worker has an [access policy](/docs/tailscale#limit-who-can-reach-a-worker), it is checked before any file is served.
+`_headers`, `_redirects` and `.assetsignore` files are honored. An [access policy](/docs/tailscale#limit-who-can-reach-a-worker) on the worker also covers its files.
 
 ## Deploy a framework
 
-Use the matching `Cloudflare.Website` helper. It builds the project, uploads the client files as assets, and deploys the server code as the worker.
+The matching `Cloudflare.Website` helper builds the project and deploys its files and server code.
 
 | Helper | Use it for |
 | --- | --- |
@@ -43,8 +43,6 @@ Use the matching `Cloudflare.Website` helper. It builds the project, uploads the
 | `Website.EffectUI` | Effect UI, with prerendered and server-rendered pages |
 | `Website.StaticSite` | Any tool that writes files to a directory |
 
-`StaticSite` covers every generator that produces plain files:
-
 ```ts
 yield* Cloudflare.Website.StaticSite("Docs", {
   command: "npm run build",
@@ -53,23 +51,15 @@ yield* Cloudflare.Website.StaticSite("Docs", {
 });
 ```
 
-Astro needs `@alchemy.run/frontend-frameworks`, at the same version as Alchemy, and `astro` in your project. Its session storage becomes a KV namespace in the app.
+Astro needs `astro` and `@alchemy.run/frontend-frameworks` in your project, the latter at the same version as Alchemy.
 
-The Next.js, Nuxt, SvelteKit, Octane, Vinext, Vocs and Waku helpers are refused when you plan. If one of these can export a fully static site, you can deploy that output with `StaticSite`.
+The Next.js, Nuxt, SvelteKit, Octane, Vinext, Vocs and Waku helpers are refused. If one of these can export a fully static site, deploy that output with `StaticSite`.
 
 ### Build rules
 
-The server code must reduce to one JavaScript module, plus any WebAssembly. Organism merges the chunks a framework produces, and the plan fails if it can't.
+The server code must reduce to one JavaScript module, plus any WebAssembly. Organism merges a framework's chunks, and the plan fails if it can't.
 
-Secrets never reach a website build. Only plain values from `env` do, and for the Vite, Foldkit and Effect UI helpers only names that start with `VITE_`. Anything the build sees may end up in browser code. Read secrets in the running worker instead; see [secrets](/docs/secrets).
-
-## Where the files live
-
-Each file is stored once in the bucket, named by the SHA-256 hash of its content. A deploy uploads only files the bucket doesn't already have, then checks each one and writes it to the host's disk. Requests are served from that disk, so serving a file doesn't call the bucket.
-
-Assets are deployment data, not app data. They are kept with the deployed code, outside the app's own prefix.
-
-Changing only a file still deploys a new process and moves traffic to it, as described in [deploys](/docs/deploys). The app's reported version doesn't change, because that version covers code and configuration but not file contents.
+Anything the build sees may end up in browser code. Secrets never reach it, but plain `env` values do. The Vite, Foldkit and Effect UI helpers pass only names that start with `VITE_`. Read [secrets](/docs/secrets) in the running worker instead.
 
 ## Limits
 
@@ -83,11 +73,11 @@ Changing only a file still deploys a new process and moves traffic to it, as des
 | Redirects | 2,000 static and 100 dynamic |
 | `runWorkerFirst` routes | 100, each up to 100 characters |
 
-Symbolic links and special files are refused. Put large media in [R2](/docs/r2) and serve it from a worker.
+Symbolic links and special files are refused.
 
 ## Differences from Cloudflare
 
-- **Range requests return the whole file.** A request for part of an asset gets a `200` with the full body, not a `206`. Video seeking and resumable downloads are affected. A worker that reads from R2 can support ranges.
-- Files come from your host. Caching headers work in browsers, and in any proxy or CDN you put in front, but Organism has no edge cache.
-- An app with only files can't have bindings or `runWorkerFirst`, because it runs no code. Plain `env` values are available to its build and not at run time.
-- Preview deployments and gradual rollouts aren't available.
+- **Range requests return the whole file**, with a `200` and not a `206`. This affects video seeking and resumable downloads. Put large media in [R2](/docs/r2) and serve it from a worker, which can support ranges.
+- Caching headers work in browsers and in any proxy or CDN you add, but Organism has no edge cache.
+- Changing only a file still [replaces the app's process](/docs/deploys), but the app's reported version stays the same.
+- `serveDirectly` is refused.

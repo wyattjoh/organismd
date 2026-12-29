@@ -1,6 +1,6 @@
 # Queues and cron
 
-Queues let a worker hand work to a later invocation. Cron triggers run a worker on a schedule. Both work on Organism without an outside service: workerd supplies the queue and scheduler code, and Organism runs them inside your app and stores their state in its bucket area.
+Queues let a worker hand work to a later invocation, and cron triggers run a worker on a schedule. Both run inside your app and need no outside service.
 
 ## Send and consume messages
 
@@ -32,7 +32,7 @@ export default {
   async queue(batch: any) {
     for (const message of batch.messages) {
       try {
-        await handleJob(message.body);
+        await handleJob(message.body); // your own code
         message.ack();
       } catch {
         message.retry();
@@ -42,19 +42,17 @@ export default {
 };
 ```
 
-`handleJob` stands for your own code. In an Effect-native worker, `Cloudflare.Queues.consumeQueueMessages` declares the consumer and its handler together.
+In an Effect-native worker, `Cloudflare.Queues.consumeQueueMessages` declares the consumer and its handler together.
 
 ### Keep producer and consumer in one app
 
-A queue belongs to an app, not to an account. The worker that sends and the worker that consumes must be the same worker, or be [joined by service bindings](/docs/workers).
+The sending and consuming workers must be the same worker, or be [joined by service bindings](/docs/workers). The same applies to the consumer of a dead-letter queue.
 
 > If they are in separate apps, the consumer watches its own empty queue and never receives the messages. The plan does not currently detect this case.
 
-The same applies to a dead-letter queue: its consumer must be in the same app.
-
 ### Delivery and retries
 
-Delivery is **at least once**. A message is removed after your handler finishes and acknowledges it. A crash between the work and the acknowledgement causes another delivery, so handlers must tolerate duplicates. Order is not guaranteed.
+Delivery is **at least once** and order is not guaranteed, so handlers must tolerate duplicates.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -66,23 +64,19 @@ Delivery is **at least once**. A message is removed after your handler finishes 
 
 A handler that returns normally acknowledges every message it did not explicitly retry. A handler that throws retries every message it did not explicitly acknowledge.
 
-When retries run out, the message goes to the dead-letter queue. **Without a dead-letter queue, it is deleted.** Give the dead-letter queue a consumer as well, because nothing else reads it.
+When retries run out, the message goes to the dead-letter queue. **Without a dead-letter queue, it is deleted.** Give the dead-letter queue a consumer as well.
 
-Messages are deleted after four days, whether or not they were delivered. This also applies to a queue with no consumer and to messages in a dead-letter queue.
+**Every message is deleted after four days**, delivered or not, including messages in a dead-letter queue.
 
-### Restarts
+Sent messages survive deploys and crashes. A batch that is interrupted counts as a failed attempt, so every deploy can use up one retry. Keep `maxRetries` above zero if you deploy often.
 
-Messages are stored in the bucket before `send()` completes, so they survive a deploy, crash or host change. A batch that is running when the process stops counts as a failed attempt and is delivered again. Every deploy of the app can therefore use up one retry for messages in progress. Keep `maxRetries` above zero if you deploy often.
-
-### Size limits
-
-One message can be up to 128 KB. One `sendBatch()` can hold 100 messages and 256 KB in total. These limits come from workerd.
+One message can be up to 128 KB. One `sendBatch()` can hold 100 messages and 256 KB in total.
 
 ### Differences from Cloudflare
 
 - `messageRetentionPeriod`, `deliveryDelay`, `deliveryPaused` and `jurisdiction` on a queue are refused. You can still delay one message with `send(body, { delaySeconds })`.
-- A queue has one consumer, and it must be a worker in the stack. There is no HTTP pull consumer.
-- Metrics from the binding describe one internal part of the queue, not all of it, so treat `backlogCount` as a partial figure.
+- A queue has one consumer, which must be a worker in the stack. There is no HTTP pull consumer.
+- `backlogCount` covers only part of the queue.
 - Removing a consumer stops delivery at the next deploy. Waiting messages stay until they expire.
 
 ## Cron triggers
@@ -91,36 +85,30 @@ One message can be up to 128 KB. One `sendBatch()` can hold 100 messages and 256
 const api = yield* Cloudflare.Worker("Api", {
   main: "./src/api.ts",
   compatibility: { date: "2026-09-01" },
-  crons: ["*/15 * * * *", "0 6 * * 2"],
+  crons: ["*/15 * * * *", "0 6 * * 2"], // the second is Monday at 06:00 UTC
 });
 ```
 
 ```ts
 export default {
   async scheduled(controller: ScheduledController) {
-    console.log(controller.cron, new Date(controller.scheduledTime));
+    await runJob(controller.scheduledTime); // your own code
   },
 };
 ```
 
-Effect-native workers can use `Cloudflare.Workers.cron`. Each worker in an app has its own schedule, and two workers can use the same expression.
+Effect-native workers can use `Cloudflare.Workers.cron`.
 
-Expressions have five fields and use **UTC**, not the host's time zone. They follow Cloudflare's dialect, in which weekdays run from 1 for Sunday to 7 for Saturday. In standard cron, 1 is Monday. The second expression above therefore runs on Monday at 06:00 UTC. Names such as `MON` avoid the confusion. Ranges that run backwards, such as `FRI-MON`, are refused by the scheduler. The plan does not check expressions.
+Expressions have five fields and use **UTC**. As on Cloudflare, weekdays run from 1 for Sunday to 7 for Saturday, while in standard cron 1 is Monday. Names such as `MON` avoid the confusion. The plan does not check expressions, and the scheduler refuses ranges that run backwards, such as `FRI-MON`.
 
 ### When a run fails or is missed
 
-Cron is at least once for each scheduled time:
-
-- A handler that throws is retried up to six times. The first retry comes after two seconds, and the delay doubles each time.
-- The next scheduled time takes priority. If it arrives before a retry, the retry is dropped. A job that runs every minute therefore gets fewer retries than one that runs daily.
-- A run that takes longer than ten minutes counts as failed.
+- The same scheduled time can run twice. Use `controller.scheduledTime` as an idempotency key.
+- A handler that throws is retried up to six times. The first retry comes after two seconds, and the delay doubles each time. A retry is dropped if the next scheduled time arrives first.
+- A run that takes longer than ten minutes counts as failed. For long jobs, start a [workflow](/docs/workflows) or send a queue message.
 - Runs for one worker do not overlap. A scheduled time that passes during a run is skipped.
-- If Organism was stopped, the earliest missed time runs once after it starts, and later missed times are skipped.
-
-Use `controller.scheduledTime` as an idempotency key, since the same time can run twice. For long jobs, have the cron handler start a [workflow](/docs/workflows) or send a queue message.
-
-Removing an expression takes effect at the next deploy.
+- If Organism was stopped, only the earliest missed time runs after it starts.
 
 ## Shared resources
 
-Queue and cron handlers run in the same process as the app's requests. They share its thread and memory limit, so a CPU-heavy consumer slows the web traffic of that app. Put heavy background work in an app of its own, with its own queue, and pass work to it over HTTP. See [Architecture](/docs/architecture) and [Limitations](/docs/limitations).
+Queue and cron handlers share the app's thread and memory limit, so a CPU-heavy consumer slows its web traffic. Put heavy background work in an app of its own, with its own queue, and pass work to it [over HTTP](/docs/limitations#data).

@@ -52,13 +52,14 @@ const words = (content: ReadonlyArray<Markdown.Inline>): string =>
     .map((each) => ("value" in each ? each.value : "content" in each ? words(each.content) : ""))
     .join("");
 
-/** A heading's address on its page, as GitHub writes it. */
+/** A heading's address on its page, as GitHub writes it, but never the root element's own id. */
 const anchor = (heading: Markdown.Heading) =>
   words(heading.content)
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s_-]/gu, "")
     .trim()
-    .replace(/\s/g, "-");
+    .replace(/\s/g, "-")
+    .replace(/^app$/, "app-commands");
 
 const Pages = <M>(h: Html.H<M>, current: DocPage) =>
   groups.map(({ title, pages }) =>

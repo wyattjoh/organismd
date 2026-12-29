@@ -1,0 +1,55 @@
+# Backups and upgrades
+
+Organism has no backup, restore or rollback command. You back up the bucket and a few files from the host.
+
+## What to back up
+
+- **The whole bucket.** App data is under `<app>/`, and the records needed to run apps are under `_organism/`. You need both. With `bucketPerApp`, also copy each app's own bucket.
+- **The age identity file.** Without it, [secrets](/docs/secrets) and other sealed values cannot be recovered. Store it apart from the bucket copy, because the two together reveal every secret.
+- **The config file and the daemon's credentials.**
+
+To back up one app, copy its whole prefix and restore it whole. Stop the daemon before you copy. A copy made while apps are running is not guaranteed to be usable.
+
+## Check a restore
+
+**The project has not tested restoring from a backup.** Rehearse it on a spare machine:
+
+1. Copy the backup into a new bucket.
+2. Point a config at that bucket, with the same age identity. Leave out `tailscale` and `public`, and set `storageCredentials.mode` to `shared`.
+3. Start the daemon, check that `organismctl status` shows every app ready, and read some real data with [`organismctl`](/docs/cli).
+
+> A rehearsal runs your real apps with their real secrets, and cron triggers fire. Block outbound traffic if needed.
+
+These steps do not cover `bucketPerApp`. For a real recovery, keep the original bucket name, endpoint and region, since they identify the Organism.
+
+## Upgrade the daemon
+
+**Every app is offline from the moment the daemon stops until it is restored.** Apps come back one at a time.
+
+1. Back up the bucket.
+2. [Install](/docs/install) the new `organismctl` with the exact workerd release it requires.
+3. Restart the daemon and check `organismctl status`.
+
+After a crash, the next daemon waits up to 35 seconds by default for the bucket's lock to expire. Downgrading is not tested. If a release also changes the Alchemy provider, upgrade the daemon first.
+
+## Move to another host
+
+Install Organism on the new host with the same config, age identity and credentials, stop the old daemon, and start the new one. [State and recovery](/docs/state-and-recovery#move-to-a-replacement-host) has the steps.
+
+## Undo a bad deploy
+
+A [failed deploy](/docs/deploys) leaves the previous version in place. To undo one that succeeded, deploy the earlier source again:
+
+```sh
+git switch --detach <last-good-commit>
+bun install --frozen-lockfile
+bunx --bun alchemy deploy --stage prod
+```
+
+This changes code, not data:
+
+- D1 migrations are not undone, so the old code runs against the new schema.
+- Data the bad version wrote stays.
+- Durable Object renames are not reversed. Declare a rename back.
+- Secrets come from your current environment.
+- A deleted app's data is gone unless you have a backup.
