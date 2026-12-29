@@ -55,8 +55,9 @@ pub trait CredentialBackend: Send + Sync {
     async fn revoke_key(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
         anyhow::bail!("this store can't revoke one of an App's storage credentials")
     }
-    /// How long the store may go on honouring a revoked key: how often a
-    /// delete tries one before it gives up until the next retry.
+    /// How often, and how far apart, a delete tries a revoked key before it
+    /// gives up until its next retry: for as long as the store may go on
+    /// honouring one.
     fn revocation(&self) -> Retry {
         Retry {
             attempts: 10,
@@ -146,7 +147,35 @@ impl Retry {
             }
         }
     }
+
+    /// Ok once `refused` is, [`REFUSALS`] times in a row; its last error when
+    /// the attempts run out first.
+    async fn refused<F>(self, mut refused: impl FnMut() -> F) -> anyhow::Result<()>
+    where
+        F: Future<Output = anyhow::Result<()>>,
+    {
+        let mut refusals = 0;
+        let mut accepted = anyhow::anyhow!("not refused often enough");
+        for attempt in 0..self.attempts {
+            if attempt > 0 {
+                tokio::time::sleep(self.interval).await;
+            }
+            match refused().await {
+                Ok(()) => refusals += 1,
+                Err(error) => (refusals, accepted) = (0, error),
+            }
+            if refusals == REFUSALS {
+                return Ok(());
+            }
+        }
+        Err(accepted)
+    }
 }
+
+/// How many refusals in a row prove a revoked key dead: a store that
+/// spreads the revocation over many servers may answer from one that has
+/// heard of it, and then from one that hasn't.
+const REFUSALS: u32 = 3;
 
 /// The policy that confines a key to `<bucket>/<app>/`: object reads,
 /// writes, deletes and multipart aborts under it, and listings only of it
@@ -428,7 +457,7 @@ impl AppCredentials {
             return Err(error);
         }
         if let Some(vault) = &self.vault {
-            vault.save(app, created, &credentials).await?;
+            vault.save(app, created, &credentials, Vec::new()).await?;
         }
         self.held(app, created, credentials.clone());
         Ok(credentials)
@@ -582,20 +611,21 @@ impl AppCredentials {
                     .unwrap_or_else(|| self.config.bucket.clone()),
                 ..self.config.clone()
             };
-            for key in &keys {
+            let refused = keys.iter().map(|key| async {
                 let store = crate::bucket::store(&config, key)?;
                 (self.backend.revocation())
-                    .probe(|| refuses_revoked(&store, app))
-                    .await?;
-            }
-            Ok(())
+                    .refused(|| refuses_revoked(&store, app))
+                    .await
+            });
+            futures::future::try_join_all(refused).await.map(drop)
         }
         .await;
         self.settle_revoke(app, refused)
     }
 
-    /// Every key of its own App `app`, incarnation `created`, may hold: the
-    /// one in use, and both of a rotation left half done.
+    /// Every key of its own that App `app`, incarnation `created`, holds or
+    /// that the store may still honour: the one in use, those it rotated off,
+    /// and both of a rotation left half done.
     async fn keys(&self, app: &str, created: u64) -> anyhow::Result<Vec<Credentials>> {
         let Some(vault) = &self.vault else {
             return Ok(Vec::new());
@@ -675,7 +705,8 @@ impl AppCredentials {
         let kept = async {
             vault.save_pending(app, created, &old, &new).await?;
             self.backend.probe(app, &new).await?;
-            vault.save(app, created, &new).await
+            let retired = self.retiring(vault, app, created, &old).await?;
+            vault.save(app, created, &new, retired).await
         }
         .await;
         if let Err(error) = kept {
@@ -696,6 +727,27 @@ impl AppCredentials {
         }
         self.held(app, created, new);
         Ok(old)
+    }
+
+    /// The keys App `app`, incarnation `created`, rotated off, now that it
+    /// moves off `key` too: a store may honour each for a while after it is
+    /// revoked, so the App's delete waits for them as well.
+    async fn retiring(
+        &self,
+        vault: &Vault,
+        app: &str,
+        created: u64,
+        key: &Credentials,
+    ) -> anyhow::Result<Vec<Stored>> {
+        let held = vault.load_held(app, created).await?;
+        let mut retired = held.map(|held| held.retired).unwrap_or_default();
+        if !self.is_own(key) {
+            retired.retain(|earlier| earlier.access_key_id != key.access_key_id);
+            retired.push(Stored::of(key));
+        }
+        let forgotten = retired.len().saturating_sub(MAX_RETIRED);
+        retired.drain(..forgotten);
+        Ok(retired)
     }
 
     /// Revokes `old`, the credentials App `app` held before a rotation,
@@ -788,7 +840,12 @@ impl AppCredentials {
                         .to_string(),
                 );
             }
-            false => vault.save(app, created, old).await?,
+            false => {
+                // The Instance may have read the new one.
+                let new = self.get(app).unwrap_or_else(|| old.clone());
+                let retired = self.retiring(vault, app, created, &new).await?;
+                vault.save(app, created, old, retired).await?;
+            }
         }
         let new = (self.issued.lock().unwrap()).insert(app.to_string(), (created, old.clone()));
         if let Some((_, new)) = new.filter(|(_, new)| new.access_key_id != old.access_key_id) {
@@ -842,6 +899,20 @@ impl Stored {
     }
 }
 
+/// What is stored of an App's credentials.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Held {
+    #[serde(flatten)]
+    key: Stored,
+    /// The last [`MAX_RETIRED`] keys the App rotated off, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired: Vec<Stored>,
+}
+
+/// How many keys an App rotated off are kept: more than it can rotate off
+/// while a store still honours the first.
+const MAX_RETIRED: usize = 16;
+
 /// A rotation in flight, stored before the App's credentials move from `old`
 /// to `new`, so a restarted organismd can finish it (revoke `old`) or undo
 /// it (revoke `new`) by which of the two the App holds.
@@ -863,14 +934,19 @@ impl Vault {
     }
 
     async fn load(&self, app: &str, created: u64) -> anyhow::Result<Option<Credentials>> {
+        let held = self.load_held(app, created).await?;
+        Ok(held.map(|held| held.key.credentials()))
+    }
+
+    async fn load_held(&self, app: &str, created: u64) -> anyhow::Result<Option<Held>> {
         let Some(ciphertext) = self.bucket()?.get(&Self::key(app, created)).await? else {
             return Ok(None);
         };
         let plaintext = (self.sealer.open(&ciphertext))
             .with_context(|| format!("decrypt App {app}'s storage credentials"))?;
-        let stored: Stored = serde_json::from_slice(&plaintext)
-            .with_context(|| format!("read App {app}'s decrypted storage credentials"))?;
-        Ok(Some(stored.credentials()))
+        serde_json::from_slice(&plaintext)
+            .map(Some)
+            .with_context(|| format!("read App {app}'s decrypted storage credentials"))
     }
 
     /// The keys in either kind of object kept here.
@@ -878,15 +954,17 @@ impl Vault {
         #[derive(serde::Deserialize)]
         #[serde(untagged)]
         enum Kept {
-            Held(Stored),
+            Held(Held),
             Rotating(Pending),
         }
-        Ok(
-            match serde_json::from_slice(&self.sealer.open(ciphertext)?)? {
-                Kept::Held(key) => vec![key.credentials()],
-                Kept::Rotating(Pending { old, new }) => vec![old.credentials(), new.credentials()],
-            },
-        )
+        let keys = match serde_json::from_slice(&self.sealer.open(ciphertext)?)? {
+            Kept::Held(Held { key, mut retired }) => {
+                retired.push(key);
+                retired
+            }
+            Kept::Rotating(Pending { old, new }) => vec![old, new],
+        };
+        Ok(keys.into_iter().map(Stored::credentials).collect())
     }
 
     async fn remove(&self, app: &str, created: u64) -> anyhow::Result<()> {
@@ -941,11 +1019,19 @@ impl Vault {
             .with_context(|| format!("remove App {app}'s pending storage rotation"))
     }
 
-    async fn save(&self, app: &str, created: u64, credentials: &Credentials) -> anyhow::Result<()> {
-        let ciphertext = (self
-            .sealer
-            .seal(&serde_json::to_vec(&Stored::of(credentials))?))
-        .with_context(|| format!("encrypt App {app}'s storage credentials"))?;
+    async fn save(
+        &self,
+        app: &str,
+        created: u64,
+        credentials: &Credentials,
+        retired: Vec<Stored>,
+    ) -> anyhow::Result<()> {
+        let held = Held {
+            key: Stored::of(credentials),
+            retired,
+        };
+        let ciphertext = (self.sealer.seal(&serde_json::to_vec(&held)?))
+            .with_context(|| format!("encrypt App {app}'s storage credentials"))?;
         self.bucket()?
             .put(&Self::key(app, created), ciphertext)
             .await
@@ -1184,6 +1270,33 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_key_is_dead_only_after_refusals_in_a_row() {
+        // Each answer in turn, then refusals; how many tries it took.
+        async fn tries(answers: &[bool], attempts: u32) -> Result<usize, String> {
+            let tried = std::cell::Cell::new(0);
+            let retry = Retry {
+                attempts,
+                interval: Duration::ZERO,
+            };
+            let settled = retry.refused(|| async {
+                let refused = answers.get(tried.get()).copied().unwrap_or(true);
+                tried.set(tried.get() + 1);
+                anyhow::ensure!(refused, "accepted");
+                Ok(())
+            });
+            settled.await.map_err(|error| error.to_string())?;
+            Ok(tried.get())
+        }
+        assert_eq!(tries(&[], 10).await, Ok(3));
+        assert_eq!(tries(&[false, true, true, false], 10).await, Ok(7));
+        assert_eq!(tries(&[false; 10], 10).await, Err("accepted".into()));
+        assert_eq!(
+            tries(&[true, true, false, true, true], 5).await,
+            Err("accepted".into())
+        );
+    }
 
     /// A store that refuses, as a scoped policy does, every key, and every
     /// listing, that doesn't start with `pattern`: `shop/` for a policy on

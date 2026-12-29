@@ -99,9 +99,12 @@ impl CredentialBackend for Prefix {
             .await
     }
 
-    /// As slow to take effect as a new key.
+    /// A revoked key can be as slow to take effect as a new one.
     fn revocation(&self) -> Retry {
-        PROBE
+        Retry {
+            attempts: 15,
+            interval: Duration::from_secs(2),
+        }
     }
 
     fn rotates(&self) -> bool {

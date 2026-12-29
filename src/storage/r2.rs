@@ -94,7 +94,7 @@ impl CredentialBackend for Buckets {
         self.api.delete_token(id).await
     }
 
-    /// As slow to take effect as a new token.
+    /// A revoked token can be as slow to take effect as a new one.
     fn revocation(&self) -> Retry {
         PROBE
     }

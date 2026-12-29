@@ -255,7 +255,8 @@ fn a_prefix_is_emptied_only_once_the_store_refuses_the_revoked_key() {
 
     // The store says the key is deleted, but goes on honouring it, as one
     // whose deletions take effect late does.
-    proxy.reply_to_matching("Action=Delete", "<Deleted/>");
+    let (key, user) = ("Action=DeleteAccessKey", "Action=DeleteUser");
+    proxy.reply_to_matching_either(key, user, "<Deleted/>");
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 500, "{body}\n{}", daemon.logs());
     assert!(
@@ -282,6 +283,53 @@ fn a_prefix_is_emptied_only_once_the_store_refuses_the_revoked_key() {
     });
     assert_eq!(bucket.keys("shop"), Vec::<String>::new());
     assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/planted"));
+}
+
+#[test]
+fn a_prefix_is_emptied_only_once_the_store_refuses_a_key_rotated_off() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let (access, secret, _) = instance_key(&daemon, "shop");
+
+    // Only the first key's deletion takes effect late, or its user's, which
+    // it needs: the rotation still finishes.
+    let first = format!("AccessKeyId={access}");
+    proxy.reply_to_matching_either(&first, "Action=DeleteUser", "<Deleted/>");
+    let rotate = "/apps/shop/storage-credentials/rotate";
+    let (status, body) = daemon.request("POST", rotate, None);
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let (current, current_secret, _) = instance_key(&daemon, "shop");
+    assert_ne!(current, access);
+
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("still accepts App shop's revoked storage key")),
+        "{body}"
+    );
+    assert!(!bucket.allows(&current, &current_secret, KeyAccess::Write, "shop/planted"));
+    assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/planted"));
+
+    proxy.refuse_matching(None);
+    wait_until("the delete's retry", Duration::from_secs(60), || {
+        let (status, _) = daemon.request("GET", "/apps/shop", None);
+        (status == 404).then_some(())
+    });
+    assert_eq!(bucket.keys("shop"), Vec::<String>::new());
 }
 
 /// A Worker that writes a Durable Object (`/do?name=`) and an R2 object
