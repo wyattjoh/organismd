@@ -415,6 +415,17 @@ const servesOthers = (view: Client.AppView | undefined, members: readonly Member
   (view?.workers ?? []).some(({ script }) => members.every((member) => member.script !== script));
 
 /**
+ * Whether a Worker `root` reaches differs between two sets of members'
+ * digests: `digests` now and `last`, which the root last Committed.
+ */
+const reachesChanged = (
+  stack: AccessStack,
+  root: string,
+  digests: Record<string, string>,
+  last: Record<string, string> | undefined,
+) => reachedWorkersOf(stack, root).some((fqn) => digests[fqn] !== last?.[fqn]);
+
+/**
  * Whether a root whose own Worker is unchanged must Commit its App all the
  * same: the App's last Commit holds a Worker since removed, or a Worker the
  * root reaches differs from what the root last Committed, such as one whose
@@ -450,7 +461,7 @@ export const membersChanged = Effect.fn(function* (
     return true;
   }
   const digests = yield* memberDigests(client, reached, yield* commitEntries(stack, reached));
-  return reached.some(({ fqn }) => digests[fqn] !== own?.digests?.[fqn]);
+  return reachesChanged(stack, root, digests, own?.digests);
 });
 
 /**
@@ -809,10 +820,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     servesOthers(current, members) ||
     component.roots.some((root, index) => {
       const last = roots[index]?.digests;
-      return (
-        last !== undefined &&
-        reachedWorkersOf(stack, root).some((fqn) => digests[fqn] !== last[fqn])
-      );
+      return last !== undefined && reachesChanged(stack, root, digests, last);
     });
   const result = yield* commitWorkers(
     client,
