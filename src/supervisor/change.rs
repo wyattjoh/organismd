@@ -50,15 +50,24 @@ impl Supervisor {
                         "App {name} has no committed workerd App Config to Roll"
                     )));
                 };
-                supervisor.commit_workerd(&name, created, committed, super::commit::RollChange::Settings(app), None, &authority).await?;
+                supervisor
+                    .commit_workerd(
+                        &name,
+                        created,
+                        committed,
+                        super::commit::RollChange::Settings(app),
+                        None,
+                        &authority,
+                    )
+                    .await?;
             }
             let view = supervisor.live_entry(&name, |entry| entry.view())?;
             let view = supervisor.with_service(view);
-            authority.check().await.map_err(|refused| {
-                refused.map_conflict(|why| format!(
-                    "the change to App {name} is recorded and rolled out, but its Stack lease was lost or its API token ended before it finished: {why}"
-                ))
-            })?;
+            let done = format!("the change to App {name} is recorded and rolled out, but its");
+            authority
+                .check()
+                .await
+                .map_err(|refused| refused.after(&done))?;
             Ok(view)
         })
         .await

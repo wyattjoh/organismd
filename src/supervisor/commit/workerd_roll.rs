@@ -310,9 +310,8 @@ impl Supervisor {
                 return Err(Error::Conflict(format!("App {name} committed Version {}, but its Instance could not be published", candidate.version)));
             }
             self.supervise_workerd(name.to_owned(), created, Some(instance));
-            claimed().await.map_err(|refused| refused.map_conflict(|why| format!(
-                "App {name} committed Version {}, but the Commit's Stack lease was lost or its API token ended before it finished: {why}", candidate.version
-            )))?;
+            let done = format!("App {name} committed Version {}, but the Commit's", candidate.version);
+            claimed().await.map_err(|refused| refused.after(&done))?;
             Ok(Committed { version: candidate.version, artifact })
         }.await;
         if result.is_err() {

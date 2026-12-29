@@ -1117,11 +1117,8 @@ impl Supervisor {
         self.publish_services();
         // The App is gone either way; the answer says whether the deploy
         // that asked still held its lease.
-        authority.check().await.map_err(|refused| {
-            refused.map_conflict(|why| format!(
-                "App {name} was deleted, but the delete's Stack lease was lost or its API token ended before it finished: {why}"
-            ))
-        })
+        let done = format!("App {name} was deleted, but the delete's");
+        (authority.check().await).map_err(|refused| refused.after(&done))
     }
 
     /// Only a confirmed tombstone reaches here. A timer carries the original
@@ -1485,10 +1482,13 @@ impl Error {
         }
     }
 
-    /// A conflict reworded by `reword`; any other error as it is.
-    fn map_conflict(self, reword: impl FnOnce(String) -> String) -> Self {
+    /// The refusal of a change's authority once the change is recorded:
+    /// `done` says what was done, up to whose Stack lease or API token ended.
+    fn after(self, done: &str) -> Self {
         match self {
-            Self::Conflict(why) => Self::Conflict(reword(why)),
+            Self::Conflict(why) => Self::Conflict(format!(
+                "{done} Stack lease was lost or its API token ended before it finished: {why}"
+            )),
             other => other,
         }
     }
