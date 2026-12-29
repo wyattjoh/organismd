@@ -33,6 +33,11 @@ export type AppView = {
    * Whom the App's last takeover (`PATCH` with `adopt`) took it from.
    */
   previousOwner?: string | undefined;
+  /**
+   * The stack and stage whose Stack lease created the App or took it over;
+   * absent when no stack manages it.
+   */
+  managedBy?: { stack: string; stage: string } | null | undefined;
   version: string | null;
   /**
    * The Artifact the last Commit deployed, when organismd knows it.

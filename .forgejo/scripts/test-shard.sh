@@ -25,6 +25,7 @@ STACKS_SHARD_1=(
   test/stack/state.test.ts
   test/stack/secrets.test.ts
   test/stack/adopt.test.ts
+  test/stack/ownership.test.ts
   test/stack/recovery.test.ts
   test/stack/warnings.test.ts
   test/stack/retire.test.ts

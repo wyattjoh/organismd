@@ -194,7 +194,13 @@ impl Supervisor {
             check_incarnation(name, created, entry.created)?;
             (entry.managed_by.clone(), entry.record())
         };
-        let takeover = takeover_of(name, &patch, fallback.app.owner.as_deref(), claim.as_ref())?;
+        let takeover = takeover_of(
+            name,
+            &patch,
+            fallback.app.owner.as_deref(),
+            managed_by.is_some(),
+            claim.as_ref(),
+        )?;
         // A takeover moves the App to the stack and stage whose lease it
         // presents, whichever managed it before, unless a deploy token
         // presents it: then only from a stage of its own Scope.
@@ -210,6 +216,13 @@ impl Supervisor {
                 (Some(owner), Some(claim)) => {
                     // A takeover can't carry `env`, so it keeps whatever
                     // key organism refuses the App's record holds.
+                    // Binding an App to the stack that already owns it takes it
+                    // from no one.
+                    let previous_owner = if entry.app.owner.as_ref() == Some(&owner) {
+                        entry.previous_owner.clone()
+                    } else {
+                        entry.app.owner.clone()
+                    };
                     let (app, warnings) = App {
                         owner: Some(owner),
                         ..entry.app.clone()
@@ -220,7 +233,7 @@ impl Supervisor {
                     Record {
                         app,
                         managed_by: Some(claim.managed_by.clone()),
-                        previous_owner: entry.app.owner.clone(),
+                        previous_owner,
                         ..entry.record()
                     }
                 }
@@ -256,14 +269,19 @@ impl Supervisor {
 /// The owner `patch` takes App `name`, owned by `owner`, over for, or
 /// `None` when it leaves the owner as it is. A changed owner needs `adopt`,
 /// and a takeover needs the Stack lease of the deploy taking it and no
-/// other change, so it never Rolls.
+/// other change, so it never Rolls. Under a lease, `adopt` naming the owner
+/// of an App no stack manages is a takeover too: it binds the App, as one
+/// from before leased creates, to the lease's stack and stage.
 fn takeover_of(
     name: &str,
     patch: &Patch,
     owner: Option<&str>,
+    managed: bool,
     claim: Option<&Claim>,
 ) -> Result<Option<String>, Error> {
-    let Some(wanted) = (patch.owner.as_deref()).filter(|wanted| Some(*wanted) != owner) else {
+    let binds = patch.adopt && !managed && claim.is_some();
+    let Some(wanted) = (patch.owner.as_deref()).filter(|wanted| Some(*wanted) != owner || binds)
+    else {
         if patch.adopt && patch.owner.is_none() {
             return Err(Error::Invalid(format!(
                 "adopt: names no owner to take App {name} over for"

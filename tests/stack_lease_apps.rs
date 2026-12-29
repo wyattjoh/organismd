@@ -352,6 +352,104 @@ fn an_owner_changes_only_through_an_adopt_under_a_held_lease() {
 }
 
 #[test]
+fn a_leased_change_to_an_app_no_stack_manages_needs_an_adopt() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    // An operator creates both Apps without a lease, so no stack manages them.
+    for name in ["shop", "blog"] {
+        let (status, body) = daemon.request(
+            "POST",
+            "/apps",
+            Some(json!({ "name": name, "owner": format!("alchemy:{name}") })),
+        );
+        assert_eq!(status, 201, "create: {body}\n{}", daemon.logs());
+        assert_eq!(body["managedBy"], Value::Null, "{body}");
+    }
+    let dev = Lease::take(&daemon, "dev", 60);
+    let artifact = stage_with(&dev, &daemon, greeter("v1"));
+
+    // The lease is live and its holder an admin, but its stack doesn't
+    // manage the App.
+    let changes = [
+        ("PATCH", "/apps/shop", Some(json!({ "memoryMb": 512 }))),
+        // The owner it already has, without `adopt`, takes nothing over.
+        (
+            "PATCH",
+            "/apps/shop",
+            Some(json!({ "owner": "alchemy:shop" })),
+        ),
+        (
+            "POST",
+            "/apps/shop/commit",
+            Some(only_worker("shop", &artifact)),
+        ),
+        ("DELETE", "/apps/shop", None),
+    ];
+    for (method, path, change) in changes {
+        let (status, body) = dev.request(&daemon, method, path, change);
+        assert_eq!(status, 409, "{method} {path}: {body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(
+            error.contains("no stack manages App shop") && error.contains("--adopt"),
+            "{method} {path}: {body}"
+        );
+    }
+    let (_, app) = daemon.request("GET", "/apps/shop", None);
+    assert_eq!(app["memoryMb"], Value::Null, "{app}");
+    assert_eq!(app["version"], Value::Null, "{app}");
+    assert_eq!(app["deleting"], false, "{app}");
+
+    // An operator presents no lease, and changes it as before; naming the
+    // owner it has binds it to no stack.
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 512 })));
+    assert_eq!((status, &body["memoryMb"]), (200, &json!(512)), "{body}");
+    let (status, body) = daemon.request(
+        "PATCH",
+        "/apps/shop",
+        Some(json!({ "owner": "alchemy:shop", "adopt": true })),
+    );
+    assert_eq!((status, &body["managedBy"]), (200, &Value::Null), "{body}");
+
+    // A takeover binds it to the lease's stack and stage, whether it changes
+    // the owner or the App already had it, as one from before leased creates.
+    let takeovers = [
+        ("shop", "alchemy:shop", Value::Null),
+        ("blog", "alchemy:worker", json!("alchemy:blog")),
+    ];
+    for (name, owner, previous) in &takeovers {
+        let (status, body) = dev.request(
+            &daemon,
+            "PATCH",
+            &format!("/apps/{name}"),
+            Some(json!({ "owner": owner, "adopt": true })),
+        );
+        assert_eq!(status, 200, "{name}: {body}\n{}", daemon.logs());
+        assert_eq!(body["owner"], *owner, "{body}");
+        assert_eq!(body["previousOwner"], *previous, "{body}");
+        assert_eq!(
+            body["managedBy"],
+            json!({ "stack": "shop", "stage": "dev" }),
+            "{body}"
+        );
+    }
+    daemon.stop();
+    let daemon = harness.daemon(&bucket);
+    let (status, body) = dev.request(
+        &daemon,
+        "POST",
+        "/apps/shop/commit",
+        Some(only_worker("shop", &artifact)),
+    );
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    let (status, body) = dev.request(&daemon, "DELETE", "/apps/shop", None);
+    assert_eq!(status, 204, "{body}");
+    // An operator still deletes an App a stack manages.
+    let (status, body) = daemon.request("DELETE", "/apps/blog", None);
+    assert_eq!(status, 204, "{body}");
+}
+
+#[test]
 fn a_change_whose_lease_is_taken_over_while_it_writes_is_abandoned() {
     let harness = Harness::start();
     let bucket = harness.bucket();

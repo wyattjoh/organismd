@@ -1345,14 +1345,17 @@ impl Claim {
     }
 
     /// Refuses unless the lease is live and belongs to the stack and stage
-    /// that manage App `app`, when any do; for a deploy token, some must.
+    /// that manage App `app`. One no stack manages changes under a lease only
+    /// through a takeover ([`Claim::check_takeover`]), an admin's included, so
+    /// a deploy misled about which App is its own can't touch it.
     pub async fn check_for(&self, app: &str, managed_by: Option<&ManagedBy>) -> Result<(), Error> {
-        // A deploy token reaches only Apps a stage of its Scope manages, so
-        // never one that none does.
         access::reach_app(self.scope.as_deref(), app, managed_by)?;
-        if let Some(managed_by) = managed_by
-            && *managed_by != self.managed_by
-        {
+        let Some(managed_by) = managed_by else {
+            return Err(Error::Conflict(format!(
+                "no stack manages App {app}, so a deploy can't change it; bind it to its stack with `adopt: true` (`alchemy deploy --adopt`), or change it without a Stack lease, as organismctl does"
+            )));
+        };
+        if *managed_by != self.managed_by {
             return Err(Error::Conflict(format!(
                 "App {app} is managed by stack {} stage {}, not by stack {} stage {} whose Stack lease was presented",
                 managed_by.stack, managed_by.stage, self.managed_by.stack, self.managed_by.stage

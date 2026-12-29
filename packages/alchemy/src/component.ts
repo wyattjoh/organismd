@@ -57,8 +57,15 @@ export const createBody = (name: string, owner: string, settings: AppSettings) =
  * created it. A create whose response was lost finds its App again by it.
  */
 export const ownerOf = Effect.fn(function* (fqn: string, instanceId: string) {
+  return `${yield* stackOwner}${fqn}/${instanceId}`;
+});
+
+/**
+ * What every owner tag of this stack and stage starts with.
+ */
+const stackOwner = Effect.gen(function* () {
   const stack = yield* Stack;
-  return `alchemy:${stack.name}/${stack.stage}/${fqn}/${instanceId}`;
+  return `alchemy:${stack.name}/${stack.stage}/`;
 });
 
 /**
@@ -400,7 +407,7 @@ export const deployMember = Effect.fn("Organism.deployMember")(function* (
  * `fqn`, as Alchemy's engine decides it: the resource's own `adopt(...)`,
  * else an enclosing `adopt(...)`, else the CLI's `--adopt`.
  */
-const adopting = Effect.fn(function* (fqn: string) {
+export const adopting = Effect.fn(function* (fqn: string) {
   const own = ((yield* Stack).resources[fqn] as { Adopt?: boolean } | undefined)?.Adopt;
   if (own !== undefined) {
     return own;
@@ -462,6 +469,7 @@ const createOwnApp = Effect.fn(function* (
         Effect.gen(function* () {
           const view = yield* client.getApp(app);
           if (view?.owner === owner) {
+            yield* recordedApp(client, worker, app);
             return false;
           }
           if (view === undefined) {
@@ -495,6 +503,68 @@ export const ownedApp = Effect.fn(function* (
   return view !== undefined && view.owner === (yield* ownerOf(worker.fqn, worker.instanceId))
     ? app
     : undefined;
+});
+
+/**
+ * Whether a resource of this stack and stage owns the App: any of them, since
+ * the App keeps the owner its first anchor gave it once that one is removed.
+ */
+export const ownedByStack = Effect.fn(function* (view: Client.AppView) {
+  return view.owner?.startsWith(yield* stackOwner) ?? false;
+});
+
+/**
+ * Whether the App `view`, which the state records for the Worker, still has
+ * to be bound to this stack: one of its own that no stack manages, as from
+ * before leased creates, which only a deploy that adopts may change. The
+ * state may name any App, so one that someone else owns is refused, whether
+ * or not this deploy adopts: `--adopt` takes over an App by the name a Worker
+ * declares, never by what the state alone says.
+ */
+export const needsBinding = Effect.fn(function* (
+  worker: { id: string; fqn: string },
+  view: Client.AppView,
+) {
+  if (!(yield* ownedByStack(view))) {
+    return yield* new AppConflictError({
+      message: `Organism: the state records Worker ${worker.id} in App ${view.name}, which ${view.owner ?? "another"} owns, not this stack, so it is left as it is. Correct the Worker's row in the state, or remove the Worker, which leaves that App alone`,
+    });
+  }
+  return (view.managedBy ?? undefined) === undefined;
+});
+
+/**
+ * Refuses to change the App `view`, one of this stack's own that no stack
+ * manages, unless this deploy adopts.
+ */
+export const refuseUnbound = Effect.fn(function* (
+  worker: { id: string; fqn: string },
+  view: Client.AppView,
+) {
+  if (yield* adopting(worker.fqn)) {
+    return;
+  }
+  return yield* new AppConflictError({
+    message: `Organism: Worker ${worker.id} deploys as App ${view.name}, which no stack manages; re-run with \`alchemy deploy --adopt\` to bind it to this stack`,
+  });
+});
+
+/**
+ * The App `app` the Worker already deploys as, as it stands, once this
+ * stack may change it: bound to it when this deploy adopts one of its own
+ * that no stack manages. `undefined` when there is no such App.
+ */
+const recordedApp = Effect.fn(function* (
+  client: Client.Client,
+  worker: { id: string; fqn: string },
+  app: string,
+) {
+  const view = yield* client.getApp(app);
+  if (view === undefined || !(yield* needsBinding(worker, view))) {
+    return view;
+  }
+  yield* refuseUnbound(worker, view);
+  return yield* client.updateApp(app, { owner: view.owner, adopt: true });
 });
 
 /**
@@ -594,16 +664,18 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   // The anchor owns the App it names; it Commits on a first deploy.
   const owner = rootOf(anchor.fqn) ?? committing[0]!;
   const settings = yield* settingsOf(members);
+  const committer = {
+    id: memberOf(owner.fqn)!.id,
+    fqn: owner.fqn,
+    instanceId: owner.instanceId,
+  };
   const created =
-    recorded === undefined
-      ? yield* createOwnApp(
-          client,
-          { id: memberOf(owner.fqn)!.id, fqn: owner.fqn, instanceId: owner.instanceId },
-          app,
-          settings,
-        )
-      : false;
-  const current = created ? undefined : yield* client.getApp(app);
+    recorded === undefined ? yield* createOwnApp(client, committer, app, settings) : false;
+  const current = created
+    ? undefined
+    : recorded === undefined
+      ? yield* client.getApp(app)
+      : yield* recordedApp(client, committer, app);
   const defaultScript = anchor.script;
   const workers = members.map((member) => {
     const policy = access.get(member.script);

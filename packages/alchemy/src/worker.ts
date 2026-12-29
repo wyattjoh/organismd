@@ -60,15 +60,19 @@ import * as Client from "./client.ts";
 import { makeCoordinator } from "./coordinator.ts";
 import { envConfig, envRefusal, nativeBindings, withSecrets, workerEnv } from "./env.ts";
 import {
+  adopting,
   type Deployed,
   deployComponent,
   deployMember,
   type Member,
   memberSecrets,
+  needsBinding,
   type OwnApp,
   ownAppChanged,
   ownedApp,
+  ownedByStack,
   refuseForeignApp,
+  refuseUnbound,
   type Root,
 } from "./component.ts";
 import { workerMigrations } from "./d1.ts";
@@ -440,6 +444,25 @@ const refuseForeignAppOf = Effect.fn(function* (
     return;
   }
   yield* refuseForeignApp(client, worker, script);
+});
+
+/**
+ * The App the root Worker `worker` of a component is recorded in, when it
+ * still has to be bound to this stack ({@link needsBinding}); one someone
+ * else owns is refused, so a plan fails before anything changes.
+ */
+const unboundAppOf = Effect.fn(function* (
+  client: Client.Client,
+  worker: { id: string; fqn: string },
+  output: WorkerAttributes | undefined,
+) {
+  if (!(yield* ownComponentOf(worker.fqn))?.roots.includes(worker.fqn)) {
+    return undefined;
+  }
+  const recorded = recordedAppsOf(yield* recordedWorkersOf(yield* Stack));
+  const app = namedApp(ownAppOf(output), recorded.get(worker.fqn))?.app;
+  const view = app === undefined ? undefined : yield* client.getApp(app);
+  return view !== undefined && (yield* needsBinding(worker, view)) ? view : undefined;
 });
 
 /**
@@ -999,6 +1022,11 @@ export const WorkerLive = () =>
               yield* legacyPrimaryAlias(fqn, (news as Props).name, output?.workerName),
             ),
           );
+          const unbound = yield* unboundAppOf(client, { id, fqn }, output);
+          const update =
+            unbound === undefined
+              ? Effect.succeed(UPDATE)
+              : refuseUnbound({ id, fqn }, unbound).pipe(Effect.as(UPDATE));
           const rows = newBindings as BindingRow[];
           // A `Worker.URL` or a resource in `env` is an Effect the plan never
           // resolves; its binding data carries it.
@@ -1014,7 +1042,7 @@ export const WorkerLive = () =>
               output,
               movedFrom(classMoves.planned, fqn, output?.workerName),
             );
-            return UPDATE;
+            return yield* update;
           }
           const props = news as Props;
           const script = yield* knownScriptName(id, instanceId, props, output);
@@ -1022,13 +1050,13 @@ export const WorkerLive = () =>
           yield* validate(fqn, props, rows, script, output, movedFrom(classPlan, fqn, script));
           yield* validateUrls(fqn, props, rows);
           if (!isResolved(newBindings)) {
-            return UPDATE;
+            return yield* update;
           }
           // A Consumer whose Queue this deploy creates is new, so the Worker
           // changes.
           const consumers = yield* consumersFor(fqn, script, false);
           if (consumers === undefined) {
-            return UPDATE;
+            return yield* update;
           }
           const selfUrl = yield* selfUrlFor(props, rows, script);
           const moves = moveSteps(classPlan.get(fqn) ?? []);
@@ -1075,7 +1103,9 @@ export const WorkerLive = () =>
               ),
               component.roots.includes(fqn),
             );
-          if (built.digest === output?.hash?.input && !renamed && !ownApp) {
+          // Binding the App is a change of its own.
+          const binds = unbound !== undefined && (yield* adopting(fqn));
+          if (built.digest === output?.hash?.input && !renamed && !ownApp && !binds) {
             // A Worker whose last deploy didn't finish reconciles all the
             // same.
             if ((yield* recorded(fqn)) !== undefined) {
@@ -1083,7 +1113,7 @@ export const WorkerLive = () =>
             }
             return { action: "noop" } as const;
           }
-          return UPDATE;
+          return yield* update;
         }),
         precreate: Effect.fn(function* ({ id, instanceId, news, bindings }) {
           const name = yield* knownScriptName(id, instanceId, news as Props, undefined);
@@ -1114,7 +1144,8 @@ export const WorkerLive = () =>
         // Prefix: the last of its Workers the state records, but for those
         // whose delete already began. Callers are deleted before their
         // callees, so the Worker that Commits the App, the only one that may
-        // know a member's App, goes first and hands that on.
+        // know a member's App, goes first and hands that on. An App this
+        // stack doesn't own is left alone, whatever the state records.
         delete: Effect.fn(function* ({ fqn, instanceId, output }) {
           const own = ownAppOf(output);
           if (own === undefined) {
@@ -1154,6 +1185,16 @@ export const WorkerLive = () =>
             return;
           }
           deletedApps.add(app);
+          // The state may name an App this stack doesn't own.
+          const view = yield* client.getApp(app);
+          if (view === undefined) {
+            return;
+          }
+          if (!(yield* ownedByStack(view))) {
+            return yield* Effect.logWarning(
+              `Organism: the state records Worker ${fqn} in App ${app}, which ${view.owner ?? "another"} owns, not this stack, so its delete leaves the App as it is`,
+            );
+          }
           yield* client.deleteApp(app);
         }),
       };
