@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { plugin as htmlServer } from "effect/ui/html/HtmlServerVite";
 import { defineConfig } from "vite";
+import { agents } from "./agents.ts";
 
 // The build prerenders the pages in `src/entry.server.ts` and emits a server
 // handler for every other request.
@@ -13,5 +14,5 @@ export default defineConfig({
     __ORGANISM_SMALL_SVG__: brand("organism-small"),
   },
   build: { outDir: "dist/client" },
-  plugins: [htmlServer({ entry: "/src/entry.server.ts", serverOutDir: "dist/server" })],
+  plugins: [agents(), htmlServer({ entry: "/src/entry.server.ts", serverOutDir: "dist/server" })],
 });

@@ -3,6 +3,7 @@
 @import "@fontsource/paper-mono/600.css";
 @import "@fontsource/paper-mono/700.css";
 @import "./home.css";
+@import "./docs.css";
 
 /* Dark is the default. Mint means "live" and nothing else. */
 :root {
@@ -43,7 +44,7 @@ section { padding: clamp(4rem, 7.5vw, 6.5rem) var(--gutter); }
 .split > div:first-child { display: grid; gap: 1.25rem; justify-items: start; }
 
 .top { display: flex; justify-content: space-between; align-items: center; height: 76px; padding: 0 var(--gutter); border-bottom: 1px solid var(--hair); }
-.wordmark { display: inline-flex; align-items: center; gap: 0.6rem; font-weight: 600; font-size: 1.15rem; letter-spacing: -0.03em; }
+.wordmark { display: inline-flex; align-items: center; gap: 0.6rem; font-weight: 600; font-size: 1.15rem; letter-spacing: -0.03em; text-decoration: none; }
 .wordmark .mascot { width: 44px; margin-left: -6px; }
 .top-links { display: flex; align-items: center; gap: 1.25rem; font-size: 0.95rem; }
 .top-links a { text-decoration: none; }
@@ -99,6 +100,7 @@ section { padding: clamp(4rem, 7.5vw, 6.5rem) var(--gutter); }
 .missing { min-height: 70vh; display: grid; place-content: center; gap: 1rem; padding: 2rem; text-align: center; }
 .foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.75rem 3rem; padding: 2rem var(--gutter) 3rem; border-top: 1px solid var(--hair); color: var(--muted); font-size: 0.9rem; }
 .foot p { max-width: none; }
+.foot-links { display: flex; flex-wrap: wrap; gap: 0.75rem 1.5rem; }
 
 @media (max-width: 960px) {
   .split { grid-template-columns: minmax(0, 1fr); }

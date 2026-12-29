@@ -1,0 +1,13 @@
+.docs section + section { border-top: 1px solid var(--hair); }
+.docs section { padding-block: clamp(3rem, 5vw, 4.5rem); }
+.docs p { color: var(--muted); }
+.docs p code, .docs dt code { color: var(--text); overflow-wrap: anywhere; }
+.docs-intro { display: grid; gap: 1.25rem; }
+.docs-blocks { display: grid; gap: 1rem; min-width: 0; }
+.docs-blocks > * { min-width: 0; }
+.docs-blocks .code { padding-block: 1.25rem; }
+.docs-options { display: grid; border: 1px solid var(--hair); border-radius: 12px; background: var(--panel); }
+.docs-options > div { display: grid; gap: 0.35rem; padding: 1.25rem 1.5rem; }
+.docs-options > div + div { border-top: 1px solid var(--hair); }
+.docs-options dt { font-weight: 600; }
+.docs-options dd { color: var(--muted); font-size: 0.95rem; }

@@ -117,7 +117,7 @@ export const Home = Html.component({
           ),
         ),
         h.section.class("a-works split").children(
-          h.div(h.h2("What grows here"), h.p("Containers are not supported.")),
+          h.div(h.h2("What grows here"), h.p("Containers are not supported yet.")),
           h.ul(works.map(({ id, name }) => h.li.key(id).children(Glyph(h, id), name))),
         ),
         h.section.class("a-code split").children(

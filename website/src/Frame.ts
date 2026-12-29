@@ -1,11 +1,13 @@
 import type { Html } from "effect/ui/html";
 import { GITHUB } from "./content.ts";
 import { Mascot } from "./Mascot.ts";
+import { AppRoute } from "./routes.ts";
 
 export const Header = <M>(h: Html.H<M>, options: { readonly swapped: M }) =>
   h.header.class("top").children(
-    h.span.class("wordmark").children(Mascot(h, { uid: "logo", small: true }), "Organism"),
+    h.a.class("wordmark").attr("href", AppRoute.Home.href()).children(Mascot(h, { uid: "logo", small: true }), "Organism"),
     h.div.class("top-links").children(
+      h.a.attr("href", AppRoute.Docs.href()).children("Docs"),
       h.a.attr("href", GITHUB).children("GitHub"),
       h.button
         .class("theme")
@@ -25,5 +27,8 @@ export const Header = <M>(h: Html.H<M>, options: { readonly swapped: M }) =>
 export const Footer = <M>(h: Html.H<M>) =>
   h.footer.class("foot").children(
     h.p("Built on workerd, Alchemy and Tailscale. MIT licensed. Not affiliated with Cloudflare."),
-    h.a.attr("href", GITHUB).children("github.com/wyattjoh/organismd"),
+    h.div.class("foot-links").children(
+      h.a.attr("href", "/llms.txt").attr("rel", "external").children("llms.txt"),
+      h.a.attr("href", GITHUB).children("github.com/wyattjoh/organismd"),
+    ),
   );

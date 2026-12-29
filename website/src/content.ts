@@ -32,6 +32,10 @@ export const swap: ReadonlyArray<CodeLine> = [
   line(");"),
 ];
 
+/** Plain code, one CodeLine per line. */
+export const plain = (text: string): ReadonlyArray<CodeLine> =>
+  text.split("\n").map((each) => line(each));
+
 export const Code = <M>(h: Html.H<M>, lines: ReadonlyArray<CodeLine>, label: string) =>
   h.pre.class("code").attrs({ tabindex: "0", role: "region", "aria-label": label }).children(
     h.code(

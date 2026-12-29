@@ -12,15 +12,13 @@ Map the scope to the registry in the application's `.npmrc`, with nothing else i
 
 The package-read credential belongs in the user's own untracked `~/.npmrc` (`//git.trex-neon.ts.net/api/packages/wyattjoh/npm/:_authToken=<token>`, mode 0600), never in the repository; a project `_authToken` line would override it. Reuse a saved credential, and ask the user before writing one.
 
-Install the provider with the Alchemy and Effect versions its released manifest pins, and upgrade the three together rather than accepting a different prerelease. The current set, as the template pins it:
+Install the provider alone. Its manifest pins the Alchemy, `@alchemy.run/cloudflare` and Effect versions it was built with, so they come along:
 
 ```sh
-bun add --exact @wyattjoh/organism-alchemy@0.6.1 alchemy@2.0.0-beta.83 effect@4.0.2
+bun add @wyattjoh/organism-alchemy
 ```
 
-Provider releases after 0.8.0 pin Alchemy 2.0.0-beta.87 or newer, whose Cloudflare providers live in their own package: also install `@alchemy.run/cloudflare` at exactly Alchemy's version, and import `Cloudflare` from it rather than `alchemy/Cloudflare`.
-
-Pin every `@effect/*` package the application resolves to the same Effect version through `overrides` (the template's `package.json` lists them); separate Effect copies can make Redacted secrets unreadable. To move to a newer provider release, read its `packages/alchemy/package.json` at the `organism-alchemy-v<version>` tag of an organismd checkout for the matching pins. Commit the generated lockfile with its registry tarball and integrity.
+An application that already depends on any of them must resolve to the same versions: read the installed provider's `package.json`, match its pins, and hold every `@effect/*` package at that Effect version through `overrides`. Check with `bun why effect` that there is one copy; separate Effect copies can make Redacted secrets unreadable. Import `Cloudflare` from `@alchemy.run/cloudflare`, not from `alchemy/Cloudflare`, which provider releases up to 0.8.0 used. Commit the generated lockfile with its registry tarball and integrity.
 
 Adapt the existing package manager and lockfile rather than adding a second one. Confirm the application can import `alchemy`, `@alchemy.run/cloudflare` (on the newer releases), `effect/Effect`, and `@wyattjoh/organism-alchemy`, and run its typecheck before deploying.
 

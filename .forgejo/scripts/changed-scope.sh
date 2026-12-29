@@ -79,6 +79,8 @@ classify() {
     packages/alchemy/package.json) package_json_scope ;;
     packages/alchemy/*) echo alchemy ;;
     packages/console/*) echo console ;;
+    # website.yml checks and deploys the website.
+    website/*) echo checks ;;
     *.md | docs/* | .claude/* | skills/* | LICENSE | .gitignore | .editorconfig | lefthook.yml | .release-please-manifest.json | release-please-config.json)
       echo checks ;;
     *) echo full ;;

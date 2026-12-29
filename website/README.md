@@ -7,10 +7,19 @@ bun install
 bun run preview    # build, serve on http://127.0.0.1:5301
 bun run dev        # Vite dev server on the same port
 bun run typecheck
-bun run deploy     # real Cloudflare, with your Alchemy profile
+bun run deploy --stage prod   # organismd.dev, with your Alchemy profile
 ```
 
 - **Theme:** dark by default. The header button swaps to light and keeps the choice in `localStorage`; the script in `index.html` applies it before the first paint. Both palettes are at the top of `src/styles.css`.
 - **Type:** Paper Mono for everything, with ligatures off in code.
 - **Mascot:** `src/Mascot.ts` draws it from `public/brand/organism-on-dark.svg`, and from `organism-small.svg` in the header. The light theme hides the lilac keyline. `vite.config.ts` reads both files at build time, so replacing them, with the same ids, changes every mascot.
 - **Motion:** only in answer to a click, plus a blink now and then. Reduced motion turns both off.
+- **Docs:** `src/docs-content.ts` holds the text once, for the `/docs` page and for `/docs.md`.- **Agents:** `agents.ts` writes `/llms.txt`, `/llms-full.txt`, `/docs.md` and `/.well-known/agent-skills/` at build time. The skills are the repository's own `skills/`, so edit them there. The dev server doesn't serve these files; use `bun run preview`.
+
+## Deploy from CI
+
+`.forgejo/workflows/website.yml` checks every pull request that touches `website/` or `skills/`. On `main` it also deploys `organismd.dev`, once these are set:
+
+1. Deploy once from your own machine, which creates Alchemy's state store in the Cloudflare account.
+2. Add the repository secrets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`.
+3. Set the repository variable `DEPLOY_WEBSITE` to `true`.

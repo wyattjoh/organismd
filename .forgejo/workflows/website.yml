@@ -1,0 +1,40 @@
+name: website
+
+on:
+  push:
+    branches: [main]
+    paths: ["website/**", "skills/**", ".forgejo/workflows/website.yml"]
+  pull_request:
+    paths: ["website/**", "skills/**", ".forgejo/workflows/website.yml"]
+  workflow_dispatch:
+
+# Never cancel a deploy halfway; a newer pull request push replaces its check.
+concurrency:
+  group: website-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  website:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7
+      # Alchemy's Vite build needs Node next to Bun.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - run: npm install --global bun@1.4.4
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run build
+      # Deploys organismd.dev. Off until the repository variable is set, and it
+      # needs a Cloudflare token that can edit Workers and the domain's zone.
+      - name: Deploy
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_WEBSITE == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: bun run deploy --stage prod --yes

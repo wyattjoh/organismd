@@ -8,12 +8,14 @@ const handler: (request: Request) => Promise<Response> =
 
 const server = Bun.serve({
   hostname: "127.0.0.1",
-  port: 5301,
+  port: Number(process.env.PORT ?? 5301),
   async fetch(request) {
     const path = decodeURIComponent(new URL(request.url).pathname);
     if (!path.includes("..")) {
       const file = Bun.file(`${root}client${path === "/" ? "/index.html" : path}`);
       if (await file.exists()) return new Response(file);
+      const page = Bun.file(`${root}client${path}.html`);
+      if (await page.exists()) return new Response(page);
     }
     return handler(request);
   },

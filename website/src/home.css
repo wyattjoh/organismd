@@ -31,6 +31,7 @@
 .a-works ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; overflow: hidden; border: 1px solid var(--hair); border-radius: 12px; background: var(--hair); }
 .a-works li { display: grid; gap: 0.9rem; padding: 1.4rem; background: var(--panel); font-weight: 500; }
 .a-works .glyph { width: 36px; }
+.a-works.split, .a-code.split { align-items: center; }
 .a-code p { color: var(--muted); }
 .a-code p code { color: var(--text); }
 

@@ -23,6 +23,7 @@
     "src",
     "scripts",
     "alchemy.run.ts",
-    "vite.config.ts"
+    "vite.config.ts",
+    "agents.ts"
   ]
 }
