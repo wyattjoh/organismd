@@ -40,7 +40,7 @@ install -d -m 700 /etc/organism
 
 Only the daemon's user should be able to read the file. The daemon does not check its mode for you. Under systemd, you can set `"secrets": {}` and provide a credential named `organism-secrets-identity` instead. The daemon refuses to start if the key is in the `ORGANISM_SECRETS_IDENTITY` environment variable.
 
-The identity protects each app's secrets, the redacted values in Alchemy state, and each app's storage key in the scoped [storage credential modes](/docs/security#storage-credentials). Without one, Organism refuses a deploy that carries secrets. It never falls back to plaintext.
+The identity also protects redacted Alchemy state and, in the scoped [storage credential modes](/docs/security#storage-credentials), each app's storage key. Without one, Organism refuses a deploy that carries secrets. It never falls back to plaintext.
 
 ### Back it up
 
@@ -62,7 +62,7 @@ Keep a copy of the identity somewhere other than the host and the bucket. **If y
 
 ## Rotate a secret
 
-Change the value at its source and deploy again:
+Change the value and deploy again:
 
 ```sh
 API_KEY="$NEW_KEY" bunx --bun alchemy deploy --stage prod

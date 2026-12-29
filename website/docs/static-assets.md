@@ -1,6 +1,6 @@
 # Static assets and websites
 
-An app can serve static files beside its worker, or files alone with no worker code. They are served from the host's disk, with no content delivery network in front unless you add one.
+An app's static files are served from the host's disk, with no content delivery network in front unless you add one.
 
 ## Serve a directory
 
@@ -59,7 +59,7 @@ The Next.js, Nuxt, SvelteKit, Octane, Vinext, Vocs and Waku helpers are refused.
 
 The server code must reduce to one JavaScript module, plus any WebAssembly. Organism merges a framework's chunks, and the plan fails if it can't.
 
-Anything the build sees may end up in browser code. Secrets never reach it, but plain `env` values do. The Vite, Foldkit and Effect UI helpers pass only names that start with `VITE_`. Read [secrets](/docs/secrets) in the running worker instead.
+Secrets never reach the build, but plain `env` values do and may end up in browser code. The Vite, Foldkit and Effect UI helpers pass only names that start with `VITE_`. Read [secrets](/docs/secrets) in the running worker instead.
 
 ## Limits
 
@@ -78,6 +78,5 @@ Symbolic links and special files are refused.
 ## Differences from Cloudflare
 
 - **Range requests return the whole file**, with a `200` and not a `206`. This affects video seeking and resumable downloads. Put large media in [R2](/docs/r2) and serve it from a worker, which can support ranges.
-- Caching headers work in browsers and in any proxy or CDN you add, but Organism has no edge cache.
 - Changing only a file still [replaces the app's process](/docs/deploys), but the app's reported version stays the same.
 - `serveDirectly` is refused.

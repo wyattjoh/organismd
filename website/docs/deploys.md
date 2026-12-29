@@ -1,6 +1,6 @@
 # Deploys
 
-A deploy starts a new workerd process beside the one that is serving, waits until it is ready, and then moves traffic to it. If the new process does not become ready, the old one keeps serving. A few changes [stop the app first](/docs/deploys#deploys-that-stop-the-app-first).
+A deploy starts the new version beside the old one, and moves traffic once it is ready. If it never is, the old one keeps serving. A few changes [stop the app first](/docs/deploys#deploys-that-stop-the-app-first).
 
 ## From command to traffic
 

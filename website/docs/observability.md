@@ -90,7 +90,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8081/status \
 
 There is no unauthenticated health endpoint and no Prometheus endpoint.
 
-`GET /events` streams newline-delimited JSON. Each line is a complete status document, sent after each change and at least every 5 seconds. There is no history, so store the feed yourself if you want a record.
+`GET /events` sends one full status document per line (newline-delimited JSON), after each change and at least every 5 seconds. It keeps no history.
 
 ## The console
 

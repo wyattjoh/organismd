@@ -31,11 +31,11 @@ export default {
 };
 ```
 
-Every class uses SQLite storage, so `ctx.storage.sql` and the key-value methods are both available. New classes need no migrations.
+Every class uses SQLite storage, and new classes need no migrations.
 
 ## Storage
 
-A write is acknowledged only after the bucket has it, so acknowledged writes [survive the loss of the host](/docs/guarantees). Write speed therefore depends on the bucket, and one on the same network is much faster than a remote one.
+A write is acknowledged only once the bucket has it, so it [survives the loss of the host](/docs/guarantees), and write speed depends on how close the bucket is.
 
 An idle object leaves memory after about ten seconds. Keep important state in storage, not only in class fields.
 
@@ -58,7 +58,7 @@ Organism's test suite does not yet exercise a user-defined alarm directly, thoug
 
 ## WebSockets
 
-Workers and objects can accept WebSockets. workerd also implements the hibernation API (`ctx.acceptWebSocket()`), but Organism's tests do not cover it.
+Organism's tests do not cover the hibernation API (`ctx.acceptWebSocket()`).
 
 **Every deploy or restart of the app closes its WebSockets**, even if the deploy changes only another worker in the same app. Hibernation does not prevent this. Clients must reconnect and restore their session from storage.
 

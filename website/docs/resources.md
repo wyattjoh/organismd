@@ -1,7 +1,5 @@
 # Resources
 
-Organism splits one memory budget among your apps, and the kernel kills an app that exceeds its share. CPU is not limited. Each app also gets a small block of local ports.
-
 ## The memory budget
 
 `budget.memoryMb` is the memory you give to apps. Apps with an explicit limit get exactly that amount, and the others split the rest evenly. With a budget of 4096:

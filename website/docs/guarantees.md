@@ -62,7 +62,7 @@ A daemon started after a crash waits up to 35 seconds for the old lease to expir
 
 ## Requests in flight
 
-Organism does not promise that a running request finishes when its instance stops. A deploy or clean shutdown allows it [a second or two](/docs/deploys#requests-during-a-roll). A crash or a lost lease cuts it at once.
+A deploy or clean shutdown gives a running request only [a second or two](/docs/deploys#requests-during-a-roll). A crash or a lost lease cuts it at once.
 
 A cancelled Durable Object request is not sent again, because it may already have had an effect. The client has to decide whether to retry. Every deploy or restart closes WebSockets, and clients must reconnect.
 

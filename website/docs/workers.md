@@ -24,7 +24,7 @@ export default Alchemy.Stack(
 );
 ```
 
-Ordinary module workers and Alchemy's Effect-native workers both work. The build must produce one JavaScript module, plus any WebAssembly modules. Split bundles and Python workers are refused.
+Module workers and Effect-native workers both work. The build must produce one JavaScript module, plus any WebAssembly modules. Split bundles and Python workers are refused.
 
 ## Bound workers become one app
 
@@ -54,17 +54,13 @@ A deployed worker's pinned `name` cannot change.
 
 ## Process and restarts
 
-Each app is one workerd process on one host, and its JavaScript runs on one thread by default. Module-level variables are lost at every restart.
+An app's JavaScript runs on one thread by default. Module-level variables are lost at every deploy and restart.
 
 Every deploy replaces the process. Long downloads, streaming responses and WebSockets can be cut, so clients should reconnect. Some deploys also cause a brief outage. See [Deploys](/docs/deploys).
 
 ## Limits
 
-Organism limits the [memory](/docs/resources) of the whole app. An app that exceeds its limit is killed and restarted. You can set the limit on any member:
-
-```ts
-organism: { memoryMb: 256 },
-```
+The [memory limit](/docs/resources) covers the whole app, and an app that exceeds it is killed and restarted. Set it on any member with `organism: { memoryMb: 256 }`.
 
 There is no CPU limit, so a busy loop in one worker blocks every worker in the app. Request bodies over 1 GiB receive status 413. The operator can lower that with `limits.maxRequestBodyBytes`.
 
@@ -95,7 +91,7 @@ const worker = env.LOADER.get("sum", () => ({
 return worker.getEntrypoint().fetch(request);
 ```
 
-Loaded code runs in its own isolate, but in the app's process and under its memory limit. Do not treat it as a strong boundary for hostile code.
+Loaded code shares the app's process and memory limit. Do not treat it as a strong boundary for hostile code.
 
 ## Differences from Cloudflare
 

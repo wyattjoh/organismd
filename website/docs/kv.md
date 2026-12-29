@@ -1,6 +1,6 @@
 # KV
 
-A KV namespace is a private key-value store that belongs to one app and lives in your bucket. Your worker uses the ordinary Workers KV API, but there is one copy of the data and no global edge cache.
+A KV namespace belongs to one app and lives in your bucket. Your worker uses the ordinary Workers KV API, but there is no global edge cache.
 
 ## Declare a namespace
 
@@ -18,7 +18,7 @@ yield* Cloudflare.Worker("Api", {
 
 > Changing the name gives the app a new, empty namespace. The old data stays in the bucket under the old name.
 
-Two apps never share a namespace. If both bind it, each gets its own copy and the plan warns you. See [apps and workers](/docs/architecture#apps-and-workers).
+If two apps bind it, each gets its own copy and the plan warns you. See [apps and workers](/docs/architecture#apps-and-workers).
 
 ## Consistency
 
@@ -26,7 +26,7 @@ A `put()` that has returned is stored in the bucket. Reads normally see earlier 
 
 The exception is a deploy, when the old and new processes can briefly both serve requests. A read may then return a value, or a remembered absence, up to 60 seconds old, or as old as the `cacheTtl` you pass to `get()`. `list()` is not cached.
 
-KV has no transactions or conditional writes. For counters, locks and anything that reads before it writes, use [Durable Objects](/docs/durable-objects) or [D1](/docs/d1).
+KV has no transactions or conditional writes. For counters, locks and read-then-write, use [Durable Objects](/docs/durable-objects) or [D1](/docs/d1).
 
 ## Limits
 
@@ -64,6 +64,6 @@ Don't edit KV's files in the bucket. They are in workerd's internal format.
 
 ## Differences from Cloudflare
 
-- Cloudflare's KV is eventually consistent worldwide. Don't rely on the stronger behavior here if you also deploy the worker to Cloudflare.
+- Don't rely on the stronger behavior here if you also deploy the worker to Cloudflare.
 - Removing the namespace from your stack doesn't delete its data. Deleting the app does.
 - The Cloudflare dashboard, REST API and Wrangler can't see it.

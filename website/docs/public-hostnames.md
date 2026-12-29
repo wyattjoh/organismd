@@ -4,11 +4,11 @@ A worker can be reached from the internet at a hostname you own, through a Cloud
 
 Nothing is public by default. A worker must ask for a hostname, and the host's config must allow the domain.
 
-Requests travel from Cloudflare through the tunnel to `cloudflared` on your host, then to [Pingap](https://github.com/vicanso/pingap), a local proxy that picks the app. The daemon runs both programs and updates the routes on each deploy.
+The daemon runs `cloudflared` and [Pingap](https://github.com/vicanso/pingap), a local proxy that picks the app, and updates the routes on each deploy.
 
 ## Set it up
 
-You create the tunnel and the DNS record once. These steps use `apps.example.com`.
+These steps use `apps.example.com`.
 
 1. **Create the tunnel.** In the Cloudflare dashboard, create a remotely managed tunnel. Give it a public hostname, `*.apps.example.com`, that points to `http://127.0.0.1:8090`. Set the catch-all rule to `http_status:404`.
 2. **Add DNS.** Create a proxied `CNAME` for `*.apps.example.com` that points to `<tunnel id>.cfargotunnel.com`.

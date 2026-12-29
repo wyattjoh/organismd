@@ -10,7 +10,7 @@ API tokens decide who can deploy apps, read status and change data over the netw
 
 ## The API address
 
-`organismctl` uses a Unix socket on the host, which needs no token: anyone who can open it is an admin. Alchemy, CI and the console use a TCP listener, where every request needs a token. It is off until you set `api.listen`:
+`organismctl` uses a Unix socket that needs no token, so anyone who can open it is an admin. Alchemy, CI and the console use a TCP listener, which needs a token and is off until you set `api.listen`:
 
 ```jsonc
 { "api": { "listen": "127.0.0.1:8081" } }

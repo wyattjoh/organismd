@@ -2,8 +2,6 @@
 
 Organism is built for one operator running their own apps on their own Linux host. It assumes that app code may have exploitable bugs, and limits what a compromised app can reach. **It is not a boundary for hostile tenants**, so do not use it to host code from people who distrust each other.
 
-A sandbox around each app's process protects the host. A storage key for each app, if you choose that mode, protects the bucket.
-
 ::Diagram{name="trust" caption="The app is the boundary, not the worker." text="On a trusted host, app A and app B each run in their own sandbox. Two workers in app A share one process and its data. Landlock blocks app A and app B from each other, and from organismd, which holds the credentials and serves the API."}
 
 ## Trust boundaries

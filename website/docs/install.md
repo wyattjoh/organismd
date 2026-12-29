@@ -1,6 +1,6 @@
 # Install
 
-Organism needs an x86_64 Linux host with a recent kernel, an S3 bucket, and two programs: `organismctl`, which is also the daemon, and `workerd`. The [Nix](https://nixos.org/download) flake provides both.
+Organism needs an x86_64 Linux host, an S3 bucket, and the `organismctl` and `workerd` programs from its [Nix](https://nixos.org/download) flake.
 
 ## The Nix flake
 
@@ -10,7 +10,7 @@ Organism needs an x86_64 Linux host with a recent kernel, an S3 bucket, and two 
 | `workerd` | The exact workerd release this version needs. |
 | `nixosModules.organism` | Runs the daemon as a service on [NixOS](#nixos). |
 
-Try it without installing anything:
+Try it without installing:
 
 ```sh
 nix run github:wyattjoh/organismd -- --version

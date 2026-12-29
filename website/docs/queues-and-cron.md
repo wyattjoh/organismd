@@ -1,6 +1,6 @@
 # Queues and cron
 
-Queues let a worker hand work to a later invocation, and cron triggers run a worker on a schedule. Both run inside your app and need no outside service.
+Queues and cron triggers run inside your app and need no outside service.
 
 ## Send and consume messages
 
@@ -62,8 +62,6 @@ Delivery is **at least once** and order is not guaranteed, so handlers must tole
 | `retryDelay` | 0 seconds | `message.retry({ delaySeconds })` overrides it |
 | `maxConcurrency` | No set limit | At most 1024 |
 
-A handler that returns normally acknowledges every message it did not explicitly retry. A handler that throws retries every message it did not explicitly acknowledge.
-
 When retries run out, the message goes to the dead-letter queue. **Without a dead-letter queue, it is deleted.** Give the dead-letter queue a consumer as well.
 
 **Every message is deleted after four days**, delivered or not, including messages in a dead-letter queue.
@@ -99,7 +97,7 @@ export default {
 
 Effect-native workers can use `Cloudflare.Workers.cron`.
 
-Expressions have five fields and use **UTC**. As on Cloudflare, weekdays run from 1 for Sunday to 7 for Saturday, while in standard cron 1 is Monday. Names such as `MON` avoid the confusion. The plan does not check expressions, and the scheduler refuses ranges that run backwards, such as `FRI-MON`.
+Expressions have five fields and use **UTC**. As on Cloudflare, weekday 1 is Sunday, not Monday as in standard cron, so prefer names such as `MON`. The plan does not check expressions, and the scheduler refuses ranges that run backwards, such as `FRI-MON`.
 
 ### When a run fails or is missed
 

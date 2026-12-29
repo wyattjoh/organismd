@@ -1,6 +1,6 @@
 # Workflows
 
-A workflow is a function made of named steps whose results are saved, so it continues after a restart instead of starting over. Organism runs Cloudflare's Workflows API on the engine that ships with workerd, inside your app's process.
+Organism runs Cloudflare's Workflows API on the engine that ships with workerd, inside your app's process.
 
 ## Declare a workflow
 
@@ -43,11 +43,11 @@ export default {
 
 Effect-native workflows, declared by extending `Cloudflare.Workflow`, work too.
 
-You can also pause, resume, restart and terminate an instance. Batch creation of up to 100 instances, instance deletion and per-instance retention come from workerd, but Organism's tests do not cover them.
+Instances can be paused, resumed, restarted and terminated. Batch creation of up to 100 instances, instance deletion and per-instance retention come from workerd, but Organism's tests do not cover them.
 
 ## Write steps that can repeat
 
-When an instance resumes after a restart, `run()` executes **from the beginning**. Completed steps return their saved results, and sleeps and event waits keep their deadlines. Code outside a step runs again, so put side effects and random values inside `step.do()`.
+As on Cloudflare, a resumed instance runs `run()` **from the beginning** and reuses saved step results, so put side effects and random values inside `step.do()`.
 
 A step runs **at least once**. If the process stops before the result is saved, the step runs again. Give calls such as payments an idempotency key built from the instance ID and step name.
 
@@ -65,10 +65,7 @@ Set `retries` and `timeout` on a step to change them. Throw `NonRetryableError` 
 
 ## Deploys and crashes
 
-Every deploy of the app affects its instances:
-
-- **Waiting or sleeping:** the instance keeps its deadline.
-- **Running a step:** the step has about one second to finish. After that, the attempt counts as failed and is retried. A step with a retry limit of 0 fails.
+On every deploy, a waiting or sleeping instance keeps its deadline. A running step has about one second to finish. After that, the attempt counts as failed and is retried, and a step with a retry limit of 0 fails.
 
 An interrupted step can take about ten minutes to resume. Any call to the instance, such as `status()`, wakes it sooner.
 

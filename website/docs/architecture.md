@@ -39,7 +39,7 @@ Each app is its own workerd cluster, normally with one process. Cluster mode kee
 
 Cluster mode is an experimental workerd feature. Organism pins one exact release and will not start with another.
 
-The bucket is the source of truth, and files on the host are working copies. Only one organismd may use a bucket at a time. If it loses contact with the bucket for too long, it stops every app. [State and recovery](/docs/state-and-recovery) covers the bucket's contents, this rule and moving hosts.
+The bucket is the source of truth, and only one organismd may use it at a time. If that daemon loses contact with the bucket for too long, it stops every app. See [State and recovery](/docs/state-and-recovery).
 
 ## The path of a request
 
@@ -50,11 +50,9 @@ The bucket is the source of truth, and files on the host are working copies. Onl
 
 Without Tailscale or a public hostname, an app is reachable only on its loopback port, which can change with each deploy.
 
-The apps still depend on the daemon, which is their parent process. On Linux they stop when it stops or crashes, and return when it starts again. Run it under a service manager such as systemd.
+The daemon is the apps' parent process, so on Linux they stop when it stops or crashes, and return when it starts again. Run it under a service manager such as systemd.
 
 ## The path of a deploy
-
-A deploy starts a new process beside the old one and moves traffic once the new one is ready.
 
 ::Diagram{name="roll" caption="The old process serves until the new one is ready and recorded." text="After a commit, the new process starts while the old one keeps serving. When the new process is ready, organismd records it with one conditional write to the registry, then moves traffic to it. The old process hands over its objects and stops. If the new process is not ready in time, it is stopped and the old one keeps serving."}
 

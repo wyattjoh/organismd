@@ -44,7 +44,7 @@ ORGANISM_TAILSCALE_CLIENT_SECRET=tskey-client-...
 
 Put `tailscaled` 1.98.9 or newer on the daemon's `PATH`. On NixOS, set `extraPackages = [ pkgs.tailscale ]`.
 
-`port` is optional. Set it and open it for UDP if a host firewall would otherwise force clients onto a slower Tailscale relay. On NixOS, `openTailscaleFirewall = true` opens it.
+`port` is optional. If a host firewall forces clients onto a slower Tailscale relay, set it and open it for UDP (`openTailscaleFirewall = true` on NixOS).
 
 ### 4. Check it
 

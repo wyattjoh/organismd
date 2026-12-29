@@ -34,7 +34,7 @@ After a crash, the next daemon waits up to 35 seconds by default for the bucket'
 
 ## Move to another host
 
-Install Organism on the new host with the same config, age identity and credentials, stop the old daemon, and start the new one. [State and recovery](/docs/state-and-recovery#move-to-a-replacement-host) has the steps.
+[State and recovery](/docs/state-and-recovery#move-to-a-replacement-host) has the steps.
 
 ## Undo a bad deploy
 

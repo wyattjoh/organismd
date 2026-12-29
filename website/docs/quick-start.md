@@ -1,6 +1,6 @@
 # Quick start
 
-`@wyattjoh/organism-alchemy` deploys an Alchemy stack to your own Organism. You need Bun, and a host already running organismd. To set one up, [install it with the Nix flake](/docs/install).
+You need Bun, and a host already running organismd. To set one up, [install it with the Nix flake](/docs/install).
 
 ## Install the package
 
