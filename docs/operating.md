@@ -125,7 +125,7 @@ The management HTTP API exposes these methods below `/apps/{name}`. Percent-enco
 
 KV bulk puts and deletes accept 1–1000 entries and try each key independently and return `{"results":[{"key":"a","status":204}]}` in input order, with an `error` on each failed entry. They are not transactions; the CLI prints these results and exits nonzero if any entry fails.
 
-On TCP, a deploy token must have `operator` and reach the App's Scope; observers cannot use these routes. An unbound resource returns 404, a Roll returns 409, and no acknowledged Instance returns 503. `operator.maxBodyBytes` limits management request bodies to 100 MiB by default; the underlying protocols may have smaller limits (for example, 25 MiB per KV value). Known-length uploads stream directly, while the daemon stages an unknown-length upload in a temporary file to enforce the ceiling before forwarding it. The retired `organismctl celld` and `POST /apps/{name}/celld` are no longer available.
+On TCP, a deploy token must have `operator` and reach the App's Scope; observers cannot use these routes. An unbound resource returns 404, a Roll returns 409, and no acknowledged Instance returns 503. `operator.maxBodyBytes` limits management request bodies to 100 MiB by default; the underlying protocols may have smaller limits (for example, 25 MiB per KV value). A D1 reply (query results or the migration list) over 32 MiB of JSON is refused with 400; its statements may already have run. Known-length uploads stream directly, while the daemon stages an unknown-length upload in a temporary file to enforce the ceiling before forwarding it. The retired `organismctl celld` and `POST /apps/{name}/celld` are no longer available.
 
 ## Sandbox Instances
 

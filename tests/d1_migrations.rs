@@ -486,3 +486,47 @@ fn the_first_migration_error_survives_an_empty_disk_restore() {
         restored.logs()
     );
 }
+
+/// A query answering `rows` rows of one MiB of a control character, which
+/// JSON writes in six bytes: a reply of `6 * rows` MiB from a result well
+/// within what workerd's D1 service returns.
+fn escaped_rows(rows: u32) -> Value {
+    json!({ "sql": format!(
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < {rows}) \
+         SELECT replace(hex(zeroblob(524288)), '0', char(1)) AS text FROM c"
+    ) })
+}
+
+#[test]
+fn an_oversized_d1_reply_is_refused_and_the_app_keeps_serving() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let artifact = daemon.stage(d1_worker("v1", &[("DB", "shop-db", None)], &[]));
+    committed(&daemon, &[(&artifact, "shop")]);
+    let pid = app(&daemon)["instances"][0]["pid"].clone();
+    let query = |body| daemon.request("POST", "/apps/shop/d1/shop-db/query", Some(body));
+
+    // Under the 32 MiB limit, the whole reply comes back.
+    let (status, body) = query(escaped_rows(5));
+    assert_eq!(status, 200, "{}", daemon.logs());
+    let rows = body[0]["results"].as_array().expect("results");
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[4]["text"], "\u{1}".repeat(1024 * 1024));
+
+    let (status, body) = query(escaped_rows(6));
+    assert_eq!(status, 400, "{}", daemon.logs());
+    let error = body["error"].as_str().expect("an error");
+    assert!(
+        error.contains("shop-db") && error.contains("32 MiB"),
+        "{error}"
+    );
+
+    // The same Instance goes on serving the App and its database.
+    assert_eq!(app(&daemon)["instances"][0]["pid"], pid);
+    assert_eq!(daemon.app_get("shop", "/"), (200, "v1".to_string()));
+    let (status, body) = query(json!({ "sql": "SELECT 1 AS n" }));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body[0]["results"], json!([{ "n": 1 }]));
+}

@@ -12,6 +12,11 @@ use tokio::net::UnixStream;
 use super::Error;
 use super::operator::{OperatorError, Session};
 
+/// The most bytes of one reply from the D1 Operator that organismd reads. The
+/// Instance writes the reply, so it must not decide how much memory the shared
+/// daemon spends on it.
+const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
+
 pub(super) enum QueryError {
     Reply(Error),
     /// The request may have reached workerd, but no complete reply came back.
@@ -103,10 +108,19 @@ pub(super) async fn request(
         .await
         .context("connect to workerd's Operator socket")
         .map_err(|error| QueryError::Reply(Error::Internal(error)))?;
-    let (status, bytes) = crate::http::request(socket, method, "operator", &uri, body)
-        .await
-        .context("request workerd's Operator socket")
-        .map_err(QueryError::Unanswered)?;
+    let (status, bytes) =
+        crate::http::request_limited(socket, method, "operator", &uri, body, MAX_REPLY_BYTES)
+            .await
+            .context("request workerd's Operator socket")
+            .map_err(QueryError::Unanswered)?;
+    // The Instance did answer, so this is a refusal of the reply, not a lost
+    // one: the Instance is left running.
+    let Some(bytes) = bytes else {
+        return Err(QueryError::Reply(Error::Invalid(format!(
+            "D1 database {database:?}: the reply is over the limit of {} MiB; its SQL may have run",
+            MAX_REPLY_BYTES / (1024 * 1024)
+        ))));
+    };
     decode_reply(database, status, &bytes).map_err(QueryError::Reply)
 }
 
