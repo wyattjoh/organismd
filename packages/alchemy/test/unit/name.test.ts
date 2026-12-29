@@ -44,17 +44,17 @@ const generated = (stack: string, stage: string, id: string, instanceId = "00".r
 
 test("generates script names that are DNS labels under Alchemy's default stages", async () => {
   // `live_$USER` is `alchemy deploy`'s default stage, and $USER is unvalidated.
-  expect(await generated("Shop", "live_wyatt.johnson", "Website")).toBe(
-    "shop-website-live-wyatt-johnson-aaaaaaaaaaaaaaaa",
+  expect(await generated("Shop", "live_sam.smith", "Website")).toBe(
+    "shop-website-live-sam-smith-aaaaaaaaaaaaaaaa",
   );
-  expect(await generated("Shop", "dev_wyattjoh", "Backend_Api")).toBe(
-    "shop-backend-api-dev-wyattjoh-aaaaaaaaaaaaaaaa",
+  expect(await generated("Shop", "dev_samsmith", "Backend_Api")).toBe(
+    "shop-backend-api-dev-samsmith-aaaaaaaaaaaaaaaa",
   );
 });
 
 test("generates script names that are DNS labels for any stack, stage or logical ID", async () => {
   const stacks = ["Shop", "My Shop!", "1shop", "_shop_"];
-  const stages = ["live_wyatt.johnson", "PROD", "pr-123", "a__b--c"];
+  const stages = ["live_sam.smith", "PROD", "pr-123", "a__b--c"];
   const ids = ["Website", "Backend_Api", "x".repeat(80)];
   for (const stack of stacks) {
     for (const stage of stages) {

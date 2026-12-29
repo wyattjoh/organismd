@@ -46,7 +46,7 @@ no compatibility handling or Registry migration.
   Serve config. App deletion then deletes the definition, as today. This
   replaces the current immediate clear in `drain` and `remove_service`.
   (Originally "unadvertise, then stop the Node"; changed in
-  [#3](https://git.trex-neon.ts.net/wyattjoh/organismd/issues/3) after live
+  issue 3 after live
   validation lost the in-flight responses.)
 - Raise the tailscaled minimum (`MIN_VERSION`, devenv pin) from 1.94 to 1.98.9.
 - A Replacement gets a new Service URL. Document this for stack authors.
@@ -135,7 +135,7 @@ port; the operator's external ingress follows it after each Roll.
 - Clean stop and deletion finish accepted requests before clearing Serve config.
   **Unmet at the client in the first live validation:** with the Service
   unadvertised first, celld finished them but the responses were lost.
-  [#3](https://git.trex-neon.ts.net/wyattjoh/organismd/issues/3) keeps the
+  Issue 3 keeps the
   Service advertised until the Node has stopped; the fake-tailnet tests pass,
   and live re-validation is pending (see [Known limits](#known-limits)).
 - The API Service, when configured, serves the API over HTTPS 443 with bearer
@@ -155,7 +155,7 @@ port; the operator's external ingress follows it after each Roll.
   flight then is lost and its client hangs until its own timeout (see
   [Live validation](#live-validation)). A clean stop or delete therefore
   unadvertises only once the Node has stopped
-  ([#3](https://git.trex-neon.ts.net/wyattjoh/organismd/issues/3)): celld
+  (issue 3): celld
   finishes the requests in flight (its connection grace is
   `min(2 s, drain_no_progress_ms / 4)`, about
   `min(2 s, CELLD_SHUTDOWN_TOTAL_MS × 5/32)`) and answers new ones with

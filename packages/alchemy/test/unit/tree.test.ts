@@ -1,13 +1,26 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 
-// The forge and package registry, which the package needs.
+// Only these may name the forge: Renovate runs on it, and past releases link to it.
 const forge = "git.trex-neon.ts.net";
-const placeholderTailnets = ["example", "fake-tailnet", "tailnet", "tailnet-1234"];
+const forgeFiles = [
+  ".forgejo/workflows/renovate.yml",
+  "packages/alchemy/CHANGELOG.md",
+  "packages/alchemy/test/unit/tree.test.ts",
+];
+const placeholderTailnets = ["example", "fake-tailnet", "tailnet", "tailnet-1234", "your-tailnet"];
 
 test("tracked files name no real tailnet host or Tailscale node ID", async () => {
   const grep = Bun.spawn(
-    ["git", "grep", "-InoE", "[A-Za-z0-9.-]+\\.ts\\.net|n[A-Za-z0-9]{6,}CNTRL", "--", ":/"],
+    [
+      "git",
+      "grep",
+      "--full-name",
+      "-InoE",
+      "[A-Za-z0-9.-]+\\.ts\\.net|n[A-Za-z0-9]{6,}CNTRL",
+      "--",
+      ":/",
+    ],
     {
       cwd: fileURLToPath(new URL(".", import.meta.url)),
       stdout: "pipe",
@@ -27,7 +40,7 @@ test("tracked files name no real tailnet host or Tailscale node ID", async () =>
     .split("\n")
     .filter((line) => {
       const match = line.slice(line.lastIndexOf(":") + 1);
-      if (match === forge) return false;
+      if (match === forge) return !forgeFiles.includes(line.slice(0, line.indexOf(":")));
       const labels = match.split(".");
       return labels.length === 1 || !placeholderTailnets.includes(labels.at(-3) ?? "");
     });
