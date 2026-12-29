@@ -29,8 +29,8 @@
 
 .a-works p { color: var(--muted); }
 .a-works ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; overflow: hidden; border: 1px solid var(--hair); border-radius: 12px; background: var(--hair); }
-.a-works li { display: grid; gap: 0.9rem; padding: 1.4rem; background: var(--panel); font-weight: 500; }
-.a-works .glyph { width: 36px; }
+.a-works li { display: flex; align-items: center; gap: 1.1rem; padding: 1.4rem 1.2rem; background: var(--panel); font-weight: 500; line-height: 1.3; }
+.a-works .glyph { flex: none; width: 64px; }
 .a-works.split, .a-code.split { align-items: center; }
 .a-code p { color: var(--muted); }
 .a-code p code { color: var(--text); }
@@ -38,6 +38,11 @@
 .a-end { display: grid; justify-items: center; gap: 2.5rem; }
 .a-crowd { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); width: min(100%, 900px); }
 
+/* The grid shares the row with its heading here: three columns would clip the names. */
+@media (min-width: 961px) and (max-width: 1320px) {
+  .a-works ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .a-works li:last-child { grid-column: 1 / -1; }
+}
 @media (max-width: 960px) {
   .a .a-hero { grid-template-columns: minmax(0, 1fr); padding-block: 2.25rem; }
   .a-dish-wrap { justify-self: center; width: min(100%, 560px); }
@@ -45,7 +50,8 @@
 @media (max-width: 600px) {
   .a-tags .tag { font-size: 0.7rem; translate: -50% -25%; }
   .a-works ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .a-works li { padding: 1.1rem; font-size: 0.92rem; }
+  .a-works li { gap: 0.7rem; padding: 1.1rem; font-size: 0.92rem; }
+  .a-works .glyph { width: 48px; }
   .a-works li:last-child { grid-column: 1 / -1; }
   .a-crowd { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .a-crowd .mascot:nth-child(n + 5) { display: none; }

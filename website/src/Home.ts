@@ -2,7 +2,7 @@
 import { Schema } from "effect";
 import { UiSchema } from "effect/ui";
 import { Html } from "effect/ui/html";
-import { Code, GITHUB, swap } from "./content.ts";
+import { Diff, GITHUB, rich, swap } from "./content.ts";
 import { Mascot, type Tone } from "./Mascot.ts";
 import { divide, names, start } from "./dish.ts";
 import { Glyph } from "./Glyph.ts";
@@ -57,7 +57,10 @@ export const Home = Html.component({
           h.div.class("a-pitch").children(
             h.h1("Cloudflare’s primitives in your own homelab"),
             h.p.class("lead").children(
-              "Organism runs many Workers apps side by side on one host. It is a daemon, a CLI and an Alchemy provider.",
+              rich(
+                h,
+                "Organism runs many Workers apps side by side on one host. It is a daemon, a CLI and an Alchemy provider.",
+              ),
             ),
             h.a.class("button").attr("href", GITHUB).children("Get Organism on GitHub"),
           ),
@@ -101,11 +104,14 @@ export const Home = Html.component({
             ),
             h.div.class("a-caption").children(
               h.p.attr("aria-live", "polite").children(
-                cells.length === 3
-                  ? "Three apps, one host. Click a cell to divide it."
-                  : full
-                    ? "Twelve apps, one host. The dish is full, but yours may be bigger."
-                    : `${newest.name} moved in. It has its own workerd process, at https://${newest.name}.your-tailnet.ts.net`,
+                rich(
+                  h,
+                  cells.length === 3
+                    ? "Three apps, one host. Click a cell to divide it."
+                    : full
+                      ? "Twelve apps, one host. The dish is full, but yours may be bigger."
+                      : `${newest.name} moved in. It has its own workerd process, at https://${newest.name}.your-tailnet.ts.net`,
+                ),
               ),
               cells.length > 3 &&
                 h.button
@@ -129,7 +135,7 @@ export const Home = Html.component({
               ".",
             ),
           ),
-          Code(h, swap, "alchemy.run.ts, before and after"),
+          Diff(h, swap, "alchemy.run.ts"),
         ),
         h.section.class("a-end").children(
           h.div.class("a-crowd").attr("aria-hidden", "true").children(

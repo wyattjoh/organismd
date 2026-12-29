@@ -33,27 +33,21 @@ export default {
 };
 ```
 
-With organismd running and its TCP API reachable, install the local package's dependencies and deploy the stack:
+With organismd running and its TCP API reachable, connect once. Create a token on the host, then add Organism to your Alchemy profile from the directory containing your `alchemy.run.ts`:
 
 ```sh
-bun install --cwd packages --frozen-lockfile
-cd packages/alchemy
-export ORGANISM_URL=http://127.0.0.1:8081 ORGANISM_API_TOKEN=...
-bun ../node_modules/alchemy/bin/cli.js deploy --stage dev --yes  # prints the stack's url and port
-curl http://127.0.0.1:PORT/
+organismctl token create --name laptop --admin   # on the host
+bunx --bun alchemy profile edit --add Organism   # asks for the API URL and the token
+bunx --bun alchemy deploy --stage prod           # prints the stack's outputs
 ```
 
-Instead of exporting credentials for each deployment, configure an **Organism** provider in an Alchemy profile from a directory containing your `alchemy.run.ts`:
+This uses the `default` profile. For another Organism, run `alchemy profile create work` and pass `--profile work` to `profile edit` and `deploy`. An admin token reaches every App; for CI, use a [deploy token](operating.md#api-tokens) scoped to one stack.
 
-```sh
-bun ../node_modules/alchemy/bin/cli.js profile create strix
-bun ../node_modules/alchemy/bin/cli.js profile edit --profile strix --add Organism
-bun ../node_modules/alchemy/bin/cli.js deploy --profile strix --stage dev --yes
-```
+To deploy this repository's own example stack, run `bun install --cwd packages --frozen-lockfile`, then the same commands from `packages/alchemy`, with `bun ../node_modules/alchemy/bin/cli.js` in place of `bunx --bun alchemy`.
 
-The prompts collect `url` (the TCP API URL) and `apiToken` (masked). For non-interactive setup, add `--method stored --set url=https://organism.example --set apiToken=env:DEPLOY_TOKEN` to the edit command, with `DEPLOY_TOKEN` already in the environment; avoid putting tokens directly on the command line. Alchemy owns profile storage and permissions, and `profile show` masks the token. `ALCHEMY_PROFILE=strix` also selects the profile. A complete `ORGANISM_URL` / `ORGANISM_API_TOKEN` pair overrides it, including values from `--env-file`; a partial pair never mixes with stored credentials. In CI, set both environment variables: Alchemy does not use stored profiles there.
+The prompts collect `url` (the TCP API URL) and `apiToken` (masked). For non-interactive setup, add `--method stored --set url=https://organism.example --set apiToken=env:DEPLOY_TOKEN` to the edit command, with `DEPLOY_TOKEN` already in the environment; avoid putting tokens directly on the command line. Alchemy owns profile storage and permissions, and `profile show` masks the token. `ALCHEMY_PROFILE=work` also selects the profile. A complete `ORGANISM_URL` / `ORGANISM_API_TOKEN` pair overrides it, including values from `--env-file`; a partial pair never mixes with stored credentials. In CI, set both environment variables: Alchemy does not use stored profiles there.
 
-For the console, configure the profile from `packages/console`, then run `bun run deploy --profile strix --stage dev --yes`. Its Worker receives the selected URL as a plain binding and the token as an App secret, not in its Artifact. Set `ORGANISM_RUNTIME_URL` when Instances need a different API address (for example `http://127.0.0.1:3004` on Strix); it changes only the Worker's binding, not the deployment profile's URL. Without it, the profile URL must be reachable from **both** the deploy machine and the Organism's Instances. Profiles do not open SSH tunnels or retrieve remote credential files; exposing the API safely (for example on a private network) remains the operator's responsibility.
+For the console, configure the profile from `packages/console`, then run `bun run deploy --profile work --stage dev --yes`. Its Worker receives the selected URL as a plain binding and the token as an App secret, not in its Artifact. Set `ORGANISM_RUNTIME_URL` when Instances need a different API address (for example `http://127.0.0.1:3004`); it changes only the Worker's binding, not the deployment profile's URL. Without it, the profile URL must be reachable from **both** the deploy machine and the Organism's Instances. Profiles do not open SSH tunnels or retrieve remote credential files; exposing the API safely (for example on a private network) remains the operator's responsibility.
 
 A Worker's `url` is its public hostname when it has a `domain` (see [Serve Apps publicly](networking.md#serve-apps-publicly)), else its Tailscale Service URL, else, for the App's anchor Worker only, `http://127.0.0.1:<port>`, its Instance's loopback port, as of the last deploy; a request there with a Host naming no Worker reaches the anchor, so the App's other Workers have no loopback `url`. Without Tailscale, put your own ingress in front of that port for other clients, and have it follow the port after each Roll (`GET /apps/{name}` reports the current one). `workersDev: false` keeps a Worker private, reachable only through service bindings, except that a routed App's anchor still serves the Hosts naming no Worker, and any of the App's services reaches it (ADR 0019). `Cloudflare.Worker.URL` (in `env`, or `VITE_PUBLIC_URL: Cloudflare.Worker.URL` for a Vite site) resolves before the build to the URL the Worker will be served at; it is refused for a Worker with no URL of its own. The optional `organism` key on a Worker's props sets App-wide settings (`memoryMb`, `nodeEnv`, the App's `env`, compatibility metadata stored with the App, not a process environment), which any Worker of the App may set but two may not set differently, and the Worker's own `tailscale.tags`. `Organism.attributesOf(worker)` reads a deployed Worker's App, anchor flag, Version, port, service and public hostnames.
 

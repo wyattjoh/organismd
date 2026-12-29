@@ -32,26 +32,6 @@ export const docs: ReadonlyArray<DocSection> = [
     ],
   },
   {
-    title: "Connect",
-    text: [
-      "On the host, create a token that can deploy only this stack. Then set the API address and the token where you deploy from.",
-    ],
-    blocks: [
-      {
-        label: "Create a deploy token",
-        lang: "sh",
-        code: `organismctl token create --name hello \\
-  --stack Hello --stage prod --allow create`,
-      },
-      {
-        label: "Environment variables",
-        lang: "sh",
-        code: `export ORGANISM_URL=https://organism-api.your-tailnet.ts.net
-export ORGANISM_API_TOKEN=...`,
-      },
-    ],
-  },
-  {
     title: "Write the stack",
     text: [
       "Resources come from Alchemy's Cloudflare package, as usual. Only `providers` and `state` come from Organism.",
@@ -98,6 +78,28 @@ export default {
     return new Response(\`Visit \${visits}\`);
   },
 };`,
+      },
+    ],
+  },
+  {
+    title: "Connect",
+    text: [
+      "Save your Organism's address and a token in your Alchemy profile. You do this once, and every stack you deploy from this machine uses it.",
+      "The token comes from the host. This one can manage every app, so keep it to machines you trust.",
+      "Then run the second command next to your `alchemy.run.ts`. It asks for the API address, such as `https://organism-api.your-tailnet.ts.net`, and the token.",
+      "More than one Organism? Run `alchemy profile create work`, then add `--profile work` to these commands.",
+      "CI doesn't use profiles. Set `ORGANISM_URL` and `ORGANISM_API_TOKEN` there, with a token made for one stack: `organismctl token create --name hello-ci --stack Hello --stage prod`. If the app doesn't exist yet, add `--allow create`.",
+    ],
+    blocks: [
+      {
+        label: "Create a token, on the host",
+        lang: "sh",
+        code: "organismctl token create --name laptop --admin",
+      },
+      {
+        label: "Add Organism to your profile",
+        lang: "sh",
+        code: "bunx --bun alchemy profile edit --add Organism",
       },
     ],
   },

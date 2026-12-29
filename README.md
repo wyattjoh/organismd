@@ -37,14 +37,16 @@ There is also a [NixOS module](docs/nix.md#nixos-service).
    organismctl daemon --config organism.jsonc
    ```
 
-3. In another terminal, create a token for your Alchemy stack:
+3. In your app, run `bun add @wyattjoh/organism-alchemy`, and use `Organism.providers()` and `Organism.state()` in `alchemy.run.ts`.
+
+4. Create a token on the host, then save it in your Alchemy profile with the API address, `http://127.0.0.1:8081`. You only do this once per machine:
 
    ```sh
-   export ORGANISM_URL=http://127.0.0.1:8081
-   export ORGANISM_API_TOKEN=$(organismctl token create --name hello --stack Hello --stage prod --allow create)
+   organismctl token create --name laptop --admin
+   bunx --bun alchemy profile edit --add Organism
    ```
 
-4. In your app, run `bun add @wyattjoh/organism-alchemy`, use `Organism.providers()` and `Organism.state()` in `alchemy.run.ts`, then deploy:
+5. Deploy:
 
    ```sh
    bunx --bun alchemy deploy --stage prod

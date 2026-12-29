@@ -1,10 +1,6 @@
 import type { Html } from "effect/ui/html";
-import { Code, plain } from "./content.ts";
+import { Code, plain, rich } from "./content.ts";
 import { docs, docsLead, docsTitle } from "./docs-content.ts";
-
-/** Text with its backticked parts as code. */
-const rich = <M>(h: Html.H<M>, text: string) =>
-  text.split("`").map((part, index) => (index % 2 === 1 ? h.code(part) : part));
 
 /** How to deploy with the npm package. */
 export const Docs = <M>(h: Html.H<M>) =>
@@ -24,13 +20,15 @@ export const Docs = <M>(h: Html.H<M>) =>
           options !== undefined
             ? h.dl.class("docs-options").children(
                 options.map(([name, about]) =>
-                  h.div.key(name).children(h.dt(h.code(name)), h.dd(about)),
+                  h.div.key(name).children(h.dt(h.code(name)), h.dd(rich(h, about))),
                 ),
               )
             : h.div.class("docs-blocks").children(
                 blocks === undefined
                   ? prose
-                  : blocks.map(({ label, code }) => h.div.key(label).children(Code(h, plain(code), label))),
+                  : blocks.map(({ label, lang, code }) =>
+                      h.div.key(label).children(Code(h, plain(code), label, lang)),
+                    ),
               ),
         );
     }),
