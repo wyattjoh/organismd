@@ -442,10 +442,7 @@ fn a_revocation_cut_short_by_a_crash_is_finished_at_the_next_start() {
     let harness = Harness::start();
     let bucket = harness.bucket();
     let proxy = harness.proxy();
-    let config = || DaemonConfig {
-        lease_ttl_seconds: Some(3),
-        ..config(Some(proxy.endpoint.clone()))
-    };
+    let config = || config(Some(proxy.endpoint.clone()));
     let mut daemon = harness.daemon_with(&bucket, config());
     let leaked = deploy(&daemon, "leaked", None);
     let next = deploy(&daemon, "next", None);
@@ -473,8 +470,11 @@ fn a_revocation_cut_short_by_a_crash_is_finished_at_the_next_start() {
     wait_held(&proxy);
     daemon.kill();
     proxy.release_held();
-    // The killed daemon's Bucket lease runs out first.
-    thread::sleep(Duration::from_secs(4));
+    // Don't wait for the killed daemon's Bucket lease to run out.
+    bucket.put(
+        "_organism/lease.json",
+        r#"{"holder":"killed","expiresAt":0}"#,
+    );
 
     // Failing to end it again doesn't keep organismd from starting.
     proxy.refuse_matching(Some(&lease_write));
