@@ -66,6 +66,7 @@ import {
   deployMember,
   type Member,
   memberSecrets,
+  membersChanged,
   needsBinding,
   type OwnApp,
   ownAppChanged,
@@ -80,6 +81,7 @@ import { movedFrom, moveSteps, planClassMoves } from "./do-moves.ts";
 import {
   componentOf,
   declaredItemsOf,
+  orderNamedCallees,
   readRecordedWorkers,
   recordedAppsOf,
   recordedWorkersOf,
@@ -447,11 +449,11 @@ const refuseForeignAppOf = Effect.fn(function* (
 });
 
 /**
- * The App the root Worker `worker` of a component is recorded in, when it
- * still has to be bound to this stack ({@link needsBinding}); one someone
- * else owns is refused, so a plan fails before anything changes.
+ * The App the root Worker `worker` of a component is recorded in, and
+ * whether it still has to be bound to this stack ({@link needsBinding}); one
+ * someone else owns is refused, so a plan fails before anything changes.
  */
-const unboundAppOf = Effect.fn(function* (
+const rootAppOf = Effect.fn(function* (
   client: Client.Client,
   worker: { id: string; fqn: string },
   output: WorkerAttributes | undefined,
@@ -462,7 +464,9 @@ const unboundAppOf = Effect.fn(function* (
   const recorded = recordedAppsOf(yield* recordedWorkersOf(yield* Stack));
   const app = namedApp(ownAppOf(output), recorded.get(worker.fqn))?.app;
   const view = app === undefined ? undefined : yield* client.getApp(app);
-  return view !== undefined && (yield* needsBinding(client, worker, view)) ? view : undefined;
+  return view === undefined
+    ? undefined
+    : { view, unbound: yield* needsBinding(client, worker, view) };
 });
 
 /**
@@ -504,6 +508,24 @@ const recordedMembers = Effect.fn(function* (
     });
   }
   return others;
+});
+
+/**
+ * Whether the Worker `fqn` is a root whose App's members differ from what it
+ * last Committed ({@link membersChanged}).
+ */
+const outdatedRoot = Effect.fn(function* (
+  client: Client.Client,
+  fqn: string,
+  own: OwnApp | undefined,
+  view: Client.AppView | undefined,
+) {
+  const component = yield* ownComponentOf(fqn);
+  if (component === undefined || !component.roots.includes(fqn)) {
+    return false;
+  }
+  const members = yield* recordedMembers(component.workers, new Map(), undefined);
+  return yield* membersChanged(client, yield* Stack, fqn, component, members, own, view);
 });
 
 /**
@@ -727,9 +749,12 @@ export const WorkerLive = () =>
           }),
         );
       }
+      const stack = yield* Stack;
+      // Alchemy builds this provider before it resolves any Worker's bindings,
+      // so the plan sees each callee bound by name as its caller's upstream.
+      Object.assign(stack.bindings, orderNamedCallees(stack).bindings);
       const supportsWorkflowAliases = workerdWorkflowAliases === true;
       if (!supportsWorkflowAliases) {
-        const stack = yield* Stack;
         for (const resource of Object.values(stack.resources)) {
           if (resource.Type === Cloudflare.Worker.Type) {
             yield* refuseIf(
@@ -1022,7 +1047,8 @@ export const WorkerLive = () =>
               yield* legacyPrimaryAlias(fqn, (news as Props).name, output?.workerName),
             ),
           );
-          const unbound = yield* unboundAppOf(client, { id, fqn }, output);
+          const rootApp = yield* rootAppOf(client, { id, fqn }, output);
+          const unbound = rootApp?.unbound ? rootApp.view : undefined;
           const update =
             unbound === undefined
               ? Effect.succeed(UPDATE)
@@ -1105,7 +1131,13 @@ export const WorkerLive = () =>
             );
           // Binding the App is a change of its own.
           const binds = unbound !== undefined && (yield* adopting(fqn));
-          if (built.digest === output?.hash?.input && !renamed && !ownApp && !binds) {
+          if (
+            built.digest === output?.hash?.input &&
+            !renamed &&
+            !ownApp &&
+            !binds &&
+            !(yield* outdatedRoot(client, fqn, ownAppOf(output), rootApp?.view))
+          ) {
             // A Worker whose last deploy didn't finish reconciles all the
             // same.
             if ((yield* recorded(fqn)) !== undefined) {

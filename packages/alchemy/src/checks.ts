@@ -47,6 +47,7 @@ import {
   type Declared,
   declaredItemsOf,
   localAccessId,
+  orderNamedCallees,
   propsOf,
   recordedWorkersOf,
   regroupingRefusal,
@@ -996,7 +997,8 @@ const unsupportedResource = (refusal: string) =>
  * Worker of the stack, a Queue Consumer, a routed component's Worker taking
  * the router's script name, two of a component's Workers hosting one
  * Durable Object class or disagreeing on an App-wide setting, a plan moving
- * a deployed Worker between Apps, a Container declaration, or a data
+ * a deployed Worker between Apps, a callee bound by name that waits on its
+ * caller, a Container declaration, or a data
  * resource's props or pinned name. Values
  * waiting on another resource's output are skipped; the resource's own
  * checks see them once they are resolved. A stack it deploys gets a plan
@@ -1011,6 +1013,7 @@ export const refuseUnsupported = Effect.fn(function* () {
     sharedClassRefusal(stack) ??
     (yield* appSettingsSweep(stack)) ??
     regroupingRefusal(stack, yield* recordedWorkersOf(stack)) ??
+    orderNamedCallees(stack).refusal ??
     (yield* d1MigrationsSweep(stack));
   if (stackRefusal !== undefined) {
     return yield* unsupportedResource(stackRefusal);

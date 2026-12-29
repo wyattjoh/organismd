@@ -45,6 +45,7 @@ STACKS_SHARD_3=(
   test/stack/app.test.ts
   test/stack/public.test.ts
   test/stack/roots.test.ts
+  test/stack/app-members.test.ts
   test/stack/containers.test.ts
   test/stack/assets.test.ts
   test/stack/console.test.ts

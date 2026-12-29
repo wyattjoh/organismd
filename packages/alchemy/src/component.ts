@@ -10,6 +10,7 @@
 // Commits for all (`coordinator.ts`). A member removed from the stack is
 // left out of the next Commit; the last member's delete deletes the App
 // (`worker.ts`).
+import { createHash } from "node:crypto";
 import { AdoptPolicy } from "alchemy/AdoptPolicy";
 import { AlchemyContext } from "alchemy/AlchemyContext";
 import type * as Cloudflare from "@alchemy.run/cloudflare";
@@ -21,7 +22,9 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { UnsupportedWorkerError, workerAccessWithin } from "./checks.ts";
 import type * as Client from "./client.ts";
-import { accessMarker, type Committed, commitWorkers } from "./commit.ts";
+import { accessMarker, type Committed, commitWorkers, type WorkerArtifact } from "./commit.ts";
+import { secretsDigest, sortedByKey } from "./env.ts";
+import { type AccessStack, type Component, reachedWorkersOf } from "./graph.ts";
 import { type AppService, oneServiceOf, serviceNotice, settledView } from "./service.ts";
 import {
   type AppSettings,
@@ -151,6 +154,13 @@ export type OwnApp = OrganismAttributes & {
    */
   members?: string[] | undefined;
   /**
+   * For the Worker that Commits: a digest of each Worker the App last
+   * Committed ({@link memberDigests}), by FQN, against which its next plan
+   * compares the members. State from before it was recorded lacks it, and
+   * the next deploy then records it.
+   */
+  digests?: Record<string, string> | undefined;
+  /**
    * The Durable Object classes the Worker no longer hosts, whose objects
    * stay in the App's Prefix; hosting one again serves them again.
    */
@@ -218,7 +228,8 @@ const committed = (own: OwnApp | undefined) => own !== undefined && (own.commits
  * Artifact: it recorded no App's name, its exposure changed, or, for the
  * Worker that Commits, it didn't Commit last time or a token cleanup is
  * pending. A change to any other member reaches each root through its
- * bindings, which then wait on that member's `workerName`.
+ * bindings, which then wait on that member's `workerName`, and
+ * {@link membersChanged} finds one an earlier deploy left uncommitted.
  *
  * @param props - The Worker's props.
  * @param previous - Its `organism` attribute from its last deploy, named
@@ -342,6 +353,105 @@ const serviceOf = (member: Member) => {
   const tags = tagsOf(member);
   return tags === undefined ? {} : { tags };
 };
+
+/**
+ * The members as their App's Commit lists them, each with its Access policy.
+ */
+const commitEntries = Effect.fn(function* (stack: AccessStack, members: readonly Member[]) {
+  return yield* Effect.forEach(members, (member) =>
+    workerAccessWithin(stack, member.fqn).pipe(
+      Effect.map((policy): WorkerArtifact => ({
+        artifact: member.artifact,
+        script: member.script,
+        service: member.workersDev ? serviceOf(member) : null,
+        public: member.hostnames.length === 0 ? null : { hostnames: member.hostnames },
+        ...(policy === undefined ? {} : { access: accessMarker(policy) }),
+      })),
+    ),
+  );
+});
+
+/**
+ * The bindings with the keys of every object sorted: a root digests its own
+ * as it built them, and the next plan as State returns them, which keeps no
+ * key order.
+ */
+const inKeyOrder = (secrets: Member["secrets"]): Member["secrets"] =>
+  JSON.parse(
+    JSON.stringify(secrets, (_, value) =>
+      typeof value === "object" && value !== null && !Array.isArray(value)
+        ? sortedByKey(value)
+        : value,
+    ),
+  );
+
+/**
+ * A digest of what a Commit holds for each member, by FQN: its Artifact,
+ * exposure, Access policy and secrets, the last through
+ * {@link secretsDigest}, so it reveals nothing about them.
+ */
+const memberDigests = Effect.fn(function* (
+  client: Client.Client,
+  members: readonly Member[],
+  entries: readonly WorkerArtifact[],
+) {
+  const key = members.some((member) => Object.keys(member.secrets).length > 0)
+    ? yield* client.digestKey()
+    : undefined;
+  return Object.fromEntries(
+    members.map((member, index) => [
+      member.fqn,
+      createHash("sha256")
+        .update(JSON.stringify([entries[index], secretsDigest(inKeyOrder(member.secrets), key)]))
+        .digest("hex"),
+    ]),
+  );
+});
+
+/**
+ * Whether the App serves a Worker that is none of its members now.
+ */
+const servesOthers = (view: Client.AppView | undefined, members: readonly Member[]) =>
+  (view?.workers ?? []).some(({ script }) => members.every((member) => member.script !== script));
+
+/**
+ * Whether a root whose own Worker is unchanged must Commit its App all the
+ * same: the App's last Commit holds a Worker since removed, or a Worker the
+ * root reaches differs from what the root last Committed, such as one whose
+ * new Artifact a deploy recorded before it stopped short of the root. A
+ * member the root doesn't reach is another root's to Commit.
+ *
+ * @param client - The organismd client.
+ * @param stack - The stack's declared resources.
+ * @param root - The root's FQN.
+ * @param component - Its component.
+ * @param members - The component's members as Alchemy recorded them, without
+ *   those whose last deploy didn't finish.
+ * @param own - The root's `organism` attribute from its last deploy.
+ * @param view - Its App as it stands.
+ */
+export const membersChanged = Effect.fn(function* (
+  client: Client.Client,
+  stack: AccessStack,
+  root: string,
+  component: Component,
+  members: readonly Member[],
+  own: OwnApp | undefined,
+  view: Client.AppView | undefined,
+) {
+  const reached = reachedWorkersOf(stack, root).flatMap(
+    (fqn) => members.find((member) => member.fqn === fqn) ?? [],
+  );
+  if (
+    reached.length < reachedWorkersOf(stack, root).length ||
+    own?.members?.some((fqn) => !component.workers.includes(fqn)) ||
+    (members.length === component.workers.length && servesOthers(view, members))
+  ) {
+    return true;
+  }
+  const digests = yield* memberDigests(client, reached, yield* commitEntries(stack, reached));
+  return reached.some(({ fqn }) => digests[fqn] !== own?.digests?.[fqn]);
+});
 
 /**
  * The name of the App the members of a component already belong to, if any
@@ -656,13 +766,6 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
     members.find((member) => member.own?.anchor === true) ?? memberOf(component.anchor)!;
   const app = recorded ?? anchor.script;
   const stack = yield* Stack;
-  const access = new Map(
-    yield* Effect.forEach(members, (member) =>
-      workerAccessWithin(stack, member.fqn).pipe(
-        Effect.map((access) => [member.script, access] as const),
-      ),
-    ),
-  );
   // The anchor owns the App it names; it Commits on a first deploy.
   const owner = rootOf(anchor.fqn) ?? committing[0]!;
   const settings = yield* settingsOf(members);
@@ -679,16 +782,8 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       ? yield* client.getApp(app)
       : yield* recordedApp(client, committer, app);
   const defaultScript = anchor.script;
-  const workers = members.map((member) => {
-    const policy = access.get(member.script);
-    return {
-      artifact: member.artifact,
-      script: member.script,
-      service: member.workersDev ? serviceOf(member) : null,
-      public: member.hostnames.length === 0 ? null : { hostnames: member.hostnames },
-      ...(policy === undefined ? {} : { access: accessMarker(policy) }),
-    };
-  });
+  const workers = yield* commitEntries(stack, members);
+  const digests = yield* memberDigests(client, members, workers);
   const policies = workers.flatMap(({ script, access }) =>
     access === undefined ? [] : [[script, access.digest]],
   );
@@ -708,6 +803,17 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
   const previousExposures = new Set(
     component.roots.flatMap((fqn, index) => exposureOf(roots[index], memberOf(fqn)!.script) ?? []),
   );
+  // A root that took no part in the last Commits records an older one, which
+  // may match the members again though the App serves something else.
+  const outdated =
+    servesOthers(current, members) ||
+    component.roots.some((root, index) => {
+      const last = roots[index]?.digests;
+      return (
+        last !== undefined &&
+        reachedWorkersOf(stack, root).some((fqn) => digests[fqn] !== last[fqn])
+      );
+    });
   const result = yield* commitWorkers(
     client,
     app,
@@ -717,6 +823,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
       defaultScript,
       settings: current === undefined ? undefined : settingsChange(settings, current),
       exposureChanged:
+        outdated ||
         previousExposures.size > 1 ||
         (previousExposures.size === 1 && !previousExposures.has(exposure)),
     },
@@ -768,6 +875,7 @@ export const deployComponent = Effect.fn("Organism.deployComponent")(function* (
             artifacts: result.artifacts,
             exposure: pending ? previous?.exposure : exposure,
             members: members.map((member) => member.fqn),
+            digests: pending ? previous?.digests : digests,
           },
           url,
           urls,

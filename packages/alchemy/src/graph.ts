@@ -16,6 +16,7 @@ import { type BindingRow, itemsOf } from "./bindings.ts";
 export type Declared = {
   resources: Record<string, { Type: string; FQN: string; LogicalId: string; Props?: unknown }>;
   bindings: Record<string, readonly unknown[] | undefined>;
+  actions?: Record<string, { FQN: string; Input?: unknown; Captures?: unknown }> | undefined;
 };
 
 /**
@@ -126,6 +127,102 @@ export const reachedWorkersOf = (stack: Declared, root: string) => {
   };
   visit(root);
   return ordered;
+};
+
+/**
+ * Whether a service binding's declared target names its Worker without
+ * waiting on it: a literal, or the Worker's `workerId`, which an update
+ * keeps, so the plan resolves it at once.
+ */
+const namesOnly = (service: unknown) =>
+  typeof service === "string" ||
+  (Output.isPropExpr(service) &&
+    service.identifier === "workerId" &&
+    Output.isResourceExpr(service.expr));
+
+/**
+ * Orders each Worker after the Workers it binds by name alone. Alchemy
+ * deploys a Worker before the ones whose bindings hold its `workerName`
+ * output, and plans an update for them when it changes; a name orders
+ * nothing, so a root could Commit its App before a callee staged, or not at
+ * all. Each such binding therefore gets the callee's `workerName`, which
+ * resolves to the same name, unless the callee already waits on the caller.
+ *
+ * @param stack - The stack's declared resources, which stay as they are.
+ * @returns `bindings`, the new binding rows of each Worker that has one, by
+ *   FQN, and `refusal`, why a root would still Commit before a callee it
+ *   reaches, or `undefined`.
+ */
+export const orderNamedCallees = (stack: Declared) => {
+  const upstreamOf = (value: unknown) =>
+    new Set(Object.values(Output.upstreamAny(value)).map((resource) => resource.FQN));
+  const upstream = new Map([
+    ...Object.values(stack.resources).map(
+      (resource) =>
+        [resource.FQN, upstreamOf([resource.Props, stack.bindings[resource.FQN] ?? []])] as const,
+    ),
+    ...Object.values(stack.actions ?? {}).map(
+      (action) => [action.FQN, upstreamOf([action.Input, action.Captures])] as const,
+    ),
+  ]);
+  const waitsOn = (from: string, to: string) => {
+    const seen = new Set([from]);
+    for (const fqn of seen) {
+      upstream.get(fqn)?.forEach((dependency) => seen.add(dependency));
+    }
+    return seen.has(to);
+  };
+  const bindings: Record<string, BindingRow[]> = {};
+  const unordered: Edge[] = [];
+  for (const { FQN: caller, Type } of Object.values(stack.resources)) {
+    if (Type !== Cloudflare.Worker.Type) {
+      continue;
+    }
+    let changed = false;
+    const rows = ((stack.bindings[caller] ?? []) as BindingRow[]).map((row) => {
+      const items = itemsOf([row]).map((item) => {
+        const callee =
+          item.type === "service" && namesOnly(item.service)
+            ? workerNamedBy(stack, item.service)
+            : undefined;
+        if (callee === undefined || callee === caller) {
+          return item;
+        }
+        if (waitsOn(callee, caller)) {
+          unordered.push({ caller, name: item.name, callee });
+          return item;
+        }
+        changed = true;
+        upstream.get(caller)!.add(callee);
+        const worker = Output.of(stack.resources[callee] as never);
+        return { ...item, service: new Output.PropExpr(worker, "workerName" as never) };
+      });
+      return row.data?.bindings === undefined
+        ? row
+        : { ...row, data: { ...row.data, bindings: items } };
+    });
+    if (changed) {
+      bindings[caller] = rows;
+    }
+  }
+  const nameOf = (fqn: string) => stack.resources[fqn]?.LogicalId ?? fqn;
+  const early = (unordered.length === 0 ? [] : componentsOf(stack))
+    .filter((component) => component.deploys)
+    .flatMap((component) => component.roots)
+    .flatMap((root) => {
+      const reached = reachedWorkersOf(stack, root);
+      return unordered.filter(
+        ({ caller, callee }) =>
+          reached.includes(caller) && waitsOn(root, caller) && !waitsOn(root, callee),
+      );
+    })[0];
+  return {
+    bindings,
+    refusal:
+      early === undefined
+        ? undefined
+        : `Worker ${nameOf(early.caller)} binds Worker ${nameOf(early.callee)} by its name (service binding ${early.name}), and Worker ${nameOf(early.callee)} waits on an output of Worker ${nameOf(early.caller)}, so their App would be Committed before a change to Worker ${nameOf(early.callee)}; bind that Worker by its own value or output, not a name, or remove that dependency`,
+  };
 };
 
 /**

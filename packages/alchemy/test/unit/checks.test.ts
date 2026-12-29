@@ -17,7 +17,12 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import { pinnedNameRefusal, refuseUnsupported, workerAccessWithin } from "../../src/checks.ts";
-import { componentOf, localAccessId, reachedWorkersOf } from "../../src/graph.ts";
+import {
+  componentOf,
+  localAccessId,
+  orderNamedCallees,
+  reachedWorkersOf,
+} from "../../src/graph.ts";
 import { accessStack } from "./fixtures/access-stack.ts";
 
 type Declared = { Type: string; id: string; Props: Record<string, unknown> };
@@ -333,6 +338,65 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       },
     };
     expect(reachedWorkersOf(stack, "Api")).toEqual(["C", "B", "Api"]);
+  });
+
+  describe("orderNamedCallees", () => {
+    const named = (id: string, Props: Record<string, unknown> = {}) =>
+      resource(workerOf(id, { name: id.toLowerCase(), ...Props }));
+    const byName = (service: unknown) => ({
+      sid: "Named",
+      data: { bindings: [{ type: "service", name: "NAMED", service }] },
+    });
+    const declare = (
+      workers: ReturnType<typeof resource>[],
+      bindings: Record<string, unknown[]>,
+    ) => ({
+      resources: Object.fromEntries(workers.map((r) => [r.FQN, r])),
+      bindings,
+    });
+    const upstreams = (rows: unknown) =>
+      Object.values(Output.upstreamAny(rows)).map((upstream) => upstream.FQN);
+
+    test("makes a callee bound by its pinned name or workerId its caller's upstream", () => {
+      const [a, b, c] = [named("A"), named("B"), named("C")];
+      const stack = declare([a, b, c], {
+        A: [byName("b"), bindsTo(c)],
+        B: [byName(new Output.PropExpr(Output.of(c as any), "workerId"))],
+      });
+      const { bindings, refusal } = orderNamedCallees(stack);
+      expect(refusal).toBeUndefined();
+      expect(upstreams(bindings.A).sort()).toEqual(["B", "C"]);
+      expect(upstreams(bindings.B)).toEqual(["C"]);
+      expect(Object.keys(bindings).sort()).toEqual(["A", "B"]);
+      // The stack itself is left alone, and its result has nothing to change.
+      expect(upstreams(stack.bindings.B![0])).toEqual(["C"]);
+      expect(upstreams(byName("b"))).toEqual([]);
+      const again = orderNamedCallees({ ...stack, bindings: { ...stack.bindings, ...bindings } });
+      expect(again).toEqual({ bindings: {}, refusal: undefined });
+    });
+
+    test("orders two callees naming each other one way, both before their root", () => {
+      const { bindings, refusal } = orderNamedCallees(
+        declare([named("A"), named("B"), named("Root")], {
+          A: [byName("b")],
+          B: [byName("a")],
+          Root: [byName("a")],
+        }),
+      );
+      expect(refusal).toBeUndefined();
+      expect(Object.keys(bindings).sort()).toEqual(["A", "Root"]);
+    });
+
+    test("refuses a callee that waits on the root binding it by name", () => {
+      const root = named("Root");
+      const { bindings, refusal } = orderNamedCallees(
+        declare([root, named("A", { tags: [nameOf(root)] })], { Root: [byName("a")] }),
+      );
+      expect(bindings).toEqual({});
+      expect(refusal).toContain(
+        "Worker Root binds Worker A by its name (service binding NAMED), and Worker A waits on an output of Worker Root",
+      );
+    });
   });
 
   describe("componentOf", () => {
