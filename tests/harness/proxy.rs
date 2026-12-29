@@ -234,6 +234,13 @@ impl Proxy {
         *self.refused.reply.lock().unwrap() = Some(xml.to_string());
     }
 
+    /// Answers every request whose bytes contain `needle` with `xml`, so the
+    /// store never sees them; `refuse_matching(None)` stops.
+    pub fn reply_to_matching(&self, needle: &str, xml: &str) {
+        self.refuse_matching(Some(needle));
+        *self.refused.reply.lock().unwrap() = Some(xml.to_string());
+    }
+
     /// Refuses one matching request and permits the following repair write.
     pub fn refuse_first_matching(&self, needle: &str) {
         self.refuse_after_matching(needle, 0);

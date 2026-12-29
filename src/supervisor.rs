@@ -1199,11 +1199,12 @@ impl Supervisor {
         let cleared = async {
             remove_dir(&self.app_dir(name))?;
             let credentials = self.storage.credentials();
-            // Before the Prefix is emptied, so nothing written with the App's
-            // key stays for the next App of this name; its Instances have
-            // stopped by now. organismd empties it with its own credentials,
-            // so a retry can still finish.
-            lease::guard(self.registry.fence(), credentials.revoke(name)).await?;
+            // Before the Prefix is emptied, and until the store refuses the
+            // App's key, so nothing written with it stays for the next App of
+            // this name; its Instances have stopped by now. organismd empties
+            // it with its own credentials, so a retry can still finish.
+            let revoked = credentials.revoke_for_delete(name, tombstone.created);
+            lease::guard(self.registry.fence(), revoked).await?;
             (credentials.prefix_bucket(name, &self.bucket)?)
                 .delete_prefix(name)
                 .await

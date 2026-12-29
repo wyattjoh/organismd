@@ -235,6 +235,55 @@ fn nothing_a_deleted_apps_key_writes_during_the_delete_outlives_it() {
     assert_eq!(bucket.keys("shop"), Vec::<String>::new());
 }
 
+#[test]
+fn a_prefix_is_emptied_only_once_the_store_refuses_the_revoked_key() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let (access, secret, _) = instance_key(&daemon, "shop");
+
+    // The store says the key is deleted, but goes on honouring it, as one
+    // whose deletions take effect late does.
+    proxy.reply_to_matching("Action=Delete", "<Deleted/>");
+    let (status, body) = daemon.request("DELETE", "/apps/shop", None);
+    assert_eq!(status, 500, "{body}\n{}", daemon.logs());
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("still accepts App shop's revoked storage key")),
+        "{body}"
+    );
+    assert!(
+        !bucket.keys("shop").is_empty(),
+        "the Prefix is kept while its key still works"
+    );
+    assert_eq!(
+        view_of(&daemon, "shop")["storageCredentials"]["state"],
+        "revoking"
+    );
+    assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/planted"));
+
+    // The next retry finds the key refused, and finishes.
+    proxy.refuse_matching(None);
+    wait_until("the delete's retry", Duration::from_secs(60), || {
+        let (status, _) = daemon.request("GET", "/apps/shop", None);
+        (status == 404).then_some(())
+    });
+    assert_eq!(bucket.keys("shop"), Vec::<String>::new());
+    assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/planted"));
+}
+
 /// A Worker that writes a Durable Object (`/do?name=`) and an R2 object
 /// (`/r2?k=`), so each write goes through the credentials its Instance holds:
 /// the first through workerd's cluster storage, the second through the R2
@@ -890,48 +939,6 @@ fn recorded_new_key(bucket: &TestBucket, identity: &str) -> (String, String) {
 }
 
 #[test]
-fn a_key_minted_for_a_rotation_is_recorded_before_its_probe_and_revoked_by_the_next() {
-    let harness = Harness::start();
-    let bucket = harness.bucket();
-    let proxy = harness.proxy();
-    let identity = identity();
-    let daemon = harness.daemon_with(
-        &bucket,
-        DaemonConfig {
-            endpoint: Some(proxy.endpoint.clone()),
-            storage_credentials: prefix_mode(),
-            secrets_identity: Some(identity.clone()),
-            ..DaemonConfig::default()
-        },
-    );
-    daemon.create_app("shop");
-    daemon.commit_artifact("shop", writer());
-    let (held, held_secret, _) = instance_key(&daemon, "shop");
-
-    // The new key fails its probe and cannot be revoked: the record written
-    // before the probe is all that remembers it.
-    proxy.refuse_matching_either("/shop/organism-credentials-probe", "Action=DeleteAccessKey");
-    let rotate = || daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
-    assert_eq!(rotate().0, 500, "{}", daemon.logs());
-    let (unused, unused_secret) = recorded_new_key(&bucket, &identity);
-    assert!(bucket.allows(&unused, &unused_secret, KeyAccess::Write, "shop/unused"));
-    assert_eq!(instance_key(&daemon, "shop").0, held);
-    let view = view_of(&daemon, "shop");
-    assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
-
-    // The next rotation settles it first.
-    proxy.refuse_matching(None);
-    let (status, body) = rotate();
-    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
-    assert!(!bucket.allows(&unused, &unused_secret, KeyAccess::Write, "shop/unused"));
-    assert!(!bucket.allows(&held, &held_secret, KeyAccess::Write, "shop/held"));
-    assert_eq!(
-        view_of(&daemon, "shop")["storageCredentials"],
-        json!({ "state": "issued" })
-    );
-}
-
-#[test]
 fn a_rotation_waiting_behind_a_takeover_is_refused() {
     let harness = Harness::start();
     let bucket = harness.bucket();
@@ -1003,6 +1010,48 @@ fn a_rotation_waiting_behind_a_takeover_is_refused() {
         second.1["error"].as_str().unwrap().contains("prod"),
         "{}",
         second.1
+    );
+}
+
+#[test]
+fn a_key_minted_for_a_rotation_is_recorded_before_its_probe_and_revoked_by_the_next() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let identity = identity();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity.clone()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", writer());
+    let (held, held_secret, _) = instance_key(&daemon, "shop");
+
+    // The new key fails its probe and cannot be revoked: the record written
+    // before the probe is all that remembers it.
+    proxy.refuse_matching_either("/shop/organism-credentials-probe", "Action=DeleteAccessKey");
+    let rotate = || daemon.request("POST", "/apps/shop/storage-credentials/rotate", None);
+    assert_eq!(rotate().0, 500, "{}", daemon.logs());
+    let (unused, unused_secret) = recorded_new_key(&bucket, &identity);
+    assert!(bucket.allows(&unused, &unused_secret, KeyAccess::Write, "shop/unused"));
+    assert_eq!(instance_key(&daemon, "shop").0, held);
+    let view = view_of(&daemon, "shop");
+    assert_eq!(view["storageCredentials"]["state"], "error", "{view}");
+
+    // The next rotation settles it first.
+    proxy.refuse_matching(None);
+    let (status, body) = rotate();
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert!(!bucket.allows(&unused, &unused_secret, KeyAccess::Write, "shop/unused"));
+    assert!(!bucket.allows(&held, &held_secret, KeyAccess::Write, "shop/held"));
+    assert_eq!(
+        view_of(&daemon, "shop")["storageCredentials"],
+        json!({ "state": "issued" })
     );
 }
 

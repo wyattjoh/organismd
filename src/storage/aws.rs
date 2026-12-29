@@ -99,6 +99,11 @@ impl CredentialBackend for Prefix {
             .await
     }
 
+    /// As slow to take effect as a new key.
+    fn revocation(&self) -> Retry {
+        PROBE
+    }
+
     fn rotates(&self) -> bool {
         true
     }

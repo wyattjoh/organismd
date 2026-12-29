@@ -55,6 +55,14 @@ pub trait CredentialBackend: Send + Sync {
     async fn revoke_key(&self, _app: &str, _credentials: &Credentials) -> anyhow::Result<()> {
         anyhow::bail!("this store can't revoke one of an App's storage credentials")
     }
+    /// How long the store may go on honouring a revoked key: how often a
+    /// delete tries one before it gives up until the next retry.
+    fn revocation(&self) -> Retry {
+        Retry {
+            attempts: 10,
+            interval: Duration::from_millis(500),
+        }
+    }
     /// Whether [`CredentialBackend::rotate`] and
     /// [`CredentialBackend::revoke_key`] work.
     fn rotates(&self) -> bool {
@@ -114,9 +122,9 @@ fn issued_name(config: &Config, app: &str) -> String {
 
 /// How often, and how far apart, a probe of new credentials is tried
 /// before they count as failed, for a store that honours a new key only
-/// after a moment.
+/// after a moment, or a revoked one for a moment more.
 #[derive(Clone, Copy)]
-struct Retry {
+pub struct Retry {
     attempts: u32,
     interval: Duration,
 }
@@ -555,6 +563,73 @@ impl AppCredentials {
         self.revoking.lock().unwrap().insert(app.to_string());
         let revoked = (self.backend.revoke(app).await)
             .with_context(|| format!("revoke App {app}'s storage credentials"));
+        self.settle_revoke(app, revoked)
+    }
+
+    /// Revokes the credentials of App `app`, incarnation `created`, as it is
+    /// deleted, and returns only once the store refuses every key it held,
+    /// since one may honour a deleted key for a while. An App with no key
+    /// left to load has none to wait for.
+    pub async fn revoke_for_delete(&self, app: &str, created: u64) -> anyhow::Result<()> {
+        // First, since this process may not hold the key and needs it after.
+        let keys = self.keys(app, created).await?;
+        self.revoke(app).await?;
+        self.revoking.lock().unwrap().insert(app.to_string());
+        let refused = async {
+            let config = Config {
+                bucket: self
+                    .bucket(app)
+                    .unwrap_or_else(|| self.config.bucket.clone()),
+                ..self.config.clone()
+            };
+            for key in &keys {
+                let store = crate::bucket::store(&config, key)?;
+                (self.backend.revocation())
+                    .probe(|| refuses_revoked(&store, app))
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        self.settle_revoke(app, refused)
+    }
+
+    /// Every key of its own App `app`, incarnation `created`, may hold: the
+    /// one in use, and both of a rotation left half done.
+    async fn keys(&self, app: &str, created: u64) -> anyhow::Result<Vec<Credentials>> {
+        let Some(vault) = &self.vault else {
+            return Ok(Vec::new());
+        };
+        let mut keys: Vec<Credentials> = Vec::new();
+        let mut add = |found: Credentials| {
+            if !self.is_own(&found)
+                && !(keys.iter()).any(|key| key.access_key_id == found.access_key_id)
+            {
+                keys.push(found);
+            }
+        };
+        let held = self.issued.lock().unwrap().get(app).cloned();
+        if let Some((_, key)) = held.filter(|(incarnation, _)| *incarnation == created) {
+            add(key);
+        }
+        // An object that no longer opens must not keep the App from being
+        // deleted; the store revokes by the App's name, not by the key.
+        for sealed in [Vault::key(app, created), Vault::pending_key(app, created)] {
+            let Some(ciphertext) = vault.bucket()?.get(&sealed).await? else {
+                continue;
+            };
+            match vault.stored_keys(&ciphertext) {
+                Ok(stored) => stored.into_iter().for_each(&mut add),
+                Err(error) => eprintln!(
+                    "organismd: could not read {sealed}, so App {app}'s delete can't check that the store refuses its key: {error:#}"
+                ),
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Reports `revoked` in status: the App stays `revoking` until it is Ok.
+    fn settle_revoke(&self, app: &str, revoked: anyhow::Result<()>) -> anyhow::Result<()> {
         match &revoked {
             Ok(()) => {
                 self.revoking.lock().unwrap().remove(app);
@@ -798,6 +873,22 @@ impl Vault {
         Ok(Some(stored.credentials()))
     }
 
+    /// The keys in either kind of object kept here.
+    fn stored_keys(&self, ciphertext: &[u8]) -> anyhow::Result<Vec<Credentials>> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Kept {
+            Held(Stored),
+            Rotating(Pending),
+        }
+        Ok(
+            match serde_json::from_slice(&self.sealer.open(ciphertext)?)? {
+                Kept::Held(key) => vec![key.credentials()],
+                Kept::Rotating(Pending { old, new }) => vec![old.credentials(), new.credentials()],
+            },
+        )
+    }
+
     async fn remove(&self, app: &str, created: u64) -> anyhow::Result<()> {
         self.bucket()?
             .delete(&Self::key(app, created))
@@ -1002,6 +1093,24 @@ async fn probe_outside(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()>
         refused(listed, app, &what)?;
     }
     Ok(())
+}
+
+/// Ok once `store`, holding a key App `app` was issued and that is now
+/// revoked, refuses to write to its Prefix, which organismd empties next. A
+/// bucket that is gone takes no write either.
+async fn refuses_revoked(store: &dyn ObjectStore, app: &str) -> anyhow::Result<()> {
+    let key = Path::from(format!("{app}/{PROBE_KEY}"));
+    match store.put(&key, PutPayload::from_static(b"probe")).await {
+        Err(
+            object_store::Error::PermissionDenied { .. }
+            | object_store::Error::Unauthenticated { .. }
+            | object_store::Error::NotFound { .. },
+        ) => Ok(()),
+        Ok(_) => anyhow::bail!("the store still accepts App {app}'s revoked storage key"),
+        Err(error) => Err(anyhow::Error::from(error).context(format!(
+            "check that App {app}'s revoked storage key is refused"
+        ))),
+    }
 }
 
 /// Ok when storage refused `result` for want of permission; an error when
