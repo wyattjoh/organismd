@@ -25,16 +25,11 @@ export default class Console extends Cloudflare.Worker<Console>()(
     );
     // The Worker never holds the credential that deploys it: it is public,
     // and only reads.
-    const token = Redacted.make(
-      Option.match(
-        yield* Config.option(Config.Redacted("ORGANISM_RUNTIME_TOKEN")).pipe(Effect.orDie),
-        { onNone: () => "", onSome: (value) => Redacted.value(value).trim() },
-      ),
+    const token = Option.match(
+      yield* Config.option(Config.Redacted("ORGANISM_RUNTIME_TOKEN")).pipe(Effect.orDie),
+      { onNone: () => "", onSome: (value) => Redacted.value(value).trim() },
     );
-    if (
-      Redacted.value(token) === "" ||
-      Redacted.value(token) === Redacted.value(connection.token).trim()
-    ) {
+    if (token === "" || token === Redacted.value(connection.token).trim()) {
       return yield* Effect.die(
         new Error(
           "Console: set ORGANISM_RUNTIME_TOKEN to an observer API token " +
@@ -56,7 +51,7 @@ export default class Console extends Cloudflare.Worker<Console>()(
         ...(Option.isSome(runtimeUrl)
           ? { ORGANISM_RUNTIME_URL: runtimeUrl.value }
           : { ORGANISM_URL: connection.url }),
-        ORGANISM_API_TOKEN: token,
+        ORGANISM_API_TOKEN: Redacted.make(token),
         SITE: yield* Site,
       },
       compatibility: { date: "2026-09-01" },
