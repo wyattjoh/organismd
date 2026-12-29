@@ -271,6 +271,7 @@ describe("Organism profiles", () => {
   test("CLI discovers Organism from the console stack without credentials or API access", async () => {
     const cwd = path.resolve(import.meta.dirname, "../../../console");
     const cli = path.resolve(cwd, "../node_modules/alchemy/bin/cli.js");
+    const runtimeToken = "console-runtime-test-secret";
     const invokeWith = async (env: Record<string, string>, ...args: string[]) => {
       const proc = Bun.spawn([process.execPath, cli, ...args, "--no-input"], {
         cwd,
@@ -280,6 +281,8 @@ describe("Organism profiles", () => {
           CI: "false",
           ORGANISM_URL: "",
           ORGANISM_API_TOKEN: "",
+          // Blank counts as unset: profile commands must work without it.
+          ORGANISM_RUNTIME_TOKEN: "",
           ALCHEMY_PROFILE: "default",
           PROFILE_TEST_TOKEN: token,
           ...env,
@@ -295,6 +298,7 @@ describe("Organism profiles", () => {
           proc.exited,
         ]);
         expect(`${stdout}\n${stderr}`).not.toContain(token);
+        expect(`${stdout}\n${stderr}`).not.toContain(runtimeToken);
         expect(code, `${stdout}\n${stderr}`).toBe(0);
         return stdout;
       } finally {
@@ -372,7 +376,9 @@ describe("Organism profiles", () => {
       const fixture = path.join(import.meta.dirname, "fixtures/profile-stack.ts");
       await invoke("plan", "--config", fixture, "--profile", "organism", "--stage", "profile-test");
       const consoleConfig = path.resolve(cwd, "alchemy.run.ts");
-      const fallback = await invoke(
+      // Unlike discovery, planning the console needs the token it runs on.
+      const fallback = await invokeWith(
+        { ORGANISM_RUNTIME_TOKEN: runtimeToken },
         "plan",
         "--config",
         consoleConfig,
@@ -384,7 +390,7 @@ describe("Organism profiles", () => {
       );
       expect(fallback).toContain(server.url.href.replace(/\/$/, ""));
       const overridden = await invokeWith(
-        { ORGANISM_RUNTIME_URL: "http://127.0.0.1:3004" },
+        { ORGANISM_RUNTIME_TOKEN: runtimeToken, ORGANISM_RUNTIME_URL: "http://127.0.0.1:3004" },
         "plan",
         "--config",
         consoleConfig,
