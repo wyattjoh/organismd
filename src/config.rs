@@ -731,6 +731,16 @@ impl Config {
         if let Some(public) = &mut self.public {
             public.validate()?;
         }
+        // Every Instance may connect to a loopback bucket endpoint's port,
+        // and none may connect to Pingap's.
+        if let Some(public) = &self.public
+            && self.loopback_endpoint_port() == Some(public.pingap.listen.port())
+        {
+            bail!(
+                "public.pingap.listen: {} has the loopback bucket endpoint's port, which every Instance may connect to; choose another port",
+                public.pingap.listen
+            );
+        }
         if let Some(storage) = &self.storage_credentials {
             storage.validate(self.endpoint.as_deref())?;
             if storage.mode != StorageMode::Shared && self.secrets.is_none() {
@@ -1156,6 +1166,17 @@ mod tests {
             let error = Config::parse(&with(&public, extra)).unwrap_err().to_string();
             assert!(error.contains(message), "{public} {extra}: {error}");
         }
+        // Instances reach a loopback bucket endpoint's port, never Pingap's.
+        let error = Config::parse(&with(
+            &public(r#"["example.com"]"#, "127.0.0.1:8080"),
+            r#""endpoint": "http://127.0.0.2:8080", "#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("has the loopback bucket endpoint's port"),
+            "{error}"
+        );
         // Another loopback address may share the port.
         Config::parse(&with(
             &public(r#"["example.com"]"#, "127.0.0.1:7000"),

@@ -87,7 +87,7 @@ Run the Alchemy plan after adapting bindings. Do not reinterpret unsupported Clo
 
 The provider always builds the Worker into exactly one JavaScript module plus optional wasm, including dynamic imports. Split JavaScript chunks and `bundle: false` are refused. Fix the source/build configuration rather than uploading chunks manually.
 
-A Worker under the default sandbox can't connect to any port in the daemon's `portRange` or to its TCP API's port, on any host; only Apps the daemon's `sandbox.apiApps` names reach the API. UDP and other outbound TCP are unaffected. App Worker outbound is public, private and local network with TLS; link-local addresses (`169.254.0.0/16`, `fe80::/10`, so cloud metadata) are always denied.
+A Worker under the default sandbox can't connect to any port in the daemon's `portRange`, to its TCP API's port or to its `public.pingap.listen` port, on any host; only Apps the daemon's `sandbox.apiApps` names reach the API. UDP and other outbound TCP are unaffected. App Worker outbound is public, private and local network with TLS; link-local and cloud metadata addresses are always denied.
 
 `Cloudflare.Website.Vite` (TanStack Start, React Router, Foldkit, Vite SPAs), `Cloudflare.Website.Astro` and `Cloudflare.Website.StaticSite` build through Alchemy's own source providers, as on Cloudflare, and are collapsed into one module; `VITE_`-prefixed plain vars can be inlined into the client bundle; Redacted values never enter the build. Astro needs `@alchemy.run/frontend-frameworks` at the same version as `alchemy`, and `astro` 7; its build sees only plain vars. Other Website kinds (Nuxt, SvelteKit, Next.js, …) are refused at plan time, naming the kind.
 

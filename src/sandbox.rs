@@ -129,6 +129,8 @@ pub struct Settings {
     pub port_range: PortRange,
     /// The TCP API's port, when `api.listen` is set.
     pub api_port: Option<u16>,
+    /// `public.pingap.listen`'s port, denied to every Instance.
+    pub pingap_port: Option<u16>,
     /// The bucket endpoint's port when the endpoint is on loopback; allowed
     /// even inside the denied ports.
     pub s3_port: Option<u16>,
@@ -182,7 +184,12 @@ impl Sandbox {
     /// lies in it), which would open every App's data to every Instance. This
     /// is the preflight; it makes no Landlock syscall.
     pub fn new(settings: Settings) -> anyhow::Result<Self> {
-        let connect = connect_ports(settings.port_range, settings.api_port, settings.s3_port)?;
+        let connect = connect_ports(
+            settings.port_range,
+            settings.api_port,
+            settings.pingap_port,
+            settings.s3_port,
+        )?;
         let workerd = settings.workerd.canonicalize().with_context(|| {
             format!(
                 "sandbox: resolving workerd at {}",
@@ -373,14 +380,16 @@ fn open_path(path: &Path) -> io::Result<File> {
 }
 
 /// The ports an Instance may connect to whatever its block: every TCP port but
-/// `range` and `api` (the denied ports), plus `s3`, the bucket endpoint's
-/// loopback port, even when it is among them.
+/// `range`, `api` and `pingap` (the denied ports), plus `s3`, the bucket
+/// endpoint's loopback port, even when it is among them.
+/// [`crate::config`] refuses an `s3` that is also `pingap`.
 pub fn connect_ports(
     range: PortRange,
     api: Option<u16>,
+    pingap: Option<u16>,
     s3: Option<u16>,
 ) -> anyhow::Result<Vec<u16>> {
-    let denied = |port: u16| range.contains(port) || api == Some(port);
+    let denied = |port: u16| range.contains(port) || api == Some(port) || pingap == Some(port);
     Ok((1..=u16::MAX)
         .filter(|&port| !denied(port) || s3 == Some(port))
         .collect())
@@ -538,7 +547,7 @@ mod tests {
 
     #[test]
     fn nodes_connect_anywhere_but_the_port_range_and_the_api() {
-        let ports = connect_ports(RANGE, Some(7000), None).unwrap();
+        let ports = connect_ports(RANGE, Some(7000), None, None).unwrap();
         assert_eq!(ports.len(), 65535 - 10 - 1);
         assert_eq!(ports.first(), Some(&1));
         assert_eq!(ports.last(), Some(&u16::MAX));
@@ -550,18 +559,25 @@ mod tests {
         }
         assert!(ports.is_sorted());
 
-        let without_api = connect_ports(RANGE, None, None).unwrap();
+        let without_api = connect_ports(RANGE, None, None, None).unwrap();
         assert!(without_api.contains(&7000));
     }
 
     #[test]
+    fn nodes_cannot_connect_to_the_public_proxy() {
+        let ports = connect_ports(RANGE, None, Some(8090), None).unwrap();
+        assert!(!ports.contains(&8090));
+        assert!(ports.contains(&8089) && ports.contains(&8091));
+    }
+
+    #[test]
     fn a_loopback_s3_endpoint_is_reachable_even_among_the_denied_ports() {
-        let ports = connect_ports(RANGE, Some(7000), Some(20003)).unwrap();
+        let ports = connect_ports(RANGE, Some(7000), None, Some(20003)).unwrap();
         assert!(ports.contains(&20003));
         assert!(!ports.contains(&20002));
         assert!(ports.is_sorted());
 
-        let ports = connect_ports(RANGE, Some(9000), Some(9000)).unwrap();
+        let ports = connect_ports(RANGE, Some(9000), None, Some(9000)).unwrap();
         assert!(ports.contains(&9000));
     }
 
@@ -671,6 +687,7 @@ mod tests {
         let settings = |read_paths| Settings {
             port_range: RANGE,
             api_port: None,
+            pingap_port: None,
 
             s3_port: None,
             workerd: workerd.clone(),
@@ -693,6 +710,7 @@ mod tests {
         let sandbox = Sandbox::new(Settings {
             port_range: RANGE,
             api_port: None,
+            pingap_port: None,
 
             s3_port: None,
             workerd,

@@ -84,7 +84,7 @@ A Worker can opt into public hostnames. organismd runs [`cloudflared`](https://d
 "public": {
   "domains": ["apps.example.com"],                 // each App's hostname is one label under one of these
   "tunnelTokenFile": "/run/credentials/organismd/tunnel-token", // the tunnel's token, mode 0600
-  "pingap": { "listen": "127.0.0.1:8090" },        // loopback, outside `portRange`
+  "pingap": { "listen": "127.0.0.1:8090" },        // loopback, outside `portRange`; no Worker may connect to this port
 }
 ```
 

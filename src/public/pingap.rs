@@ -139,8 +139,9 @@ fn hash(text: &str) -> String {
 
 /// The headers Tailscale Serve sets to name a tailnet caller. Nothing
 /// reaching a Worker through Pingap came through Serve, so each route sets
-/// them empty: Pingap can only overwrite a header, and a client (or a
-/// sibling App's Worker on Pingap's listener) could otherwise forge one.
+/// them empty: Pingap can only overwrite a header, and a client (or
+/// another process on this host, such as an unconfined Instance) could
+/// otherwise forge one.
 const IDENTITY_HEADERS: [&str; 6] = [
     "tailscale-user-login",
     "tailscale-user-name",

@@ -446,6 +446,10 @@ fn sandbox_settings(config: &Config, workerd: &Path) -> sandbox::Settings {
     sandbox::Settings {
         port_range: config.port_range,
         api_port: fixed(config.api.listen),
+        pingap_port: config
+            .public
+            .as_ref()
+            .map(|public| public.pingap.listen.port()),
         s3_port: config.loopback_endpoint_port(),
         workerd: workerd.to_path_buf(),
         data_dir: config.data_dir.clone(),

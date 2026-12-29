@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use age::secrecy::ExposeSecret as _;
 use harness::{
-    Daemon, DaemonConfig, Harness, counter, free_port, process_no_new_privs, signal, try_http_get,
-    wait_until,
+    Daemon, DaemonConfig, FakePublic, Harness, counter, free_port, process_no_new_privs, signal,
+    try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -92,17 +92,29 @@ fn probe_from(daemon: &Daemon, app: &str, url: &str) -> String {
 /// request, on a port outside `portRange`.
 fn outside_listener() -> u16 {
     let port = free_port();
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    listen_outside(&format!("127.0.0.1:{port}"));
+    port
+}
+
+/// Serves `outside` to every request on `address`.
+fn listen_outside(address: &str) {
+    let listener = TcpListener::bind(address).unwrap();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = [0; 1024];
-            let _ = stream.read(&mut request);
+            // The whole request: closing on unread bytes resets the connection.
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&chunk[..read]),
+                    _ => break,
+                }
+            }
             let _ = stream.write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\noutside",
             );
         }
     });
-    port
 }
 
 fn only_instance(app: &Value) -> &Value {
@@ -187,6 +199,45 @@ fn a_worker_reaches_the_outside_but_no_other_app_or_the_api() {
         let target = format!("http://127.0.0.1:{port}/");
         let body = probe_from(&daemon, "alpha", &target);
         assert!(body.starts_with("failed"), "{target}: {body}");
+    }
+}
+
+/// Only the tunnel reaches `public.pingap.listen`: an Instance that could
+/// connect would choose the `Host` and `Cf-Connecting-Ip` Pingap trusts.
+#[test]
+fn a_worker_cannot_reach_the_public_proxy() {
+    if !sandbox_available("a_worker_cannot_reach_the_public_proxy") {
+        return;
+    }
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let fakes = FakePublic::default();
+    let daemon = sandboxed(
+        &harness,
+        &bucket,
+        DaemonConfig {
+            public: Some(fakes.config(&["example.com"])),
+            env: vec![("PATH".to_string(), fakes.path())],
+            ..DaemonConfig::default()
+        },
+    );
+    // The fake Pingap serves nothing, so answer on its address for it.
+    listen_outside(&fakes.listen);
+    daemon.create_app("alpha");
+    daemon.commit_artifact("alpha", probe());
+
+    let response = try_http_get(
+        &fakes.listen,
+        "alpha.example.com",
+        "/",
+        Some(INSTANCE_TIMEOUT),
+    )
+    .expect("the tunnel's side of the host reaches the proxy");
+    assert_eq!(response.status, 200);
+    for host in ["127.0.0.1", "localhost"] {
+        let port = fakes.listen.rsplit_once(':').unwrap().1;
+        let body = probe_from(&daemon, "alpha", &format!("http://{host}:{port}/"));
+        assert!(body.starts_with("failed"), "{host}: {body}");
     }
 }
 
