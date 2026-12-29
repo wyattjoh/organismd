@@ -23,5 +23,5 @@ The boundary was already the App in every other respect: an App's Workers run on
 - No runtime change: the router, Serve's configuration and each Worker Service's tags stay as they are.
 - A single-Worker App is unaffected: it has one Service and no router.
 - The public path is not affected the same way: Pingap routes only an App's configured hostnames, and the router matches those whole before any Service label ([ADR 0011](0011-landlock-node-sandbox-and-public-endpoint.md), as amended by ADR 0013).
-- The README and the Tailscale rule say that per-Worker tags don't isolate Workers within an App and point at separate Apps.
+- `docs/networking.md` and the Tailscale rule say that per-Worker tags don't isolate Workers within an App and point at separate Apps.
 - Should Serve ever forward the Service it selected, the router could check it, and this ADR would be revisited.

@@ -1,6 +1,6 @@
 # Nix packages
 
-The distribution flake targets **x86_64-linux only**. Other workerd release assets do not establish organismctl or daemon support on those platforms. A daemon additionally needs the kernel, storage, credentials and Sandbox prerequisites in the [operator guide](../README.md#run-an-organism). A successful package/version check is not a real-Instance or service-isolation acceptance test.
+The distribution flake targets **x86_64-linux only**. Other workerd release assets do not establish organismctl or daemon support on those platforms. A daemon additionally needs the kernel, storage, credentials and Sandbox prerequisites in the [operator guide](operating.md#run-an-organism). A successful package/version check is not a real-Instance or service-isolation acceptance test.
 
 ## Build and run
 

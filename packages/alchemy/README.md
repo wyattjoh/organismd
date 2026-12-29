@@ -1,6 +1,6 @@
 # Organism Alchemy provider
 
-`@wyattjoh/organism-alchemy` supplies Alchemy providers and state for deploying Workers to organismd. It is published as TypeScript source for Bun consumers. Version 1 requires organismd's workerd Commit protocol (`workerdCommitVersion: 1` in `/status`). The live provider does not support organismd or Containers. See the [repository README](https://git.trex-neon.ts.net/wyattjoh/organismd#readme) for setup, deployment and migration instructions.
+`@wyattjoh/organism-alchemy` supplies Alchemy providers and state for deploying Workers to organismd. It is published as TypeScript source for Bun consumers. Version 1 requires organismd's workerd Commit protocol (`workerdCommitVersion: 1` in `/status`). The live provider does not support organismd or Containers. See [Deploy to an Organism](https://github.com/wyattjoh/organismd/blob/main/docs/deploying.md) for setup, deployment and migration instructions.
 
 ## Alchemy beta.88 compatibility
 
