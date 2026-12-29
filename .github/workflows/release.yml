@@ -41,15 +41,15 @@ jobs:
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: please
 
-  # Dependencies run only here. Nothing from this job reaches the package.
-  check:
+  # Picks the commit to publish, before any dependency runs.
+  tag:
     needs: [release]
     # A dispatch skips release, so this needs a status function of its own.
     if: >-
       !cancelled() && github.server_url == 'https://github.com' && vars.NPM_PUBLISH == 'true' &&
       github.ref == 'refs/heads/main' && (inputs.tag || needs.release.outputs.tag)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -71,6 +71,20 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD "$GITHUB_SHA" || { echo "$RELEASE_TAG is not on main." >&2; exit 1; }
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  # Dependencies run only here. It passes or fails, and hands nothing on.
+  check:
+    needs: [tag]
+    if: ${{ !cancelled() && needs.tag.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.tag.outputs.commit }}
+          persist-credentials: false
       - uses: ./.forgejo/actions/devenv
       - name: Check the released package
         run: |
@@ -85,8 +99,8 @@ jobs:
   # Packs a fresh checkout and never installs the project's dependencies, so
   # none of their code can change what is published.
   pack:
-    needs: [release, check]
-    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    needs: [release, tag, check]
+    if: ${{ !cancelled() && needs.tag.result == 'success' && needs.check.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -96,7 +110,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.check.outputs.commit }}
+          ref: ${{ needs.tag.outputs.commit }}
           persist-credentials: false
       # Publication tooling comes from this run's commit, so a dispatch can
       # publish an existing release with fixed scripts.
