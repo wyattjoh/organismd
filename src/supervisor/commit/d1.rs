@@ -1,8 +1,9 @@
 //! The ordered, per-database migration plan for a native Commit (ADR 0020).
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, ensure};
@@ -14,14 +15,36 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, timeout_at};
 
 use super::Error;
-use crate::artifact::d1::declared;
+use crate::artifact::{Module, d1::declared};
 use crate::workerd::config::WorkerInput;
 
 pub(super) struct Database {
     identity: String,
     table: String,
     script: String,
-    files: Vec<(u64, String, String)>,
+    files: Vec<File>,
+}
+
+/// One migration, shared with its Artifact and every other database that
+/// applies it, so a plan's size doesn't grow with its databases.
+struct File {
+    number: u64,
+    module: Arc<Module>,
+}
+
+impl File {
+    /// The file's own name, which its database records.
+    fn name(&self) -> &str {
+        let path = &self.module.name;
+        path.rsplit_once('/').map_or(path, |(_, name)| name)
+    }
+}
+
+impl PartialEq for File {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.module, &other.module)
+            || (self.name() == other.name() && self.module.content == other.module.content)
+    }
 }
 
 /// One statement's result in a D1 reply. The reply is the Instance's, so only
@@ -46,6 +69,7 @@ struct Applied<'a> {
 
 pub(super) fn plan(workers: &[WorkerInput<'_>]) -> Result<Vec<Database>, Error> {
     let mut plan: Vec<Database> = Vec::new();
+    let mut positions = HashMap::new();
     for worker in workers {
         for db in declared(&worker.artifact.config).map_err(Error::Invalid)? {
             let mut files: Vec<_> = worker
@@ -61,14 +85,20 @@ pub(super) fn plan(workers: &[WorkerInput<'_>]) -> Result<Vec<Database>, Error> 
                     let number = name[..name.len() - digits.len()]
                         .parse::<u64>()
                         .expect("validated migration filename");
-                    Some((number, name.to_owned(), file.content.clone()))
+                    Some(File {
+                        number,
+                        module: file.clone(),
+                    })
                 })
                 .collect();
             if files.is_empty() {
                 continue;
             }
-            files.sort_unstable_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
-            if let Some(other) = plan.iter().find(|other| other.identity == db.identity) {
+            files.sort_unstable_by(|left, right| {
+                (left.number, left.name()).cmp(&(right.number, right.name()))
+            });
+            let first = *positions.entry(db.identity).or_insert(plan.len());
+            if let Some(other) = plan.get(first) {
                 if other.table != db.table || other.files != files {
                     return Err(Error::Invalid(format!(
                         "Workers {} and {} disagree on D1 migrations for database {:?}",
@@ -114,11 +144,8 @@ async fn apply_database(socket: &Path, db: &Database, deadline: Instant) -> anyh
     let (_, history): (IgnoredAny, History) =
         serde_json::from_slice(&reply).context("read applied names")?;
     let applied: BTreeSet<&str> = history.results.iter().map(|row| &*row.name).collect();
-    for (_, name, sql) in db
-        .files
-        .iter()
-        .filter(|(_, name, _)| !applied.contains(name.as_str()))
-    {
+    for file in (db.files.iter()).filter(|file| !applied.contains(file.name())) {
+        let (name, sql) = (file.name(), &file.module.content);
         // One workerd D1 transaction: both the file and its tracking row
         // are applied, or neither. Never interpolate the filename as SQL.
         query(

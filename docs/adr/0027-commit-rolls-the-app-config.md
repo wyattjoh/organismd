@@ -29,6 +29,22 @@ organismd counts these before it reads any Artifact and refuses a Commit over on
 
 The limits apply to a Commit as it is requested, never to a recorded one. An App committed before them, or over one that a later release lowers, still restores, restarts after a crash and Rolls onto new settings. Only its next Commit must fit.
 
+## Artifact limits
+
+What one staged Artifact costs organismd is bounded in the same way, by constants:
+
+| Field | Limit |
+| --- | --- |
+| `config` | 1 MiB, as sent, since decoded JSON can take far more memory than its text |
+| `config.d1_databases` | 32 D1 databases, counted by binding |
+| `config.durable_objects.bindings` | 256 distinct Durable Object classes, whether the Worker hosts them or another does |
+| `d1Migrations` | 1,000 migration files |
+| `wasm` | 64 wasm modules |
+
+`POST /artifacts` measures `config` before it decodes the Artifact, and counts the rest before any other check. An Artifact over a limit is refused with a 400 naming the field and the limit, and nothing is stored.
+
+These limits hold only as an Artifact is staged. One already stored, by an App committed before them, still restores, restarts and Rolls.
+
 ## Managed App settings
 
 A Worker Commit can optionally include `settings: { memoryMb?, env? }` under the same Roll lock and Stack claim as its Workers. Omitted fields preserve the current App value, `memoryMb: null` selects automatic allocation, and a supplied `env` replaces the map (including `{}` to clear it). This input cannot change ownership, legacy placement or exposure. The candidate is built from the prospective App; budget validation is repeated under the settings lock at Registry settlement, and the same acknowledged record installs the settings and Config together. The App env remains compatibility metadata on workerd, not Worker bindings or process environment.

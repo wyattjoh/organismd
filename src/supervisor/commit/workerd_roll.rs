@@ -1,6 +1,6 @@
 //! Start the first App Config or Commit its replacement in the other workerd Slot.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -459,10 +459,12 @@ fn incompatible(
     let next_names: BTreeSet<_> = after.iter().map(|worker| worker.script).collect();
     // The protocol has no service rename declaration. A simultaneous removal
     // and addition can represent one; additions or removals alone can overlap.
-    (!previous_names.is_subset(&next_names) && !next_names.is_subset(&previous_names))
-        || previous.assignments.iter().any(|(old, key)| {
-            next.assignments
-                .iter()
-                .any(|(new, next_key)| old != new && key == next_key)
-        })
+    (!previous_names.is_subset(&next_names) && !next_names.is_subset(&previous_names)) || {
+        // Each key has one holder, which class resolution makes sure of.
+        let holders: HashMap<_, _> = (next.assignments.iter())
+            .map(|(class, key)| (key, class))
+            .collect();
+        (previous.assignments.iter())
+            .any(|(old, key)| holders.get(key).is_some_and(|new| *new != old))
+    }
 }

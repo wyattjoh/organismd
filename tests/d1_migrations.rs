@@ -7,7 +7,9 @@ mod harness;
 
 use std::time::Duration;
 
-use harness::{Daemon, DaemonConfig, Harness, http_get, try_http_get, wait_until};
+use harness::{
+    Daemon, DaemonConfig, Harness, http_get, process_peak_memory, try_http_get, wait_until,
+};
 use serde_json::{Value, json};
 
 /// A Worker binding the D1 databases `databases` (`(binding, name,
@@ -172,6 +174,48 @@ fn migrations_apply_once_per_database_across_an_apps_workers() {
     );
     assert_eq!(json_at(&daemon, "/rows?db=LOGS&table=lines"), json!([7]));
     assert!(app(&daemon).get("migrationError").is_none());
+}
+
+#[test]
+fn databases_sharing_one_migration_do_not_multiply_its_memory() {
+    const MIGRATION_BYTES: usize = 16 * 1024 * 1024;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let names: Vec<String> = (0..32).map(|index| format!("db{index}")).collect();
+    let databases: Vec<_> = (names.iter())
+        .map(|name| (name.as_str(), name.as_str(), None))
+        .collect();
+
+    // Every database takes the files of the one directory they share.
+    let artifact = daemon.stage(d1_worker("v1", &databases, &[CREATE_ITEMS]));
+    committed(&daemon, &[(&artifact, "shop")]);
+    for name in [&names[0], &names[31]] {
+        let rows = json_at(&daemon, &format!("/rows?db={name}&table=items"));
+        assert_eq!(rows, json!([1]), "{name}");
+    }
+
+    // The Commit plans every database's migrations, then is refused for its
+    // binding to a class no Worker hosts, before any of them runs.
+    let large = "-".repeat(MIGRATION_BYTES);
+    let mut artifact = d1_worker(
+        "v2",
+        &databases,
+        &[CREATE_ITEMS, ("migrations/0002_large.sql", &large)],
+    );
+    artifact["config"]["durable_objects"] =
+        json!({ "bindings": [{ "name": "GONE", "class_name": "Gone", "script_name": "gone" }] });
+    let artifact = daemon.stage(artifact);
+    let staged = process_peak_memory(daemon.pid()).unwrap();
+    let (status, body) = commit(&daemon, &[(&artifact, "shop")]);
+    assert_eq!(status, 400, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("Gone"), "{body}");
+    let grown = process_peak_memory(daemon.pid()).unwrap() - staged;
+    assert!(
+        grown < 4 * MIGRATION_BYTES as u64,
+        "organismd grew by {grown} bytes"
+    );
 }
 
 #[test]

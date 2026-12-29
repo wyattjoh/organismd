@@ -19,12 +19,13 @@ use axum::{Extension, Json, Router};
 use bytes::Bytes;
 use futures::{Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::access::{self, ApiTokens, Principal, Scope, Validity};
 use crate::app::{NewApp, Patch, Retired};
-use crate::artifact::Artifact;
+use crate::artifact::{self, Artifact};
 use crate::registry::Deployed;
 use crate::state::Stacks;
 use crate::supervisor::{self, Supervisor};
@@ -570,9 +571,15 @@ async fn delete_app(
 async fn stage(
     State(supervisor): State<Arc<Supervisor>>,
     Leased(claim): Leased,
-    body: Result<Json<Artifact>, JsonRejection>,
+    body: Result<Json<Box<RawValue>>, JsonRejection>,
 ) -> Response {
-    let Json(artifact) = match body {
+    if let Ok(Json(body)) = &body
+        && let Err(refused) = artifact::limits::check_encoded(body)
+    {
+        return supervisor::Error::Invalid(refused).into_response();
+    }
+    let decoded = body.and_then(|Json(body)| Json::<Artifact>::from_bytes(body.get().as_bytes()));
+    let Json(artifact) = match decoded {
         Ok(body) => body,
         Err(rejection) => {
             let status = match rejection.status() {

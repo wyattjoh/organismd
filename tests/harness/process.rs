@@ -71,6 +71,37 @@ pub fn process_no_new_privs(pid: u32) -> Option<bool> {
     }
 }
 
+/// The most memory the process has held at once since it started, in bytes.
+pub fn process_peak_memory(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))?;
+        let kib: u64 = peak.trim().strip_suffix(" kB")?.parse().ok()?;
+        Some(kib * 1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: the flavor asks for the `rusage_info_v4` the buffer holds,
+        // for which all zeroes is a valid value.
+        let usage = unsafe {
+            let read = libc::proc_pid_rusage(
+                pid as libc::c_int,
+                libc::RUSAGE_INFO_V4,
+                usage.as_mut_ptr().cast(),
+            );
+            if read != 0 {
+                return None;
+            }
+            usage.assume_init()
+        };
+        Some(usage.ri_lifetime_max_phys_footprint)
+    }
+}
+
 /// The pids of `parent`'s living children.
 pub fn child_pids(parent: u32) -> Vec<u32> {
     #[cfg(target_os = "linux")]

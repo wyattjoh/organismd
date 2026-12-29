@@ -2,6 +2,9 @@
 //! database its `config.d1_databases` declares, named by their path in the
 //! project, inside that database's `migrations_dir` (`migrations` unless set).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 
 use super::Module;
@@ -26,7 +29,8 @@ pub(crate) fn declared(config: &Map<String, Value>) -> Result<Vec<Declared<'_>>,
     let Value::Array(entries) = entries else {
         return Err("config.d1_databases: must be an array".to_string());
     };
-    let mut declared = Vec::with_capacity(entries.len());
+    let mut declared: Vec<Declared> = Vec::with_capacity(entries.len());
+    let mut positions = HashMap::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let field = format!("config.d1_databases[{index}]");
         let Some(name) = entry.get("database_name").and_then(Value::as_str) else {
@@ -62,7 +66,8 @@ pub(crate) fn declared(config: &Map<String, Value>) -> Result<Vec<Declared<'_>>,
             Some(id) => return Err(format!("{field}.database_id: {id} is not a database id")),
         };
         let identity = database_id.unwrap_or(name);
-        if let Some(other) = (declared.iter()).find(|other: &&Declared| other.identity == identity)
+        let first = *positions.entry(identity).or_insert(declared.len());
+        if let Some(other) = declared.get(first)
             && (other.dir != dir || other.table != table)
         {
             return Err(format!(
@@ -112,19 +117,21 @@ fn identifier(name: &str) -> bool {
 /// one of `taken`, the project's other files.
 pub(super) fn validate(
     config: &Map<String, Value>,
-    migrations: &[Module],
-    taken: &[&str],
+    migrations: &[Arc<Module>],
+    taken: &HashSet<&str>,
 ) -> Result<(), String> {
     let declared = declared(config)?;
-    let mut seen: Vec<&str> = Vec::with_capacity(migrations.len());
+    let dirs: HashSet<&str> = (declared.iter())
+        .map(|database| database.dir.as_str())
+        .collect();
+    let mut seen = HashSet::with_capacity(migrations.len());
     for (index, migration) in migrations.iter().enumerate() {
         let field = format!("d1Migrations[{index}].name");
         let name = migration.name.as_str();
         super::validate_path(name).map_err(|error| format!("{field}: {error}"))?;
-        if seen.contains(&name) || taken.contains(&name) {
+        if taken.contains(name) || !seen.insert(name) {
             return Err(format!("{field}: {name:?} is used twice"));
         }
-        seen.push(name);
         let (dir, file) = name.rsplit_once('/').unwrap_or(("", name));
         if !file.to_ascii_lowercase().ends_with(".sql") {
             return Err(format!("{field}: {name:?} must end in .sql"));
@@ -135,7 +142,7 @@ pub(super) fn validate(
                 "{field}: {name:?} must start with the number that orders it, as NNNN_description.sql"
             ));
         }
-        if !declared.iter().any(|database| database.dir == dir) {
+        if !dirs.contains(dir) {
             return Err(format!(
                 "{field}: {name:?} is in no migrations_dir of a database config.d1_databases declares"
             ));
@@ -149,11 +156,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn module(name: &str, content: &str) -> Module {
-        Module {
+    fn module(name: &str, content: &str) -> Arc<Module> {
+        Arc::new(Module {
             name: name.to_string(),
             content: content.to_string(),
-        }
+        })
     }
 
     fn config(value: Value) -> Map<String, Value> {
@@ -170,7 +177,8 @@ mod tests {
             module("migrations/0001_init.sql", "CREATE TABLE a (n);"),
             module("db/logs/1_init.SQL", "CREATE TABLE b (n);"),
         ];
-        assert_eq!(validate(&declared, &good, &["worker.js"]), Ok(()));
+        let taken = HashSet::from(["worker.js"]);
+        assert_eq!(validate(&declared, &good, &taken), Ok(()));
         for (name, why) in [
             ("migrations/init.sql", "start with the number"),
             ("migrations/0001_init.txt", "end in .sql"),
@@ -183,7 +191,7 @@ mod tests {
             ),
             ("worker.js", "used twice"),
         ] {
-            let error = validate(&declared, &[module(name, "")], &["worker.js"]).unwrap_err();
+            let error = validate(&declared, &[module(name, "")], &taken).unwrap_err();
             assert!(error.contains(why), "{name}: {error}");
         }
         let twice = [
@@ -191,7 +199,7 @@ mod tests {
             module("migrations/1_a.sql", ""),
         ];
         assert!(
-            validate(&declared, &twice, &[])
+            validate(&declared, &twice, &HashSet::new())
                 .unwrap_err()
                 .contains("used twice")
         );
@@ -214,7 +222,7 @@ mod tests {
             ),
         ] {
             let declared = config(json!({ "d1_databases": [entry] }));
-            let error = validate(&declared, &[], &[]).unwrap_err();
+            let error = validate(&declared, &[], &HashSet::new()).unwrap_err();
             assert!(error.contains(why), "{why}: {error}");
         }
         let ambiguous = config(json!({ "d1_databases": [
@@ -222,7 +230,7 @@ mod tests {
             { "binding": "B", "database_name": "shop", "migrations_table": "other" },
         ] }));
         assert!(
-            validate(&ambiguous, &[], &[])
+            validate(&ambiguous, &[], &HashSet::new())
                 .unwrap_err()
                 .contains("declared twice")
         );

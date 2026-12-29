@@ -6,8 +6,8 @@ mod harness;
 use std::time::{Duration, Instant};
 
 use harness::{
-    Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, only_worker, signal,
-    try_http_get, wait_until,
+    Daemon, DaemonConfig, Harness, TestBucket, counter, greeter, http_get, only_worker,
+    process_peak_memory, signal, try_http_get, wait_until,
 };
 use serde_json::{Value, json};
 
@@ -724,7 +724,10 @@ fn refuses_invalid_artifacts_and_commits() {
     escaping["module"]["name"] = "../worker.js".into();
     let mut reserved = greeter("x");
     reserved["config"]["main"] = "other.js".into();
-    for artifact in [escaping, reserved, json!({ "config": {} })] {
+    // A list of the fields in order, which an object must name instead.
+    let whole = greeter("x");
+    let listed = json!([whole["module"], [], whole["config"]]);
+    for artifact in [escaping, reserved, json!({ "config": {} }), listed] {
         let (status, body) = daemon.request("POST", "/artifacts", Some(artifact.clone()));
         assert_eq!(status, 400, "{artifact} -> {body}");
         assert!(body["error"].is_string(), "{body}");
@@ -1023,6 +1026,193 @@ fn oversized_commits_leave_the_daemon_answering() {
             assert_eq!(status, 204, "{body}");
         }
     }
+}
+
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// The smallest wasm module, in base64.
+const EMPTY_WASM: &str = "AGFzbQEAAAA=";
+
+/// A Worker answering "sized" that declares `databases` D1 databases sharing
+/// one directory of `migrations` files, `wasm` modules and `classes` Durable
+/// Object classes.
+fn sized(databases: usize, migrations: usize, wasm: usize, classes: usize) -> Value {
+    let each =
+        |count: usize, entry: fn(usize) -> Value| -> Vec<Value> { (0..count).map(entry).collect() };
+    let code: String = (0..classes)
+        .map(|class| format!("export class C{class} {{}}\n"))
+        .collect();
+    json!({
+        "module": {
+            "name": "worker.js",
+            "content": format!("{code}export default {{ fetch() {{ return new Response('sized'); }} }};"),
+        },
+        "wasm": each(wasm, |index| json!({ "name": format!("m{index}.wasm"), "content": EMPTY_WASM })),
+        "config": {
+            "compatibility_date": "2026-09-01",
+            "d1_databases": each(databases, |index| {
+                json!({ "binding": format!("DB{index}"), "database_name": format!("db{index}") })
+            }),
+            "durable_objects": { "bindings": each(classes, |index| {
+                json!({ "name": format!("DO{index}"), "class_name": format!("C{index}") })
+            }) },
+        },
+        "d1Migrations": each(migrations, |index| {
+            json!({ "name": format!("migrations/{index}_n.sql"), "content": "" })
+        }),
+    })
+}
+
+/// `artifact` with a var that makes its config `bytes` long.
+fn with_config_of(mut artifact: Value, bytes: usize) -> Value {
+    artifact["config"]["vars"] = json!({ "PAD": "" });
+    let pad = bytes - artifact["config"].to_string().len();
+    artifact["config"]["vars"]["PAD"] = "x".repeat(pad).into();
+    artifact
+}
+
+#[test]
+fn an_artifact_at_its_limits_stages_and_one_past_them_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+
+    let full = with_config_of(sized(32, 1000, 64, 256), MAX_CONFIG_BYTES);
+    daemon.stage(full);
+    // Several bindings may name one class.
+    let mut rebound = sized(0, 0, 0, 256);
+    let bindings = rebound["config"]["durable_objects"]["bindings"]
+        .as_array_mut()
+        .unwrap();
+    bindings.push(json!({ "name": "AGAIN", "class_name": "C0" }));
+    daemon.stage(rebound);
+
+    let staged = bucket.keys("_organism/artifacts");
+    for (artifact, field, limit) in [
+        (
+            sized(33, 0, 0, 0),
+            "config.d1_databases:",
+            "at most 32 D1 databases",
+        ),
+        (
+            sized(1, 1001, 0, 0),
+            "d1Migrations:",
+            "at most 1000 D1 migrations",
+        ),
+        (sized(0, 0, 65, 0), "wasm:", "at most 64 wasm modules"),
+        (
+            sized(0, 0, 0, 257),
+            "config.durable_objects.bindings:",
+            "at most 256 Durable Object classes",
+        ),
+        (
+            with_config_of(sized(0, 0, 0, 0), MAX_CONFIG_BYTES + 1),
+            "config:",
+            "at most 1048576 bytes",
+        ),
+    ] {
+        let (status, body) = daemon.request("POST", "/artifacts", Some(artifact));
+        assert_eq!(status, 400, "{field} {limit} -> {body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(message.starts_with(field), "{field} -> {body}");
+        assert!(message.contains(limit), "{limit} -> {body}");
+    }
+    assert_eq!(bucket.keys("_organism/artifacts"), staged);
+}
+
+#[test]
+fn an_artifact_over_the_limits_restores_and_rolls() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon(&bucket);
+    daemon.create_app("shop");
+    let small = daemon.stage(greeter("hello"));
+    let (status, body) = daemon.request("POST", "/apps/shop/commit", Some(repeated(&small, 1)));
+    assert_eq!(status, 200, "commit: {body}\n{}", daemon.logs());
+    daemon.stop();
+
+    // An App committed before the limits: over each of them. organismd reads
+    // a stored Artifact by its id alone, so any id will do.
+    let over = with_config_of(sized(33, 1001, 65, 257), MAX_CONFIG_BYTES + 1);
+    let id = "a".repeat(64);
+    bucket.put(&format!("_organism/artifacts/{id}.json"), &over.to_string());
+    record_commit(&bucket, repeated(&id, 1));
+    let key = "_organism/apps/shop.json";
+    let mut record: Value = serde_json::from_str(&bucket.get(key).unwrap()).unwrap();
+    let keys: serde_json::Map<String, Value> = (0..257)
+        .map(|class| {
+            let held = format!("2:w0:C{class}");
+            let unique = format!("cells:v1:{held}");
+            (held, unique.into())
+        })
+        .collect();
+    record["classKeys"] = keys.into();
+    bucket.put(key, &record.to_string());
+
+    let daemon = harness.daemon(&bucket);
+    daemon.wait_restored();
+    assert_eq!(daemon.app_get("shop", "/"), (200, "sized".to_string()));
+    let (status, body) = daemon.request("PATCH", "/apps/shop", Some(json!({ "memoryMb": 512 })));
+    assert_eq!(status, 200, "{body}\n{}", daemon.logs());
+    assert_eq!(daemon.app_get("shop", "/"), (200, "sized".to_string()));
+
+    // Its next deploy stages an Artifact, which is held to them.
+    let (status, body) = daemon.request("POST", "/artifacts", Some(over));
+    assert_eq!(status, 400, "{body}");
+    daemon.commit_artifact("shop", greeter("smaller"));
+    assert_eq!(daemon.app_get("shop", "/"), (200, "smaller".to_string()));
+}
+
+#[test]
+fn an_oversized_artifact_is_refused_without_stalling_the_daemon() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+
+    // Checking each entry against every earlier one would take minutes.
+    const ENTRIES: usize = 100_000;
+    let wasm: Vec<Value> = (0..ENTRIES)
+        .map(|index| json!({ "name": format!("{index}.wasm"), "content": "" }))
+        .collect();
+    let mut modules = greeter("x");
+    modules["wasm"] = wasm.into();
+    let migrations: Vec<Value> = (0..ENTRIES)
+        .map(|index| json!({ "name": format!("migrations/{index}.sql"), "content": "" }))
+        .collect();
+    let mut files = sized(1, 0, 0, 0);
+    files["d1Migrations"] = migrations.into();
+    for (artifact, field) in [
+        (modules, "wasm:"),
+        (files, "d1Migrations:"),
+        (sized(ENTRIES, 0, 0, 0), "config:"),
+    ] {
+        let asked = Instant::now();
+        let (status, body) = daemon.request("POST", "/artifacts", Some(artifact));
+        assert_eq!(status, 400, "{body}");
+        assert!(body["error"].as_str().unwrap().starts_with(field), "{body}");
+        assert!(
+            asked.elapsed() < ANSWER_TIMEOUT,
+            "{field} the API took {:?}",
+            asked.elapsed()
+        );
+    }
+}
+
+#[test]
+fn an_oversized_config_is_refused_without_growing_the_daemon() {
+    const MIB: u64 = 1024 * 1024;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = harness.daemon(&bucket);
+
+    // Decoded, each small object costs far more memory than its text.
+    let mut objects = greeter("x");
+    let before = process_peak_memory(daemon.pid()).unwrap();
+    objects["config"]["nested"] = vec![json!({ "a": 0 }); 1_500_000].into();
+    let (status, body) = daemon.request("POST", "/artifacts", Some(objects));
+    let grown = process_peak_memory(daemon.pid()).unwrap() - before;
+    assert!(grown < 128 * MIB, "organismd grew by {} MiB", grown / MIB);
+    assert_eq!(status, 400, "{body}");
 }
 
 /// A Worker that answers with an id it picks on its first request, so

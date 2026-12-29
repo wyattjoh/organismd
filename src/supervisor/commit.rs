@@ -459,7 +459,9 @@ impl Supervisor {
     /// Refused if it presents a Stack lease that isn't live, and abandoned
     /// the moment that lease stops being live.
     pub async fn stage(&self, artifact: Artifact, claim: Option<Claim>) -> Result<String, Error> {
-        artifact.validate().map_err(Error::Invalid)?;
+        artifact::limits::check(&artifact)
+            .and_then(|()| artifact.validate())
+            .map_err(Error::Invalid)?;
         self.check_assets(&artifact).await?;
         let id = artifact.id();
         let bytes = serde_json::to_vec(&artifact).context("encode the Artifact");

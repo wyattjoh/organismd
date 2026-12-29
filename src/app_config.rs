@@ -3,7 +3,7 @@
 //! The production encoder is deliberately independent of Instance activation;
 //! callers provide Registry records and their content-addressed Artifacts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +94,11 @@ pub fn resolve_class_keys(
     validate_class_requests(requested)?;
     let mut next = held.clone();
     let mut current = BTreeMap::new();
+    // The classes holding each key, so finding another holder is a lookup.
+    let mut holders = HashMap::<String, BTreeSet<String>>::new();
+    for (identity, key) in &held.0 {
+        (holders.entry(key.clone()).or_default()).insert(identity.clone());
+    }
 
     for class in requested {
         if let Some(from) = &class.renamed_from
@@ -123,11 +128,16 @@ pub fn resolve_class_keys(
             .unwrap_or_else(|| derive_unique_key(&class.id));
 
         if let Some(from) = &class.renamed_from {
-            next.0.remove(&from.registry_key());
+            let source = from.registry_key();
+            if let Some(released) = next.0.remove(&source)
+                && let Some(holding) = holders.get_mut(&released)
+            {
+                holding.remove(&source);
+            }
         }
-        if let Some((holder, _)) = next.0.iter().find(|(identity, held_key)| {
-            held_key.as_str() == key && *identity != &class.id.registry_key()
-        }) {
+        let identity = class.id.registry_key();
+        let holding = holders.entry(key.clone()).or_default();
+        if let Some(holder) = holding.iter().find(|holder| **holder != identity) {
             return Err(format!(
                 "Durable Object uniqueKey {key:?} for {} in Worker {} is held by {holder}",
                 class.id.class_name, class.id.script
@@ -139,7 +149,8 @@ pub fn resolve_class_keys(
                 class.id.class_name, class.id.script
             ));
         }
-        next.0.insert(class.id.registry_key(), key.clone());
+        holding.insert(identity.clone());
+        next.0.insert(identity, key.clone());
         current.insert(class.id.clone(), key);
     }
 

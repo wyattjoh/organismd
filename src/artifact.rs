@@ -8,9 +8,11 @@
 
 pub mod assets;
 pub mod d1;
+pub mod limits;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context;
 use base64::Engine as _;
@@ -46,9 +48,10 @@ pub struct Artifact {
     pub assets: Vec<assets::Asset>,
     /// The D1 migrations of the databases `config.d1_databases` declares,
     /// each named by its path in the project (see [`d1`]). Left out when
-    /// empty, so the id of an Artifact without them stays what it was.
+    /// empty, so the id of an Artifact without them stays what it was. Shared,
+    /// so a Commit can plan them for many databases without copying them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub d1_migrations: Vec<Module>,
+    pub d1_migrations: Vec<Arc<Module>>,
 }
 
 /// A module file: UTF-8 source for the JavaScript module, base64 for wasm.
@@ -60,8 +63,10 @@ pub struct Module {
 }
 
 impl Artifact {
+    /// Whether the Artifact can deploy. It is checked again each time it does,
+    /// so the limits on staging one are apart, in [`limits`].
     pub fn validate(&self) -> Result<(), String> {
-        let mut names = Vec::new();
+        let mut names = HashSet::from(["wrangler.json"]);
         match &self.module {
             Some(module) => {
                 let module = &module.name;
@@ -71,7 +76,7 @@ impl Artifact {
                     ));
                 }
                 validate_path(module).map_err(|error| format!("module.name: {error}"))?;
-                names.push(module.as_str());
+                names.insert(module.as_str());
             }
             None if !self.config.contains_key("assets") => {
                 return Err(
@@ -99,10 +104,9 @@ impl Artifact {
             if !wasm.name.ends_with(".wasm") {
                 return Err(format!("{field}.name: {:?} must end in .wasm", wasm.name));
             }
-            if names.contains(&wasm.name.as_str()) {
+            if !names.insert(wasm.name.as_str()) {
                 return Err(format!("{field}.name: {:?} is used twice", wasm.name));
             }
-            names.push(&wasm.name);
             BASE64
                 .decode(&wasm.content)
                 .map_err(|error| format!("{field}.content: not base64: {error}"))?;
@@ -121,7 +125,6 @@ impl Artifact {
             .map(|asset| format!("{}/{}", assets::DIRECTORY, asset.path))
             .collect();
         let mut files = names;
-        files.push("wrangler.json");
         files.extend(served.iter().map(String::as_str));
         d1::validate(&self.config, &self.d1_migrations, &files)?;
         Ok(())
