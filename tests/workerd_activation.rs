@@ -126,8 +126,8 @@ fn native_private_api_binding_preserves_grants_auth_and_scope() {
 }
 
 /// Link-local and cloud metadata addresses (AWS, Google, Azure, Alibaba,
-/// IPv4-mapped forms) are denied to an App Worker whatever the sandbox mode, while loopback stays
-/// reachable.
+/// Oracle, Scaleway, IPv4-mapped forms) are denied to an App Worker whatever
+/// the sandbox mode, while loopback stays reachable.
 #[test]
 fn app_workers_cannot_reach_link_local_addresses() {
     let harness = Harness::start();
@@ -174,6 +174,8 @@ fn app_workers_cannot_reach_link_local_addresses() {
         "http://100.100.100.200/",
         "http://[fd20:ce::254]:80/",
         "http://168.63.129.16/",
+        "http://[fd00:c1::a9fe:a9fe]:80/",
+        "http://[fd00:42::42]:80/",
         "http://[::ffff:169.254.169.254]/",
         "http://[::ffff:168.63.129.16]/",
     ] {

@@ -5,10 +5,10 @@
 //! tailscaled's state, the API socket) and from other Apps' Instance ports and
 //! the TCP API port. The ruleset handles every filesystem right, TCP bind
 //! and connect, and the signal and abstract UNIX socket scopes, and allows
-//! only what [`Sandbox`] grants: connecting to any port but `portRange`
-//! and the API's, binding its own slot's ports and connecting to the other
-//! slot's operator port, its data directory, workerd and the libraries and
-//! host files it reads.
+//! only what [`Sandbox`] grants: connecting to any port but `portRange`,
+//! the API's and `public.pingap.listen`'s, binding its own slot's ports and
+//! connecting to the other slot's operator port, its data directory, workerd
+//! and the libraries and host files it reads.
 //!
 //! What to allow is planned by pure functions ([`connect_ports`],
 //! `Supervisor`'s instance ports, [`path_plan`]); only [`Sandbox::prepare`] and

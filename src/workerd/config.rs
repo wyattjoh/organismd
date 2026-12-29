@@ -664,19 +664,23 @@ fn encode_config(
         allow.set(2, "local");
         // "private" covers link-local and most cloud metadata addresses, so
         // deny them back out: 169.254.0.0/16 (so 169.254.169.254) and
-        // fe80::/10, AWS's (fd00:ec2::254) and Google's (fd20:ce::254) IPv6
-        // metadata servers, both inside fc00::/7, and Alibaba's
-        // 100.100.100.200 (inside 100.64.0.0/10). Azure's platform endpoint,
-        // 168.63.129.16, is a public address. A deny entry at least as specific as the allow overrides it. workerd also matches
-        // an IPv4-mapped peer (::ffff:169.254.169.254) against IPv4 ranges,
-        // so it needs no entry of its own.
-        let mut deny = network.reborrow().init_deny(6);
+        // fe80::/10, the IPv6 metadata servers of AWS (fd00:ec2::254), Google
+        // (fd20:ce::254), Oracle (fd00:c1::a9fe:a9fe) and Scaleway
+        // (fd00:42::42), all inside fc00::/7, and Alibaba's 100.100.100.200
+        // (inside 100.64.0.0/10). Azure's platform endpoint, 168.63.129.16,
+        // is a public address. A deny entry at least as specific as the allow
+        // overrides it. workerd also matches an IPv4-mapped peer
+        // (::ffff:169.254.169.254) against IPv4 ranges, so it needs no entry
+        // of its own.
+        let mut deny = network.reborrow().init_deny(8);
         deny.set(0, "169.254.0.0/16");
         deny.set(1, "fe80::/10");
         deny.set(2, "fd00:ec2::254/128");
         deny.set(3, "100.100.100.200/32");
         deny.set(4, "fd20:ce::254/128");
         deny.set(5, "168.63.129.16/32");
+        deny.set(6, "fd00:c1::a9fe:a9fe/128");
+        deny.set(7, "fd00:42::42/128");
         // workerd's implicit internet service trusts the browser CAs; an
         // explicit Network without TLS options can't make any https:// fetch.
         network.init_tls_options().set_trust_browser_cas(true);
@@ -1809,10 +1813,10 @@ mod tests {
             .map(|entry| entry.unwrap().to_string().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(allow, ["public", "private", "local"]);
-        // Link-local and cloud metadata addresses (169.254.169.254, AWS's
-        // and Google's IPv6 metadata servers, Alibaba's 100.100.100.200 and
-        // Azure's 168.63.129.16) are always denied; a deny entry overrides
-        // the allow.
+        // Link-local and cloud metadata addresses (169.254.169.254, the IPv6
+        // metadata servers of AWS, Google, Oracle and Scaleway, Alibaba's
+        // 100.100.100.200 and Azure's 168.63.129.16) are always denied; a
+        // deny entry overrides the allow.
         let deny = network
             .get_deny()
             .unwrap()
@@ -1827,7 +1831,9 @@ mod tests {
                 "fd00:ec2::254/128",
                 "100.100.100.200/32",
                 "fd20:ce::254/128",
-                "168.63.129.16/32"
+                "168.63.129.16/32",
+                "fd00:c1::a9fe:a9fe/128",
+                "fd00:42::42/128"
             ]
         );
         // An explicit Network without TLS options has no TLS client at all,
