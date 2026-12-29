@@ -89,6 +89,7 @@ section { padding: clamp(4rem, 7.5vw, 6.5rem) var(--gutter); }
 .diff .line.new::before { content: "+" / ""; color: var(--added); }
 .diff .line.old { background: color-mix(in srgb, var(--removed) 15%, transparent); }
 .diff .line.old::before { content: "−" / ""; color: var(--removed); }
+.t-comment { color: var(--muted); }
 .t-keyword { color: var(--t-keyword); }
 .t-string { color: var(--t-string); }
 .t-call { color: var(--t-call); }

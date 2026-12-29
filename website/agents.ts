@@ -1,26 +1,21 @@
 // What the site serves to agents, built from the docs and the repository's own
-// skills: llms.txt, llms-full.txt, docs.md and /.well-known/agent-skills/.
+// skills: llms.txt, llms-full.txt, each docs page as .md, and /.well-known/agent-skills/.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import type { Plugin } from "vite";
-import { docs, docsLead, docsTitle } from "./src/docs-content.ts";
+import { docPath, groups, pages } from "./src/docs-nav.ts";
 
 const SITE = "https://organismd.dev";
 const REPO = "https://github.com/wyattjoh/organismd";
 const SKILLS = new URL("../skills/", import.meta.url);
 const WELL_KNOWN = ".well-known/agent-skills";
 
-const docsMarkdown = [
-  `# ${docsTitle}`,
-  docsLead,
-  ...docs.flatMap(({ title, text, blocks = [], options = [] }) => [
-    `## ${title}`,
-    ...text,
-    ...blocks.map(({ lang, label, code }) => `${label}:\n\n\`\`\`${lang}\n${code}\n\`\`\``),
-    ...(options.length > 0 ? [options.map(([name, about]) => `- \`${name}\`: ${about}`).join("\n")] : []),
-  ]),
-].join("\n\n");
+const docsMarkdown = pages.map(
+  ({ slug }) => [slug, readFileSync(new URL(`./docs/${slug}.md`, import.meta.url), "utf8")] as const,
+);
+/** The docs' Markdown under each page's own address, plus `.md`. */
+const markdownPath = (slug: string) => `${docPath(slug).slice(1)}.md`;
 
 /** A ustar archive with fixed owners and times, so equal files give equal bytes. */
 const tar = (files: ReadonlyArray<readonly [path: string, body: Buffer]>): Buffer => {
@@ -87,8 +82,11 @@ It supports Workers, Durable Objects, KV, D1, R2, Queues, Cron Triggers, static 
 
 ## Docs
 
-- [Deploy with Alchemy](${SITE}/docs.md): install the npm package, connect, write a stack and deploy it
 - [Everything in one file](${SITE}/llms-full.txt): the docs and the skills' main files
+
+${groups.map(({ title, pages }) => `### ${title}
+
+${pages.map(({ slug, label, about }) => `- [${label}](${SITE}/${markdownPath(slug)}): ${about}`).join("\n")}`).join("\n\n")}
 
 ## Skills
 
@@ -102,8 +100,8 @@ ${all.map(({ name, description }) => `- [${name}](${SITE}/${WELL_KNOWN}/${name}/
 `;
   return [
     ["llms.txt", llms],
-    ["llms-full.txt", `${[summary, docsMarkdown, ...all.map(({ body }) => body.replace(/^---\n[\s\S]*?\n---\n/, "").trim())].join("\n\n---\n\n")}\n`],
-    ["docs.md", `${docsMarkdown}\n`],
+    ["llms-full.txt", `${[summary, ...docsMarkdown.map(([, body]) => body.trim()), ...all.map(({ body }) => body.replace(/^---\n[\s\S]*?\n---\n/, "").trim())].join("\n\n---\n\n")}\n`],
+    ...docsMarkdown.map(([slug, body]) => [markdownPath(slug), body] as const),
     [`${WELL_KNOWN}/index.json`, `${JSON.stringify(index, null, 2)}\n`],
     ...archives,
     // The same files unpacked, so an agent can read one without the archive.

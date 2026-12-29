@@ -3,23 +3,20 @@ import { highlight, type Lang } from "./highlight.ts";
 
 export const GITHUB = "https://github.com/wyattjoh/organismd";
 
-const sites: Readonly<Record<string, string>> = {
+export const sites: Readonly<Record<string, string>> = {
   Alchemy: "https://alchemy.run",
   Tailscale: "https://tailscale.com",
   workerd: "https://github.com/cloudflare/workerd",
 };
 
-/** Text with its backticked parts as code, and the first mention of each project as a link. */
-export const rich = <M>(h: Html.H<M>, text: string) => {
-  const linked = new Set<string>();
-  return text.split(/(`[^`]*`|\b(?:Alchemy|Tailscale|workerd)\b)/).map((part) => {
-    if (part.startsWith("`")) return h.code(part.slice(1, -1));
+/** Text with each project's first mention as a link. `linked` holds those already made. */
+export const link = <M>(h: Html.H<M>, text: string, linked = new Set<string>()) =>
+  text.split(/\b(Alchemy|Tailscale|workerd)\b/).map((part) => {
     const site = sites[part];
     if (site === undefined || linked.has(part)) return part;
     linked.add(part);
     return h.a.attr("href", site).children(part);
   });
-};
 
 export interface CodeLine {
   readonly text: string;

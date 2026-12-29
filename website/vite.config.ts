@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { plugin as htmlServer } from "effect/ui/html/HtmlServerVite";
+import { markdown } from "effect/ui/html/MarkdownVite";
 import { defineConfig } from "vite";
 import { agents } from "./agents.ts";
 
@@ -14,5 +15,5 @@ export default defineConfig({
     __ORGANISM_SMALL_SVG__: brand("organism-small"),
   },
   build: { outDir: "dist/client" },
-  plugins: [agents(), htmlServer({ entry: "/src/entry.server.ts", serverOutDir: "dist/server" })],
+  plugins: [agents(), markdown(), htmlServer({ entry: "/src/entry.server.ts", serverOutDir: "dist/server" })],
 });

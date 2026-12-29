@@ -11,7 +11,8 @@
     "verbatimModuleSyntax": true,
     "types": [
       "bun",
-      "vite/client"
+      "vite/client",
+      "effect/ui/html/MarkdownContent"
     ],
     "lib": [
       "esnext",
