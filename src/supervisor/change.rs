@@ -93,12 +93,17 @@ impl Supervisor {
         // Held across the rotation, so no Roll or restart starts an Instance
         // on credentials about to be replaced.
         let _roll = lock.lock().await;
-        authority.check().await?;
         self.refuse_while_closing()?;
-        let instance = self.live_entry(name, |entry| {
+        // A takeover may have moved the App to another stack meanwhile.
+        let (managed_by, instance) = self.live_entry(name, |entry| {
             check_incarnation(name, created, entry.created)?;
-            Ok::<_, Error>(entry.workerd.clone().filter(|instance| instance.running()))
+            let instance = entry.workerd.clone();
+            Ok::<_, Error>((
+                entry.managed_by.clone(),
+                instance.filter(|instance| instance.running()),
+            ))
         })??;
+        authority.check_for(name, managed_by.as_ref()).await?;
         let credentials = self.storage.credentials();
         let old = credentials.rotate(name, created).await.map_err(|error| {
             Error::Internal(error.context(format!("rotate App {name}'s storage credentials")))

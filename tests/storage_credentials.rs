@@ -932,6 +932,81 @@ fn a_key_minted_for_a_rotation_is_recorded_before_its_probe_and_revoked_by_the_n
 }
 
 #[test]
+fn a_rotation_waiting_behind_a_takeover_is_refused() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    // One request under a Stack lease of the stage `stage`.
+    let leased = |stage: &str, token: &str, method: &str, path: &str, body| {
+        daemon.request_with(
+            method,
+            path,
+            &[
+                ("Organism-Stack-Lease", token),
+                ("Organism-Stack", "shop"),
+                ("Organism-Stage", stage),
+            ],
+            body,
+        )
+    };
+    let take = |stage: &str| {
+        let path = format!("/state/stacks/shop/stages/{stage}/lease");
+        let (status, lease) = daemon.request("POST", &path, None);
+        assert_eq!(status, 201, "{lease}");
+        lease["token"].as_str().unwrap().to_string()
+    };
+    let (dev, prod) = (take("dev"), take("prod"));
+    let app = json!({ "name": "shop", "owner": "alchemy:shop" });
+    let (status, body) = leased("dev", &dev, "POST", "/apps", Some(app));
+    assert_eq!(status, 201, "{body}");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let rotate = || {
+        let path = "/apps/shop/storage-credentials/rotate";
+        leased("dev", &dev, "POST", path, None)
+    };
+
+    // The first rotation holds the App's changes back; a takeover and then
+    // another rotation of the stage losing the App wait behind it.
+    proxy.hold_first_matching("Action=CreateAccessKey");
+    let (first, taken, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(rotate);
+        wait_until("the first rotation", INSTANCE_TIMEOUT, || {
+            proxy.holding().then_some(())
+        });
+        let taking = scope.spawn(|| {
+            let adopt = json!({ "owner": "alchemy:other", "adopt": true });
+            leased("prod", &prod, "PATCH", "/apps/shop", Some(adopt))
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let second = scope.spawn(rotate);
+        std::thread::sleep(Duration::from_millis(500));
+        proxy.forward_held();
+        (
+            first.join().unwrap(),
+            taking.join().unwrap(),
+            second.join().unwrap(),
+        )
+    });
+    assert_eq!(first.0, 200, "{}\n{}", first.1, daemon.logs());
+    assert_eq!(taken.0, 200, "{}", taken.1);
+    assert_eq!(second.0, 409, "{}", second.1);
+    assert!(
+        second.1["error"].as_str().unwrap().contains("prod"),
+        "{}",
+        second.1
+    );
+}
+
+#[test]
 fn a_rotation_off_organismds_own_that_cannot_clean_up_still_revokes_its_key_on_restart() {
     let harness = Harness::start();
     let bucket = harness.bucket();
