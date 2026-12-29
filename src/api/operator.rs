@@ -12,7 +12,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
-use crate::access::Principal;
+use crate::access::{Principal, Validity};
 use crate::supervisor::{Supervisor, operator::OperatorError};
 
 #[derive(Clone, Copy)]
@@ -63,6 +63,7 @@ impl Route {
 pub(super) async fn forward(
     State(supervisor): State<Arc<Supervisor>>,
     Extension(principal): Extension<Principal>,
+    Extension(validity): Extension<Validity>,
     Extension(route): Extension<Route>,
     Path(target): Path<Target>,
     request: Request,
@@ -122,7 +123,7 @@ pub(super) async fn forward(
     let deadline = session.deadline();
     // Let a dispatched write finish even if the management caller goes away.
     // Only a complete reply or reaping the Instance lets a Roll follow it.
-    match tokio::spawn(session.forward(deadline, request, writes)).await {
+    match tokio::spawn(session.forward(deadline, request, writes, validity)).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => error.into_response(),
         Err(error) => {

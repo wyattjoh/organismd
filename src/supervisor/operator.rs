@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use super::workerd_instance::WorkerdInstance;
 use super::{Error, Supervisor, live_in, not_found};
-use crate::access::{Scope, reach_app};
+use crate::access::{Scope, Validity, ended_token, reach_app};
 
 pub(crate) enum OperatorError {
     Failure(Error),
@@ -99,11 +99,15 @@ impl Session {
         }
     }
 
+    /// Sends `request` to the Operator. What only reads ends with
+    /// `validity`, its reply cut short; what `writes` finishes, since it may
+    /// already have applied.
     pub(crate) async fn forward(
         mut self,
         deadline: Instant,
         request: Request,
         writes: bool,
+        validity: Validity,
     ) -> Result<Response, OperatorError> {
         // Connecting has no side effects; a failure before dispatch doesn't
         // need to reap a potentially healthy Instance.
@@ -114,9 +118,11 @@ impl Session {
             .map_err(|_| {
                 OperatorError::Unavailable("the workerd Operator socket is unavailable".into())
             })?;
-        let response = self
-            .until(deadline, crate::http::send_request(socket, request))
-            .await;
+        let mut ended = Box::pin(validity.ended());
+        let response = tokio::select! {
+            id = &mut ended, if !writes => return Err(ended_token(&id).into()),
+            response = self.until(deadline, crate::http::send_request(socket, request)) => response,
+        };
         let response = match response {
             Ok(Ok(response)) => response,
             result => {
@@ -155,6 +161,7 @@ impl Session {
             };
             let result = tokio::select! {
                 _ = send.closed(), if !writes => Ok(Ok(())),
+                id = &mut ended, if !writes => Ok(Err(io::Error::other(format!("API token {id} was revoked or expired")))),
                 result = self.until(deadline, pump) => result,
             };
             let result =

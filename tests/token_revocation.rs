@@ -3,6 +3,7 @@
 
 mod harness;
 
+use std::io::Read as _;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -274,6 +275,42 @@ fn an_operator_upload_cut_short_leaves_the_instance_running() {
     let (status, body) = hold(&kept).finish();
     assert_eq!(status, 204, "{body}");
     assert_eq!(read(), 200);
+}
+
+#[test]
+fn an_operator_read_ends_with_its_token() {
+    // Far more than the sockets between the store and the client hold.
+    const VALUE: usize = 32 * 1024 * 1024;
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let daemon = storing(&harness, &bucket);
+    let laptop = admin(&daemon, "laptop");
+    let kept = admin(&daemon, "kept");
+    let key = "/apps/shop/r2/photos/objects/large";
+    let (status, body) = daemon.request_bytes("PUT", key, &vec![b'x'; VALUE]);
+    assert_eq!(status, 200, "{body}");
+
+    // Reads the value's first bytes, then the rest after `meanwhile`.
+    let read = |token: &Token, meanwhile: &dyn Fn()| {
+        let mut reply = daemon.send_remote_request("GET", key, &token.value, &[], Value::Null);
+        reply.set_read_timeout(Some(HOLD_TIMEOUT)).unwrap();
+        let mut start = [0; 1024];
+        reply.read_exact(&mut start).unwrap();
+        assert!(start.starts_with(b"HTTP/1.1 200"));
+        meanwhile();
+        let mut rest = Vec::new();
+        // A reply cut short may end in a reset.
+        let _ = reply.read_to_end(&mut rest);
+        rest.len()
+    };
+    assert!(read(&kept, &|| {}) >= VALUE - 1024);
+    let rest = read(&laptop, &|| revoke(&daemon, &laptop));
+    assert!(
+        rest < VALUE - 1024,
+        "{rest} bytes came after the revocation"
+    );
+    // It lets the App's next Operator request in.
+    assert!(read(&kept, &|| {}) >= VALUE - 1024);
 }
 
 #[test]
