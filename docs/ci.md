@@ -8,7 +8,7 @@ Forgejo and GitHub both run CI. `.github/workflows/` mirrors `.forgejo/workflows
 
 ## Website deploy
 
-`website.yml` deploys `organismd.dev` from GitHub only when `DEPLOY_WEBSITE` is `true` and `DEPLOY_WEBSITE_FORGE` is `github`, with the secrets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. Nothing locks across forges, so unset `DEPLOY_WEBSITE` on Forgejo first.
+`website.yml` runs on a push to `main` that changes `website/` or `skills/`, and on every release, which changes `.release-please-manifest.json`. It deploys `organismd.dev` from Forgejo when `DEPLOY_WEBSITE` is `true` there, and from GitHub only when `DEPLOY_WEBSITE` is `true` and `DEPLOY_WEBSITE_FORGE` is `github`, with the secrets `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`. Nothing locks across forges, so unset `DEPLOY_WEBSITE` on Forgejo first.
 
 ## Releases on GitHub
 

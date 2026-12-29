@@ -3,7 +3,9 @@ name: website
 on:
   push:
     branches: [main]
-    paths: ["website/**", "skills/**", ".forgejo/workflows/website.yml"]
+    # Every release changes the manifest. A release event would not do: on GitHub,
+    # one created by the release workflow's own token starts no workflow.
+    paths: ["website/**", "skills/**", ".release-please-manifest.json", ".forgejo/workflows/website.yml"]
   pull_request:
     paths: ["website/**", "skills/**", ".forgejo/workflows/website.yml"]
   workflow_dispatch:
