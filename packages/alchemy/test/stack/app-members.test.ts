@@ -477,16 +477,24 @@ describe("two roots each binding by name a callee that waits on the other", () =
         ["web", "api", "greeter", "mid"],
         ["api", "mid", "web", "greeter"],
       ] as const) {
-        for (const services of [literals, { Api: "greeter.workerId", Web: "mid.workerId" }]) {
+        // Only the workerIds are references of their own.
+        for (const [services, refusal] of [
+          [
+            literals,
+            "Worker Web binds Worker Mid by its name (service binding GREETER), and Worker Mid waits on an output of Worker Api, which waits on Worker Greeter, which waits on Worker Web",
+          ],
+          [
+            { Api: "greeter.workerId", Web: "mid.workerId" },
+            "Worker Api binds Worker Greeter by its name (service binding GREETER), and Worker Greeter waits on an output of Worker Web, which waits on Worker Mid, which waits on Worker Api",
+          ],
+        ] as const) {
           shop.write("alchemy.run.ts", source([...order], services));
           // Waits that form a cycle would leave it planning for good.
           const deploy = shop.startDeploy();
           const hung = setTimeout(deploy.kill, 60_000);
           const { exitCode, output } = await deploy.done.finally(() => clearTimeout(hung));
           expect(exitCode).not.toBe(0);
-          expect(output).toContain(
-            "Worker Web binds Worker Mid by its name (service binding GREETER), and Worker Mid waits on an output of Worker Api, which waits on Worker Greeter, which waits on Worker Web",
-          );
+          expect(output).toContain(refusal);
         }
       }
     },

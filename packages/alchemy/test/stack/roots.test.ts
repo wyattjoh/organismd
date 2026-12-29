@@ -221,3 +221,76 @@ describe("two roots sharing a callee", () => {
     DEPLOY_TIMEOUT,
   );
 });
+
+/**
+ * The source of an `alchemy.run.ts` whose Worker `Greeter` two roots share:
+ * `Api` binds it by its `workerName`, and `Web` by `service`. With `tagged`,
+ * Greeter reads Web's `workerId`, so Web can't wait on it.
+ */
+const readBack = (service: string, tagged: boolean) => `
+import * as Alchemy from "alchemy";
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Effect from "effect/Effect";
+import * as Organism from ${JSON.stringify(ORGANISM)};
+
+export default Alchemy.Stack(
+  "OrganismTest",
+  { providers: Organism.providers(), state: Organism.state() },
+  Effect.gen(function* () {
+    const at = { compatibility: { date: "2026-09-01" } };
+    const web = yield* Cloudflare.Worker("Web", { main: "./web.js", ...at });
+    const greeter = yield* Cloudflare.Worker("Greeter", {
+      name: "read-back",
+      main: "./greeter.js",
+      ${tagged ? "tags: [web.workerId]," : ""}
+      ...at,
+    });
+    const api = yield* Cloudflare.Worker("Api", { main: "./api.js", ...at });
+    const bind = (service: unknown) =>
+      ({ bindings: [{ type: "service", name: "GREETER", service }] }) as never;
+    yield* api.bind("Greeter", bind(greeter.workerName));
+    yield* web.bind("Greeter", bind(${service}));
+  }),
+);
+`;
+
+// A literal orders nothing, so Greeter can only start to read a deployed Web.
+for (const [how, service, reads] of [
+  ["its workerId", "greeter.workerId", [true]],
+  ["a literal, once deployed", '"read-back"', [false, true]],
+] as const) {
+  describe(`a callee that reads the workerId of a root binding it by ${how}`, () => {
+    const shop = stack({
+      "alchemy.run.ts": "",
+      "api.js": caller("api"),
+      "web.js": caller("web"),
+      "greeter.js": greeterSource("hello"),
+    });
+    afterAll(() => shop.dispose(), DEPLOY_TIMEOUT);
+
+    test(
+      "is served by both roots after each change, with one Commit",
+      async () => {
+        for (const tagged of reads) {
+          shop.write("alchemy.run.ts", readBack(service, tagged));
+          expectSuccess("alchemy deploy", await shop.deploy());
+        }
+        shop.write("greeter.js", greeterSource("howdy"));
+        const proxy = countingProxy(() => false);
+        try {
+          expectSuccess("alchemy deploy", await shop.deploy(proxy.env));
+          expect(proxy.count(commits)).toBe(1);
+        } finally {
+          proxy.stop();
+        }
+        const name = (await attributes(shop.stage, "Api")).workerName;
+        const web = (await attributes(shop.stage, "Web")).workerName;
+        const served = async (host: string) => (await fetchHost(name, host)).body;
+        expect(await served(`${web}.fake-tailnet.ts.net`)).toBe("web: howdy");
+        expect(await served("elsewhere.example")).toBe("api: howdy");
+        expectSuccess("alchemy destroy", await shop.destroy());
+      },
+      DEPLOY_TIMEOUT,
+    );
+  });
+}

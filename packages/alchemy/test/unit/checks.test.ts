@@ -567,9 +567,14 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       const [api, web, other] = [named("Api"), named("Web"), named("Other")];
       const greeter = named("Greeter", { tags: [nameOf(web)] });
       const mid = named("Mid", { tags: [nameOf(api)] });
-      for (const [greeterName, midName] of [
-        ["greeter", "mid"],
-        [workerIdOf(greeter), workerIdOf(mid)],
+      const apiFirst =
+        "Worker Api binds Worker Greeter by its name (service binding NAMED), and Worker Greeter waits on an output of Worker Web, which waits on Worker Mid, which waits on Worker Api, so their App would be Committed before a change to Worker Greeter; remove one of those dependencies";
+      const webFirst =
+        "Worker Web binds Worker Mid by its name (service binding NAMED), and Worker Mid waits on an output of Worker Api, which waits on Worker Greeter, which waits on Worker Web, so their App would be Committed before a change to Worker Mid; remove one of those dependencies";
+      // A literal is no reference, so only the wait Api got first closes the cycle.
+      for (const [greeterName, midName, expected] of [
+        ["greeter", "mid", webFirst],
+        [workerIdOf(greeter), workerIdOf(mid), apiFirst],
       ]) {
         for (const workers of permutationsOf([api, web, other, greeter, mid])) {
           const stack = declare(workers, {
@@ -578,9 +583,7 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
           });
           const { bindings, refusal } = awaitNamedCallees(stack);
           expect(bindings).toEqual({});
-          expect(refusal).toBe(
-            "Worker Web binds Worker Mid by its name (service binding NAMED), and Worker Mid waits on an output of Worker Api, which waits on Worker Greeter, which waits on Worker Web, so their App would be Committed before a change to Worker Mid; remove one of those dependencies",
-          );
+          expect(refusal).toBe(expected as string);
         }
       }
     });
@@ -600,19 +603,31 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
       ];
       const shapes: Shape[] = [];
       for (const root of service("R", "A", "literal", "workerId", "workerName"))
-        for (const second of [[], ...service("S", "B", "literal", "workerId")])
+        for (const second of [
+          [],
+          ...service("S", "B", "literal", "workerId"),
+          ...service("S", "A", "literal", "workerId", "workerName"),
+        ])
           for (const inner of [[], ...service("A", "B", "literal", "workerName")])
             for (const back of [[], ...service("B", "A", "workerId")])
-              for (const aTags of [[], read("A", "R"), read("A", "S"), read("A", "R", "workerId")])
+              for (const aTags of [
+                [],
+                read("A", "R"),
+                read("A", "S"),
+                read("A", "R", "workerId"),
+                read("A", "S", "workerId"),
+              ])
                 for (const bTags of [
                   [],
                   read("B", "R"),
                   read("B", "S"),
+                  read("B", "S", "workerId"),
                   read("B", "K", "namespaceId"),
                 ])
                   for (const between of [
                     {},
                     { title: "A", binds: "B" },
+                    { title: "A", binds: "S" },
                     { title: "A", tags: read("R", "K", "namespaceId") },
                     { title: "R" },
                   ] as { title?: string; binds?: string; tags?: Read[] }[]) {
@@ -675,52 +690,163 @@ describe("refuseUnsupported for service bindings and Queue Consumers", () => {
         return declare(order.map((id) => byId[id]) as never, bindings);
       };
 
-      test("gives every root a wait on every Worker it reaches, without a cycle, or refuses", () => {
+      test("makes the roots stage last of all, without a cycle, or refuses what can't", () => {
+        type Edge = { from: string; to: string };
         const wrong = new Map<string, Shape>();
-        let refused = 0;
+        let [refused, shared] = [0, 0];
         for (const shape of shapes) {
           const { services, tags, title, binds } = shape;
-          const roots = ["R", "S"].filter((id) => services.some(({ from }) => from === id));
+          const roots = ["R", "S", "B"].filter(
+            (id) =>
+              services.some(({ from }) => from === id) && services.every(({ to }) => to !== id),
+          );
+          const namespace = [
+            ...(title === undefined ? [] : [{ from: "K", to: title }]),
+            ...(binds === undefined ? [] : [{ from: binds, to: "K" }]),
+          ];
           // What a change reaches: a Worker's id stays the same, as does the
           // id of a namespace.
-          const waitsOn = [...services, ...tags].filter(({ form }) => form === "workerName");
+          const changesWith = [...services, ...tags].filter(({ form }) => form === "workerName");
+          // What must finish first, as when it is created: only a Worker's
+          // id is there before it.
+          const waitsFor = [
+            ...[...services, ...tags].filter(({ form }) => /workerName|namespaceId/.test(form)),
+            ...namespace,
+          ];
           // A literal is no reference: Alchemy doesn't see it.
           const refers = [
             ...services.filter(({ form }) => form !== "literal"),
             ...tags,
-            ...(title === undefined ? [] : [{ from: "K", to: title }]),
-            ...(binds === undefined ? [] : [{ from: binds, to: "K" }]),
+            ...namespace,
           ];
-          const closes = (edges: { from: string; to: string }[]) =>
-            roots.some((root) => reachedFrom(edges, root).has(root));
-          const needed = roots.flatMap((from) =>
-            [...reachedFrom(services, from)]
-              .filter((to) => !reachedFrom(waitsOn, from).has(to))
-              .map((to) => ({ from, to })),
+          const component = (root: string) => {
+            const joined = (from: string) => reachedFrom(services, from);
+            return roots.filter(
+              (other) => other === root || [...joined(other)].some((id) => joined(root).has(id)),
+            );
+          };
+          // Whether the App is Committed only once each Worker's change has
+          // staged, with the waits `added`. The roots of an App meet before
+          // one Commits it, so one root's wait is enough for a Worker, unless
+          // that Worker in turn waits for a root which that wait holds up.
+          const deploys = (added: Edge[]) =>
+            added.every(({ from, to }) => !reachedFrom([...refers, ...added], to).has(from)) &&
+            roots.every((root) =>
+              [...reachedFrom(services, root)].every((callee) => {
+                const awaits = (id: string) =>
+                  reachedFrom([...changesWith, ...added], id).has(callee);
+                return (
+                  awaits(root) ||
+                  (component(root).some(awaits) &&
+                    !reachedFrom([...waitsFor, ...added], callee).has(root))
+                );
+              }),
+            );
+          const possible = roots.flatMap((from) =>
+            [...reachedFrom(services, from)].map((to) => ({ from, to })),
           );
+          const deployable = Array.from({ length: 2 ** possible.length }, (_, chosen) =>
+            possible.filter((_, index) => chosen & (1 << index)),
+          ).some(deploys);
           for (const order of permutationsOf(idsOf(shape))) {
             const { bindings, refusal } = awaitNamedCallees(build(shape, order));
             const added = Object.entries(waits(bindings as never)).flatMap(([from, on]) =>
               on.map((to) => ({ from, to })),
             );
             const report = (what: string) => wrong.set(what, wrong.get(what) ?? shape);
-            // A stack whose own references form a cycle is Alchemy's to judge.
-            if (!closes(refers) && closes([...refers, ...added])) report("a cycle of waits");
-            if (refusal === undefined) {
-              for (const root of roots) {
-                const awaited = reachedFrom([...waitsOn, ...added], root);
-                if (![...reachedFrom(services, root)].every((id) => awaited.has(id)))
-                  report("a root that doesn't wait");
-              }
-            } else {
+            if (refusal !== undefined) {
               refused += 1;
-              if (!closes([...refers, ...needed])) report("a needless refusal");
+              if (deployable) report("a needless refusal");
+            } else if (!deploys(added)) {
+              report("a Commit without a Worker's change, or a deploy that never ends");
+            } else if (
+              possible.some(
+                ({ from, to }) => !reachedFrom([...changesWith, ...added], from).has(to),
+              )
+            ) {
+              shared += 1;
             }
           }
         }
         expect(Object.fromEntries(wrong)).toEqual({});
         expect(refused).toBeGreaterThan(0);
+        expect(shared).toBeGreaterThan(0);
       }, 120_000);
+    });
+
+    describe("a callee another root of the App waits on", () => {
+      const [api, web] = [named("Api"), named("Web")];
+      /** Greeter reading `output` of Web, and Api waiting on Greeter. */
+      const shop = (output: unknown, web: ReturnType<typeof resource>, rows: unknown[]) => {
+        const greeter = named("Greeter", { tags: [output] });
+        return {
+          greeter,
+          stack: declare([web, greeter, api], { Api: [bindsTo(greeter)], Web: rows }),
+        };
+      };
+
+      for (const [how, service] of [
+        ["its workerId", workerIdOf(named("Greeter"))],
+        ["a literal", "greeter"],
+      ] as const) {
+        test(`needs no wait of the root it reads the workerId of, which binds it by ${how}`, () => {
+          const { stack } = shop(workerIdOf(web), web, [byName(service)]);
+          expect(awaitNamedCallees(stack)).toEqual({ bindings: {}, refusal: undefined });
+        });
+      }
+
+      test("needs no wait of a root bound to a namespace titled by its workerName", () => {
+        const greeter = named("Greeter", { tags: [workerIdOf(web)] });
+        const titles = kv("Titles", nameOf(greeter));
+        const stack = declare([web, greeter, titles, api], {
+          Api: [bindsTo(greeter)],
+          Web: [byName("greeter"), bindsKv(titles)],
+        });
+        expect(awaitNamedCallees(stack)).toEqual({ bindings: {}, refusal: undefined });
+      });
+
+      test("is refused when it waits on the root, directly or through a namespace", () => {
+        const refusal = "Worker Web binds Worker Greeter by its name (service binding NAMED)";
+        const { stack } = shop(nameOf(web), web, [byName("greeter")]);
+        expect(awaitNamedCallees(stack).refusal).toContain(refusal);
+        const titles = kv("Titles", nameOf(web));
+        const through = shop(idOf(titles), web, [byName("greeter")]).stack;
+        expect(
+          awaitNamedCallees({ ...through, resources: { ...through.resources, Titles: titles } })
+            .refusal,
+        ).toContain(refusal);
+      });
+
+      test("doesn't spare the Worker that binds it by its workerId, which would close a cycle", () => {
+        const greeter = named("Greeter", { tags: [workerIdOf(web)] });
+        const mid = named("Mid");
+        for (const workers of permutationsOf([api, web, greeter, mid])) {
+          const { bindings, refusal } = awaitNamedCallees(
+            declare(workers, {
+              Api: [byName("greeter")],
+              Web: [byName("mid")],
+              Mid: [byName(workerIdOf(greeter))],
+            }),
+          );
+          expect(bindings).toEqual({});
+          expect(refusal).toContain(
+            "Worker Web binds Worker Mid by its name (service binding NAMED), and Worker Mid waits on an output of Worker Greeter, which waits on Worker Web",
+          );
+        }
+      });
+
+      test("is refused when no root can wait on every callee", () => {
+        const greeter = named("Greeter", { tags: [workerIdOf(web)] });
+        const mailer = named("Mailer", { tags: [workerIdOf(api)] });
+        const both = [byName("greeter"), byName("mailer")];
+        for (const workers of permutationsOf([api, web, greeter, mailer])) {
+          const { bindings, refusal } = awaitNamedCallees(
+            declare(workers, { Api: both, Web: both }),
+          );
+          expect(bindings).toEqual({});
+          expect(refusal).toContain("by its name (service binding NAMED)");
+        }
+      });
     });
 
     test("refuses a callee that waits on the root binding it by name", () => {

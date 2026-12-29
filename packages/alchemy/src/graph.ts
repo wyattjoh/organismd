@@ -197,9 +197,12 @@ const pathIn = (graph: ReadonlyMap<string, string[]>, from: string, to: string) 
  * or not at all. Each root therefore waits, through {@link AWAITS_DATA}, on
  * every Worker it reaches but doesn't wait on yet. The Workers between them
  * need no order of their own, so callees may name each other. A callee that
- * itself waits on the root, through whatever lies between them, is refused:
- * the waits this gives the roots count too, since two roots' waits could
- * otherwise form a cycle, which Alchemy never finishes planning.
+ * itself reads the root, through whatever lies between them, can't be waited
+ * on: the waits this gives the roots count too, since two roots' waits could
+ * otherwise form a cycle, which Alchemy never finishes planning. It is
+ * refused, unless another root waits on it and it reads only what stays the
+ * same when this root changes: the App's roots Commit together, after every
+ * one of them has staged.
  *
  * @param stack - The stack's declared resources, which stay as they are.
  * @returns `bindings`, the new binding rows of each root that has one, by
@@ -213,25 +216,23 @@ export const awaitNamedCallees = (stack: Declared) => {
   // doesn't wait on that Worker.
   const awaits = new Map<string, string[]>();
   // What each resource and Action refers to, which decides the waits that
-  // would close a cycle. A service binding by name is left out: it leads on to
-  // a Worker checked on its own.
+  // would close a cycle.
   const refersTo = new Map<string, string[]>();
+  // What each resource and Action waits on when it changes: `awaits` with
+  // every resource in it, which decides whether a callee waits on a root.
+  const waitsOn = new Map<string, string[]>();
   for (const resource of Object.values(stack.resources)) {
     const rows = (stack.bindings[resource.FQN] ?? []) as BindingRow[];
-    const items = itemsOf(rows).map((item) => {
-      const callee = item.type === "service" ? workerNamedBy(stack, item.service) : undefined;
-      return callee === undefined || awaitedBy(item.service).includes(callee)
-        ? item
-        : { ...item, service: undefined };
-    });
-    const data = rows.map((row) => ({ ...row.data, bindings: undefined }));
+    const awaited = awaitedBy([resource.Props, rows]);
+    waitsOn.set(resource.FQN, awaited);
     if (resource.Type === Cloudflare.Worker.Type) {
-      awaits.set(resource.FQN, awaitedBy([resource.Props, rows]));
+      awaits.set(resource.FQN, awaited);
     }
-    refersTo.set(resource.FQN, Object.keys(Output.upstreamAny([resource.Props, data, items])));
+    refersTo.set(resource.FQN, Object.keys(Output.upstreamAny([resource.Props, rows])));
   }
   for (const action of Object.values(stack.actions ?? {})) {
     refersTo.set(action.FQN, Object.keys(Output.upstreamAny([action.Input, action.Captures])));
+    waitsOn.set(action.FQN, awaitedBy([action.Input, action.Captures]));
   }
   const nameOf = (fqn: string) => stack.resources[fqn]?.LogicalId ?? fqn;
   const labelOf = (fqn: string) => {
@@ -242,6 +243,7 @@ export const awaitNamedCallees = (stack: Declared) => {
   const bindings: Record<string, BindingRow[]> = {};
   const refusals: string[] = [];
   for (const { deploys, roots } of componentsOf(stack)) {
+    const lateOf = new Map<string, { reached: string[]; late: string[] }>();
     for (const root of deploys ? roots : []) {
       const reached = reachedWorkersOf(stack, root);
       const early = reached.filter((fqn) => pathIn(awaits, root, fqn) === undefined);
@@ -262,10 +264,19 @@ export const awaitNamedCallees = (stack: Declared) => {
           { ...last, data: { ...last.data, [AWAITS_DATA]: wait } },
         ];
         // The next roots are checked against this wait too.
-        for (const graph of [awaits, refersTo]) {
+        for (const graph of [awaits, refersTo, waitsOn]) {
           graph.set(root, [...(graph.get(root) ?? []), ...awaited]);
         }
       }
+      lateOf.set(root, { reached, late });
+    }
+    // Every root has its waits now, whichever comes first.
+    for (const [root, { reached, late: unawaited }] of lateOf) {
+      const late = unawaited.filter(
+        (fqn) =>
+          pathIn(waitsOn, fqn, root) !== undefined ||
+          !roots.some((other) => other !== root && pathIn(awaits, other, fqn) !== undefined),
+      );
       const edge = reached
         .filter((fqn) => !late.includes(fqn))
         .flatMap((fqn) => serviceEdgesOf(stack, fqn))
