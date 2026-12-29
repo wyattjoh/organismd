@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" style="--body: #795cf6; --shade: #604ad0; --outline: #171335; --eye: #ffffff; --pupil: #171336; --highlight: #ffffff; --keyline: #b9a3ff; --mint: #7bf9ca; --shadow: #64d7b0;" role="img">
+  <title>Organism — alternate eyes</title>
+  <defs>
+    <clipPath id="org-expr-surprised-inside"><ellipse cx="551" cy="490" rx="159.5" ry="160.5"/></clipPath>
+    <clipPath id="org-expr-worried-inside"><ellipse cx="551" cy="490" rx="144.5" ry="149.5"/></clipPath>
+    <clipPath id="org-expr-sleepy-inside"><ellipse cx="551" cy="490" rx="144.5" ry="149.5"/></clipPath>
+  </defs>
+  <g id="eye-happy" data-pivot="551,490" display="none">
+    <path d="M 409 522 Q 551 373 693 522" fill="none" stroke="var(--outline)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" id="happy-lash"/>
+  </g>
+  <g id="eye-surprised" data-pivot="551,490" display="none">
+    <ellipse id="surprised-eye-white" cx="551" cy="490" rx="171" ry="172" fill="var(--eye)"/>
+    <ellipse id="surprised-eye-outline" cx="551" cy="490" rx="171" ry="172" fill="none" stroke="var(--outline)" stroke-width="23"/>
+    <g id="surprised-pupil" data-pivot="565,483" clip-path="url(#org-expr-surprised-inside)">
+      <circle id="surprised-pupil-dark" cx="565" cy="483" r="56" fill="var(--pupil)"/>
+      <circle id="surprised-pupil-highlight" cx="536.44" cy="461.72" r="22.4" fill="var(--highlight)"/>
+    </g>
+  </g>
+  <g id="eye-worried" data-pivot="551,490" display="none">
+    <ellipse id="worried-eye-white" cx="551" cy="490" rx="156" ry="161" fill="var(--eye)"/>
+    <ellipse id="worried-eye-outline" cx="551" cy="490" rx="156" ry="161" fill="none" stroke="var(--outline)" stroke-width="23"/>
+    <g id="worried-pupil" data-pivot="566,529" clip-path="url(#org-expr-worried-inside)">
+      <circle id="worried-pupil-dark" cx="566" cy="529" r="73" fill="var(--pupil)"/>
+      <circle id="worried-pupil-highlight" cx="528.77" cy="501.26" r="29.2" fill="var(--highlight)"/>
+    </g>
+    <g id="worried-upper-lid" clip-path="url(#org-expr-worried-inside)">
+      <path d="M 382 320 H 721 V 481 L 382 434 Z" fill="var(--body)"/>
+      <path d="M 382 434 L 721 481" fill="none" stroke="var(--outline)" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+  <g id="eye-sleepy" data-pivot="551,490" display="none">
+    <ellipse id="sleepy-eye-white" cx="551" cy="490" rx="156" ry="161" fill="var(--eye)"/>
+    <ellipse id="sleepy-eye-outline" cx="551" cy="490" rx="156" ry="161" fill="none" stroke="var(--outline)" stroke-width="23"/>
+    <g id="sleepy-pupil" data-pivot="565,532" clip-path="url(#org-expr-sleepy-inside)">
+      <circle id="sleepy-pupil-dark" cx="565" cy="532" r="76" fill="var(--pupil)"/>
+      <circle id="sleepy-pupil-highlight" cx="526.24" cy="503.12" r="30.4" fill="var(--highlight)"/>
+    </g>
+    <g id="sleepy-upper-lid" clip-path="url(#org-expr-sleepy-inside)">
+      <path d="M 382 320 H 721 V 489 Q 551 513 382 489 Z" fill="var(--body)"/>
+      <path d="M 382 489 Q 551 513 721 489" fill="none" stroke="var(--outline)" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>

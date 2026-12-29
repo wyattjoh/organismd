@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" style="--body: #795cf6; --shade: #604ad0; --outline: #171335; --eye: #ffffff; --pupil: #171336; --highlight: #ffffff; --keyline: #b9a3ff; --mint: #7bf9ca; --shadow: #64d7b0;" role="img">
+  <title>Organism — app icon</title>
+  <defs>
+    <clipPath id="org-body-clip"><circle cx="512" cy="512" r="296"/></clipPath>
+    <clipPath id="org-eye-inside"><ellipse cx="551" cy="490" rx="144.5" ry="149.5"/></clipPath>
+  </defs>
+  <g id="icon-background">
+    <rect width="1024" height="1024" fill="var(--mint)"/>
+  </g>
+  <g id="icon-shadow">
+    <circle id="shadow-disc" cx="540" cy="542" r="307.5" fill="var(--shadow)"/>
+  </g>
+  <g id="nub-top" data-pivot="512,216">
+    <path d="M 476 304 L 476 175 A 36 36 0 0 1 548 175 L 548 304 A 36 36 0 0 1 476 304 Z" fill="var(--body)" stroke="var(--outline)" stroke-width="23" stroke-linecap="round" stroke-linejoin="round" id="nub-top-shape"/>
+  </g>
+  <g id="nub-right" data-pivot="808,512">
+    <path d="M 720 471 L 851 471 A 41 41 0 0 1 851 553 L 720 553 A 41 41 0 0 1 720 471 Z" fill="var(--body)" stroke="var(--outline)" stroke-width="23" stroke-linecap="round" stroke-linejoin="round" id="nub-right-shape"/>
+    <path d="M 801 483 H 837 Q 846 510 846 541 H 801 Z" fill="var(--shade)" id="nub-right-shade"/>
+  </g>
+  <g id="nub-lower-right" data-pivot="666.66,764.381">
+    <path d="M 656.491 667.404 L 727.028 782.511 A 42 42 0 0 1 655.406 826.401 L 584.869 711.294 A 42 42 0 0 1 656.491 667.404 Z" fill="var(--body)" stroke="var(--outline)" stroke-width="23" stroke-linecap="round" stroke-linejoin="round" id="nub-lower-right-shape"/>
+  </g>
+  <g id="nub-lower-left" data-pivot="304.531,723.122">
+    <path d="M 395.454 689.093 L 307.84 778.25 A 41 41 0 0 1 249.354 720.775 L 336.968 631.619 A 41 41 0 0 1 395.454 689.093 Z" fill="var(--body)" stroke="var(--outline)" stroke-width="23" stroke-linecap="round" stroke-linejoin="round" id="nub-lower-left-shape"/>
+  </g>
+  <g id="nub-left" data-pivot="216,512">
+    <path d="M 304 553 L 173 553 A 41 41 0 0 1 173 471 L 304 471 A 41 41 0 0 1 304 553 Z" fill="var(--body)" stroke="var(--outline)" stroke-width="23" stroke-linecap="round" stroke-linejoin="round" id="nub-left-shape"/>
+  </g>
+  <g id="body">
+    <circle id="body-fill" cx="512" cy="512" r="296" fill="var(--body)"/>
+    <path d="M 477 182 A 288 288 0 1 1 189 470 L 0 470 V 1024 H 1024 V 0 H 477 Z" fill="var(--shade)" id="body-shade" clip-path="url(#org-body-clip)"/>
+    <circle id="body-outline" cx="512" cy="512" r="296" fill="none" stroke="var(--outline)" stroke-width="23"/>
+  </g>
+  <g id="eye" data-pivot="551,490">
+    <ellipse id="eye-white" cx="551" cy="490" rx="156" ry="161" fill="var(--eye)"/>
+    <ellipse id="eye-outline" cx="551" cy="490" rx="156" ry="161" fill="none" stroke="var(--outline)" stroke-width="23"/>
+    <g clip-path="url(#org-eye-inside)">
+      <g id="pupil" data-pivot="565,474">
+        <circle id="pupil-dark" cx="565" cy="474" r="83" fill="var(--pupil)"/>
+        <circle id="pupil-highlight" cx="521" cy="440" r="34" fill="var(--highlight)"/>
+      </g>
+    </g>
+  </g>
+  <g clip-path="url(#org-eye-inside)">
+    <g id="eyelid-top" display="none">
+      <path d="M 391 325 H 711 V 490 Q 551 528 391 490 Z" fill="var(--body)" id="eyelid-top-fill"/>
+      <path d="M 391 490 Q 551 528 711 490" fill="none" stroke="var(--outline)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" id="eyelid-top-lash"/>
+    </g>
+    <g id="eyelid-bottom" display="none">
+      <path d="M 391 490 Q 551 528 711 490 V 655 H 391 Z" fill="var(--body)" id="eyelid-bottom-fill"/>
+      <path d="M 391 490 Q 551 528 711 490" fill="none" stroke="var(--outline)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" id="eyelid-bottom-lash"/>
+    </g>
+  </g>
+</svg>

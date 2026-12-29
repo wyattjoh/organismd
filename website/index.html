@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#7cf9cb" />
+    <link rel="icon" type="image/svg+xml" href="/brand/organism-small.svg" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script>
+      // The prerendered page is variant A. Hide it until the app has switched
+      // to the variant in the URL, so B and C never flash A first.
+      if (/[?&]variant=[BC]/.test(location.search)) {
+        document.documentElement.classList.add("switching");
+        setTimeout(() => document.documentElement.classList.remove("switching"), 3000);
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app"><!--app-html--></div>
+    <script type="module" src="/src/entry.client.ts"></script>
+  </body>
+</html>
