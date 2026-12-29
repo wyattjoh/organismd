@@ -812,7 +812,13 @@ impl Stacks {
         );
         let ended: Vec<_> = futures::stream::iter(stages)
             .map(|(stack, stage)| async move {
-                self.transition(&stack, &stage, |known| {
+                let path = lease_path(&stack, &stage)?;
+                let lease = self.stage_lease(&stack, &stage);
+                let _transition = lease.transition.lock().await;
+                // A write whose outcome organismd never learned may have
+                // given the token a lease its own view lacks.
+                self.reload(&lease, &path).await?;
+                self.transition_held(&lease, &stack, &stage, |known| {
                     let Known::Held(record, _) = known else {
                         return Ok(None);
                     };
@@ -857,11 +863,23 @@ impl Stacks {
         stage: &str,
         next: impl Fn(&Known) -> Result<Option<LeaseRecord>, Error>,
     ) -> Result<Option<LeaseRecord>, Error> {
-        let path = lease_path(stack, stage)?;
+        lease_path(stack, stage)?;
         let lease = self.stage_lease(stack, stage);
         let _transition = lease.transition.lock().await;
+        self.transition_held(&lease, stack, stage, next).await
+    }
+
+    /// [`Stacks::transition`], for a caller already holding the transition.
+    async fn transition_held(
+        &self,
+        lease: &StageLease,
+        stack: &str,
+        stage: &str,
+        next: impl Fn(&Known) -> Result<Option<LeaseRecord>, Error>,
+    ) -> Result<Option<LeaseRecord>, Error> {
+        let path = lease_path(stack, stage)?;
         loop {
-            let known = self.load(&lease, &path).await?;
+            let known = self.load(lease, &path).await?;
             let (Some(record), Known::Held(_, version)) = (next(&known)?, known) else {
                 return Ok(None);
             };
@@ -871,7 +889,7 @@ impl Stacks {
             };
             let mode = PutMode::Update(version);
             match self
-                .write_lease(&lease, stack, stage, &path, record.clone(), mode)
+                .write_lease(lease, stack, stage, &path, record.clone(), mode)
                 .await
             {
                 Ok(()) => return Ok(Some(record)),
@@ -1037,6 +1055,21 @@ impl Stacks {
         Ok(known)
     }
 
+    /// Reads the lease from the bucket whatever organismd's view of it, for a
+    /// caller already holding the transition.
+    async fn reload(&self, lease: &StageLease, path: &Path) -> Result<(), Error> {
+        let known = lease.known.borrow().clone();
+        let fresh = self.read_lease(path).await?;
+        match known {
+            // A State commit may have moved the view on since the read.
+            Known::Held(_, version) => replace_if_version(lease, &version, fresh),
+            Known::Unloaded | Known::Absent => {
+                lease.known.send_replace(fresh);
+            }
+        }
+        Ok(())
+    }
+
     /// The lease at `path` with its version. An unreadable lease can't name a
     /// live holder, so it reads as expired.
     async fn read_lease(&self, path: &Path) -> Result<Known, Error> {
@@ -1050,7 +1083,8 @@ impl Stacks {
         Ok(Known::Held(record, version))
     }
 
-    /// Writes the lease record and makes it organismd's view of the lease.
+    /// Writes the lease record and makes it organismd's view of the lease. A
+    /// write that failed but is found to have landed is a success.
     async fn write_lease(
         &self,
         lease: &StageLease,
@@ -1082,7 +1116,12 @@ impl Stacks {
                 // signal lease loss for an unconfirmed storage error: that
                 // would let a request answer 409 without a durable fence.
                 if let Ok(fresh) = self.read_lease(path).await {
+                    let landed =
+                        matches!(&fresh, Known::Held(stored, _) if stored.nonce == record.nonce);
                     replace(fresh);
+                    if landed {
+                        return Ok(());
+                    }
                 }
                 Err(match bucket::lost_race(&error) {
                     true => Error::Conflict(format!(

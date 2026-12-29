@@ -777,6 +777,16 @@ fn no_content(result: Result<(), supervisor::Error>) -> Response {
     }
 }
 
+/// Runs `work` to its end in a task of its own, so a caller that disconnects
+/// can't part a write the bucket accepted from organismd's view of it.
+async fn settled<T: Send + 'static>(
+    work: impl Future<Output = Result<T, supervisor::Error>> + Send + 'static,
+) -> Result<T, supervisor::Error> {
+    tokio::spawn(work)
+        .await
+        .unwrap_or_else(|error| Err(supervisor::Error::Internal(error.into())))
+}
+
 fn error(status: StatusCode, message: String) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }

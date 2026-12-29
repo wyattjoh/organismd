@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::ManagedBy;
-use crate::bucket::{self, Bucket};
+use crate::bucket::Bucket;
 use crate::lease::now_ms;
 use crate::supervisor::Error;
 use crate::token::{hex, random, same_secret, sha256_hex};
@@ -23,6 +23,9 @@ use crate::token::{hex, random, same_secret, sha256_hex};
 /// Where the Organism's API tokens are kept, under `_organism/` so a new
 /// holder of the Bucket lease keeps them (ADR 0006).
 pub const DOCUMENT: &str = "_organism/api-tokens.json";
+
+/// How many times one change to the tokens is tried.
+const WRITE_ATTEMPTS: usize = 3;
 
 /// What every API token starts with, so a secret scanner can match it.
 const PREFIX: &str = "organism-api.";
@@ -625,6 +628,10 @@ struct Held {
     /// The document's version, for the next conditional write; `None`
     /// before the first.
     version: Option<UpdateVersion>,
+    /// Whether a write may have changed the document since: set while one is
+    /// unsettled, and left set when it was abandoned or its outcome is
+    /// unknown, so the next write reads the document again first.
+    stale: bool,
     last_used: HashMap<String, u64>,
     /// What revoking each token that has authenticated cancels.
     revocations: HashMap<String, CancellationToken>,
@@ -646,26 +653,16 @@ impl ApiTokens {
     /// Reads the stored tokens; a document that can't be read refuses the
     /// start rather than serving with some tokens missing.
     pub async fn load(bucket: Bucket, admin: Option<String>) -> anyhow::Result<Self> {
-        let stored = bucket
-            .get_versioned(&Path::from(DOCUMENT))
-            .await
-            .with_context(|| format!("read the API tokens at {DOCUMENT}"))?;
-        let (document, version) = match stored {
-            None => (Document::default(), None),
-            Some((bytes, version)) => {
-                let document: Document = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("read the API tokens at {DOCUMENT}"))?;
-                (document, Some(version))
-            }
-        };
+        let Stored {
+            grants, version, ..
+        } = read(&bucket).await?;
         Ok(Self {
             bucket,
             admin,
             held: Mutex::new(Held {
-                grants: (document.tokens.into_iter())
-                    .map(|grant| (grant.id.clone(), grant))
-                    .collect(),
+                grants,
                 version,
+                stale: false,
                 last_used: HashMap::new(),
                 revocations: HashMap::new(),
             }),
@@ -736,7 +733,7 @@ impl ApiTokens {
         let written = self
             .write(caller, |grants| match grants.contains_key(&id) {
                 true => false,
-                false => grants.insert(id.clone(), grant).is_none(),
+                false => grants.insert(id.clone(), grant.clone()).is_none(),
             })
             .await?;
         if !written {
@@ -765,49 +762,72 @@ impl ApiTokens {
     /// on the version last read or written, then takes them up. `change`
     /// answers whether it changed anything; nothing is written otherwise.
     /// Refused once `caller` has ended: a revocation cancels it before the
-    /// next write starts.
+    /// next write starts. A write that failed may have landed all the same,
+    /// so the document is read again and taken up, and `change` applied to it
+    /// unless it is there.
     async fn write(
         &self,
         caller: &Validity,
-        change: impl FnOnce(&mut HashMap<String, Grant>) -> bool,
+        change: impl Fn(&mut HashMap<String, Grant>) -> bool,
     ) -> Result<bool, Error> {
         let _writing = self.writing.lock().await;
-        caller.check()?;
-        let (mut grants, version) = {
-            let held = self.held.lock().unwrap();
-            (held.grants.clone(), held.version.clone())
-        };
-        if !change(&mut grants) {
-            return Ok(false);
+        if self.held.lock().unwrap().stale {
+            self.reread().await.map_err(Error::Internal)?;
         }
-        let mut tokens: Vec<Grant> = grants.values().cloned().collect();
-        tokens.sort_by(|a, b| a.id.cmp(&b.id));
-        let bytes = serde_json::to_vec_pretty(&Document { tokens })
-            .map_err(|error| Error::Internal(error.into()))?;
-        let mode = match version {
-            Some(version) => PutMode::Update(version),
-            None => PutMode::Create,
-        };
-        let written = self
-            .bucket
-            .put_conditional(&Path::from(DOCUMENT), bytes, mode)
-            .await;
-        let version = match written {
-            Ok(version) => version,
-            Err(error) if bucket::lost_race(&error) => {
-                return Err(Error::Conflict(format!(
-                    "{DOCUMENT} changed outside organismd; restart organismd to read it again"
-                )));
+        let mut attempt = 1;
+        loop {
+            caller.check()?;
+            let (mut grants, version) = {
+                let held = self.held.lock().unwrap();
+                (held.grants.clone(), held.version.clone())
+            };
+            if !change(&mut grants) {
+                return Ok(false);
             }
-            Err(error) => {
-                return Err(Error::Internal(
-                    error.context(format!("write the API tokens at {DOCUMENT}")),
-                ));
+            let bytes = document(&grants).map_err(Error::Internal)?;
+            let mode = match version {
+                Some(version) => PutMode::Update(version),
+                None => PutMode::Create,
+            };
+            self.held.lock().unwrap().stale = true;
+            let written = self
+                .bucket
+                .put_conditional(&Path::from(DOCUMENT), bytes.clone(), mode)
+                .await;
+            let error = match written {
+                Ok(version) => {
+                    self.take_up(grants, Some(version));
+                    return Ok(true);
+                }
+                Err(error) => error.context(format!("write the API tokens at {DOCUMENT}")),
+            };
+            let Ok(stored) = self.reread().await else {
+                return Err(Error::Internal(error));
+            };
+            if stored.is_some_and(|stored| stored == bytes) {
+                return Ok(true);
             }
-        };
+            if attempt == WRITE_ATTEMPTS {
+                return Err(Error::Internal(error));
+            }
+            attempt += 1;
+        }
+    }
+
+    /// Reads the document again, takes it up, and answers its bytes.
+    async fn reread(&self) -> anyhow::Result<Option<bytes::Bytes>> {
+        let stored = read(&self.bucket).await?;
+        self.take_up(stored.grants, stored.version);
+        Ok(stored.bytes)
+    }
+
+    /// Authenticates from `grants`, as stored at `version`, from now on, and
+    /// cancels what waits on a token no longer among them.
+    fn take_up(&self, grants: HashMap<String, Grant>, version: Option<UpdateVersion>) {
         let mut held = self.held.lock().unwrap();
         held.grants = grants;
-        held.version = Some(version);
+        held.version = version;
+        held.stale = false;
         let Held {
             grants,
             last_used,
@@ -822,8 +842,44 @@ impl ApiTokens {
             }
             kept
         });
-        Ok(true)
     }
+}
+
+/// The document as stored, with its bytes and version when there is one.
+struct Stored {
+    grants: HashMap<String, Grant>,
+    version: Option<UpdateVersion>,
+    bytes: Option<bytes::Bytes>,
+}
+
+async fn read(bucket: &Bucket) -> anyhow::Result<Stored> {
+    let context = || format!("read the API tokens at {DOCUMENT}");
+    let stored = bucket
+        .get_versioned(&Path::from(DOCUMENT))
+        .await
+        .with_context(context)?;
+    let Some((bytes, version)) = stored else {
+        return Ok(Stored {
+            grants: HashMap::new(),
+            version: None,
+            bytes: None,
+        });
+    };
+    let document: Document = serde_json::from_slice(&bytes).with_context(context)?;
+    Ok(Stored {
+        grants: (document.tokens.into_iter())
+            .map(|grant| (grant.id.clone(), grant))
+            .collect(),
+        version: Some(version),
+        bytes: Some(bytes),
+    })
+}
+
+/// The bytes `grants` are stored as.
+fn document(grants: &HashMap<String, Grant>) -> anyhow::Result<Vec<u8>> {
+    let mut tokens: Vec<Grant> = grants.values().cloned().collect();
+    tokens.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(serde_json::to_vec_pretty(&Document { tokens })?)
 }
 
 fn view(grant: &Grant, last_used_at: Option<u64>) -> TokenView {

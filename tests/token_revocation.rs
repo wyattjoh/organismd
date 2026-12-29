@@ -117,9 +117,43 @@ fn resource(daemon: &Daemon) -> Value {
     body
 }
 
+/// Makes the lease record as organismd wrote it before leases named their
+/// token.
+fn forget_api_token(bucket: &TestBucket) {
+    let mut record: Value = serde_json::from_str(&bucket.get(LEASE_RECORD).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("apiToken");
+    bucket.put(LEASE_RECORD, &record.to_string());
+}
+
 fn wait_held(proxy: &Proxy) {
     wait_until("a held bucket request", HOLD_TIMEOUT, || {
         proxy.holding().then_some(())
+    });
+}
+
+/// Sends a request whose write of `object` the bucket accepts, and
+/// disconnects before organismd hears of it.
+fn abandon(
+    daemon: &Daemon,
+    proxy: &Proxy,
+    object: &str,
+    (method, path): (&str, &str),
+    bearer: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+) {
+    proxy.hold_first_response_matching(&format!("PUT /{object}"));
+    let client = daemon.send_remote_request(method, path, bearer, headers, body);
+    wait_response_held(proxy);
+    drop(client);
+    // Until organismd has seen the client go.
+    thread::sleep(Duration::from_secs(1));
+    proxy.forward_held_response();
+}
+
+fn wait_response_held(proxy: &Proxy) {
+    wait_until("a held bucket response", HOLD_TIMEOUT, || {
+        proxy.holding_response().then_some(())
     });
 }
 
@@ -367,10 +401,7 @@ fn a_stack_lease_recorded_without_its_token_still_works() {
     let next = deploy(&daemon, "next", None);
     let lease = take(&daemon, &shop.value);
     daemon.stop();
-    // The record as organismd wrote it before leases named their token.
-    let mut record: Value = serde_json::from_str(&bucket.get(LEASE_RECORD).unwrap()).unwrap();
-    record.as_object_mut().unwrap().remove("apiToken");
-    bucket.put(LEASE_RECORD, &record.to_string());
+    forget_api_token(&bucket);
 
     let daemon = harness.daemon_with(&bucket, config(None));
     let value = json!({ "kept": true });
@@ -448,4 +479,158 @@ fn a_request_body_that_stops_arriving_is_refused() {
         "answered after {waited:?}"
     );
     assert!(token_names(&daemon).is_empty());
+}
+
+#[test]
+fn a_mint_whose_client_disconnects_leaves_its_token_revocable() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let laptop = admin(&daemon, "laptop");
+
+    let late = json!({ "name": "late", "role": "admin" });
+    let document = format!("{}/_organism/api-tokens.json", bucket.name);
+    let mint = ("POST", "/api-tokens");
+    abandon(&daemon, &proxy, &document, mint, &laptop.value, &[], late);
+    revoke(&daemon, &laptop);
+    let (status, body) = daemon.remote_request("GET", "/status", Some(&laptop.value), None);
+    assert_eq!(status, 401, "{body}");
+    // What it minted is there to see, and to revoke.
+    assert_eq!(token_names(&daemon), ["late"]);
+}
+
+#[test]
+fn a_mint_whose_write_lost_its_answer_is_settled() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let laptop = admin(&daemon, "laptop");
+    let object = format!("{}/_organism/api-tokens.json", bucket.name);
+    let mint_unanswered = |name: &str| {
+        proxy.hold_first_response_matching(&format!("PUT /{object}"));
+        thread::scope(|scope| {
+            let minting = scope.spawn(|| {
+                let body = Some(json!({ "name": name, "role": "admin" }));
+                daemon.remote_request("POST", "/api-tokens", Some(&laptop.value), body)
+            });
+            wait_response_held(&proxy);
+            proxy.drop_held_response();
+            minting.join().unwrap()
+        })
+    };
+
+    let (status, body) = mint_unanswered("landed");
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(token_names(&daemon), ["landed", "laptop"]);
+
+    // While the document can't be read again, nobody knows it landed.
+    proxy.refuse_matching(Some(&format!("GET /{object}")));
+    let (status, body) = mint_unanswered("unknown");
+    assert_eq!(status, 500, "{body}");
+    proxy.refuse_matching(None);
+    revoke(&daemon, &laptop);
+    assert_eq!(token_names(&daemon), ["landed", "unknown"]);
+}
+
+#[test]
+fn a_revocation_whose_client_disconnects_completes() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let leaked = deploy(&daemon, "leaked", None);
+    let next = deploy(&daemon, "next", None);
+    take(&daemon, &leaked.value);
+
+    let document = format!("{}/_organism/api-tokens.json", bucket.name);
+    let path = format!("/api-tokens/{}", leaked.id);
+    let delete = ("DELETE", path.as_str());
+    abandon(&daemon, &proxy, &document, delete, ADMIN, &[], json!({}));
+    wait_until("the leaked token's lease to end", HOLD_TIMEOUT, || {
+        (acquire(&daemon, &next.value).0 == 201).then_some(())
+    });
+    assert_eq!(token_names(&daemon), ["next"]);
+}
+
+#[test]
+fn a_lease_whose_taker_disconnects_ends_with_its_token() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let leaked = deploy(&daemon, "leaked", None);
+    let next = deploy(&daemon, "next", None);
+
+    let record = format!("{}/{LEASE_RECORD}", bucket.name);
+    let body = json!({ "holder": "a test deploy", "ttlSeconds": 3600 });
+    let taking = ("POST", LEASE_PATH);
+    abandon(&daemon, &proxy, &record, taking, &leaked.value, &[], body);
+    revoke(&daemon, &leaked);
+    take(&daemon, &next.value);
+}
+
+#[test]
+fn a_lease_whose_write_lost_its_answer_ends_with_its_token() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let leaked = deploy(&daemon, "leaked", None);
+    let next = deploy(&daemon, "next", None);
+    let record = format!("{}/{LEASE_RECORD}", bucket.name);
+    let take_unanswered = || {
+        proxy.hold_first_response_matching(&format!("PUT /{record}"));
+        thread::scope(|scope| {
+            let taking = scope.spawn(|| acquire(&daemon, &leaked.value));
+            wait_response_held(&proxy);
+            proxy.drop_held_response();
+            taking.join().unwrap()
+        })
+    };
+
+    // Found landed, so its taker gets the lease.
+    let (status, body) = take_unanswered();
+    assert_eq!(status, 201, "{body}");
+    let lease = body["token"].as_str().unwrap();
+    let (status, body) = leased(&daemon, &leaked.value, lease, "DELETE", LEASE_PATH, None);
+    assert_eq!(status, 204, "{body}");
+
+    // While the record can't be read again, organismd doesn't know of it.
+    proxy.refuse_matching(Some(&format!("GET /{record}")));
+    let (status, body) = take_unanswered();
+    assert_eq!(status, 409, "{body}");
+    proxy.refuse_matching(None);
+    revoke(&daemon, &leaked);
+    take(&daemon, &next.value);
+}
+
+#[test]
+fn a_renewal_whose_client_disconnects_still_records_its_token() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let mut daemon = harness.daemon_with(&bucket, config(None));
+    let leaked = deploy(&daemon, "leaked", None);
+    let next = deploy(&daemon, "next", None);
+    let lease = take(&daemon, &leaked.value);
+    daemon.stop();
+    forget_api_token(&bucket);
+
+    let proxy = harness.proxy();
+    let daemon = proxied(&harness, &bucket, &proxy);
+    let record = format!("{}/{LEASE_RECORD}", bucket.name);
+    let (bearer, headers) = (&leaked.value, presenting(&lease));
+    let renewal = ("PUT", LEASE_PATH);
+    abandon(
+        &daemon,
+        &proxy,
+        &record,
+        renewal,
+        bearer,
+        &headers,
+        json!({}),
+    );
+    revoke(&daemon, &leaked);
+    take(&daemon, &next.value);
 }

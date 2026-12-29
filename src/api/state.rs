@@ -19,7 +19,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{JsonBody, error, no_content, respond};
+use super::{JsonBody, error, no_content, respond, settled};
 use crate::access::{self, Capability, Principal, Validity};
 use crate::app::ManagedBy;
 use crate::state::{Authority, Claim, DEFAULT_TTL, Presented, STATE_STORE_VERSION, Stacks};
@@ -376,7 +376,9 @@ async fn acquire(
     let holder = request
         .holder
         .unwrap_or_else(|| "an unnamed deploy".to_string());
-    match stacks.acquire(&stack, &stage, ttl, holder, &validity).await {
+    let taken =
+        settled(async move { stacks.acquire(&stack, &stage, ttl, holder, &validity).await }).await;
+    match taken {
         Ok(grant) => (StatusCode::CREATED, Json(grant)).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -387,7 +389,7 @@ async fn renew(
     Path((stack, stage)): Path<(String, String)>,
     presented: Presented,
 ) -> Response {
-    respond(stacks.renew(&stack, &stage, &presented).await)
+    respond(settled(async move { stacks.renew(&stack, &stage, &presented).await }).await)
 }
 
 /// The key a deploy holding the stage's live Stack lease keys its secrets
@@ -412,5 +414,5 @@ async fn release(
     Path((stack, stage)): Path<(String, String)>,
     presented: Presented,
 ) -> Response {
-    no_content(stacks.release(&stack, &stage, &presented).await)
+    no_content(settled(async move { stacks.release(&stack, &stage, &presented).await }).await)
 }

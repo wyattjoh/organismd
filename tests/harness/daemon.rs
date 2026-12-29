@@ -433,6 +433,32 @@ impl Daemon {
         HeldRequest { stream, last }
     }
 
+    /// Sends one whole request to the TCP API and answers its connection,
+    /// which a test drops to disconnect before organismd has answered.
+    pub fn send_remote_request(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> TcpStream {
+        let address = self.remote.expect("the daemon serves no TCP API");
+        let mut stream = TcpStream::connect(address).expect("connect to organismd over TCP");
+        let headers: String = headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
+        let body = body.to_string();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: organismd\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream
+    }
+
     /// Creates the App `name` with no further settings and returns it.
     pub fn create_app(&self, name: &str) -> Value {
         self.create_app_with(json!({ "name": name }))

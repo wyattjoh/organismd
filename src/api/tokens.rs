@@ -10,7 +10,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, post};
 
-use super::{JsonBody, no_content};
+use super::{JsonBody, no_content, settled};
 use crate::access::{ApiTokens, NewToken, Validity};
 use crate::state::Stacks;
 use crate::supervisor::Error;
@@ -36,7 +36,7 @@ async fn create(
     Extension(validity): Extension<Validity>,
     JsonBody(request): JsonBody<NewToken>,
 ) -> Response {
-    match tokens.create(request, &validity).await {
+    match settled(async move { tokens.create(request, &validity).await }).await {
         Ok(minted) => (
             StatusCode::CREATED,
             [(header::CACHE_CONTROL, "no-store")],
@@ -60,7 +60,7 @@ async fn revoke(
     Path(id): Path<String>,
 ) -> Response {
     // A disconnected caller must not leave a revoked token's leases behind.
-    let revoked = tokio::spawn(async move {
+    let revoked = settled(async move {
         let revoked = tokens.revoke(&id, &validity).await;
         if !matches!(revoked, Ok(()) | Err(Error::NotFound(_))) {
             return revoked;
@@ -74,7 +74,6 @@ async fn revoke(
             ))),
         }
     })
-    .await
-    .unwrap_or_else(|error| Err(Error::Internal(error.into())));
+    .await;
     no_content(revoked)
 }
