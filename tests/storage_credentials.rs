@@ -146,9 +146,10 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
     daemon.commit_artifact("shop", greeter("hello"));
     let (access, secret, _) = instance_key(&daemon, "shop");
     assert_eq!(bucket.keys("_organism/secrets/shop").len(), 1);
+    bucket.put("shop/seed", "data");
 
-    // SeaweedFS's admin API can't remove the App's user: the delete fails after
-    // the Prefix is gone, and its cleanup retries.
+    // SeaweedFS's admin API can't remove the App's user: the delete fails with
+    // the Prefix still there, and its cleanup retries.
     proxy.refuse_matching(Some("Action=ListAccessKeys"));
     let (status, body) = daemon.request("DELETE", "/apps/shop", None);
     assert_eq!(status, 500, "{body}\n{}", daemon.logs());
@@ -159,8 +160,8 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
         "{body}"
     );
     assert!(
-        bucket.keys("shop").is_empty(),
-        "the Prefix is deleted first"
+        !bucket.keys("shop").is_empty(),
+        "the Prefix is kept until the key is revoked"
     );
     let (_, view) = daemon.request("GET", "/apps/shop", None);
     assert_eq!(view["storageCredentials"]["state"], "revoking", "{view}");
@@ -172,17 +173,65 @@ fn a_deleted_apps_key_is_revoked_once_the_store_answers_again() {
     );
     assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/still-here"));
 
+    // The key is revoked, but the Prefix can't be emptied: that retries too.
+    proxy.refuse_matching(Some("?delete"));
+    wait_until(
+        "the key to be revoked and the Prefix delete to fail",
+        Duration::from_secs(60),
+        || {
+            let error = view_of(&daemon, "shop")["cleanupError"].to_string();
+            error.contains("delete Prefix shop").then_some(())
+        },
+    );
+    assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/revoked"));
+    assert!(!bucket.keys("shop").is_empty());
+
     proxy.refuse_matching(None);
     wait_until("the delete's retry", Duration::from_secs(60), || {
         let (status, _) = daemon.request("GET", "/apps/shop", None);
         (status == 404).then_some(())
     });
+    assert_eq!(bucket.keys("shop"), Vec::<String>::new());
     assert!(!bucket.allows(&access, &secret, KeyAccess::Write, "shop/after-delete"));
     assert_eq!(
         bucket.keys("_organism/secrets/shop"),
         Vec::<String>::new(),
         "no stored key remains"
     );
+}
+
+#[test]
+fn nothing_a_deleted_apps_key_writes_during_the_delete_outlives_it() {
+    let harness = Harness::start();
+    let bucket = harness.bucket();
+    let proxy = harness.proxy();
+    let daemon = harness.daemon_with(
+        &bucket,
+        DaemonConfig {
+            endpoint: Some(proxy.endpoint.clone()),
+            storage_credentials: prefix_mode(),
+            secrets_identity: Some(identity()),
+            ..DaemonConfig::default()
+        },
+    );
+    daemon.create_app("shop");
+    daemon.commit_artifact("shop", greeter("hello"));
+    let (access, secret, _) = instance_key(&daemon, "shop");
+
+    // The revocation is held on its way to the store, so the key is still live
+    // for as long as the delete can leave it so.
+    proxy.hold_matching("Action=ListAccessKeys");
+    std::thread::scope(|scope| {
+        let deleting = scope.spawn(|| daemon.request("DELETE", "/apps/shop", None));
+        wait_until("the revocation", INSTANCE_TIMEOUT, || {
+            proxy.holding().then_some(())
+        });
+        assert!(bucket.allows(&access, &secret, KeyAccess::Write, "shop/planted"));
+        proxy.forward_held();
+        let (status, body) = deleting.join().unwrap();
+        assert_eq!(status, 204, "{body}\n{}", daemon.logs());
+    });
+    assert_eq!(bucket.keys("shop"), Vec::<String>::new());
 }
 
 /// A Worker that writes a Durable Object (`/do?name=`) and an R2 object

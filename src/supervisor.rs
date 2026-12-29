@@ -1196,15 +1196,17 @@ impl Supervisor {
         let cleared = async {
             remove_dir(&self.app_dir(name))?;
             let credentials = self.storage.credentials();
+            // Before the Prefix is emptied, so nothing written with the App's
+            // key stays for the next App of this name; its Instances have
+            // stopped by now. organismd empties it with its own credentials,
+            // so a retry can still finish.
+            lease::guard(self.registry.fence(), credentials.revoke(name)).await?;
             (credentials.prefix_bucket(name, &self.bucket)?)
                 .delete_prefix(name)
                 .await
                 .with_context(|| format!("delete Prefix {name}"))?;
-            // Only once the Prefix is gone, so a retry can still delete it;
-            // the App's Instances have stopped by now.
             let removed = credentials.remove_bucket(name, &self.bucket);
             lease::guard(self.registry.fence(), removed).await?;
-            lease::guard(self.registry.fence(), credentials.revoke(name)).await?;
             secrets::delete_app_sets(&self.bucket, name).await?;
             // The App is no longer live, so the tailnet node has stopped
             // taking its service up; only the lease holder changes it.
